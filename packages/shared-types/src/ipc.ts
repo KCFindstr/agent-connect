@@ -153,7 +153,7 @@ export interface CompanionProjectSummary {
   collaborationMode: CollaborationMode;
   agentWakes: boolean;
   agentTurnsPerMinute: number | null;
-  noWorktrees: boolean;
+  useWorktrees: boolean;
   defaultAutonomyMode?: AutonomyMode | null;
   wakeDebounceSeconds?: number | null;
   maxConcurrentTurns?: number | null;

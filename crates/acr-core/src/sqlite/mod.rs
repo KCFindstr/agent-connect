@@ -324,22 +324,6 @@ impl SqliteStore {
             }
         }
 
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS pending_seat_forks (
-                seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-                source_session TEXT NOT NULL,
-                canonical_cwd TEXT NOT NULL,
-                trust_profile TEXT NOT NULL,
-                fork_id TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| {
-            CoreError::Storage(format!("failed ensuring pending_seat_forks table: {e}"))
-        })?;
-
         let daemon_epoch = if run_daemon_startup {
             verify_schema_and_advance_epoch(&pool).await?
         } else {

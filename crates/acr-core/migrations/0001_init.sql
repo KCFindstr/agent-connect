@@ -47,7 +47,7 @@ CREATE TABLE projects (
         CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
     agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
-    no_worktrees INTEGER NOT NULL DEFAULT 1 CHECK (no_worktrees IN (0, 1)),
+    use_worktrees INTEGER NOT NULL DEFAULT 1 CHECK (use_worktrees IN (0, 1)),
     default_models TEXT NOT NULL DEFAULT '{}',
     custom_instructions_md TEXT,
     worktree_base_branch TEXT,
@@ -1238,3 +1238,13 @@ BEGIN
     UPDATE usage_samples SET project_id = (SELECT project_id FROM seat_instances WHERE seat_id = NEW.seat_id)
     WHERE id = NEW.id;
 END;
+
+-- One-shot native fork instruction, consumed on the forked seat's first launch.
+CREATE TABLE pending_seat_forks (
+    seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    source_session TEXT NOT NULL,
+    canonical_cwd TEXT NOT NULL,
+    trust_profile TEXT NOT NULL,
+    fork_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);

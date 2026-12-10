@@ -253,9 +253,8 @@ pub struct ProjectPod {
     pub agent_wakes: bool,
     #[serde(default = "default_agent_turn_rate")]
     pub agent_turns_per_minute: Option<u32>,
-    /// Agents share the project folder and take turns instead of each getting a worktree.
-    #[serde(default)]
-    pub no_worktrees: bool,
+    /// Each agent after the first gets its own worktree; off, agents share the folder in turns.
+    pub use_worktrees: bool,
     /// Starting model per CLI for agents added to this project, over the guild's.
     #[serde(default)]
     pub default_models: ModelDefaults,
@@ -390,7 +389,7 @@ pub struct UpdateProjectRequest {
     )]
     pub agent_turns_per_minute: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_worktrees: Option<bool>,
+    pub use_worktrees: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_models: Option<ModelDefaults>,
     #[serde(

@@ -139,7 +139,7 @@ export interface ProjectPod {
   agentWakes: boolean;
   agentTurnsPerMinute: number | null;
   /** Agents share the project folder and take turns instead of each getting a worktree. */
-  noWorktrees: boolean;
+  useWorktrees: boolean;
   /** Starting model per CLI for agents added to this project, over the guild's. */
   defaultModels: ModelDefaults;
   customInstructionsMd?: string | null;
@@ -198,7 +198,7 @@ export interface UpdateProjectRequest {
   collaborationMode?: CollaborationMode;
   agentWakes?: boolean;
   agentTurnsPerMinute?: number | null;
-  noWorktrees?: boolean;
+  useWorktrees?: boolean;
   defaultModels?: ModelDefaults;
   customInstructionsMd?: string | null;
   worktreeBaseBranch?: string | null;

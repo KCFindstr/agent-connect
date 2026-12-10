@@ -1,5 +1,5 @@
 /** Separate copies of the repository this app made so two agents can write at the same time, how to remove one, and the
- * "No worktrees" switch that makes agents share the folder and take turns instead. */
+ * "Use worktrees" switch; off, agents share the folder and take turns instead. */
 import type { ProjectPod, ProjectWorktree } from "@acr/shared-types";
 import { BrushCleaning, ClipboardCopy, GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
@@ -106,10 +106,9 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
   const [pruning, setPruning] = useState(false);
   const query = useClientQuery(`worktrees:${pod.id}`, supported, (client) => client.listProjectWorktrees(pod.id));
   const trees = query.data ?? [];
-  // Only a project with its own folder can be split; an older daemon does not report the switch.
-  const switchable = pod.noWorktrees !== undefined && pod.repoPath !== null;
+  // Only a project with its own folder can be split.
+  const switchable = pod.repoPath !== null;
   if (!supported || (!switchable && trees.length === 0 && query.error === null)) return null;
-  const off = pod.noWorktrees === true;
   const canPrune = desktop && editable && pod.orphanedAt === null && trees.some((tree) => !tree.inUse);
 
   const prune = async (): Promise<void> => {
@@ -145,11 +144,11 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
     >
       {switchable ? (
         <GuildToggle
-          checked={off}
+          checked={pod.useWorktrees}
           disabled={!editable || pod.orphanedAt !== null}
-          label={t("showcase.worktrees.off")}
-          description={t(off ? "showcase.worktrees.off.on" : "showcase.worktrees.off.off")}
-          onChange={(noWorktrees) => void updateProject({ projectId: pod.id, noWorktrees })}
+          label={t("showcase.worktrees.use")}
+          description={t(pod.useWorktrees ? "showcase.worktrees.use.on" : "showcase.worktrees.use.off")}
+          onChange={(useWorktrees) => void updateProject({ projectId: pod.id, useWorktrees })}
         />
       ) : null}
       {query.error ? <p role="alert" className="text-[12.5px] text-rose-deep">{query.error}</p> : null}

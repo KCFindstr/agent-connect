@@ -259,7 +259,7 @@ async fn the_second_seat_gets_its_own_worktree_and_the_checkout_stays_as_it_was(
     )
     .unwrap();
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     let local = acr_core::policy::Principal::Desktop;
     let review = fx
         .daemon
@@ -364,7 +364,7 @@ async fn two_first_prompts_at_once_never_share_a_repository() {
     let fx = boot(true).await;
     make_repo(&fx.repo());
     fx.bind(&fx.repo()).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     let b = fx.prompt(GPT, "b").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
@@ -640,25 +640,25 @@ async fn a_repository_that_names_programs_is_not_split() {
 }
 
 impl Fixture {
-    async fn set_no_worktrees(&self, on: bool) {
+    async fn set_use_worktrees(&self, on: bool) {
         let updated = self
             .daemon
             .store()
             .update_project(
                 &LOCAL,
                 &serde_json::from_value::<UpdateProjectRequest>(serde_json::json!({
-                    "projectId": PROJECT, "noWorktrees": on,
+                    "projectId": PROJECT, "useWorktrees": on,
                 }))
                 .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(updated.0.no_worktrees, on);
+        assert_eq!(updated.0.use_worktrees, on);
     }
 }
 
 #[tokio::test]
-async fn with_no_worktrees_seats_share_the_repository_in_turns() {
+async fn without_worktrees_seats_share_the_repository_in_turns() {
     let fx = boot(true).await;
     let repo = fx.repo();
     make_repo(&repo);
@@ -669,7 +669,8 @@ async fn with_no_worktrees_seats_share_the_repository_in_turns() {
         .get_project(&PROJECT.into())
         .await
         .unwrap();
-    assert!(project.no_worktrees, "new projects default to no worktrees");
+    assert!(project.use_worktrees, "new projects use worktrees");
+    fx.set_use_worktrees(false).await;
 
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
@@ -688,12 +689,12 @@ async fn with_no_worktrees_seats_share_the_repository_in_turns() {
 }
 
 #[tokio::test]
-async fn no_worktrees_uses_the_folder_directly_and_keeps_a_worktree_a_seat_already_has() {
+async fn without_worktrees_uses_the_folder_directly_and_keeps_a_worktree_a_seat_already_has() {
     let fx = boot(false).await;
     let repo = fx.repo();
     make_repo(&repo);
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
 
     // Before the switch the second seat gets a worktree.
     let first = fx.run(CLAUDE, "first").await;
@@ -703,15 +704,15 @@ async fn no_worktrees_uses_the_folder_directly_and_keeps_a_worktree_a_seat_alrea
     assert!(Path::new(&worktree).starts_with(fx.daemon.worktrees().root_dir()));
 
     // Its conversation and edits live there, so it keeps it; no new worktree is made.
-    fx.set_no_worktrees(true).await;
+    fx.set_use_worktrees(false).await;
     let third = fx.run(GPT, "third").await;
     assert_eq!(fx.cwd(&third).await, worktree);
     let fourth = fx.run(CLAUDE, "fourth").await;
     assert_eq!(Path::new(&fx.cwd(&fourth).await), repo);
     assert_eq!(fx.worktrees().await.len(), 1);
 
-    // Off again: nothing else changes until a seat needs a folder.
-    fx.set_no_worktrees(false).await;
+    // On again: nothing else changes until a seat needs a folder.
+    fx.set_use_worktrees(true).await;
     let fifth = fx.run(GPT, "fifth").await;
     assert_eq!(fx.cwd(&fifth).await, worktree);
     fx.daemon.graceful_shutdown().await.unwrap();
@@ -723,7 +724,7 @@ async fn worktrees_are_removed_only_when_nothing_can_be_lost() {
     let repo = fx.repo();
     make_repo(&repo);
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     fx.run(CLAUDE, "a").await;
     let op = fx.run(GPT, "b").await;
     let path = PathBuf::from(fx.cwd(&op).await);
@@ -838,7 +839,7 @@ async fn a_deleted_worktree_folder_comes_back_from_its_branch() {
     let repo = fx.repo();
     make_repo(&repo);
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     fx.run(CLAUDE, "a").await;
     let op = fx.run(GPT, "b").await;
     let path = PathBuf::from(fx.cwd(&op).await);
@@ -882,7 +883,7 @@ async fn worktrees_per_project_are_limited() {
     let repo = fx.repo();
     make_repo(&repo);
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     fx.run(CLAUDE, "a").await;
     for n in 0..16 {
         sqlx::query(
@@ -1373,7 +1374,7 @@ async fn phase4_project_policy_paths_pruning_and_shelving() {
     std::fs::write(repo.join("a.txt"), "current branch\n").unwrap();
     git(&repo, &["commit", "-am", "advance main", "--quiet"]);
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     let current = fx
         .daemon
         .store()
@@ -1571,7 +1572,7 @@ async fn prune_cleans_empty_worktree_directory_and_relative_gitdir() {
     let repo = fx.repo();
     make_repo(&repo);
     fx.bind(&repo).await;
-    fx.set_no_worktrees(false).await;
+    fx.set_use_worktrees(true).await;
     fx.run(CLAUDE, "a").await;
 
     // 1. A clean worktree whose `.git` uses a relative `gitdir:` path is verified and pruned.

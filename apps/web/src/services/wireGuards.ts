@@ -128,7 +128,7 @@ export const isCompanionProjectSummary: Guard<CompanionProjectSummary> = (v): v 
   (v.wakeDebounceSeconds == null || (isCount(v.wakeDebounceSeconds) && v.wakeDebounceSeconds <= 300)) &&
   (v.maxConcurrentTurns == null || (isPos(v.maxConcurrentTurns) && v.maxConcurrentTurns <= 16)) &&
   isOptApprovalMode(v.defaultApprovalMode) && isBool(v.agentWakes) &&
-  (v.agentTurnsPerMinute === null || isPos(v.agentTurnsPerMinute)) && isBool(v.noWorktrees) &&
+  (v.agentTurnsPerMinute === null || isPos(v.agentTurnsPerMinute)) && isBool(v.useWorktrees) &&
   (v.coordinatorSeatId === null || isNeStr(v.coordinatorSeatId)) && isCount(v.policyRevision);
 
 const isCompanionSeat = (v: unknown): boolean =>

@@ -1036,7 +1036,7 @@ mod tests {
         let repo = acr_core::sqlite::world::canonical_repo_path(&repo).unwrap();
         let repo_path = repo.to_str().unwrap();
         project.repo_path = Some(repo_path.to_owned());
-        project.no_worktrees = false;
+        project.use_worktrees = true;
         let a = store.get_seat("seat-claude-lead").await.unwrap();
         let b = store.get_seat("seat-gpt-lead").await.unwrap();
         assert!(store

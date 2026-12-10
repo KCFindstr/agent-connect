@@ -81,7 +81,7 @@ pub struct CompanionProjectSummary {
     pub agent_wakes: bool,
     pub agent_turns_per_minute: Option<u32>,
     #[serde(default)]
-    pub no_worktrees: bool,
+    pub use_worktrees: bool,
     #[serde(default)]
     pub default_autonomy_mode: Option<crate::domain::AutonomyMode>,
     #[serde(default)]
@@ -111,7 +111,7 @@ impl CompanionProjectSummary {
             default_approval_mode: project.default_approval_mode,
             agent_wakes: project.agent_wakes,
             agent_turns_per_minute: project.agent_turns_per_minute,
-            no_worktrees: project.no_worktrees,
+            use_worktrees: project.use_worktrees,
             default_autonomy_mode: project.default_autonomy_mode,
             wake_debounce_seconds: project.wake_debounce_seconds,
             max_concurrent_turns: project.max_concurrent_turns,

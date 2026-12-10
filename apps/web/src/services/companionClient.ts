@@ -196,7 +196,7 @@ function companionUpdateBody(
     ...(request.collaborationMode !== undefined ? { collaborationMode: request.collaborationMode } : {}),
     ...(request.agentWakes !== undefined ? { agentWakes: request.agentWakes } : {}),
     ...(request.agentTurnsPerMinute !== undefined ? { agentTurnsPerMinute: request.agentTurnsPerMinute } : {}),
-    ...(request.noWorktrees !== undefined ? { noWorktrees: request.noWorktrees } : {}),
+    ...(request.useWorktrees !== undefined ? { useWorktrees: request.useWorktrees } : {}),
     ...(request.defaultAutonomyMode !== undefined ? { defaultAutonomyMode: request.defaultAutonomyMode } : {}),
     ...(request.wakeDebounceSeconds !== undefined ? { wakeDebounceSeconds: request.wakeDebounceSeconds } : {}),
     ...(request.maxConcurrentTurns !== undefined ? { maxConcurrentTurns: request.maxConcurrentTurns } : {}),

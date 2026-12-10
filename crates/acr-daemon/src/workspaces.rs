@@ -93,7 +93,7 @@ pub(crate) async fn choose_workspace(
     }
     // "No worktrees": seats share the project folder and take turns. A seat that already has its
     // own worktree keeps it above, since its conversation and edits live there.
-    if project.no_worktrees {
+    if !project.use_worktrees {
         return shared_folder(store, seat, WorkspaceKind::Repository, repo).await;
     }
     let Some(split) = worktrees.split_repo(&repo).await else {
@@ -145,7 +145,7 @@ pub(crate) async fn prepare_fork_worktree(
     let Some(repo) = project.repo_path.clone() else {
         return Ok(false);
     };
-    if project.no_worktrees {
+    if !project.use_worktrees {
         return Ok(false);
     }
     // Only folders this app knows: the source's own managed worktree, or the project folder.

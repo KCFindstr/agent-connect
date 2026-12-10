@@ -316,7 +316,7 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
             .transpose()?,
         agent_wakes: row.get("agent_wakes"),
         agent_turns_per_minute: row.get("agent_turns_per_minute"),
-        no_worktrees: row.get("no_worktrees"),
+        use_worktrees: row.get("use_worktrees"),
         default_models: serde_json::from_str(row.get::<&str, _>("default_models"))
             .map_err(|e| CoreError::Storage(format!("project default models: {e}")))?,
         custom_instructions_md: row.get("custom_instructions_md"),
@@ -903,7 +903,7 @@ pub(super) async fn get_project_tx(
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -917,7 +917,7 @@ pub(super) async fn get_project_tx(
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -1420,7 +1420,7 @@ impl SqliteStore {
             max_concurrent_turns: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
-            no_worktrees: true,
+            use_worktrees: true,
             default_models: Default::default(),
             id: format!("pod-{}", uuid::Uuid::new_v4().simple()),
             name,
@@ -1497,7 +1497,7 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let created_at = project.created_at.to_rfc3339();
     let created_at_ms = project.created_at.timestamp_millis();
     sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns)
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
@@ -1513,7 +1513,7 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
         .bind(created_at_ms)
         .bind(project.agent_wakes)
         .bind(project.agent_turns_per_minute)
-        .bind(project.no_worktrees)
+        .bind(project.use_worktrees)
         .bind(model_defaults_json(&project.default_models)?)
         .bind(&project.custom_instructions_md)
         .bind(&project.worktree_base_branch)
@@ -1669,7 +1669,7 @@ impl SqliteStore {
                 "agentTurnsPerMinute must be null or an integer from 1 to 120",
             ));
         }
-        let next_no_worktrees = req.no_worktrees.unwrap_or(existing.no_worktrees);
+        let next_use_worktrees = req.use_worktrees.unwrap_or(existing.use_worktrees);
         if let Some(defaults) = &req.default_models {
             super::management::validate_model_defaults(defaults)?;
         }
@@ -1722,7 +1722,7 @@ impl SqliteStore {
             || next_coordinator_seat_id != existing.coordinator_seat_id
             || next_agent_wakes != existing.agent_wakes
             || next_agent_rate != existing.agent_turns_per_minute
-            || next_no_worktrees != existing.no_worktrees
+            || next_use_worktrees != existing.use_worktrees
             || next_default_models != existing.default_models
             || next_custom_instructions_md != existing.custom_instructions_md
             || next_worktree_base_branch != existing.worktree_base_branch
@@ -1817,7 +1817,7 @@ impl SqliteStore {
                  coordinator_seat_id = ?,
                  agent_wakes = ?,
                  agent_turns_per_minute = ?,
-                 no_worktrees = ?,
+                 use_worktrees = ?,
                  default_models = ?,
                  custom_instructions_md = ?,
                  worktree_base_branch = ?,
@@ -1838,7 +1838,7 @@ impl SqliteStore {
         .bind(&next_coordinator_seat_id)
         .bind(next_agent_wakes)
         .bind(next_agent_rate)
-        .bind(next_no_worktrees)
+        .bind(next_use_worktrees)
         .bind(model_defaults_json(&next_default_models)?)
         .bind(&next_custom_instructions_md)
         .bind(&next_worktree_base_branch)

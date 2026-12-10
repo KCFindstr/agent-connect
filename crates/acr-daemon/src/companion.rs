@@ -333,7 +333,7 @@ pub struct CompanionUpdateProjectBody {
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
     pub agent_turns_per_minute: Option<Option<u32>>,
     #[serde(default)]
-    pub no_worktrees: Option<bool>,
+    pub use_worktrees: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
     pub default_autonomy_mode: Option<Option<acr_core::domain::AutonomyMode>>,
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
@@ -366,7 +366,7 @@ impl CompanionUpdateProjectBody {
             coordinator_seat_id: self.coordinator_seat_id,
             agent_wakes: self.agent_wakes,
             agent_turns_per_minute: self.agent_turns_per_minute,
-            no_worktrees: self.no_worktrees,
+            use_worktrees: self.use_worktrees,
             default_autonomy_mode: self.default_autonomy_mode,
             wake_debounce_seconds: self.wake_debounce_seconds,
             max_concurrent_turns: self.max_concurrent_turns,

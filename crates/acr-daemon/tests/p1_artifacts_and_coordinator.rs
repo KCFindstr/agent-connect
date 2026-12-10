@@ -64,7 +64,7 @@ async fn create_second_project_and_seat(daemon: &DaemonHandle, repo_path: Option
             default_approval_mode: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
-            no_worktrees: false,
+            use_worktrees: true,
             default_models: Default::default(),
             accent_color: "#2563EB".into(),
             shape_glyph: "B".into(),

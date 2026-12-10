@@ -227,8 +227,8 @@ function checkHistoryAndDemo(): number {
   check(hasProjectChanges(patch), "wake rules are project changes");
   assertValidProjectPatch(patch);
   check(isWakeDebounceSeconds(0) && isWakeDebounceSeconds(120) && !isWakeDebounceSeconds(121), "debounce accepts the full range");
-  const shared = { projectId: project.id, noWorktrees: true };
-  check(hasProjectChanges(shared), "no worktrees is a project change");
+  const shared = { projectId: project.id, useWorktrees: false };
+  check(hasProjectChanges(shared), "turning worktrees off is a project change");
   assertValidProjectPatch(shared);
 
   const message = rejectionMessage({ code: "WORKSPACE_UNREADABLE", message: "Raw daemon rejection" });
@@ -301,7 +301,7 @@ function checkApprovalAndNotices(): number {
 function checkCompanionProjects(time: string): number {
   const summary: CompanionProjectSummary = {
     id: "p", name: "Project", accentColor: "#abc", shapeGlyph: "T", collaborationMode: "guild_swarm",
-    agentWakes: true, agentTurnsPerMinute: 10, noWorktrees: false,
+    agentWakes: true, agentTurnsPerMinute: 10, useWorktrees: true,
     coordinatorSeatId: null, policyRevision: 2, defaultApprovalMode: "smart", trusted: true,
   };
   const pod = { ...summary, repoPath: "C:/fixture", repoTrustHash: "fixture-review", whiteboardObjectId: null, orphanedAt: null, createdAt: time };

@@ -9,7 +9,7 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
     request.accentColor !== undefined || request.shapeGlyph !== undefined ||
     request.collaborationMode !== undefined ||
     request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined ||
-    request.noWorktrees !== undefined || request.defaultModels !== undefined ||
+    request.useWorktrees !== undefined || request.defaultModels !== undefined ||
     request.coordinatorSeatId !== undefined || hasDesktopProjectChanges(request) ||
     request.defaultAutonomyMode !== undefined || request.wakeDebounceSeconds !== undefined ||
     request.maxConcurrentTurns !== undefined;
@@ -99,8 +99,8 @@ export function assertValidProjectPatch(request: UpdateProjectRequest): void {
   if (request.agentTurnsPerMinute !== undefined && !isAgentTurnRate(request.agentTurnsPerMinute)) {
     throw new DaemonClientError("INVALID_INPUT", "agentTurnsPerMinute must be null or an integer from 1 to 120");
   }
-  if (request.noWorktrees !== undefined && typeof request.noWorktrees !== "boolean") {
-    throw new DaemonClientError("INVALID_INPUT", "noWorktrees must be a boolean");
+  if (request.useWorktrees !== undefined && typeof request.useWorktrees !== "boolean") {
+    throw new DaemonClientError("INVALID_INPUT", "useWorktrees must be a boolean");
   }
   if (
     request.coordinatorSeatId !== undefined &&

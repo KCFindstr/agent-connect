@@ -50,7 +50,7 @@ function makeSnapshotWithPod(): CampusSnapshot {
     collaborationMode: "guild_swarm",
     agentWakes: true,
     agentTurnsPerMinute: 10,
-    noWorktrees: false,
+    useWorktrees: true,
     defaultModels: {},
     trusted: false,
     defaultApprovalMode: null,

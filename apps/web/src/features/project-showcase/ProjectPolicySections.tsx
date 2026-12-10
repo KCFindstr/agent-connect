@@ -163,7 +163,7 @@ export function ProjectWorktreePolicySection({ pod }: { pod: ProjectPod }): Reac
   const [branchPrefix, setBranchPrefix] = useState(pod.worktreeBranchPrefix ?? "");
   const [autoCleanup, setAutoCleanup] = useState(pod.autoCleanupWorktreesOnRetire ?? false);
   const { busy, save } = useProjectPatchSave();
-  if (!desktop || !worktrees || pod.repoPath === null || pod.noWorktrees === true) return null;
+  if (!desktop || !worktrees || pod.repoPath === null || !pod.useWorktrees) return null;
 
   const nextBase = baseBranch.trim() || null;
   const nextPrefix = branchPrefix.trim() || null;
