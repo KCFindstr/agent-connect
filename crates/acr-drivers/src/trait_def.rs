@@ -142,6 +142,12 @@ pub trait DriverSession: Send + Sync {
         false
     }
 
+    /// True if launch requested a native session fork (`fork_session == true`) but the CLI
+    /// did not support or rejected the fork and fell back to starting a fresh session.
+    fn fork_fell_back(&self) -> bool {
+        false
+    }
+
     /// Sends a request ONLY if `expected_fence` matches this session's immutable fence.
     async fn send_fenced(
         &self,

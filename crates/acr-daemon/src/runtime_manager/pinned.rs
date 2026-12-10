@@ -31,6 +31,7 @@ pub(super) enum PinnedCommand {
 
 pub(super) struct PinnedSessionHandle {
     pub cmd_tx: mpsc::Sender<PinnedCommand>,
+    pub cwd: String,
 }
 
 impl RuntimeManager {
@@ -92,10 +93,12 @@ impl RuntimeManager {
             }
             runtime.background_tasks.clone()
         };
-        let _ = self.events_tx.send(DaemonEvent::SeatBackgroundTasksUpdated {
-            seat_id: seat_id.to_owned(),
-            tasks,
-        });
+        let _ = self
+            .events_tx
+            .send(DaemonEvent::SeatBackgroundTasksUpdated {
+                seat_id: seat_id.to_owned(),
+                tasks,
+            });
     }
 
     pub(super) async fn apply_background_task_updated(
@@ -129,10 +132,12 @@ impl RuntimeManager {
             existing.updated_at = emitted_at;
             runtime.background_tasks.clone()
         };
-        let _ = self.events_tx.send(DaemonEvent::SeatBackgroundTasksUpdated {
-            seat_id: seat_id.to_owned(),
-            tasks,
-        });
+        let _ = self
+            .events_tx
+            .send(DaemonEvent::SeatBackgroundTasksUpdated {
+                seat_id: seat_id.to_owned(),
+                tasks,
+            });
     }
 
     pub(super) async fn apply_background_task_ended(
@@ -161,17 +166,23 @@ impl RuntimeManager {
             }
             existing.updated_at = emitted_at;
             // Remove ended items once no active tasks remain or keep briefly while others run.
-            if !runtime.background_tasks.iter().any(|t| t.status.is_active()) {
+            if !runtime
+                .background_tasks
+                .iter()
+                .any(|t| t.status.is_active())
+            {
                 runtime.background_tasks.clear();
             } else {
                 runtime.background_tasks.retain(|t| t.status.is_active());
             }
             runtime.background_tasks.clone()
         };
-        let _ = self.events_tx.send(DaemonEvent::SeatBackgroundTasksUpdated {
-            seat_id: seat_id.to_owned(),
-            tasks,
-        });
+        let _ = self
+            .events_tx
+            .send(DaemonEvent::SeatBackgroundTasksUpdated {
+                seat_id: seat_id.to_owned(),
+                tasks,
+            });
     }
 
     pub(super) async fn clear_background_tasks(&self, seat_id: &str) {
@@ -184,10 +195,12 @@ impl RuntimeManager {
             })
         };
         if had_any {
-            let _ = self.events_tx.send(DaemonEvent::SeatBackgroundTasksUpdated {
-                seat_id: seat_id.to_owned(),
-                tasks: Vec::new(),
-            });
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::SeatBackgroundTasksUpdated {
+                    seat_id: seat_id.to_owned(),
+                    tasks: Vec::new(),
+                });
         }
     }
 
@@ -199,9 +212,30 @@ impl RuntimeManager {
             .is_some_and(|r| r.background_tasks.iter().any(|t| t.status.is_active()))
     }
 
+    /// Returns true if any parked pinned session (background task, timer, or autonomous wake)
+    /// is currently alive in `folder`.
+    pub(super) async fn has_pinned_session_in_folder(&self, folder: &std::path::Path) -> bool {
+        let canonical_target =
+            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let cwds: Vec<String> = self
+            .pinned_sessions
+            .lock()
+            .await
+            .values()
+            .map(|h| h.cwd.clone())
+            .collect();
+        cwds.into_iter().any(|cwd| {
+            let candidate = std::fs::canonicalize(&cwd).unwrap_or_else(|_| PathBuf::from(&cwd));
+            candidate == canonical_target
+        })
+    }
+
     /// Takes ownership of a parked pinned session for `seat_id` so the next turn reuses the live
     /// CLI process (preserving in-process timers, schedules, and background commands).
-    pub(super) async fn take_pinned_session(&self, seat_id: &str) -> Option<PinnedSessionResources> {
+    pub(super) async fn take_pinned_session(
+        &self,
+        seat_id: &str,
+    ) -> Option<PinnedSessionResources> {
         let handle = self.pinned_sessions.lock().await.remove(seat_id)?;
         let (tx, rx) = oneshot::channel();
         if handle.cmd_tx.send(PinnedCommand::Take(tx)).await.is_err() {
@@ -210,15 +244,22 @@ impl RuntimeManager {
         rx.await.ok().flatten()
     }
 
+    /// Stops any existing parked pinned handle without clearing the seat's background task list.
+    async fn stop_pinned_handle_only(&self, seat_id: &str) -> bool {
+        let handle = self.pinned_sessions.lock().await.remove(seat_id);
+        let Some(handle) = handle else {
+            return false;
+        };
+        let (tx, rx) = oneshot::channel();
+        if handle.cmd_tx.send(PinnedCommand::Stop(tx)).await.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+        }
+        true
+    }
+
     /// Stops and reaps any parked pinned session for `seat_id` and clears its background tasks.
     pub async fn stop_pinned_session(&self, seat_id: &str) {
-        let handle = self.pinned_sessions.lock().await.remove(seat_id);
-        if let Some(handle) = handle {
-            let (tx, rx) = oneshot::channel();
-            if handle.cmd_tx.send(PinnedCommand::Stop(tx)).await.is_ok() {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
-            }
-        }
+        self.stop_pinned_handle_only(seat_id).await;
         self.clear_background_tasks(seat_id).await;
     }
 
@@ -315,16 +356,41 @@ impl RuntimeManager {
         shutdown_rx: broadcast::Receiver<()>,
     ) {
         let seat_id = res.seat.seat_id.clone();
-        // Ensure no stale pinned session exists for the same seat.
-        self.stop_pinned_session(&seat_id).await;
-        let (cmd_tx, cmd_rx) = mpsc::channel(4);
-        self.pinned_sessions
-            .lock()
+        // Only tear down an already-parked stale handle; preserve newly active background tasks
+        // belonging to the session being parked right now.
+        let preserved_tasks = self
+            .seats
+            .read()
             .await
-            .insert(seat_id.clone(), PinnedSessionHandle { cmd_tx });
+            .get(&seat_id)
+            .map(|r| r.background_tasks.clone())
+            .unwrap_or_default();
+        if self.stop_pinned_handle_only(&seat_id).await && !preserved_tasks.is_empty() {
+            let mut snapshots = self.seats.write().await;
+            if let Some(runtime) = snapshots.get_mut(&seat_id) {
+                runtime.background_tasks = preserved_tasks.clone();
+            }
+            drop(snapshots);
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::SeatBackgroundTasksUpdated {
+                    seat_id: seat_id.clone(),
+                    tasks: preserved_tasks,
+                });
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let my_cmd_tx = cmd_tx.clone();
+        self.pinned_sessions.lock().await.insert(
+            seat_id.clone(),
+            PinnedSessionHandle {
+                cmd_tx,
+                cwd: res.cwd.clone(),
+            },
+        );
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            mgr.run_pinned_session_loop(res, cmd_rx, shutdown_rx).await;
+            mgr.run_pinned_session_loop(res, cmd_rx, my_cmd_tx, shutdown_rx)
+                .await;
         });
     }
 
@@ -332,6 +398,7 @@ impl RuntimeManager {
         self: Arc<Self>,
         mut res: PinnedSessionResources,
         mut cmd_rx: mpsc::Receiver<PinnedCommand>,
+        my_cmd_tx: mpsc::Sender<PinnedCommand>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) {
         let seat_id = res.seat.seat_id.clone();
@@ -384,6 +451,7 @@ impl RuntimeManager {
         let mut deltas_open = true;
         let mut snapshots_open = true;
         let mut stop_reply: Option<oneshot::Sender<()>> = None;
+        let mut take_fail_reply: Option<oneshot::Sender<Option<PinnedSessionResources>>> = None;
 
         loop {
             let sleep_fut = async {
@@ -397,14 +465,137 @@ impl RuntimeManager {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(PinnedCommand::Take(reply)) => {
-                            if let Some((wake_id, chat)) = wake_chat.take() {
-                                chat.finish(
-                                    acr_core::sqlite::chat::ChatTurnStatus::Completed,
-                                    Some(&wake_id),
-                                ).await;
+                            // If a self-started autonomous wake turn is currently mid-flight,
+                            // interrupt it and wait briefly for `TurnTerminal` before handing
+                            // over the live CLI session so the next prompt never collides with
+                            // an active turn.
+                            let mut handoff_ok = true;
+                            if wake_chat.is_some() {
+                                let active_wake_turn = live_turn_id.read().await.clone();
+                                let _ = res
+                                    .session
+                                    .send_fenced(
+                                        &res.fence,
+                                        DriverRequest::InterruptTurn {
+                                            correlation_id: Some(format!(
+                                                "pinned-takeover-{}",
+                                                Uuid::new_v4().simple()
+                                            )),
+                                            turn_id: active_wake_turn,
+                                            target_thread: ThreadScope::Lead,
+                                            child_thread_lineage: Vec::new(),
+                                        },
+                                    )
+                                    .await;
+                                let settle_deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(3);
+                                handoff_ok = false;
+                                loop {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep_until(settle_deadline) => break,
+                                        _ = wait_for_channel_fault(&mut res.channels.fault) => break,
+                                        delta = res.channels.deltas.recv(), if deltas_open => {
+                                            match delta {
+                                                Some(ev) => self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await,
+                                                None => deltas_open = false,
+                                            }
+                                        }
+                                        snap = res.channels.snapshots.recv(), if snapshots_open => {
+                                            match snap {
+                                                Some(ev) => self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await,
+                                                None => snapshots_open = false,
+                                            }
+                                        }
+                                        control = res.channels.control.recv() => {
+                                            let Some(envelope) = control else { break };
+                                            if envelope.fence.daemon_epoch != res.fence.daemon_epoch
+                                                || envelope.fence.seat_id != res.fence.seat_id
+                                                || envelope.fence.connection_id != res.fence.connection_id
+                                                || envelope.fence.conn_gen != res.fence.conn_gen
+                                            {
+                                                continue;
+                                            }
+                                            match envelope.event {
+                                                DriverEvent::BackgroundTaskStarted {
+                                                    task_id,
+                                                    task_kind,
+                                                    title,
+                                                    detail,
+                                                    schedule,
+                                                } => {
+                                                    self.apply_background_task_started(
+                                                        &seat_id,
+                                                        task_id,
+                                                        task_kind,
+                                                        title,
+                                                        detail,
+                                                        schedule,
+                                                        envelope.emitted_at,
+                                                    )
+                                                    .await;
+                                                }
+                                                DriverEvent::BackgroundTaskUpdated {
+                                                    task_id,
+                                                    title,
+                                                    detail,
+                                                    status,
+                                                } => {
+                                                    self.apply_background_task_updated(
+                                                        &seat_id,
+                                                        &task_id,
+                                                        title,
+                                                        detail,
+                                                        status,
+                                                        envelope.emitted_at,
+                                                    )
+                                                    .await;
+                                                }
+                                                DriverEvent::BackgroundTaskEnded {
+                                                    task_id,
+                                                    status,
+                                                    detail,
+                                                } => {
+                                                    self.apply_background_task_ended(
+                                                        &seat_id,
+                                                        &task_id,
+                                                        status,
+                                                        detail,
+                                                        envelope.emitted_at,
+                                                    )
+                                                    .await;
+                                                }
+                                                DriverEvent::TurnTerminal { turn_id, outcome } => {
+                                                    if let Some((wake_id, mut chat)) = wake_chat.take() {
+                                                        chat.settle_turn(&envelope.thread_scope, envelope.origin, &turn_id, &outcome);
+                                                        chat.finish(
+                                                            match outcome {
+                                                                TurnOutcome::Completed => acr_core::sqlite::chat::ChatTurnStatus::Completed,
+                                                                TurnOutcome::Interrupted | TurnOutcome::Cancelled => acr_core::sqlite::chat::ChatTurnStatus::Interrupted,
+                                                                TurnOutcome::Failed { .. } => acr_core::sqlite::chat::ChatTurnStatus::Failed,
+                                                            },
+                                                            Some(&wake_id),
+                                                        ).await;
+                                                    }
+                                                    *live_turn_id.write().await = None;
+                                                    handoff_ok = true;
+                                                    break;
+                                                }
+                                                DriverEvent::TransportFaulted { .. } => break,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            let _ = reply.send(Some(res));
-                            return;
+                            if handoff_ok {
+                                let _ = reply.send(Some(res));
+                                return;
+                            }
+                            // Wake turn did not settle cleanly: finish full teardown BEFORE
+                            // replying `None` so dispatch never spawns a replacement session while
+                            // this CLI process is still alive.
+                            take_fail_reply = Some(reply);
+                            break;
                         }
                         Some(PinnedCommand::Stop(done)) => {
                             stop_reply = Some(done);
@@ -420,7 +611,7 @@ impl RuntimeManager {
                 delta = res.channels.deltas.recv(), if deltas_open => {
                     match delta {
                         Some(ev) => {
-                            self.ingest_pinned_wake_chat(&res, &mut wake_chat, ev).await;
+                            self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await;
                         }
                         None => deltas_open = false,
                     }
@@ -428,7 +619,7 @@ impl RuntimeManager {
                 snap = res.channels.snapshots.recv(), if snapshots_open => {
                     match snap {
                         Some(ev) => {
-                            self.ingest_pinned_wake_chat(&res, &mut wake_chat, ev).await;
+                            self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await;
                         }
                         None => snapshots_open = false,
                     }
@@ -586,7 +777,7 @@ impl RuntimeManager {
                                 event: other,
                             };
                             if matches!(rebuilt.origin, EventOrigin::AutonomousWake) {
-                                self.ingest_pinned_wake_chat(&res, &mut wake_chat, rebuilt).await;
+                                self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, rebuilt).await;
                             }
                         }
                     }
@@ -601,9 +792,20 @@ impl RuntimeManager {
             )
             .await;
         }
-        // Remove ourselves from `pinned_sessions` if still registered.
-        self.pinned_sessions.lock().await.remove(&seat_id);
+        // Remove ourselves from `pinned_sessions` only if still the registered handle.
+        {
+            let mut map = self.pinned_sessions.lock().await;
+            if map
+                .get(&seat_id)
+                .is_some_and(|h| h.cmd_tx.same_channel(&my_cmd_tx))
+            {
+                map.remove(&seat_id);
+            }
+        }
         self.teardown_pinned_resources(res).await;
+        if let Some(reply) = take_fail_reply {
+            let _ = reply.send(None);
+        }
         if let Some(done) = stop_reply {
             let _ = done.send(());
         }
@@ -613,6 +815,7 @@ impl RuntimeManager {
         &self,
         res: &PinnedSessionResources,
         wake_chat: &mut Option<(String, ChatCapture)>,
+        live_turn_id: &Arc<RwLock<Option<String>>>,
         envelope: FencedDriverEvent,
     ) {
         if envelope.origin != EventOrigin::AutonomousWake {
@@ -632,6 +835,7 @@ impl RuntimeManager {
             _ => return,
         };
         if wake_chat.is_none() {
+            *live_turn_id.write().await = Some(turn_id.clone());
             let chat = ChatCapture::new_wake(
                 self.store.clone(),
                 self.events_tx.clone(),

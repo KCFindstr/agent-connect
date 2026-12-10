@@ -1051,6 +1051,7 @@ impl CodexDriver {
             let (approval_policy, sandbox, reviewer) = map_approval_mode(effective_mode);
             let mut should_start_fresh = request.resume_binding.is_none();
             let mut forked_resp = None;
+            let mut fork_fell_back = false;
             if let Some(resume) = &request.resume_binding {
                 if resume.fork_session {
                     let fid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
@@ -1061,8 +1062,16 @@ impl CodexDriver {
                         &CodexOutboundRequest {
                             id: fid,
                             method: "thread/fork",
-                            params: Some(ThreadIdOnlyParams {
+                            params: Some(ThreadResumeParams {
                                 thread_id: resume.harness_session_id.clone(),
+                                cwd: Some(request.canonical_cwd.clone()),
+                                model: (!request.model_slug.is_empty())
+                                    .then(|| request.model_slug.clone()),
+                                approval_policy: Some(approval_policy.clone()),
+                                approvals_reviewer: reviewer.map(String::from),
+                                sandbox: Some(sandbox.to_string()),
+                                developer_instructions: world_instructions.clone(),
+                                config: thread_config.clone(),
                             }),
                         },
                         RPC_TIMEOUT,
@@ -1078,6 +1087,7 @@ impl CodexDriver {
                                 source_thread = %resume.harness_session_id,
                                 "codex thread/fork unsupported or unavailable; falling back to thread/start"
                             );
+                            fork_fell_back = true;
                             should_start_fresh = true;
                         }
                         Err(err) => return Err(err),
@@ -1230,6 +1240,7 @@ impl CodexDriver {
                 smart,
                 effective_mode,
                 downgraded,
+                fork_fell_back,
             ))
         }
         .await;
@@ -1241,6 +1252,7 @@ impl CodexDriver {
             smart_approval,
             effective_mode,
             codex_sandbox_downgraded,
+            fork_fell_back,
         ) = match bootstrap_res {
             Ok(result) => result,
             Err(err) => {
@@ -1386,6 +1398,7 @@ impl CodexDriver {
         let session = CodexSession {
             fence: bound_fence,
             root_thread_id: thread_id,
+            fork_fell_back,
             skills: skills
                 .into_iter()
                 .map(|(entry, path)| (entry.command_id, path))
@@ -1533,12 +1546,15 @@ impl AgentDriver for CodexDriver {
             })
             .await?;
         if let Some(resume) = &request.resume_binding {
-            if resume.canonical_cwd != request.canonical_cwd
-                || resume.trust_profile != request.trust_profile
+            if resume.trust_profile != request.trust_profile
+                || (!resume.fork_session && resume.canonical_cwd != request.canonical_cwd)
             {
                 return Err(DriverError::VerificationFailed(format!(
-                    "resume canonical_cwd mismatch: expected `{}`, got `{}`",
-                    resume.canonical_cwd, request.canonical_cwd
+                    "resume binding mismatch: expected cwd `{}` / {:?}, got `{}` / {:?}",
+                    resume.canonical_cwd,
+                    resume.trust_profile,
+                    request.canonical_cwd,
+                    request.trust_profile
                 )));
             }
         }
@@ -1689,6 +1705,7 @@ struct ProvisionalAckBuffer {
 struct CodexSession {
     fence: SessionFence,
     root_thread_id: String,
+    fork_fell_back: bool,
     skills: std::collections::HashMap<String, String>,
     canonical_cwd: String,
     model_slug: Arc<Mutex<String>>,
@@ -1817,6 +1834,10 @@ impl CodexSession {
 
 #[async_trait]
 impl DriverSession for CodexSession {
+    fn fork_fell_back(&self) -> bool {
+        self.fork_fell_back
+    }
+
     async fn reported_model(&self) -> Option<String> {
         let state = self.normalizer.lock().await;
         let turn = state
@@ -4546,7 +4567,9 @@ mod fork_bootstrap_tests {
     use crate::protocol::ResumeBinding;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    async fn run_codex_fork_bootstrap(fail_fork: bool) -> (SessionFence, Vec<String>, Option<String>) {
+    async fn run_codex_fork_bootstrap(
+        fail_fork: bool,
+    ) -> (SessionFence, Vec<String>, Option<String>, bool) {
         let (client_out, server_in) = tokio::io::duplex(65536);
         let (server_out, client_in) = tokio::io::duplex(65536);
         let server = tokio::spawn(async move {
@@ -4565,7 +4588,24 @@ mod fork_bootstrap_tests {
                 let reply = match method {
                     "initialize" => json!({"id": id, "result": {"userAgent": "codex/test"}}),
                     "thread/fork" => {
-                        assert_eq!(frame.pointer("/params/threadId").and_then(Value::as_str), Some("source-thread-1"));
+                        assert_eq!(
+                            frame.pointer("/params/threadId").and_then(Value::as_str),
+                            Some("source-thread-1")
+                        );
+                        assert_eq!(
+                            frame.pointer("/params/cwd").and_then(Value::as_str),
+                            Some("/tmp/codex-fork-worktree")
+                        );
+                        assert_eq!(
+                            frame
+                                .pointer("/params/approvalPolicy")
+                                .and_then(Value::as_str),
+                            Some("untrusted")
+                        );
+                        assert_eq!(
+                            frame.pointer("/params/sandbox").and_then(Value::as_str),
+                            Some("workspace-write")
+                        );
                         if fail_fork {
                             json!({"id": id, "error": {"code": -32601, "message": "Method not found"}})
                         } else {
@@ -4593,7 +4633,7 @@ mod fork_bootstrap_tests {
             harness: HarnessKind::Codex,
             daemon_epoch: 1,
             conn_gen: 1,
-            canonical_cwd: "/tmp/codex-fork".into(),
+            canonical_cwd: "/tmp/codex-fork-worktree".into(),
             model_slug: String::new(),
             effort: None,
             approval_mode: ApprovalMode::Manual,
@@ -4617,6 +4657,7 @@ mod fork_bootstrap_tests {
             .await
             .expect("spawn codex fork duplex");
         let fence = session.fence().clone();
+        let fell_back = session.fork_fell_back();
         let mut bound_sid = None;
         while let Ok(Some(ev)) =
             tokio::time::timeout(Duration::from_millis(200), channels.control.recv()).await
@@ -4631,24 +4672,26 @@ mod fork_bootstrap_tests {
         }
         drop(session);
         let seen = server.await.unwrap();
-        (fence, seen, bound_sid)
+        (fence, seen, bound_sid, fell_back)
     }
 
     #[tokio::test]
     async fn fork_session_calls_thread_fork_and_binds_new_thread_id() {
-        let (fence, seen, bound_sid) = run_codex_fork_bootstrap(false).await;
+        let (fence, seen, bound_sid, fell_back) = run_codex_fork_bootstrap(false).await;
         assert!(seen.iter().any(|m| m == "thread/fork"));
         assert!(!seen.iter().any(|m| m == "thread/resume"));
         assert_eq!(fence.harness_session_id.as_deref(), Some("forked-thread-2"));
         assert_eq!(bound_sid.as_deref(), Some("forked-thread-2"));
+        assert!(!fell_back);
     }
 
     #[tokio::test]
     async fn fork_session_falls_back_to_thread_start_when_unsupported() {
-        let (fence, seen, bound_sid) = run_codex_fork_bootstrap(true).await;
+        let (fence, seen, bound_sid, fell_back) = run_codex_fork_bootstrap(true).await;
         assert!(seen.iter().any(|m| m == "thread/fork"));
         assert!(seen.iter().any(|m| m == "thread/start"));
         assert_eq!(fence.harness_session_id.as_deref(), Some("fresh-thread-3"));
         assert_eq!(bound_sid.as_deref(), Some("fresh-thread-3"));
+        assert!(fell_back);
     }
 }

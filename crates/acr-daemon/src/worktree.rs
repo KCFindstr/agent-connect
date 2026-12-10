@@ -217,14 +217,6 @@ impl WorktreeManager {
         base_branch: Option<&str>,
         branch_prefix: Option<&str>,
     ) -> CoreResult<ManagedWorktree> {
-        let _guard = self.lock_repo(&repo.path).await;
-        if !has_expected_common_dir(&repo.path, &repo.common_dir).await {
-            return Err(failed("use the original repository Git directory"));
-        }
-        let short = short_seat_id(seat_id);
-        let branch = self
-            .free_branch(repo, &short, branch_prefix.unwrap_or("acr/"))
-            .await?;
         let head_oid = match base_branch {
             Some(branch) => {
                 let reference = if branch.starts_with("refs/heads/") {
@@ -238,6 +230,51 @@ impl WorktreeManager {
             }
             None => repo.head_oid.clone(),
         };
+        self.create_at(repo, project_id, seat_id, head_oid, branch_prefix)
+            .await
+    }
+
+    /// Creates a worktree for a forked seat holding the source folder's current files: the
+    /// source's commit, plus its uncommitted edits and new (not ignored) files left uncommitted.
+    /// The source folder is read through a temporary index, so nothing in it changes.
+    pub(crate) async fn create_fork(
+        &self,
+        repo: &SplitRepo,
+        project_id: &str,
+        seat_id: &str,
+        source_dir: &Path,
+        branch_prefix: Option<&str>,
+    ) -> CoreResult<ManagedWorktree> {
+        let (head_oid, tree) = snapshot_tree(source_dir).await?;
+        let worktree = self
+            .create_at(repo, project_id, seat_id, head_oid.clone(), branch_prefix)
+            .await?;
+        let target = PathBuf::from(&worktree.worktree_path);
+        if let Err(err) = overlay_tree(&target, &tree).await {
+            // Nothing has used the new folder or branch yet, so nothing can be lost.
+            let _guard = self.lock_repo(&repo.path).await;
+            discard_new_worktree(&repo.path, &target, &worktree.branch_ref, &head_oid).await;
+            return Err(err);
+        }
+        Ok(worktree)
+    }
+
+    async fn create_at(
+        &self,
+        repo: &SplitRepo,
+        project_id: &str,
+        seat_id: &str,
+        head_oid: String,
+        branch_prefix: Option<&str>,
+    ) -> CoreResult<ManagedWorktree> {
+        let _guard = self.lock_repo(&repo.path).await;
+        if !has_expected_common_dir(&repo.path, &repo.common_dir).await {
+            return Err(failed("use the original repository Git directory"));
+        }
+        let short = short_seat_id(seat_id);
+        let branch = self
+            .free_branch(repo, &short, branch_prefix.unwrap_or("acr/"))
+            .await?;
         let worktree_id = format!("wt-{}", uuid::Uuid::new_v4().simple());
         let hash = Self::repo_hash(&repo.path);
         let name = format!("{short}-{}", &worktree_id[3..11]);
@@ -260,26 +297,7 @@ impl WorktreeManager {
         let branch_ref = format!("refs/heads/{branch}");
         if let Err(err) = added {
             // No agent has used this folder or branch, so nothing can be lost.
-            let _ = git(
-                &repo.path,
-                &[
-                    arg("worktree"),
-                    arg("remove"),
-                    arg("--force"),
-                    path.as_os_str(),
-                ],
-            )
-            .await;
-            let _ = git(
-                &repo.path,
-                &[
-                    arg("update-ref"),
-                    arg("-d"),
-                    arg(&branch_ref),
-                    arg(&head_oid),
-                ],
-            )
-            .await;
+            discard_new_worktree(&repo.path, &path, &branch_ref, &head_oid).await;
             return Err(err);
         }
         Ok(ManagedWorktree {
@@ -430,12 +448,12 @@ impl WorktreeManager {
         }
         if !self.is_intact(worktree) {
             // An empty managed directory without `.git` holds no uncommitted files and can be cleaned safely.
-            let is_empty_dir = fs::symlink_metadata(path)
-                .is_ok_and(|meta| meta.is_dir() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta))
-                && fs::read_dir(path)
-                    .ok()
-                    .and_then(|mut entries| entries.next().transpose().ok())
-                    .is_some_and(|first| first.is_none());
+            let is_empty_dir = fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_dir() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta)
+            }) && fs::read_dir(path)
+                .ok()
+                .and_then(|mut entries| entries.next().transpose().ok())
+                .is_some_and(|first| first.is_none());
             if is_empty_dir {
                 let unmerged_commits = match &tip {
                     Some(oid) => self.unmerged(repo, oid, &worktree.branch_ref).await,
@@ -676,8 +694,97 @@ async fn config_is_plain(common_dir: &Path) -> bool {
     true
 }
 
+/// Removes a worktree and branch made moments ago that nothing has used yet.
+async fn discard_new_worktree(repo: &Path, path: &Path, branch_ref: &str, head_oid: &str) {
+    let _ = git(
+        repo,
+        &[
+            arg("worktree"),
+            arg("remove"),
+            arg("--force"),
+            path.as_os_str(),
+        ],
+    )
+    .await;
+    let _ = git(
+        repo,
+        &[arg("update-ref"), arg("-d"), arg(branch_ref), arg(head_oid)],
+    )
+    .await;
+}
+
+/// The commit a folder is on and a tree of its current files: tracked edits plus new files that
+/// are not ignored. Built in a temporary index, so the folder's own index and files stay as they are.
+async fn snapshot_tree(dir: &Path) -> CoreResult<(String, String)> {
+    let head = git(
+        dir,
+        &[
+            arg("rev-parse"),
+            arg("--verify"),
+            arg("--quiet"),
+            arg("HEAD^{commit}"),
+        ],
+    )
+    .await?;
+    let head = head.trim().to_owned();
+    if !is_oid(&head) {
+        return Err(failed("read the source folder's commit"));
+    }
+    let scratch = Scratch::new()?;
+    let index = scratch.path().join("fork-index");
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    // Starting from the folder's own index keeps Git's file cache, so large folders stay quick.
+    let own_index = git(
+        dir,
+        &[
+            arg("rev-parse"),
+            arg("--path-format=absolute"),
+            arg("--git-path"),
+            arg("index"),
+        ],
+    )
+    .await?;
+    if fs::copy(own_index.trim(), &index).is_err() {
+        git_env(dir, &[arg("read-tree"), arg("HEAD")], &env).await?;
+    }
+    git_env(dir, &[arg("add"), arg("--all"), arg("--"), arg(".")], &env).await?;
+    let tree = git_env(dir, &[arg("write-tree")], &env).await?;
+    let tree = tree.trim().to_owned();
+    if !is_oid(&tree) {
+        return Err(failed("snapshot the source folder"));
+    }
+    Ok((head, tree))
+}
+
+/// Brings a fresh worktree's files to `tree`, leaving the difference from its commit uncommitted.
+async fn overlay_tree(worktree: &Path, tree: &str) -> CoreResult<()> {
+    let head_tree = git(worktree, &[arg("rev-parse"), arg("HEAD^{tree}")]).await?;
+    if head_tree.trim() == tree {
+        return Ok(());
+    }
+    git(
+        worktree,
+        &[
+            arg("read-tree"),
+            arg("-m"),
+            arg("-u"),
+            arg("HEAD"),
+            arg(tree),
+        ],
+    )
+    .await?;
+    // Unstage again: edits stay edits and new files stay untracked, as in the source folder.
+    git(worktree, &[arg("reset"), arg("--quiet")]).await?;
+    Ok(())
+}
+
 /// Runs Git with the user's own global settings but nothing a repository could start.
 async fn git(dir: &Path, args: &[&OsStr]) -> CoreResult<String> {
+    git_env(dir, args, &[]).await
+}
+
+/// `git`, plus a few Git variables of our own (such as a temporary index).
+async fn git_env(dir: &Path, args: &[&OsStr], env: &[(&str, &OsStr)]) -> CoreResult<String> {
     let exe = git_binary()?;
     let scratch = Scratch::new()?;
     let hooks = scratch.path().join("no-hooks");
@@ -699,6 +806,9 @@ async fn git(dir: &Path, args: &[&OsStr]) -> CoreResult<String> {
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("LC_ALL", "C");
+    for (name, value) in env {
+        command.env(name, value);
+    }
     for setting in [
         "core.fsmonitor=false",
         "core.untrackedCache=false",
@@ -795,11 +905,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fork_worktree_starts_from_the_source_folders_current_files() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        fs::write(repo.join("kept.txt"), "committed").unwrap();
+        fs::write(repo.join("gone.txt"), "committed").unwrap();
+        fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "--quiet", "-m", "files"]);
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+
+        // The source seat works in its own worktree: a commit on its branch plus uncommitted work.
+        let source = manager
+            .create(&split, "project", "seat-a", None, None)
+            .await
+            .unwrap();
+        let source_dir = PathBuf::from(&source.worktree_path);
+        fs::write(source_dir.join("branch.txt"), "committed on the branch").unwrap();
+        test_git(&source_dir, &["add", "branch.txt"]);
+        test_git(&source_dir, &["commit", "--quiet", "-m", "branch work"]);
+        fs::write(source_dir.join("kept.txt"), "edited").unwrap();
+        fs::remove_file(source_dir.join("gone.txt")).unwrap();
+        fs::write(source_dir.join("new.txt"), "untracked").unwrap();
+        fs::write(source_dir.join("staged.txt"), "staged").unwrap();
+        test_git(&source_dir, &["add", "staged.txt"]);
+        fs::write(source_dir.join("ignored.log"), "ignored").unwrap();
+        let source_status = test_git(&source_dir, &["status", "--porcelain"]);
+
+        let fork = manager
+            .create_fork(&split, "project", "seat-b", &source_dir, None)
+            .await
+            .unwrap();
+        let fork_dir = PathBuf::from(&fork.worktree_path);
+        assert_eq!(
+            test_git(&fork_dir, &["rev-parse", "HEAD"]),
+            test_git(&source_dir, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            fork.base_oid,
+            test_git(&source_dir, &["rev-parse", "HEAD"]).trim()
+        );
+        let read = |name: &str| fs::read_to_string(fork_dir.join(name)).unwrap();
+        assert_eq!(read("branch.txt"), "committed on the branch");
+        assert_eq!(read("kept.txt"), "edited");
+        assert_eq!(read("new.txt"), "untracked");
+        assert_eq!(read("staged.txt"), "staged");
+        assert!(!fork_dir.join("gone.txt").exists());
+        assert!(!fork_dir.join("ignored.log").exists());
+        // The fork's changes are left uncommitted and nothing is staged.
+        let fork_status = test_git(&fork_dir, &["status", "--porcelain"]);
+        assert!(fork_status.contains(" M kept.txt"), "{fork_status}");
+        assert!(fork_status.contains(" D gone.txt"), "{fork_status}");
+        assert!(fork_status.contains("?? new.txt"), "{fork_status}");
+        assert!(fork_status.contains("?? staged.txt"), "{fork_status}");
+        // The source folder, its index included, is exactly as it was.
+        assert_eq!(
+            test_git(&source_dir, &["status", "--porcelain"]),
+            source_status
+        );
+    }
+
+    #[tokio::test]
     async fn a_worktree_records_the_configured_base_commit() {
         let temp = Scratch::new().unwrap();
         let repo = test_repo(temp.path());
         test_git(&repo, &["branch", "base"]);
-        test_git(&repo, &["commit", "--allow-empty", "--quiet", "-m", "advance main"]);
+        test_git(
+            &repo,
+            &["commit", "--allow-empty", "--quiet", "-m", "advance main"],
+        );
         let manager =
             WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
         let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
@@ -810,7 +986,10 @@ mod tests {
         let base = test_git(&repo, &["rev-parse", "base"]);
         assert_ne!(split.head_oid, base.trim());
         assert_eq!(worktree.base_oid, base.trim());
-        assert_eq!(test_git(Path::new(&worktree.worktree_path), &["rev-parse", "HEAD"]), base);
+        assert_eq!(
+            test_git(Path::new(&worktree.worktree_path), &["rev-parse", "HEAD"]),
+            base
+        );
     }
 
     #[tokio::test]

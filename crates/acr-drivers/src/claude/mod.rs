@@ -1491,7 +1491,9 @@ impl AgentDriver for ClaudeCodeDriver {
             .await?;
 
         if let Some(resume) = &request.resume_binding {
-            if resume.canonical_cwd != request.canonical_cwd {
+            // `--resume <id> --fork-session` works from another folder and saves the fork under
+            // the new one (verified live on 2.1.340); a plain resume must stay in its folder.
+            if !resume.fork_session && resume.canonical_cwd != request.canonical_cwd {
                 return Err(DriverError::VerificationFailed(format!(
                     "Claude --resume canonical_cwd mismatch: expected `{}`, got `{}`",
                     resume.canonical_cwd, request.canonical_cwd

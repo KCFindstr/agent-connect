@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use acr_core::domain::{
-    ApprovalMode, AutonomyMode, ProjectPod, SeatInstance, SeatLifecycleState,
-};
+use acr_core::domain::{ApprovalMode, AutonomyMode, ProjectPod, SeatInstance, SeatLifecycleState};
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::DaemonEpoch;
 use acr_core::management::{
@@ -182,6 +180,40 @@ impl DaemonHandle {
             .store()
             .copy_seat_chat_history(&source.seat_id, &new_seat.seat_id, &source.project_id)
             .await;
+        // The fork's own worktree starts from the source's current files, so what it remembers
+        // doing is in its folder. If that fails the fork still works, from the latest commit.
+        let project = self.store().get_project(&source.project_id).await?;
+        if let Err(err) = crate::workspaces::prepare_fork_worktree(
+            self.store(),
+            self.worktrees(),
+            &source,
+            &new_seat,
+            &project,
+        )
+        .await
+        {
+            tracing::warn!(seat_id = %new_seat.seat_id, error = %err, "fork worktree could not copy the source's files");
+            let locale = self
+                .store()
+                .load_guild_settings()
+                .await
+                .map(|settings| settings.locale)
+                .unwrap_or_default();
+            let reason = err.to_wire_rejection().message;
+            let text = if locale.starts_with("zh") {
+                format!("无法复制「{}」当前的文件（{reason}），这个 Fork 的 Worktree 改为从最新提交开始。", source.display_name)
+            } else {
+                format!("Could not copy {}'s current files ({reason}), so this fork's worktree starts from the latest commit instead.", source.display_name)
+            };
+            self.runtime()
+                .record_fork_notice(
+                    &new_seat,
+                    &format!("fork-{}", uuid::Uuid::new_v4().simple()),
+                    &locale,
+                    text,
+                )
+                .await;
+        }
         if let Ok(Some((source_session, canonical_cwd, trust_profile))) =
             self.store().load_latest_resume_tuple(&source.seat_id).await
         {
@@ -870,7 +902,10 @@ mod fork_seat_tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(remote_err.to_wire_rejection().code, RejectionCode::Forbidden);
+        assert_eq!(
+            remote_err.to_wire_rejection().code,
+            RejectionCode::Forbidden
+        );
 
         let stale_err = daemon
             .fork_seat(
@@ -901,7 +936,10 @@ mod fork_seat_tests {
             .await
             .unwrap();
         assert_ne!(forked.seat_id, source_seat_id);
-        assert_eq!(forked.display_name, format!("{} (Fork)", source.display_name));
+        assert_eq!(
+            forked.display_name,
+            format!("{} (Fork)", source.display_name)
+        );
         assert_eq!(forked.project_id, source.project_id);
         assert_eq!(forked.harness, source.harness);
 
@@ -958,7 +996,11 @@ mod fork_seat_tests {
             panic!("expected copied user entry");
         }
 
-        daemon.store().clear_pending_seat_fork(&forked.seat_id).await.unwrap();
+        daemon
+            .store()
+            .clear_pending_seat_fork(&forked.seat_id)
+            .await
+            .unwrap();
         assert!(daemon
             .store()
             .load_pending_seat_fork(&forked.seat_id)

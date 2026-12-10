@@ -15,7 +15,8 @@ import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectC
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
-import { draftKey, restoreDraftText } from "../inspector/composer/drafts";
+import { draftKey, readDraft, restoreDraftText } from "../inspector/composer/drafts";
+import { stashDraft } from "../inspector/composer/promptHistory";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
 import { BackgroundTasksBar } from "../inspector/BackgroundTasksBar";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
@@ -104,15 +105,28 @@ export function MobileChatTab(): ReactElement {
   const dispatchTarget = composer?.dispatch ?? null;
   const handleRetryMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!dispatchTarget || !entry.text.trim()) return;
-      void submitPrompt(dispatchTarget, entry.text);
+      if (!dispatchTarget) return;
+      const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
+      const attachmentIds = availableAttachments.map((item) => item.attachmentId);
+      if (!entry.text.trim() && attachmentIds.length === 0) return;
+      void submitPrompt(
+        dispatchTarget,
+        entry.text,
+        attachmentIds.length > 0 ? { attachmentIds } : undefined,
+        availableAttachments,
+      );
     },
     [dispatchTarget, submitPrompt],
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {
       if (!dispatchTarget || !entry.text.trim()) return;
-      restoreDraftText(draftKey("panel", dispatchTarget), entry.text);
+      const key = draftKey("quick", dispatchTarget);
+      const current = readDraft(key).text;
+      if (current.trim().length > 0 && current !== entry.text) {
+        stashDraft(key, current);
+      }
+      restoreDraftText(key, entry.text);
     },
     [dispatchTarget],
   );

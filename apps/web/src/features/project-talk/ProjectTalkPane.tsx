@@ -13,7 +13,8 @@ import { podThreadKey } from "../../services";
 import { useChatThread, usePod, projectCoordinator, useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
-import { draftKey, restoreDraftText } from "../inspector/composer/drafts";
+import { draftKey, readDraft, restoreDraftText } from "../inspector/composer/drafts";
+import { stashDraft } from "../inspector/composer/promptHistory";
 import { ChatTimeline } from "../shared/ChatTimeline";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
 import { CollaborationModeSwitcher } from "./CollaborationModeSwitcher";
@@ -38,15 +39,28 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   }, [loadOlderChatHistory, threadKey]);
   const handleRetryMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!target || !entry.text.trim()) return;
-      void submitPrompt(target, entry.text);
+      if (!target) return;
+      const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
+      const attachmentIds = availableAttachments.map((item) => item.attachmentId);
+      if (!entry.text.trim() && attachmentIds.length === 0) return;
+      void submitPrompt(
+        target,
+        entry.text,
+        attachmentIds.length > 0 ? { attachmentIds } : undefined,
+        availableAttachments,
+      );
     },
     [submitPrompt, target],
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {
       if (!target || !entry.text.trim()) return;
-      restoreDraftText(draftKey("panel", target), entry.text);
+      const key = draftKey("panel", target);
+      const current = readDraft(key).text;
+      if (current.trim().length > 0 && current !== entry.text) {
+        stashDraft(key, current);
+      }
+      restoreDraftText(key, entry.text);
     },
     [target],
   );

@@ -16,7 +16,8 @@ import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { ComposerBar } from "./ComposerBar";
-import { draftKey, restoreDraftText } from "./composer/drafts";
+import { draftKey, readDraft, restoreDraftText } from "./composer/drafts";
+import { stashDraft } from "./composer/promptHistory";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
 import { LiveTaskListBar } from "./LiveTaskListBar";
@@ -58,15 +59,28 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   }, [loadOlderChatHistory, threadKey]);
   const handleRetryMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!target || !entry.text.trim()) return;
-      void submitPrompt(target, entry.text);
+      if (!target) return;
+      const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
+      const attachmentIds = availableAttachments.map((item) => item.attachmentId);
+      if (!entry.text.trim() && attachmentIds.length === 0) return;
+      void submitPrompt(
+        target,
+        entry.text,
+        attachmentIds.length > 0 ? { attachmentIds } : undefined,
+        availableAttachments,
+      );
     },
     [submitPrompt, target],
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {
       if (!target || !entry.text.trim()) return;
-      restoreDraftText(draftKey("panel", target), entry.text);
+      const key = draftKey("panel", target);
+      const current = readDraft(key).text;
+      if (current.trim().length > 0 && current !== entry.text) {
+        stashDraft(key, current);
+      }
+      restoreDraftText(key, entry.text);
     },
     [target],
   );

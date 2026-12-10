@@ -49,7 +49,9 @@ fn summarize_git_error(stderr: &str, stdout: &str, fallback: &str) -> String {
 fn validate_local_dir(input: &Path) -> CoreResult<(PathBuf, PathBuf)> {
     let text = input.to_string_lossy();
     if !input.is_absolute() || (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) {
-        return Err(invalid_input("Repository path must be a local absolute path"));
+        return Err(invalid_input(
+            "Repository path must be a local absolute path",
+        ));
     }
     #[cfg(windows)]
     if !matches!(
@@ -73,7 +75,9 @@ fn validate_local_dir(input: &Path) -> CoreResult<(PathBuf, PathBuf)> {
                 std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
             )
     ) {
-        return Err(invalid_input("Repository path must resolve to a local disk"));
+        return Err(invalid_input(
+            "Repository path must resolve to a local disk",
+        ));
     }
     if !canonical.is_dir() {
         return Err(invalid_input("Repository path is not a directory"));
@@ -108,7 +112,12 @@ async fn exec_git_bytes(
     let mut command = tokio::process::Command::new(&exe);
     command
         .current_dir(normalized_root)
-        .args(["-c", "safe.directory=*", "--no-pager"])
+        .args([
+            "-c",
+            "safe.directory=*",
+            "--no-pager",
+            "--literal-pathspecs",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
@@ -150,8 +159,7 @@ async fn exec_git_with_code(
     args: &[&str],
     timeout: Duration,
 ) -> CoreResult<(Option<i32>, String, String)> {
-    let (code, stdout_bytes, stderr_bytes) =
-        exec_git_bytes(normalized_root, args, timeout).await?;
+    let (code, stdout_bytes, stderr_bytes) = exec_git_bytes(normalized_root, args, timeout).await?;
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     Ok((code, stdout, stderr))
@@ -163,9 +171,12 @@ async fn validate_git_repo_root(repo_root: &Path) -> CoreResult<(PathBuf, PathBu
         tokio::task::spawn_blocking(move || validate_local_dir(&repo_root))
             .await
             .map_err(|_| unavailable("Failed to inspect repository directory"))??;
-    let (code, stdout, stderr) =
-        exec_git_with_code(&normalized, &["rev-parse", "--show-toplevel"], DEFAULT_GIT_TIMEOUT)
-            .await?;
+    let (code, stdout, stderr) = exec_git_with_code(
+        &normalized,
+        &["rev-parse", "--show-toplevel"],
+        DEFAULT_GIT_TIMEOUT,
+    )
+    .await?;
     if code != Some(0) {
         return Err(invalid_input(summarize_git_error(
             &stderr,
@@ -201,17 +212,23 @@ pub(crate) async fn run_repo_git(
 }
 
 async fn has_head(normalized_root: &Path) -> CoreResult<bool> {
-    let (code, _, _) =
-        exec_git_with_code(normalized_root, &["rev-parse", "--verify", "HEAD"], DEFAULT_GIT_TIMEOUT)
-            .await?;
+    let (code, _, _) = exec_git_with_code(
+        normalized_root,
+        &["rev-parse", "--verify", "HEAD"],
+        DEFAULT_GIT_TIMEOUT,
+    )
+    .await?;
     Ok(code == Some(0))
 }
 
 async fn path_exists_in_head(normalized_root: &Path, path: &str) -> CoreResult<bool> {
     let spec = format!("HEAD:{path}");
-    let (code, _, _) =
-        exec_git_with_code(normalized_root, &["cat-file", "-e", &spec], DEFAULT_GIT_TIMEOUT)
-            .await?;
+    let (code, _, _) = exec_git_with_code(
+        normalized_root,
+        &["cat-file", "-e", &spec],
+        DEFAULT_GIT_TIMEOUT,
+    )
+    .await?;
     Ok(code == Some(0))
 }
 
@@ -252,8 +269,8 @@ fn validate_contained_relative_paths(
 }
 
 fn reject_symlinks_recursive(dir: &Path) -> CoreResult<()> {
-    let entries = fs::read_dir(dir)
-        .map_err(|_| invalid_input("Could not read directory for removal"))?;
+    let entries =
+        fs::read_dir(dir).map_err(|_| invalid_input("Could not read directory for removal"))?;
     for entry in entries {
         let entry = entry.map_err(|_| invalid_input("Could not inspect directory entry"))?;
         let path = entry.path();
@@ -315,7 +332,8 @@ fn parse_porcelain_status_map(bytes: &[u8]) -> HashMap<String, StatusEntry> {
     let mut parts = bytes.split(|byte| *byte == 0);
     while let Some(record) = parts.next().filter(|part| part.len() >= 4) {
         let code = [record[0], record[1]];
-        let is_rename_or_copy = code[0] == b'R' || code[0] == b'C' || code[1] == b'R' || code[1] == b'C';
+        let is_rename_or_copy =
+            code[0] == b'R' || code[0] == b'C' || code[1] == b'R' || code[1] == b'C';
         let old_path = if is_rename_or_copy {
             parts
                 .next()
@@ -372,10 +390,11 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
     match action {
         GitAction::StageFiles { paths } => {
             let root = canonical_root.clone();
-            let validated =
-                tokio::task::spawn_blocking(move || validate_contained_relative_paths(&root, &paths))
-                    .await
-                    .map_err(|_| unavailable("Failed to validate paths"))??;
+            let validated = tokio::task::spawn_blocking(move || {
+                validate_contained_relative_paths(&root, &paths)
+            })
+            .await
+            .map_err(|_| unavailable("Failed to validate paths"))??;
             let mut args: Vec<&str> = Vec::with_capacity(validated.len() + 2);
             args.push("add");
             args.push("--");
@@ -400,10 +419,11 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
         }
         GitAction::UnstageFiles { paths } => {
             let root = canonical_root.clone();
-            let validated =
-                tokio::task::spawn_blocking(move || validate_contained_relative_paths(&root, &paths))
-                    .await
-                    .map_err(|_| unavailable("Failed to validate paths"))??;
+            let validated = tokio::task::spawn_blocking(move || {
+                validate_contained_relative_paths(&root, &paths)
+            })
+            .await
+            .map_err(|_| unavailable("Failed to validate paths"))??;
             let head_exists = has_head(&normalized_root).await?;
             let mut args: Vec<&str> = Vec::with_capacity(validated.len() + 4);
             if head_exists {
@@ -472,10 +492,11 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
         }
         GitAction::DiscardFiles { paths } => {
             let root = canonical_root.clone();
-            let validated =
-                tokio::task::spawn_blocking(move || validate_contained_relative_paths(&root, &paths))
-                    .await
-                    .map_err(|_| unavailable("Failed to validate paths"))??;
+            let validated = tokio::task::spawn_blocking(move || {
+                validate_contained_relative_paths(&root, &paths)
+            })
+            .await
+            .map_err(|_| unavailable("Failed to validate paths"))??;
             let (status_code, status_bytes, status_stderr) = exec_git_bytes(
                 &normalized_root,
                 &[
@@ -504,14 +525,23 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                     Some(entry) if entry.code == *b"??" => {
                         let root = canonical_root.clone();
                         let rel = path.clone();
-                        tokio::task::spawn_blocking(move || safe_delete_contained_path(&root, &rel))
-                            .await
-                            .map_err(|_| unavailable("Failed to delete untracked path"))??;
+                        tokio::task::spawn_blocking(move || {
+                            safe_delete_contained_path(&root, &rel)
+                        })
+                        .await
+                        .map_err(|_| unavailable("Failed to delete untracked path"))??;
                     }
                     Some(entry) if !head_exists || entry.code[0] == b'A' => {
                         let (code, stdout, stderr) = exec_git_with_code(
                             &normalized_root,
-                            &["rm", "--cached", "-f", "--ignore-unmatch", "--", path.as_str()],
+                            &[
+                                "rm",
+                                "--cached",
+                                "-f",
+                                "--ignore-unmatch",
+                                "--",
+                                path.as_str(),
+                            ],
                             DEFAULT_GIT_TIMEOUT,
                         )
                         .await?;
@@ -556,7 +586,14 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                         let old_path = entry.old_path.as_deref().unwrap_or("");
                         let (code, stdout, stderr) = exec_git_with_code(
                             &normalized_root,
-                            &["rm", "--cached", "-f", "--ignore-unmatch", "--", path.as_str()],
+                            &[
+                                "rm",
+                                "--cached",
+                                "-f",
+                                "--ignore-unmatch",
+                                "--",
+                                path.as_str(),
+                            ],
                             DEFAULT_GIT_TIMEOUT,
                         )
                         .await?;
@@ -583,7 +620,8 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                             }
                         }
                         if path != old_path
-                            && (!head_exists || !path_exists_in_head(&normalized_root, path).await?)
+                            && (!head_exists
+                                || !path_exists_in_head(&normalized_root, path).await?)
                         {
                             let root = canonical_root.clone();
                             let rel = path.clone();
@@ -774,8 +812,8 @@ mod tests {
         let scratch = Scratch::new().unwrap();
         let repo = scratch.path().join("repo");
         fs::create_dir(&repo).unwrap();
-        let normalized = normalize_windows_verbatim_prefix(&fs::canonicalize(&repo).unwrap())
-            .unwrap();
+        let normalized =
+            normalize_windows_verbatim_prefix(&fs::canonicalize(&repo).unwrap()).unwrap();
         let (code, _, stderr) = exec_git_with_code(
             &normalized,
             &["init", "--initial-branch=main"],
@@ -888,7 +926,10 @@ mod tests {
         .await
         .unwrap();
         assert!(commit_res.ok);
-        assert!(commit_res.commit_sha.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(commit_res
+            .commit_sha
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()));
         assert_eq!(commit_res.branch.as_deref(), Some("main"));
 
         // Modify both, stage one, unstage with HEAD present, stage again, commit
@@ -1006,12 +1047,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
 
-        let err_empty = run_git_action(
-            repo.clone(),
-            GitAction::DiscardFiles { paths: vec![] },
-        )
-        .await
-        .unwrap_err();
+        let err_empty = run_git_action(repo.clone(), GitAction::DiscardFiles { paths: vec![] })
+            .await
+            .unwrap_err();
         assert_eq!(
             err_empty.to_wire_rejection().code,
             RejectionCode::InvalidInput
@@ -1030,7 +1068,10 @@ mod tests {
         .await
         .unwrap();
         assert!(res.ok);
-        assert_eq!(fs::read_to_string(repo.join("tracked.txt")).unwrap(), "original\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "original\n"
+        );
         assert!(!repo.join("untracked.txt").exists());
         assert!(!repo.join("staged_new.txt").exists());
 
@@ -1153,5 +1194,45 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn literal_pathspecs_prevent_wildcard_glob_matching_other_files() {
+        let (_scratch, repo) = init_temp_repo().await;
+        fs::write(repo.join("a.txt"), "orig-a\n").unwrap();
+        fs::write(repo.join("[ab].txt"), "orig-glob\n").unwrap();
+        run_git_action(repo.clone(), GitAction::StageAll)
+            .await
+            .unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::Commit {
+                message: "add literal files".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        fs::write(repo.join("a.txt"), "edited-a\n").unwrap();
+        fs::write(repo.join("[ab].txt"), "edited-glob\n").unwrap();
+
+        run_git_action(
+            repo.clone(),
+            GitAction::DiscardFiles {
+                paths: vec!["[ab].txt".into()],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repo.join("[ab].txt")).unwrap(),
+            "orig-glob\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "edited-a\n",
+            "discarding [ab].txt must not glob-match and revert a.txt"
+        );
     }
 }

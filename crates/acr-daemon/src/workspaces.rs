@@ -132,6 +132,55 @@ pub(crate) async fn choose_workspace(
     Ok(WorkspaceChoice::Ready(Workspace::worktree(worktree)))
 }
 
+/// Gives a forked seat its own worktree holding the source seat's current files (its commit plus
+/// uncommitted and new files), so the fork's memory of the conversation matches its folder.
+/// Returns `false` when the project shares one folder, which already holds those files.
+pub(crate) async fn prepare_fork_worktree(
+    store: &SqliteStore,
+    worktrees: &WorktreeManager,
+    source: &SeatInstance,
+    fork: &SeatInstance,
+    project: &ProjectPod,
+) -> CoreResult<bool> {
+    let Some(repo) = project.repo_path.clone() else {
+        return Ok(false);
+    };
+    if project.no_worktrees {
+        return Ok(false);
+    }
+    // Only folders this app knows: the source's own managed worktree, or the project folder.
+    let source_dir = match store.lookup_seat_workspace(&source.seat_id).await? {
+        SeatWorkspaceLookup::ActiveWorktree(path) => store
+            .seat_managed_worktree(&source.seat_id, &path)
+            .await?
+            .filter(|worktree| worktree.repo_path == repo && worktrees.is_intact(worktree))
+            .map_or_else(|| repo.clone(), |worktree| worktree.worktree_path),
+        _ => repo.clone(),
+    };
+    check_shared_folder(&repo).await?;
+    let Some(split) = worktrees.split_repo(&repo).await else {
+        return Ok(false);
+    };
+    let _project_guard = worktrees.lock_project(&project.id).await;
+    if store.count_project_worktrees(&project.id).await? >= MAX_PROJECT_WORKTREES {
+        return Err(CoreError::rejected(
+            RejectionCode::WorktreeLimit,
+            "this project already has the most worktrees it can have",
+        ));
+    }
+    let worktree = worktrees
+        .create_fork(
+            &split,
+            &project.id,
+            &fork.seat_id,
+            Path::new(&source_dir),
+            project.worktree_branch_prefix.as_deref(),
+        )
+        .await?;
+    store.record_managed_worktree(&worktree).await?;
+    Ok(true)
+}
+
 async fn shared_folder(
     store: &SqliteStore,
     seat: &SeatInstance,
@@ -357,9 +406,12 @@ impl DaemonHandle {
                         result.skipped_dirty_count += 1;
                         return Ok(false);
                     }
-                    _ => return Err(CoreError::rejected(
-                        RejectionCode::Conflict, "the worktree contents could not be verified",
-                    )),
+                    _ => {
+                        return Err(CoreError::rejected(
+                            RejectionCode::Conflict,
+                            "the worktree contents could not be verified",
+                        ))
+                    }
                 }
                 self.take_worktree_away(&worktree, &contents, false).await?;
                 self.store().forget_managed_worktree(&worktree).await?;

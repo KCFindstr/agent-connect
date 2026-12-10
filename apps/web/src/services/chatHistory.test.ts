@@ -88,6 +88,17 @@ export function runChatHistoryTests(): number {
   const history = projection.project({ daemonEpoch: 2, threads: [{ threadKey, entries: [user, assistant], nextCursor: null }] });
   check(history[threadKey]?.length === 1, "optimistic prompt repeated in history");
 
+  const forkNotice: ChatWireEntry = {
+    ...assistant,
+    id: "fork-handoff-op-1",
+    seq: 3,
+    authorLabel: "Guildhouse",
+    text: "Started a fresh session.",
+    truncated: false,
+  };
+  const forkUi = chatEntryForUi(forkNotice);
+  check(forkUi.kind === "message" && forkUi.author === "system", "fork handoff notice projects as system author");
+
   const attachment: PromptAttachment = {
     attachmentId: "attachment-1", name: "notes.txt", mime: "text/plain", kind: "text",
     sizeBytes: 4, width: null, height: null, available: true, createdAt: time,

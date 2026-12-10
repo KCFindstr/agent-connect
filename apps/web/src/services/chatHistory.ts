@@ -85,6 +85,16 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
         delivery: entry.delivery ?? (turnStatus === "failed" ? "failed" : turnStatus === "indeterminate" ? "unknown" : "delivered"),
       };
     case "assistant":
+      if (id.startsWith("fork-handoff-")) {
+        return {
+          ...base,
+          kind: "message",
+          author: "system",
+          authorLabel: entry.authorLabel,
+          seatId: null,
+          text: entry.text,
+        };
+      }
       return {
         ...base, kind: "message", author: "agent", authorLabel: entry.authorLabel, seatId,
         text: truncated ? entry.text + "\n\n[Response truncated]" : entry.text,

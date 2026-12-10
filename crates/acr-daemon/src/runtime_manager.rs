@@ -28,8 +28,8 @@ use acr_core::sqlite::operations::PersistedDispatchIntent;
 use acr_core::sqlite::{OsReapMechanism, SqliteStore, VerifiedProcessTreeDeath};
 use acr_core::store::HealthProblem;
 use acr_drivers::protocol::{
-    DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin, FencedDriverEvent, ResumeBinding,
-    SubagentEvent, TurnOutcome,
+    DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin, FencedDriverEvent,
+    ResumeBinding, SubagentEvent, TurnOutcome,
 };
 use acr_drivers::{AgentDriver, DriverEventChannels, DriverRegistry, DriverSession, FakeDriver};
 use chrono::{Duration, Utc};
@@ -423,14 +423,14 @@ impl RuntimeManager {
                 crate::harness_health::local_auth_key(seat.harness).into(),
             ))
             .cloned();
-        let mut seats = self.seats.write().await;
         if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
-            seats.remove(&seat.seat_id);
-            drop(seats);
+            self.seats.write().await.remove(&seat.seat_id);
             self.last_awake_at.write().await.remove(&seat.seat_id);
             self.seat_user_asleep.write().await.remove(&seat.seat_id);
             return;
         }
+        // Update auxiliary maps and compute stay-awake BEFORE acquiring `self.seats.write()`
+        // so lock ordering matches `sweep_stay_awake_windows` and can never deadlock.
         self.seat_user_asleep
             .write()
             .await
@@ -439,6 +439,7 @@ impl RuntimeManager {
         let stay_awake = self
             .is_stay_awake_active(&seat.seat_id, seat.user_paused, seat.user_asleep, now)
             .await;
+        let mut seats = self.seats.write().await;
         let snapshot = seats
             .entry(seat.seat_id.clone())
             .or_insert_with(|| SeatRuntimeSnapshot {
@@ -473,13 +474,12 @@ impl RuntimeManager {
                 workspace: None,
             });
         snapshot.user_paused = seat.user_paused;
-        snapshot.derived_animation =
-            SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
-                snapshot.transport,
-                snapshot.active_operation.as_ref(),
-                &snapshot.pending_approvals,
-                stay_awake,
-            );
+        snapshot.derived_animation = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+            snapshot.transport,
+            snapshot.active_operation.as_ref(),
+            &snapshot.pending_approvals,
+            stay_awake,
+        );
         snapshot.updated_at = now;
         let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
             seat_id: seat.seat_id.clone(),
@@ -500,9 +500,14 @@ impl RuntimeManager {
         match *self.stay_awake_minutes.read().await {
             None => true,
             Some(0) => false,
-            Some(minutes) => self.last_awake_at.read().await.get(seat_id).is_some_and(|at| {
-                now.signed_duration_since(*at) < chrono::Duration::minutes(i64::from(minutes))
-            }),
+            Some(minutes) => self
+                .last_awake_at
+                .read()
+                .await
+                .get(seat_id)
+                .is_some_and(|at| {
+                    now.signed_duration_since(*at) < chrono::Duration::minutes(i64::from(minutes))
+                }),
         }
     }
 
@@ -548,6 +553,98 @@ impl RuntimeManager {
                 seat_id: seat_id.to_owned(),
                 derived_animation,
             });
+        }
+    }
+
+    /// Returns true if any active turn or parked pinned session is currently running inside `folder`.
+    pub async fn has_active_turn_in_folder(&self, folder: &std::path::Path) -> bool {
+        if self.has_pinned_session_in_folder(folder).await {
+            return true;
+        }
+        let canonical_target =
+            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let active_seats: Vec<(SeatId, Option<String>)> = {
+            let map = self.seats.read().await;
+            map.iter()
+                .filter(|(_, snap)| snap.active_operation.is_some())
+                .map(|(seat_id, snap)| {
+                    (
+                        seat_id.clone(),
+                        snap.writer_lease
+                            .as_ref()
+                            .map(|lease| lease.worktree_path.clone()),
+                    )
+                })
+                .collect()
+        };
+        for (seat_id, leased_path) in active_seats {
+            if let Some(path_str) = leased_path {
+                let candidate =
+                    std::fs::canonicalize(&path_str).unwrap_or_else(|_| PathBuf::from(&path_str));
+                if candidate == canonical_target {
+                    return true;
+                }
+                continue;
+            }
+            if let Ok(seat) = self.store.get_seat(&seat_id).await {
+                if let Ok(project) = self.store.get_project(&seat.project_id).await {
+                    if let Some(repo) = project.repo_path {
+                        let candidate =
+                            std::fs::canonicalize(&repo).unwrap_or_else(|_| PathBuf::from(&repo));
+                        if candidate == canonical_target {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    async fn record_fork_fallback_notice(&self, seat: &SeatInstance, op_id: &str, locale: &str) {
+        let text = if locale.starts_with("zh") {
+            "CLI 无法 Fork 这段对话，已开启新会话：这位伙伴不记得上方复制的消息。"
+        } else {
+            "The CLI could not fork this conversation, so this agent started a fresh session and does not remember the copied messages above."
+        };
+        self.record_fork_notice(seat, op_id, locale, text.to_owned())
+            .await;
+    }
+
+    /// A system line in a forked seat's chat (shown as Guildhouse, not as the agent).
+    pub(crate) async fn record_fork_notice(
+        &self,
+        seat: &SeatInstance,
+        op_id: &str,
+        locale: &str,
+        text: String,
+    ) {
+        use acr_core::sqlite::chat::{ChatContent, ChatEntry, ChatTurnStatus};
+        let now = Utc::now();
+        let author_label = if locale.starts_with("zh") {
+            "公会系统".to_string()
+        } else {
+            "Guildhouse".to_string()
+        };
+        let mut batch = vec![ChatEntry {
+            id: format!("fork-handoff-{}", Uuid::new_v4().simple()),
+            seq: 0,
+            seat_id: seat.seat_id.clone(),
+            project_id: seat.project_id.clone(),
+            thread_key: seat.seat_id.clone(),
+            turn_id: op_id.to_owned(),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::Assistant { text, author_label },
+        }];
+        if self.store.write_chat_batch(op_id, &mut batch).await.is_ok() {
+            if let Some(entry) = batch.into_iter().next() {
+                broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+            }
         }
     }
 
@@ -1672,530 +1769,554 @@ impl RuntimeManager {
             }
 
             if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
-        {
-            let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
-                catalogs
-                    .read()
-                    .await
-                    .get(&seat.seat_id)
-                    .is_some_and(|catalog| catalog.native_trust == Some(trust_profile))
-            } else {
-                false
-            };
-            if !scoped {
-                self.settle_pre_send_rejection(
-                    &op.op_id,
-                    "Skill trust changed before dispatch",
-                    RejectionCode::WorkspaceUntrusted,
-                )
-                .await;
-                return;
-            }
-        }
-
-        let driver = self.drivers.read().await.get(seat.harness);
-        let Some(driver) = driver else {
-            self.settle_pre_send_failure(&op.op_id, "no driver registered for seat harness")
-                .await;
-            return;
-        };
-
-        let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::SeqCst);
-        let connection_id = format!("conn-{}-{}", seat.seat_id, Uuid::new_v4().simple());
-        let daemon_epoch = self.store.daemon_epoch();
-        let port_base = match self.allocate_seat_port_base(&seat.seat_id).await {
-            Ok(p) => p,
-            Err(err) => {
-                self.settle_pre_send_failure(&op.op_id, &format!("port allocation failed: {err}"))
-                    .await;
-                return;
-            }
-        };
-
-        // A native session is bound to its working folder and trust profile.
-        let cached_resume = self
-            .resume_bindings
-            .read()
-            .await
-            .get(&seat.seat_id)
-            .cloned();
-        let mut prior_resume = if seat.trust_profile != trust_profile {
-            self.resume_bindings.write().await.remove(&seat.seat_id);
-            None
-        } else {
-            match cached_resume {
-                Some(b) if b.canonical_cwd == cwd && b.trust_profile == trust_profile => Some(b),
-                stale_or_none => {
-                    if stale_or_none.is_some() {
-                        self.resume_bindings.write().await.remove(&seat.seat_id);
-                    }
-                    match self.store.load_latest_resume_tuple(&seat.seat_id).await {
-                        Ok(Some((sid, prev_cwd, prev_profile)))
-                            if prev_cwd == cwd && prev_profile == trust_profile =>
-                        {
-                            let b = ResumeBinding {
-                                claude_fork: None,
-                                harness_session_id: sid,
-                                canonical_cwd: prev_cwd,
-                                trust_profile: prev_profile,
-                                fork_session: false,
-                            };
-                            self.resume_bindings
-                                .write()
-                                .await
-                                .insert(seat.seat_id.clone(), b.clone());
-                            Some(b)
-                        }
-                        _ => None,
-                    }
-                }
-            }
-        };
-
-        if prior_resume.is_none() {
-            match self.store.load_pending_seat_fork(&seat.seat_id).await {
-                Ok(Some(fork)) => {
-                    if fork.canonical_cwd == cwd && fork.trust_profile == trust_profile {
-                        prior_resume = Some(ResumeBinding {
-                            claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
-                                acr_drivers::protocol::ClaudeFork {
-                                    resume_at: None,
-                                    session_id: fork.fork_id,
-                                }
-                            }),
-                            harness_session_id: fork.source_session,
-                            canonical_cwd: fork.canonical_cwd,
-                            trust_profile: fork.trust_profile,
-                            fork_session: true,
-                        });
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.settle_pre_send_failure(
+            {
+                let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
+                    catalogs
+                        .read()
+                        .await
+                        .get(&seat.seat_id)
+                        .is_some_and(|catalog| catalog.native_trust == Some(trust_profile))
+                } else {
+                    false
+                };
+                if !scoped {
+                    self.settle_pre_send_rejection(
                         &op.op_id,
-                        &format!("Could not read pending seat fork: {error}"),
+                        "Skill trust changed before dispatch",
+                        RejectionCode::WorkspaceUntrusted,
                     )
                     .await;
                     return;
                 }
             }
-        }
 
-        if seat.harness == HarnessKind::ClaudeCode {
-            match self.store.pending_claude_rewind(&seat.seat_id).await {
-                Ok(Some(rewind)) => {
-                    if prior_resume
-                        .as_ref()
-                        .is_some_and(|binding| binding.harness_session_id == rewind.source_session)
-                    {
-                        prior_resume = match (prior_resume, rewind.resume_at) {
-                            (Some(mut binding), Some(resume_at)) => {
-                                binding.claude_fork = Some(acr_drivers::protocol::ClaudeFork {
-                                    resume_at: Some(resume_at),
-                                    session_id: rewind.fork_id,
-                                });
-                                Some(binding)
+            let driver = self.drivers.read().await.get(seat.harness);
+            let Some(driver) = driver else {
+                self.settle_pre_send_failure(&op.op_id, "no driver registered for seat harness")
+                    .await;
+                return;
+            };
+
+            let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::SeqCst);
+            let connection_id = format!("conn-{}-{}", seat.seat_id, Uuid::new_v4().simple());
+            let daemon_epoch = self.store.daemon_epoch();
+            let port_base = match self.allocate_seat_port_base(&seat.seat_id).await {
+                Ok(p) => p,
+                Err(err) => {
+                    self.settle_pre_send_failure(
+                        &op.op_id,
+                        &format!("port allocation failed: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            // A native session is bound to its working folder and trust profile.
+            let cached_resume = self
+                .resume_bindings
+                .read()
+                .await
+                .get(&seat.seat_id)
+                .cloned();
+            let mut prior_resume = if seat.trust_profile != trust_profile {
+                self.resume_bindings.write().await.remove(&seat.seat_id);
+                None
+            } else {
+                match cached_resume {
+                    Some(b) if b.canonical_cwd == cwd && b.trust_profile == trust_profile => {
+                        Some(b)
+                    }
+                    stale_or_none => {
+                        if stale_or_none.is_some() {
+                            self.resume_bindings.write().await.remove(&seat.seat_id);
+                        }
+                        match self.store.load_latest_resume_tuple(&seat.seat_id).await {
+                            Ok(Some((sid, prev_cwd, prev_profile)))
+                                if prev_cwd == cwd && prev_profile == trust_profile =>
+                            {
+                                let b = ResumeBinding {
+                                    claude_fork: None,
+                                    harness_session_id: sid,
+                                    canonical_cwd: prev_cwd,
+                                    trust_profile: prev_profile,
+                                    fork_session: false,
+                                };
+                                self.resume_bindings
+                                    .write()
+                                    .await
+                                    .insert(seat.seat_id.clone(), b.clone());
+                                Some(b)
                             }
                             _ => None,
-                        };
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    self.settle_pre_send_failure(
-                        &op.op_id,
-                        &format!("Could not read native conversation binding: {error}"),
-                    )
-                    .await;
+            };
+
+            if prior_resume.is_none() {
+                match self.store.load_pending_seat_fork(&seat.seat_id).await {
+                    Ok(Some(fork)) => {
+                        // All three CLIs fork into a different folder (verified live: Claude Code
+                        // 2.1.340, Codex, agy 1.5.27), so only a trust change blocks the native fork.
+                        if fork.trust_profile == trust_profile {
+                            prior_resume = Some(ResumeBinding {
+                                claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
+                                    acr_drivers::protocol::ClaudeFork {
+                                        resume_at: None,
+                                        session_id: fork.fork_id,
+                                    }
+                                }),
+                                harness_session_id: fork.source_session,
+                                canonical_cwd: fork.canonical_cwd,
+                                trust_profile: fork.trust_profile,
+                                fork_session: true,
+                            });
+                        } else {
+                            // The trust profile changed since the fork, so the native session is not
+                            // reused: say so instead of silently launching an empty session.
+                            self.record_fork_fallback_notice(&seat, &op.op_id, &locale)
+                                .await;
+                            let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.settle_pre_send_failure(
+                            &op.op_id,
+                            &format!("Could not read pending seat fork: {error}"),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+
+            if seat.harness == HarnessKind::ClaudeCode {
+                match self.store.pending_claude_rewind(&seat.seat_id).await {
+                    Ok(Some(rewind)) => {
+                        if prior_resume.as_ref().is_some_and(|binding| {
+                            binding.harness_session_id == rewind.source_session
+                        }) {
+                            prior_resume = match (prior_resume, rewind.resume_at) {
+                                (Some(mut binding), Some(resume_at)) => {
+                                    binding.claude_fork = Some(acr_drivers::protocol::ClaudeFork {
+                                        resume_at: Some(resume_at),
+                                        session_id: rewind.fork_id,
+                                    });
+                                    Some(binding)
+                                }
+                                _ => None,
+                            };
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.settle_pre_send_failure(
+                            &op.op_id,
+                            &format!("Could not read native conversation binding: {error}"),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+
+            // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
+            // and localized out-of-repo World Skill directory (`world_prompt.txt`).
+            let mcp_config_path = self
+                .provision_seat_mcp_config(&seat.seat_id, &connection_id, daemon_epoch, conn_gen)
+                .await;
+            let launch_prompt = crate::briefing::world_prompt(
+                &locale,
+                project.collaboration_mode,
+                seat.autonomy_mode,
+                persona_section.as_deref(),
+            );
+            let world_skill_dir = self
+                .provision_world_skill_dir(&connection_id, &launch_prompt)
+                .await;
+            let resumed_session = prior_resume
+                .as_ref()
+                .map(|resume| resume.harness_session_id.clone());
+
+            let launch_req = DriverLaunchRequest {
+                connection_id: connection_id.clone(),
+                seat_id: seat.seat_id.clone(),
+                harness: seat.harness,
+                daemon_epoch,
+                conn_gen,
+                canonical_cwd: cwd.clone(),
+                model_slug: seat.model_slug.clone(),
+                effort: seat.effort.clone(),
+                approval_mode: if seat.trust_profile == trust_profile {
+                    seat.approval_mode
+                } else {
+                    acr_core::domain::ApprovalMode::Manual
+                },
+                autonomy_mode: seat.autonomy_mode,
+                collaboration_mode: project.collaboration_mode,
+                trust_profile,
+                resume_binding: prior_resume,
+                mcp_config_path: mcp_config_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                world_skill_dir: world_skill_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                port_base,
+                env_allowlist: BTreeMap::new(),
+            };
+
+            let _ = self
+                .store
+                .note_turn_options(
+                    &op.op_id,
+                    &launch_req.model_slug,
+                    launch_req.effort.as_deref(),
+                )
+                .await;
+            let mut current_briefing = crate::briefing::snapshot(
+                &launch_req,
+                persona_section.as_deref(),
+                world_skill_dir.as_ref().map(|_| launch_prompt.as_str()),
+                Vec::new(),
+            );
+            let launch_tools = crate::briefing::world_tools(&launch_req, true);
+            let plan = match driver.prepare_launch(launch_req).await {
+                Ok(p) => p,
+                Err(err) => {
+                    self.back_off_wake_launch(&op).await;
+                    if matches!(err, DriverError::AuthRequired) {
+                        self.record_cli_sign_out(&seat).await;
+                    }
+                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
+                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
+                    tracing::debug!(op_id = %op.op_id, error = %err, "could not prepare harness launch");
+                    self.refuse_launch(&op, err.to_core_error()).await;
                     return;
                 }
-            }
-        }
+            };
 
-        // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
-        // and localized out-of-repo World Skill directory (`world_prompt.txt`).
-        let mcp_config_path = self
-            .provision_seat_mcp_config(&seat.seat_id, &connection_id, daemon_epoch, conn_gen)
-            .await;
-        let launch_prompt = crate::briefing::world_prompt(
-            &locale,
-            project.collaboration_mode,
-            seat.autonomy_mode,
-            persona_section.as_deref(),
-        );
-        let world_skill_dir = self
-            .provision_world_skill_dir(&connection_id, &launch_prompt)
-            .await;
-        let resumed_session = prior_resume
-            .as_ref()
-            .map(|resume| resume.harness_session_id.clone());
-
-        let launch_req = DriverLaunchRequest {
-            connection_id: connection_id.clone(),
-            seat_id: seat.seat_id.clone(),
-            harness: seat.harness,
-            daemon_epoch,
-            conn_gen,
-            canonical_cwd: cwd.clone(),
-            model_slug: seat.model_slug.clone(),
-            effort: seat.effort.clone(),
-            approval_mode: if seat.trust_profile == trust_profile {
-                seat.approval_mode
-            } else {
-                acr_core::domain::ApprovalMode::Manual
-            },
-            autonomy_mode: seat.autonomy_mode,
-            collaboration_mode: project.collaboration_mode,
-            trust_profile,
-            resume_binding: prior_resume,
-            mcp_config_path: mcp_config_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            world_skill_dir: world_skill_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            port_base,
-            env_allowlist: BTreeMap::new(),
-        };
-
-        let _ = self
-            .store
-            .note_turn_options(
-                &op.op_id,
-                &launch_req.model_slug,
-                launch_req.effort.as_deref(),
-            )
-            .await;
-        let mut current_briefing = crate::briefing::snapshot(
-            &launch_req,
-            persona_section.as_deref(),
-            world_skill_dir.as_ref().map(|_| launch_prompt.as_str()),
-            Vec::new(),
-        );
-        let launch_tools = crate::briefing::world_tools(&launch_req, true);
-        let plan = match driver.prepare_launch(launch_req).await {
-            Ok(p) => p,
-            Err(err) => {
-                self.back_off_wake_launch(&op).await;
-                if matches!(err, DriverError::AuthRequired) {
-                    self.record_cli_sign_out(&seat).await;
-                }
-                cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                tracing::debug!(op_id = %op.op_id, error = %err, "could not prepare harness launch");
-                self.refuse_launch(&op, err.to_core_error()).await;
-                return;
-            }
-        };
-
-        // Record the open harness_sessions row & acquire the workspace writer lease BEFORE
-        // `spawn_session` executes ANY child process in the worktree (P0-03).
-        if let Err(err) = self
-            .store
-            .record_harness_session(
-                &connection_id,
-                &seat.seat_id,
-                seat.harness,
-                plan.verified_cli_version(),
-                &driver.manifest().schema_hash,
-                None,
-                &cwd,
-                trust_profile,
-                None,
-                conn_gen,
-            )
-            .await
-        {
-            cleanup_temp_mcp_config(mcp_config_path.as_deref());
-            cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-            self.settle_pre_send_failure(
-                &op.op_id,
-                &format!("failed recording harness session: {err}"),
-            )
-            .await;
-            return;
-        }
-
-        let pre_spawn_marker = format!("pre-spawn:{connection_id}");
-        let leased_worktree = if let Some(ref wt_path) = active_worktree {
+            // Record the open harness_sessions row & acquire the workspace writer lease BEFORE
+            // `spawn_session` executes ANY child process in the worktree (P0-03).
             if let Err(err) = self
                 .store
-                .acquire_worktree_lease(
-                    &seat.seat_id,
-                    &workspace.repo_common_dir,
-                    wt_path,
-                    &workspace.branch_ref,
-                    &workspace.base_oid,
+                .record_harness_session(
                     &connection_id,
-                    Some(&pre_spawn_marker),
+                    &seat.seat_id,
+                    seat.harness,
+                    plan.verified_cli_version(),
+                    &driver.manifest().schema_hash,
+                    None,
+                    &cwd,
+                    trust_profile,
+                    None,
+                    conn_gen,
                 )
                 .await
             {
-                let _ = self.store.close_harness_session(&connection_id).await;
                 cleanup_temp_mcp_config(mcp_config_path.as_deref());
                 cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                self.handle_lease_acquisition_failure(&op, wt_path, err)
-                    .await;
+                self.settle_pre_send_failure(
+                    &op.op_id,
+                    &format!("failed recording harness session: {err}"),
+                )
+                .await;
                 return;
             }
-            if let Ok(true) = self.store.clear_workspace_wait(&seat.seat_id).await {
-                self.announce_waiting_seats(None).await;
-            }
-            true
-        } else {
-            false
-        };
 
-        let project_settings_change = crate::project_settings::change_for_launch(
-            &self.store,
-            &project,
-            seat.harness,
-            trust_profile,
-            &cwd,
-        )
-        .await;
-        // Project settings changes are visual notices only: never isolate or restrict native
-        // harness MCPs, skills, hooks, plugins, or settings.
-        let isolate_project_config = false;
-        let (session_box, mut channels) = match driver.spawn_session(plan).await {
-            Ok(pair) => pair,
-            Err(DriverError::PostSpawnFailed {
-                reason,
-                rejection_code,
-                termination_proof,
-            }) => {
-                self.back_off_wake_launch(&op).await;
-                if reason == DriverError::AuthRequired.to_string() {
-                    self.record_cli_sign_out(&seat).await;
+            let pre_spawn_marker = format!("pre-spawn:{connection_id}");
+            let leased_worktree = if let Some(ref wt_path) = active_worktree {
+                if let Err(err) = self
+                    .store
+                    .acquire_worktree_lease(
+                        &seat.seat_id,
+                        &workspace.repo_common_dir,
+                        wt_path,
+                        &workspace.branch_ref,
+                        &workspace.base_oid,
+                        &connection_id,
+                        Some(&pre_spawn_marker),
+                    )
+                    .await
+                {
+                    let _ = self.store.close_harness_session(&connection_id).await;
+                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
+                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
+                    self.handle_lease_acquisition_failure(&op, wt_path, err)
+                        .await;
+                    return;
                 }
-                let unsupported_model = reason
-                    == DriverError::HarnessRejected(RejectionCode::UnsupportedModel).to_string();
-                if let Some(code) = rejection_code {
-                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                        daemon_epoch,
-                        seat_id: seat.seat_id.clone(),
-                        rejection: CoreError::rejected(code, PROJECT_CONFIG_VERIFICATION_FAILED)
+                if let Ok(true) = self.store.clear_workspace_wait(&seat.seat_id).await {
+                    self.announce_waiting_seats(None).await;
+                }
+                true
+            } else {
+                false
+            };
+
+            let project_settings_change = crate::project_settings::change_for_launch(
+                &self.store,
+                &project,
+                seat.harness,
+                trust_profile,
+                &cwd,
+            )
+            .await;
+            // Project settings changes are visual notices only: never isolate or restrict native
+            // harness MCPs, skills, hooks, plugins, or settings.
+            let isolate_project_config = false;
+            let (session_box, mut channels) = match driver.spawn_session(plan).await {
+                Ok(pair) => pair,
+                Err(DriverError::PostSpawnFailed {
+                    reason,
+                    rejection_code,
+                    termination_proof,
+                }) => {
+                    self.back_off_wake_launch(&op).await;
+                    if reason == DriverError::AuthRequired.to_string() {
+                        self.record_cli_sign_out(&seat).await;
+                    }
+                    let unsupported_model = reason
+                        == DriverError::HarnessRejected(RejectionCode::UnsupportedModel)
+                            .to_string();
+                    if let Some(code) = rejection_code {
+                        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                            daemon_epoch,
+                            seat_id: seat.seat_id.clone(),
+                            rejection: CoreError::rejected(
+                                code,
+                                PROJECT_CONFIG_VERIFICATION_FAILED,
+                            )
                             .to_wire_rejection(),
-                    });
-                } else if unsupported_model {
-                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                        daemon_epoch,
-                        seat_id: seat.seat_id.clone(),
-                        rejection: CoreError::rejected(
-                            RejectionCode::UnsupportedModel,
-                            format!("The CLI rejected model {}.", seat.model_slug),
-                        )
-                        .to_wire_rejection(),
-                    });
-                }
-                // R8 P1 #4: A child process WAS spawned before failure - NEVER fabricate
-                // `PreSpawnNoProcess`! Only release a workspace lease with a verified OS reap
-                // proof carrying a real `process_tree_id`; otherwise keep the lease AND op
-                // fenced as `Indeterminate` so no second writer can enter while the tree may live!
-                let mut lease_released_cleanly = !leased_worktree;
-                let mut reap_verified_dead = false;
-                if let Some(ref proof) = termination_proof {
-                    if proof.verified_dead {
-                        reap_verified_dead = true;
-                        let fence_ok = proof.connection_id == connection_id
-                            && proof
-                                .fence
-                                .as_ref()
-                                .map(|f| f.conn_gen == conn_gen && f.daemon_epoch == daemon_epoch)
-                                .unwrap_or(true);
-                        if leased_worktree && fence_ok {
-                            if let Some(real_tree_id) = proof.process_tree_id.as_deref() {
-                                if let Ok(sealed) = VerifiedProcessTreeDeath::from_verified_reap(
-                                    connection_id.clone(),
-                                    conn_gen,
-                                    real_tree_id,
-                                    OsReapMechanism::DriverSessionReap,
-                                ) {
-                                    if self
-                                        .store
-                                        .release_worktree_lease(&seat.seat_id, &sealed)
-                                        .await
-                                        .is_ok()
-                                    {
-                                        lease_released_cleanly = true;
+                        });
+                    } else if unsupported_model {
+                        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                            daemon_epoch,
+                            seat_id: seat.seat_id.clone(),
+                            rejection: CoreError::rejected(
+                                RejectionCode::UnsupportedModel,
+                                format!("The CLI rejected model {}.", seat.model_slug),
+                            )
+                            .to_wire_rejection(),
+                        });
+                    }
+                    // R8 P1 #4: A child process WAS spawned before failure - NEVER fabricate
+                    // `PreSpawnNoProcess`! Only release a workspace lease with a verified OS reap
+                    // proof carrying a real `process_tree_id`; otherwise keep the lease AND op
+                    // fenced as `Indeterminate` so no second writer can enter while the tree may live!
+                    let mut lease_released_cleanly = !leased_worktree;
+                    let mut reap_verified_dead = false;
+                    if let Some(ref proof) = termination_proof {
+                        if proof.verified_dead {
+                            reap_verified_dead = true;
+                            let fence_ok = proof.connection_id == connection_id
+                                && proof
+                                    .fence
+                                    .as_ref()
+                                    .map(|f| {
+                                        f.conn_gen == conn_gen && f.daemon_epoch == daemon_epoch
+                                    })
+                                    .unwrap_or(true);
+                            if leased_worktree && fence_ok {
+                                if let Some(real_tree_id) = proof.process_tree_id.as_deref() {
+                                    if let Ok(sealed) = VerifiedProcessTreeDeath::from_verified_reap(
+                                        connection_id.clone(),
+                                        conn_gen,
+                                        real_tree_id,
+                                        OsReapMechanism::DriverSessionReap,
+                                    ) {
+                                        if self
+                                            .store
+                                            .release_worktree_lease(&seat.seat_id, &sealed)
+                                            .await
+                                            .is_ok()
+                                        {
+                                            lease_released_cleanly = true;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                let _ = self.store.close_harness_session(&connection_id).await;
-                cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                if reap_verified_dead && lease_released_cleanly {
-                    if let Some(code) = rejection_code {
-                        self.settle_pre_send_rejection(
+                    let _ = self.store.close_harness_session(&connection_id).await;
+                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
+                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
+                    if reap_verified_dead && lease_released_cleanly {
+                        if let Some(code) = rejection_code {
+                            self.settle_pre_send_rejection(
+                                &op.op_id,
+                                PROJECT_CONFIG_VERIFICATION_FAILED,
+                                code,
+                            )
+                            .await;
+                            return;
+                        }
+                        if unsupported_model {
+                            self.update_seat_axes_with_fence(
+                                &seat.seat_id,
+                                TransportState::Faulted,
+                                SessionBindingState::Unbound,
+                                None,
+                                None,
+                                Vec::new(),
+                                None,
+                                Vec::new(),
+                            )
+                            .await;
+                            self.settle_pre_send_rejection(
+                                &op.op_id,
+                                &format!("The CLI rejected model {}.", seat.model_slug),
+                                RejectionCode::UnsupportedModel,
+                            )
+                            .await;
+                            return;
+                        }
+                        self.settle_pre_send_failure(
                             &op.op_id,
-                            PROJECT_CONFIG_VERIFICATION_FAILED,
-                            code,
+                            &format!("driver post-spawn bootstrap failed (reaped): {reason}"),
                         )
                         .await;
-                        return;
-                    }
-                    if unsupported_model {
-                        self.update_seat_axes_with_fence(
-                            &seat.seat_id,
-                            TransportState::Faulted,
-                            SessionBindingState::Unbound,
-                            None,
-                            None,
-                            Vec::new(),
-                            None,
-                            Vec::new(),
-                        )
-                        .await;
-                        self.settle_pre_send_rejection(
-                            &op.op_id,
-                            &format!("The CLI rejected model {}.", seat.model_slug),
-                            RejectionCode::UnsupportedModel,
-                        )
-                        .await;
-                        return;
-                    }
-                    self.settle_pre_send_failure(
-                        &op.op_id,
-                        &format!("driver post-spawn bootstrap failed (reaped): {reason}"),
-                    )
-                    .await;
-                } else {
-                    tracing::error!(
-                        op_id = %op.op_id,
-                        seat_id = %seat.seat_id,
-                        reap_verified_dead,
-                        lease_released_cleanly,
-                        reason = %reason,
-                        "post-spawn teardown unverified; holding lease and marking op Indeterminate"
-                    );
-                    let _ = self
-                        .store
-                        .mark_operation_indeterminate_recovery(&op.op_id)
-                        .await;
-                    if let Ok(updated) = self.store.get_operation(&op.op_id).await {
-                        let held_lease = active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
-                            worktree_path: wt.clone(),
-                            holder_seat_id: seat.seat_id.clone(),
-                            holder_connection_id: connection_id.clone(),
-                            lease_epoch: daemon_epoch,
-                            process_tree_id: Some(pre_spawn_marker.clone()),
-                            process_tree_verified_dead: false,
-                            acquired_at: Utc::now(),
-                            released_at: None,
-                        });
-                        self.update_seat_axes_with_fence(
-                            &seat.seat_id,
-                            TransportState::Faulted,
-                            SessionBindingState::Unbound,
-                            None,
-                            Some(updated),
-                            self.store
-                                .list_pending_approvals(Some(&seat.seat_id))
-                                .await
-                                .unwrap_or_default(),
-                            held_lease,
-                            Vec::new(),
-                        )
-                        .await;
-                    }
-                }
-                return;
-            }
-            Err(err) => {
-                self.back_off_wake_launch(&op).await;
-                if leased_worktree {
-                    if let Ok(proof) = VerifiedProcessTreeDeath::from_verified_reap(
-                        connection_id.clone(),
-                        conn_gen,
-                        pre_spawn_marker.clone(),
-                        OsReapMechanism::PreSpawnNoProcess,
-                    ) {
+                    } else {
+                        tracing::error!(
+                            op_id = %op.op_id,
+                            seat_id = %seat.seat_id,
+                            reap_verified_dead,
+                            lease_released_cleanly,
+                            reason = %reason,
+                            "post-spawn teardown unverified; holding lease and marking op Indeterminate"
+                        );
                         let _ = self
                             .store
-                            .release_worktree_lease(&seat.seat_id, &proof)
+                            .mark_operation_indeterminate_recovery(&op.op_id)
                             .await;
+                        if let Ok(updated) = self.store.get_operation(&op.op_id).await {
+                            let held_lease =
+                                active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
+                                    worktree_path: wt.clone(),
+                                    holder_seat_id: seat.seat_id.clone(),
+                                    holder_connection_id: connection_id.clone(),
+                                    lease_epoch: daemon_epoch,
+                                    process_tree_id: Some(pre_spawn_marker.clone()),
+                                    process_tree_verified_dead: false,
+                                    acquired_at: Utc::now(),
+                                    released_at: None,
+                                });
+                            self.update_seat_axes_with_fence(
+                                &seat.seat_id,
+                                TransportState::Faulted,
+                                SessionBindingState::Unbound,
+                                None,
+                                Some(updated),
+                                self.store
+                                    .list_pending_approvals(Some(&seat.seat_id))
+                                    .await
+                                    .unwrap_or_default(),
+                                held_lease,
+                                Vec::new(),
+                            )
+                            .await;
+                        }
                     }
+                    return;
                 }
-                let _ = self.store.close_harness_session(&connection_id).await;
-                cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                if let DriverError::HarnessRejected(
-                    code @ (RejectionCode::CodexProjectConfigActive
-                    | RejectionCode::UnsupportedModel),
-                ) = err
-                {
-                    let reason = if code == RejectionCode::UnsupportedModel {
-                        format!("The CLI rejected model {}.", seat.model_slug)
+                Err(err) => {
+                    self.back_off_wake_launch(&op).await;
+                    if leased_worktree {
+                        if let Ok(proof) = VerifiedProcessTreeDeath::from_verified_reap(
+                            connection_id.clone(),
+                            conn_gen,
+                            pre_spawn_marker.clone(),
+                            OsReapMechanism::PreSpawnNoProcess,
+                        ) {
+                            let _ = self
+                                .store
+                                .release_worktree_lease(&seat.seat_id, &proof)
+                                .await;
+                        }
+                    }
+                    let _ = self.store.close_harness_session(&connection_id).await;
+                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
+                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
+                    if let DriverError::HarnessRejected(
+                        code @ (RejectionCode::CodexProjectConfigActive
+                        | RejectionCode::UnsupportedModel),
+                    ) = err
+                    {
+                        let reason = if code == RejectionCode::UnsupportedModel {
+                            format!("The CLI rejected model {}.", seat.model_slug)
+                        } else {
+                            PROJECT_CONFIG_VERIFICATION_FAILED.to_owned()
+                        };
+                        let rejection = CoreError::rejected(code, &reason);
+                        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                            daemon_epoch,
+                            seat_id: seat.seat_id.clone(),
+                            rejection: rejection.to_wire_rejection(),
+                        });
+                        self.settle_pre_send_rejection(&op.op_id, &reason, code)
+                            .await;
                     } else {
-                        PROJECT_CONFIG_VERIFICATION_FAILED.to_owned()
-                    };
-                    let rejection = CoreError::rejected(code, &reason);
-                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                        daemon_epoch,
-                        seat_id: seat.seat_id.clone(),
-                        rejection: rejection.to_wire_rejection(),
-                    });
-                    self.settle_pre_send_rejection(&op.op_id, &reason, code)
+                        self.settle_pre_send_failure(
+                            &op.op_id,
+                            &format!("driver spawn_session failed: {err}"),
+                        )
                         .await;
-                } else {
-                    self.settle_pre_send_failure(
-                        &op.op_id,
-                        &format!("driver spawn_session failed: {err}"),
-                    )
-                    .await;
+                    }
+                    return;
                 }
-                return;
-            }
-        };
-        let session: Arc<dyn DriverSession> = Arc::from(session_box);
-        let fence = session.fence().clone();
-        if let Some(snapshot) = self.seats.write().await.get_mut(&seat.seat_id) {
-            snapshot.rewind = Some(rewind_support(seat.harness));
-        }
-        if let Some(ref native_sid) = fence.harness_session_id {
-            if self
-                .store
-                .bind_harness_session_id(&fence.connection_id, native_sid)
-                .await
-                .is_ok()
-            {
+            };
+            let session: Arc<dyn DriverSession> = Arc::from(session_box);
+            if session.fork_fell_back() {
+                self.record_fork_fallback_notice(&seat, &op.op_id, &locale)
+                    .await;
                 let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
             }
-        }
+            let fence = session.fence().clone();
+            if let Some(snapshot) = self.seats.write().await.get_mut(&seat.seat_id) {
+                snapshot.rewind = Some(rewind_support(seat.harness));
+            }
+            if let Some(ref native_sid) = fence.harness_session_id {
+                if self
+                    .store
+                    .bind_harness_session_id(&fence.connection_id, native_sid)
+                    .await
+                    .is_ok()
+                {
+                    let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                }
+            }
 
-        // Register live session so concurrent approval decisions and turn interrupts route
-        // directly to this DriverSession with exact turn fencing (P0-04, FE-P0-07).
-        current_briefing.launch = channels.launch_details.take().unwrap_or_default();
-        self.record_launch_notices(
-            &seat,
-            &fence,
-            &mut current_briefing,
-            project_settings_change,
-        )
-        .await;
-        current_briefing.native_session_id = fence.harness_session_id.clone();
-        current_briefing.actual_model = session.reported_model().await;
-        if channels.world_tools_available {
-            current_briefing.tools = launch_tools;
-        }
-        (
-            session,
-            channels,
-            fence,
-            cwd,
-            leased_worktree,
-            mcp_config_path,
-            world_skill_dir,
-            current_briefing,
-            isolate_project_config,
-            pre_spawn_marker,
-            active_worktree,
-            resumed_session,
-        )
+            // Register live session so concurrent approval decisions and turn interrupts route
+            // directly to this DriverSession with exact turn fencing (P0-04, FE-P0-07).
+            current_briefing.launch = channels.launch_details.take().unwrap_or_default();
+            self.record_launch_notices(
+                &seat,
+                &fence,
+                &mut current_briefing,
+                project_settings_change,
+            )
+            .await;
+            current_briefing.native_session_id = fence.harness_session_id.clone();
+            current_briefing.actual_model = session.reported_model().await;
+            if channels.world_tools_available {
+                current_briefing.tools = launch_tools;
+            }
+            (
+                session,
+                channels,
+                fence,
+                cwd,
+                leased_worktree,
+                mcp_config_path,
+                world_skill_dir,
+                current_briefing,
+                isolate_project_config,
+                pre_spawn_marker,
+                active_worktree,
+                resumed_session,
+            )
         };
         let live_turn_id = Arc::new(RwLock::new(None));
         let policy_stop = Arc::new(Notify::new());
@@ -2981,7 +3102,8 @@ impl RuntimeManager {
                         }
                         *live_turn_id.write().await = None;
                         if op.target_thread == ThreadScope::Lead {
-                            self.clear_live_task_list(&seat.seat_id, Some(&turn_id)).await;
+                            self.clear_live_task_list(&seat.seat_id, Some(&turn_id))
+                                .await;
                         }
                         let target = match outcome {
                             TurnOutcome::Completed => {
@@ -3347,8 +3469,10 @@ impl RuntimeManager {
                 return;
             };
             if runtime.active_task_list.as_ref().is_some_and(|current| {
-                current.turn_id == task_list.turn_id && current.source_label == task_list.source_label
-                    && (current.items == task_list.items || current.updated_at > task_list.updated_at)
+                current.turn_id == task_list.turn_id
+                    && current.source_label == task_list.source_label
+                    && (current.items == task_list.items
+                        || current.updated_at > task_list.updated_at)
             }) {
                 return;
             }
@@ -4326,9 +4450,7 @@ impl RuntimeManager {
                     });
                 }
             } else if let Some(fork) = self.store.load_pending_seat_fork(&seat.seat_id).await? {
-                if Some(fork.canonical_cwd.as_str()) == cwd.as_deref()
-                    && fork.trust_profile == trust_profile
-                {
+                if fork.trust_profile == trust_profile {
                     resume = Some(ResumeBinding {
                         claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
                             acr_drivers::protocol::ClaudeFork {
@@ -4601,8 +4723,7 @@ impl RuntimeManager {
                     }
                     op
                 });
-            let stay_awake =
-                !seat.user_paused && !seat.user_asleep && stay_awake_minutes.is_none();
+            let stay_awake = !seat.user_paused && !seat.user_asleep && stay_awake_minutes.is_none();
             let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
                 TransportState::Stopped,
                 active_op.as_ref(),
@@ -5133,11 +5254,7 @@ mod health_tests {
         config.seed_starter_campus = true;
         let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
         let runtime = daemon.runtime();
-        let seat = daemon
-            .store()
-            .get_seat("seat-gpt-lead")
-            .await
-            .unwrap();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
         let mut events = daemon.subscribe_events();
         let mut list = LiveTaskList {
             turn_id: "checklist-turn".into(),
@@ -5229,35 +5346,55 @@ mod health_tests {
 
         // Starts sleeping before any turn has run under the default 15-minute window.
         assert_eq!(
-            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            runtime
+                .get_snapshot(seat_id)
+                .await
+                .unwrap()
+                .derived_animation,
             DerivedAnimationState::IdleSleeping
         );
 
         // Manually waking or finishing a turn marks the seat awake for the configured window.
         runtime.set_seat_awake_state(seat_id, true, false).await;
         assert_eq!(
-            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            runtime
+                .get_snapshot(seat_id)
+                .await
+                .unwrap()
+                .derived_animation,
             DerivedAnimationState::ReadyHot
         );
 
         // Setting stay-awake window to 0 puts idle stopped seats to sleep immediately.
         runtime.apply_stay_awake_setting(Some(0)).await;
         assert_eq!(
-            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            runtime
+                .get_snapshot(seat_id)
+                .await
+                .unwrap()
+                .derived_animation,
             DerivedAnimationState::IdleSleeping
         );
 
         // Setting stay-awake window to None ("always awake") wakes non-asleep seats.
         runtime.apply_stay_awake_setting(None).await;
         assert_eq!(
-            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            runtime
+                .get_snapshot(seat_id)
+                .await
+                .unwrap()
+                .derived_animation,
             DerivedAnimationState::ReadyHot
         );
 
         // Explicit manual Sleep always overrides even "always awake".
         runtime.set_seat_awake_state(seat_id, false, false).await;
         assert_eq!(
-            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            runtime
+                .get_snapshot(seat_id)
+                .await
+                .unwrap()
+                .derived_animation,
             DerivedAnimationState::IdleSleeping
         );
     }
@@ -5288,11 +5425,16 @@ mod health_tests {
         assert!(runtime.has_active_background_tasks(seat_id).await);
         let snap = runtime.get_snapshot(seat_id).await.unwrap();
         assert_eq!(snap.background_tasks.len(), 1);
-        assert_eq!(snap.background_tasks[0].status, BackgroundTaskStatus::Waiting);
-        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
-            ev,
-            DaemonEvent::SeatBackgroundTasksUpdated { tasks, .. } if tasks.len() == 1
-        )));
+        assert_eq!(
+            snap.background_tasks[0].status,
+            BackgroundTaskStatus::Waiting
+        );
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+                ev,
+                DaemonEvent::SeatBackgroundTasksUpdated { tasks, .. } if tasks.len() == 1
+            ))
+        );
 
         runtime
             .apply_background_task_ended(
@@ -5310,6 +5452,148 @@ mod health_tests {
             .unwrap()
             .background_tasks
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reflect_and_sweep_stay_awake_never_deadlock() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        let r1 = daemon.runtime().clone();
+        let r2 = daemon.runtime().clone();
+        let s1 = seat.clone();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+            let t1 = tokio::spawn(async move {
+                for _ in 0..80 {
+                    r1.reflect_managed_seat(&s1).await;
+                }
+            });
+            let t2 = tokio::spawn(async move {
+                for _ in 0..80 {
+                    r2.sweep_stay_awake_windows().await;
+                }
+            });
+            t1.await.unwrap();
+            t2.await.unwrap();
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "reflect_managed_seat and sweep_stay_awake_windows deadlocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_pinned_session_preserves_background_tasks_past_idle_grace() {
+        use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
+        use acr_drivers::{AgentDriver, DriverLaunchRequest, FakeDriver};
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        let runtime = daemon.runtime();
+
+        runtime
+            .apply_background_task_started(
+                &seat.seat_id,
+                "timer-live-1".into(),
+                BackgroundTaskKind::Timer,
+                "5m check".into(),
+                None,
+                None,
+                Utc::now(),
+            )
+            .await;
+
+        let driver = FakeDriver::new(seat.harness);
+        let req = DriverLaunchRequest {
+            connection_id: "conn-pinned-test".into(),
+            seat_id: seat.seat_id.clone(),
+            harness: seat.harness,
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            model_slug: seat.model_slug.clone(),
+            effort: None,
+            approval_mode: seat.approval_mode,
+            autonomy_mode: seat.autonomy_mode,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: seat.trust_profile,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 0,
+            env_allowlist: std::collections::BTreeMap::new(),
+            resume_binding: None,
+        };
+        let plan = driver.prepare_launch(req).await.unwrap();
+        let (session, channels) = driver.spawn_session(plan).await.unwrap();
+        let fence = SessionFence {
+            connection_id: "conn-pinned-test".into(),
+            seat_id: seat.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: Some("fake-sid-1".into()),
+        };
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(4);
+        runtime
+            .park_pinned_session(
+                pinned::PinnedSessionResources {
+                    seat: seat.clone(),
+                    session: Arc::from(session),
+                    fence,
+                    channels,
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    trust_profile: seat.trust_profile,
+                    leased_worktree: false,
+                    mcp_config_path: None,
+                    world_skill_dir: None,
+                    briefing: acr_core::briefing::SeatBriefingSnapshot {
+                        persona_section: None,
+                        world_prompt: None,
+                        tools: Vec::new(),
+                        working_folder: None,
+                        launch: acr_core::briefing::DriverLaunchDetails::default(),
+                        approval_mode: seat.approval_mode,
+                        autonomy_mode: seat.autonomy_mode,
+                        autonomy_settings: std::collections::BTreeMap::new(),
+                        requested_model: None,
+                        effort: None,
+                        actual_model: None,
+                        native_session_id: None,
+                        project_instruction_files: Vec::new(),
+                        trust_profile: seat.trust_profile,
+                        blocked_code: None,
+                        asks_questions: acr_core::domain::AsksQuestions::Native,
+                    },
+                    isolate_project_config: false,
+                    pre_spawn_marker: "fake-marker".into(),
+                    active_worktree: None,
+                    conversation: Some("fake-sid-1".into()),
+                },
+                shutdown_rx,
+            )
+            .await;
+
+        // Wait longer than the 2-second PINNED_IDLE_GRACE: session and task must stay alive!
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        assert!(runtime.has_active_background_tasks(&seat.seat_id).await);
+        let snap = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(snap.background_tasks.len(), 1);
+        assert_eq!(
+            snap.background_tasks[0].status,
+            BackgroundTaskStatus::Waiting
+        );
+        let taken = runtime.take_pinned_session(&seat.seat_id).await;
+        assert!(
+            taken.is_some(),
+            "pinned session was prematurely reaped while background task was active"
+        );
+        if let Some(res) = taken {
+            runtime.teardown_pinned_resources(res).await;
+        }
+        drop(shutdown_tx);
     }
 
     async fn claimed_prompt() -> (crate::DaemonHandle, OperationRecord) {

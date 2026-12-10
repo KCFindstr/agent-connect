@@ -125,6 +125,18 @@ impl DaemonHandle {
         let folder = self
             .mention_folder(&request.tree.project_id, request.tree.seat_id.as_deref())
             .await?;
+        let blocks_active_turn = matches!(
+            request.action,
+            GitAction::DiscardFiles { .. }
+                | GitAction::Commit { .. }
+                | GitAction::CheckoutBranch { .. }
+        );
+        if blocks_active_turn && self.runtime().has_active_turn_in_folder(&folder).await {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "An agent is currently working in this folder. Wait for the turn to finish or stop it before running this Git action.",
+            ));
+        }
         crate::git_actions::run_git_action(folder, request.action).await
     }
 }
