@@ -92,6 +92,8 @@ export const zhCNCore = {
   "hud.rail.system": "系统",
   "hud.updateAvailable": "更新 v{version}",
   "hud.updateAvailableHint": "Agent Connect! Re: Code v{version} 已发布，点击打开「设置 > 关于」查看更新。",
+  "hud.updateReady": "重启更新 v{version}",
+  "hud.updateReadyHint": "Agent Connect! Re: Code v{version} 已在后台下载完成，点击打开「设置 > 关于」以重启安装。",
   "hud.daemon.unauthorized": "随行会话已过期 · 请重新解锁",
 
   // ── activity ──────────────────────────────────────────────

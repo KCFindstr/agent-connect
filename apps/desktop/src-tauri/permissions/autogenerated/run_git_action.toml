@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-run-git-action"
+description = "Enables the run_git_action command without any pre-configured scope."
+commands.allow = ["run_git_action"]
+
+[[permission]]
+identifier = "deny-run-git-action"
+description = "Denies the run_git_action command without any pre-configured scope."
+commands.deny = ["run_git_action"]

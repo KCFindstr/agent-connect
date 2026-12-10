@@ -14,7 +14,7 @@ import {
   resolveUpdateActionUrl,
   sanitizeUpdateCheckResult,
 } from "./updater";
-import { parseAutoCheckPreference, useUpdateStore } from "../stores";
+import { parseAutoCheckPreference, parseCheckIntervalHours, useUpdateStore } from "../stores";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -174,6 +174,166 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
     } finally {
       demo.dispose();
     }
+
+    // Auto-download triggers automatically when enabled and canAutoInstall is true.
+    useUpdateStore.getState().resetUpdateState();
+    let downloadCalls = 0;
+    await useUpdateStore.getState().checkForUpdates({
+      source: "auto",
+      client: {
+        checkForUpdates: () => Promise.resolve({ ...cleanAvailable, canAutoInstall: true }),
+        downloadUpdate: () => {
+          downloadCalls += 1;
+          return Promise.resolve({
+            version: "0.2.0",
+            phase: "ready",
+            downloadedBytes: 1024,
+            totalBytes: 1024,
+          });
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(downloadCalls === 1, "auto-download starts in background when enabled");
+    assert(useUpdateStore.getState().downloadPhase === "ready", "store transitions to ready after download");
+
+    // Turning off auto-download skips automatic background download on check.
+    useUpdateStore.getState().resetUpdateState();
+    useUpdateStore.getState().setAutoDownloadEnabled(false);
+    let skippedCalls = 0;
+    await useUpdateStore.getState().checkForUpdates({
+      source: "auto",
+      client: {
+        checkForUpdates: () => Promise.resolve({ ...cleanAvailable, canAutoInstall: true }),
+        downloadUpdate: () => {
+          skippedCalls += 1;
+          return Promise.resolve({
+            version: "0.2.0",
+            phase: "ready",
+            downloadedBytes: 1024,
+            totalBytes: 1024,
+          });
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(skippedCalls === 0, "auto-download stays idle when user disables auto-download toggle");
+
+    // Overlapping checkForUpdates during an in-flight download must NOT wedge future download retries.
+    useUpdateStore.getState().resetUpdateState();
+    useUpdateStore.getState().setAutoDownloadEnabled(false);
+    await useUpdateStore.getState().checkForUpdates({
+      source: "manual",
+      client: { checkForUpdates: () => Promise.resolve({ ...cleanAvailable, canAutoInstall: true }) },
+    });
+    let releaseFirstDownload: (() => void) | null = null;
+    const firstDownload = useUpdateStore.getState().downloadUpdate({
+      client: {
+        downloadUpdate: () =>
+          new Promise((_, reject) => {
+            releaseFirstDownload = () => reject(new Error("transient network error"));
+          }),
+      },
+    });
+    // Start an overlapping check that increments checkGeneration while firstDownload is in flight.
+    await useUpdateStore.getState().checkForUpdates({
+      source: "manual",
+      client: { checkForUpdates: () => Promise.resolve({ ...cleanAvailable, canAutoInstall: true }) },
+    });
+    if (releaseFirstDownload) (releaseFirstDownload as () => void)();
+    await firstDownload;
+    let retryCalls = 0;
+    const retryRes = await useUpdateStore.getState().downloadUpdate({
+      client: {
+        downloadUpdate: () => {
+          retryCalls += 1;
+          return Promise.resolve({
+            version: "0.2.0",
+            phase: "ready",
+            downloadedBytes: 2048,
+            totalBytes: 2048,
+          });
+        },
+      },
+    });
+    assert(retryCalls === 1 && retryRes?.phase === "ready", "download retry succeeds after overlapping check");
+
+    // Overlapping checkForUpdates while installUpdate is active must NOT reset installing phase or trigger re-download.
+    let releaseInstall: (() => void) | null = null;
+    const installingPromise = useUpdateStore.getState().installUpdate({
+      client: {
+        installUpdate: () =>
+          new Promise<void>((resolve) => {
+            releaseInstall = resolve;
+          }),
+      },
+    });
+    assert(useUpdateStore.getState().downloadPhase === "installing", "store enters installing phase");
+    let redownloadCalls = 0;
+    await useUpdateStore.getState().checkForUpdates({
+      source: "auto",
+      client: {
+        checkForUpdates: () => Promise.resolve({ ...cleanAvailable, canAutoInstall: true }),
+        downloadUpdate: () => {
+          redownloadCalls += 1;
+          return Promise.resolve({ version: "0.2.0", phase: "ready", downloadedBytes: 1, totalBytes: 1 });
+        },
+      },
+    });
+    assert(useUpdateStore.getState().downloadPhase === "installing", "overlapping check preserves active installing phase");
+    assert(redownloadCalls === 0, "overlapping check does not restart download during install");
+    if (releaseInstall) (releaseInstall as () => void)();
+    await installingPromise;
+
+    // A transient failed recheck after an update is downloaded must preserve Ready state + Restart CTA.
+    useUpdateStore.getState().resetUpdateState();
+    await useUpdateStore.getState().checkForUpdates({
+      source: "auto",
+      client: {
+        checkForUpdates: () => Promise.resolve({ ...cleanAvailable, canAutoInstall: true }),
+        downloadUpdate: () =>
+          Promise.resolve({ version: "0.2.0", phase: "ready", downloadedBytes: 4096, totalBytes: 4096 }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(useUpdateStore.getState().downloadPhase === "ready", "update is downloaded and ready");
+    await useUpdateStore.getState().checkForUpdates({
+      source: "auto",
+      client: {
+        checkForUpdates: () =>
+          Promise.resolve({
+            status: "unavailable",
+            currentVersion: "0.1.0",
+            unavailableReason: "network",
+            checkedAt: "2026-12-10T12:00:00Z",
+          }),
+      },
+    });
+    assert(useUpdateStore.getState().downloadPhase === "ready", "ready state survives unavailable recheck");
+    assert(useUpdateStore.getState().result?.status === "update_available", "ready update metadata stays visible");
+    assert(useUpdateStore.getState().recheckError === "network", "transient recheck error is recorded separately");
+
+    await useUpdateStore.getState().checkForUpdates({
+      client: {
+        checkForUpdates: async () => ({
+          status: "unavailable",
+          currentVersion: "0.1.0",
+          unavailableReason: "invalid_response",
+          cachedUpdateInvalidated: true,
+          checkedAt: "2026-12-10T12:05:00Z",
+        }),
+      },
+    });
+    const invalidatedUpdate = useUpdateStore.getState();
+    assert(invalidatedUpdate.downloadPhase === "idle", "cache invalidation clears the ready state");
+    assert(invalidatedUpdate.downloadedVersion === null, "cache invalidation clears the downloaded version");
+    assert(invalidatedUpdate.result?.status === "unavailable", "cache invalidation exposes the failed check");
+    assert(invalidatedUpdate.result?.cachedUpdateInvalidated === true, "sanitizer preserves native cache invalidation");
+    assert(invalidatedUpdate.recheckError === null, "cache invalidation clears the earlier transient error");
+
+    assert(parseCheckIntervalHours("0") === 0, "parses startup-only interval");
+    assert(parseCheckIntervalHours("12") === 12, "parses 12-hour interval");
+    assert(parseCheckIntervalHours("invalid") === 6, "falls back to default 6-hour interval");
   } finally {
     useUpdateStore.getState().resetUpdateState();
   }
@@ -236,6 +396,41 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
   assert(aboutAvailable.includes("First highlight"), "About section renders sanitized release notes");
   assert(aboutAvailable.includes("Agent-Connect-ReCode_0.2.0_x64-setup.exe"), "About section shows matched installer");
   assert(aboutAvailable.includes("View release on GitHub"), "About section shows secondary GitHub release link");
+
+  const hudPillReadyEn = renderToStaticMarkup(<UpdateAvailablePill version="0.2.0" ready t={enT} onClick={noop} />);
+  assert(hudPillReadyEn.includes("Restart for v0.2.0"), "HUD pill switches to restart label once downloaded");
+
+  const aboutReadyAuto = renderToStaticMarkup(
+    <AppUpdateSectionView
+      currentVersion="0.1.0"
+      canCheckUpdates
+      autoCheckEnabled
+      autoDownloadEnabled
+      checking={false}
+      result={{ ...cleanAvailable, canAutoInstall: true }}
+      downloadPhase="ready"
+      downloadedVersion="0.2.0"
+      downloadedBytes={1024}
+      totalBytes={1024}
+      recheckError="network"
+      busyAgentCount={2}
+      locale="en"
+      t={enT}
+      onCheckForUpdates={noop}
+      onToggleAutoCheck={noop}
+      onToggleAutoDownload={noop}
+      onChangeCheckInterval={noop}
+      onDownloadUpdate={noop}
+      onInstallUpdate={noop}
+      onOpenTrustedUrl={noop}
+    />,
+  );
+  assert(aboutReadyAuto.includes("Restart to update v0.2.0"), "About section shows Restart to update button when ready");
+  assert(aboutReadyAuto.includes("Could not reach GitHub Releases"), "About section surfaces transient recheck error while keeping Restart button");
+  assert(aboutReadyAuto.includes("2 agent(s) are currently working"), "About section warns when agents are active");
+  assert(aboutReadyAuto.includes("Download updates automatically"), "About section renders auto-download toggle");
+  assert(aboutReadyAuto.includes("Periodic background checks"), "About section renders check interval selector");
+  assert(aboutReadyAuto.includes("Every 6 hours"), "About section renders interval options");
 
   const aboutNotPublishedZh = renderToStaticMarkup(
     <AppUpdateSectionView

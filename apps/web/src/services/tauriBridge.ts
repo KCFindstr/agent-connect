@@ -790,6 +790,8 @@ export function createTauriClient(): DaemonClient {
       await invokeFenced("set_interface_scale", { percent });
     },
     checkForUpdates: () => tauriInvoke("check_for_updates", NO_ARGS),
+    downloadUpdate: () => tauriInvoke("download_update", NO_ARGS),
+    installUpdate: () => tauriInvoke("install_update", NO_ARGS),
     getWindowFullscreen: () => invokeFenced("get_window_fullscreen", NO_ARGS),
     setWindowFullscreen: (fullscreen) => invokeFenced("set_window_fullscreen", { fullscreen }),
     getSettings: () => invokeFenced("get_settings", NO_ARGS),

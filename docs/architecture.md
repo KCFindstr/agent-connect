@@ -56,7 +56,7 @@ All durable state lives in `<data-dir>/guild.sqlite` (`SCHEMA_VERSION = 1`, `PRA
   1. `account_quotas` & `quota_history`: Provider-reported rate-limit windows (5-hour / 7-day / custom buckets).
   2. `usage_samples`: Per-turn token and reported-USD deltas (deduplicated by `(seat_id, harness_turn_id, child_key, source_frame_id)` alongside cumulative watermark baselines).
   3. `session_context_metrics`: Active context-window utilization fenced by `(daemon_epoch, conn_gen)`.
-  4. `reward_events`: Strictly append-only (`BEFORE UPDATE` / `BEFORE DELETE` abort triggers) backing model career stats.
+  4. `reward_events`: Immutable-in-place (`BEFORE UPDATE` abort trigger; explicit `DELETE` / purge allowed) backing model career stats.
 
 ### Five Orthogonal Runtime Axes
 
@@ -145,7 +145,7 @@ Per-seat rate limits prevent spam (8 speeches/min, 12 emotes/min, 6 moves/min). 
 - `build.rs` generates individual permission TOML files for every registered IPC command; `capabilities/default.json` grants them exclusively to `windows: ["main"]`.
 - `tests/command_permissions.rs` fails `cargo test -p acr-desktop` if any command is missing from the manifest or granted incorrectly.
 - `WindowStateManager` (`apps/desktop/src-tauri/src/window_settings.rs`) enforces safe `960x600` logical minimum bounds (dynamically shrunk on smaller displays, 8K sanity ceiling), persists normal bounds + maximized/fullscreen state to `<data-dir>/window-state.json` with multi-monitor work-area clamping, and exposes main-window-only `get_window_fullscreen` / `set_window_fullscreen` commands synced with `acr://window-fullscreen` events.
-- `updater.rs` exposes main-window-only `check_for_updates` over HTTPS with 512 KiB bounded reads and strict `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` URL validation.
+- `updater.rs` wraps Tauri v2's `tauri-plugin-updater` behind main-window-only `check_for_updates`, `download_update`, and `install_update` commands: checking `latest.json` from GitHub Releases, verifying minisign signatures during background download (streaming `acr://update-progress` to the UI), draining `daemon.graceful_shutdown()` prior to installation, and restarting cleanly on user confirmation.
 - Secondary `preview-*` WebViews run with zero Tauri permissions, incognito storage, locked navigation (`on_navigation`), and blocked popups (`on_new_window`).
 - External URLs (`open_external_url`) only allow compact, credential-free `https://` addresses.
 
@@ -161,7 +161,8 @@ Per-seat rate limits prevent spam (8 speeches/min, 12 emotes/min, 6 moves/min). 
   - `ArtifactCard` / `ArtifactList` (`apps/web/src/features/shared/ArtifactCard.tsx`) unifies artifact display across both the Guild Whiteboard (`PinnedArtifactsPane.tsx`) and Inspector (`ArtifactsTab.tsx`), supporting MIME inference/sniffing (`crates/acr-core/src/artifact_fs.rs`), Markdown, code/text, image/video/audio, sandboxed HTML iframes (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, defense-in-depth `<meta>` CSP, **Rendered / Source** toggle), and direct 1-click fullscreen viewing.
   - `PanelResizeHandle` (`apps/web/src/ui/primitives/PanelResizeHandle.tsx`) provides the shared resize handle across `GuildDrawer` (clamped by `drawerBounds.ts` to keep a `320px` campus gutter) and maximized `InspectorDrawer` split view (bounded by `splitLayout.ts` and persisted via `inspectorSplitWidthPx` in `uiStore`).
 
-### Known Harness Capability Gaps
+### Known Capability Gaps & Future Improvements
 
 - **ACP / Antigravity (`agy`) Per-Turn Rewind Checkpoints:** Claude Code (`--resume-session-at` + file checkpoints) and Codex (`thread/rollback`) support native turn rewind. The ACP protocol does not currently expose per-turn conversation rollback or filesystem checkpoint restoration, so Undo Turn is unavailable on ACP seats until upstream ACP exposes checkpoint primitives (or optional Git-based snapshots are added).
 - **PTY-Only Interactive TUI Slash Commands:** Commands classified as `PtyOnly` in `crates/acr-core/src/command_registry.rs` (such as `/login`, `/config`, `/doctor`, `/terminal-setup`, `/ide`) require an interactive terminal (ConPTY/PTY + terminal emulator). Structured headless driver protocols (`stream-json`, `app-server`, `acp --stdio`) do not return interactive terminal commands to execute, so these commands remain intentionally unsupported in the chat composer and should be run in the user's terminal or Settings UI (such as built-in Harness Sign-In).
+- **History Search Scalability (SQLite FTS5):** Cross-table history search (`crates/acr-core/src/sqlite/search.rs`) currently uses indexed time-order pagination combined with literal `instr(lower(...), ?)` substring matching across `messages`, `activity_log`, `whiteboard_posts`, `whiteboard_tasks`, and `agent_inbox`. This keeps the initial v1 schema simple and works well for alpha-sized local databases, but very large multi-month histories should eventually migrate to SQLite FTS5 virtual tables (with trigram or unicode61 tokenization for CJK + English queries) in an additive schema migration.

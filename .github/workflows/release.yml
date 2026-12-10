@@ -49,7 +49,7 @@ on:
         description: "Mark the GitHub Release as a prerelease"
         required: false
         type: boolean
-        default: true
+        default: false
       draft:
         description: "Create the GitHub Release as a draft"
         required: false
@@ -190,11 +190,11 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-aarch64
-            bundles: dmg
+            bundles: dmg,app
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: macos-x86_64
-            bundles: dmg
+            bundles: dmg,app
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
@@ -266,14 +266,16 @@ jobs:
       - name: Build Tauri bundles
         working-directory: apps/desktop/src-tauri
         shell: bash
-        # Uncomment optional signing secrets below after adding them in GitHub repository settings:
-        # env:
-        #   APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-        #   APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        #   APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        #   APPLE_ID: ${{ secrets.APPLE_ID }}
-        #   APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-        #   APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # Optional: set TAURI_SIGNING_PRIVATE_KEY_PASSWORD secret if your signing key uses a passphrase.
+          # Optional macOS signing secrets (uncomment after adding them in GitHub repository settings):
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           pnpm dlx --package @tauri-apps/cli@2 tauri build \
@@ -285,6 +287,7 @@ jobs:
         shell: bash
         env:
           ARTIFACT_LABEL: ${{ matrix.artifact }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           STAGING_DIR="release-staging"
@@ -305,17 +308,32 @@ jobs:
           COPIED=0
           while IFS= read -r -d '' file; do
             base="$(basename "$file")"
-            # Replace spaces with hyphens so GitHub Release URLs match SHA256SUMS.txt verbatim.
+            # Replace spaces with hyphens so GitHub Release URLs match SHA256SUMS.txt and latest.json verbatim.
             safe_name="${base// /-}"
+            # Tauri names macOS updater tarballs without an arch suffix; disambiguate arm64 vs x64 so matrix uploads never collide.
+            if [[ "$ARTIFACT_LABEL" == macos-* ]]; then
+              arch_tag="${ARTIFACT_LABEL#macos-}"
+              if [[ "$safe_name" == *.app.tar.gz ]] && [[ "$safe_name" != *"$arch_tag"* ]]; then
+                safe_name="${safe_name%.app.tar.gz}_${RELEASE_VERSION}_${arch_tag}.app.tar.gz"
+              elif [[ "$safe_name" == *.app.tar.gz.sig ]] && [[ "$safe_name" != *"$arch_tag"* ]]; then
+                safe_name="${safe_name%.app.tar.gz.sig}_${RELEASE_VERSION}_${arch_tag}.app.tar.gz.sig"
+              fi
+            fi
             cp "$file" "${STAGING_DIR}/${safe_name}"
             echo "Staged (${ARTIFACT_LABEL}): ${safe_name}"
             COPIED=$((COPIED + 1))
           done < <(find "$BUNDLE_DIR" -type f \( \
             -name "*.exe" -o \
+            -name "*.exe.sig" -o \
             -name "*.dmg" -o \
+            -name "*.app.tar.gz" -o \
+            -name "*.app.tar.gz.sig" -o \
             -name "*.AppImage" -o \
+            -name "*.AppImage.sig" -o \
             -name "*.deb" -o \
-            -name "*.rpm" \
+            -name "*.deb.sig" -o \
+            -name "*.rpm" -o \
+            -name "*.rpm.sig" \
           \) -print0)
 
           if [ "$COPIED" -eq 0 ]; then
@@ -333,8 +351,7 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Publish GitHub Release
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_only }}
+    name: Verify & Publish GitHub Release
     needs:
       - prepare
       - build
@@ -355,6 +372,93 @@ jobs:
           merge-multiple: true
           path: release-assets
 
+      - name: Generate Tauri updater latest.json
+        shell: bash
+        env:
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = "release-assets";
+            const files = fs.readdirSync(dir);
+            const tag = process.env.TAG_NAME;
+            const version = process.env.VERSION;
+            const baseUrl = `https://github.com/${process.env.REPO}/releases/download/${tag}`;
+
+            function pickSigned(predicate) {
+              const bundle = files.find((f) => !f.endsWith(".sig") && predicate(f) && files.includes(`${f}.sig`));
+              if (!bundle) return null;
+              const signature = fs.readFileSync(path.join(dir, `${bundle}.sig`), "utf8").trim();
+              if (!signature) return null;
+              return { url: `${baseUrl}/${bundle}`, signature };
+            }
+
+            const platforms = {};
+            const win = pickSigned((f) => f.endsWith("-setup.exe") || f.endsWith(".exe"));
+            if (win) {
+              platforms["windows-x86_64"] = win;
+              platforms["windows-x86_64-nsis"] = win;
+            }
+            const macArm = pickSigned((f) => f.endsWith(".app.tar.gz") && f.includes("aarch64"));
+            if (macArm) {
+              platforms["darwin-aarch64"] = macArm;
+              platforms["darwin-aarch64-app"] = macArm;
+            }
+            const macX64 = pickSigned((f) => f.endsWith(".app.tar.gz") && (f.includes("x86_64") || f.includes("x64")));
+            if (macX64) {
+              platforms["darwin-x86_64"] = macX64;
+              platforms["darwin-x86_64-app"] = macX64;
+            }
+            const linuxAppImage = pickSigned((f) => f.endsWith(".AppImage"));
+            if (linuxAppImage) {
+              platforms["linux-x86_64"] = linuxAppImage;
+              platforms["linux-x86_64-appimage"] = linuxAppImage;
+            }
+            const linuxDeb = pickSigned((f) => f.endsWith(".deb"));
+            if (linuxDeb) {
+              platforms["linux-x86_64-deb"] = linuxDeb;
+            }
+            const linuxRpm = pickSigned((f) => f.endsWith(".rpm"));
+            if (linuxRpm) {
+              platforms["linux-x86_64-rpm"] = linuxRpm;
+            }
+
+            const requiredTargets = [
+              "windows-x86_64",
+              "darwin-aarch64",
+              "darwin-x86_64",
+              "linux-x86_64",
+              "linux-x86_64-deb",
+              "linux-x86_64-rpm",
+            ];
+            const missingTargets = requiredTargets.filter((target) => !platforms[target]);
+            if (missingTargets.length > 0) {
+              console.error(
+                `::error::Incomplete Tauri updater manifest (latest.json); missing signed targets: ${missingTargets.join(", ")}. Staged files: ${files.join(", ")}`,
+              );
+              process.exit(1);
+            }
+
+            const manifest = {
+              version,
+              notes: `Agent Connect! Re: Code ${tag}`,
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+            fs.writeFileSync(path.join(dir, "latest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+            console.log("Generated latest.json with platforms:", Object.keys(platforms).join(", "));
+          '
+
+      - name: Verify updater signatures against embedded public key
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/desktop/verify-updater-manifest.mjs release-assets apps/desktop/src-tauri/tauri.conf.json
+
       - name: Generate SHA-256 checksums
         shell: bash
         run: |
@@ -369,6 +473,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_only }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -397,7 +502,12 @@ jobs:
           sha256sum -c SHA256SUMS.txt --ignore-missing
           \`\`\`
 
-          To upgrade an existing installation, close Agent Connect! Re: Code and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
+          To upgrade an existing installation, open **Settings > About** inside Agent Connect! Re: Code to download and install updates automatically, or close the app and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
+
+          ### First-Launch Note (Unsigned Alpha Builds)
+
+          - **Windows:** If SmartScreen prompts on first launch, click **More info -> Run anyway**.
+          - **macOS:** If Gatekeeper blocks an unsigned build, open **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -cr "/Applications/Agent Connect ReCode.app"\`.
           EOF
 
           # Re-verify right before publishing that an existing remote tag still resolves to TARGET_SHA.

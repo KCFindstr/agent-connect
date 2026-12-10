@@ -58,14 +58,17 @@ function useWhiteboardPod(): { podId: string | null; unread: number; latestSeq: 
 
 export function UpdateAvailablePill({
   version,
+  ready = false,
   t,
   onClick,
 }: {
   version: string;
+  ready?: boolean;
   t: TranslateFn;
   onClick: () => void;
 }): ReactElement {
-  const hint = t("hud.updateAvailableHint", { version });
+  const hint = ready ? t("hud.updateReadyHint", { version }) : t("hud.updateAvailableHint", { version });
+  const label = ready ? t("hud.updateReady", { version }) : t("hud.updateAvailable", { version });
   return (
     <GuildTooltip content={hint} side="bottom">
       <GuildButton
@@ -76,7 +79,7 @@ export function UpdateAvailablePill({
         onClick={onClick}
         className="pointer-events-auto shrink-0 shadow-md"
       >
-        <span className="pcr-tabular leading-none">{t("hud.updateAvailable", { version })}</span>
+        <span className="pcr-tabular leading-none">{label}</span>
       </GuildButton>
     </GuildTooltip>
   );
@@ -98,6 +101,12 @@ export function TopRightOrbCluster(): ReactElement {
   const canSearch = useGuildStore((state) => state.capabilities.historySearch);
   const updateVersion = useUpdateStore((state) =>
     state.result?.status === "update_available" ? (state.result.latestVersion ?? null) : null,
+  );
+  const updateReady = useUpdateStore(
+    (state) =>
+      state.downloadPhase === "ready" &&
+      state.downloadedVersion !== null &&
+      state.downloadedVersion === state.result?.latestVersion,
   );
 
   return (
@@ -155,6 +164,7 @@ export function TopRightOrbCluster(): ReactElement {
       {updateVersion ? (
         <UpdateAvailablePill
           version={updateVersion}
+          ready={updateReady}
           t={t}
           onClick={() => ui().setSettingsOpen(true, "about")}
         />

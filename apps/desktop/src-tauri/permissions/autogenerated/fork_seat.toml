@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fork-seat"
+description = "Enables the fork_seat command without any pre-configured scope."
+commands.allow = ["fork_seat"]
+
+[[permission]]
+identifier = "deny-fork-seat"
+description = "Denies the fork_seat command without any pre-configured scope."
+commands.deny = ["fork_seat"]

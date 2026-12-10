@@ -21,9 +21,11 @@ pub fn run() {
     logging::init();
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        tray::show_main_window(app);
-    }));
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .register_asynchronous_uri_scheme_protocol(
             artifact_protocol::ARTIFACT_PROTOCOL_SCHEME,
@@ -33,6 +35,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(window_settings::NotificationRate::default())
         .manage(artifact_protocol::InlineHtmlPreviewStore::default())
+        .manage(updater::UpdaterState::default())
         .setup(move |app| {
             // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised dispatch worker
             // strictly inside `.setup()` AFTER `tauri-plugin-single-instance` has verified this
@@ -233,6 +236,8 @@ pub fn run() {
             preview::open_preview_webview,
             preview::close_preview_webview,
             updater::check_for_updates,
+            updater::download_update,
+            updater::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agent Connect desktop shell");

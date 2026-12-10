@@ -28,6 +28,8 @@ fn main() {
             "get_turn_file_diff",
             "get_working_tree_changes",
             "get_working_tree_file_diff",
+            "list_git_branches",
+            "run_git_action",
             "search_project_files",
             "pick_prompt_files",
             "take_dropped_prompt_files",
@@ -47,6 +49,7 @@ fn main() {
             "set_seat_awake",
             "stop_seat_background_tasks",
             "create_seat",
+            "fork_seat",
             "update_seat",
             "retire_seat",
             "list_project_actions",
@@ -125,6 +128,8 @@ fn main() {
             "open_preview_webview",
             "close_preview_webview",
             "check_for_updates",
+            "download_update",
+            "install_update",
         ]),
     ))
     .expect("failed to run tauri-build with explicit app-command manifest");

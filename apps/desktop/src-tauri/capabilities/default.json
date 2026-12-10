@@ -33,6 +33,8 @@
     "allow-get-turn-file-diff",
     "allow-get-working-tree-changes",
     "allow-get-working-tree-file-diff",
+    "allow-list-git-branches",
+    "allow-run-git-action",
     "allow-search-project-files",
     "allow-pick-prompt-files",
     "allow-take-dropped-prompt-files",
@@ -44,7 +46,9 @@
     "allow-chat-history-around",
     "allow-set-seat-autonomy-mode",
     "allow-set-seat-awake",
+    "allow-stop-seat-background-tasks",
     "allow-create-seat",
+    "allow-fork-seat",
     "allow-update-seat",
     "allow-retire-seat",
     "allow-list-project-actions",
@@ -128,6 +132,8 @@
     "allow-stop-all-causal-chains",
     "allow-open-preview-webview",
     "allow-close-preview-webview",
-    "allow-check-for-updates"
+    "allow-check-for-updates",
+    "allow-download-update",
+    "allow-install-update"
   ]
 }

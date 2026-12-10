@@ -42,9 +42,9 @@ CREATE TABLE projects (
     accent_color TEXT NOT NULL,
     shape_glyph TEXT NOT NULL,
     collaboration_mode TEXT NOT NULL DEFAULT 'guild_swarm'
-        CHECK (collaboration_mode IN ('guild_swarm', 'native_team', 'hybrid_isolated')),
+        CHECK (length(trim(collaboration_mode)) > 0),
     default_approval_mode TEXT NULL
-        CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
+        CHECK (default_approval_mode IS NULL OR length(trim(default_approval_mode)) > 0),
     agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
     use_worktrees INTEGER NOT NULL DEFAULT 1 CHECK (use_worktrees IN (0, 1)),
@@ -67,17 +67,7 @@ CREATE TABLE projects (
 
 CREATE TABLE town_objects (
     id TEXT PRIMARY KEY NOT NULL,
-    kind TEXT NOT NULL
-        CHECK (kind IN (
-            'coding_desk',
-            'browser_bay',
-            'drawing_corner',
-            'research_nook',
-            'guild_whiteboard',
-            'quest_bell',
-            'decor',
-            'rug_pod'
-        )),
+    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
     asset_id TEXT NOT NULL,
     gx INTEGER NOT NULL,
     gz INTEGER NOT NULL,
@@ -109,13 +99,13 @@ CREATE TABLE project_founding_requests (
 CREATE TABLE agent_presets (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
-    harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
+    harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
     canonical_model_family TEXT NOT NULL,
     model_slug TEXT NOT NULL,
     default_approval_mode TEXT NOT NULL DEFAULT 'manual'
-        CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
+        CHECK (length(trim(default_approval_mode)) > 0),
     default_autonomy_mode TEXT NOT NULL DEFAULT 'work_focused'
-        CHECK (default_autonomy_mode IN ('living', 'work_focused', 'silent')),
+        CHECK (length(trim(default_autonomy_mode)) > 0),
     character_skin_id TEXT NOT NULL,
     system_prompt_override TEXT,
     effort TEXT,
@@ -129,23 +119,23 @@ VALUES ('preset-gpt', 'GPT (Codex)', 'codex', 'gpt', '', 'gpt'),
 
 CREATE TABLE seat_instances (
     seat_id TEXT PRIMARY KEY NOT NULL,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     preset_id TEXT NOT NULL REFERENCES agent_presets(id) ON DELETE RESTRICT,
     display_name TEXT NOT NULL,
-    harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
+    harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
     canonical_model_family TEXT NOT NULL,
     model_slug TEXT NOT NULL,
     effort TEXT,
-    seat_role TEXT NOT NULL DEFAULT 'lead' CHECK (seat_role IN ('lead', 'worker')),
-    lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_state IN ('active', 'retired')),
+    seat_role TEXT NOT NULL DEFAULT 'lead' CHECK (length(trim(seat_role)) > 0),
+    lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (length(trim(lifecycle_state)) > 0),
     role_monogram TEXT,
     seat_object_id TEXT REFERENCES town_objects(id) ON DELETE SET NULL,
     approval_mode TEXT NOT NULL DEFAULT 'manual'
-        CHECK (approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
+        CHECK (length(trim(approval_mode)) > 0),
     autonomy_mode TEXT NOT NULL DEFAULT 'work_focused'
-        CHECK (autonomy_mode IN ('living', 'work_focused', 'silent')),
+        CHECK (length(trim(autonomy_mode)) > 0),
     trust_profile TEXT NOT NULL DEFAULT 'untrusted'
-        CHECK (trust_profile IN ('untrusted', 'user_trusted')),
+        CHECK (length(trim(trust_profile)) > 0),
     user_paused INTEGER NOT NULL DEFAULT 0 CHECK (user_paused IN (0, 1)),
     user_asleep INTEGER NOT NULL DEFAULT 0 CHECK (user_asleep IN (0, 1))
 );
@@ -153,7 +143,7 @@ CREATE TABLE seat_instances (
 CREATE TABLE seat_creation_requests (
     client_request_id TEXT PRIMARY KEY NOT NULL,
     draft_json TEXT NOT NULL,
-    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE RESTRICT
+    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE
 );
 
 CREATE TABLE seat_personas (
@@ -190,12 +180,12 @@ CREATE TABLE seat_notice_receipts (
 CREATE TABLE harness_sessions (
     connection_id TEXT PRIMARY KEY NOT NULL,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
+    harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
     cli_version TEXT NOT NULL,
     schema_hash TEXT NOT NULL,
     harness_session_id TEXT,
     canonical_cwd TEXT NOT NULL,
-    trust_profile TEXT NOT NULL CHECK (trust_profile IN ('untrusted', 'user_trusted')),
+    trust_profile TEXT NOT NULL CHECK (length(trim(trust_profile)) > 0),
     trust_settings_hash TEXT,
     daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 1 AND daemon_epoch <= 9007199254740991),
     conn_gen INTEGER NOT NULL CHECK (conn_gen >= 1 AND conn_gen <= 9007199254740991),
@@ -286,16 +276,10 @@ CREATE TABLE operations (
     principal_id TEXT NOT NULL,
     client_request_id TEXT NOT NULL,
     request_digest TEXT NOT NULL,
-    root_causal_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE RESTRICT,
+    root_causal_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE CASCADE,
     target_thread_key TEXT NOT NULL DEFAULT 'lead',
-    kind TEXT NOT NULL CHECK (kind IN (
-        'user_prompt', 'slash_command', 'agent_wake', 'project_talk',
-        'subagent_direct_turn', 'subagent_relay_steer', 'pty_handoff'
-    )),
-    state TEXT NOT NULL CHECK (state IN (
-        'queued', 'dispatching', 'accepted', 'cancelling',
-        'indeterminate', 'completed', 'failed', 'interrupted'
-    )),
+    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
+    state TEXT NOT NULL CHECK (length(trim(state)) > 0),
     connection_id TEXT REFERENCES harness_sessions(connection_id) ON DELETE SET NULL,
     conn_gen INTEGER CHECK (conn_gen IS NULL OR (conn_gen >= 0 AND conn_gen <= 9007199254740991)),
     harness_session_id TEXT,
@@ -366,9 +350,11 @@ CREATE TABLE chat_entries (
     operation_id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
     daemon_epoch INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('streaming', 'completed', 'failed', 'interrupted', 'indeterminate')),
+    status TEXT NOT NULL CHECK (length(trim(status)) > 0),
     truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
     author_label TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -522,14 +508,14 @@ CREATE TABLE agent_inbox (
     target_seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     from_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     sender_name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('notify', 'ask', 'handoff', 'mention', 'answer')),
+    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
     text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4000),
     post_id TEXT NOT NULL,
-    root_id TEXT NOT NULL REFERENCES causal_roots(root_id),
+    root_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE CASCADE,
     depth INTEGER NOT NULL CHECK (depth > 0),
     created_at_ms INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending'
-        CHECK (state IN ('pending', 'steered', 'in_next_turn', 'woke', 'read_on_board', 'dropped')),
+        CHECK (length(trim(state)) > 0),
     delivered_at_ms INTEGER,
     delivered_op_id TEXT,
     drop_reason TEXT,
@@ -610,7 +596,7 @@ CREATE TABLE whiteboard_tasks (
     title TEXT NOT NULL,
     description_md TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'todo'
-        CHECK (status IN ('todo', 'in_progress', 'review', 'blocked', 'done')),
+        CHECK (length(trim(status)) > 0),
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1 AND version <= 9007199254740991),
     claimed_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
@@ -632,7 +618,7 @@ CREATE TABLE whiteboard_artifacts (
     source_commit_sha TEXT,
     source_rel_path TEXT NOT NULL,
     blob_path TEXT NOT NULL,
-    pinned_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE RESTRICT,
+    pinned_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     CHECK (
@@ -676,7 +662,7 @@ CREATE TABLE quota_history (
 CREATE TABLE usage_samples (
     id TEXT PRIMARY KEY NOT NULL,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
+    harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
     model_slug TEXT NOT NULL,
     actual_model TEXT,
     connection_id TEXT REFERENCES harness_sessions(connection_id) ON DELETE SET NULL,
@@ -713,12 +699,12 @@ CREATE TABLE session_context_metrics (
 
 CREATE TABLE reward_events (
     reward_id TEXT PRIMARY KEY NOT NULL,
-    harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
+    harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
     model_slug TEXT NOT NULL,
     canonical_model_family TEXT NOT NULL,
-    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE RESTRICT,
+    seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     amount INTEGER NOT NULL CHECK (amount >= -1000000 AND amount <= 1000000),
-    snack_type TEXT NOT NULL CHECK (snack_type IN ('guild_coin', 'mana_parfait', 'honey_scone', 'mvp_crown')),
+    snack_type TEXT NOT NULL CHECK (length(trim(snack_type)) > 0),
     rating INTEGER CHECK (rating IS NULL OR (rating >= 1 AND rating <= 5)),
     note TEXT,
     created_at TEXT NOT NULL,
@@ -744,20 +730,7 @@ GROUP BY canonical_model_family;
 
 CREATE TABLE activity_log (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN (
-        'turn_started',
-        'turn_completed',
-        'agent_wake_started',
-        'agent_wake_waiting',
-        'approval_requested',
-        'approval_resolved',
-        'subagent_spawned',
-        'subagent_finished',
-        'whiteboard_updated',
-        'reward_granted',
-        'build_edited',
-        'seat_notice'
-    )),
+    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     project_id TEXT,
@@ -1021,16 +994,23 @@ BEGIN
     END;
 END;
 
-CREATE TRIGGER trg_reward_events_no_delete
-BEFORE DELETE ON reward_events
-BEGIN
-    SELECT RAISE(ABORT, 'reward_events is strictly append-only');
-END;
-
 CREATE TRIGGER trg_reward_events_no_update
 BEFORE UPDATE ON reward_events
+WHEN NOT (
+    OLD.seat_id IS NOT NULL AND NEW.seat_id IS NULL
+    AND NEW.reward_id = OLD.reward_id
+    AND NEW.harness = OLD.harness
+    AND NEW.model_slug = OLD.model_slug
+    AND NEW.canonical_model_family = OLD.canonical_model_family
+    AND NEW.amount = OLD.amount
+    AND NEW.snack_type = OLD.snack_type
+    AND NEW.rating IS OLD.rating
+    AND NEW.note IS OLD.note
+    AND NEW.created_at = OLD.created_at
+    AND NEW.created_at_ms = OLD.created_at_ms
+)
 BEGIN
-    SELECT RAISE(ABORT, 'reward_events is strictly append-only');
+    SELECT RAISE(ABORT, 'reward_events rows are immutable; delete explicitly instead of updating');
 END;
 
 CREATE TRIGGER trg_seat_delete_coordinator_guard
@@ -1066,15 +1046,6 @@ WHEN NEW.seat_object_id IS NOT NULL
         AND (project_id IS NULL OR project_id = NEW.project_id))
 BEGIN
     SELECT RAISE(ABORT, 'seat station must be shared or belong to the same project');
-END;
-
-CREATE TRIGGER trg_seat_instances_protect_pinned_artifacts
-BEFORE DELETE ON seat_instances
-WHEN EXISTS (
-    SELECT 1 FROM whiteboard_artifacts WHERE pinned_by_seat_id = OLD.seat_id
-)
-BEGIN
-    SELECT RAISE(ABORT, 'cannot delete seat referenced by immutable whiteboard_artifacts (ON DELETE RESTRICT parity)');
 END;
 
 CREATE TRIGGER trg_seat_retire_coordinator_guard
@@ -1122,14 +1093,25 @@ END;
 
 CREATE TRIGGER trg_whiteboard_artifacts_immutable
 BEFORE UPDATE ON whiteboard_artifacts
+WHEN NOT (
+    OLD.pinned_by_seat_id IS NOT NULL AND NEW.pinned_by_seat_id IS NULL
+    AND NEW.artifact_id = OLD.artifact_id
+    AND NEW.project_id = OLD.project_id
+    AND NEW.title = OLD.title
+    AND NEW.sha256 = OLD.sha256
+    AND NEW.byte_size = OLD.byte_size
+    AND NEW.mime_type = OLD.mime_type
+    AND NEW.provenance_kind = OLD.provenance_kind
+    AND NEW.generated_producer IS OLD.generated_producer
+    AND NEW.source_branch IS OLD.source_branch
+    AND NEW.source_commit_sha IS OLD.source_commit_sha
+    AND NEW.source_rel_path = OLD.source_rel_path
+    AND NEW.blob_path = OLD.blob_path
+    AND NEW.created_at = OLD.created_at
+    AND NEW.created_at_ms = OLD.created_at_ms
+)
 BEGIN
     SELECT RAISE(ABORT, 'whiteboard_artifacts rows are content-addressed and immutable');
-END;
-
-CREATE TRIGGER trg_whiteboard_artifacts_no_delete
-BEFORE DELETE ON whiteboard_artifacts
-BEGIN
-    SELECT RAISE(ABORT, 'whiteboard_artifacts rows are immutable and cannot be replaced or deleted');
 END;
 
 CREATE TRIGGER trg_whiteboard_cursors_integrity_insert

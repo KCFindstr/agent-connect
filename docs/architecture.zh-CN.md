@@ -56,7 +56,7 @@
   1. `account_quotas` 与 `quota_history`：服务商回报的账户额度窗口（如 5 小时 / 7 天额度）。
   2. `usage_samples`：按轮次去重的 Token 与已上报 USD 费用增量（结合 `__watermark__` 累计水位基线）。
   3. `session_context_metrics`：按 `(daemon_epoch, conn_gen)` 隔离的实时上下文窗口占用。
-  4. `reward_events`：只追加不可修改的奖励表（由 `BEFORE UPDATE` / `BEFORE DELETE` 触发器保护），驱动模型生涯统计。
+  4. `reward_events`：禁止原地篡改的奖励表（由 `BEFORE UPDATE` 触发器保护，允许显式清理删除），驱动模型生涯统计。
 
 ### 五个正交运行时维度
 
@@ -143,7 +143,7 @@
 - `build.rs` 为每个注册的 IPC 命令生成独立权限清单，由 `capabilities/default.json` 严格限定仅授予 `windows: ["main"]`。
 - `tests/command_permissions.rs` 在 `cargo test -p acr-desktop` 中强制校验命令注册与权限清单完全一致。
 - `WindowStateManager`（`apps/desktop/src-tauri/src/window_settings.rs`）维护 `960x600` 的安全逻辑最小尺寸（小屏动态收缩、8K 安全上限），将窗口位置、尺寸、最大化与全屏状态防抖持久化至 `<data-dir>/window-state.json` 并适配多显示器工作区，同时暴露仅限主窗口调用的 `get_window_fullscreen` / `set_window_fullscreen` 命令与 `acr://window-fullscreen` 状态同步事件。
-- `updater.rs` 提供仅限主窗口的 `check_for_updates` 命令，通过仅 HTTPS 请求（512 KiB 读取上限）检查更新并严格校验 `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` 地址。
+- `updater.rs` 封装 Tauri v2 原生 `tauri-plugin-updater`，仅向主窗口暴露 `check_for_updates`、`download_update` 与 `install_update` 命令：从 GitHub Releases 读取 `latest.json`，后台下载时自动执行 minisign 签名校验并通过 `acr://update-progress` 推送进度，安装前先调用 `daemon.graceful_shutdown()` 安全关闭守护进程与 SQLite，再由用户确认后原地重启升级。
 - 二级 `preview-*` WebView 不拥有任何 Tauri 能力，启用无痕存储，锁定导航源并禁止弹窗。
 - 外部链接命令（`open_external_url`）仅允许无凭据的紧凑 `https://` 地址。
 
@@ -159,7 +159,8 @@
   - `ArtifactCard` / `ArtifactList`（`apps/web/src/features/shared/ArtifactCard.tsx`）统一了公会白板（`PinnedArtifactsPane.tsx`）与伙伴详情（`ArtifactsTab.tsx`）的产物展示，结合后端 MIME 推断与嗅探（`crates/acr-core/src/artifact_fs.rs`），支持 Markdown、代码/文本、图片/视频/音频、严格沙盒隔离的 HTML 预览（`sandbox="allow-scripts"`、`referrerPolicy="no-referrer"`、纵深 `<meta>` CSP、「渲染预览 / 源代码」切换）以及卡片级一键全屏查看。
   - `PanelResizeHandle`（`apps/web/src/ui/primitives/PanelResizeHandle.tsx`）在 `GuildDrawer`（经 `drawerBounds.ts` 限制保留 `320px` 画布宽度）与铺满窗口的 `InspectorDrawer` 分栏视图（经 `splitLayout.ts` 约束边界并持久化至 `uiStore.inspectorSplitWidthPx`）中复用同一拖动分隔手柄。
 
-### 已知底层能力边界
+### 已知能力边界与后续规划
 
 - **ACP / Antigravity（`agy`）单轮回退检查点**：Claude Code（`--resume-session-at` 与文件检查点）与 Codex（`thread/rollback`）均支持原生单轮回退。当前 ACP 协议尚未提供单轮对话回滚或文件检查点恢复接口，因此 ACP 伙伴暂不显示「撤销此轮」，待上游协议补充检查点能力（或引入可选 Git 快照）后再支持。
 - **仅限 PTY 的交互式终端命令**：`crates/acr-core/src/command_registry.rs` 中标记为 `PtyOnly` 的斜杠命令（如 `/login`、`/config`、`/doctor`、`/terminal-setup`、`/ide`）依赖完整伪终端（ConPTY/PTY 与终端模拟器）。结构化无头协议（`stream-json`、`app-server`、`acp --stdio`）本身不会返回可拦截的交互式命令，因此对话输入框暂不执行此类命令，建议改用系统终端或应用内置设置页（如内置 CLI 登录流程）。
+- **历史搜索扩展性（SQLite FTS5）**：跨表历史搜索（`crates/acr-core/src/sqlite/search.rs`）当前基于时间序索引分页配合 `instr(lower(...), ?)` 字面子串扫描，覆盖 `messages`、`activity_log`、`whiteboard_posts`、`whiteboard_tasks` 与 `agent_inbox`。该方案在 v1 初期架构简洁且适用于中小体量本地数据库；未来随着长期历史积累，计划通过增量数据库迁移引入 SQLite FTS5 全文索引虚拟表（兼顾中英文检索的分词或 trigram 方案）以提升大规模检索性能。

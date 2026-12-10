@@ -676,7 +676,7 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Ledger 4a: Appends an immutable reward event (`reward_events` triggers block UPDATE/DELETE).
+    /// Ledger 4a: Appends a reward event (`reward_events` trigger blocks in-place UPDATE while allowing explicit DELETE).
     pub async fn append_reward_event(&self, reward: &RewardEvent) -> CoreResult<()> {
         self.append_reward_event_authorized(&crate::policy::Principal::Desktop, reward)
             .await

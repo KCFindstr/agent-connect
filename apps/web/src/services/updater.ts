@@ -118,6 +118,7 @@ export function sanitizeUpdateCheckResult(raw: unknown, fallbackVersion: string)
   const downloadAssetName = downloadUrl ? optionalNonEmptyString(raw.downloadAssetName) : undefined;
   const releaseNotes = optionalNonEmptyString(raw.releaseNotes);
   const publishedAt = optionalNonEmptyString(raw.publishedAt);
+  const canAutoInstall = typeof raw.canAutoInstall === "boolean" ? raw.canAutoInstall : undefined;
 
   if (raw.status === "update_available") {
     if (!latestVersion || !releaseUrl) {
@@ -133,6 +134,7 @@ export function sanitizeUpdateCheckResult(raw: unknown, fallbackVersion: string)
       ...(downloadAssetName ? { downloadAssetName } : {}),
       ...(releaseNotes ? { releaseNotes } : {}),
       ...(publishedAt ? { publishedAt } : {}),
+      ...(canAutoInstall !== undefined ? { canAutoInstall } : {}),
       checkedAt,
     };
   }
@@ -144,12 +146,16 @@ export function sanitizeUpdateCheckResult(raw: unknown, fallbackVersion: string)
       ...(latestVersion ? { latestVersion } : {}),
       ...(releaseUrl ? { releaseUrl } : {}),
       ...(publishedAt ? { publishedAt } : {}),
+      ...(canAutoInstall !== undefined ? { canAutoInstall } : {}),
       checkedAt,
     };
   }
 
   const unavailableReason = isUnavailableReason(raw.unavailableReason) ? raw.unavailableReason : "network";
-  return makeUnavailableUpdateResult(currentVersion, unavailableReason, checkedAt);
+  return {
+    ...makeUnavailableUpdateResult(currentVersion, unavailableReason, checkedAt),
+    ...(raw.cachedUpdateInvalidated === true ? { cachedUpdateInvalidated: true } : {}),
+  };
 }
 
 /** Preferred validated download URL for the primary update button (direct installer or release page). */

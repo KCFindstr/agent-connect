@@ -1102,16 +1102,13 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
         .await
         .unwrap();
 
-    // `INSERT OR REPLACE` bypass attempt on append-only `reward_events` MUST fail (F10 recursive_triggers).
-    let replace_attempt = sqlx::query(
-        "INSERT OR REPLACE INTO reward_events (reward_id, harness, model_slug, canonical_model_family, seat_id, amount, snack_type, rating, created_at, created_at_ms)
-         VALUES ('rw-g9-1', 'claude_code', 'claude-sonnet-4-5', 'claude', 'seat-claude-lead', 9999, 'guild_coin', 5, '2026-11-24T00:00:00Z', 1)",
-    )
-    .execute(store.pool())
-    .await;
-    assert!(replace_attempt.is_err());
+    // In-place `UPDATE` on `reward_events` MUST fail while explicit purge (`DELETE`) is allowed.
+    let update_attempt = sqlx::query("UPDATE reward_events SET amount = 9999 WHERE reward_id = 'rw-g9-1'")
+        .execute(store.pool())
+        .await;
+    assert!(update_attempt.is_err());
 
-    // Pin immutable artifact and verify UPDATE & DELETE & INSERT OR REPLACE all fail.
+    // Pin immutable artifact: in-place UPDATE MUST fail while explicit DELETE succeeds cleanly.
     let art = store
         .pin_whiteboard_artifact(
             &"proj-starter-guild".into(),
@@ -1129,12 +1126,78 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
         .await
         .unwrap();
     assert!(
-        sqlx::query("DELETE FROM whiteboard_artifacts WHERE artifact_id = ?")
+        sqlx::query("UPDATE whiteboard_artifacts SET title = 'Tampered' WHERE artifact_id = ?")
             .bind(&art.artifact_id)
             .execute(store.pool())
             .await
             .is_err()
     );
+    assert!(
+        sqlx::query("DELETE FROM whiteboard_artifacts WHERE artifact_id = ?")
+            .bind(&art.artifact_id)
+            .execute(store.pool())
+            .await
+            .is_ok()
+    );
+
+    // Deleting a non-coordinator seat with both reward_events and pinned whiteboard_artifacts
+    // MUST succeed via ON DELETE SET NULL without tripping immutability triggers.
+    sqlx::query(
+        "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role)
+         VALUES ('seat-temp-del', 'proj-starter-guild', 'preset-claude', 'Temp', 'claude_code', 'claude', 'claude-sonnet-4-5', 'worker')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store
+        .append_reward_event(&acr_core::ledgers::RewardEvent {
+            reward_id: "rw-g9-temp-seat".into(),
+            harness: HarnessKind::ClaudeCode,
+            model_slug: "claude-sonnet-4-5".into(),
+            canonical_model_family: "claude".into(),
+            seat_id: "seat-temp-del".into(),
+            amount: 25,
+            snack_type: SnackType::GuildCoin,
+            rating: None,
+            note: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let seat_art = store
+        .pin_whiteboard_artifact(
+            &"proj-starter-guild".into(),
+            "Temp Spec",
+            &"b".repeat(64),
+            64,
+            "text/markdown",
+            ArtifactProvenance::Generated {
+                producer: "test".into(),
+                rel_path: "temp.md".into(),
+            },
+            "blobs/bb/bbbb",
+            Some(&"seat-temp-del".into()),
+        )
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM seat_instances WHERE seat_id = 'seat-temp-del'")
+        .execute(store.pool())
+        .await
+        .expect("deleting a seat must clear reward/artifact FKs via ON DELETE SET NULL");
+    let cleared_reward_seat: Option<String> =
+        sqlx::query_scalar("SELECT seat_id FROM reward_events WHERE reward_id = 'rw-g9-temp-seat'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(cleared_reward_seat.is_none());
+    let cleared_art_seat: Option<String> = sqlx::query_scalar(
+        "SELECT pinned_by_seat_id FROM whiteboard_artifacts WHERE artifact_id = ?",
+    )
+    .bind(&seat_art.artifact_id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(cleared_art_seat.is_none());
 
     // WAL-aware online backup (`VACUUM INTO`) preserves all data & restores with incremented epoch.
     store.backup_online_to(&backup_path).await.unwrap();
@@ -1144,7 +1207,7 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
     let restored = SqliteStore::open(&backup_path, false).await.unwrap();
     assert_eq!(restored.daemon_epoch(), 2);
     let careers = restored.list_model_careers().await.unwrap();
-    assert_eq!(careers[0].coins_balance, 100);
+    assert_eq!(careers[0].coins_balance, 125);
 
     // Schema rollback guard refuses DB with future `schema_version = 999`.
     // Explicitly `drop(restored)` to release the singleton OS file lock so this tests the

@@ -1690,8 +1690,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
             downloadUrl: `${APP_INFO.repoUrl}/releases/download/v0.2.0/Agent-Connect-ReCode_0.2.0_x64-setup.exe`,
             downloadAssetName: "Agent-Connect-ReCode_0.2.0_x64-setup.exe",
             releaseNotes:
-              "- Added in-app GitHub Releases update checks and Settings > About update card.\n- Improved sandboxed HTML artifact fullscreen preview.\n- Added native fullscreen toggle and smooth resizable split panes.",
+              "- Added automatic background updates with signature verification.\n- Improved sandboxed HTML artifact fullscreen preview.\n- Added native fullscreen toggle and smooth resizable split panes.",
             publishedAt: nowIso(),
+            canAutoInstall: true,
             checkedAt: nowIso(),
           };
         }
@@ -1700,8 +1701,24 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           currentVersion: APP_INFO.version,
           latestVersion: APP_INFO.version,
           releaseUrl: `${APP_INFO.repoUrl}/releases/tag/v${APP_INFO.version}`,
+          canAutoInstall: true,
           checkedAt: nowIso(),
         };
+      }),
+    downloadUpdate: () =>
+      respond(() => ({
+        version: "0.2.0",
+        phase: "ready" as const,
+        downloadedBytes: 38_400_000,
+        totalBytes: 38_400_000,
+      })),
+    installUpdate: () =>
+      respond(() => {
+        pushToast({
+          tone: "info",
+          title: "Demo mode",
+          message: "In the desktop app, Agent Connect! Re: Code restarts to apply the downloaded update.",
+        });
       }),
     getWindowFullscreen: () => Promise.resolve(false),
     setWindowFullscreen: () => Promise.reject(new DaemonClientError("SERVICE_UNAVAILABLE", "Native fullscreen requires the desktop app")),

@@ -75,8 +75,27 @@ export type {
   QuestionSelections,
 } from "./questionDraftStore";
 
-export { AUTO_UPDATE_STORAGE_KEY, parseAutoCheckPreference, useUpdateStore } from "./updateStore";
-export type { CheckUpdatesOptions, UpdateActions, UpdateState, UpdateStore } from "./updateStore";
+export {
+  AUTO_DOWNLOAD_STORAGE_KEY,
+  AUTO_UPDATE_STORAGE_KEY,
+  CHECK_INTERVAL_OPTIONS,
+  CHECK_INTERVAL_STORAGE_KEY,
+  DEFAULT_CHECK_INTERVAL_HOURS,
+  parseAutoCheckPreference,
+  parseAutoDownloadPreference,
+  parseCheckIntervalHours,
+  useUpdateStore,
+} from "./updateStore";
+export type {
+  CheckUpdatesOptions,
+  DownloadUpdateOptions,
+  InstallUpdateOptions,
+  UpdateActions,
+  UpdateCheckIntervalHours,
+  UpdateInstallPhase,
+  UpdateState,
+  UpdateStore,
+} from "./updateStore";
 
 export * from "./selectors";
 export * from "./hooks";

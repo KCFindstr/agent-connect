@@ -2142,6 +2142,7 @@ impl SqliteStore {
         stored_payload: StoredBuildUndoPayload,
         now: chrono::DateTime<Utc>,
     ) -> CoreResult<BuildUndoEntry> {
+        const MAX_BUILD_UNDO_ENTRIES: i64 = 500;
         let inverse_json = serde_json::to_string(&stored_payload)?;
         let res = sqlx::query(
             "INSERT INTO build_undo_log (description, inverse_request_json, created_at, created_at_ms)
@@ -2155,6 +2156,18 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(format!("failed persisting build_undo_log entry: {e}")))?;
         let row_id = res.last_insert_rowid();
+
+        sqlx::query(
+            "DELETE FROM build_undo_log
+             WHERE id <= COALESCE(
+                 (SELECT id FROM build_undo_log ORDER BY id DESC LIMIT 1 OFFSET ?),
+                 0
+             )",
+        )
+        .bind(MAX_BUILD_UNDO_ENTRIES)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed trimming build_undo_log: {e}")))?;
 
         Ok(BuildUndoEntry {
             undo_id: format!("undo-{row_id}"),

@@ -470,6 +470,8 @@ export type UpdateUnavailableReason =
   | "invalid_response"
   | "unsupported_transport";
 
+export type UpdateDownloadPhase = "downloading" | "ready" | "error";
+
 export interface UpdateCheckResult {
   status: UpdateCheckStatus;
   currentVersion: string;
@@ -481,7 +483,18 @@ export interface UpdateCheckResult {
   releaseNotes?: string;
   publishedAt?: string;
   unavailableReason?: UpdateUnavailableReason;
+  /** The native updater discarded its cached update during this check. */
+  cachedUpdateInvalidated?: boolean;
+  canAutoInstall?: boolean;
   checkedAt: string;
+}
+
+export interface UpdateDownloadProgress {
+  version: string;
+  phase: UpdateDownloadPhase;
+  downloadedBytes: number;
+  totalBytes?: number;
+  error?: string;
 }
 
 /** Typed registry of Tauri desktop IPC commands for client wrappers (P1-02). */
@@ -701,6 +714,14 @@ export interface TauriIpcContract {
   check_for_updates: {
     args: Record<string, never>;
     result: UpdateCheckResult;
+  };
+  download_update: {
+    args: Record<string, never>;
+    result: UpdateDownloadProgress;
+  };
+  install_update: {
+    args: Record<string, never>;
+    result: void;
   };
   restart_for_companion: { args: Record<string, never>; result: void };
   get_companion_setup: {

@@ -90,6 +90,8 @@ export const enCore = {
   "hud.rail.system": "System",
   "hud.updateAvailable": "Update v{version}",
   "hud.updateAvailableHint": "Agent Connect! Re: Code v{version} is available. Click to open Settings > About.",
+  "hud.updateReady": "Restart for v{version}",
+  "hud.updateReadyHint": "Agent Connect! Re: Code v{version} has finished downloading. Click to open Settings > About and restart.",
   "hud.daemon.unauthorized": "Companion session expired · unlock again",
 
   // ── activity ──────────────────────────────────────────────

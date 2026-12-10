@@ -1009,6 +1009,8 @@ export function createCompanionClient(): DaemonClient {
         unavailableReason: "unsupported_transport",
         checkedAt: new Date().toISOString(),
       }),
+    downloadUpdate: () => unsupported(TRANSPORT, "In-app updates"),
+    installUpdate: () => unsupported(TRANSPORT, "In-app updates"),
     getWindowFullscreen: () => unsupported(TRANSPORT, "Native fullscreen"),
     setWindowFullscreen: () => unsupported(TRANSPORT, "Native fullscreen"),
     getSettings: () => send("GET /api/v1/settings", {}, isGuildSettings),

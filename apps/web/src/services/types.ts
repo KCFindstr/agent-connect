@@ -85,6 +85,7 @@ import type {
   UpdateQueuedPromptResult,
   TauriIpcContract,
   UpdateCheckResult,
+  UpdateDownloadProgress,
   UpdateProjectRequest,
   WhiteboardArtifact,
   WhiteboardPost,
@@ -107,6 +108,8 @@ export type {
   GuildSettings,
   UpdateCheckResult,
   UpdateCheckStatus,
+  UpdateDownloadPhase,
+  UpdateDownloadProgress,
   UpdateUnavailableReason,
 } from "@acr/shared-types";
 
@@ -537,6 +540,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   showDesktopNotification(request: TauriArgs<"show_desktop_notification">): Promise<TauriResult<"show_desktop_notification">>;
   setInterfaceScale(percent: number): Promise<void>;
   checkForUpdates(): Promise<UpdateCheckResult>;
+  downloadUpdate(): Promise<UpdateDownloadProgress>;
+  installUpdate(): Promise<void>;
   getWindowFullscreen(): Promise<boolean>;
   setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   getSettings(): Promise<GuildSettings>;
