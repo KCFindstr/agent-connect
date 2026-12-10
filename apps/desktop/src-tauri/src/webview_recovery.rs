@@ -66,39 +66,38 @@ pub(crate) fn install(window: &WebviewWindow) -> tauri::Result<()> {
         let result = unsafe {
             view.controller().CoreWebView2().and_then(|webview| {
                 let budget = budget.clone();
-                let handler =
-                    ProcessFailedEventHandler::create(Box::new(move |sender, args| {
-                        let Some(webview) = sender else {
-                            return Ok(());
-                        };
-                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
-                        if let Some(args) = args {
-                            let _ = args.ProcessFailedKind(&mut kind);
+                let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                    let Some(webview) = sender else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                    if let Some(args) = args {
+                        let _ = args.ProcessFailedKind(&mut kind);
+                    }
+                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                        tracing::warn!("WebView2 browser process exited unexpectedly");
+                        return Ok(());
+                    }
+                    if should_reload_on_failure(kind) {
+                        let allowed = budget
+                            .lock()
+                            .map(|mut state| state.allow(Instant::now()))
+                            .unwrap_or(false);
+                        if allowed {
+                            tracing::warn!(
+                                kind = kind.0,
+                                "WebView2 process failed; reloading main window"
+                            );
+                            let _ = webview.Reload();
+                        } else {
+                            tracing::error!(
+                                kind = kind.0,
+                                "WebView2 process failed repeatedly; reload budget exhausted"
+                            );
                         }
-                        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                            tracing::warn!("WebView2 browser process exited unexpectedly");
-                            return Ok(());
-                        }
-                        if should_reload_on_failure(kind) {
-                            let allowed = budget
-                                .lock()
-                                .map(|mut state| state.allow(Instant::now()))
-                                .unwrap_or(false);
-                            if allowed {
-                                tracing::warn!(
-                                    kind = kind.0,
-                                    "WebView2 process failed; reloading main window"
-                                );
-                                let _ = webview.Reload();
-                            } else {
-                                tracing::error!(
-                                    kind = kind.0,
-                                    "WebView2 process failed repeatedly; reload budget exhausted"
-                                );
-                            }
-                        }
-                        Ok(())
-                    }));
+                    }
+                    Ok(())
+                }));
                 let mut token = 0;
                 webview.add_ProcessFailed(&handler, &mut token)
             })

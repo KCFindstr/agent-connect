@@ -461,7 +461,11 @@ impl SqliteStore {
              WHERE c.seat_id = ? AND c.thread_key = ?
              ORDER BY c.seq ASC"
         );
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
         let rows = sqlx::query(&query)
             .bind(source_seat_id)
             .bind(source_seat_id)

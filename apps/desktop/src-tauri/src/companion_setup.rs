@@ -121,7 +121,11 @@ impl ListenerConfig {
         self.enabled != loaded.enabled || (self.enabled && self.origin != loaded.origin)
     }
 
-    fn configure(&self, config: &mut DaemonConfig, web_dir: PathBuf) -> CoreResult<Option<TcpListener>> {
+    fn configure(
+        &self,
+        config: &mut DaemonConfig,
+        web_dir: PathBuf,
+    ) -> CoreResult<Option<TcpListener>> {
         let (mode, origin, bind, listener) = match self.origin.as_deref() {
             Some(origin) if origin.starts_with("https://") => (
                 CompanionTransportMode::LanHttps,
@@ -137,9 +141,15 @@ impl ListenerConfig {
                     ))?,
                 };
                 let explicit = origin.is_some_and(|value| value[7..].contains(':'));
-                let listener = reserve_lan_listener(*requested.ip(), explicit.then_some(requested.port()))?;
-                let SocketAddr::V4(address) = listener.local_addr().map_err(|err| CoreError::Storage(err.to_string()))? else {
-                    return Err(CoreError::Storage("Companion requires an IPv4 listener".into()));
+                let listener =
+                    reserve_lan_listener(*requested.ip(), explicit.then_some(requested.port()))?;
+                let SocketAddr::V4(address) = listener
+                    .local_addr()
+                    .map_err(|err| CoreError::Storage(err.to_string()))?
+                else {
+                    return Err(CoreError::Storage(
+                        "Companion requires an IPv4 listener".into(),
+                    ));
                 };
                 (
                     CompanionTransportMode::LanHttp,
@@ -159,9 +169,14 @@ impl ListenerConfig {
 
 fn reserve_lan_listener(ip: Ipv4Addr, port: Option<u16>) -> CoreResult<TcpListener> {
     let mut result = TcpListener::bind((ip, port.unwrap_or(PORT)));
-    if port.is_none() && result.as_ref().is_err_and(|err|
-        matches!(err.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
-    ) {
+    if port.is_none()
+        && result.as_ref().is_err_and(|err| {
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            )
+        })
+    {
         result = TcpListener::bind((ip, 0));
     }
     result.map_err(|err| CoreError::Storage(format!("Could not start Companion on {ip}: {err}")))
@@ -170,16 +185,20 @@ fn reserve_lan_listener(ip: Ipv4Addr, port: Option<u16>) -> CoreResult<TcpListen
 fn detect_lan_address() -> Option<SocketAddrV4> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     // Connecting UDP probes asks the OS for a route without sending traffic.
-    [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 168, 1, 1),
-     Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(172, 16, 0, 1)]
-        .into_iter()
-        .find_map(|destination| {
-            socket.connect((destination, 9)).ok()?;
-            match socket.local_addr().ok()? {
-                SocketAddr::V4(local) if local.ip().is_private() => Some(local),
-                _ => None,
-            }
-        })
+    [
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(172, 16, 0, 1),
+    ]
+    .into_iter()
+    .find_map(|destination| {
+        socket.connect((destination, 9)).ok()?;
+        match socket.local_addr().ok()? {
+            SocketAddr::V4(local) if local.ip().is_private() => Some(local),
+            _ => None,
+        }
+    })
 }
 
 fn setup_lock_error() -> CoreError {
@@ -226,7 +245,9 @@ pub async fn save_companion_setup(
                     let origin = origin.trim_end_matches('/');
                     let normalized = origin.split_once("://").map_or_else(
                         || origin.to_owned(),
-                        |(scheme, authority)| format!("{}://{authority}", scheme.to_ascii_lowercase()),
+                        |(scheme, authority)| {
+                            format!("{}://{authority}", scheme.to_ascii_lowercase())
+                        },
                     );
                     if let Some(authority) = normalized.strip_prefix("http://") {
                         let address = companion_lan_address(&normalized)?;
@@ -254,8 +275,14 @@ pub async fn save_companion_setup(
 }
 
 #[tauri::command]
-pub async fn restart_for_companion(app: tauri::AppHandle, daemon: State<'_, DaemonHandle>) -> Result<(), CoreRejection> {
-    daemon.graceful_shutdown().await.map_err(|err| err.to_wire_rejection())?;
+pub async fn restart_for_companion(
+    app: tauri::AppHandle,
+    daemon: State<'_, DaemonHandle>,
+) -> Result<(), CoreRejection> {
+    daemon
+        .graceful_shutdown()
+        .await
+        .map_err(|err| err.to_wire_rejection())?;
     app.request_restart();
     Ok(())
 }
@@ -268,7 +295,10 @@ mod tests {
     fn automatic_lan_port_falls_back_when_the_preferred_port_is_taken() {
         let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT));
         if let Err(err) = &occupied {
-            assert!(matches!(err.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied));
+            assert!(matches!(
+                err.kind(),
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            ));
         }
         let listener = reserve_lan_listener(Ipv4Addr::LOCALHOST, None).unwrap();
         let active_port = listener.local_addr().unwrap().port();

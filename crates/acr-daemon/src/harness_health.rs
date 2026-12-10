@@ -173,7 +173,8 @@ pub(crate) async fn probe_drivers(
             let mut health = tokio::time::timeout(Duration::from_secs(25), driver.probe_health())
                 .await
                 .unwrap_or_else(|_| {
-                    let mut health = HarnessHealth::new(harness, HarnessInstallState::HandshakeFailed);
+                    let mut health =
+                        HarnessHealth::new(harness, HarnessInstallState::HandshakeFailed);
                     health.reason_code = Some("PROBE_TIMEOUT".into());
                     health
                 });
@@ -220,7 +221,9 @@ impl DaemonHandle {
         }
         let path = tokio::task::spawn_blocking(move || {
             if let Some(path) = &path {
-                use acr_drivers::discovery::{validate_executable, verify_vendor_artifact_identity};
+                use acr_drivers::discovery::{
+                    validate_executable, verify_vendor_artifact_identity,
+                };
                 let check = validate_executable(std::path::Path::new(path))
                     .and_then(|binary| verify_vendor_artifact_identity(harness, None, &binary));
                 check.map_err(|err| {
@@ -321,10 +324,7 @@ impl DaemonHandle {
     ) -> CoreResult<()> {
         self.require_desktop(principal, Some(epoch))?;
         let trimmed = input.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 4096
-            || trimmed.contains(['\0', '\r', '\n'])
-        {
+        if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains(['\0', '\r', '\n']) {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
                 "Paste a single-line sign-in code from your browser.",
@@ -505,8 +505,7 @@ impl DaemonHandle {
             });
         }
 
-        let (agy_update_key, agy_update_value) =
-            acr_drivers::process::AGY_DISABLE_AUTO_UPDATE_ENV;
+        let (agy_update_key, agy_update_value) = acr_drivers::process::AGY_DISABLE_AUTO_UPDATE_ENV;
         let mut command = Command::new(&binary.canonical_path);
         command
             .args(spec.args)
@@ -603,8 +602,12 @@ impl DaemonHandle {
                         pending.drain(..boundary);
                     }
 
-                    let mut emit_snapshot: Option<(Option<String>, bool, Option<String>, Option<String>)> =
-                        None;
+                    let mut emit_snapshot: Option<(
+                        Option<String>,
+                        bool,
+                        Option<String>,
+                        Option<String>,
+                    )> = None;
                     {
                         let mut guard = state_slot.lock().await;
                         let mut changed = false;
@@ -806,9 +809,7 @@ pub(crate) fn friendly_executable_error(
     match err {
         acr_drivers::DriverError::VerificationFailed(_) => {
             if cfg!(windows) {
-                format!(
-                    "That file is not the {expected} executable. Choose `{expected}.exe`."
-                )
+                format!("That file is not the {expected} executable. Choose `{expected}.exe`.")
             } else {
                 format!("That file is not the {expected} executable. Choose `{expected}`.")
             }
@@ -1020,15 +1021,26 @@ fn extract_device_user_code(line: &str) -> Option<String> {
     if !lower.contains("code") || lower.contains("https://") {
         return None;
     }
-    for token in line.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ':' | ',' | '.')) {
+    for token in line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ':' | ',' | '.'
+            )
+    }) {
         let Some((left, right)) = token.split_once('-') else {
             continue;
         };
         if (3..=6).contains(&left.len())
             && (3..=6).contains(&right.len())
-            && left.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            && right.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            && (left.chars().any(|c| c.is_ascii_digit()) || right.chars().any(|c| c.is_ascii_digit()))
+            && left
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && right
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && (left.chars().any(|c| c.is_ascii_digit())
+                || right.chars().any(|c| c.is_ascii_digit()))
         {
             return Some(token.to_owned());
         }
@@ -1225,12 +1237,16 @@ mod tests {
     #[tokio::test]
     async fn stdin_line_delivery_reports_write_errors() {
         let mut ok_sink = Vec::new();
-        assert!(write_sign_in_stdin_line(&mut ok_sink, "abc#xyz").await.is_ok());
+        assert!(write_sign_in_stdin_line(&mut ok_sink, "abc#xyz")
+            .await
+            .is_ok());
         assert_eq!(ok_sink, b"abc#xyz\n");
 
         let (mut writer, reader) = tokio::io::duplex(8);
         drop(reader);
-        assert!(write_sign_in_stdin_line(&mut writer, "abc#xyz").await.is_err());
+        assert!(write_sign_in_stdin_line(&mut writer, "abc#xyz")
+            .await
+            .is_err());
     }
 
     #[test]

@@ -336,7 +336,9 @@ impl SqliteStore {
         )
         .execute(&pool)
         .await
-        .map_err(|e| CoreError::Storage(format!("failed ensuring pending_seat_forks table: {e}")))?;
+        .map_err(|e| {
+            CoreError::Storage(format!("failed ensuring pending_seat_forks table: {e}"))
+        })?;
 
         let daemon_epoch = if run_daemon_startup {
             verify_schema_and_advance_epoch(&pool).await?

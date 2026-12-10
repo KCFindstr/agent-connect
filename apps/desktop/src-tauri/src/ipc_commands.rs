@@ -423,8 +423,10 @@ pub async fn create_pairing_challenge(
 ) -> Result<CreatePairingChallengeResponse, CoreRejection> {
     if !setup.can_pair() {
         return Err(acr_core::error::CoreError::rejected(
-            acr_core::error::RejectionCode::PolicyDenied, "Enable Remote Companion and restart the desktop app before pairing",
-        ).to_wire_rejection());
+            acr_core::error::RejectionCode::PolicyDenied,
+            "Enable Remote Companion and restart the desktop app before pairing",
+        )
+        .to_wire_rejection());
     }
     let (ch, pairing_url) = daemon
         .create_companion_pairing_challenge(scopes, ttl_secs)
@@ -850,7 +852,8 @@ pub async fn change_harness_executable(
         });
         let Some(chosen) = receive.await.map_err(|_| {
             CoreError::Storage("could not open the file picker".into()).to_wire_rejection()
-        })? else {
+        })?
+        else {
             return Ok(None);
         };
         let path = chosen

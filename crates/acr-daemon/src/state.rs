@@ -172,8 +172,9 @@ pub struct DaemonHandle {
     retention_wake: Arc<tokio::sync::Notify>,
     pub(crate) provider_usage_cache: Arc<crate::history::ProviderUsageCache>,
     pub(crate) harness_health_cache: Arc<Mutex<crate::harness_health::HealthCache>>,
-    pub(crate) harness_sign_ins:
-        Arc<Mutex<HashMap<acr_core::domain::HarnessKind, crate::harness_health::ActiveHarnessSignIn>>>,
+    pub(crate) harness_sign_ins: Arc<
+        Mutex<HashMap<acr_core::domain::HarnessKind, crate::harness_health::ActiveHarnessSignIn>>,
+    >,
     background_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutdown_started: Arc<AtomicBool>,
     shutdown_done_tx: Arc<watch::Sender<bool>>,
@@ -224,7 +225,10 @@ pub enum WorkspacePathMode {
 
 fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
     let invalid = || {
-        CoreError::rejected(RejectionCode::InvalidInput, "expected an absolute local file path")
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "expected an absolute local file path",
+        )
     };
     let path = Path::new(path);
     #[cfg(windows)]
@@ -232,7 +236,10 @@ fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
         use std::path::{Component, Prefix};
         let path = acr_core::artifact_fs::normalize_windows_verbatim_prefix(path)?;
         if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
-            || path.components().skip(1).any(|part| part.as_os_str().to_string_lossy().contains(':'))
+            || path
+                .components()
+                .skip(1)
+                .any(|part| part.as_os_str().to_string_lossy().contains(':'))
         {
             return Err(invalid());
         }
@@ -245,7 +252,8 @@ fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
         )
     })?;
     #[cfg(windows)]
-    if !matches!(canonical.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))) {
+    if !matches!(canonical.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+    {
         return Err(invalid());
     }
     let name = canonical
@@ -1202,7 +1210,9 @@ impl DaemonHandle {
         principal: &Principal,
         approval_id: &str,
     ) -> CoreResult<ApprovalFullPayloadView> {
-        self.store.read_approval_full_payload(principal, approval_id).await
+        self.store
+            .read_approval_full_payload(principal, approval_id)
+            .await
     }
 
     pub async fn decide_approval(
@@ -1697,13 +1707,23 @@ impl DaemonHandle {
                     filenames: Vec<&'a str>,
                 }
                 let path = std::path::Path::new(&path);
-                let filename = path.file_name().and_then(|name| name.to_str()).map(str::to_ascii_lowercase);
-                let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+                let filename = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_ascii_lowercase);
+                let extension = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase);
                 let supported: OpenFormats<'_> = serde_json::from_str(include_str!(
                     "../../../packages/shared-types/src/workspaceOpenFormats.json"
                 ))?;
-                let can_open = filename.as_deref().is_some_and(|name| supported.filenames.contains(&name))
-                    || extension.as_deref().is_some_and(|ext| supported.extensions.contains(&ext));
+                let can_open = filename
+                    .as_deref()
+                    .is_some_and(|name| supported.filenames.contains(&name))
+                    || extension
+                        .as_deref()
+                        .is_some_and(|ext| supported.extensions.contains(&ext));
                 if !can_open {
                     return Err(CoreError::rejected(
                         RejectionCode::InvalidInput,
@@ -2684,7 +2704,11 @@ pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) ->
         }
         acr_core::domain::HarnessKind::ClaudeCode => {
             entries.extend(acr_drivers::claude::wire::build_claude_command_catalog(
-                &["compact".to_string(), "model".to_string(), "stop".to_string()],
+                &[
+                    "compact".to_string(),
+                    "model".to_string(),
+                    "stop".to_string(),
+                ],
                 &[],
                 &[],
             ));
@@ -2895,7 +2919,10 @@ mod command_catalog_tests {
 
         let claude = daemon.list_commands("seat-claude-lead").await.unwrap();
         assert!(
-            claude.entries.iter().any(|entry| entry.command_id == "claude:compact"),
+            claude
+                .entries
+                .iter()
+                .any(|entry| entry.command_id == "claude:compact"),
             "Claude baseline catalog must include /compact"
         );
         let codex_seat_id = daemon
@@ -2909,11 +2936,17 @@ mod command_catalog_tests {
             .seat_id;
         let codex = daemon.list_commands(&codex_seat_id).await.unwrap();
         assert!(
-            codex.entries.iter().any(|entry| entry.command_id == "codex:compact"),
+            codex
+                .entries
+                .iter()
+                .any(|entry| entry.command_id == "codex:compact"),
             "Codex baseline catalog must include /compact"
         );
         assert!(
-            codex.entries.iter().any(|entry| entry.command_id == "codex:review"),
+            codex
+                .entries
+                .iter()
+                .any(|entry| entry.command_id == "codex:review"),
             "Codex baseline catalog must include /review"
         );
 
@@ -2957,10 +2990,14 @@ mod command_catalog_tests {
     #[cfg(windows)]
     #[test]
     fn windows_explorer_select_raw_arg_quotes_paths_with_spaces_cleanly() {
-        let arg =
-            windows_explorer_select_raw_arg(r"\\?\C:/workspace/fixture/scratch area/hello sample.txt")
-                .unwrap();
-        assert_eq!(arg, r#"/select,"C:\workspace\fixture\scratch area\hello sample.txt""#);
+        let arg = windows_explorer_select_raw_arg(
+            r"\\?\C:/workspace/fixture/scratch area/hello sample.txt",
+        )
+        .unwrap();
+        assert_eq!(
+            arg,
+            r#"/select,"C:\workspace\fixture\scratch area\hello sample.txt""#
+        );
         assert!(windows_explorer_select_raw_arg(r#"D:\bad"quote.txt"#).is_err());
     }
 }

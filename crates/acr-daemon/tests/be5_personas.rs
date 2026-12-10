@@ -1698,9 +1698,33 @@ impl Fixture {
         .await
         .unwrap();
         for (id, kind, asset, gx, gz, project, metadata) in [
-            ("obj-rug-other", "rug_pod", "rug_pod", 20, 20, Some(OTHER_PROJECT), r#"{"w":4,"h":4}"#),
-            ("obj-bay-other", "browser_bay", "browser_bay", 21, 21, Some(OTHER_PROJECT), "{}"),
-            ("obj-sofa-on-other-rug", "decor", "prop_sofa", 23, 23, None, "{}"),
+            (
+                "obj-rug-other",
+                "rug_pod",
+                "rug_pod",
+                20,
+                20,
+                Some(OTHER_PROJECT),
+                r#"{"w":4,"h":4}"#,
+            ),
+            (
+                "obj-bay-other",
+                "browser_bay",
+                "browser_bay",
+                21,
+                21,
+                Some(OTHER_PROJECT),
+                "{}",
+            ),
+            (
+                "obj-sofa-on-other-rug",
+                "decor",
+                "prop_sofa",
+                23,
+                23,
+                None,
+                "{}",
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
@@ -1766,13 +1790,23 @@ async fn other_agents_read_what_was_said_emoted_and_walked() {
     let fixture = boot().await;
     let said = json!({ "text": "Coffee?", "emotion": "happy" });
     assert!(!fixture.tool("world_speak", said).await.denied);
-    assert!(!fixture.tool("world_emote", json!({ "emote": "wave" })).await.denied);
+    assert!(
+        !fixture
+            .tool("world_emote", json!({ "emote": "wave" }))
+            .await
+            .denied
+    );
     let walked = fixture
         .tool("world_move_to", json!({ "target": "research_nook" }))
         .await;
     assert!(!walked.denied, "{}", walked.text_content);
     // A refusal is not an event.
-    assert!(fixture.tool("world_emote", json!({ "emote": "moonwalk" })).await.denied);
+    assert!(
+        fixture
+            .tool("world_emote", json!({ "emote": "moonwalk" }))
+            .await
+            .denied
+    );
 
     let read = fixture
         .tool_as(GPT, "conn-gpt", "world_recent_events", json!({}))
@@ -1792,17 +1826,29 @@ async fn other_agents_read_what_was_said_emoted_and_walked() {
 
     let latest = read.structured_content["latestSeq"].as_u64().unwrap();
     let newer = fixture
-        .tool_as(GPT, "conn-gpt", "world_recent_events", json!({ "after_seq": latest }))
+        .tool_as(
+            GPT,
+            "conn-gpt",
+            "world_recent_events",
+            json!({ "after_seq": latest }),
+        )
         .await;
     assert!(events_of(&newer).is_empty());
     let last = fixture
-        .tool_as(GPT, "conn-gpt", "world_recent_events", json!({ "limit": 1 }))
+        .tool_as(
+            GPT,
+            "conn-gpt",
+            "world_recent_events",
+            json!({ "limit": 1 }),
+        )
         .await;
     assert_eq!(events_of(&last)[0]["kind"], "move");
     // The speaker reads its own events back, marked as its own.
     let own = events_of(&fixture.tool("world_recent_events", json!({})).await);
     assert_eq!(own.len(), 3);
-    assert!(own.iter().all(|event| event["self"] == true && event["seatId"] == CLAUDE));
+    assert!(own
+        .iter()
+        .all(|event| event["self"] == true && event["seatId"] == CLAUDE));
 }
 
 #[tokio::test]
@@ -1810,21 +1856,34 @@ async fn campus_scope_follows_the_guild_setting() {
     let fixture = boot().await;
     fixture.other_pod().await;
     let secret = json!({ "text": "secret plan" });
-    assert!(!fixture.tool_as(OTHER_SEAT, "conn-other", "world_speak", secret).await.denied);
+    assert!(
+        !fixture
+            .tool_as(OTHER_SEAT, "conn-other", "world_speak", secret)
+            .await
+            .denied
+    );
 
     // Scoped (the default): other pods are anonymous and their words stay with them.
-    let agents = fixture.tool("world_list_agents", json!({ "scope": "campus" })).await;
+    let agents = fixture
+        .tool("world_list_agents", json!({ "scope": "campus" }))
+        .await;
     assert_eq!(agents.structured_content["projectScoped"], true);
     let stranger = agent(&agents, OTHER_SEAT);
     assert_eq!(stranger["displayName"], "Guild Peer (Other Pod)");
     assert!(stranger.get("projectId").is_none());
-    let look = fixture.tool("world_look", json!({ "scope": "campus" })).await;
+    let look = fixture
+        .tool("world_look", json!({ "scope": "campus" }))
+        .await;
     assert!(look.structured_content.get("otherProjects").is_none());
     assert_eq!(
         look.structured_content["otherPods"],
         json!([{ "seatId": OTHER_SEAT, "displayName": "Guild Peer (Other Pod)", "sameProject": false }])
     );
-    let heard = events_of(&fixture.tool("world_recent_events", json!({ "scope": "campus" })).await);
+    let heard = events_of(
+        &fixture
+            .tool("world_recent_events", json!({ "scope": "campus" }))
+            .await,
+    );
     assert_eq!(heard.len(), 1);
     assert_eq!(heard[0]["kind"], "speak");
     assert_eq!(heard[0]["displayName"], "Guild Peer (Other Pod)");
@@ -1835,14 +1894,18 @@ async fn campus_scope_follows_the_guild_setting() {
 
     // Unscoped: the whole campus by name.
     fixture.scope_agents(false).await;
-    let agents = fixture.tool("world_list_agents", json!({ "scope": "campus" })).await;
+    let agents = fixture
+        .tool("world_list_agents", json!({ "scope": "campus" }))
+        .await;
     assert_eq!(agents.structured_content["projectScoped"], false);
     let stranger = agent(&agents, OTHER_SEAT);
     assert_eq!(stranger["displayName"], "Other Pod Dev");
     assert_eq!(stranger["projectId"], OTHER_PROJECT);
     assert_eq!(stranger["projectName"], "Other Pod");
     assert_eq!(stranger["sameProject"], false);
-    let look = fixture.tool("world_look", json!({ "scope": "campus" })).await;
+    let look = fixture
+        .tool("world_look", json!({ "scope": "campus" }))
+        .await;
     let pods = look.structured_content["otherProjects"].as_array().unwrap();
     let pod = pods
         .iter()
@@ -1854,7 +1917,11 @@ async fn campus_scope_follows_the_guild_setting() {
         .unwrap()
         .iter()
         .any(|station| station["id"] == "obj-bay-other"));
-    let heard = events_of(&fixture.tool("world_recent_events", json!({ "scope": "campus" })).await);
+    let heard = events_of(
+        &fixture
+            .tool("world_recent_events", json!({ "scope": "campus" }))
+            .await,
+    );
     assert_eq!(heard[0]["text"], "secret plan");
     assert_eq!(heard[0]["projectName"], "Other Pod");
     // A project scope is the same in both settings.
@@ -1870,11 +1937,18 @@ async fn agents_walk_to_shared_furniture_but_never_onto_another_carpet() {
     let fixture = boot().await;
     fixture.other_pod().await;
     let look = fixture.tool("world_look", json!({})).await;
-    let shared = look.structured_content["sharedFurniture"].as_array().unwrap();
+    let shared = look.structured_content["sharedFurniture"]
+        .as_array()
+        .unwrap();
     let ids: Vec<_> = shared.iter().map(|object| object["id"].clone()).collect();
     assert!(ids.contains(&json!("obj-cafe-1")) && ids.contains(&json!("obj-research-nook-1")));
-    assert!(!ids.contains(&json!("obj-sofa-on-other-rug")) && !ids.contains(&json!("obj-bay-other")));
-    let cafe = shared.iter().find(|object| object["id"] == "obj-cafe-1").unwrap();
+    assert!(
+        !ids.contains(&json!("obj-sofa-on-other-rug")) && !ids.contains(&json!("obj-bay-other"))
+    );
+    let cafe = shared
+        .iter()
+        .find(|object| object["id"] == "obj-cafe-1")
+        .unwrap();
     assert_eq!(cafe["assetId"], "prop_cafe");
     assert_eq!(cafe["label"], "Guild Café Table");
 
@@ -1887,13 +1961,21 @@ async fn agents_walk_to_shared_furniture_but_never_onto_another_carpet() {
     // Refused in either scope setting, and a refusal costs no walk.
     fixture.scope_agents(false).await;
     for target in ["obj-sofa-on-other-rug", "obj-bay-other", OTHER_SEAT] {
-        let refused = fixture.tool("world_move_to", json!({ "target": target })).await;
-        assert_eq!(refused.reason.as_deref(), Some("other_project_area"), "{target}");
+        let refused = fixture
+            .tool("world_move_to", json!({ "target": target }))
+            .await;
+        assert_eq!(
+            refused.reason.as_deref(),
+            Some("other_project_area"),
+            "{target}"
+        );
     }
-    assert!(!fixture
-        .tool("world_move_to", json!({ "target": "desk" }))
-        .await
-        .denied);
+    assert!(
+        !fixture
+            .tool("world_move_to", json!({ "target": "desk" }))
+            .await
+            .denied
+    );
 }
 
 #[tokio::test]
@@ -1924,7 +2006,8 @@ async fn peer_messages_cross_projects_only_when_the_guild_allows_it() {
         .fetch_one(pool)
         .await
         .unwrap();
-    let message = json!({ "to_seat_id": OTHER_SEAT, "message": "Can you review the API?", "mode": "ask" });
+    let message =
+        json!({ "to_seat_id": OTHER_SEAT, "message": "Can you review the API?", "mode": "ask" });
 
     let refused = fixture
         .tool_as(CLAUDE, &connection, "world_message_agent", message.clone())
@@ -1942,14 +2025,20 @@ async fn peer_messages_cross_projects_only_when_the_guild_allows_it() {
             .await;
         assert!(!sent.denied, "{}", sent.text_content);
         assert_eq!(sent.structured_content["crossProject"], true);
-        posts.push(sent.structured_content["deliveryPostId"].as_str().unwrap().to_owned());
+        posts.push(
+            sent.structured_content["deliveryPostId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
     }
     for post in &posts {
-        let board: String = sqlx::query_scalar("SELECT project_id FROM whiteboard_posts WHERE post_id = ?")
-            .bind(post)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let board: String =
+            sqlx::query_scalar("SELECT project_id FROM whiteboard_posts WHERE post_id = ?")
+                .bind(post)
+                .fetch_one(pool)
+                .await
+                .unwrap();
         assert_eq!(board, OTHER_PROJECT, "the post is on the target's board");
     }
     // Both deliveries continue the sender's chain in one bridge root of the other project.

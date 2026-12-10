@@ -221,10 +221,7 @@ async fn artifact_mentions_happy_path_not_found_cross_project_and_cap() {
         )
         .await
         .expect_err("missing artifact must be rejected");
-    assert_eq!(
-        not_found.to_wire_rejection().code,
-        RejectionCode::NotFound
-    );
+    assert_eq!(not_found.to_wire_rejection().code, RejectionCode::NotFound);
 
     // CrossProjectDenied when artifact belongs to another project.
     let cross_proj = daemon
@@ -375,8 +372,8 @@ async fn attributed_context_caps_reject_count_block_size_and_total_size() {
 }
 
 #[tokio::test]
-async fn board_artifact_tools_work_in_silent_mode_without_whiteboard_and_enforce_slicing_binary_and_project_scope()
-{
+async fn board_artifact_tools_work_in_silent_mode_without_whiteboard_and_enforce_slicing_binary_and_project_scope(
+) {
     let (daemon, dir) = boot_starter().await;
     let repo_dir = dir.0.join("repo-alpha");
     fs::create_dir_all(&repo_dir).unwrap();
@@ -539,10 +536,7 @@ async fn board_artifact_tools_work_in_silent_mode_without_whiteboard_and_enforce
         .await
         .unwrap();
     assert!(cross_read.denied);
-    assert_eq!(
-        cross_read.reason.as_deref(),
-        Some("cross_project_denied")
-    );
+    assert_eq!(cross_read.reason.as_deref(), Some("cross_project_denied"));
 
     // application/sql and uppercase APPLICATION/XHTML+XML are treated as text artifacts.
     let mut pin_sql_args = Map::new();
@@ -575,7 +569,10 @@ async fn board_artifact_tools_work_in_silent_mode_without_whiteboard_and_enforce
     let mut pin_xhtml_args = Map::new();
     pin_xhtml_args.insert("title".into(), json!("XHTML Page"));
     pin_xhtml_args.insert("rel_path".into(), json!("page.xhtml"));
-    pin_xhtml_args.insert("mime_type".into(), json!("APPLICATION/XHTML+XML; charset=utf-8"));
+    pin_xhtml_args.insert(
+        "mime_type".into(),
+        json!("APPLICATION/XHTML+XML; charset=utf-8"),
+    );
     let pin_xhtml = daemon
         .tools()
         .handle_call(&seat_a, "conn-a", "board_pin_artifact", &pin_xhtml_args)

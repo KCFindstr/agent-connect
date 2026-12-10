@@ -240,7 +240,13 @@ async fn read_workspace_file_covers_text_binary_truncation_containment_worktree_
 
     // 1. Text file read (project root)
     let view = daemon
-        .read_workspace_file(&Principal::Desktop, &project_id, None, "./src/hello.ts", None)
+        .read_workspace_file(
+            &Principal::Desktop,
+            &project_id,
+            None,
+            "./src/hello.ts",
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(view.rel_path, "src/hello.ts");
@@ -313,7 +319,13 @@ async fn read_workspace_file_covers_text_binary_truncation_containment_worktree_
 
     // 4. Raw bytes helper returns normalized path + MIME + bytes
     let (norm, mime, raw) = daemon
-        .read_workspace_file_bytes(&Principal::Desktop, &project_id, None, "./src/logo.png", None)
+        .read_workspace_file_bytes(
+            &Principal::Desktop,
+            &project_id,
+            None,
+            "./src/logo.png",
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(norm, "src/logo.png");
@@ -321,7 +333,11 @@ async fn read_workspace_file_covers_text_binary_truncation_containment_worktree_
     assert_eq!(raw, png_bytes);
 
     // 5. Relative paths still cannot escape the workspace.
-    for bad in ["../outside/secret.txt", "escape_link/secret.txt", "src/a:b.txt"] {
+    for bad in [
+        "../outside/secret.txt",
+        "escape_link/secret.txt",
+        "src/a:b.txt",
+    ] {
         let err = daemon
             .read_workspace_file(&Principal::Desktop, &project_id, None, bad, None)
             .await
@@ -489,7 +505,12 @@ async fn check_workspace_paths_filters_traversals_caps_batch_and_caches() {
     // Verify short-TTL cache returns cached entry cleanly
     fs::remove_file(repo.join("README.md")).unwrap();
     let cached = daemon
-        .check_workspace_paths(&Principal::Desktop, &project_id, None, vec!["README.md".into()])
+        .check_workspace_paths(
+            &Principal::Desktop,
+            &project_id,
+            None,
+            vec!["README.md".into()],
+        )
         .await
         .unwrap();
     assert_eq!(cached, vec!["README.md"]);
@@ -512,7 +533,12 @@ async fn check_workspace_paths_filters_traversals_caps_batch_and_caches() {
 
     // Remote principal rejected with UnavailableOnRemote
     let remote_err = daemon
-        .check_workspace_paths(&remote_principal(), &project_id, None, vec!["src/a.rs".into()])
+        .check_workspace_paths(
+            &remote_principal(),
+            &project_id,
+            None,
+            vec!["src/a.rs".into()],
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -648,7 +674,10 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         .handle_call(&seat_id, "conn-1", "board_pin_artifact", &gen_args)
         .await
         .unwrap();
-    assert!(!gen_out.denied, "expected allowed in Silent/no-WB: {gen_out:?}");
+    assert!(
+        !gen_out.denied,
+        "expected allowed in Silent/no-WB: {gen_out:?}"
+    );
     let gen_id = gen_out.structured_content["artifactId"]
         .as_str()
         .unwrap()
@@ -669,7 +698,10 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         gen_out.structured_content["mimeType"].as_str(),
         Some("image/svg+xml")
     );
-    assert!(!repo.join("arch.svg").exists(), "zero Git dirt in workspace");
+    assert!(
+        !repo.join("arch.svg").exists(),
+        "zero Git dirt in workspace"
+    );
 
     // Verify `Generated.producer` persists across SQLite reload (`get` + `list`)
     let reloaded = daemon

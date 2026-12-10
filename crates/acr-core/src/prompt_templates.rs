@@ -368,7 +368,10 @@ mod tests {
                 CollaborationMode::GuildSwarm,
                 AutonomyMode::WorkFocused,
             );
-            assert!(prompt.contains("acr://agent/<id>"), "missing agent link syntax in {locale}");
+            assert!(
+                prompt.contains("acr://agent/<id>"),
+                "missing agent link syntax in {locale}"
+            );
             assert!(
                 prompt.contains("acr://file/src/file.ts?start=42&end=58"),
                 "missing file link syntax in {locale}"

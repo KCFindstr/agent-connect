@@ -327,12 +327,13 @@ impl SqliteStore {
             ));
         }
         super::management::validate_model_defaults(&settings.default_models)?;
-        let cleaned_name: String = crate::redaction::strip_bidi_overrides(&settings.preferred_user_name)
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .collect::<String>()
-            .trim()
-            .to_owned();
+        let cleaned_name: String =
+            crate::redaction::strip_bidi_overrides(&settings.preferred_user_name)
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>()
+                .trim()
+                .to_owned();
         if cleaned_name.chars().count() > 24 {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,

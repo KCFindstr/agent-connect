@@ -51,9 +51,7 @@ impl DesktopWorkArea {
 
     fn logical_width(&self) -> u32 {
         if self.coords_are_physical {
-            (f64::from(self.width) / self.safe_scale())
-                .floor()
-                .max(1.0) as u32
+            (f64::from(self.width) / self.safe_scale()).floor().max(1.0) as u32
         } else {
             self.width.max(1)
         }
@@ -152,8 +150,14 @@ pub(crate) fn effective_min_size(
     match work_area {
         Some(area) => {
             let avail_w = area.logical_width().saturating_sub(frame_overhead.0).max(1);
-            let avail_h = area.logical_height().saturating_sub(frame_overhead.1).max(1);
-            (MIN_WINDOW_WIDTH.min(avail_w), MIN_WINDOW_HEIGHT.min(avail_h))
+            let avail_h = area
+                .logical_height()
+                .saturating_sub(frame_overhead.1)
+                .max(1);
+            (
+                MIN_WINDOW_WIDTH.min(avail_w),
+                MIN_WINDOW_HEIGHT.min(avail_h),
+            )
         }
         None => (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
     }
@@ -221,16 +225,26 @@ pub(crate) fn clamp_normal_bounds(
         let width = bounds.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
         let height = bounds.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
         let (x, y) = match (bounds.x, bounds.y) {
-            (Some(px), Some(py)) if (-16_384..=16_384).contains(&px) && (-16_384..=16_384).contains(&py) => {
+            (Some(px), Some(py))
+                if (-16_384..=16_384).contains(&px) && (-16_384..=16_384).contains(&py) =>
+            {
                 (Some(px), Some(py))
             }
             _ => (None, None),
         };
-        return NormalWindowBounds { width, height, x, y };
+        return NormalWindowBounds {
+            width,
+            height,
+            x,
+            y,
+        };
     };
 
     let avail_inner_w = area.logical_width().saturating_sub(frame_overhead.0).max(1);
-    let avail_inner_h = area.logical_height().saturating_sub(frame_overhead.1).max(1);
+    let avail_inner_h = area
+        .logical_height()
+        .saturating_sub(frame_overhead.1)
+        .max(1);
     let max_w = avail_inner_w.min(MAX_WINDOW_WIDTH).max(1);
     let max_h = avail_inner_h.min(MAX_WINDOW_HEIGHT).max(1);
     let (min_w, min_h) = effective_min_size(Some(area), frame_overhead);
@@ -257,7 +271,12 @@ pub(crate) fn clamp_normal_bounds(
         _ => (None, None),
     };
 
-    NormalWindowBounds { width, height, x, y }
+    NormalWindowBounds {
+        width,
+        height,
+        x,
+        y,
+    }
 }
 
 fn load_window_state_from_path(path: &Path) -> Option<PersistedWindowState> {
@@ -325,7 +344,9 @@ fn monitor_work_area(monitor: &Monitor) -> DesktopWorkArea {
     }
 }
 
-fn collect_monitor_areas(window: &WebviewWindow) -> (Vec<DesktopWorkArea>, Option<DesktopWorkArea>) {
+fn collect_monitor_areas(
+    window: &WebviewWindow,
+) -> (Vec<DesktopWorkArea>, Option<DesktopWorkArea>) {
     let monitors = window
         .available_monitors()
         .unwrap_or_default()
@@ -402,7 +423,11 @@ fn capture_live_normal_bounds(window: &WebviewWindow) -> Option<NormalWindowBoun
     })
 }
 
-fn apply_min_size(window: &WebviewWindow, work_area: Option<DesktopWorkArea>, overhead: (u32, u32)) {
+fn apply_min_size(
+    window: &WebviewWindow,
+    work_area: Option<DesktopWorkArea>,
+    overhead: (u32, u32),
+) {
     let (min_w, min_h) = effective_min_size(work_area, overhead);
     let _ = window.set_min_size(Some(LogicalSize::new(f64::from(min_w), f64::from(min_h))));
 }
@@ -611,7 +636,9 @@ impl WindowStateManager {
                 self.flush_now();
                 let _ = window.emit(
                     WINDOW_FULLSCREEN_EVENT,
-                    FullscreenEventPayload { fullscreen: emitted },
+                    FullscreenEventPayload {
+                        fullscreen: emitted,
+                    },
                 );
             }
             return Ok(currently_fullscreen);
@@ -741,7 +768,9 @@ pub(crate) fn handle_main_window_event(window: &Window, event: &WindowEvent) {
     #[cfg(windows)]
     if matches!(
         event,
-        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(true)
+        WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(true)
     ) {
         crate::webview_recovery::sync_surface(&webview);
     }
@@ -1285,10 +1314,8 @@ mod tests {
 
     #[test]
     fn window_state_persists_and_rejects_corrupt_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "acr-window-state-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("acr-window-state-test-{}", uuid::Uuid::new_v4()));
         let path = window_state_path(&dir);
         let state = PersistedWindowState {
             schema_version: WINDOW_STATE_SCHEMA_VERSION,
@@ -1386,10 +1413,8 @@ mod tests {
 
     #[test]
     fn debounced_flush_writes_only_latest_generation() {
-        let dir = std::env::temp_dir().join(format!(
-            "acr-window-debounce-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("acr-window-debounce-test-{}", uuid::Uuid::new_v4()));
         let path = window_state_path(&dir);
         let mgr = WindowStateManager::load(path.clone());
 

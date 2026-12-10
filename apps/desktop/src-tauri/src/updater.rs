@@ -334,7 +334,10 @@ fn pick_platform_asset(
         let Some(score) = score_asset_for_platform(&lower_name, target_os, target_arch) else {
             continue;
         };
-        if best.as_ref().is_none_or(|(best_score, _, _)| score > *best_score) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _, _)| score > *best_score)
+        {
             best = Some((score, validated_url, clean_name));
         }
     }
@@ -607,7 +610,11 @@ async fn check_for_updates_from_url(
 ) -> UpdateCheckResult {
     let checked_at = Utc::now().to_rfc3339();
     let Some(client) = build_http_client(current_version) else {
-        return unavailable_result(current_version, UpdateUnavailableReason::Network, checked_at);
+        return unavailable_result(
+            current_version,
+            UpdateUnavailableReason::Network,
+            checked_at,
+        );
     };
 
     let response = match client
@@ -853,7 +860,10 @@ mod tests {
             "2026-12-06T13:00:00Z".into(),
         );
         assert_eq!(res.status, UpdateCheckStatus::Unavailable);
-        assert_eq!(res.unavailable_reason, Some(UpdateUnavailableReason::InvalidResponse));
+        assert_eq!(
+            res.unavailable_reason,
+            Some(UpdateUnavailableReason::InvalidResponse)
+        );
         assert!(res.release_url.is_none());
 
         let untrusted_asset = serde_json::to_vec(&serde_json::json!({
@@ -928,7 +938,10 @@ mod tests {
             "2026-12-06T13:00:00Z".into(),
         );
         assert_eq!(draft.status, UpdateCheckStatus::Unavailable);
-        assert_eq!(draft.unavailable_reason, Some(UpdateUnavailableReason::NotPublished));
+        assert_eq!(
+            draft.unavailable_reason,
+            Some(UpdateUnavailableReason::NotPublished)
+        );
 
         let prerelease_payload = serde_json::to_vec(&serde_json::json!({
             "tag_name": "v0.2.0-beta.1",

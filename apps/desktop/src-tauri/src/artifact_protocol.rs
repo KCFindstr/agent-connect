@@ -821,9 +821,8 @@ fn build_head_injection(
     inline: Option<&InlineHtmlFrameOptions>,
 ) -> String {
     let meta_csp = html_artifact_meta_csp(allow_external);
-    let mut injected = format!(
-        r#"<meta http-equiv="Content-Security-Policy" content="{meta_csp}">"#
-    );
+    let mut injected =
+        format!(r#"<meta http-equiv="Content-Security-Policy" content="{meta_csp}">"#);
     if let Some(InlineHtmlFrameOptions {
         height_token,
         color,
@@ -1348,7 +1347,8 @@ mod tests {
         let Some(ArtifactRoute::InlinePreview { inline, .. }) = parse_protocol_uri(uri) else {
             panic!("expected inline preview route");
         };
-        let html = prepare_html_artifact_document("<p>Test</p>", false, None, None, inline.as_ref());
+        let html =
+            prepare_html_artifact_document("<p>Test</p>", false, None, None, inline.as_ref());
         assert!(html.contains("\"><style>:where(html,body)"));
         assert!(html.contains("color:oklch(0.8 0.1 30);font-family:system-ui;font-size:14px;font-weight:600;line-height:20px;"));
         assert!(html.contains("<script data-height-token=\"height_12345678\">"));
@@ -1373,9 +1373,18 @@ mod tests {
         assert_eq!(csp_directive(ext_csp, "object-src"), "object-src 'none'");
         assert!(csp_directive(ext_csp, "base-uri").contains("acr-artifact:"));
         assert!(!csp_directive(ext_csp, "base-uri").contains("https:"));
-        for dir in ["script-src", "style-src", "img-src", "font-src", "media-src"] {
+        for dir in [
+            "script-src",
+            "style-src",
+            "img-src",
+            "font-src",
+            "media-src",
+        ] {
             let value = csp_directive(ext_csp, dir);
-            assert!(value.contains("https:"), "expected https: in {dir}: {value}");
+            assert!(
+                value.contains("https:"),
+                "expected https: in {dir}: {value}"
+            );
             assert!(
                 value.contains("acr-artifact:"),
                 "expected acr-artifact: in {dir}: {value}"
@@ -1396,7 +1405,13 @@ mod tests {
         assert_eq!(csp_directive(off_csp, "frame-src"), "frame-src 'none'");
         assert_eq!(csp_directive(off_csp, "object-src"), "object-src 'none'");
         assert!(csp_directive(off_csp, "base-uri").contains("acr-artifact:"));
-        for dir in ["script-src", "style-src", "img-src", "font-src", "media-src"] {
+        for dir in [
+            "script-src",
+            "style-src",
+            "img-src",
+            "font-src",
+            "media-src",
+        ] {
             let value = csp_directive(off_csp, dir);
             assert!(
                 !value.contains("https:"),
@@ -1528,9 +1543,18 @@ mod tests {
         assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
 
         let nul_err = store
-            .register("proj-1".to_owned(), None, "<p>\0</p>".to_owned(), false, false)
+            .register(
+                "proj-1".to_owned(),
+                None,
+                "<p>\0</p>".to_owned(),
+                false,
+                false,
+            )
             .unwrap_err();
-        assert_eq!(nul_err.to_wire_rejection().code, RejectionCode::InvalidInput);
+        assert_eq!(
+            nul_err.to_wire_rejection().code,
+            RejectionCode::InvalidInput
+        );
 
         let mut ids = Vec::new();
         for i in 0..MAX_INLINE_HTML_PREVIEWS {
@@ -1614,12 +1638,18 @@ mod tests {
         assert!(!detect_external_urls(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle r="4"/></svg>"#
         ));
-        assert!(!detect_external_urls(r#"<img src="./local.png"><p>Offline</p>"#));
+        assert!(!detect_external_urls(
+            r#"<img src="./local.png"><p>Offline</p>"#
+        ));
         assert!(detect_external_urls(
             r#"<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>"#
         ));
-        assert!(detect_external_urls(r#"<img src="http://example.com/a.png">"#));
-        assert!(detect_external_urls(r#"<link rel="stylesheet" href="//cdn.example/a.css">"#));
+        assert!(detect_external_urls(
+            r#"<img src="http://example.com/a.png">"#
+        ));
+        assert!(detect_external_urls(
+            r#"<link rel="stylesheet" href="//cdn.example/a.css">"#
+        ));
     }
 
     #[test]
@@ -1627,7 +1657,11 @@ mod tests {
         let resp = build_workspace_asset_response("image/png", vec![0x89, b'P', b'N', b'G']);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "image/png"
         );
         assert_eq!(
@@ -1639,7 +1673,11 @@ mod tests {
             "nosniff"
         );
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "no-store"
         );
         assert_eq!(
@@ -1664,15 +1702,20 @@ mod tests {
         let Some(ArtifactRoute::InlinePreview { inline, .. }) = parse_protocol_uri(dark_uri) else {
             panic!("expected inline preview route");
         };
-        let dark_html = prepare_html_artifact_document("<div>Hi</div>", false, None, None, inline.as_ref());
+        let dark_html =
+            prepare_html_artifact_document("<div>Hi</div>", false, None, None, inline.as_ref());
         assert!(dark_html.contains(r#"<meta name="color-scheme" content="dark">"#));
         assert!(dark_html.contains("color-scheme:dark;background:transparent;color:#e6f4ff;"));
 
         let bad_uri = "http://acr-artifact.localhost/_inline%2Finl_12345678?heightToken=height_12345678&colorScheme=dark%3Bbackground%3Ared";
-        let Some(ArtifactRoute::InlinePreview { inline: bad_inline, .. }) = parse_protocol_uri(bad_uri) else {
+        let Some(ArtifactRoute::InlinePreview {
+            inline: bad_inline, ..
+        }) = parse_protocol_uri(bad_uri)
+        else {
             panic!("expected inline preview route");
         };
-        let fallback_html = prepare_html_artifact_document("<div>Hi</div>", false, None, None, bad_inline.as_ref());
+        let fallback_html =
+            prepare_html_artifact_document("<div>Hi</div>", false, None, None, bad_inline.as_ref());
         assert!(fallback_html.contains(r#"<meta name="color-scheme" content="light">"#));
         assert!(!fallback_html.contains("background:red"));
     }

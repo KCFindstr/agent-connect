@@ -2937,8 +2937,7 @@ fn finish_acp_bg_tool(
                     || v.get("taskId").is_some()
                     || v.as_str().is_some_and(|s| {
                         let low = s.to_ascii_lowercase();
-                        low.contains("running in the background")
-                            || low.contains("background task")
+                        low.contains("running in the background") || low.contains("background task")
                     })
             });
             if !is_daemon && !output_indicates_bg {

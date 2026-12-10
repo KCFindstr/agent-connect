@@ -1696,7 +1696,10 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         .await
         .unwrap();
     let p_json: Value = serde_json::from_slice(&p_bytes).unwrap();
-    assert_eq!(p_json["canonicalActionDigest"], low_app.canonical_action_digest);
+    assert_eq!(
+        p_json["canonicalActionDigest"],
+        low_app.canonical_action_digest
+    );
 
     // Separate checks: wrong Origin WITH valid CSRF -> 403, AND valid Origin WITHOUT CSRF -> 403 (P1-19).
     let dec_low_body = json!({
@@ -11652,7 +11655,12 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
 async fn local_companion_serves_http_and_authenticates_the_private_origin() {
     use acr_daemon::companion::companion_lan_address;
 
-    for invalid in ["http://0.0.0.0:41732", "http://127.0.0.1", "http://8.8.8.8", "http://example.test"] {
+    for invalid in [
+        "http://0.0.0.0:41732",
+        "http://127.0.0.1",
+        "http://8.8.8.8",
+        "http://example.test",
+    ] {
         assert!(companion_lan_address(invalid).is_err(), "{invalid}");
     }
 
@@ -11677,68 +11685,147 @@ async fn local_companion_serves_http_and_authenticates_the_private_origin() {
     )
     .unwrap();
 
-    let get = |path, host| Request::get(path).header(header::HOST, host).body(Body::empty()).unwrap();
-    let wrong_host = router.clone().oneshot(get("/api/v1/health", "other.example")).await.unwrap();
+    let get = |path, host| {
+        Request::get(path)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let wrong_host = router
+        .clone()
+        .oneshot(get("/api/v1/health", "other.example"))
+        .await
+        .unwrap();
     assert_eq!(wrong_host.status(), StatusCode::FORBIDDEN);
-    let page = router.clone().oneshot(get("/pair", authority)).await.unwrap();
+    let page = router
+        .clone()
+        .oneshot(get("/pair", authority))
+        .await
+        .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     assert!(page.headers()[header::CONTENT_SECURITY_POLICY]
-        .to_str().unwrap().contains(&format!("connect-src 'self' ws://{authority};")));
+        .to_str()
+        .unwrap()
+        .contains(&format!("connect-src 'self' ws://{authority};")));
 
     let passphrase = "LAN test passphrase";
     daemon.set_companion_passphrase(passphrase).unwrap();
-    let (challenge, url) = daemon.create_companion_pairing_challenge(vec![], None).unwrap();
+    let (challenge, url) = daemon
+        .create_companion_pairing_challenge(vec![], None)
+        .unwrap();
     assert!(url.starts_with(&format!("{origin}/pair?challenge=")));
     let payload = json!({
         "passphrase": passphrase, "challengeId": challenge.challenge_id,
         "sixDigitCode": challenge.six_digit_code, "deviceLabel": "Test phone",
         "scopes": ["companion:read", "companion:write"],
     });
-    let enroll = |origin: &str| Request::post("/api/v1/auth/enroll")
-        .header(header::HOST, authority)
-        .header(header::ORIGIN, origin)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(payload.to_string())).unwrap();
-    let wrong_origin = router.clone().oneshot(enroll("http://192.168.1.21:41732")).await.unwrap();
+    let enroll = |origin: &str| {
+        Request::post("/api/v1/auth/enroll")
+            .header(header::HOST, authority)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    let wrong_origin = router
+        .clone()
+        .oneshot(enroll("http://192.168.1.21:41732"))
+        .await
+        .unwrap();
     assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
     let enrolled = router.clone().oneshot(enroll(&origin)).await.unwrap();
     assert_eq!(enrolled.status(), StatusCode::CREATED);
     let cookie = enrolled.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(cookie.contains("HttpOnly; SameSite=Strict"));
     assert!(!cookie.contains("Secure"));
-    let snapshot = router.clone().oneshot(Request::get("/api/v1/snapshot")
-        .header(header::HOST, authority)
-        .header(header::COOKIE, cookie.split(';').next().unwrap())
-        .body(Body::empty()).unwrap()).await.unwrap();
+    let snapshot = router
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/snapshot")
+                .header(header::HOST, authority)
+                .header(header::COOKIE, cookie.split(';').next().unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(snapshot.status(), StatusCode::OK);
     let cookie_pair = cookie.split(';').next().unwrap();
-    let request = |path: &str, origin: &str| Request::post(path)
-        .header(header::HOST, authority)
-        .header(header::ORIGIN, origin)
-        .header(header::COOKIE, cookie_pair);
-    let wrong_origin = router.clone().oneshot(request("/api/v1/auth/session", "http://192.168.1.21:41732")
-        .body(Body::empty()).unwrap()).await.unwrap();
+    let request = |path: &str, origin: &str| {
+        Request::post(path)
+            .header(header::HOST, authority)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, cookie_pair)
+    };
+    let wrong_origin = router
+        .clone()
+        .oneshot(
+            request("/api/v1/auth/session", "http://192.168.1.21:41732")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
-    let resumed = router.clone().oneshot(request("/api/v1/auth/session", &origin)
-        .body(Body::empty()).unwrap()).await.unwrap();
+    let resumed = router
+        .clone()
+        .oneshot(
+            request("/api/v1/auth/session", &origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resumed.status(), StatusCode::OK);
     assert_eq!(resumed.headers()[header::CACHE_CONTROL], "no-store");
-    let body = axum::body::to_bytes(resumed.into_body(), 8192).await.unwrap();
+    let body = axum::body::to_bytes(resumed.into_body(), 8192)
+        .await
+        .unwrap();
     let session: Value = serde_json::from_slice(&body).unwrap();
     let csrf = session["csrfToken"].as_str().unwrap();
     let device_id = session["deviceId"].as_str().unwrap();
-    let no_csrf = router.clone().oneshot(request("/api/v1/auth/logout", &origin)
-        .body(Body::empty()).unwrap()).await.unwrap();
+    let no_csrf = router
+        .clone()
+        .oneshot(
+            request("/api/v1/auth/logout", &origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
-    let signed_out = router.clone().oneshot(request("/api/v1/auth/logout", &origin)
-        .header("x-acr-csrf", csrf).body(Body::empty()).unwrap()).await.unwrap();
+    let signed_out = router
+        .clone()
+        .oneshot(
+            request("/api/v1/auth/logout", &origin)
+                .header("x-acr-csrf", csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(signed_out.status(), StatusCode::NO_CONTENT);
-    assert!(signed_out.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
-    let replay = router.oneshot(Request::get("/api/v1/snapshot")
-        .header(header::HOST, authority).header(header::COOKIE, cookie_pair)
-        .body(Body::empty()).unwrap()).await.unwrap();
+    assert!(signed_out.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .contains("Max-Age=0"));
+    let replay = router
+        .oneshot(
+            Request::get("/api/v1/snapshot")
+                .header(header::HOST, authority)
+                .header(header::COOKIE, cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-    assert!(daemon.store().get_active_device(device_id).await.unwrap().is_none());
+    assert!(daemon
+        .store()
+        .get_active_device(device_id)
+        .await
+        .unwrap()
+        .is_none());
     daemon.graceful_shutdown().await.unwrap();
     drop(daemon);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -14360,11 +14447,7 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
         .unwrap();
     let seat_only_scopes = ["companion:read".to_owned(), format!("seat:{seat}")];
     store
-        .enroll_device(
-            &seat_only_device,
-            "Seat-only device",
-            &seat_only_scopes,
-        )
+        .enroll_device(&seat_only_device, "Seat-only device", &seat_only_scopes)
         .await
         .unwrap();
     let project_cookie = scoped_cookie(&project_device);

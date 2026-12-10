@@ -913,7 +913,12 @@ async fn trusting_project_requeues_untrusted_waiting_inbox_and_clears_stale_reas
     )
     .await;
     assert!(store
-        .inbox_wait(B, ChainWaitReason::NextTurn, None, Some("project_untrusted"))
+        .inbox_wait(
+            B,
+            ChainWaitReason::NextTurn,
+            None,
+            Some("project_untrusted")
+        )
         .await
         .unwrap());
     assert!(store.inbox_seats().await.unwrap().is_empty());

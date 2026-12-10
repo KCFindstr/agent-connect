@@ -736,16 +736,15 @@ impl WorldToolHandler {
                     .load_guild_settings()
                     .await?
                     .scope_agents_to_projects;
-                let after_seq = args
-                    .get("after_seq")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let limit = args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .map_or(ROOM_LOG_PAGE, |limit| {
-                        usize::try_from(limit).unwrap_or(ROOM_LOG_PAGE).clamp(1, ROOM_LOG_PAGE)
-                    });
+                let after_seq = args.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
+                let limit =
+                    args.get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(ROOM_LOG_PAGE, |limit| {
+                            usize::try_from(limit)
+                                .unwrap_or(ROOM_LOG_PAGE)
+                                .clamp(1, ROOM_LOG_PAGE)
+                        });
                 let (events, latest_seq) = self.room_log.read(after_seq, limit, |event| {
                     campus || event.project_id == seat.project_id
                 });

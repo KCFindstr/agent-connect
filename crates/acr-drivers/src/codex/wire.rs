@@ -2170,10 +2170,7 @@ fn normalize_item_started(
                         event: DriverEvent::BackgroundTaskStarted {
                             task_id: item_id.clone(),
                             task_kind: acr_core::runtime::BackgroundTaskKind::Command,
-                            title: redact_sensitive_text(&cmd)
-                                .chars()
-                                .take(120)
-                                .collect(),
+                            title: redact_sensitive_text(&cmd).chars().take(120).collect(),
                             detail: None,
                             schedule: None,
                         },

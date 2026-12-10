@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 
-use acr_core::artifact_fs::{
-    is_symlink_or_reparse, reject_symlink_or_reparse_ancestors_existing,
-};
+use acr_core::artifact_fs::{is_symlink_or_reparse, reject_symlink_or_reparse_ancestors_existing};
 use acr_core::error::{CoreError, RejectionCode};
 use acr_core::harness_health::{HarnessAuth, HarnessHealth, HarnessInstallState};
 use acr_core::sqlite::{
@@ -213,7 +211,10 @@ async fn inspect_local(
                 } else if !meta.is_file() {
                     Err(CoreError::rejected(
                         RejectionCode::InvalidInput,
-                        format!("database `{}` is not a regular file", database_path.display()),
+                        format!(
+                            "database `{}` is not a regular file",
+                            database_path.display()
+                        ),
                     ))
                 } else {
                     reject_symlink_or_reparse_ancestors_existing(&database_path)
@@ -245,8 +246,8 @@ async fn inspect_local(
                         match std::fs::File::open(&database_path) {
                             Ok(_) => match SqliteStore::inspect_database(&database_path).await {
                                 Ok(diagnostics) => {
-                                    let error =
-                                        (diagnostics.quick_check.as_slice() != ["ok"]).then(|| {
+                                    let error = (diagnostics.quick_check.as_slice() != ["ok"])
+                                        .then(|| {
                                             format!(
                                                 "SQLite quick_check failed: {}",
                                                 diagnostics.quick_check.join(", ")

@@ -257,7 +257,9 @@ mod tests {
             let mut state = RotatingState::open(&dir, 32).unwrap();
             state.write_bytes(b"first-entry-0123456789\n").unwrap();
             assert_eq!(state.written, 23);
-            state.write_bytes(b"second-entry-triggers-rotate\n").unwrap();
+            state
+                .write_bytes(b"second-entry-triggers-rotate\n")
+                .unwrap();
             assert!(dir.join(PREV_LOG_FILE_NAME).exists());
             let prev = std::fs::read_to_string(dir.join(PREV_LOG_FILE_NAME)).unwrap();
             let curr = std::fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap();

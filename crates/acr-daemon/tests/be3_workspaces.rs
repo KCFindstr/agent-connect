@@ -663,7 +663,12 @@ async fn with_no_worktrees_seats_share_the_repository_in_turns() {
     let repo = fx.repo();
     make_repo(&repo);
     fx.bind(&repo).await;
-    let project = fx.daemon.store().get_project(&PROJECT.into()).await.unwrap();
+    let project = fx
+        .daemon
+        .store()
+        .get_project(&PROJECT.into())
+        .await
+        .unwrap();
     assert!(project.no_worktrees, "new projects default to no worktrees");
 
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
@@ -1503,12 +1508,7 @@ async fn phase4_project_policy_paths_pruning_and_shelving() {
         .unwrap();
     assert!(shelved.orphaned_at.is_some());
     assert_eq!(
-        fx.daemon
-            .store()
-            .get_seat(GPT)
-            .await
-            .unwrap()
-            .project_id,
+        fx.daemon.store().get_seat(GPT).await.unwrap().project_id,
         PROJECT
     );
     assert_eq!(
@@ -1534,16 +1534,31 @@ async fn phase4_project_policy_paths_pruning_and_shelving() {
 #[tokio::test]
 async fn phase4_project_turn_limit_queues_other_seats_until_a_slot_frees() {
     let fx = boot(true).await;
-    fx.daemon.update_project(&LOCAL, UpdateProjectRequest {
-        project_id: PROJECT.into(),
-        max_concurrent_turns: Some(Some(1)),
-        ..Default::default()
-    }).await.unwrap();
+    fx.daemon
+        .update_project(
+            &LOCAL,
+            UpdateProjectRequest {
+                project_id: PROJECT.into(),
+                max_concurrent_turns: Some(Some(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let first = fx.prompt(CLAUDE, "hold-slot").await.unwrap();
     fx.reach(&first, OperationState::Accepted).await;
     let next = fx.prompt(GPT, "wait-for-slot").await.unwrap();
-    assert!(fx.daemon.store().claim_next_queued_operation().await.unwrap().is_none());
-    assert_eq!(fx.daemon.store().get_operation(&next).await.unwrap().state, OperationState::Queued);
+    assert!(fx
+        .daemon
+        .store()
+        .claim_next_queued_operation()
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        fx.daemon.store().get_operation(&next).await.unwrap().state,
+        OperationState::Queued
+    );
     assert!(fx.stop(CLAUDE).await);
     fx.reach(&next, OperationState::Accepted).await;
     assert!(fx.stop(GPT).await);

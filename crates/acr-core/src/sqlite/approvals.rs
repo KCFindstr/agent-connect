@@ -331,7 +331,10 @@ impl SqliteStore {
         principal: &Principal,
         approval_id: &str,
     ) -> CoreResult<ApprovalFullPayloadView> {
-        if !matches!(principal, Principal::Desktop | Principal::RemoteDevice { .. }) {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
                 "only Desktop or authenticated Companion devices may read full approval payloads",

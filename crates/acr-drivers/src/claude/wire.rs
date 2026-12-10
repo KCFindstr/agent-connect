@@ -2278,7 +2278,11 @@ pub fn normalize_claude_frame(
                         }
                         if matches!(
                             tool_name.as_str(),
-                            "CronCreate" | "CronDelete" | "ScheduleWakeup" | "TaskStop" | "KillShell"
+                            "CronCreate"
+                                | "CronDelete"
+                                | "ScheduleWakeup"
+                                | "TaskStop"
+                                | "KillShell"
                         ) && child_id.is_none()
                         {
                             if let Some(input) = block.get("input") {

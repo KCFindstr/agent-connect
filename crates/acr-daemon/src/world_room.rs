@@ -200,7 +200,10 @@ pub(crate) fn walk_target(
         }
     };
     // Own stations, then teammates, then shared furniture: the closest things first.
-    for object in reachable.iter().filter(|object| object.project_id.is_some()) {
+    for object in reachable
+        .iter()
+        .filter(|object| object.project_id.is_some())
+    {
         if let Some(name) = kind_name(object.kind) {
             add(name);
         }
@@ -208,7 +211,10 @@ pub(crate) fn walk_target(
     for peer in &peers {
         add(&peer.seat_id);
     }
-    for object in reachable.iter().filter(|object| object.project_id.is_none()) {
+    for object in reachable
+        .iter()
+        .filter(|object| object.project_id.is_none())
+    {
         let name = kind_name(object.kind)
             .or_else(|| (object.kind == StationKind::Decor).then_some(object.asset_id.as_str()));
         if let Some(name) = name {
@@ -394,27 +400,56 @@ mod tests {
         stranger.project_id = "proj-other".into();
         seats.push(stranger);
         let mut objects = seed.objects.clone();
-        let mut place = |id: &str, kind: StationKind, asset: &str, gx: i32, gz: i32, project: Option<&str>| {
-            let mut metadata = serde_json::Map::new();
-            if kind == StationKind::RugPod {
-                metadata.insert("w".into(), 4.into());
-                metadata.insert("h".into(), 4.into());
-            }
-            objects.push(TownObject {
-                id: id.into(),
-                kind,
-                asset_id: asset.into(),
-                gx,
-                gz,
-                rot: 0,
-                project_id: project.map(Into::into),
-                metadata,
-            });
-        };
-        place("obj-rug-other", StationKind::RugPod, "rug_pod", 20, 20, Some("proj-other"));
-        place("obj-bay-other", StationKind::BrowserBay, "browser_bay", 21, 21, Some("proj-other"));
-        place("obj-sofa-on-other-rug", StationKind::Decor, "prop_sofa", 23, 23, None);
-        place("obj-sofa-shared", StationKind::Decor, "prop_sofa", 12, 12, None);
+        let mut place =
+            |id: &str, kind: StationKind, asset: &str, gx: i32, gz: i32, project: Option<&str>| {
+                let mut metadata = serde_json::Map::new();
+                if kind == StationKind::RugPod {
+                    metadata.insert("w".into(), 4.into());
+                    metadata.insert("h".into(), 4.into());
+                }
+                objects.push(TownObject {
+                    id: id.into(),
+                    kind,
+                    asset_id: asset.into(),
+                    gx,
+                    gz,
+                    rot: 0,
+                    project_id: project.map(Into::into),
+                    metadata,
+                });
+            };
+        place(
+            "obj-rug-other",
+            StationKind::RugPod,
+            "rug_pod",
+            20,
+            20,
+            Some("proj-other"),
+        );
+        place(
+            "obj-bay-other",
+            StationKind::BrowserBay,
+            "browser_bay",
+            21,
+            21,
+            Some("proj-other"),
+        );
+        place(
+            "obj-sofa-on-other-rug",
+            StationKind::Decor,
+            "prop_sofa",
+            23,
+            23,
+            None,
+        );
+        place(
+            "obj-sofa-shared",
+            StationKind::Decor,
+            "prop_sofa",
+            12,
+            12,
+            None,
+        );
         (me, seats, objects)
     }
 
@@ -436,19 +471,39 @@ mod tests {
         assert_eq!(go("prop_sofa"), ok("object:obj-sofa-shared"));
         assert_eq!(go("seat:seat-gpt-lead"), ok("seat:seat-gpt-lead"));
         // Another project's object, seat, or anything on its carpet.
-        for target in ["obj-bay-other", "object:obj-sofa-on-other-rug", "seat-other", "seat:seat-other"] {
+        for target in [
+            "obj-bay-other",
+            "object:obj-sofa-on-other-rug",
+            "seat-other",
+            "seat:seat-other",
+        ] {
             assert_eq!(go(target), Err(WalkRefusal::OtherProject), "{target}");
         }
         // Carpets are floor, not a destination; nor is the seat itself.
-        for target in ["obj-rug-other", "obj-rug-starter-guild", "seat-claude-lead", "the moon"] {
-            assert!(matches!(go(target), Err(WalkRefusal::Unknown(_))), "{target}");
+        for target in [
+            "obj-rug-other",
+            "obj-rug-starter-guild",
+            "seat-claude-lead",
+            "the moon",
+        ] {
+            assert!(
+                matches!(go(target), Err(WalkRefusal::Unknown(_))),
+                "{target}"
+            );
         }
         let Err(WalkRefusal::Unknown(valid)) = go("nowhere") else {
             panic!("a list of valid targets");
         };
         assert!(valid.starts_with("desk, coding_desk"), "{valid}");
-        let at = |name: &str| valid.find(name).unwrap_or_else(|| panic!("{name} in {valid}"));
-        assert!(at("seat-gpt-lead") < at("research_nook"), "teammates before shared furniture");
+        let at = |name: &str| {
+            valid
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} in {valid}"))
+        };
+        assert!(
+            at("seat-gpt-lead") < at("research_nook"),
+            "teammates before shared furniture"
+        );
         assert!(at("prop_cafe") > 0);
         assert!(!valid.contains("other"), "{valid}");
     }
@@ -475,6 +530,9 @@ mod tests {
         assert!(log.read(latest, 3, |_| true).0.is_empty());
         let (all, _) = log.read(0, usize::MAX, |_| true);
         assert_eq!(all.len(), ROOM_LOG_CAPACITY, "the oldest are forgotten");
-        assert!(log.read(0, 5, |event| event.kind == RoomEventKind::Move).0.is_empty());
+        assert!(log
+            .read(0, 5, |event| event.kind == RoomEventKind::Move)
+            .0
+            .is_empty());
     }
 }

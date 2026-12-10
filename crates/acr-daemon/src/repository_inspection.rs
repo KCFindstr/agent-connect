@@ -1027,7 +1027,10 @@ mod tests {
         let changes = git.changes().await.unwrap();
         assert!(changes.git);
         assert_eq!(changes.files.len(), 1);
-        assert_eq!(changes.files[0].status, acr_core::review::WorkingTreeStatus::Untracked);
+        assert_eq!(
+            changes.files[0].status,
+            acr_core::review::WorkingTreeStatus::Untracked
+        );
         assert_eq!(changes.files[0].additions, 2);
         assert!(!changes.files[0].staged);
         assert!(changes.files[0].unstaged);

@@ -3283,21 +3283,51 @@ mod tests {
     fn infers_and_resolves_html_and_common_artifact_mime_types() {
         let html_bytes = b"<!DOCTYPE html><html><body><h1>Report</h1></body></html>";
 
-        assert_eq!(infer_artifact_mime_type("reports/summary.html", html_bytes), "text/html");
-        assert_eq!(infer_artifact_mime_type("reports/legacy.HTM", html_bytes), "text/html");
-        assert_eq!(infer_artifact_mime_type("reports/doc.xhtml", html_bytes), "application/xhtml+xml");
-        assert_eq!(infer_artifact_mime_type("docs/spec.md", b"# Spec"), "text/markdown");
-        assert_eq!(infer_artifact_mime_type("src/lib.rs", b"pub fn main() {}"), "text/x-rust");
-        assert_eq!(infer_artifact_mime_type("assets/icon.webp", b"RIFF"), "image/webp");
-        assert_eq!(infer_artifact_mime_type("assets/chart.svg", b"<svg></svg>"), "image/svg+xml");
-
-        // Extensionless or unknown extension falls back to content sniffing, including HTML documents.
-        assert_eq!(infer_artifact_mime_type("reports/output", html_bytes), "text/html");
         assert_eq!(
-            infer_artifact_mime_type("reports/fragment.custom", b"\xEF\xBB\xBF  <HTML><body>ok</body></html>"),
+            infer_artifact_mime_type("reports/summary.html", html_bytes),
             "text/html"
         );
-        assert_eq!(infer_artifact_mime_type("notes/plain.custom", b"just plain text"), "text/plain");
+        assert_eq!(
+            infer_artifact_mime_type("reports/legacy.HTM", html_bytes),
+            "text/html"
+        );
+        assert_eq!(
+            infer_artifact_mime_type("reports/doc.xhtml", html_bytes),
+            "application/xhtml+xml"
+        );
+        assert_eq!(
+            infer_artifact_mime_type("docs/spec.md", b"# Spec"),
+            "text/markdown"
+        );
+        assert_eq!(
+            infer_artifact_mime_type("src/lib.rs", b"pub fn main() {}"),
+            "text/x-rust"
+        );
+        assert_eq!(
+            infer_artifact_mime_type("assets/icon.webp", b"RIFF"),
+            "image/webp"
+        );
+        assert_eq!(
+            infer_artifact_mime_type("assets/chart.svg", b"<svg></svg>"),
+            "image/svg+xml"
+        );
+
+        // Extensionless or unknown extension falls back to content sniffing, including HTML documents.
+        assert_eq!(
+            infer_artifact_mime_type("reports/output", html_bytes),
+            "text/html"
+        );
+        assert_eq!(
+            infer_artifact_mime_type(
+                "reports/fragment.custom",
+                b"\xEF\xBB\xBF  <HTML><body>ok</body></html>"
+            ),
+            "text/html"
+        );
+        assert_eq!(
+            infer_artifact_mime_type("notes/plain.custom", b"just plain text"),
+            "text/plain"
+        );
         assert_eq!(
             infer_artifact_mime_type("raw/blob.bin", &[0x00, 0xFF, 0x10, 0x20]),
             "application/octet-stream"
@@ -3313,15 +3343,27 @@ mod tests {
             "text/html"
         );
         assert_eq!(
-            resolve_artifact_mime_type(Some("application/octet-stream"), "reports/summary.html", html_bytes),
+            resolve_artifact_mime_type(
+                Some("application/octet-stream"),
+                "reports/summary.html",
+                html_bytes
+            ),
             "text/html"
         );
         assert_eq!(
-            resolve_artifact_mime_type(Some("invalid-no-slash"), "reports/summary.html", html_bytes),
+            resolve_artifact_mime_type(
+                Some("invalid-no-slash"),
+                "reports/summary.html",
+                html_bytes
+            ),
             "text/html"
         );
         assert_eq!(
-            resolve_artifact_mime_type(Some("text/html; charset=utf-8"), "reports/summary.html", html_bytes),
+            resolve_artifact_mime_type(
+                Some("text/html; charset=utf-8"),
+                "reports/summary.html",
+                html_bytes
+            ),
             "text/html; charset=utf-8"
         );
         assert_eq!(
@@ -3343,8 +3385,9 @@ mod tests {
         fs::write(workspace.join("reports").join("legacy.htm"), html).expect("write htm");
 
         for rel in ["reports/metrics.html", "reports/legacy.htm"] {
-            let verified = read_contained_workspace_artifact(&workspace, rel, MAX_PINNED_ARTIFACT_BYTES)
-                .expect("read contained html artifact");
+            let verified =
+                read_contained_workspace_artifact(&workspace, rel, MAX_PINNED_ARTIFACT_BYTES)
+                    .expect("read contained html artifact");
             assert_eq!(verified.normalized_rel_path, rel);
             assert_eq!(verified.byte_size, html.len() as i64);
             assert_eq!(verified.bytes, html);
@@ -3353,8 +3396,8 @@ mod tests {
                 "text/html"
             );
 
-            let blob_path = content_addressed_blob_path(&blobs_dir, &verified.sha256_hex)
-                .expect("blob path");
+            let blob_path =
+                content_addressed_blob_path(&blobs_dir, &verified.sha256_hex).expect("blob path");
             ensure_owner_dir(blob_path.parent().expect("shard dir")).expect("create shard dir");
             if !blob_path.exists() {
                 let tmp = blob_path.with_extension("tmp");

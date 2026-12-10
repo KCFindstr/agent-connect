@@ -282,7 +282,10 @@ fn verify_db_path_no_symlinks(path: &Path) -> CoreResult<()> {
         if err.kind() == std::io::ErrorKind::NotFound {
             CoreError::NotFound(format!("database `{}`", path.display()))
         } else {
-            CoreError::Storage(format!("failed inspecting database `{}`: {err}", path.display()))
+            CoreError::Storage(format!(
+                "failed inspecting database `{}`: {err}",
+                path.display()
+            ))
         }
     })?;
     if is_symlink_or_reparse(&meta) {
@@ -519,7 +522,10 @@ mod tests {
         assert_eq!(offline_diag.quick_check, vec!["ok".to_string()]);
         assert_eq!(offline_diag.counts.get("projects"), Some(&Some(1)));
         assert!(lock.exists(), "expected sibling .lock file to be acquired");
-        assert!(!wal.exists(), "immutable inspection must not materialize -wal");
+        assert!(
+            !wal.exists(),
+            "immutable inspection must not materialize -wal"
+        );
         assert!(
             !shm.exists(),
             "immutable inspection under .lock must not materialize -shm"

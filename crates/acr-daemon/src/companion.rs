@@ -199,10 +199,12 @@ fn companion_spa_csp(connect_src: &str) -> String {
 
 /// Plain HTTP is available on a private IPv4 address assigned to this computer.
 pub fn companion_lan_address(origin: &str) -> CoreResult<SocketAddrV4> {
-    let invalid = || CoreError::rejected(
-        RejectionCode::InvalidInput,
-        "Companion HTTP requires a private IPv4 address, such as http://192.168.1.20:41732",
-    );
+    let invalid = || {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Companion HTTP requires a private IPv4 address, such as http://192.168.1.20:41732",
+        )
+    };
     let authority = origin.strip_prefix("http://").ok_or_else(invalid)?;
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, parse_strict_port(port).ok_or_else(invalid)?),
@@ -1037,7 +1039,8 @@ async fn companion_ingress_guard_middleware(
             return map_error_response(CoreError::rejected(
                 RejectionCode::Forbidden,
                 "Use the local Companion address shown in desktop settings",
-            )).into_response();
+            ))
+            .into_response();
         }
     }
     // Enforce Cloudflare Access JWT across ALL routes INCLUDING static web/assets mounts (P0-06 -> P1).
@@ -1657,7 +1660,10 @@ pub fn build_companion_router(
         None
     };
     let (allowed_origin, spa_csp_raw) = if let Some(authority) = &lan_authority {
-        (format!("http://{authority}"), companion_spa_csp(&format!("'self' ws://{authority}")))
+        (
+            format!("http://{authority}"),
+            companion_spa_csp(&format!("'self' ws://{authority}")),
+        )
     } else {
         parse_canonical_https_origin(raw_allowed_origin)?
     };
@@ -2124,7 +2130,9 @@ pub async fn serve_companion_on(
     }
     let config = &daemon.config().companion;
     let addr = if config.transport_mode == CompanionTransportMode::LanHttp {
-        SocketAddr::V4(companion_lan_address(config.allowed_origin.as_deref().unwrap_or_default())?)
+        SocketAddr::V4(companion_lan_address(
+            config.allowed_origin.as_deref().unwrap_or_default(),
+        )?)
     } else {
         let bind_raw = config.bind_address.as_deref().unwrap_or("127.0.0.1:41732");
         bind_raw.parse().map_err(|err| {
@@ -2141,10 +2149,18 @@ pub async fn serve_companion_on(
     )?;
     let listener = match reserved_listener {
         Some(listener) => {
-            if listener.local_addr().map_err(|err| CoreError::Storage(err.to_string()))? != addr {
-                return Err(CoreError::Storage("Reserved Companion listener does not match the configured address".into()));
+            if listener
+                .local_addr()
+                .map_err(|err| CoreError::Storage(err.to_string()))?
+                != addr
+            {
+                return Err(CoreError::Storage(
+                    "Reserved Companion listener does not match the configured address".into(),
+                ));
             }
-            listener.set_nonblocking(true).map_err(|err| CoreError::Storage(err.to_string()))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
             tokio::net::TcpListener::from_std(listener)
         }
         None => tokio::net::TcpListener::bind(addr).await,
@@ -2281,7 +2297,10 @@ async fn enroll_device_handler(
     ))
 }
 
-fn require_session_origin(state: &CompanionState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<CoreRejection>)> {
+fn require_session_origin(
+    state: &CompanionState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<CoreRejection>)> {
     if headers.get(ORIGIN).and_then(|v| v.to_str().ok()) != Some(state.allowed_origin.as_str()) {
         return Err(map_error_response(CoreError::rejected(
             RejectionCode::Forbidden,
@@ -2296,27 +2315,53 @@ async fn resume_companion_session(
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<EnrollDeviceResponse>), (StatusCode, Json<CoreRejection>)> {
     require_session_origin(&state, &headers)?;
-    state.auth.authenticate_device(&headers).await.map_err(map_error_response)?;
-    let session = state.daemon.companion_auth().extract_valid_session(&headers).map_err(map_error_response)?;
+    state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    let session = state
+        .daemon
+        .companion_auth()
+        .extract_valid_session(&headers)
+        .map_err(map_error_response)?;
     let mut response = HeaderMap::new();
     response.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((response, Json(EnrollDeviceResponse {
-        device_id: session.device_id,
-        csrf_token: session.csrf_token,
-        expires_at: session.expires_at,
-    })))
+    Ok((
+        response,
+        Json(EnrollDeviceResponse {
+            device_id: session.device_id,
+            csrf_token: session.csrf_token,
+            expires_at: session.expires_at,
+        }),
+    ))
 }
 
 async fn sign_out_companion(
     State(state): State<CompanionState>,
     headers: HeaderMap,
 ) -> Result<(StatusCode, HeaderMap), (StatusCode, Json<CoreRejection>)> {
-    let principal = state.auth.authenticate_device(&headers).await.map_err(map_error_response)?;
-    state.auth.verify_mutation_origin_and_csrf(&headers, &state.allowed_origin).await.map_err(map_error_response)?;
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
     let Principal::RemoteDevice { device_id, .. } = principal else {
-        return Err(map_error_response(CoreError::rejected(RejectionCode::Forbidden, "Companion device required")));
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "Companion device required",
+        )));
     };
-    state.daemon.revoke_companion_device(&device_id).await.map_err(map_error_response)?;
+    state
+        .daemon
+        .revoke_companion_device(&device_id)
+        .await
+        .map_err(map_error_response)?;
     let cookie = if state.lan_authority.is_some() {
         "acr_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
     } else {

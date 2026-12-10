@@ -43,13 +43,16 @@ async fn driver_preflight_refusal_reaches_chat_and_setup() {
     use acr_drivers::SchemaCompatibility;
 
     let daemon = boot().await;
-    let driver = FakeDriver::new(HarnessKind::ClaudeCode).with_compatibility(
-        SchemaCompatibility::Refused {
+    let driver =
+        FakeDriver::new(HarnessKind::ClaudeCode).with_compatibility(SchemaCompatibility::Refused {
             cli_version: Some("2.1.330".into()),
             reason: "test preflight refusal".into(),
-        },
-    );
-    daemon.runtime().register_driver(Arc::new(driver)).await.unwrap();
+        });
+    daemon
+        .runtime()
+        .register_driver(Arc::new(driver))
+        .await
+        .unwrap();
     let mut events = daemon.subscribe_events();
     daemon.start_dispatch_worker().await;
     let id = prompt(&daemon, "preflight-refusal").await;
@@ -58,13 +61,17 @@ async fn driver_preflight_refusal_reaches_chat_and_setup() {
         let mut saw_rejection = false;
         loop {
             match events.recv().await.unwrap() {
-                DaemonEvent::HarnessLaunchRejected { seat_id, rejection, .. } => {
+                DaemonEvent::HarnessLaunchRejected {
+                    seat_id, rejection, ..
+                } => {
                     assert_eq!(seat_id, SEAT);
                     assert_eq!(rejection.code, RejectionCode::PolicyDenied);
                     saw_rejection = true;
                 }
                 DaemonEvent::ChatUpsert { entries, .. }
-                    if entries.iter().any(|entry| entry.id == id && entry.turn_status == ChatTurnStatus::Failed) =>
+                    if entries.iter().any(|entry| {
+                        entry.id == id && entry.turn_status == ChatTurnStatus::Failed
+                    }) =>
                 {
                     assert!(saw_rejection);
                     break;
@@ -529,7 +536,11 @@ async fn companion_principal_cannot_use_any_desktop_management_entry_point() {
         settings: settings(),
     };
     let failures = [
-        code(daemon.set_harness_executable(&remote, HarnessKind::Codex, None, epoch).await),
+        code(
+            daemon
+                .set_harness_executable(&remote, HarnessKind::Codex, None, epoch)
+                .await,
+        ),
         code(
             daemon
                 .set_seat_autonomy_mode(&remote, SEAT, AutonomyMode::Living, epoch)
@@ -996,7 +1007,9 @@ async fn cli_path_override_survives_restart_and_can_be_cleared() {
     config.in_memory_db = false;
     let daemon = DaemonHandle::bootstrap(config.clone()).await.unwrap();
     let epoch = daemon.daemon_epoch();
-    let executable = config.data_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    let executable = config
+        .data_dir
+        .join(if cfg!(windows) { "codex.exe" } else { "codex" });
     // Probe fails without a working binary, but still shows the configured path.
     std::fs::write(&executable, b"").unwrap();
     let path = executable.to_str().unwrap().to_owned();
@@ -1004,21 +1017,38 @@ async fn cli_path_override_survives_restart_and_can_be_cleared() {
         .set_harness_executable(&LOCAL, HarnessKind::Codex, Some(path.clone()), epoch)
         .await
         .unwrap();
-    assert_eq!(health[0].executable_override.as_deref(), Some(path.as_str()));
     assert_eq!(
-        daemon.store().harness_executable(HarnessKind::Codex).await.unwrap(),
+        health[0].executable_override.as_deref(),
+        Some(path.as_str())
+    );
+    assert_eq!(
+        daemon
+            .store()
+            .harness_executable(HarnessKind::Codex)
+            .await
+            .unwrap(),
         Some(path.clone()),
     );
     assert_eq!(
-        code(daemon.set_harness_executable(&LOCAL, HarnessKind::Codex, Some("missing".into()), epoch).await),
+        code(
+            daemon
+                .set_harness_executable(&LOCAL, HarnessKind::Codex, Some("missing".into()), epoch)
+                .await
+        ),
         RejectionCode::InvalidInput,
     );
     assert_eq!(
-        code(daemon.set_harness_executable(&LOCAL, HarnessKind::Codex, None, epoch + 1).await),
+        code(
+            daemon
+                .set_harness_executable(&LOCAL, HarnessKind::Codex, None, epoch + 1)
+                .await
+        ),
         RejectionCode::Conflict,
     );
     assert_eq!(
-        daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap()[0].executable_override.as_deref(),
+        daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap()[0]
+            .executable_override
+            .as_deref(),
         Some(path.as_str()),
     );
     daemon.graceful_shutdown().await.unwrap();
@@ -1028,13 +1058,23 @@ async fn cli_path_override_survives_restart_and_can_be_cleared() {
     let daemon = DaemonHandle::bootstrap(config).await.unwrap();
     let epoch = daemon.daemon_epoch();
     let health = daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap();
-    assert_eq!(health[0].executable_override.as_deref(), Some(path.as_str()));
+    assert_eq!(
+        health[0].executable_override.as_deref(),
+        Some(path.as_str())
+    );
     let health = daemon
         .set_harness_executable(&LOCAL, HarnessKind::Codex, None, epoch)
         .await
         .unwrap();
     assert_eq!(health[0].executable_override, None);
-    assert_eq!(daemon.store().harness_executable(HarnessKind::Codex).await.unwrap(), None);
+    assert_eq!(
+        daemon
+            .store()
+            .harness_executable(HarnessKind::Codex)
+            .await
+            .unwrap(),
+        None
+    );
     daemon.graceful_shutdown().await.unwrap();
 }
 
