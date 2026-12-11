@@ -499,15 +499,30 @@ function demoHarnessHealth(): HarnessHealth[] {
   const checkedAt = nowIso();
   const harnesses = [
     ["codex", "Codex", "0.167.0-alpha.3.2", "ChatGPT Pro"],
-    ["claude_code", "Claude Code", "2.1.340", "Claude Max"],
-    ["acp", "Antigravity (agy)", "1.5.26", "Google AI Pro"],
+    ["claude_code", "Claude Code", "2.1.341", "Claude Max"],
+    ["acp", "Antigravity (agy)", "1.5.27", "Google AI Pro"],
   ] as const;
   return harnesses.map(([harness, displayName, version, accountLabel]) => ({
     harness, displayName, version, testedVersion: version, minimumVersion: version,
     smartApproval: { available: true, reason: null }, approvalModeEffects: demoApprovalModeEffects(harness),
     projectFilesIsolated: harness !== "acp", windowsSandbox: harness === "codex" ? "missing" : "not_applicable",
     displayPath: null, state: "ready", auth: "signed_in", accountLabel, reasonCode: null, checkedAt,
-    quota: [{ label: "primary", usedPercent: 24, windowMinutes: 300, resetsAt: null }],
+    quota: harness === "acp"
+      ? [
+          { label: "gemini-weekly", usedPercent: 83, windowMinutes: 10080, resetsAt: null },
+          { label: "gemini-5h", usedPercent: 7, windowMinutes: 300, resetsAt: null },
+          { label: "3p-weekly", usedPercent: 0, windowMinutes: 10080, resetsAt: null },
+          { label: "3p-5h", usedPercent: 0, windowMinutes: 300, resetsAt: null },
+        ]
+      : harness === "claude_code"
+        ? [
+            { label: "five_hour", usedPercent: 18, windowMinutes: 300, resetsAt: null },
+            { label: "seven_day", usedPercent: 42, windowMinutes: 10080, resetsAt: null },
+          ]
+        : [
+            { label: "primary", usedPercent: 24, windowMinutes: 300, resetsAt: null },
+            { label: "secondary", usedPercent: 61, windowMinutes: 10080, resetsAt: null },
+          ],
     models: demoModels(harness).map((model) => ({ ...model, attachmentSupport: demoAttachmentSupport(harness) })),
     attachmentSupport: demoAttachmentSupport(harness), modelChange: harness === "acp" ? "new_session" : "next_turn",
   }));

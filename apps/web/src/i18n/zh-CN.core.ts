@@ -462,6 +462,8 @@ export const zhCNCore = {
   "stats.quota.window.hours": "{count} 小时额度",
   "stats.quota.window.minutes": "{count} 分钟额度",
   "stats.quota.window.limit": "{window}，{limit}",
+  "stats.quota.group.gemini": "Gemini",
+  "stats.quota.group.3p": "第三方模型",
   "stats.quota.noneForCli": "此 CLI 尚未报告额度。",
   "stats.quota.trend": "此额度的使用变化。当前为 {now}。使用 ← 和 → 逐条查看。",
   "stats.quota.axis.now": "现在",

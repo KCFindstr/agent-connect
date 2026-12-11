@@ -65,6 +65,13 @@ export function windowName(bucket: string): WindowName {
   return minutes ? { limit: null, span: Number(minutes[1]) } : { limit: null, span: raw };
 }
 
+export function quotaScopeLabel(t: TranslateFn, limit: string): string {
+  const lower = limit.toLowerCase();
+  if (lower === "gemini") return t("stats.quota.group.gemini");
+  if (lower === "3p") return t("stats.quota.group.3p");
+  return humanizeId(limit).replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+
 export function windowLabel(t: TranslateFn, bucket: string): string {
   const { limit, span } = windowName(bucket);
   const base =
@@ -72,7 +79,7 @@ export function windowLabel(t: TranslateFn, bucket: string): string {
     : span === "7d" ? t("stats.quota.window.7d")
     : typeof span === "number" ? (span % 1440 === 0 ? t("stats.quota.window.days", { count: span / 1440 }) : span % 60 === 0 ? t("stats.quota.window.hours", { count: span / 60 }) : t("stats.quota.window.minutes", { count: span }))
     : t("stats.quota.window", { bucket: humanizeId(span) });
-  return limit === null ? base : t("stats.quota.window.limit", { window: base, limit: humanizeId(limit) });
+  return limit === null ? base : t("stats.quota.window.limit", { window: base, limit: quotaScopeLabel(t, limit) });
 }
 
 export function windowLength(bucket: string): number | null {

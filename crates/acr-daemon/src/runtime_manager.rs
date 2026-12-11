@@ -150,6 +150,28 @@ fn agy_quota_cooldown(consecutive_failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Maps a health-probe `HarnessQuotaWindow` label onto the canonical `account_quotas.limit_bucket`
+/// name used by live turns and `read_provider_usage` (e.g. Codex `primary`/`secondary` slots ->
+/// `codex:five_hour`/`codex:seven_day`).
+fn canonical_probe_quota_bucket(
+    harness: HarnessKind,
+    window: &acr_core::harness_health::HarnessQuotaWindow,
+) -> String {
+    if harness != HarnessKind::Codex {
+        return window.label.clone();
+    }
+    let (prefix, slot) = match window.label.rsplit_once(':') {
+        Some((head, tail)) if !head.is_empty() => (head, tail),
+        _ => ("codex", window.label.as_str()),
+    };
+    match window.window_minutes {
+        Some(300) => format!("{prefix}:five_hour"),
+        Some(10080) => format!("{prefix}:seven_day"),
+        Some(mins) => format!("{prefix}:{mins}m"),
+        None => format!("{prefix}:{slot}"),
+    }
+}
+
 fn quota_holds(state: &AuthState) -> bool {
     match state {
         AuthState::RateLimited { reset_at, .. } | AuthState::QuotaExhausted { reset_at, .. } => {
@@ -4583,14 +4605,14 @@ impl RuntimeManager {
         let seats = self.store.list_seats().await.unwrap_or_default();
         for item in &health {
             self.update_inbox_readiness(item).await;
-            if item.harness == HarnessKind::Acp && !item.quota.is_empty() {
-                let mut usage = acr_core::history::ProviderUsage::empty(HarnessKind::Acp, None);
+            if !item.quota.is_empty() {
+                let mut usage = acr_core::history::ProviderUsage::empty(item.harness, None);
                 usage.read_at = item.checked_at;
                 usage.windows = item
                     .quota
                     .iter()
                     .map(|window| acr_core::history::ProviderUsageWindow {
-                        bucket: window.label.clone(),
+                        bucket: canonical_probe_quota_bucket(item.harness, window),
                         utilization: window
                             .used_percent
                             .map(|used| (used / 100.0).clamp(0.0, 1.0)),
@@ -4602,11 +4624,12 @@ impl RuntimeManager {
                 if crate::history::record_provider_usage_windows(
                     &self.store,
                     &self.events_tx,
-                    HarnessKind::Acp,
+                    item.harness,
                     &usage,
                 )
                 .await
                 .unwrap_or(false)
+                    && item.harness == HarnessKind::Acp
                 {
                     if let Ok(mut gate) = self.agy_quota_refresh.lock() {
                         gate.last_attempt = Some(std::time::Instant::now());

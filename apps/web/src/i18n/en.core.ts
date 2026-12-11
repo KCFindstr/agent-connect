@@ -460,6 +460,8 @@ export const enCore = {
   "stats.quota.window.hours": "{count}-hour limit",
   "stats.quota.window.minutes": "{count}-minute limit",
   "stats.quota.window.limit": "{window}, {limit}",
+  "stats.quota.group.gemini": "Gemini",
+  "stats.quota.group.3p": "3rd-party",
   "stats.quota.noneForCli": "This CLI has not reported a limit yet.",
   "stats.quota.trend": "How full this limit was over time. Now {now}. Use ← and → to step through the readings.",
   "stats.quota.axis.now": "now",

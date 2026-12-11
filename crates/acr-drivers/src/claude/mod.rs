@@ -62,8 +62,8 @@ use self::wire::{
     ClaudeNormalizerState, ClaudeUserInner, ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
 };
 
-pub const CLAUDE_PINNED_VERSION: &str = "2.1.340";
-pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.340";
+pub const CLAUDE_PINNED_VERSION: &str = "2.1.341";
+pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.341";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
@@ -275,11 +275,12 @@ impl ClaudeCodeDriver {
                     "Claude initialize missing commands or models".into(),
                 ));
             }
-            if !usage_requested {
+            let should_fetch_usage = usage_requested || verified_status.is_some();
+            if !should_fetch_usage {
                 return Ok((init, Value::Null));
             }
             let usage = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
                 send_claude_control(
                     &writer,
                     &pending,
@@ -294,15 +295,7 @@ impl ClaudeCodeDriver {
             .unwrap_or(Value::Null);
             Ok((init, usage))
         };
-        let (result, status) = tokio::join!(handshake, async {
-            if usage_requested {
-                verified_status
-            } else if isolated {
-                None
-            } else {
-                crate::health::read_probe_json(resolved, cwd, &auth_args).await
-            }
-        });
+        let (result, status) = (handshake.await, verified_status);
 
         let proof = proc
             .tree_guard
@@ -2632,15 +2625,12 @@ fn claude_probe_details(
                 ),
                 label: key.to_owned(),
                 used_percent: window
-                    .get("utilization")
+                    .get("utilization_precise")
+                    .or_else(|| window.get("utilization"))
                     .and_then(Value::as_f64)
                     .and_then(crate::health::used_percent),
                 window_minutes: Some(minutes),
-                resets_at: window
-                    .get("resets_at")
-                    .and_then(Value::as_str)
-                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                    .map(|at| at.with_timezone(&chrono::Utc)),
+                resets_at: crate::provider_usage::date_time(window.get("resets_at")),
             })
         })
         .collect();
@@ -2990,6 +2980,33 @@ mod attachment_frame_tests {
                 dir.0.join("large.png").display()
             ))
         );
+    }
+
+    #[test]
+    fn claude_probe_details_parses_rate_limits_with_precise_utilization_and_timestamps() {
+        let init = json!({ "models": [], "commands": [] });
+        let usage = json!({
+            "subscription_type": "pro",
+            "rate_limits": {
+                "five_hour": { "utilization_precise": 12.5, "resets_at": 1796999829 },
+                "seven_day": { "utilization": 40, "resets_at": "2026-12-17T08:57:09Z" },
+                "seven_day_opus": { "utilization": 80, "resets_at": null }
+            }
+        });
+        let status = json!({ "loggedIn": true, "subscriptionType": "pro" });
+        let details = claude_probe_details(&init, &usage, Some(&status));
+        assert_eq!(details.quota.len(), 3);
+        let five = details.quota.iter().find(|w| w.label == "five_hour").unwrap();
+        assert_eq!(five.used_percent, Some(12.5));
+        assert_eq!(five.window_minutes, Some(300));
+        assert!(five.resets_at.is_some());
+        let opus = details
+            .quota
+            .iter()
+            .find(|w| w.label == "seven_day_opus")
+            .unwrap();
+        assert_eq!(opus.used_percent, Some(80.0));
+        assert_eq!(opus.window_minutes, Some(10080));
     }
 
     #[test]

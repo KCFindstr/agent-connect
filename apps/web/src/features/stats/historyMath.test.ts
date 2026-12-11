@@ -3,13 +3,15 @@ import type { AccountQuotaRecord, SearchProjectFilesResult, UsageRow } from "@ac
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { translate } from "../../i18n";
+import type { TranslateFn } from "../../i18n";
 import { createProjectFileSearch } from "../inspector/composer/projectFileSearch";
 import { SearchContinuation, searchEmptyNote } from "../search/SearchModal";
 import { nextPageCursor } from "../shared/usePagedQuery";
 import { formatDuration } from "../shared/format";
 import { readAllPages } from "../shared/pages";
 import { dailyColumns } from "./ProviderUsageSection";
-import { forecastQuota, mergeQuotaWindows, pointRuns, quotaPoints, windowLength, windowName } from "./quotaMath";
+import { forecastQuota, mergeQuotaWindows, pointRuns, quotaPoints, windowLabel, windowLength, windowName } from "./quotaMath";
 import { outcomeOf, statesOf, summarizeTurns } from "./turnMath";
 import { groupKeysFor, reportOf, slicesOf, usageRowsCsv } from "./usageQuery";
 
@@ -70,6 +72,10 @@ export async function runHistoryMathTests(): Promise<{ passed: number }> {
 
   // Limits
   assert(windowName("by_id:codex:five_hour").span === "5h" && windowName("seven_day_opus").limit === "opus" && windowName("codex_x:90m").span === 90 && windowName("codex_x:90m").limit === "codex_x" && windowName("7d").limit === null, "one name per window");
+  const tEn: TranslateFn = (key, params) => translate("en", key, params);
+  const tZh: TranslateFn = (key, params) => translate("zh-CN", key, params);
+  assert(windowLabel(tEn, "gemini-weekly") === "7-day limit, Gemini" && windowLabel(tEn, "3p-5h") === "5-hour limit, 3rd-party", "Agy Gemini and 3p windows have clear EN labels");
+  assert(windowLabel(tZh, "3p-weekly") === "7 天额度，第三方模型", "Agy 3p window has clear zh-CN label");
   assert(windowLength("five_hour") === 5 * HOUR && windowLength("Gemini Pro") === null, "only known windows have a length");
   const merged = mergeQuotaWindows([
     quota({}),

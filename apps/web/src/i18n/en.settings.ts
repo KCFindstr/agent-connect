@@ -408,6 +408,7 @@ export const enSettings = {
   "harness.account.signedIn": "Signed in",
   "harness.quota.hours": "{count}-hour limit",
   "harness.quota.days": "{count}-day limit",
+  "harness.quota.scoped": "{scope} · {window}",
   "harness.quota.resets": "resets {time}",
   "harness.problem.room_tools_missing": "The acr program is missing next to the app. Agents can still work, but they cannot speak, move or use the whiteboard. Install the app again to repair it.",
   "harness.check": "Check again",

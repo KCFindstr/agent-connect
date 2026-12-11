@@ -9,6 +9,7 @@ import { useI18n } from "../../i18n";
 import { liveSeats, liveSessionContextFor, quotaForSeat, useGuildStore } from "../../stores";
 import { GuildGaugeBar, cx } from "../../ui";
 import { humanizeId, useFormatters } from "../shared/format";
+import { windowLabel } from "../stats/quotaMath";
 
 function authLabel(t: TranslateFn, auth: AuthState): string {
   switch (auth.kind) {
@@ -69,7 +70,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
           tone="sky"
           segments={5}
           dimmed={quota?.confidence !== "authoritative"}
-          label={t("diagnostics.quota", { bucket: quota?.limitBucket ?? "-" })}
+          label={t("diagnostics.quota", { bucket: quota ? windowLabel(t, quota.limitBucket) : "-" })}
           value={quota?.utilization ?? null}
           valueText={
             quotaMatch.kind === "ambiguous"

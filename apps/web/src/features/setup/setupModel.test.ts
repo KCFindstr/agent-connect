@@ -1,13 +1,14 @@
 import type { HarnessHealth, RepositoryInspection } from "@acr/shared-types";
 
-import { en, zhCN } from "../../i18n";
+import { en, translate, zhCN } from "../../i18n";
+import type { TranslateFn } from "../../i18n";
 import type { ChatEntry } from "../../services";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
 import { rejectionMessage } from "../../services/errors";
 import { canEditSeatModel } from "../agents/SeatModelButton";
 import { launchRejectionText, useHarnessHealth } from "../../stores";
 import { SETUP_STEPS, isSetupStep } from "../../stores/setupWizardStore";
-import { defaultModelLabel, effortHints, healthAdvice, isUsable, modelHints, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
+import { defaultModelLabel, effortHints, formatQuotaWindowLabel, healthAdvice, isUsable, modelHints, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
 import { neighbourStep, repositoryNote, testProgress } from "./setupModel";
 
 function assert(condition: boolean, message: string): void {
@@ -70,13 +71,39 @@ export function runSetupTests(): { passed: number } {
   passed += 1;
 
   // Quota windows
-  const window = (windowMinutes: number | null) => quotaWindowLabel({ label: "primary", usedPercent: 1, windowMinutes, resetsAt: null });
+  const window = (windowMinutes: number | null, label = "primary") => quotaWindowLabel({ label, usedPercent: 1, windowMinutes, resetsAt: null });
   const five = window(300);
   const week = window(10_080);
   const none = window(null);
-  assert("key" in five && five.key === "harness.quota.hours" && five.count === 5, "300 minutes is the 5-hour limit");
-  assert("key" in week && week.key === "harness.quota.days" && week.count === 7, "10080 minutes is the 7-day limit");
+  assert("key" in five && five.key === "harness.quota.hours" && five.count === 5 && five.scope === null, "300 minutes is the 5-hour limit");
+  assert("key" in week && week.key === "harness.quota.days" && week.count === 7 && week.scope === null, "10080 minutes is the 7-day limit");
   assert("text" in none && none.text === "primary", "without a length the CLI's own label is kept");
+  const tEn: TranslateFn = (key, params) => translate("en", key, params);
+  const tZh: TranslateFn = (key, params) => translate("zh-CN", key, params);
+  assert(
+    formatQuotaWindowLabel(tEn, { label: "gemini-weekly", usedPercent: 83, windowMinutes: 10_080, resetsAt: null }) === "Gemini · 7-day limit",
+    "Agy Gemini weekly limit shows Gemini scope in EN",
+  );
+  assert(
+    formatQuotaWindowLabel(tEn, { label: "3p-5h", usedPercent: 0, windowMinutes: 300, resetsAt: null }) === "3rd-party · 5-hour limit",
+    "Agy 3p 5h limit shows 3rd-party scope in EN",
+  );
+  assert(
+    formatQuotaWindowLabel(tZh, { label: "gemini-5h", usedPercent: 7, windowMinutes: 300, resetsAt: null }) === "Gemini · 5 小时额度",
+    "Agy Gemini 5h limit shows Gemini scope in zh-CN",
+  );
+  assert(
+    formatQuotaWindowLabel(tZh, { label: "3p-weekly", usedPercent: 0, windowMinutes: 10_080, resetsAt: null }) === "第三方模型 · 7 天额度",
+    "Agy 3p weekly limit shows 第三方模型 scope in zh-CN",
+  );
+  assert(
+    formatQuotaWindowLabel(tEn, { label: "seven_day_opus", usedPercent: 10, windowMinutes: 10_080, resetsAt: null }) === "Opus · 7-day limit",
+    "Claude model-scoped weekly limit shows model scope",
+  );
+  assert(
+    formatQuotaWindowLabel(tEn, { label: "five_hour", usedPercent: 10, windowMinutes: 300, resetsAt: null }) === "5-hour limit",
+    "Claude main 5h limit stays unscoped",
+  );
   passed += 1;
 
   // Models

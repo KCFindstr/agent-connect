@@ -142,7 +142,7 @@ fn version_text(version: &SemVer) -> String {
     text
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VersionRelation {
     Pinned,
     Newer,
@@ -178,7 +178,7 @@ fn classify_version(
     {
         return VersionRelation::Older;
     }
-    if version == pinned {
+    if version == pinned || version < pinned {
         return VersionRelation::Pinned;
     }
     if version.cmp(&pinned).is_eq() {
@@ -592,6 +592,31 @@ mod tests {
         for value in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(used_percent(value), None);
         }
+    }
+
+    #[test]
+    fn version_between_minimum_and_pinned_counts_as_tested() {
+        use crate::{claude::ClaudeCodeDriver, AgentDriver};
+        let driver = ClaudeCodeDriver::new();
+        let policy = VersionPolicy {
+            min_supported: SemVer::new(2, 1, 340),
+        };
+        assert_eq!(
+            classify_version(&policy, driver.manifest(), Some("2.1.339 (Claude Code)")),
+            VersionRelation::Older
+        );
+        assert_eq!(
+            classify_version(&policy, driver.manifest(), Some("2.1.340 (Claude Code)")),
+            VersionRelation::Pinned
+        );
+        assert_eq!(
+            classify_version(&policy, driver.manifest(), Some("2.1.341 (Claude Code)")),
+            VersionRelation::Pinned
+        );
+        assert_eq!(
+            classify_version(&policy, driver.manifest(), Some("2.1.342 (Claude Code)")),
+            VersionRelation::Newer
+        );
     }
 
     #[tokio::test]

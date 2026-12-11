@@ -318,12 +318,25 @@ impl CodexDriver {
                     (account, None, None, None, None)
                 }
             } else {
-                let (account, models, config) = tokio::join!(
-                    read(2, "account/read", json!({ "refreshToken": false })),
+                let ((account, quota), models, config) = tokio::join!(
+                    async {
+                        let account =
+                            read(2, "account/read", json!({ "refreshToken": false })).await;
+                        let quota = if account
+                            .as_ref()
+                            .and_then(|data| data.get("account"))
+                            .is_some_and(Value::is_object)
+                        {
+                            read(3, "account/rateLimits/read", json!({})).await
+                        } else {
+                            None
+                        };
+                        (account, quota)
+                    },
                     read_codex_models(&writer, &pending),
                     read(6, "config/read", json!({ "includeLayers": false })),
                 );
-                (account, None, models, config, None)
+                (account, quota, models, config, None)
             };
             let quota: CodexRateLimitsEnvelope = quota
                 .and_then(|value| serde_json::from_value(value).ok())
@@ -3550,7 +3563,16 @@ async fn read_probe_rpc(
     method: &'static str,
     params: Value,
 ) -> Option<Value> {
-    let timeout = std::time::Duration::from_secs(if method == "thread/read" { 10 } else { 2 });
+    let timeout = std::time::Duration::from_secs(if method == "thread/read" {
+        10
+    } else if matches!(
+        method,
+        "account/read" | "account/rateLimits/read" | "account/usage/read"
+    ) {
+        4
+    } else {
+        2
+    });
     call_rpc_with_timeout(
         writer,
         pending,

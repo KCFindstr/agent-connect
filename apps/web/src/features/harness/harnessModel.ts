@@ -1,8 +1,9 @@
 /** Pure wording rules for CLI health: what is wrong, and what the person can do about it. */
 import type { HarnessHealth, HarnessInstallState, HarnessKind, HarnessModelOption, HarnessQuotaWindow, HarnessSignInCommand } from "@acr/shared-types";
 
-import type { TranslationKey, TranslationParams } from "../../i18n";
+import type { TranslateFn, TranslationKey, TranslationParams } from "../../i18n";
 import type { PortraitFamily, ToneName } from "../../ui";
+import { quotaScopeLabel, windowName } from "../stats/quotaMath";
 
 export const HARNESS_FAMILY: Readonly<Record<HarnessKind, PortraitFamily | null>> = { codex: "gpt", claude_code: "claude", acp: "gemini", byok: null };
 /** Order shown everywhere, matching the characters' order on the welcome screen. */
@@ -60,12 +61,26 @@ export function healthAdvice(health: HarnessHealth): HealthAdvice | null {
   }
 }
 
-/** "5-hour limit" / "7-day limit", or the CLI's own label when it gives no length. */
-export function quotaWindowLabel(quota: HarnessQuotaWindow): { key: TranslationKey; count: number } | { text: string } {
+export type QuotaWindowLabel =
+  | { key: TranslationKey; count: number; scope: string | null }
+  | { text: string; scope: string | null };
+
+/** "5-hour limit" / "7-day limit", with any model/group scope (e.g. Gemini vs 3rd-party on Agy). */
+export function quotaWindowLabel(quota: HarnessQuotaWindow): QuotaWindowLabel {
   const minutes = quota.windowMinutes;
-  if (minutes === null || minutes < 60) return { text: quota.label };
-  if (minutes % 1440 === 0) return { key: "harness.quota.days", count: minutes / 1440 };
-  return { key: "harness.quota.hours", count: Math.round(minutes / 60) };
+  if (minutes === null || minutes < 60) return { text: quota.label, scope: null };
+  const scope = windowName(quota.label).limit;
+  if (minutes % 1440 === 0) return { key: "harness.quota.days", count: minutes / 1440, scope };
+  return { key: "harness.quota.hours", count: Math.round(minutes / 60), scope };
+}
+
+/** Formats a probe quota window label for display, prefixing any distinct model or pool scope. */
+export function formatQuotaWindowLabel(t: TranslateFn, quota: HarnessQuotaWindow): string {
+  const parsed = quotaWindowLabel(quota);
+  const base = "text" in parsed ? parsed.text : t(parsed.key, { count: parsed.count });
+  return parsed.scope === null
+    ? base
+    : t("harness.quota.scoped", { scope: quotaScopeLabel(t, parsed.scope), window: base });
 }
 
 export interface ModelHint {

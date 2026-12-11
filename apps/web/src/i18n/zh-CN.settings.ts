@@ -410,6 +410,7 @@ export const zhCNSettings = {
   "harness.account.signedIn": "已登录",
   "harness.quota.hours": "{count} 小时额度",
   "harness.quota.days": "{count} 天额度",
+  "harness.quota.scoped": "{scope} · {window}",
   "harness.quota.resets": "{time}重置",
   "harness.problem.room_tools_missing": "应用目录中缺少 acr 程序。代理仍能工作，但不能说话、走动或使用白板。重新安装应用即可修复。",
   "harness.check": "重新检查",

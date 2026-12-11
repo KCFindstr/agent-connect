@@ -21,7 +21,7 @@ import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, GuildTe
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
 import { RepoPathInput } from "../shared/RepoPathInput";
-import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, healthAdvice, isUsable, quotaWindowLabel, signInCommand } from "./harnessModel";
+import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, formatQuotaWindowLabel, healthAdvice, isUsable, signInCommand } from "./harnessModel";
 
 function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
   const { t } = useI18n();
@@ -223,14 +223,14 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
       {health && health.quota.length > 0 ? (
         <div className="flex min-w-0 flex-1 basis-48 flex-col gap-2">
           {health.quota.map((quota) => {
-            const label = quotaWindowLabel(quota);
+            const label = formatQuotaWindowLabel(t, quota);
             const used = quota.usedPercent === null ? null : t("ledgers.quotaUsed", { value: Math.round(quota.usedPercent) });
             return (
               <GuildGaugeBar
                 key={`${quota.label}:${quota.windowMinutes ?? ""}`}
                 size="sm"
                 segments={10}
-                label={"text" in label ? label.text : t(label.key, { count: label.count })}
+                label={label}
                 value={quota.usedPercent === null ? null : quota.usedPercent / 100}
                 valueText={used === null ? undefined : quota.resetsAt ? `${used} · ${t("harness.quota.resets", { time: relative(quota.resetsAt) })}` : used}
               />
