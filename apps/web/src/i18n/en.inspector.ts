@@ -290,6 +290,7 @@ export const enInspector = {
   "chat.backgroundTasks.kind.task": "Background task",
   "chat.backgroundTasks.status.running": "Running",
   "chat.backgroundTasks.status.waiting": "Scheduled",
+  "chat.backgroundTasks.due": "Due",
   "chat.thinking.live": "Thinking",
   "chat.thinking.done": "Thought for {duration}",
   "chat.thinking.doneShort": "Thought",

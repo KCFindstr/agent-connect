@@ -432,7 +432,7 @@ export const enSettings = {
   "harness.launch.openHealth": "Check CLIs",
 
   // ── diagnostics ───────────────────────────────────────────
-  "diagnostics.title": "5-axis runtime diagnostics",
+  "diagnostics.title": "Runtime diagnostics",
   "diagnostics.transport": "Transport",
   "diagnostics.binding": "Session binding",
   "diagnostics.fence": "Session fence",
@@ -460,7 +460,7 @@ export const enSettings = {
   "diagnostics.context": "Context window",
   "diagnostics.quotaAmbiguous": "{count} provider accounts · see the Quotas ledger",
   "diagnostics.quotaUnmatched": "No matching provider account",
-  "diagnostics.summaryOnly": "This connection only sends a summary; live runtime axes are unknown.",
+  "diagnostics.summaryOnly": "This connection only sends a summary; live runtime details are unknown.",
   "diagnostics.unknown": "Unknown",
 
   // ── trustReview ───────────────────────────────────────────

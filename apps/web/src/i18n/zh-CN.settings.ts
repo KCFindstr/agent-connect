@@ -434,7 +434,7 @@ export const zhCNSettings = {
   "harness.launch.openHealth": "检查 CLI",
 
   // ── diagnostics ───────────────────────────────────────────
-  "diagnostics.title": "五轴运行时诊断",
+  "diagnostics.title": "运行时诊断",
   "diagnostics.transport": "传输",
   "diagnostics.binding": "会话绑定",
   "diagnostics.fence": "会话隔离标识",

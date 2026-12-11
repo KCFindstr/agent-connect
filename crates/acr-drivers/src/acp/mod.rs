@@ -1681,8 +1681,7 @@ impl AgentDriver for GenericAcpDriver {
             return unavailable("DRIVER_UNAVAILABLE");
         };
         let cwd = std::env::temp_dir();
-        let Some(usage) =
-            crate::health::read_probe_json(&binary, &cwd, &["usage", "--json"]).await
+        let Some(usage) = crate::health::read_probe_json(&binary, &cwd, &["usage", "--json"]).await
         else {
             return unavailable("PROVIDER_USAGE_UNAVAILABLE");
         };
@@ -2103,7 +2102,7 @@ impl AcpSession {
                 }
             }
             turn_epoch.fetch_add(1, Ordering::SeqCst);
-            {
+            let settled_bg_tool_calls: Vec<String> = {
                 let mut norm = normalizer.lock().await;
                 if !timed_out && norm.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     norm.active_turn_id = None;
@@ -2116,8 +2115,40 @@ impl AcpSession {
                 norm.suppressed_tool_call_ids.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 norm.revoke_all_pending_permissions();
-            }
+                if outcome == TurnOutcome::Completed {
+                    let settled: Vec<String> =
+                        norm.turn_in_progress_bg_tool_calls.drain().collect();
+                    for tool_call_id in &settled {
+                        norm.note_settled_bg_tool_call(tool_call_id);
+                    }
+                    settled
+                } else {
+                    norm.turn_in_progress_bg_tool_calls.clear();
+                    Vec::new()
+                }
+            };
             turn_settled.notify_waiters();
+            for tool_call_id in settled_bg_tool_calls {
+                let _ = emit_fenced_event(
+                    &control_tx,
+                    &delta_tx,
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::ToolCompleted {
+                            turn_id: turn_id.clone(),
+                            child_id: None,
+                            tool_call_id,
+                            succeeded: true,
+                            output_summary: None,
+                        },
+                    },
+                )
+                .await;
+            }
             if compacting && outcome == TurnOutcome::Completed {
                 reported_events.push(DriverEvent::TurnActivity {
                     turn_id: turn_id.clone(),

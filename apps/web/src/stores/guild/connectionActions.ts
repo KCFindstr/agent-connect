@@ -28,6 +28,7 @@ import {
 } from "../../services";
 import { patchRuntime } from "../../services/snapshotPatch";
 import { seatNoticeText } from "../../services/seatNotices";
+import { noteServerTime } from "../../services/serverClock";
 import { pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
 import { useAgentPresence } from "../agentPresenceStore";
@@ -284,6 +285,7 @@ export function createConnectionActions(
       incoming.daemonEpoch === preservedActivityEpoch;
     preservedActivityEpoch = null;
     preservedActivityClient = null;
+    noteServerTime(incoming.generatedAt);
     if (epochChanged) {
       // Advance `sessionGen` on EVERY accepted epoch rollover (including Tauri) so retired work & queues never carry over (P1 #1).
       activeSessionGen += 1;

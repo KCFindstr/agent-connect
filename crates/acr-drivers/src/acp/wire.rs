@@ -393,6 +393,8 @@ pub enum AcpSessionUpdate {
         tool_call_id: String,
         status: Option<String>,
         title: Option<String>,
+        #[serde(rename = "rawInput", default)]
+        raw_input: Option<Value>,
         #[serde(default)]
         locations: Option<Value>,
         content: Option<Value>,
@@ -1247,6 +1249,22 @@ pub struct AcpNormalizerState {
     pub pending_file_edits: HashMap<String, PendingAcpFileEdit>,
     pub pending_bg_tools: HashMap<String, PendingAcpBgTool>,
     pub active_bg_tasks: HashMap<String, acr_core::runtime::BackgroundTaskKind>,
+    /// Maps ACP `toolCallId` -> emitted `BackgroundTaskStarted.task_id` for active background tools.
+    pub bg_tool_call_to_task_id: HashMap<String, String>,
+    /// Maps external task IDs (e.g. `rawOutput.taskId` or `<conv>/task-N`) -> emitted `task_id`.
+    pub bg_task_aliases: HashMap<String, String>,
+    /// Records the `active_turn_id` in which each active background task was started so later
+    /// `tool_call_update(completed)` frames can distinguish same-turn registration acks from
+    /// actual timer/command completions even when a new turn is already running.
+    pub bg_task_started_turn: HashMap<String, Option<String>>,
+    /// Background `toolCallId`s started in the current turn that have not emitted `ToolCompleted`
+    /// yet; settled as succeeded on `TurnOutcome::Completed` so chat cards do not render active
+    /// timers or daemons as failed.
+    pub turn_in_progress_bg_tool_calls: std::collections::HashSet<String>,
+    /// Background `toolCallId`s whose chat card was already settled at turn end. Their later
+    /// terminal `tool_call_update` (timer fired, daemon exited) only ends the background task and
+    /// must not emit a second `ToolCompleted`, which would add a nameless card to a later turn.
+    pub settled_bg_tool_calls: std::collections::HashSet<String>,
     pub suppressed_tool_call_ids: std::collections::HashSet<String>,
     pub is_antigravity: bool,
     pub trusted_commands: bool,
@@ -1309,6 +1327,129 @@ impl AcpNormalizerState {
         let id = format!("acp-wake-{session_id}-{}", self.detached_wake_seq);
         self.active_detached_wake_id = Some(id.clone());
         id
+    }
+
+    fn resolve_bg_task_id(&self, raw_id: &str) -> String {
+        self.bg_task_aliases
+            .get(raw_id)
+            .cloned()
+            .unwrap_or_else(|| raw_id.to_owned())
+    }
+
+    /// Records that the chat card of a still-running background tool was settled at turn end, so
+    /// its later terminal update does not emit a second `ToolCompleted`. Bounded: an arbitrary
+    /// entry is dropped when full (a dropped entry only risks one duplicate card).
+    pub fn note_settled_bg_tool_call(&mut self, tool_call_id: &str) {
+        if self.settled_bg_tool_calls.len() >= 64
+            && !self.settled_bg_tool_calls.contains(tool_call_id)
+        {
+            if let Some(evict) = self.settled_bg_tool_calls.iter().next().cloned() {
+                self.settled_bg_tool_calls.remove(&evict);
+            }
+        }
+        self.settled_bg_tool_calls.insert(tool_call_id.to_owned());
+    }
+
+    fn resolve_kill_bg_task_id(&self, raw_id: &str) -> String {
+        let resolved = self.resolve_bg_task_id(raw_id);
+        if self.active_bg_tasks.contains_key(&resolved) {
+            return resolved;
+        }
+        // Fall back to the sole tracked task only while its native task ID is still unknown
+        // (no explicit ID at start, no alias learned since). A task whose ID we already know
+        // cannot be the target of a kill naming a different ID.
+        if self.active_bg_tasks.len() == 1 {
+            if let Some(sole_id) = self.active_bg_tasks.keys().next() {
+                let started_without_native_id = self
+                    .bg_tool_call_to_task_id
+                    .get(sole_id)
+                    .is_some_and(|mapped| mapped == sole_id);
+                let has_alias = self
+                    .bg_task_aliases
+                    .values()
+                    .any(|mapped| mapped == sole_id);
+                if started_without_native_id && !has_alias {
+                    return sole_id.clone();
+                }
+            }
+        }
+        tracing::debug!(
+            raw_id,
+            resolved = %resolved,
+            active_count = self.active_bg_tasks.len(),
+            "ACP manage_task(kill) did not match a tracked background task id"
+        );
+        resolved
+    }
+
+    fn record_bg_task_alias(&mut self, external_id: String, emitted_id: &str) {
+        if !external_id.is_empty()
+            && external_id != emitted_id
+            && (self.bg_task_aliases.len() < 64 || self.bg_task_aliases.contains_key(&external_id))
+        {
+            self.bg_task_aliases
+                .insert(external_id, emitted_id.to_owned());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_bg_task(
+        &mut self,
+        tool_call_id: &str,
+        emitted_id: String,
+        external_alias: Option<String>,
+        kind: acr_core::runtime::BackgroundTaskKind,
+        title: String,
+        schedule: Option<String>,
+        mark_turn_in_progress: bool,
+    ) -> DriverEvent {
+        if self.active_bg_tasks.len() < 64 || self.active_bg_tasks.contains_key(&emitted_id) {
+            self.active_bg_tasks.insert(emitted_id.clone(), kind);
+        }
+        if self.bg_task_started_turn.len() < 64
+            || self.bg_task_started_turn.contains_key(&emitted_id)
+        {
+            self.bg_task_started_turn
+                .insert(emitted_id.clone(), self.active_turn_id.clone());
+        }
+        if self.bg_tool_call_to_task_id.len() < 64
+            || self.bg_tool_call_to_task_id.contains_key(tool_call_id)
+        {
+            self.bg_tool_call_to_task_id
+                .insert(tool_call_id.to_owned(), emitted_id.clone());
+        }
+        if let Some(alias) = external_alias {
+            self.record_bg_task_alias(alias, &emitted_id);
+        }
+        if mark_turn_in_progress && self.turn_in_progress_bg_tool_calls.len() < 64 {
+            self.turn_in_progress_bg_tool_calls
+                .insert(tool_call_id.to_owned());
+        }
+        DriverEvent::BackgroundTaskStarted {
+            task_id: emitted_id,
+            task_kind: kind,
+            title,
+            detail: None,
+            schedule,
+        }
+    }
+
+    fn remove_active_bg_task(&mut self, emitted_id: &str) -> bool {
+        let removed = self.active_bg_tasks.remove(emitted_id).is_some();
+        let matched_tool_calls: Vec<String> = self
+            .bg_tool_call_to_task_id
+            .iter()
+            .filter_map(|(tc_id, mapped)| (mapped == emitted_id).then_some(tc_id.clone()))
+            .collect();
+        for tc_id in matched_tool_calls {
+            self.turn_in_progress_bg_tool_calls.remove(&tc_id);
+        }
+        self.bg_tool_call_to_task_id
+            .retain(|_, mapped| mapped != emitted_id);
+        self.bg_task_aliases
+            .retain(|_, mapped| mapped != emitted_id);
+        self.bg_task_started_turn.remove(emitted_id);
+        removed
     }
 }
 
@@ -1694,11 +1835,13 @@ pub fn normalize_acp_frame(
                         }
                     }
                 } else {
-                    if let Some(content) = content.filter(acp_has_diff) {
+                    if let Some(diff_content) =
+                        content.as_ref().filter(|c| acp_has_diff(c)).cloned()
+                    {
                         if state.pending_file_diffs.len() < 16 {
                             state
                                 .pending_file_diffs
-                                .insert(tool_call_id.clone(), content);
+                                .insert(tool_call_id.clone(), diff_content);
                         }
                     }
                     if state.is_antigravity {
@@ -1721,27 +1864,175 @@ pub fn normalize_acp_frame(
                     .or_else(|| kind.clone())
                     .unwrap_or_else(|| "tool".to_string());
                 let lower = tool_name.to_ascii_lowercase();
-                if let Some(bg_tool) = detect_acp_bg_tool(&lower, raw_input.as_ref()) {
-                    if status.as_deref() == Some("completed") {
-                        if let Some(ev) = finish_acp_bg_tool(
-                            &mut state.active_bg_tasks,
-                            &tool_call_id,
-                            bg_tool,
-                            None,
-                        ) {
-                            out.events.push((
-                                true,
-                                FencedDriverEvent {
-                                    fence: fence.clone(),
-                                    thread_scope: ThreadScope::Lead,
-                                    origin,
-                                    emitted_at: now,
-                                    event: ev,
-                                },
-                            ));
+                // `session/load` replays history from a previous process: its timers, schedules
+                // and daemons died with that process, so never track them as running.
+                if let Some(bg_tool) = detect_acp_bg_tool(&lower, raw_input.as_ref())
+                    .filter(|_| origin != EventOrigin::HistoryReplay)
+                {
+                    let st = status.as_deref();
+                    if !matches!(st, Some("failed" | "cancelled")) {
+                        match bg_tool.tool_kind {
+                            AcpBgToolKind::Schedule {
+                                kind: bg_kind,
+                                title: bg_title,
+                                schedule,
+                            } => {
+                                if st == Some("pending") {
+                                    if state.pending_bg_tools.len() < 32 {
+                                        state.pending_bg_tools.insert(
+                                            tool_call_id.clone(),
+                                            PendingAcpBgTool {
+                                                tool_kind: AcpBgToolKind::Schedule {
+                                                    kind: bg_kind,
+                                                    title: bg_title,
+                                                    schedule,
+                                                },
+                                            },
+                                        );
+                                    }
+                                } else {
+                                    let explicit_id =
+                                        extract_acp_bg_output_task_id(None, content.as_ref());
+                                    let emitted_id =
+                                        explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
+                                    let ev = state.start_bg_task(
+                                        &tool_call_id,
+                                        emitted_id,
+                                        explicit_id,
+                                        bg_kind,
+                                        bg_title,
+                                        schedule,
+                                        st != Some("completed"),
+                                    );
+                                    out.events.push((
+                                        true,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Lead,
+                                            origin,
+                                            emitted_at: now,
+                                            event: ev,
+                                        },
+                                    ));
+                                }
+                            }
+                            AcpBgToolKind::Command {
+                                title: bg_title,
+                                is_daemon,
+                            } => {
+                                if st == Some("completed") {
+                                    let (confirmed, explicit_id) =
+                                        command_output_confirms_background(
+                                            None,
+                                            content.as_ref(),
+                                            is_daemon,
+                                        );
+                                    if confirmed {
+                                        let emitted_id = explicit_id
+                                            .clone()
+                                            .unwrap_or_else(|| tool_call_id.clone());
+                                        let ev = state.start_bg_task(
+                                            &tool_call_id,
+                                            emitted_id,
+                                            explicit_id,
+                                            acr_core::runtime::BackgroundTaskKind::Command,
+                                            bg_title,
+                                            None,
+                                            false,
+                                        );
+                                        out.events.push((
+                                            true,
+                                            FencedDriverEvent {
+                                                fence: fence.clone(),
+                                                thread_scope: ThreadScope::Lead,
+                                                origin,
+                                                emitted_at: now,
+                                                event: ev,
+                                            },
+                                        ));
+                                    }
+                                } else if st == Some("in_progress") {
+                                    let (confirmed, explicit_id) =
+                                        command_output_confirms_background(
+                                            None,
+                                            content.as_ref(),
+                                            is_daemon,
+                                        );
+                                    if confirmed {
+                                        let emitted_id = explicit_id
+                                            .clone()
+                                            .unwrap_or_else(|| tool_call_id.clone());
+                                        let ev = state.start_bg_task(
+                                            &tool_call_id,
+                                            emitted_id,
+                                            explicit_id,
+                                            acr_core::runtime::BackgroundTaskKind::Command,
+                                            bg_title,
+                                            None,
+                                            true,
+                                        );
+                                        out.events.push((
+                                            true,
+                                            FencedDriverEvent {
+                                                fence: fence.clone(),
+                                                thread_scope: ThreadScope::Lead,
+                                                origin,
+                                                emitted_at: now,
+                                                event: ev,
+                                            },
+                                        ));
+                                    } else if state.pending_bg_tools.len() < 32 {
+                                        state.pending_bg_tools.insert(
+                                            tool_call_id.clone(),
+                                            PendingAcpBgTool {
+                                                tool_kind: AcpBgToolKind::Command {
+                                                    title: bg_title,
+                                                    is_daemon,
+                                                },
+                                            },
+                                        );
+                                    }
+                                } else if state.pending_bg_tools.len() < 32 {
+                                    state.pending_bg_tools.insert(
+                                        tool_call_id.clone(),
+                                        PendingAcpBgTool {
+                                            tool_kind: AcpBgToolKind::Command {
+                                                title: bg_title,
+                                                is_daemon,
+                                            },
+                                        },
+                                    );
+                                }
+                            }
+                            AcpBgToolKind::Kill { task_id } => {
+                                if st == Some("completed") {
+                                    let resolved_id = state.resolve_kill_bg_task_id(&task_id);
+                                    state.remove_active_bg_task(&resolved_id);
+                                    out.events.push((
+                                        true,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Lead,
+                                            origin,
+                                            emitted_at: now,
+                                            event: DriverEvent::BackgroundTaskEnded {
+                                                task_id: resolved_id,
+                                                status:
+                                                    acr_core::runtime::BackgroundTaskStatus::Stopped,
+                                                detail: None,
+                                            },
+                                        },
+                                    ));
+                                } else if state.pending_bg_tools.len() < 32 {
+                                    state.pending_bg_tools.insert(
+                                        tool_call_id.clone(),
+                                        PendingAcpBgTool {
+                                            tool_kind: AcpBgToolKind::Kill { task_id },
+                                        },
+                                    );
+                                }
+                            }
                         }
-                    } else if state.pending_bg_tools.len() < 32 {
-                        state.pending_bg_tools.insert(tool_call_id.clone(), bg_tool);
                     }
                 }
                 if lower.contains("invoke_subagent") || lower.contains("subagent") {
@@ -1803,6 +2094,8 @@ pub fn normalize_acp_frame(
             AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 status,
+                title,
+                raw_input,
                 raw_output,
                 content,
                 ..
@@ -1816,61 +2109,156 @@ pub fn normalize_acp_frame(
                     }
                     return out;
                 }
-                let content = content.filter(acp_has_diff);
-                if let Some(st) = status.as_deref() {
-                    if matches!(st, "completed" | "failed" | "cancelled") {
-                        let turn_id = if let Some(tid) = &state.active_turn_id {
-                            tid.clone()
-                        } else if origin == EventOrigin::AutonomousWake {
-                            state.ensure_detached_wake_id(&update_params.session_id)
-                        } else {
-                            format!("acp-replay-{}", update_params.session_id)
-                        };
-                        let pending_diff = state.pending_file_diffs.remove(&tool_call_id);
-                        let pending_edit = state.pending_file_edits.remove(&tool_call_id);
-                        let pending_bg = state.pending_bg_tools.remove(&tool_call_id);
-                        if st == "completed" {
-                            if let Some(bg_tool) = pending_bg {
-                                if let Some(ev) = finish_acp_bg_tool(
-                                    &mut state.active_bg_tasks,
-                                    &tool_call_id,
-                                    bg_tool,
-                                    raw_output.as_ref(),
-                                ) {
-                                    out.events.push((
-                                        true,
-                                        FencedDriverEvent {
-                                            fence: fence.clone(),
-                                            thread_scope: ThreadScope::Lead,
-                                            origin,
-                                            emitted_at: now,
-                                            event: ev,
+                let raw_content = content;
+                let diff_content = raw_content.as_ref().filter(|c| acp_has_diff(c)).cloned();
+                let st = status.as_deref();
+                let track_bg = origin != EventOrigin::HistoryReplay;
+                if matches!(st, Some("completed" | "failed" | "cancelled")) {
+                    let st = st.unwrap();
+                    let turn_id = if let Some(tid) = &state.active_turn_id {
+                        tid.clone()
+                    } else if origin == EventOrigin::AutonomousWake {
+                        state.ensure_detached_wake_id(&update_params.session_id)
+                    } else {
+                        format!("acp-replay-{}", update_params.session_id)
+                    };
+                    let pending_diff = state.pending_file_diffs.remove(&tool_call_id);
+                    let pending_edit = state.pending_file_edits.remove(&tool_call_id);
+                    let pending_bg = state.pending_bg_tools.remove(&tool_call_id);
+                    state.turn_in_progress_bg_tool_calls.remove(&tool_call_id);
+                    let card_already_settled = state.settled_bg_tool_calls.remove(&tool_call_id);
+                    if let Some(emitted_id) = state
+                        .bg_tool_call_to_task_id
+                        .get(&tool_call_id)
+                        .filter(|_| track_bg)
+                        .cloned()
+                    {
+                        if st == "failed" || st == "cancelled" {
+                            state.remove_active_bg_task(&emitted_id);
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::BackgroundTaskEnded {
+                                        task_id: emitted_id,
+                                        status: if st == "failed" {
+                                            acr_core::runtime::BackgroundTaskStatus::Failed
+                                        } else {
+                                            acr_core::runtime::BackgroundTaskStatus::Stopped
                                         },
-                                    ));
-                                }
-                            }
-                            let emitted = acp_file_edits(
-                                fence,
-                                &turn_id,
-                                origin,
-                                now,
-                                content.as_ref().or(pending_diff.as_ref()),
-                                &mut out.events,
+                                        detail: None,
+                                    },
+                                },
+                            ));
+                        } else {
+                            let ext_id = extract_acp_bg_output_task_id(
+                                raw_output.as_ref(),
+                                raw_content.as_ref(),
                             );
-                            if emitted == 0 {
-                                if let Some(pending_edit) = pending_edit {
-                                    super::antigravity::emit_fallback_file_edit(
-                                        fence,
-                                        &turn_id,
-                                        origin,
-                                        now,
-                                        state.bound_worktree_root.as_deref(),
-                                        pending_edit,
-                                        &mut out.events,
-                                    );
+                            let is_registration_ack = ext_id.is_some();
+                            if let Some(ext_id) = ext_id {
+                                state.record_bg_task_alias(ext_id, &emitted_id);
+                            }
+                            let active_kind = state.active_bg_tasks.get(&emitted_id).copied();
+                            let same_turn_as_start = state
+                                .bg_task_started_turn
+                                .get(&emitted_id)
+                                .is_some_and(|started_turn| {
+                                    *started_turn == state.active_turn_id
+                                        && state.active_turn_id.is_some()
+                                });
+                            let end_status = match active_kind {
+                                Some(acr_core::runtime::BackgroundTaskKind::Command) => {
+                                    if let Some(code) =
+                                        command_exit_code(raw_output.as_ref(), raw_content.as_ref())
+                                    {
+                                        Some(if code == 0 {
+                                            acr_core::runtime::BackgroundTaskStatus::Completed
+                                        } else {
+                                            acr_core::runtime::BackgroundTaskStatus::Failed
+                                        })
+                                    } else if !same_turn_as_start && !is_registration_ack {
+                                        Some(acr_core::runtime::BackgroundTaskStatus::Completed)
+                                    } else {
+                                        None
+                                    }
                                 }
+                                Some(acr_core::runtime::BackgroundTaskKind::Timer) => {
+                                    if !same_turn_as_start || !is_registration_ack {
+                                        Some(acr_core::runtime::BackgroundTaskStatus::Completed)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(end_status) = end_status {
+                                state.remove_active_bg_task(&emitted_id);
+                                out.events.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin,
+                                        emitted_at: now,
+                                        event: DriverEvent::BackgroundTaskEnded {
+                                            task_id: emitted_id,
+                                            status: end_status,
+                                            detail: None,
+                                        },
+                                    },
+                                ));
                             }
                         }
+                    } else if st == "completed" && track_bg {
+                        if let Some(bg_tool) = pending_bg {
+                            if let Some(ev) = finish_acp_bg_tool(
+                                state,
+                                &tool_call_id,
+                                bg_tool,
+                                raw_output.as_ref(),
+                                raw_content.as_ref(),
+                            ) {
+                                out.events.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin,
+                                        emitted_at: now,
+                                        event: ev,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    if st == "completed" {
+                        let emitted = acp_file_edits(
+                            fence,
+                            &turn_id,
+                            origin,
+                            now,
+                            diff_content.as_ref().or(pending_diff.as_ref()),
+                            &mut out.events,
+                        );
+                        if emitted == 0 {
+                            if let Some(pending_edit) = pending_edit {
+                                super::antigravity::emit_fallback_file_edit(
+                                    fence,
+                                    &turn_id,
+                                    origin,
+                                    now,
+                                    state.bound_worktree_root.as_deref(),
+                                    pending_edit,
+                                    &mut out.events,
+                                );
+                            }
+                        }
+                    }
+                    if !card_already_settled {
                         let redacted_out = raw_output
                             .as_ref()
                             .map(redact_json_value)
@@ -1892,11 +2280,139 @@ pub fn normalize_acp_frame(
                             },
                         ));
                     }
-                } else if let Some(content) = content {
-                    if state.pending_file_diffs.len() < 16
-                        || state.pending_file_diffs.contains_key(&tool_call_id)
+                } else {
+                    if let Some(emitted_id) = state
+                        .bg_tool_call_to_task_id
+                        .get(&tool_call_id)
+                        .filter(|_| track_bg)
+                        .cloned()
                     {
-                        state.pending_file_diffs.insert(tool_call_id, content);
+                        if let Some(ext_id) =
+                            extract_acp_bg_output_task_id(raw_output.as_ref(), raw_content.as_ref())
+                        {
+                            state.record_bg_task_alias(ext_id, &emitted_id);
+                        }
+                    } else if let Some(pending) = state
+                        .pending_bg_tools
+                        .get(&tool_call_id)
+                        .filter(|_| track_bg)
+                        .cloned()
+                    {
+                        match pending.tool_kind {
+                            AcpBgToolKind::Schedule {
+                                kind: bg_kind,
+                                title: bg_title,
+                                schedule,
+                            } if st == Some("in_progress") => {
+                                state.pending_bg_tools.remove(&tool_call_id);
+                                let explicit_id = extract_acp_bg_output_task_id(
+                                    raw_output.as_ref(),
+                                    raw_content.as_ref(),
+                                );
+                                let emitted_id =
+                                    explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
+                                let ev = state.start_bg_task(
+                                    &tool_call_id,
+                                    emitted_id,
+                                    explicit_id,
+                                    bg_kind,
+                                    bg_title,
+                                    schedule,
+                                    true,
+                                );
+                                out.events.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin,
+                                        emitted_at: now,
+                                        event: ev,
+                                    },
+                                ));
+                            }
+                            AcpBgToolKind::Command {
+                                title: bg_title,
+                                is_daemon,
+                            } => {
+                                let (confirmed, explicit_id) = command_output_confirms_background(
+                                    raw_output.as_ref(),
+                                    raw_content.as_ref(),
+                                    is_daemon && st == Some("in_progress"),
+                                );
+                                if confirmed {
+                                    state.pending_bg_tools.remove(&tool_call_id);
+                                    let emitted_id =
+                                        explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
+                                    let ev = state.start_bg_task(
+                                        &tool_call_id,
+                                        emitted_id,
+                                        explicit_id,
+                                        acr_core::runtime::BackgroundTaskKind::Command,
+                                        bg_title,
+                                        None,
+                                        true,
+                                    );
+                                    out.events.push((
+                                        true,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Lead,
+                                            origin,
+                                            emitted_at: now,
+                                            event: ev,
+                                        },
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if track_bg && (raw_input.is_some() || title.is_some()) {
+                        let lower = title.as_deref().unwrap_or_default().to_ascii_lowercase();
+                        if let Some(PendingAcpBgTool {
+                            tool_kind:
+                                AcpBgToolKind::Schedule {
+                                    kind: bg_kind,
+                                    title: bg_title,
+                                    schedule,
+                                },
+                        }) = detect_acp_bg_tool(&lower, raw_input.as_ref())
+                        {
+                            if st != Some("pending") {
+                                let explicit_id = extract_acp_bg_output_task_id(
+                                    raw_output.as_ref(),
+                                    raw_content.as_ref(),
+                                );
+                                let emitted_id =
+                                    explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
+                                let ev = state.start_bg_task(
+                                    &tool_call_id,
+                                    emitted_id,
+                                    explicit_id,
+                                    bg_kind,
+                                    bg_title,
+                                    schedule,
+                                    true,
+                                );
+                                out.events.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin,
+                                        emitted_at: now,
+                                        event: ev,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(content) = diff_content {
+                        if state.pending_file_diffs.len() < 16
+                            || state.pending_file_diffs.contains_key(&tool_call_id)
+                        {
+                            state.pending_file_diffs.insert(tool_call_id, content);
+                        }
                     }
                 }
             }
@@ -1987,7 +2503,7 @@ pub fn normalize_acp_frame(
                             .collect();
                         if one_shot_timers.len() == 1 && state.active_bg_tasks.len() == 1 {
                             let tid = one_shot_timers[0].clone();
-                            state.active_bg_tasks.remove(&tid);
+                            state.remove_active_bg_task(&tid);
                             out.events.push((
                                 true,
                                 FencedDriverEvent {
@@ -2726,6 +3242,7 @@ mod antigravity_wire_tests {
     fn acp_schedule_and_daemon_commands_emit_background_task_events() {
         let fence = sample_fence();
         let mut state = sample_state(None);
+        state.active_turn_id = Some("turn-1".into());
         let call = AcpInboundFrame {
             jsonrpc: Some("2.0".into()),
             id: None,
@@ -2747,7 +3264,19 @@ mod antigravity_wire_tests {
             result: None,
             error: None,
         };
-        normalize_acp_frame(&fence, &mut state, &call);
+        let started = normalize_acp_frame(&fence, &mut state, &call);
+        assert!(started.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Schedule,
+                schedule: Some(s),
+                ..
+            } if task_id == "call-sched" && s == "*/5 * * * *"
+        )));
+
+        // Synchronous completion returns the external taskId ("sched-7"): keep the schedule active
+        // and record an alias so `manage_task(kill)` resolves the emitted task ID.
         let done = AcpInboundFrame {
             jsonrpc: Some("2.0".into()),
             id: None,
@@ -2765,15 +3294,11 @@ mod antigravity_wire_tests {
             error: None,
         };
         let out = normalize_acp_frame(&fence, &mut state, &done);
-        assert!(out.events.iter().any(|(_, ev)| matches!(
+        assert!(!out.events.iter().any(|(_, ev)| matches!(
             &ev.event,
-            DriverEvent::BackgroundTaskStarted {
-                task_id,
-                task_kind: acr_core::runtime::BackgroundTaskKind::Schedule,
-                schedule: Some(s),
-                ..
-            } if task_id == "sched-7" && s == "*/5 * * * *"
+            DriverEvent::BackgroundTaskStarted { .. } | DriverEvent::BackgroundTaskEnded { .. }
         )));
+        assert!(state.active_bg_tasks.contains_key("call-sched"));
 
         let kill = AcpInboundFrame {
             jsonrpc: Some("2.0".into()),
@@ -2800,8 +3325,575 @@ mod antigravity_wire_tests {
                 task_id,
                 status: acr_core::runtime::BackgroundTaskStatus::Stopped,
                 ..
-            } if task_id == "sched-7"
+            } if task_id == "call-sched"
         )));
+        assert!(state.active_bg_tasks.is_empty());
+    }
+
+    #[test]
+    fn agy_in_progress_timer_tracks_background_task_aliases_and_settlement() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.active_turn_id = Some("turn-1".into());
+        // Antigravity starts `schedule` in_progress and keeps it running past end_turn.
+        let start = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-timer-15",
+                    "title": "schedule",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "DurationSeconds": 15,
+                        "Prompt": "Wake up after 15s"
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let started = normalize_acp_frame(&fence, &mut state, &start);
+        assert!(started.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Timer,
+                schedule: Some(s),
+                ..
+            } if task_id == "call-timer-15" && s == "15s"
+        )));
+        assert!(state
+            .turn_in_progress_bg_tool_calls
+            .contains("call-timer-15"));
+
+        // Plain-text background task output registers the Antigravity task id alias.
+        let running_update = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-timer-15",
+                    "status": "in_progress",
+                    "rawOutput": "Tool is running as a background task with task id: conv-1/task-25\nTask logs are available at: file:///tmp/task-25.log"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        normalize_acp_frame(&fence, &mut state, &running_update);
+        assert_eq!(state.resolve_bg_task_id("conv-1/task-25"), "call-timer-15");
+
+        // When the timer fires after the lead turn ended (`active_turn_id == None`), a completed
+        // `tool_call_update` settles the background timer cleanly.
+        state.active_turn_id = None;
+        let fired = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-timer-15",
+                    "status": "completed"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let ended = normalize_acp_frame(&fence, &mut state, &fired);
+        assert!(ended.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                ..
+            } if task_id == "call-timer-15"
+        )));
+        assert!(state.active_bg_tasks.is_empty());
+
+        // If a scheduled timer fails or is rejected mid-turn, clear it immediately.
+        state.active_turn_id = Some("turn-2".into());
+        let fail_start = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-timer-fail",
+                    "title": "schedule",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": { "DurationSeconds": 10, "Prompt": "Denied" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        normalize_acp_frame(&fence, &mut state, &fail_start);
+        assert!(state.active_bg_tasks.contains_key("call-timer-fail"));
+        let failed = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-timer-fail",
+                    "status": "failed"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let failed_out = normalize_acp_frame(&fence, &mut state, &failed);
+        assert!(failed_out.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Failed,
+                ..
+            } if task_id == "call-timer-fail"
+        )));
+        assert!(state.active_bg_tasks.is_empty());
+        assert!(!state
+            .turn_in_progress_bg_tool_calls
+            .contains("call-timer-fail"));
+    }
+
+    #[test]
+    fn sync_run_command_mentioning_background_task_in_stdout_is_not_tracked() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.active_turn_id = Some("turn-1".into());
+        let grep_call = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-grep",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "CommandLine": "git show --stat a801de2",
+                        "toolSummary": "Inspect background task commit"
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let started = normalize_acp_frame(&fence, &mut state, &grep_call);
+        assert!(!started
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::BackgroundTaskStarted { .. })));
+
+        let grep_done = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-grep",
+                    "status": "completed",
+                    "rawOutput": "Command exited with code 0.\n\nCommand output:\nfeat: add stay-awake window, background task tracking\nrunning in the background\nTool is running as a background task with task id: fake/stdout"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let done_out = normalize_acp_frame(&fence, &mut state, &grep_done);
+        assert!(!done_out
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::BackgroundTaskStarted { .. })));
+        assert!(state.active_bg_tasks.is_empty());
+
+        // Real backgrounded `run_command` (without Command exited with code) IS tracked and gets
+        // its exact Antigravity task ID.
+        let bg_cmd_call = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-dev-server",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "CommandLine": "pnpm dev",
+                        "toolSummary": "Dev server startup"
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        normalize_acp_frame(&fence, &mut state, &bg_cmd_call);
+        let bg_cmd_update = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-dev-server",
+                    "status": "in_progress",
+                    "rawOutput": "Tool is running as a background task with task id: conv-1/task-99\nTask logs are available at: file:///tmp/task-99.log"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let bg_out = normalize_acp_frame(&fence, &mut state, &bg_cmd_update);
+        assert!(bg_out.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Command,
+                title,
+                ..
+            } if task_id == "conv-1/task-99" && title == "Dev server startup"
+        )));
+
+        // Non-zero exit code when the background command terminates marks it Failed, not Completed.
+        let bg_cmd_failed = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-dev-server",
+                    "status": "completed",
+                    "rawOutput": "Command exited with code 1.\n\nCommand output:\naddress already in use"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let bg_failed_out = normalize_acp_frame(&fence, &mut state, &bg_cmd_failed);
+        assert!(bg_failed_out.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Failed,
+                ..
+            } if task_id == "conv-1/task-99"
+        )));
+        assert!(state.active_bg_tasks.is_empty());
+    }
+
+    #[test]
+    fn timer_completing_during_newer_turn_and_same_turn_kill_cleanup() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.active_turn_id = Some("turn-1".into());
+        let start = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-timer-cross-turn",
+                    "title": "schedule",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": { "DurationSeconds": 15, "Prompt": "Cross-turn timer" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        normalize_acp_frame(&fence, &mut state, &start);
+        assert!(state.active_bg_tasks.contains_key("call-timer-cross-turn"));
+
+        // User starts turn-2 before the 15s timer fires; when `completed` arrives during turn-2,
+        // the timer must still be settled instead of lingering as a ghost task.
+        state.active_turn_id = Some("turn-2".into());
+        let fired = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-timer-cross-turn",
+                    "status": "completed"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let fired_out = normalize_acp_frame(&fence, &mut state, &fired);
+        assert!(fired_out.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                ..
+            } if task_id == "call-timer-cross-turn"
+        )));
+        assert!(state.active_bg_tasks.is_empty());
+
+        // Same-turn schedule + manage_task(kill) with an unaliased external ID falls back to the
+        // sole active task AND removes `call-timer-killed` from `turn_in_progress_bg_tool_calls`
+        // so turn settlement never fabricates `ToolCompleted(succeeded: true)`.
+        state.active_turn_id = Some("turn-3".into());
+        let start_kill = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-timer-killed",
+                    "title": "schedule",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": { "DurationSeconds": 30, "Prompt": "Will be killed" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        normalize_acp_frame(&fence, &mut state, &start_kill);
+        assert!(state
+            .turn_in_progress_bg_tool_calls
+            .contains("call-timer-killed"));
+
+        let kill = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-kill-sole",
+                    "title": "manage_task",
+                    "kind": "other",
+                    "status": "completed",
+                    "rawInput": { "Action": "kill", "TaskId": "conv-3/task-99" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let kill_out = normalize_acp_frame(&fence, &mut state, &kill);
+        assert!(kill_out.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Stopped,
+                ..
+            } if task_id == "call-timer-killed"
+        )));
+        assert!(state.active_bg_tasks.is_empty());
+        assert!(!state
+            .turn_in_progress_bg_tool_calls
+            .contains("call-timer-killed"));
+    }
+
+    fn bg_update(update: Value) -> AcpInboundFrame {
+        AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({ "sessionId": "sess-1", "update": update })),
+            result: None,
+            error: None,
+        }
+    }
+
+    fn has_bg_event(out: &AcpNormalizeOutput) -> bool {
+        out.events.iter().any(|(_, ev)| {
+            matches!(
+                ev.event,
+                DriverEvent::BackgroundTaskStarted { .. } | DriverEvent::BackgroundTaskEnded { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn load_replay_never_tracks_background_tasks_from_the_previous_process() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.active_turn_id = None;
+        state.quarantining_load_replay = true;
+        let start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-old-cron",
+                "title": "schedule",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": { "CronExpression": "*/5 * * * *", "Prompt": "Old schedule" }
+            })),
+        );
+        let untracked_update = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-old-timer",
+                "title": "schedule",
+                "status": "in_progress",
+                "rawInput": { "DurationSeconds": 15, "Prompt": "Old timer" }
+            })),
+        );
+        let done = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-old-cron",
+                "status": "completed",
+                "rawOutput": { "taskId": "sched-old" }
+            })),
+        );
+        assert!(!has_bg_event(&start) && !has_bg_event(&untracked_update) && !has_bg_event(&done));
+        assert!(state.active_bg_tasks.is_empty());
+        assert!(state.pending_bg_tools.is_empty());
+        assert!(state.bg_tool_call_to_task_id.is_empty());
+    }
+
+    #[test]
+    fn timer_settled_at_turn_end_does_not_emit_a_second_tool_card_when_it_fires() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-timer-settled",
+                "title": "schedule",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": { "DurationSeconds": 15, "Prompt": "Wake later" }
+            })),
+        );
+        // Mirror the lead-turn settlement in `AcpSession`: the card is closed at end_turn.
+        let settled: Vec<String> = state.turn_in_progress_bg_tool_calls.drain().collect();
+        assert_eq!(settled, vec!["call-timer-settled".to_owned()]);
+        for id in &settled {
+            state.note_settled_bg_tool_call(id);
+        }
+        state.active_turn_id = None;
+
+        let fired = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-timer-settled",
+                "status": "completed",
+                "rawOutput": "Timer fired"
+            })),
+        );
+        assert!(fired.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                ..
+            } if task_id == "call-timer-settled"
+        )));
+        assert!(!fired
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::ToolCompleted { .. })));
+        assert!(state.settled_bg_tool_calls.is_empty());
+
+        // An ordinary tool call still reports its own completion.
+        let plain = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-plain",
+                "status": "completed"
+            })),
+        );
+        assert!(plain.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::ToolCompleted { tool_call_id, .. } if tool_call_id == "call-plain"
+        )));
+    }
+
+    #[test]
+    fn kill_of_an_unknown_id_leaves_a_task_with_a_known_native_id_running() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-timer-known",
+                "title": "schedule",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": { "DurationSeconds": 60, "Prompt": "Keep running" }
+            })),
+        );
+        normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-timer-known",
+                "status": "in_progress",
+                "rawOutput": "Tool is running as a background task with task id: conv-1/task-5"
+            })),
+        );
+        let kill = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &bg_update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-kill-other",
+                "title": "manage_task",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "Action": "kill", "TaskId": "conv-1/task-77" }
+            })),
+        );
+        assert!(!kill.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded { task_id, .. } if task_id == "call-timer-known"
+        )));
+        assert!(state.active_bg_tasks.contains_key("call-timer-known"));
     }
 }
 
@@ -2820,7 +3912,18 @@ fn clean_acp_bg_label(raw: &str, max_chars: usize) -> String {
 
 fn detect_acp_bg_tool(lower_name: &str, raw_input: Option<&Value>) -> Option<PendingAcpBgTool> {
     use acr_core::runtime::BackgroundTaskKind;
-    let input = raw_input?;
+    let Some(input) = raw_input else {
+        if lower_name == "schedule" || lower_name == "run schedule" {
+            return Some(PendingAcpBgTool {
+                tool_kind: AcpBgToolKind::Schedule {
+                    kind: BackgroundTaskKind::Timer,
+                    title: "Scheduled task".to_owned(),
+                    schedule: None,
+                },
+            });
+        }
+        return None;
+    };
     let cron = input
         .get("CronExpression")
         .or_else(|| input.get("cronExpression"))
@@ -2903,25 +4006,176 @@ fn detect_acp_bg_tool(lower_name: &str, raw_input: Option<&Value>) -> Option<Pen
     None
 }
 
-fn extract_acp_bg_task_id(raw_output: Option<&Value>, fallback: &str) -> String {
+fn extract_text_from_value(value: &Value) -> Option<&str> {
+    if let Some(s) = value.as_str() {
+        return Some(s);
+    }
+    if let Some(obj) = value.as_object() {
+        for key in ["text", "output", "content", "message"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                return Some(s);
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(s) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn first_meaningful_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| {
+        if line.is_empty() {
+            return false;
+        }
+        let low = line.to_ascii_lowercase();
+        !low.starts_with("created at:") && !low.starts_with("completed at:")
+    })
+}
+
+fn parse_command_exit_code_text(text: &str) -> Option<i64> {
+    const PREFIX: &str = "command exited with code ";
+    let line = first_meaningful_line(text)?;
+    let low = line.to_ascii_lowercase();
+    if !low.starts_with(PREFIX) {
+        return None;
+    }
+    let rest = line[PREFIX.len()..].trim();
+    let token = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '-');
+    token.parse::<i64>().ok()
+}
+
+fn is_command_exited_text(text: &str) -> bool {
+    parse_command_exit_code_text(text).is_some()
+        || first_meaningful_line(text).is_some_and(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("command exited with code ")
+        })
+}
+
+fn command_exit_code(raw_output: Option<&Value>, content: Option<&Value>) -> Option<i64> {
+    if let Some(out) = raw_output {
+        if let Some(code) = out
+            .get("exitCode")
+            .or_else(|| out.get("exit_code"))
+            .and_then(Value::as_i64)
+        {
+            return Some(code);
+        }
+        if let Some(code) = extract_text_from_value(out).and_then(parse_command_exit_code_text) {
+            return Some(code);
+        }
+    }
+    content
+        .and_then(extract_text_from_value)
+        .and_then(parse_command_exit_code_text)
+}
+
+fn output_indicates_command_exited(raw_output: Option<&Value>, content: Option<&Value>) -> bool {
+    if command_exit_code(raw_output, content).is_some() {
+        return true;
+    }
+    raw_output
+        .and_then(extract_text_from_value)
+        .is_some_and(is_command_exited_text)
+        || content
+            .and_then(extract_text_from_value)
+            .is_some_and(is_command_exited_text)
+}
+
+fn extract_bg_task_id_from_text(text: &str) -> Option<String> {
+    if is_command_exited_text(text) {
+        return None;
+    }
+    const PREFIX: &str = "tool is running as a background task with task id:";
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+    {
+        let low = line.to_ascii_lowercase();
+        if low.starts_with(PREFIX) {
+            let id = line[PREFIX.len()..].trim();
+            if !id.is_empty()
+                && id.len() <= 128
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_acp_bg_output_task_id(
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+) -> Option<String> {
     if let Some(out) = raw_output {
         for key in ["taskId", "task_id", "scheduleId", "jobId", "id"] {
             if let Some(id) = out.get(key).and_then(Value::as_str) {
                 let trimmed = id.trim();
-                if !trimmed.is_empty() && trimmed.len() <= 128 {
-                    return trimmed.to_owned();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= 128
+                    && !trimmed.chars().any(char::is_control)
+                {
+                    return Some(trimmed.to_owned());
                 }
             }
         }
+        if let Some(id) = extract_text_from_value(out).and_then(extract_bg_task_id_from_text) {
+            return Some(id);
+        }
     }
-    fallback.to_owned()
+    content
+        .and_then(extract_text_from_value)
+        .and_then(extract_bg_task_id_from_text)
+}
+
+fn command_output_confirms_background(
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+    is_daemon: bool,
+) -> (bool, Option<String>) {
+    if output_indicates_command_exited(raw_output, content) {
+        return (false, None);
+    }
+    if let Some(out) = raw_output {
+        let structured_bg = out.get("background").and_then(Value::as_bool) == Some(true)
+            || out.get("taskId").and_then(Value::as_str).is_some()
+            || out.get("task_id").and_then(Value::as_str).is_some();
+        if structured_bg {
+            return (true, extract_acp_bg_output_task_id(raw_output, content));
+        }
+    }
+    if let Some(id) = extract_acp_bg_output_task_id(raw_output, content) {
+        return (true, Some(id));
+    }
+    if is_daemon {
+        return (true, None);
+    }
+    (false, None)
 }
 
 fn finish_acp_bg_tool(
-    active: &mut HashMap<String, acr_core::runtime::BackgroundTaskKind>,
+    state: &mut AcpNormalizerState,
     tool_call_id: &str,
     pending: PendingAcpBgTool,
     raw_output: Option<&Value>,
+    content: Option<&Value>,
 ) -> Option<DriverEvent> {
     use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
     match pending.tool_kind {
@@ -2930,46 +4184,44 @@ fn finish_acp_bg_tool(
             title,
             schedule,
         } => {
-            let task_id = extract_acp_bg_task_id(raw_output, tool_call_id);
-            if active.len() < 64 {
-                active.insert(task_id.clone(), kind);
-            }
-            Some(DriverEvent::BackgroundTaskStarted {
-                task_id,
-                task_kind: kind,
+            let explicit_id = extract_acp_bg_output_task_id(raw_output, content);
+            let emitted_id = explicit_id
+                .clone()
+                .unwrap_or_else(|| tool_call_id.to_owned());
+            Some(state.start_bg_task(
+                tool_call_id,
+                emitted_id,
+                explicit_id,
+                kind,
                 title,
-                detail: None,
                 schedule,
-            })
+                false,
+            ))
         }
         AcpBgToolKind::Command { title, is_daemon } => {
-            let output_indicates_bg = raw_output.is_some_and(|v| {
-                v.get("background").and_then(Value::as_bool) == Some(true)
-                    || v.get("taskId").is_some()
-                    || v.as_str().is_some_and(|s| {
-                        let low = s.to_ascii_lowercase();
-                        low.contains("running in the background") || low.contains("background task")
-                    })
-            });
-            if !is_daemon && !output_indicates_bg {
+            let (confirmed, explicit_id) =
+                command_output_confirms_background(raw_output, content, is_daemon);
+            if !confirmed {
                 return None;
             }
-            let task_id = extract_acp_bg_task_id(raw_output, tool_call_id);
-            if active.len() < 64 {
-                active.insert(task_id.clone(), BackgroundTaskKind::Command);
-            }
-            Some(DriverEvent::BackgroundTaskStarted {
-                task_id,
-                task_kind: BackgroundTaskKind::Command,
+            let emitted_id = explicit_id
+                .clone()
+                .unwrap_or_else(|| tool_call_id.to_owned());
+            Some(state.start_bg_task(
+                tool_call_id,
+                emitted_id,
+                explicit_id,
+                BackgroundTaskKind::Command,
                 title,
-                detail: None,
-                schedule: None,
-            })
+                None,
+                false,
+            ))
         }
         AcpBgToolKind::Kill { task_id } => {
-            active.remove(&task_id);
+            let resolved_id = state.resolve_kill_bg_task_id(&task_id);
+            state.remove_active_bg_task(&resolved_id);
             Some(DriverEvent::BackgroundTaskEnded {
-                task_id,
+                task_id: resolved_id,
                 status: BackgroundTaskStatus::Stopped,
                 detail: None,
             })

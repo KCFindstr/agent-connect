@@ -292,6 +292,7 @@ export const zhCNInspector = {
   "chat.backgroundTasks.kind.task": "后台任务",
   "chat.backgroundTasks.status.running": "运行中",
   "chat.backgroundTasks.status.waiting": "等待触发",
+  "chat.backgroundTasks.due": "即将触发",
   "chat.thinking.live": "思考中",
   "chat.thinking.done": "思考了 {duration}",
   "chat.thinking.doneShort": "已思考",

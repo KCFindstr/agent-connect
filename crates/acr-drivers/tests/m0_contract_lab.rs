@@ -3554,3 +3554,148 @@ async fn claude_plan_terminal(
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn agy_in_progress_schedule_emits_background_task_and_settles_tool_card_on_end_turn() {
+    let (cli_stdout, server_out) = tokio::io::duplex(32 * 1024);
+    let (server_in, cli_stdin) = tokio::io::duplex(32 * 1024);
+    let (stop, hold) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let init = read_json_line(&mut reader).await;
+        assert_eq!(init["method"], "initialize");
+        write_json_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentInfo": { "name": "Antigravity", "version": "1.5.27" },
+                    "agentCapabilities": { "loadSession": true }
+                }
+            }),
+        )
+        .await;
+        let session = read_json_line(&mut reader).await;
+        assert_eq!(session["method"], "session/new");
+        write_json_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": session["id"],
+                "result": { "sessionId": "agy-bg-1" }
+            }),
+        )
+        .await;
+        let prompt = read_json_line(&mut reader).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        // Antigravity keeps `schedule` in_progress without emitting `status: "completed"` before
+        // returning `stopReason: "end_turn"`.
+        write_json_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "agy-bg-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-sched-15",
+                        "title": "schedule",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "rawInput": { "DurationSeconds": 15, "Prompt": "Wake after 15s" }
+                    }
+                }
+            }),
+        )
+        .await;
+        write_json_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }),
+        )
+        .await;
+        let _ = hold.await;
+    });
+
+    let driver = GenericAcpDriver::new(AcpVendor::Antigravity);
+    let mut request = sample_launch_request(HarnessKind::Acp);
+    request.model_slug.clear();
+    let (session, mut channels) = driver
+        .spawn_with_duplex(request, "1.5.27".into(), 1, cli_stdout, cli_stdin, None)
+        .await
+        .expect("agy duplex session");
+
+    session
+        .send_fenced(
+            session.fence(),
+            DriverRequest::StartTurn {
+                client_request_id: "turn-sched-1".into(),
+                prompt_text: "Set a 15s timer".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut saw_bg_started = false;
+    let mut saw_terminal = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = channels.control.recv().await {
+            match ev.event {
+                DriverEvent::BackgroundTaskStarted {
+                    task_id,
+                    task_kind: acr_core::runtime::BackgroundTaskKind::Timer,
+                    schedule: Some(s),
+                    ..
+                } if task_id == "call-sched-15" && s == "15s" => {
+                    saw_bg_started = true;
+                }
+                DriverEvent::TurnTerminal {
+                    outcome: acr_drivers::protocol::TurnOutcome::Completed,
+                    ..
+                } => {
+                    saw_terminal = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        saw_bg_started,
+        "expected BackgroundTaskStarted for in_progress schedule"
+    );
+    assert!(saw_terminal, "expected TurnTerminal::Completed");
+
+    let mut saw_tool_succeeded = false;
+    while let Ok(ev) = channels.deltas.try_recv() {
+        if matches!(
+            ev.event,
+            DriverEvent::ToolCompleted {
+                ref tool_call_id,
+                succeeded: true,
+                ..
+            } if tool_call_id == "call-sched-15"
+        ) {
+            saw_tool_succeeded = true;
+        }
+    }
+    assert!(
+        saw_tool_succeeded,
+        "expected ToolCompleted(succeeded: true) before TurnTerminal so chat card does not render failed"
+    );
+
+    let _ = stop.send(());
+    server.await.unwrap();
+}
