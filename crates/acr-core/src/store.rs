@@ -172,5 +172,11 @@ pub struct CompanionCampusSnapshot {
     pub seat_model: bool,
     #[serde(default)]
     pub project_approval_mode: bool,
+    /// True when the authenticated device holds unrestricted `companion:desktop` authority.
+    #[serde(default)]
+    pub desktop_access: bool,
+    /// Unredacted full campus snapshot included ONLY for `companion:desktop` grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_snapshot: Option<CampusSnapshot>,
     pub generated_at: DateTime<Utc>,
 }

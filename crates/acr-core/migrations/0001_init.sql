@@ -440,6 +440,18 @@ CREATE TABLE device_grants (
     revoked_at_ms INTEGER
 );
 
+CREATE TABLE companion_sessions (
+    session_id_hash TEXT PRIMARY KEY NOT NULL,
+    device_id TEXT NOT NULL REFERENCES device_grants(device_id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0),
+    created_at TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
+);
+CREATE INDEX idx_companion_sessions_device ON companion_sessions (device_id);
+CREATE INDEX idx_companion_sessions_expiry ON companion_sessions (expires_at_ms);
+
 CREATE TABLE approvals (
     approval_id TEXT PRIMARY KEY NOT NULL,
     connection_id TEXT NOT NULL REFERENCES harness_sessions(connection_id) ON DELETE CASCADE,

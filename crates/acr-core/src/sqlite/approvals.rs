@@ -354,7 +354,7 @@ impl SqliteStore {
                  OR (? AND decision_state = 'decided'))",
         )
         .bind(approval_id)
-        .bind(matches!(principal, Principal::Desktop))
+        .bind(principal.has_desktop_authority())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?
@@ -498,7 +498,7 @@ impl SqliteStore {
 
         // Re-verify live non-revoked remote device grant + action & seat/project scope INSIDE
         // the decision transaction BEFORE even checking idempotent retries (P0-04, P0-07).
-        super::devices::verify_remote_grant_and_scope_tx(
+        let live_remote_scopes = super::devices::verified_remote_scopes_tx(
             &mut tx,
             principal,
             "companion:write",
@@ -895,7 +895,9 @@ impl SqliteStore {
             ));
         }
 
-        if matches!(principal, Principal::RemoteDevice { .. }) {
+        if matches!(principal, Principal::RemoteDevice { .. })
+            && !crate::policy::scopes_grant_desktop_authority(&live_remote_scopes)
+        {
             let is_deny_or_cancel = matches!(
                 request.choice,
                 ApprovalChoice::RejectOnce | ApprovalChoice::RejectAlways | ApprovalChoice::Cancel

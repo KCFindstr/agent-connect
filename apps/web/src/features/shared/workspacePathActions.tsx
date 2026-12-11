@@ -40,7 +40,7 @@ const OPEN_MODE: Readonly<Record<Exclude<WorkspacePathActionId, "copyFullPath">,
 };
 
 export function useWorkspacePathActionsEnabled(): boolean {
-  return useGuildStore((state) => state.capabilities.workspacePathActions);
+  return useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
 }
 
 /** Runs one path action, reporting failures as the usual daemon error toast. */
@@ -67,14 +67,19 @@ export interface WorkspacePathButtonsProps {
   className?: string;
 }
 
-/** Quiet icon buttons for a header or toolbar; renders nothing without the desktop capability. */
+/** Quiet icon buttons for a header or toolbar; renders only copy-path on remote PC when OS-open is unavailable. */
 export function WorkspacePathButtons({ target, omit, className }: WorkspacePathButtonsProps): ReactElement | null {
   const { t } = useI18n();
-  const enabled = useWorkspacePathActionsEnabled();
-  if (!enabled || !target) return null;
+  const canOpenNative = useGuildStore((state) => state.capabilities.workspacePathActions);
+  const canCopyPath = useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
+  if (!canCopyPath || !target) return null;
+  const actions = workspacePathActions(target.relPath).filter(
+    (action) => !omit?.includes(action.id) && (canOpenNative || action.id === "copyFullPath"),
+  );
+  if (actions.length === 0) return null;
   return (
     <span className={cx("flex flex-none items-center gap-0.5", className)}>
-      {workspacePathActions(target.relPath).filter((action) => !omit?.includes(action.id)).map(({ id, icon: Icon, labelKey }) => (
+      {actions.map(({ id, icon: Icon, labelKey }) => (
         <GuildButton key={id} size="xs" variant="ghost" iconOnly aria-label={t(labelKey)} title={t(labelKey)} onClick={() => void runWorkspacePathAction(id, target)}>
           <Icon />
         </GuildButton>

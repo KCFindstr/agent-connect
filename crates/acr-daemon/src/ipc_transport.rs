@@ -285,6 +285,11 @@ impl LocalIpcRouter {
                 .await
                 .and_then(|layout| serde_json::to_value(layout).map_err(Into::into)),
             LAYOUT_IMPORT_QUERY => self.import_layout(args).await,
+            "companion.status"
+            | "companion.set_passphrase"
+            | "companion.pair"
+            | "companion.devices"
+            | "companion.revoke" => self.handle_companion_query(command, args).await,
             other => Err(CoreError::rejected(
                 RejectionCode::NotFound,
                 format!("unknown CLI query `{other}`"),
@@ -302,6 +307,93 @@ impl LocalIpcRouter {
                 ok: false,
                 payload: serde_json::to_value(err.to_wire_rejection()).unwrap_or(Value::Null),
             },
+        }
+    }
+
+    async fn handle_companion_query(
+        &self,
+        command: &str,
+        args: &Map<String, Value>,
+    ) -> CoreResult<Value> {
+        match command {
+            "companion.status" => {
+                let cfg = self.daemon.config();
+                let devices = self
+                    .daemon
+                    .list_managed_devices(&acr_core::policy::Principal::Desktop)
+                    .await?;
+                let active_devices = devices.iter().filter(|d| d.revoked_at.is_none()).count();
+                let passphrase_configured = self
+                    .daemon
+                    .companion_auth()
+                    .passphrase_configured()
+                    .unwrap_or(false);
+                Ok(json!({
+                    "enabled": cfg.companion.allowed_origin.is_some(),
+                    "transportMode": cfg.companion.transport_mode,
+                    "allowedOrigin": cfg.companion.allowed_origin,
+                    "bindAddress": cfg.companion.bind_address,
+                    "staticWebDir": cfg.static_web_dir.as_ref().map(|p| p.display().to_string()),
+                    "passphraseConfigured": passphrase_configured,
+                    "activeDevices": active_devices,
+                    "daemonEpoch": self.daemon.daemon_epoch(),
+                }))
+            }
+            "companion.set_passphrase" => {
+                let passphrase = args
+                    .get("passphrase")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CoreError::rejected(RejectionCode::InvalidInput, "missing passphrase")
+                    })?;
+                self.daemon.set_companion_passphrase(passphrase)?;
+                Ok(json!({ "configured": true }))
+            }
+            "companion.pair" => {
+                let scopes: Vec<String> = args
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec!["companion:read".into(), "companion:write".into()]);
+                let ttl_secs = args.get("ttlSecs").and_then(Value::as_i64);
+                let (challenge, pairing_url) = self
+                    .daemon
+                    .create_companion_pairing_challenge(scopes, ttl_secs)?;
+                Ok(json!({
+                    "challengeId": challenge.challenge_id,
+                    "code": challenge.six_digit_code,
+                    "expiresAtMs": challenge.expires_at.timestamp_millis(),
+                    "pairingUrl": pairing_url,
+                    "scopes": challenge.authorized_scopes,
+                }))
+            }
+            "companion.devices" => {
+                let devices = self
+                    .daemon
+                    .list_managed_devices(&acr_core::policy::Principal::Desktop)
+                    .await?;
+                Ok(json!({ "devices": devices }))
+            }
+            "companion.revoke" => {
+                let device_id = args
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::rejected(RejectionCode::InvalidInput, "missing deviceId")
+                    })?;
+                self.daemon.revoke_companion_device(device_id).await?;
+                Ok(json!({ "revoked": true, "deviceId": device_id }))
+            }
+            other => Err(CoreError::rejected(
+                RejectionCode::NotFound,
+                format!("unknown companion CLI query `{other}`"),
+            )),
         }
     }
 }

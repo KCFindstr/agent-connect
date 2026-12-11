@@ -990,9 +990,21 @@ async fn setup_patch_is_epoch_fenced_and_health_is_cached() {
     let health = daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap();
     assert_eq!(health.len(), 3);
     assert_ne!(health[0].harness, health[1].harness);
-    assert!(
-        matches!(events.recv().await.unwrap(), DaemonEvent::HarnessHealthUpdated { daemon_epoch, .. } if daemon_epoch == epoch)
-    );
+    let mut saw_setup = false;
+    let mut saw_health = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            DaemonEvent::SetupStateUpdated { daemon_epoch } if daemon_epoch == epoch => {
+                saw_setup = true;
+            }
+            DaemonEvent::HarnessHealthUpdated { daemon_epoch, .. } if daemon_epoch == epoch => {
+                saw_health = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_setup, "expected SetupStateUpdated event after setup patches");
+    assert!(saw_health, "expected HarnessHealthUpdated event after initial probe");
     assert_eq!(
         daemon.probe_harnesses(&LOCAL, true, epoch).await.unwrap(),
         health

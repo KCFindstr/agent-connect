@@ -20,6 +20,7 @@ import { captureScopeOrigin, getClient, isScopeOriginActive, settle } from "../.
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, GuildTextField, cx, toneClass } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
+import { RepoPathInput } from "../shared/RepoPathInput";
 import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, healthAdvice, isUsable, quotaWindowLabel, signInCommand } from "./harnessModel";
 
 function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
@@ -58,7 +59,7 @@ export function HarnessSignInControls({
 }): ReactElement | null {
   const { t } = useI18n();
   const progress = useHarnessHealth((state) => state.signIns[harness] ?? null);
-  const canSignIn = useGuildStore((state) => state.transportMode === "tauri" || state.transportMode === "demo");
+  const canSignIn = useGuildStore((state) => state.capabilities.harnessSignIn);
   const [codeInput, setCodeInput] = useState("");
   const busy = progress !== null && progress.phase !== "finished";
 
@@ -251,13 +252,16 @@ export interface HarnessHealthListProps {
 export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: HarnessHealthListProps): ReactElement {
   const { t } = useI18n();
   const supported = useGuildStore((state) => state.capabilities.harnessHealth);
-  const canChoose = useGuildStore((state) => state.capabilities.folderPicker && state.transportMode === "tauri");
+  const canPickNative = useGuildStore((state) => state.capabilities.folderPicker && state.transportMode === "tauri");
+  const canEditPath = useGuildStore((state) => state.capabilities.harnessExecutablePath);
+  const canSignIn = useGuildStore((state) => state.capabilities.harnessSignIn);
   const problems = useGuildStore((state) => state.snapshot?.healthProblems);
   const health = useHarnessHealth((state) => state.health);
   const checking = useHarnessHealth((state) => state.checking);
   const error = useHarnessHealth((state) => state.error);
   const signIns = useHarnessHealth((state) => state.signIns);
   const [changing, setChanging] = useState<{ harness: HarnessKind; autoDetect: boolean } | null>(null);
+  const [editingPath, setEditingPath] = useState<{ harness: HarnessKind; value: string } | null>(null);
   const [pathError, setPathError] = useState<{ harness: HarnessKind; message: string } | null>(null);
   const prevHealthRef = useRef(health);
 
@@ -286,8 +290,30 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
     setPathError(null);
     try {
       const origin = captureScopeOrigin(get);
-      const result = await origin.client.changeHarnessExecutable?.(harness, autoDetect);
+      const result = autoDetect && !canPickNative
+        ? await origin.client.setHarnessExecutablePath?.(harness, null)
+        : await origin.client.changeHarnessExecutable?.(harness, autoDetect);
       if (result && isScopeOriginActive(get, origin)) useHarnessHealth.getState().apply(result);
+    } catch (err) {
+      setPathError({ harness, message: toDaemonClientError(err).message });
+    } finally {
+      setChanging(null);
+    }
+  }
+
+  async function saveRemotePath(harness: HarnessKind, rawPath: string): Promise<void> {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    const get = useGuildStore.getState;
+    setChanging({ harness, autoDetect: false });
+    setPathError(null);
+    try {
+      const origin = captureScopeOrigin(get);
+      const result = await origin.client.setHarnessExecutablePath?.(harness, trimmed);
+      if (result && isScopeOriginActive(get, origin)) {
+        useHarnessHealth.getState().apply(result);
+        setEditingPath(null);
+      }
     } catch (err) {
       setPathError({ harness, message: toDaemonClientError(err).message });
     } finally {
@@ -309,22 +335,80 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
           return (
             <HarnessRow key={harness} harness={harness} health={item} footer={(
               <>
-                {canChoose && harness !== "byok" ? (
+                {(canPickNative || canEditPath || canSignIn) && harness !== "byok" ? (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {isUsable(item) ? (
+                    {canSignIn && isUsable(item) ? (
                       <HarnessSignInControls harness={harness} prominent={false} labelKey="harness.signIn.again" />
                     ) : null}
-                    <GuildButton size="xs" variant="ghost" leadingIcon={<FolderOpen />} disabled={checking || changing !== null}
-                      loading={changing?.harness === harness && !changing.autoDetect} onClick={() => void changePath(harness, false)}>
-                      {t(item?.executableOverride ? "harness.executable.change" : "harness.executable.choose")}
-                    </GuildButton>
-                    {item?.executableOverride ? (
+                    {canPickNative ? (
+                      <GuildButton size="xs" variant="ghost" leadingIcon={<FolderOpen />} disabled={checking || changing !== null}
+                        loading={changing?.harness === harness && !changing.autoDetect} onClick={() => void changePath(harness, false)}>
+                        {t(item?.executableOverride ? "harness.executable.change" : "harness.executable.choose")}
+                      </GuildButton>
+                    ) : canEditPath ? (
+                      <GuildButton
+                        size="xs"
+                        variant="ghost"
+                        leadingIcon={<FolderOpen />}
+                        disabled={checking || changing !== null}
+                        onClick={() => {
+                          setPathError(null);
+                          setEditingPath((current) =>
+                            current?.harness === harness
+                              ? null
+                              : { harness, value: item?.executableOverride ?? item?.displayPath ?? "" },
+                          );
+                        }}
+                      >
+                        {t(item?.executableOverride ? "harness.executable.change" : "harness.executable.choose")}
+                      </GuildButton>
+                    ) : null}
+                    {(canPickNative || canEditPath) && item?.executableOverride ? (
                       <GuildButton size="xs" variant="ghost" disabled={checking || changing !== null}
                         loading={changing?.harness === harness && changing.autoDetect} onClick={() => void changePath(harness, true)}>
                         {t("harness.executable.auto")}
                       </GuildButton>
                     ) : null}
                   </div>
+                ) : null}
+                {!canPickNative && canEditPath && editingPath?.harness === harness ? (
+                  <form
+                    className="flex w-full max-w-[52ch] flex-col gap-1.5 pt-1"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void saveRemotePath(harness, editingPath.value);
+                    }}
+                  >
+                    <RepoPathInput
+                      mode="files"
+                      hideBrowse
+                      value={editingPath.value}
+                      onChange={(value) => setEditingPath({ harness, value })}
+                      label={t("harness.executable.pathLabel")}
+                      placeholder={t("harness.executable.pathPlaceholder")}
+                      disabled={changing !== null}
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <GuildButton
+                        size="xs"
+                        variant="gold"
+                        type="submit"
+                        loading={changing?.harness === harness && !changing.autoDetect}
+                        disabled={changing !== null || editingPath.value.trim().length === 0}
+                      >
+                        {t("common.save")}
+                      </GuildButton>
+                      <GuildButton
+                        size="xs"
+                        variant="ghost"
+                        type="button"
+                        disabled={changing !== null}
+                        onClick={() => setEditingPath(null)}
+                      >
+                        {t("common.cancel")}
+                      </GuildButton>
+                    </div>
+                  </form>
                 ) : null}
                 {pathError?.harness === harness ? (
                   <p role="alert" className="break-words text-[12.5px] text-rose-deep">

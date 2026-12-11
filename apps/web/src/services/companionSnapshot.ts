@@ -220,6 +220,9 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
 
 /** Normalize the scoped Companion snapshot into a renderable `CampusSnapshot`. */
 export function adaptCompanionSnapshot(raw: CompanionCampusSnapshot): CampusSnapshot {
+  if (raw.desktopAccess === true && raw.fullSnapshot) {
+    return raw.fullSnapshot;
+  }
   const approvals = raw.pendingApprovals
     .filter((summary) => summary.decisionState === "pending")
     .map((summary) => toApprovalRecord(summary, raw.generatedAt));

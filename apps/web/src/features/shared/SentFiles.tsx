@@ -54,7 +54,7 @@ function usePicture(attachment: PromptAttachment, enabled: boolean): string | nu
 function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElement {
   const { t, locale } = useI18n();
   const url = usePicture(attachment, attachment.kind === "image");
-  const canOpen = useGuildStore((state) => state.transportMode !== "companion") && attachment.available;
+  const canOpen = useGuildStore((state) => state.capabilities.desktopAuthority || state.transportMode !== "companion") && attachment.available;
   const open = (): void => {
     void getClient()
       .openPromptAttachment(attachment.attachmentId)

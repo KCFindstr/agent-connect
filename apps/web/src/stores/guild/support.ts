@@ -1,5 +1,5 @@
 /** Store plumbing: the active client handle, error reporting, and pure state helpers. */
-import type { ProjectId, RewardEvent } from "@acr/shared-types";
+import type { GuildSettings, ProjectId, RewardEvent } from "@acr/shared-types";
 import type { StoreApi } from "zustand";
 
 import type { WhiteboardSnapshot } from "../../services/types";
@@ -193,4 +193,44 @@ export function retainWhiteboardDelivery(board: WhiteboardSnapshot, previous?: W
       return post.undelivered === undefined && undelivered ? { ...post, undelivered } : post;
     }),
   };
+}
+
+/**
+ * Scope-bound pending optimistic settings patches shared between `adminActions` and
+ * `connectionActions` so incoming `settings` events fold queued edits on top of the fetched
+ * confirmed base instead of briefly reverting them.
+ */
+export class SettingsOverlay {
+  private nextPatchId = 1;
+  private readonly pendingByScope = new Map<string, Array<{ id: number; patch: Partial<GuildSettings> }>>();
+
+  add(scopeKey: string, patch: Partial<GuildSettings>): number {
+    const id = this.nextPatchId;
+    this.nextPatchId += 1;
+    const list = this.pendingByScope.get(scopeKey) ?? [];
+    list.push({ id, patch });
+    this.pendingByScope.set(scopeKey, list);
+    return id;
+  }
+
+  drop(scopeKey: string, id: number): void {
+    const list = this.pendingByScope.get(scopeKey);
+    if (!list) return;
+    const idx = list.findIndex((entry) => entry.id === id);
+    if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) this.pendingByScope.delete(scopeKey);
+  }
+
+  fold(scopeKey: string, confirmed: GuildSettings | null): GuildSettings | null {
+    if (!confirmed) return null;
+    const list = this.pendingByScope.get(scopeKey);
+    if (!list || list.length === 0) return { ...confirmed };
+    let merged: GuildSettings = { ...confirmed };
+    for (const entry of list) merged = { ...merged, ...entry.patch };
+    return merged;
+  }
+
+  clear(): void {
+    this.pendingByScope.clear();
+  }
 }

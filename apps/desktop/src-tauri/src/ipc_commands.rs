@@ -454,9 +454,9 @@ pub async fn get_settings(daemon: State<'_, DaemonHandle>) -> Result<GuildSettin
 pub async fn update_settings(
     daemon: State<'_, DaemonHandle>,
     settings: GuildSettings,
-) -> Result<(), CoreRejection> {
+) -> Result<GuildSettings, CoreRejection> {
     daemon
-        .update_settings(&settings)
+        .update_settings_checked(&settings, Some(settings.revision), false)
         .await
         .map_err(|e| e.to_wire_rejection())
 }
@@ -502,6 +502,16 @@ pub async fn create_pairing_challenge(
         pairing_url,
         scopes: ch.authorized_scopes,
     })
+}
+
+#[tauri::command]
+pub async fn cancel_pairing_challenge(
+    daemon: State<'_, DaemonHandle>,
+    challenge_id: String,
+) -> Result<bool, CoreRejection> {
+    daemon
+        .cancel_companion_pairing_challenge(&challenge_id)
+        .map_err(|e| e.to_wire_rejection())
 }
 
 #[tauri::command]

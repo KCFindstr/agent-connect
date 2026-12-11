@@ -32,7 +32,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
   const ime = useImeGuard();
   const selectChild = useUiStore((state) => state.selectChild);
   const updateSeat = useGuildStore((state) => state.updateSeat);
-  const canManageSeat = useGuildStore((state) => state.capabilities.seatLifecycle && state.transportMode !== "companion");
+  const canManageSeat = useGuildStore((state) => state.capabilities.seatLifecycle);
   const canRename = !child && seat.lifecycleState !== "retired" && canManageSeat;
   const modelLabel = useSeatModelLabel(seat);
   const pod = usePod(seat.projectId);
@@ -192,7 +192,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
 function RetireAgentAction({ seat }: { seat: SeatInstance }): ReactElement | null {
   const { t } = useI18n();
   const manageable =
-    useGuildStore((state) => state.capabilities.seatLifecycle && state.transportMode !== "companion") &&
+    useGuildStore((state) => state.capabilities.seatLifecycle) &&
     seat.harness !== "byok" &&
     seat.lifecycleState !== "retired";
   const retireSeat = useGuildStore((state) => state.retireSeat);

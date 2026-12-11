@@ -83,6 +83,10 @@ pub struct GuildSettings {
     /// `None` = always awake unless manually put to sleep).
     #[serde(default = "default_stay_awake_minutes")]
     pub stay_awake_minutes: Option<u32>,
+    /// Monotonically incremented optimistic concurrency revision so stale clients cannot overwrite
+    /// newer settings saved elsewhere.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl Default for GuildSettings {
@@ -104,6 +108,7 @@ impl Default for GuildSettings {
             default_models: Default::default(),
             preferred_user_name: String::new(),
             stay_awake_minutes: Some(DEFAULT_STAY_AWAKE_MINUTES),
+            revision: 0,
         }
     }
 }

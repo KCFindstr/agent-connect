@@ -43,7 +43,7 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
   const effect = approvalEffectText(harness, preview ?? seat.approvalMode, t, locale);
   const smartBlock = smartBlockText(smart);
   const setSeatApprovalMode = useGuildStore((state) => state.setSeatApprovalMode);
-  const remote = useGuildStore((state) => state.transportMode === "companion");
+  const remote = useGuildStore((state) => !state.capabilities.desktopAuthority);
   const [confirming, setConfirming] = useState(false);
   const titleId = useId();
   const effectId = useId();

@@ -45,7 +45,7 @@ interface LocaleStoreState {
   locale: Locale;
   /**
    * True when the locale was stored on this device or picked by the user; false while it is only a
-   * browser-language guess, which the daemon's saved `settings.locale` may still replace on hydration.
+   * browser-language guess, which the local host desktop may replace with `settings.locale` on first hydration.
    */
   userChosen: boolean;
   setLocale: (locale: Locale) => void;

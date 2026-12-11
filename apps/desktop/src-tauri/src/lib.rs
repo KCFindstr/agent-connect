@@ -221,6 +221,7 @@ pub fn run() {
             companion_setup::restart_for_companion,
             ipc_commands::set_companion_passphrase,
             ipc_commands::create_pairing_challenge,
+            ipc_commands::cancel_pairing_challenge,
             ipc_commands::interrupt_turn,
             ipc_commands::list_activity,
             ipc_commands::query_usage,

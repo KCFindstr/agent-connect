@@ -206,7 +206,7 @@ let offered = false;
 
 export async function offerFirstRunSetup(): Promise<void> {
   const { transportMode, capabilities, hydration } = useGuildStore.getState();
-  if (transportMode !== "tauri" || !capabilities.setupState || hydration !== "ready" || offered) return;
+  if (transportMode === "demo" || !capabilities.setupState || hydration !== "ready" || offered) return;
   offered = true;
   const saved = await settle(getClient().getSetupState(), null);
   const { snapshot } = useGuildStore.getState();
@@ -216,6 +216,14 @@ export async function offerFirstRunSetup(): Promise<void> {
 }
 
 useGuildStore.subscribe((state, previous) => {
+  if (
+    state.setupState !== previous.setupState &&
+    state.setupState?.completedAt !== null &&
+    state.setupState?.completedAt !== undefined &&
+    useSetupWizard.getState().open
+  ) {
+    useSetupWizard.getState().close();
+  }
   const { awaitingProject } = useSetupWizard.getState();
   if (awaitingProject === null || state.pendingFoundedPod !== null) return;
   if (state.snapshot === previous.snapshot && state.pendingFoundedPod === previous.pendingFoundedPod) return;

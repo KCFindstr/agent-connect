@@ -16,7 +16,7 @@ export function AgentEditSection({ seat }: { seat: SeatInstance }): ReactElement
   const { t } = useI18n();
   const headingId = useId();
   const ime = useImeGuard();
-  const manageable = useGuildStore((state) => state.capabilities.seatLifecycle && state.transportMode !== "companion") && seat.harness !== "byok";
+  const manageable = useGuildStore((state) => state.capabilities.seatLifecycle) && seat.harness !== "byok";
   const updateSeat = useGuildStore((state) => state.updateSeat);
   const retireSeat = useGuildStore((state) => state.retireSeat);
   const closeInspector = useUiStore((state) => state.closeInspector);

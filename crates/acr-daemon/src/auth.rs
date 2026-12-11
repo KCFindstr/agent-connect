@@ -38,9 +38,12 @@ use crate::vault::SecretVault;
 type HmacSha256 = Hmac<Sha256>;
 
 const VAULT_PASSPHRASE_HASH_KEY: &str = "companion_argon2id_hash";
+const VAULT_SESSION_SIGNING_KEY: &str = "companion_session_signing_key";
 const SESSION_COOKIE_NAME: &str = "acr_session";
 const CSRF_HEADER_NAME: &str = "x-acr-csrf";
 const CF_ACCESS_JWT_HEADER: &str = "cf-access-jwt-assertion";
+const STANDARD_SESSION_TTL_HOURS: i64 = 24;
+const DESKTOP_SESSION_TTL_HOURS: i64 = 24 * 7;
 const MIN_RSA_MODULUS_BITS: usize = 2048;
 const MAX_BACKOFF_ENTRIES: usize = 1024;
 
@@ -409,14 +412,14 @@ impl DefaultCompanionAuthService {
         transport_mode: CompanionTransportMode,
         cloudflare_access_aud: Option<String>,
     ) -> Self {
-        let key_seed = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let signing_key = load_or_create_signing_key(vault.as_ref());
         Self {
             store,
             vault,
             transport_mode,
             cloudflare_access_aud,
             cloudflare_verifier: RwLock::new(None),
-            signing_key: key_seed.into_bytes(),
+            signing_key,
             pairing_challenges: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
@@ -552,6 +555,22 @@ impl DefaultCompanionAuthService {
     /// credential fails verification or lacks expiry (P1-13).
     pub fn verify_ws_session_deadline(&self, headers: &HeaderMap) -> CoreResult<DateTime<Utc>> {
         let cookie_exp = self.extract_valid_session(headers)?.expires_at;
+        self.combine_ws_deadline(headers, cookie_exp)
+    }
+
+    pub async fn verify_ws_session_deadline_async(
+        &self,
+        headers: &HeaderMap,
+    ) -> CoreResult<DateTime<Utc>> {
+        let cookie_exp = self.extract_valid_session_async(headers).await?.expires_at;
+        self.combine_ws_deadline(headers, cookie_exp)
+    }
+
+    fn combine_ws_deadline(
+        &self,
+        headers: &HeaderMap,
+        cookie_exp: DateTime<Utc>,
+    ) -> CoreResult<DateTime<Utc>> {
         let access_exp = self.verify_cloudflare_access_jwt_with_expiry(headers)?;
         if self.transport_mode == CompanionTransportMode::CloudflareNamedTunnel {
             let ae = access_exp.ok_or_else(|| {
@@ -583,6 +602,19 @@ impl DefaultCompanionAuthService {
         ttl_seconds: i64,
         authorized_scopes: Vec<String>,
     ) -> CoreResult<PairingChallenge> {
+        let has_desktop = authorized_scopes
+            .iter()
+            .any(|s| s == acr_core::policy::COMPANION_DESKTOP_SCOPE);
+        if has_desktop
+            && authorized_scopes
+                .iter()
+                .any(|s| s.starts_with("project:") || s.starts_with("seat:"))
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "companion:desktop scope cannot be combined with project: or seat: restrictions",
+            ));
+        }
         let raw = Uuid::new_v4().as_u128();
         let code = format!("{:06}", raw % 1_000_000);
         let challenge = PairingChallenge {
@@ -597,6 +629,16 @@ impl DefaultCompanionAuthService {
             .map_err(|_| CoreError::Storage("pairing mutex poisoned".into()))?;
         guard.insert(challenge.challenge_id.clone(), challenge.clone());
         Ok(challenge)
+    }
+
+    /// Cancels an outstanding single-use pairing challenge server-side so its 6-digit code
+    /// can no longer be redeemed (e.g. when the user hides the code or switches access tiers).
+    pub fn cancel_pairing_challenge(&self, challenge_id: &str) -> CoreResult<bool> {
+        let mut guard = self
+            .pairing_challenges
+            .lock()
+            .map_err(|_| CoreError::Storage("pairing mutex poisoned".into()))?;
+        Ok(guard.remove(challenge_id).is_some())
     }
 
     /// Completes per-device enrollment consuming the single-use challenge + verifying passphrase.
@@ -737,14 +779,50 @@ impl DefaultCompanionAuthService {
             .enroll_device(&device_id, device_label, &effective_scopes)
             .await?;
 
-        self.issue_session_for_device(&device_id)
+        let ttl_hours = if acr_core::policy::scopes_grant_desktop_authority(&effective_scopes) {
+            DESKTOP_SESSION_TTL_HOURS
+        } else {
+            STANDARD_SESSION_TTL_HOURS
+        };
+        self.issue_persisted_session_for_device(&device_id, ChronoDuration::hours(ttl_hours))
+            .await
     }
 
-    /// Issues an HMAC-signed session cookie + per-session CSRF token for an enrolled device.
+    /// Issues an HMAC-signed session cookie + per-session CSRF token for an enrolled device (in-memory only; sync test helper).
     pub fn issue_session_for_device(&self, device_id: &str) -> CoreResult<IssuedCompanionSession> {
+        let (issued, _) =
+            self.issue_session_inner(device_id, ChronoDuration::hours(STANDARD_SESSION_TTL_HOURS))?;
+        Ok(issued)
+    }
+
+    /// Issues an HMAC-signed session cookie + CSRF token and persists its SHA-256 hash in SQLite so
+    /// the session survives host daemon restarts while honoring immediate revocation.
+    pub async fn issue_persisted_session_for_device(
+        &self,
+        device_id: &str,
+        ttl: ChronoDuration,
+    ) -> CoreResult<IssuedCompanionSession> {
+        let (issued, session_id) = self.issue_session_inner(device_id, ttl)?;
+        let session_hash = hash_session_id(&session_id);
+        self.store
+            .save_companion_session(
+                &session_hash,
+                &issued.device_id,
+                &issued.csrf_token,
+                issued.expires_at,
+            )
+            .await?;
+        Ok(issued)
+    }
+
+    fn issue_session_inner(
+        &self,
+        device_id: &str,
+        ttl: ChronoDuration,
+    ) -> CoreResult<(IssuedCompanionSession, String)> {
         let session_id = Uuid::new_v4().simple().to_string();
         let csrf_token = format!("csrf-{}", Uuid::new_v4().simple());
-        let expires_at = Utc::now() + ChronoDuration::hours(24);
+        let expires_at = Utc::now() + ttl;
         let signature = self.sign_session_id(&session_id)?;
         let cookie_val = format!("{session_id}.{signature}");
 
@@ -753,26 +831,30 @@ impl DefaultCompanionAuthService {
             .lock()
             .map_err(|_| CoreError::Storage("sessions mutex poisoned".into()))?;
         guard.insert(
-            session_id,
+            session_id.clone(),
             StoredSession {
                 device_id: device_id.to_string(),
                 csrf_token: csrf_token.clone(),
                 expires_at,
             },
         );
-        Ok(IssuedCompanionSession {
-            device_id: device_id.to_string(),
-            session_cookie_value: cookie_val,
-            csrf_token,
-            expires_at,
-        })
+        Ok((
+            IssuedCompanionSession {
+                device_id: device_id.to_string(),
+                session_cookie_value: cookie_val,
+                csrf_token,
+                expires_at,
+            },
+            session_id,
+        ))
     }
 
     /// Direct LAN HTTP omits `Secure` so browsers can accept the cookie on the local IP.
     pub fn format_set_cookie_header(session: &IssuedCompanionSession, secure: bool) -> String {
         let secure = if secure { "; Secure" } else { "" };
+        let max_age = (session.expires_at - Utc::now()).num_seconds().max(0);
         format!(
-            "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age=86400",
+            "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age={max_age}",
             session.session_cookie_value
         )
     }
@@ -784,6 +866,14 @@ impl DefaultCompanionAuthService {
         }
     }
 
+    pub async fn purge_device_sessions_async(&self, device_id: &str) {
+        self.purge_device_sessions(device_id);
+        let _ = self
+            .store
+            .delete_companion_sessions_for_device(device_id)
+            .await;
+    }
+
     fn sign_session_id(&self, session_id: &str) -> CoreResult<String> {
         let mut mac = HmacSha256::new_from_slice(&self.signing_key)
             .map_err(|_| CoreError::Storage("HMAC key init failed".into()))?;
@@ -791,7 +881,7 @@ impl DefaultCompanionAuthService {
         Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
     }
 
-    pub(crate) fn extract_valid_session(&self, headers: &HeaderMap) -> CoreResult<StoredSession> {
+    fn parse_signed_session_id(&self, headers: &HeaderMap) -> CoreResult<String> {
         let raw_cookie = headers
             .get(COOKIE)
             .and_then(|v| v.to_str().ok())
@@ -820,12 +910,16 @@ impl DefaultCompanionAuthService {
                 "invalid session cookie signature",
             ));
         }
+        Ok(session_id.to_string())
+    }
 
+    pub(crate) fn extract_valid_session(&self, headers: &HeaderMap) -> CoreResult<StoredSession> {
+        let session_id = self.parse_signed_session_id(headers)?;
         let guard = self
             .sessions
             .lock()
             .map_err(|_| CoreError::Storage("sessions mutex poisoned".into()))?;
-        let sess = guard.get(session_id).cloned().ok_or_else(|| {
+        let sess = guard.get(&session_id).cloned().ok_or_else(|| {
             CoreError::rejected(RejectionCode::Unauthorized, "unknown or expired session")
         })?;
         if sess.expires_at < Utc::now() {
@@ -835,6 +929,51 @@ impl DefaultCompanionAuthService {
             ));
         }
         Ok(sess)
+    }
+
+    pub(crate) async fn extract_valid_session_async(
+        &self,
+        headers: &HeaderMap,
+    ) -> CoreResult<StoredSession> {
+        let session_id = self.parse_signed_session_id(headers)?;
+        {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| CoreError::Storage("sessions mutex poisoned".into()))?;
+            if let Some(sess) = guard.get(&session_id).cloned() {
+                if sess.expires_at < Utc::now() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Unauthorized,
+                        "session expired",
+                    ));
+                }
+                return Ok(sess);
+            }
+        }
+        let session_hash = hash_session_id(&session_id);
+        let persisted = self
+            .store
+            .load_companion_session(&session_hash)
+            .await?
+            .ok_or_else(|| {
+                CoreError::rejected(RejectionCode::Unauthorized, "unknown or expired session")
+            })?;
+        if persisted.expires_at < Utc::now() {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "session expired",
+            ));
+        }
+        let hydrated = StoredSession {
+            device_id: persisted.device_id,
+            csrf_token: persisted.csrf_token,
+            expires_at: persisted.expires_at,
+        };
+        if let Ok(mut guard) = self.sessions.lock() {
+            guard.insert(session_id, hydrated.clone());
+        }
+        Ok(hydrated)
     }
 
     fn verify_cloudflare_access_jwt_if_required(&self, headers: &HeaderMap) -> CoreResult<()> {
@@ -906,6 +1045,31 @@ impl DefaultCompanionAuthService {
     }
 }
 
+fn load_or_create_signing_key(vault: &dyn SecretVault) -> Vec<u8> {
+    if let Ok(Some(existing)) = vault.get_secret(VAULT_SESSION_SIGNING_KEY) {
+        let bytes = existing.expose_secret().as_bytes();
+        if bytes.len() >= 32 {
+            return bytes.to_vec();
+        }
+    }
+    let key_seed = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let _ = vault.set_secret(
+        VAULT_SESSION_SIGNING_KEY,
+        &RedactedSecret::new(key_seed.clone()),
+    );
+    key_seed.into_bytes()
+}
+
+fn hash_session_id(session_id: &str) -> String {
+    let digest = Sha256::digest(session_id.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn record_backoff_failure(
     rate_limits: &Arc<Mutex<HashMap<String, BackoffRecord>>>,
     client_key: &str,
@@ -945,7 +1109,7 @@ impl CompanionAuthService for DefaultCompanionAuthService {
 
     async fn authenticate_device(&self, headers: &HeaderMap) -> CoreResult<Principal> {
         self.verify_cloudflare_access_jwt_if_required(headers)?;
-        let session = self.extract_valid_session(headers)?;
+        let session = self.extract_valid_session_async(headers).await?;
         let grant = self
             .store
             .get_active_device(&session.device_id)
@@ -980,7 +1144,7 @@ impl CompanionAuthService for DefaultCompanionAuthService {
             ));
         }
 
-        let session = self.extract_valid_session(headers)?;
+        let session = self.extract_valid_session_async(headers).await?;
         let csrf = headers
             .get(CSRF_HEADER_NAME)
             .and_then(|v| v.to_str().ok())

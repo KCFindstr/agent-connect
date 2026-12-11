@@ -190,7 +190,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       if (submitting.has(submitLockKey)) return null;
       submitting.add(submitLockKey);
       try {
-        const { snapshot, approvalPayloads, transportMode } = state;
+        const { snapshot, approvalPayloads } = state;
         const cached = approvalPayloads[approval.approvalId];
         const view = cached && viewMatchesApproval(cached, approval) ? cached : undefined;
         // Only choices the (authoritative) request allows ever leave the device.
@@ -198,13 +198,13 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
           reportError(new DaemonClientError("INVALID_INPUT", translateCurrent("approvals.choiceNotAllowed")));
           return null;
         }
-        // On a live Companion, trust only the policy confirmed by the daemon.
-        const remote = transportMode === "companion" || decision.remotePolicy !== null;
+        // On a standard Companion, trust only the policy confirmed by the daemon; desktop-authority grants bypass mobile caps.
+        const remote = !state.capabilities.desktopAuthority || decision.remotePolicy !== null;
         if (remote && isAllowChoice(decision.choice)) {
           const confirmedPolicy = selectConfirmedRemotePolicy(state);
-          const effectivePolicy = transportMode === "companion" ? confirmedPolicy : (decision.remotePolicy ?? confirmedPolicy);
+          const effectivePolicy = !state.capabilities.desktopAuthority ? confirmedPolicy : (decision.remotePolicy ?? confirmedPolicy);
           const effectiveStepUp =
-            transportMode === "companion"
+            !state.capabilities.desktopAuthority
               ? selectConfirmedRequireStepUp(state)
               : (decision.requireStepUpForHighRisk ?? false);
           const block = remoteApproveBlock(effectivePolicy, view?.riskClass ?? approval.riskClass, effectiveStepUp);

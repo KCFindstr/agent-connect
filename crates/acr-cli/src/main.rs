@@ -58,6 +58,11 @@ enum TopCommand {
         #[command(subcommand)]
         action: cli_commands::DaemonAction,
     },
+    /// Configure and pair Remote PC / Companion access over local host IPC.
+    Companion {
+        #[command(subcommand)]
+        action: cli_commands::CompanionAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -88,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         TopCommand::Board { action } => cli_commands::handle_board(action).await?,
         TopCommand::Stats { action } => cli_commands::handle_stats(action).await?,
         TopCommand::Daemon { action } => cli_commands::handle_daemon(action).await?,
+        TopCommand::Companion { action } => cli_commands::handle_companion(action).await?,
     }
     Ok(())
 }

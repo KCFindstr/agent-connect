@@ -25,10 +25,21 @@ impl IpcEndpoint {
     pub fn default_for_platform(data_dir: &Path) -> Self {
         #[cfg(windows)]
         {
-            let _ = data_dir;
-            Self::WindowsNamedPipe {
-                pipe_name: r"\\.\pipe\agent-connect-daemon-v1".to_string(),
-            }
+            let default_dir = default_absolute_data_dir();
+            let is_default = data_dir
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&default_dir.to_string_lossy());
+            let pipe_name = if is_default {
+                r"\\.\pipe\agent-connect-daemon-v1".to_string()
+            } else {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(data_dir.to_string_lossy().to_ascii_lowercase().as_bytes());
+                let digest = hasher.finalize();
+                let suffix = hex::encode(&digest[..6]);
+                format!(r"\\.\pipe\agent-connect-daemon-v1-{suffix}")
+            };
+            Self::WindowsNamedPipe { pipe_name }
         }
         #[cfg(not(windows))]
         {
@@ -49,8 +60,13 @@ impl IpcEndpoint {
 /// Secret storage backend selected by the daemon's Rust constructors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SecretVaultKind {
+    /// Strict OS Keychain (default for Desktop app; surfaces keychain errors without silent fallback).
     #[default]
     OsKeychain,
+    /// OS Keychain with owner-only `<data_dir>/vault.json` fallback strictly for headless `acr-daemon`.
+    OsKeychainOrFile,
+    /// Owner-only `<data_dir>/vault.json` for headless servers without an OS keychain daemon.
+    File,
     Memory,
 }
 
@@ -157,6 +173,29 @@ impl DaemonConfig {
         }
     }
 
+    /// Creates a production configuration rooted at an explicit `data_dir` (e.g. `--data-dir`).
+    pub fn for_data_dir(data_dir: PathBuf) -> Self {
+        let database_path = data_dir.join("guild.sqlite");
+        let worktrees_dir = data_dir.join("worktrees");
+        let blobs_dir = data_dir.join("blobs");
+        let ipc_endpoint = IpcEndpoint::default_for_platform(&data_dir);
+        Self {
+            data_dir,
+            database_path,
+            in_memory_db: false,
+            secret_vault: SecretVaultKind::OsKeychain,
+            seed_starter_campus: true,
+            worktrees_dir,
+            blobs_dir,
+            ipc_endpoint,
+            debounce: DebouncePolicy::default(),
+            companion: CompanionAuthConfig::default(),
+            dev_http_addr: None,
+            static_web_dir: None,
+            static_assets_dir: None,
+        }
+    }
+
     /// Creates a test configuration rooted in the OS temp directory with a memory vault.
     pub fn for_testing() -> Self {
         let base = std::env::temp_dir().join("agent-connect-test");
@@ -180,30 +219,17 @@ impl DaemonConfig {
 
 impl Default for DaemonConfig {
     fn default() -> Self {
-        let data_dir = default_absolute_data_dir();
-        let database_path = data_dir.join("guild.sqlite");
-        let worktrees_dir = data_dir.join("worktrees");
-        let blobs_dir = data_dir.join("blobs");
-        let ipc_endpoint = IpcEndpoint::default_for_platform(&data_dir);
-        Self {
-            data_dir,
-            database_path,
-            in_memory_db: false,
-            secret_vault: SecretVaultKind::OsKeychain,
-            seed_starter_campus: true,
-            worktrees_dir,
-            blobs_dir,
-            ipc_endpoint,
-            debounce: DebouncePolicy::default(),
-            companion: CompanionAuthConfig::default(),
-            dev_http_addr: None,
-            static_web_dir: None,
-            static_assets_dir: None,
-        }
+        Self::for_data_dir(default_absolute_data_dir())
     }
 }
 
 fn default_absolute_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("ACR_DATA_DIR") {
+        let path = PathBuf::from(explicit);
+        if path.is_absolute() {
+            return path;
+        }
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let path = PathBuf::from(profile).join(".agent-connect");
         if path.is_absolute() {

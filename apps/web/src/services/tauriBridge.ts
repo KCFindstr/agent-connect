@@ -196,6 +196,8 @@ export function createTauriClient(): DaemonClient {
       if (reconcileResources && subscribed) {
         needsResourceReconcile = false;
         refreshLedgers("ledgers");
+        refreshSettings("settings");
+        refreshDevices("devices");
         for (const { id } of snapshot.projects) refreshWhiteboard(id);
         emitter.emit({ kind: "desktop_resynced" });
       }
@@ -229,11 +231,49 @@ export function createTauriClient(): DaemonClient {
       .catch(() => undefined);
   });
 
+  const refreshSettings = createKeyedCoalescer(() => {
+    const originScope = tauriScopeGen;
+    tauriInvoke("get_settings", NO_ARGS)
+      .then((settings) => {
+        if (!disposed && tauriScopeGen === originScope) {
+          emitter.emit({ kind: "settings", settings });
+        }
+      })
+      .catch(() => undefined);
+  });
+
+  const refreshSetupState = createKeyedCoalescer(() => {
+    const originScope = tauriScopeGen;
+    const expectedDaemonEpoch = lastTauriEpoch;
+    if (expectedDaemonEpoch === null) return;
+    invokeFenced("get_setup_state", { expectedDaemonEpoch }, expectedDaemonEpoch)
+      .then((setupState) => {
+        if (!disposed && tauriScopeGen === originScope) {
+          emitter.emit({ kind: "setup_state", setupState });
+        }
+      })
+      .catch(() => undefined);
+  });
+
+  const refreshDevices = createKeyedCoalescer(() => {
+    const originScope = tauriScopeGen;
+    invokeFenced("list_devices", NO_ARGS)
+      .then((devices) => {
+        if (!disposed && tauriScopeGen === originScope) {
+          emitter.emit({ kind: "devices", devices });
+        }
+      })
+      .catch(() => undefined);
+  });
+
   const sinks = {
     shouldShowChat: chat.shouldPublish,
     refreshSnapshot: refresher.refresh,
     refreshWhiteboard: (projectId: string) => refreshWhiteboard(projectId),
     refreshLedgers: () => refreshLedgers("ledgers"),
+    refreshSettings: () => refreshSettings("settings"),
+    refreshSetupState: () => refreshSetupState("setup"),
+    refreshDevices: () => refreshDevices("devices"),
   };
 
   const schedulePoll = (intervalMs: number): void => {
@@ -341,6 +381,10 @@ export function createTauriClient(): DaemonClient {
     seatBriefing: true,
     diagnostics: true,
     approvalModeOutcome: true,
+    desktopAuthority: true,
+    settingsEdit: true,
+    harnessSignIn: true,
+    harnessExecutablePath: true,
     runtimeDetail: "full",
   });
 
@@ -809,7 +853,7 @@ export function createTauriClient(): DaemonClient {
       if (!isWakeDebounceSeconds(settings.wakeDebounceSeconds)) {
         throw new DaemonClientError("INVALID_INPUT", "wakeDebounceSeconds must be from 0 to 120");
       }
-      await tauriInvoke("update_settings", { settings });
+      return tauriInvoke("update_settings", { settings });
     },
     listDevices: () => invokeFenced("list_devices", NO_ARGS),
     revokeDevice: async (deviceId) => {
@@ -818,6 +862,7 @@ export function createTauriClient(): DaemonClient {
     },
     setCompanionPassphrase: (passphrase) => tauriInvoke("set_companion_passphrase", { passphrase }),
     createPairingChallenge: (payload) => tauriInvoke("create_pairing_challenge", payload),
+    cancelPairingChallenge: (challengeId) => tauriInvoke("cancel_pairing_challenge", { challengeId }),
     getChatThreads: async () => {
       const expectedDaemonEpoch = lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
       return chat.project(await readChatHistory(expectedDaemonEpoch));

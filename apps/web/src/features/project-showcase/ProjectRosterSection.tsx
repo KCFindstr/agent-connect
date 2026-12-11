@@ -74,7 +74,7 @@ export function ProjectRosterSection({ pod, onOpenSeat }: { pod: ProjectPod; onO
     [snapshot, pod.id],
   );
 
-  const manageable = useGuildStore((state) => state.capabilities.seatLifecycle && state.transportMode !== "companion");
+  const manageable = useGuildStore((state) => state.capabilities.seatLifecycle);
   const [adding, setAdding] = useState(false);
 
   return (

@@ -7,6 +7,7 @@
  */
 import type { CampusSnapshot, CommandCatalog, GuildSettings, ProjectId, SeatId } from "@acr/shared-types";
 
+import { setDesktopBreakpointMode } from "../../hooks/useViewport";
 import type { Locale } from "../../i18n";
 import { isLocale, translateCurrent, useLocaleStore } from "../../i18n";
 import type {
@@ -35,7 +36,7 @@ import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../har
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat } from "../selectors";
 import type { BuildOverlay } from "./buildOverlay";
-import type { GuildGet, GuildSet } from "./support";
+import type { GuildGet, GuildSet, SettingsOverlay } from "./support";
 import {
   captureScopeOrigin,
   getClient,
@@ -58,8 +59,9 @@ import { playSound } from "../soundChoices";
 let inflightHydration: Promise<void> | null = null;
 
 /**
- * First run on this device (nothing stored, nothing picked yet): adopt the live daemon's saved
- * language over the browser guess. The demo sandbox mirrors the UI locale, so it never applies.
+ * First run on the local host desktop (nothing stored, nothing picked yet): adopt the live
+ * daemon's saved language over the browser guess. Remote devices (`companion`) and the demo
+ * sandbox keep their own per-device `localStorage` / browser language independently.
  */
 function adoptDaemonLocale(
   mode: TransportMode,
@@ -67,10 +69,10 @@ function adoptDaemonLocale(
   pushLocale: (locale: Locale) => void,
 ): void {
   const localeStore = useLocaleStore.getState();
-  if (mode === "demo") return;
+  if (mode !== "tauri") return;
   if (localeStore.userChosen) {
     // Only seed a fresh daemon still on the default `"en"` locale; never revert a non-default choice set elsewhere.
-    if (mode === "tauri" && settings !== null && settings.locale === "en" && localeStore.locale !== "en") {
+    if (settings !== null && settings.locale === "en" && localeStore.locale !== "en") {
       pushLocale(localeStore.locale);
     }
     return;
@@ -150,7 +152,12 @@ function classifyWorkToolTarget(toolName: string): string | null {
   return null;
 }
 
-export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverlay: BuildOverlay): GuildConnectionActions {
+export function createConnectionActions(
+  set: GuildSet,
+  get: GuildGet,
+  buildOverlay: BuildOverlay,
+  settingsOverlay: SettingsOverlay,
+): GuildConnectionActions {
   /** Highest confirmed `policyRevision` per project for the active `(clientSession, transport, daemonEpoch)` (P1 #1). */
   const highestProjectRevision = new Map<ProjectId, number>();
   /** Per-seat throttle/dedup for automatic work-driven campus walks. */
@@ -212,6 +219,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
   /** Leaving a scope also forgets the room edits shown ahead of its daemon. */
   const scopedCacheReset = () => {
     buildOverlay.clear();
+    settingsOverlay.clear();
     return {
       snapshot: null,
       confirmedEpoch: null,
@@ -223,6 +231,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       ledgers: null,
       settings: null,
       confirmedSettings: null,
+      setupState: null,
       commandCatalogsBySeat: {},
       companionDevices: [],
       buildHistory: [],
@@ -318,7 +327,10 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
     });
     const snapshot: CampusSnapshot = { ...incoming, projects: fencedProjects };
     // Room edits still on their way to the daemon stay shown on top of what it sent.
-    if (scopeChanged || epochChanged) buildOverlay.clear();
+    if (scopeChanged || epochChanged) {
+      buildOverlay.clear();
+      settingsOverlay.clear();
+    }
     const shown = buildOverlay.rebase(snapshot);
 
     const previousPending = countPendingApprovals(current);
@@ -367,8 +379,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
           : scopeChanged || epochChanged
             ? { remoteApprovalPolicy: null, requireStepUpForHighRisk: null }
             : {};
+      const nextCaps = Object.freeze({ ...getClient().capabilities });
+      setDesktopBreakpointMode(nextCaps.desktopAuthority);
       return {
         ...(epochChanged ? { sessionGen: activeSessionGen, buildHistory: [], redoStack: [] } : {}),
+        capabilities: nextCaps,
         snapshot: shown,
         confirmedEpoch: snapshot.daemonEpoch,
         approvalPayloads,
@@ -473,8 +488,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         if (event.credentialChanged) {
           retireHydrationRuns();
           needsSecondaryHydration = false;
+          const nextCaps = Object.freeze({ ...client.capabilities });
+          setDesktopBreakpointMode(nextCaps.desktopAuthority);
           set({
             sessionGen: nextGen,
+            capabilities: nextCaps,
             ...credentialBoundaryReset(),
           });
           wakeHydrationWaiters();
@@ -484,8 +502,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
           needsSecondaryHydration = true;
         }
         const hasActiveRun = activeHydrationRunId !== null && activeHydrationClient === client;
+        const nextCaps = Object.freeze({ ...client.capabilities });
+        setDesktopBreakpointMode(nextCaps.desktopAuthority);
         set((state) => ({
           sessionGen: nextGen,
+          capabilities: nextCaps,
           ...(wasActive && !hasActiveRun ? { hydration: "loading" as const } : {}),
           // Reconcile surviving `"sending"` prompts on same-credential reset so none stay stuck (R10 P2 #4).
           chatByThread: markSendingAsUnknown(state.chatByThread),
@@ -689,6 +710,35 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         }));
         return;
       }
+      case "settings": {
+        set((state) => {
+          if (
+            state.confirmedSettings &&
+            event.settings.revision !== undefined &&
+            state.confirmedSettings.revision !== undefined &&
+            event.settings.revision < state.confirmedSettings.revision
+          ) {
+            return {};
+          }
+          const scopeKey =
+            state.confirmedEpoch !== null ? scopeKeyOf(state.sessionGen, state.confirmedEpoch) : null;
+          const shown = scopeKey ? settingsOverlay.fold(scopeKey, event.settings) : event.settings;
+          return {
+            confirmedSettings: event.settings,
+            settings: shown ?? event.settings,
+            ...(state.transportMode !== "companion" ? { remoteApprovalPolicy: event.settings.remoteApprovalPolicy } : {}),
+          };
+        });
+        return;
+      }
+      case "setup_state": {
+        set({ setupState: event.setupState });
+        return;
+      }
+      case "devices": {
+        set({ companionDevices: event.devices });
+        return;
+      }
       case "activity":
         set((state) => {
           const activityHints = { ...state.activityHints };
@@ -885,7 +935,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       return {
         chatByThread: mergeThreads(chatPage.threads, state.chatByThread),
         chatCursorByThread: { ...state.chatCursorByThread, ...chatPage.cursors },
-        settings,
+        settings: settingsOverlay.fold(key, settings),
         confirmedSettings: settings,
         // On Companion, authoritative remote policy comes ONLY from accepted snapshots; never overwritten by `/settings` (P1 #2).
         remoteApprovalPolicy:
@@ -1079,10 +1129,12 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       installClient(client, (event) => {
         if (getClient() === client) get().applyClientEvent(event);
       });
+      const initialCaps = Object.freeze({ ...client.capabilities });
+      setDesktopBreakpointMode(initialCaps.desktopAuthority);
       set({
         sessionGen: originSessionGen,
         transportMode: client.mode,
-        capabilities: client.capabilities,
+        capabilities: initialCaps,
         connectionState: client.mode === "companion" ? "reconnecting" : "connected",
         ...credentialBoundaryReset(),
       });

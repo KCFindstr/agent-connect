@@ -1548,13 +1548,12 @@ impl SqliteStore {
         principal: &Principal,
         req: &UpdateProjectRequest,
     ) -> CoreResult<(ProjectPod, bool, Option<ProjectRugBounds>)> {
-        if principal.is_remote()
-            && (req.repo_path.is_some()
-                || req.custom_instructions_md.is_some()
-                || req.worktree_base_branch.is_some()
-                || req.worktree_branch_prefix.is_some()
-                || req.auto_cleanup_worktrees_on_retire.is_some())
-        {
+        let has_desktop_fields = req.repo_path.is_some()
+            || req.custom_instructions_md.is_some()
+            || req.worktree_base_branch.is_some()
+            || req.worktree_branch_prefix.is_some()
+            || req.auto_cleanup_worktrees_on_retire.is_some();
+        if !principal.has_desktop_authority() && has_desktop_fields {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
                 "Remote Companion cannot modify desktop project policies",
@@ -1598,6 +1597,9 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         super::devices::verify_remote_project_admin_tx(&mut tx, principal, &req.project_id).await?;
+        if has_desktop_fields && principal.is_remote() {
+            super::devices::verify_remote_desktop_grant_tx(&mut tx, principal).await?;
+        }
 
         if let Some(expected_epoch) = req.expected_daemon_epoch {
             if expected_epoch != self.daemon_epoch {
@@ -3478,6 +3480,8 @@ impl SqliteStore {
             quota_history_available: false,
             seat_model: false,
             project_approval_mode: false,
+            desktop_access: false,
+            full_snapshot: None,
             generated_at: Utc::now(),
         })
     }

@@ -570,7 +570,7 @@ impl SqliteStore {
                 (
                     serde_json::to_string(&projects)?,
                     serde_json::to_string(&seats)?,
-                    true,
+                    !crate::policy::scopes_grant_desktop_authority(&scopes),
                 )
             }
             _ => {
@@ -759,7 +759,7 @@ impl SqliteStore {
         );
         let rows = sqlx::query(&sql)
             .bind(&request.thread_key)
-            .bind(principal.is_remote())
+            .bind(!principal.has_desktop_authority())
             .bind(projects)
             .bind(seats)
             .bind(&request.entry_id)

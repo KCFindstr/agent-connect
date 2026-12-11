@@ -63,6 +63,12 @@ try {
   const companionOriginMod = await server.ssrLoadModule("/src/services/companionBridge.test.ts");
   console.log(`PASS companionBridge.test.ts (${(await companionOriginMod.runCompanionOriginTests()).passed} origins)`);
 
+  const companionDesktopMod = await server.ssrLoadModule("/src/services/companionDesktop.test.ts");
+  console.log(`PASS companionDesktop.test.ts (${companionDesktopMod.runCompanionDesktopTests().passed} groups)`);
+
+  const settingsSyncMod = await server.ssrLoadModule("/src/stores/guild/settingsSync.test.ts");
+  console.log(`PASS settingsSync.test.ts (${(await settingsSyncMod.runSettingsSyncTests()).passed} groups)`);
+
   const minimapMod = await server.ssrLoadModule("/src/features/hud/minimapMath.test.ts");
   const minimapRes = minimapMod.runMinimapMathTests();
   console.log(`PASS minimapMath.test.ts (${minimapRes.passed} groups)`);

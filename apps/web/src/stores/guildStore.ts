@@ -14,6 +14,7 @@ import { createChatActions } from "./guild/chatActions";
 import { createConnectionActions } from "./guild/connectionActions";
 import { createPodActions } from "./guild/podActions";
 import { createSeatActions } from "./guild/seatActions";
+import { SettingsOverlay } from "./guild/support";
 import type { GuildDataState, GuildStore } from "./guild/types";
 
 export const INITIAL_GUILD_DATA: GuildDataState = {
@@ -34,6 +35,7 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   commandCatalogsBySeat: {},
   settings: null,
   confirmedSettings: null,
+  setupState: null,
   remoteApprovalPolicy: null,
   requireStepUpForHighRisk: null,
   companionDevices: [],
@@ -52,15 +54,17 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
 
 /** Room edits shown before the daemon answers; the snapshot path and the build actions share it. */
 const buildOverlay = new BuildOverlay();
+/** Optimistic settings patches shared between `adminActions` and incoming `settings` sync events. */
+const settingsOverlay = new SettingsOverlay();
 
 export const useGuildStore = create<GuildStore>()((set, get) => ({
   ...INITIAL_GUILD_DATA,
-  ...createConnectionActions(set, get, buildOverlay),
+  ...createConnectionActions(set, get, buildOverlay, settingsOverlay),
   ...createChatActions(set, get),
   ...createSeatActions(set, get),
   ...createPodActions(set, get),
   ...createBuildActions(set, get, buildOverlay),
-  ...createAdminActions(set, get),
+  ...createAdminActions(set, get, settingsOverlay),
 }));
 
 export type {

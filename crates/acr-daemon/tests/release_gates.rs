@@ -12965,7 +12965,7 @@ async fn companion_spa_security_headers_and_csp() {
     let expected_csp = acr_daemon::companion::companion_spa_csp_for_origin(origin).unwrap();
     assert_eq!(
         expected_csp,
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' wss://companion.guild.ts.net:8443; frame-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' wss://companion.guild.ts.net:8443; frame-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
     assert!(expected_csp.contains("script-src 'self'"));
     assert!(expected_csp.contains("connect-src 'self' wss://companion.guild.ts.net:8443"));

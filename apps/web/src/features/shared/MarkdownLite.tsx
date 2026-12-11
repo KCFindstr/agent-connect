@@ -552,7 +552,7 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
   const projectId = richContext?.projectId;
   const seatId = richContext?.seatId;
   const interactive = useUiStore((state) => state.workbenchHosted);
-  const canOpenLocalFiles = useGuildStore((state) => state.transportMode === "tauri" && state.capabilities.workspaceFileRead);
+  const canOpenLocalFiles = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
   const resolved = useResolvedRefs(refs, projectId);
   const verifiedPaths = useVerifiedPaths(blocks, projectId, seatId, interactive);

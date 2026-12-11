@@ -82,12 +82,12 @@ function useShowcaseNavigator(canvas: CanvasActions, campus: boolean): ProjectSh
 function useStartupChecks(): void {
   const hydration = useGuildStore((state) => state.hydration);
   const sessionGen = useGuildStore((state) => state.sessionGen);
-  const desktop = useGuildStore((state) => state.transportMode === "tauri");
+  const canSetup = useGuildStore((state) => state.transportMode !== "demo" && state.capabilities.setupState);
   useEffect(() => {
-    if (hydration !== "ready" || !desktop) return;
+    if (hydration !== "ready" || !canSetup) return;
     void offerFirstRunSetup();
     void probeHarnesses(false);
-  }, [hydration, sessionGen, desktop]);
+  }, [hydration, sessionGen, canSetup]);
 }
 
 export interface ModalLayerProps {

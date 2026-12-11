@@ -36,7 +36,7 @@ export function projectModeOf(pod: Pick<ProjectPod, "defaultApprovalMode">, fall
 export function useProjectApproval(pod: ProjectPod): ProjectApproval {
   const snapshot = useGuildStore((state) => state.snapshot);
   const fallback = useGuildStore((state) => state.settings?.defaultApprovalMode ?? "manual");
-  const remote = useGuildStore((state) => state.transportMode === "companion");
+  const remote = useGuildStore((state) => !state.capabilities.desktopAuthority);
   const editable = useGuildStore((state) => state.capabilities.projectApprovalMode);
   const setProjectApprovalMode = useGuildStore((state) => state.setProjectApprovalMode);
   const health = useHarnessHealth((state) => state.health);

@@ -129,6 +129,10 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   seatBriefing: true,
   diagnostics: true,
   approvalModeOutcome: true,
+  desktopAuthority: true,
+  settingsEdit: true,
+  harnessSignIn: true,
+  harnessExecutablePath: false,
   runtimeDetail: "full",
 });
 
@@ -1800,8 +1804,10 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         if (!isWakeDebounceSeconds(settings.wakeDebounceSeconds)) {
           throw new DaemonClientError("INVALID_INPUT", "wakeDebounceSeconds must be from 0 to 120");
         }
-        world.settings = { ...settings };
+        const nextRevision = (world.settings.revision ?? 0) + 1;
+        world.settings = { ...settings, revision: nextRevision };
         world.activity = world.activity.slice(0, settings.activityRetention);
+        return { ...world.settings };
       }),
     listDevices: () => respond(() => world.devices),
     revokeDevice: (deviceId) =>
@@ -1826,6 +1832,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           scopes: [...scopes],
         };
       }),
+    cancelPairingChallenge: () => respond(() => true),
     getChatThreads: () => respond(() => world.chat),
     getChatHistoryPage: (query) =>
       respond(() => {

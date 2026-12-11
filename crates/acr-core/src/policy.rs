@@ -13,6 +13,32 @@ pub const MAX_ARTIFACT_MENTIONS: usize = 10;
 pub const MAX_ATTRIBUTED_BLOCKS: usize = 32;
 pub const MAX_ATTRIBUTED_BLOCK_BYTES: usize = 16 * 1024;
 pub const MAX_ATTRIBUTED_TOTAL_BYTES: usize = 64 * 1024;
+/// Scope granting full remote-PC dev workflow authority over the Companion transport
+/// (while Companion security administration remains strictly local-host-only).
+pub const COMPANION_DESKTOP_SCOPE: &str = "companion:desktop";
+
+/// True when a remote device grant explicitly includes `companion:desktop` with no narrowing
+/// `project:` or `seat:` resource restriction.
+pub fn scopes_grant_desktop_authority(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == COMPANION_DESKTOP_SCOPE)
+        && !scopes
+            .iter()
+            .any(|scope| scope.starts_with("project:") || scope.starts_with("seat:"))
+}
+
+/// True when `scopes` satisfies a Companion action scope (`companion:read`, `companion:write`,
+/// or `companion:desktop`). Unrestricted `companion:desktop` implies both `companion:read` and
+/// `companion:write`.
+pub fn scopes_permit_action(scopes: &[String], required_action: &str) -> bool {
+    if scopes
+        .iter()
+        .any(|s| s == required_action || s == "companion:*")
+    {
+        return true;
+    }
+    matches!(required_action, "companion:read" | "companion:write")
+        && scopes_grant_desktop_authority(scopes)
+}
 use crate::runtime::{
     ApprovalChoice, ApprovalRiskClass, PendingRequestPayload, PendingRequestResolution,
 };
@@ -66,6 +92,20 @@ impl Principal {
 
     pub fn is_remote(&self) -> bool {
         matches!(self, Self::RemoteDevice { .. })
+    }
+
+    /// True for the local Desktop shell or a remote PC paired with unrestricted `companion:desktop`.
+    pub fn has_desktop_authority(&self) -> bool {
+        match self {
+            Self::Desktop => true,
+            Self::RemoteDevice { scopes, .. } => scopes_grant_desktop_authority(scopes),
+            _ => false,
+        }
+    }
+
+    /// True ONLY for callers running locally on the host machine (Tauri desktop or LocalUser IPC).
+    pub fn is_local_host(&self) -> bool {
+        matches!(self, Self::Desktop | Self::LocalUser { .. })
     }
 }
 

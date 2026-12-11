@@ -242,7 +242,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
     },
 
     setProjectApprovalMode: (projectId, mode) => {
-      const { capabilities, snapshot, transportMode } = get();
+      const { capabilities, snapshot } = get();
       const origin = captureScopeOrigin(get);
       if (origin.epoch === null || snapshot === null) {
         reportError(new DaemonClientError("CONFLICT", "Cannot update project until an active daemon epoch is confirmed"));
@@ -252,7 +252,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
         reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("errors.unsupported", { operation: translateCurrent("showcase.permissions.title") })));
         return Promise.resolve();
       }
-      const remote = transportMode === "companion";
+      const remote = !capabilities.desktopAuthority;
       const saved = findPod(snapshot, projectId)?.defaultApprovalMode ?? "manual";
       if (remote && mode !== null && remoteApprovalModeBlock(saved, mode) !== null) {
         reportError(new DaemonClientError("POLICY_DENIED", translateCurrent("approvalMode.blocked.remote")));

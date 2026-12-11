@@ -61,8 +61,8 @@ use crate::mcp_tools::WorldToolHandler;
 use crate::runtime_manager::RuntimeManager;
 use crate::scheduler::UnifiedScheduler;
 #[cfg(not(test))]
-use crate::vault::KeyringSecretVault;
-use crate::vault::{MemorySecretVault, SecretVault};
+use crate::vault::{KeyringOrFileSecretVault, KeyringSecretVault};
+use crate::vault::{FileSecretVault, MemorySecretVault, SecretVault};
 use crate::worktree::WorktreeManager;
 
 /// Registered local preview origin approved by the daemon (P0-6).
@@ -163,6 +163,7 @@ pub struct DaemonHandle {
     ws_registry: Arc<DeviceWsRegistry>,
     catalogs: Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>,
     previews: Arc<RwLock<HashMap<String, RegisteredPreviewOrigin>>>,
+    artifact_previews: crate::artifact_preview::InlineHtmlPreviewStore,
     workspace_path_cache: Arc<StdMutex<WorkspacePathCache>>,
     undo_stack: Arc<Mutex<Vec<BuildUndoEntry>>>,
     pub(crate) action_publication: Arc<Mutex<()>>,
@@ -274,6 +275,7 @@ impl DaemonHandle {
             config.data_dir.join("workspaces"),
         )?);
         let store = SqliteStore::open(&config.database_path, config.in_memory_db).await?;
+        let _ = store.prune_expired_companion_sessions().await;
         if config.seed_starter_campus {
             store.seed_starter_campus_if_empty().await?;
         }
@@ -312,11 +314,18 @@ impl DaemonHandle {
             .await;
         let vault: Arc<dyn SecretVault> = match config.effective_secret_vault() {
             SecretVaultKind::Memory => Arc::new(MemorySecretVault::new()),
+            SecretVaultKind::File => Arc::new(FileSecretVault::in_data_dir(&config.data_dir)),
             SecretVaultKind::OsKeychain => {
                 #[cfg(test)]
                 panic!("daemon unit tests must select the memory secret vault");
                 #[cfg(not(test))]
                 Arc::new(KeyringSecretVault::new())
+            }
+            SecretVaultKind::OsKeychainOrFile => {
+                #[cfg(test)]
+                panic!("daemon unit tests must select the memory secret vault");
+                #[cfg(not(test))]
+                Arc::new(KeyringOrFileSecretVault::in_data_dir(&config.data_dir))
             }
         };
         let companion_auth = Arc::new(DefaultCompanionAuthService::new(
@@ -393,6 +402,7 @@ impl DaemonHandle {
             ws_registry,
             catalogs,
             previews: Arc::new(RwLock::new(HashMap::new())),
+            artifact_previews: crate::artifact_preview::InlineHtmlPreviewStore::default(),
             workspace_path_cache: Arc::new(StdMutex::new(WorkspacePathCache::default())),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             action_publication: Default::default(),
@@ -665,7 +675,7 @@ impl DaemonHandle {
                     "command is blocked by daemon policy",
                 ));
             }
-            if principal.is_remote() && entry.has_shell_pre_exec {
+            if !principal.has_desktop_authority() && entry.has_shell_pre_exec {
                 return Err(CoreError::rejected(
                     RejectionCode::UnavailableOnRemote,
                     "command is unavailable on Remote Companion",
@@ -943,12 +953,13 @@ impl DaemonHandle {
         snap.quota_history_available = proj_scope.is_none() && seat_scope.is_none();
         snap.seat_model = match principal {
             Principal::Desktop => true,
-            Principal::RemoteDevice { scopes, .. } => scopes
-                .iter()
-                .any(|scope| scope == "companion:write" || scope == "companion:*"),
+            Principal::RemoteDevice { scopes, .. } => {
+                acr_core::policy::scopes_permit_action(scopes, "companion:write")
+            }
             _ => false,
         };
         snap.project_approval_mode = snap.seat_model && seat_scope.is_none();
+        snap.desktop_access = principal.has_desktop_authority();
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
@@ -961,6 +972,9 @@ impl DaemonHandle {
             s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
         self.add_companion_workspaces(&mut snap).await?;
+        if snap.desktop_access {
+            snap.full_snapshot = Some(self.campus_snapshot().await?);
+        }
         Ok(snap)
     }
 
@@ -1131,7 +1145,7 @@ impl DaemonHandle {
                 reason: format!("command `{}` is blocked by daemon policy", entry.command_id),
             });
         }
-        if principal.is_remote() && entry.has_shell_pre_exec {
+        if !principal.has_desktop_authority() && entry.has_shell_pre_exec {
             return Ok(CommandInvokeResponse::Rejected {
                 code: RejectionCode::UnavailableOnRemote,
                 reason: "commands with `!` shell pre-execution are blocked on Remote Companion"
@@ -1419,6 +1433,11 @@ impl DaemonHandle {
         Ok((ch, pairing_url))
     }
 
+    /// Cancels an active Companion pairing challenge server-side.
+    pub fn cancel_companion_pairing_challenge(&self, challenge_id: &str) -> CoreResult<bool> {
+        self.companion_auth.cancel_pairing_challenge(challenge_id)
+    }
+
     pub async fn set_pod_collaboration_mode(
         &self,
         project_id: &ProjectId,
@@ -1477,7 +1496,7 @@ impl DaemonHandle {
         let first = self.store.update_project(principal, &request).await;
         let (mut updated, repo_path_changed, rug_bounds) = match first {
             Err(CoreError::Rejected { code: RejectionCode::Conflict, ref message })
-                if !principal.is_remote() && message == "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases" =>
+                if principal.has_desktop_authority() && message == "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases" =>
             {
                 let project = self.store.get_project(&project_id).await?;
                 self.store.save_project_trust(&project, None, None, &Default::default()).await?;
@@ -1643,7 +1662,7 @@ impl DaemonHandle {
         project_id: &ProjectId,
         seat_id: Option<&str>,
     ) -> CoreResult<PathBuf> {
-        if principal.is_remote() {
+        if !principal.has_desktop_authority() {
             return Err(CoreError::rejected(
                 RejectionCode::UnavailableOnRemote,
                 "workspace filesystem access is unavailable on Remote Companion",
@@ -1706,6 +1725,7 @@ impl DaemonHandle {
         rel_path: &str,
         mode: WorkspacePathMode,
     ) -> CoreResult<()> {
+        self.require_local_host(principal, None)?;
         let path = self
             .resolve_workspace_full_path(principal, project_id, seat_id, rel_path)
             .await?;
@@ -1825,7 +1845,7 @@ impl DaemonHandle {
         seat_id: Option<&str>,
         path: &str,
     ) -> CoreResult<(PathBuf, String)> {
-        if principal.is_remote() {
+        if !principal.has_desktop_authority() {
             return Err(CoreError::rejected(
                 RejectionCode::UnavailableOnRemote,
                 "desktop file access is unavailable on Remote Companion",
@@ -1838,7 +1858,49 @@ impl DaemonHandle {
             return Ok((root, path.to_owned()));
         }
 
-        self.require_desktop(principal, None)?;
+        // Remote PC grants (`companion:desktop`) are strictly confined to the bound project/seat
+        // workspace root so arbitrary host files outside the project cannot be read remotely.
+        if principal.is_remote() {
+            let root = self
+                .resolve_workspace_root(principal, project_id, seat_id)
+                .await?;
+            let path_owned = path.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                let canonical_root = root.canonicalize().map_err(|err| {
+                    CoreError::rejected(
+                        RejectionCode::NotFound,
+                        format!("could not locate workspace root: {err}"),
+                    )
+                })?;
+                let canonical_file = Path::new(&path_owned).canonicalize().map_err(|err| {
+                    CoreError::rejected(
+                        RejectionCode::NotFound,
+                        format!("could not locate workspace file: {err}"),
+                    )
+                })?;
+                let rel = canonical_file.strip_prefix(&canonical_root).map_err(|_| {
+                    CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "remote file access is confined to the project workspace",
+                    )
+                })?;
+                let rel_str = rel
+                    .to_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            "workspace file path must be valid UTF-8",
+                        )
+                    })?
+                    .replace('\\', "/");
+                Ok((root, rel_str))
+            })
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        }
+
+        self.require_local_host(principal, None)?;
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || local_file_root(&path))
             .await
@@ -1923,7 +1985,7 @@ impl DaemonHandle {
         seat_id: Option<&str>,
         rel_paths: Vec<String>,
     ) -> CoreResult<Vec<String>> {
-        if principal.is_remote() {
+        if !principal.has_desktop_authority() {
             return Err(CoreError::rejected(
                 RejectionCode::UnavailableOnRemote,
                 "workspace filesystem access is unavailable on Remote Companion",
@@ -2622,32 +2684,64 @@ impl DaemonHandle {
     }
 
     pub async fn update_settings(&self, settings: &GuildSettings) -> CoreResult<()> {
+        self.update_settings_checked(settings, None, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn update_settings_checked(
+        &self,
+        settings: &GuildSettings,
+        expected_revision: Option<u64>,
+        forbid_remote_policy_change: bool,
+    ) -> CoreResult<GuildSettings> {
         let previous = self.store.load_guild_settings().await?;
-        self.store.save_guild_settings(settings).await?;
+        let saved = self
+            .store
+            .save_guild_settings_checked(settings, expected_revision, forbid_remote_policy_change)
+            .await?;
         self.runtime
-            .apply_stay_awake_setting(settings.stay_awake_minutes)
+            .apply_stay_awake_setting(saved.stay_awake_minutes)
             .await;
         self.runtime.notify_dispatch();
-        if settings.activity_retention < previous.activity_retention
-            || (settings.usage_retention_days != 0
+        if saved.activity_retention < previous.activity_retention
+            || (saved.usage_retention_days != 0
                 && (previous.usage_retention_days == 0
-                    || settings.usage_retention_days < previous.usage_retention_days))
+                    || saved.usage_retention_days < previous.usage_retention_days))
         {
             self.retention_wake.notify_one();
         }
-        let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+        let _ = self.events_tx.send(DaemonEvent::SettingsUpdated {
             daemon_epoch: self.daemon_epoch(),
-            reason: "settings_updated".to_string(),
         });
-        Ok(())
+        if saved.remote_approval_policy != previous.remote_approval_policy {
+            let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+                daemon_epoch: self.daemon_epoch(),
+                reason: "remote_approval_policy_changed".to_string(),
+            });
+        }
+        Ok(saved)
+    }
+
+    pub(crate) fn notify_devices_updated(&self) {
+        let _ = self.events_tx.send(DaemonEvent::DevicesUpdated {
+            daemon_epoch: self.daemon_epoch(),
+        });
     }
 
     /// Revokes a Companion device grant, purges its sessions, and closes all its open WebSockets atomically.
     pub async fn revoke_companion_device(&self, device_id: &str) -> CoreResult<()> {
         self.store.revoke_device(device_id).await?;
-        self.companion_auth.purge_device_sessions(device_id);
+        self.companion_auth
+            .purge_device_sessions_async(device_id)
+            .await;
         self.ws_registry.revoke_device_sockets(device_id).await;
+        self.notify_devices_updated();
         Ok(())
+    }
+
+    pub fn artifact_previews(&self) -> &crate::artifact_preview::InlineHtmlPreviewStore {
+        &self.artifact_previews
     }
 
     /// Registers an exact approved localhost preview origin (strictly `http://localhost:<port>`

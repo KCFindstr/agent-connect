@@ -605,6 +605,7 @@ export const enCampus = {
   "workspace.trust.unavailable": "Workspace trust can only be changed on the desktop app.",
   "workspace.path.suggestions": "Local folder suggestions",
   "workspace.path.browse": "Choose a folder",
+  "workspace.path.drillInto": "Open subfolders of {path}",
 
   // ── collaborationMode ─────────────────────────────────────
   "collaborationMode.label": "Collaboration mode",

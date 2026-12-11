@@ -41,7 +41,7 @@ import { createChatProjection, chatEntryForUi } from "./chatHistory";
 import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
-import { hasDesktopProjectChanges, assertValidProjectPatch } from "./projectPatch";
+import { hasDesktopProjectChanges, assertValidProjectName, assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId, randomId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
@@ -50,8 +50,29 @@ import type { Guard } from "./wireGuards";
 import {
   isActivityEntryList,
   isActivityPage,
+  isAppDiagnostics,
+  isApprovalHistoryPage,
   isArtifactMentionList,
+  isBuildUndoEntry,
+  isCompletionCandidateList,
+  isFileDiff,
+  isGitActionResult,
+  isGitBranchList,
+  isHarnessSignInResult,
+  isHostPathCompletion,
+  isInlineHtmlPreviewHandle,
+  isOptBuildUndoEntry,
+  isOptHarnessSignInCommand,
+  isOptSeatRuntimeSnapshot,
+  isPlainString,
+  isProjectAction,
+  isProjectFiles,
+  isProjectPod,
+  isProjectTrustInspection,
+  isProjectWorktreeList,
   isPromptAttachment,
+  isProviderUsage,
+  isPruneWorktreesResult,
   isAttachmentMime,
   isAdmissionAck,
   isQueuedPromptList, isUpdateQueuedPromptResult, isCancelQueuedPromptResult, isSteerQueuedPromptResult,
@@ -63,6 +84,7 @@ import {
   isCompanionProjectSummary,
   isCompanionSnapshot,
   isCompanionHarnessHealthList,
+  isFullHarnessHealthList,
   isCompanionWsFrame,
   isDeviceGrantList,
   isFourLedgers,
@@ -70,15 +92,34 @@ import {
   isInterruptResponse,
   isQuotaHistoryPage,
   isRecord,
+  isRemoveWorktreeOutcome,
+  isRepositoryInspection,
+  isRewindPointList,
+  isRewindResult,
   isNoContent,
   isRewardEvent,
   isSearchPage,
+  isSeatBriefing,
+  isSeatInstance,
+  isSeatInstanceList,
+  isSeatPersonaRecord,
+  isSeatPreset,
+  isSeatPresetList,
   isSendWhiteboardTasksResult,
+  isSetupState,
+  isTurnChangeSetList,
+  isTurnPage,
+  isTurnStats,
+  isTurnTranscript,
   isUsagePage,
+  isWhiteboardArtifact,
   isWhiteboardPostResult,
   isWhiteboardPostsPage,
   isWhiteboardSnapshot,
   isWhiteboardTask,
+  isWorkingTreeChanges,
+  isWorkspaceFileView,
+  isWorkspacePathList,
 } from "./wireGuards";
 
 // ── Compile-time route typing ───────────────────────────────────────────────
@@ -180,6 +221,10 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   seatBriefing: false,
   diagnostics: false,
   approvalModeOutcome: true,
+  desktopAuthority: false,
+  settingsEdit: false,
+  harnessSignIn: false,
+  harnessExecutablePath: false,
   runtimeDetail: "summary",
 });
 
@@ -240,11 +285,51 @@ export function createCompanionClient(): DaemonClient {
   let quotaHistoryAvailable = false;
   let seatModelAvailable = false;
   let projectApprovalModeAvailable = false;
+  let desktopAccessAvailable = false;
+  const recentBrowserNotifications: number[] = [];
+  const browserFullscreenSupported = (): boolean =>
+    typeof document !== "undefined" && typeof document.documentElement?.requestFullscreen === "function";
+  const browserNotificationsSupported = (): boolean =>
+    typeof window !== "undefined" && typeof Notification !== "undefined" && window.isSecureContext;
   const capabilities = Object.freeze({
     ...CAPABILITIES,
     get quotaHistory() { return quotaHistoryAvailable; },
     get seatModel() { return seatModelAvailable; },
     get projectApprovalMode() { return projectApprovalModeAvailable; },
+    get desktopAuthority() { return desktopAccessAvailable; },
+    get directoryCompletion() { return desktopAccessAvailable; },
+    get podCreation() { return desktopAccessAvailable; },
+    get buildEdit() { return desktopAccessAvailable; },
+    get projectRepoPathEdit() { return desktopAccessAvailable; },
+    get workspaceTrust() { return desktopAccessAvailable; },
+    get acceptProjectSettingsChange() { return desktopAccessAvailable; },
+    get repositoryInspection() { return desktopAccessAvailable; },
+    get projectWorktrees() { return desktopAccessAvailable; },
+    get seatLifecycle() { return desktopAccessAvailable; },
+    get seatRestore() { return desktopAccessAvailable; },
+    get seatRelocation() { return desktopAccessAvailable; },
+    get seatPersona() { return desktopAccessAvailable; },
+    get seatBriefing() { return desktopAccessAvailable; },
+    get fileMentions() { return desktopAccessAvailable; },
+    get workspaceFileRead() { return desktopAccessAvailable; },
+    get commandCompletion() { return desktopAccessAvailable; },
+    get seatRewind() { return desktopAccessAvailable; },
+    get diffReview() { return desktopAccessAvailable; },
+    get artifactPreview() { return desktopAccessAvailable; },
+    get inlineHtmlProtocol() { return desktopAccessAvailable; },
+    get projectActionEdits() { return desktopAccessAvailable; },
+    get turnHistory() { return desktopAccessAvailable; },
+    get turnTranscript() { return desktopAccessAvailable; },
+    get approvalHistory() { return desktopAccessAvailable; },
+    get providerUsage() { return desktopAccessAvailable; },
+    get diagnostics() { return desktopAccessAvailable; },
+    get setupState() { return desktopAccessAvailable; },
+    get settingsEdit() { return desktopAccessAvailable; },
+    get harnessSignIn() { return desktopAccessAvailable; },
+    get harnessExecutablePath() { return desktopAccessAvailable; },
+    get windowFullscreen() { return desktopAccessAvailable && browserFullscreenSupported(); },
+    get desktopNotifications() { return desktopAccessAvailable && browserNotificationsSupported(); },
+    get runtimeDetail(): "full" | "summary" { return desktopAccessAvailable ? "full" : "summary"; },
   });
   let needsActivityReconcile = false;
   /** Per-(scopeGen, projectId) FIFO serialization chains so old-scope POSTs never block fresh-scope edits (P1 #1). */
@@ -260,6 +345,7 @@ export function createCompanionClient(): DaemonClient {
     quotaHistoryAvailable = false;
     seatModelAvailable = false;
     projectApprovalModeAvailable = false;
+    desktopAccessAvailable = false;
   };
 
   /** Invalidate refresher + caches and clear scoped store state immediately (P1 #1). */
@@ -368,6 +454,7 @@ export function createCompanionClient(): DaemonClient {
     quotaHistoryAvailable = raw.quotaHistoryAvailable === true;
     seatModelAvailable = raw.seatModel === true;
     projectApprovalModeAvailable = raw.projectApprovalMode === true;
+    desktopAccessAvailable = raw.desktopAccess === true;
     const adapted = adaptCompanionSnapshot(raw);
     const prev = lastSnapshot;
     const incomingIds = new Set(adapted.projects.map((pod) => pod.id));
@@ -439,11 +526,34 @@ export function createCompanionClient(): DaemonClient {
       })
       .catch(() => undefined);
   });
+  const refreshSettings = createKeyedCoalescer(() => {
+    const originScope = scopeGen;
+    send("GET /api/v1/settings", {}, isGuildSettings)
+      .then((settings) => {
+        if (!disposed && !unauthorized && scopeGen === originScope) {
+          emitter.emit({ kind: "settings", settings });
+        }
+      })
+      .catch(() => undefined);
+  });
+  const refreshSetupState = createKeyedCoalescer(() => {
+    if (!desktopAccessAvailable) return;
+    const originScope = scopeGen;
+    send("GET /api/v1/setup-state", {}, isSetupState)
+      .then((setupState) => {
+        if (!disposed && !unauthorized && scopeGen === originScope) {
+          emitter.emit({ kind: "setup_state", setupState });
+        }
+      })
+      .catch(() => undefined);
+  });
   const sinks = {
     shouldShowChat: chat.shouldPublish,
     refreshSnapshot: refresher.refresh,
     refreshWhiteboard: (projectId: string) => refreshWhiteboard(projectId),
     refreshLedgers: () => refreshLedgers("ledgers"),
+    refreshSettings: () => refreshSettings("settings"),
+    refreshSetupState: () => refreshSetupState("setup"),
   };
 
   const clearTimer = (): void => {
@@ -513,9 +623,10 @@ export function createCompanionClient(): DaemonClient {
         return;
       case "daemon_event":
         if (
-          frame.event.kind === "harness_health_updated" ||
-          frame.event.kind === "harness_sign_in_updated" ||
-          frame.event.kind === "harness_launch_rejected"
+          !desktopAccessAvailable &&
+          (frame.event.kind === "harness_health_updated" ||
+            frame.event.kind === "harness_sign_in_updated" ||
+            frame.event.kind === "harness_launch_rejected")
         ) return;
         {
           const fence = fencedEventEpoch(frame.event);
@@ -553,7 +664,7 @@ export function createCompanionClient(): DaemonClient {
   };
 
   const updateProject = (request: UpdateProjectRequest): Promise<ProjectPod> => {
-    if (hasDesktopProjectChanges(request)) {
+    if (!desktopAccessAvailable && hasDesktopProjectChanges(request)) {
       return Promise.reject(
         new DaemonClientError("UNAVAILABLE_ON_REMOTE", "These project settings require the desktop app"),
       );
@@ -589,6 +700,28 @@ export function createCompanionClient(): DaemonClient {
     return enqueueProjectUpdate(originScope, request.projectId, async () => {
       if (!isOriginValid()) {
         throw new DaemonClientError("CONFLICT", "Daemon epoch or session changed before project update could be sent");
+      }
+      if (desktopAccessAvailable) {
+        const updated = await send(
+          "POST /api/v1/projects/:projectId/desktop",
+          { params: { projectId: request.projectId }, body: { ...request, expectedDaemonEpoch: originEpoch } },
+          isProjectPod,
+        );
+        if (!isOriginValid()) {
+          throw new DaemonClientError("CONFLICT", "Daemon epoch or session changed while project update was in flight");
+        }
+        const prevRev = highestProjectRevision.get(updated.id) ?? -1;
+        if (updated.policyRevision >= prevRev) {
+          highestProjectRevision.set(updated.id, updated.policyRevision);
+          if (lastSnapshot) {
+            lastSnapshot = {
+              ...lastSnapshot,
+              projects: lastSnapshot.projects.map((pod) => (pod.id === updated.id ? updated : pod)),
+            };
+          }
+        }
+        refresher.refresh();
+        return updated;
       }
       const body = companionUpdateBody(request, originEpoch);
       let summary: RouteResponse<"POST /api/v1/projects/:projectId">;
@@ -754,11 +887,29 @@ export function createCompanionClient(): DaemonClient {
     capabilities,
     getCampusSnapshot: fetchGuardedSnapshot,
     getSeatRuntime: async (seatId) => {
+      if (desktopAccessAvailable) {
+        return send("GET /api/v1/seats/:seatId/runtime", { params: { seatId } }, isOptSeatRuntimeSnapshot);
+      }
       const snapshot = await fetchGuardedSnapshot();
       return snapshot.runtimes.find((runtime) => runtime.seatId === seatId) ?? null;
     },
     listCommands: (seatId) => send("GET /api/v1/seats/:seatId/commands", { params: { seatId } }, isCommandCatalog),
-    completeCommand: () => unsupported(TRANSPORT, "Command argument completion"),
+    completeCommand: (args) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seats/:seatId/commands/complete",
+            {
+              params: { seatId: args.seatId },
+              body: {
+                catalogRevision: args.catalogRevision,
+                commandId: args.commandId,
+                argText: args.argText,
+                cursor: args.cursor,
+              },
+            },
+            isCompletionCandidateList,
+          )
+        : unsupported(TRANSPORT, "Command argument completion"),
     invokeCommand: (request) => {
       chat.rememberCommand(request.clientRequestId);
       return send("POST /api/v1/seats/:seatId/commands/invoke", { params: { seatId: request.targetSeatId }, body: request }, isCommandInvokeResponse);
@@ -784,7 +935,7 @@ export function createCompanionClient(): DaemonClient {
     setSeatApprovalMode: async (seatId, approvalMode) => {
       const current: ApprovalMode | undefined = lastSnapshot?.seats.find((seat) => seat.seatId === seatId)?.approvalMode;
       if (current === undefined) throw new DaemonClientError("NOT_FOUND", `Unknown seat ${seatId}`);
-      if (remoteApprovalModeBlock(current, approvalMode) !== null) {
+      if (!desktopAccessAvailable && remoteApprovalModeBlock(current, approvalMode) !== null) {
         throw new DaemonClientError("POLICY_DENIED", "Only the desktop can raise an approval mode");
       }
       return send(
@@ -819,7 +970,14 @@ export function createCompanionClient(): DaemonClient {
       refresher.refresh();
       return { ...result, pod: merged };
     },
-    setSeatAutonomyMode: () => unsupported(TRANSPORT, "Autonomy mode"),
+    setSeatAutonomyMode: async (seatId, autonomyMode) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Autonomy mode");
+      await send(
+        "POST /api/v1/seats/:seatId/autonomy",
+        { params: { seatId }, body: { autonomyMode, expectedDaemonEpoch: queueEpoch() } },
+        isNoContent,
+      );
+    },
     setSeatModel: async (seatId, modelId, effort) => {
       const expectedDaemonEpoch = queueEpoch();
       await send("POST /api/v1/seats/:seatId/model", { params: { seatId },
@@ -841,17 +999,62 @@ export function createCompanionClient(): DaemonClient {
       { params: { operationId }, body: { expectedDaemonEpoch: queueEpoch() } }, isCancelQueuedPromptResult),
     steerQueuedPrompt: async (operationId) => send("POST /api/v1/prompt-queue/:operationId/steer",
       { params: { operationId }, body: { expectedDaemonEpoch: queueEpoch() } }, isSteerQueuedPromptResult),
-    listRewindPoints: () => unsupported(TRANSPORT, "Seat rewind"),
-    rewindSeat: () => unsupported(TRANSPORT, "Seat rewind"),
-    listTurnChanges: () => unsupported(TRANSPORT, "File change review"),
-    getTurnFileDiff: () => unsupported(TRANSPORT, "File change review"),
-    getWorkingTreeChanges: () => unsupported(TRANSPORT, "File change review"),
-    getWorkingTreeFileDiff: () => unsupported(TRANSPORT, "File change review"),
-    listGitBranches: () => unsupported(TRANSPORT, "Git branch actions"),
-    runGitAction: () => unsupported(TRANSPORT, "Git actions"),
-    searchProjectFiles: () => unsupported(TRANSPORT, "Project file search"),
-    setSeatAwake: () => unsupported(TRANSPORT, "Seat sleep / wake"),
-    stopSeatBackgroundTasks: () => unsupported(TRANSPORT, "Stop background tasks"),
+    listRewindPoints: (seatId) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/seats/:seatId/rewind-points", { params: { seatId } }, isRewindPointList)
+        : unsupported(TRANSPORT, "Seat rewind"),
+    rewindSeat: (request) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/seats/:seatId/rewind", { params: { seatId: request.seatId }, body: request }, isRewindResult)
+        : unsupported(TRANSPORT, "Seat rewind"),
+    listTurnChanges: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/turns/changes", { body: query }, isTurnChangeSetList)
+        : unsupported(TRANSPORT, "File change review"),
+    getTurnFileDiff: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/turns/diff", { body: query }, isFileDiff)
+        : unsupported(TRANSPORT, "File change review"),
+    getWorkingTreeChanges: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/changes", { params: { projectId: query.projectId }, body: query }, isWorkingTreeChanges)
+        : unsupported(TRANSPORT, "File change review"),
+    getWorkingTreeFileDiff: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/diff", { params: { projectId: query.projectId }, body: query }, isFileDiff)
+        : unsupported(TRANSPORT, "File change review"),
+    listGitBranches: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/branches", { params: { projectId: query.projectId }, body: query }, isGitBranchList)
+        : unsupported(TRANSPORT, "Git branch actions"),
+    runGitAction: (request) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/projects/:projectId/git/action",
+            { params: { projectId: request.projectId }, body: { ...request, expectedDaemonEpoch: queueEpoch() } },
+            isGitActionResult,
+          )
+        : unsupported(TRANSPORT, "Git actions"),
+    searchProjectFiles: (request) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/files/search", { params: { projectId: request.projectId }, body: request }, isProjectFiles)
+        : unsupported(TRANSPORT, "Project file search"),
+    setSeatAwake: async (seatId, awake) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Seat sleep / wake");
+      await send(
+        "POST /api/v1/seats/:seatId/awake",
+        { params: { seatId }, body: { awake, expectedDaemonEpoch: queueEpoch() } },
+        isNoContent,
+      );
+    },
+    stopSeatBackgroundTasks: async (seatId) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Stop background tasks");
+      await send(
+        "POST /api/v1/seats/:seatId/background-tasks/stop",
+        { params: { seatId }, body: { expectedDaemonEpoch: queueEpoch() } },
+        isNoContent,
+      );
+    },
     interruptTurn: ({ seatId, threadScope, expectedTurnId, clientRequestId }) =>
       send(
         "POST /api/v1/seats/:seatId/interrupt",
@@ -867,33 +1070,159 @@ export function createCompanionClient(): DaemonClient {
       ),
     setPodCollaborationMode: (projectId, collaborationMode) => updateProject({ projectId, collaborationMode }).then(() => undefined),
     updateProject,
-    createSeat: () => unsupported(TRANSPORT, "Seat creation"),
-    forkSeat: () => unsupported(TRANSPORT, "Seat forking"),
-    updateSeat: () => unsupported(TRANSPORT, "Seat configuration"),
-    retireSeat: () => unsupported(TRANSPORT, "Seat retirement"),
-    probeHarnesses: async () => {
+    createSeat: (draft, clientRequestId) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/seats", { body: { draft, clientRequestId, expectedDaemonEpoch: queueEpoch() } }, isSeatInstance)
+        : unsupported(TRANSPORT, "Seat creation"),
+    forkSeat: (request) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seats/:seatId/fork",
+            { params: { seatId: request.sourceSeatId }, body: { ...request, expectedDaemonEpoch: queueEpoch() } },
+            isSeatInstance,
+          )
+        : unsupported(TRANSPORT, "Seat forking"),
+    updateSeat: (seatId, patch) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seats/:seatId/update",
+            { params: { seatId }, body: { ...patch, seatId, expectedDaemonEpoch: queueEpoch() } },
+            isSeatInstance,
+          )
+        : unsupported(TRANSPORT, "Seat configuration"),
+    retireSeat: (seatId) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/seats/:seatId/retire", { params: { seatId }, body: { expectedDaemonEpoch: queueEpoch() } }, isSeatInstance)
+        : unsupported(TRANSPORT, "Seat retirement"),
+    probeHarnesses: async (refresh = false) => {
+      if (desktopAccessAvailable) {
+        if (refresh) {
+          return send(
+            "POST /api/v1/harnesses/probe",
+            { body: { refresh: true, expectedDaemonEpoch: queueEpoch() } },
+            isFullHarnessHealthList,
+          );
+        }
+        const health = await send("GET /api/v1/harnesses", {}, isFullHarnessHealthList);
+        return health.map((item) => ("displayPath" in item && "quota" in item ? item : { ...item, displayPath: null, quota: [] }));
+      }
       const health = await send("GET /api/v1/harnesses", {}, isCompanionHarnessHealthList);
       return health.map((item) => ({ ...item, displayPath: null, quota: [] }));
     },
-    getSetupState: () => unsupported(TRANSPORT, "Setup state"),
-    setSetupState: () => unsupported(TRANSPORT, "Setup state"),
-    getHarnessSignInCommand: async () => null,
-    inspectRepository: () => unsupported(TRANSPORT, "Repository inspection"),
-    listProjectWorktrees: () => unsupported(TRANSPORT, "Worktrees"),
-    setSeatPersona: () => unsupported(TRANSPORT, "Personas"),
+    getSetupState: () =>
+      desktopAccessAvailable ? send("GET /api/v1/setup-state", {}, isSetupState) : unsupported(TRANSPORT, "Setup state"),
+    setSetupState: (patch) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/setup-state", { body: { patch, expectedDaemonEpoch: queueEpoch() } }, isSetupState)
+        : unsupported(TRANSPORT, "Setup state"),
+    getHarnessSignInCommand: (harness) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/harnesses/:harness/sign-in-command", { params: { harness } }, isOptHarnessSignInCommand)
+        : Promise.resolve(null),
+    startHarnessSignIn: (harness) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/harnesses/:harness/sign-in/start", { params: { harness }, body: { expectedDaemonEpoch: queueEpoch() } }, isHarnessSignInResult)
+        : unsupported(TRANSPORT, "CLI sign-in"),
+    cancelHarnessSignIn: (harness) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/harnesses/:harness/sign-in/cancel", { params: { harness }, body: { expectedDaemonEpoch: queueEpoch() } }, isNoContent)
+        : unsupported(TRANSPORT, "CLI sign-in"),
+    submitHarnessSignInInput: (harness, input) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/harnesses/:harness/sign-in/input", { params: { harness }, body: { input, expectedDaemonEpoch: queueEpoch() } }, isNoContent)
+        : unsupported(TRANSPORT, "CLI sign-in"),
+    setHarnessExecutablePath: (harness, path) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/harnesses/:harness/executable", { params: { harness }, body: { path, expectedDaemonEpoch: queueEpoch() } }, isFullHarnessHealthList)
+        : unsupported(TRANSPORT, "CLI executable path"),
+    inspectRepository: (path) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/repository/inspect", { body: { path } }, isRepositoryInspection)
+        : unsupported(TRANSPORT, "Repository inspection"),
+    listProjectWorktrees: (projectId) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/projects/:projectId/worktrees", { params: { projectId } }, isProjectWorktreeList)
+        : unsupported(TRANSPORT, "Worktrees"),
+    setSeatPersona: (seatId, expectedRevision, persona) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seats/:seatId/persona",
+            { params: { seatId }, body: { expectedRevision, persona, expectedDaemonEpoch: queueEpoch() } },
+            isSeatPersonaRecord,
+          )
+        : unsupported(TRANSPORT, "Personas"),
     pickDirectory: () => unsupported(TRANSPORT, "Folder dialog"),
-    removeWorktree: () => unsupported(TRANSPORT, "Worktrees"),
-    pruneProjectWorktrees: () => remoteDesktopAction(),
-    shelveProjectPod: () => remoteDesktopAction(),
-    resolveWorkspaceFullPath: () => remoteDesktopAction(),
+    removeWorktree: (request) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/worktrees/remove",
+            { body: { ...request, expectedDaemonEpoch: queueEpoch() } },
+            isRemoveWorktreeOutcome,
+          )
+        : unsupported(TRANSPORT, "Worktrees"),
+    pruneProjectWorktrees: (projectId) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/worktrees/prune", { params: { projectId } }, isPruneWorktreesResult)
+        : remoteDesktopAction(),
+    shelveProjectPod: (projectId, expectedDaemonEpoch) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/projects/:projectId/shelve",
+            { params: { projectId }, body: { expectedDaemonEpoch: expectedDaemonEpoch ?? queueEpoch() } },
+            isProjectPod,
+          )
+        : remoteDesktopAction(),
+    resolveWorkspaceFullPath: (projectId, relPath, seatId) => {
+      if (!desktopAccessAvailable) return remoteDesktopAction();
+      const query = new URLSearchParams({ relPath });
+      if (seatId !== undefined) query.set("seatId", seatId);
+      return send("GET /api/v1/projects/:projectId/files/resolve-path", { params: { projectId }, query }, isPlainString);
+    },
     openWorkspacePath: () => remoteDesktopAction(),
-    listSeatPresets: () => unsupported(TRANSPORT, "Seat presets"),
-    createSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
-    updateSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
-    deleteSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
-    inspectProjectTrust: () => unsupported(TRANSPORT, "Workspace trust inspection"),
-    setProjectTrust: () => unsupported(TRANSPORT, "Workspace trust"),
-    acceptProjectSettingsChange: () => unsupported(TRANSPORT, "project settings acceptance"),
+    listSeatPresets: () =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/seat-presets", {}, isSeatPresetList)
+        : unsupported(TRANSPORT, "Seat presets"),
+    createSeatPreset: (draft) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/seat-presets", { body: { draft, expectedDaemonEpoch: queueEpoch() } }, isSeatPreset)
+        : unsupported(TRANSPORT, "Seat presets"),
+    updateSeatPreset: (presetId, draft) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seat-presets/:presetId/update",
+            { params: { presetId }, body: { draft, expectedDaemonEpoch: queueEpoch() } },
+            isSeatPreset,
+          )
+        : unsupported(TRANSPORT, "Seat presets"),
+    deleteSeatPreset: (presetId) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seat-presets/:presetId/delete",
+            { params: { presetId }, body: { expectedDaemonEpoch: queueEpoch() } },
+            isNoContent,
+          )
+        : unsupported(TRANSPORT, "Seat presets"),
+    inspectProjectTrust: (projectId) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/projects/:projectId/trust", { params: { projectId } }, isProjectTrustInspection)
+        : unsupported(TRANSPORT, "Workspace trust inspection"),
+    setProjectTrust: (projectId, expectedHash, trusted) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/projects/:projectId/trust",
+            { params: { projectId }, body: { expectedHash, trusted, expectedDaemonEpoch: queueEpoch() } },
+            isProjectPod,
+          )
+        : unsupported(TRANSPORT, "Workspace trust"),
+    acceptProjectSettingsChange: ({ projectId, expectedHash }) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/projects/:projectId/settings-change/accept",
+            { params: { projectId }, body: { expectedHash } },
+            isProjectPod,
+          )
+        : unsupported(TRANSPORT, "project settings acceptance"),
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
     getWhiteboardPostsPage: (projectId, options) => {
       const query = new URLSearchParams();
@@ -902,16 +1231,73 @@ export function createCompanionClient(): DaemonClient {
       if (options?.limit != null) query.set("limit", String(options.limit));
       return send("GET /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, query }, isWhiteboardPostsPage);
     },
-    readWhiteboardArtifact: () => unsupported(TRANSPORT, "Artifact preview"),
-    readWorkspaceFile: () =>
-      Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Workspace file reading is not available on the Remote Companion")),
-    checkWorkspacePaths: () => Promise.resolve([]),
-    pinGeneratedArtifact: () =>
-      Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Pinning generated artifacts is not available on the Remote Companion")),
+    readWhiteboardArtifact: (projectId, artifactId) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Artifact preview");
+      return attachmentCall(
+        "GET",
+        `/api/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}`,
+        (item): item is { mime: string; bytes: Uint8Array } =>
+          isRecord(item) && typeof item.mime === "string" && item.bytes instanceof Uint8Array && item.bytes.length <= 25 * 1024 * 1024,
+        undefined,
+        true,
+      );
+    },
+    readWorkspaceFile: (projectId, relPath, options) => {
+      if (!desktopAccessAvailable) {
+        return Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Workspace file reading is not available on the Remote Companion"));
+      }
+      const query = new URLSearchParams({ relPath });
+      if (options?.seatId !== undefined) query.set("seatId", options.seatId);
+      if (options?.maxBytes !== undefined) query.set("maxBytes", String(options.maxBytes));
+      return send("GET /api/v1/projects/:projectId/files/read", { params: { projectId }, query }, isWorkspaceFileView);
+    },
+    checkWorkspacePaths: (projectId, relPaths, seatId) => {
+      if (!desktopAccessAvailable || relPaths.length === 0) return Promise.resolve([]);
+      return send(
+        "POST /api/v1/projects/:projectId/files/check",
+        { params: { projectId }, body: { relPaths: [...relPaths], ...(seatId !== undefined ? { seatId } : {}) } },
+        isWorkspacePathList,
+      );
+    },
+    pinGeneratedArtifact: async (request) => {
+      if (!desktopAccessAvailable) {
+        return Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Pinning generated artifacts is not available on the Remote Companion"));
+      }
+      const artifact = await send(
+        "POST /api/v1/projects/:projectId/artifacts/pin",
+        {
+          params: { projectId: request.projectId },
+          body: {
+            ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
+            title: request.title,
+            content: request.content,
+            filename: request.filename,
+            ...(request.mimeType !== undefined ? { mimeType: request.mimeType } : {}),
+          },
+        },
+        isWhiteboardArtifact,
+      );
+      refreshWhiteboard(request.projectId);
+      return artifact;
+    },
     registerInlineHtmlPreview: (request) => {
       if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
         return Promise.reject(
           new DaemonClientError("INVALID_INPUT", `Inline HTML preview exceeds ${MAX_INLINE_HTML_BYTES} bytes`),
+        );
+      }
+      if (desktopAccessAvailable) {
+        return send(
+          "POST /api/v1/inline-html-preview",
+          {
+            body: {
+              projectId: request.projectId,
+              ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
+              html: request.html,
+              ...(request.allowExternal !== undefined ? { allowExternal: request.allowExternal } : {}),
+            },
+          },
+          isInlineHtmlPreviewHandle,
         );
       }
       const hasExternalUrls = detectExternalHtmlUrls(request.html);
@@ -922,10 +1308,18 @@ export function createCompanionClient(): DaemonClient {
         externalAllowed: Boolean(request.allowExternal),
       });
     },
-    allowArtifactExternalAssets: () =>
-      Promise.reject(
-        new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Artifact external asset consent is not available on the Remote Companion"),
-      ),
+    allowArtifactExternalAssets: (projectId, artifactId) => {
+      if (!desktopAccessAvailable) {
+        return Promise.reject(
+          new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Artifact external asset consent is not available on the Remote Companion"),
+        );
+      }
+      return send(
+        "POST /api/v1/projects/:projectId/artifacts/:artifactId/allow-external",
+        { params: { projectId, artifactId } },
+        isNoContent,
+      );
+    },
     postWhiteboardMessage: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPostResult),
     createWhiteboardTask: ({ projectId, ...body }) =>
@@ -960,7 +1354,30 @@ export function createCompanionClient(): DaemonClient {
         isRecord(item) && isAttachmentMime(item.mime) && item.bytes instanceof Uint8Array &&
         item.bytes.length <= 25 * 1024 * 1024, undefined, true,
     ),
-    openPromptAttachment: () => unsupported(TRANSPORT, "Opening a local file"),
+    openPromptAttachment: async (id) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Opening a local file");
+      const { mime, bytes } = await attachmentCall(
+        "GET",
+        "/api/v1/attachments/" + encodeURIComponent(id),
+        (item): item is { mime: string; bytes: Uint8Array } =>
+          isRecord(item) && isAttachmentMime(item.mime) && item.bytes instanceof Uint8Array &&
+          item.bytes.length <= 25 * 1024 * 1024,
+        undefined,
+        true,
+      );
+      const safeMime = mime.toLowerCase() === "text/html" || mime.toLowerCase() === "image/svg+xml"
+        ? "text/plain; charset=utf-8"
+        : mime;
+      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: safeMime }));
+      const opened = window.open(url, "_blank", "noopener,noreferrer");
+      if (!opened) {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = id;
+        link.click();
+      }
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    },
     searchHistory: (query) =>
       readHistory("GET /api/v1/history/search", { query: historySearch({ ...query }) }, isSearchPage),
     chatHistoryAround: async (query) => {
@@ -977,9 +1394,18 @@ export function createCompanionClient(): DaemonClient {
       readHistory("GET /api/v1/projects/:projectId/actions", { params: { projectId } },
         (value): value is ProjectAction[] =>
           isProjectActionList(value) && value.every((action) => action.projectId === projectId)),
-    saveProjectAction: () => unsupported(TRANSPORT, "Saving quests"),
-    deleteProjectAction: () => unsupported(TRANSPORT, "Deleting quests"),
-    reorderProjectActions: () => unsupported(TRANSPORT, "Reordering quests"),
+    saveProjectAction: (action) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/project-actions/save", { body: { action, expectedDaemonEpoch: queueEpoch() } }, isProjectAction)
+        : unsupported(TRANSPORT, "Saving quests"),
+    deleteProjectAction: (id) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/project-actions/:id/delete", { params: { id }, body: { expectedDaemonEpoch: queueEpoch() } }, isNoContent)
+        : unsupported(TRANSPORT, "Deleting quests"),
+    reorderProjectActions: (projectId, ids) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/actions/reorder", { params: { projectId }, body: { ids, expectedDaemonEpoch: queueEpoch() } }, isNoContent)
+        : unsupported(TRANSPORT, "Reordering quests"),
     runProjectAction: async (run) =>
       readHistory("POST /api/v1/project-actions/run", { body: { run, expectedDaemonEpoch: queueEpoch() } },
         (value): value is ActionRun => isActionRun(value) && value.actionId === run.id),
@@ -990,8 +1416,18 @@ export function createCompanionClient(): DaemonClient {
       readHistory("GET /api/v1/project-actions/runs", { query: historySearch({ ...query }) },
         (value): value is HistoryPage<ActionRun> =>
           isActionRunPage(value) && value.items.every((run) => run.actionId === query.actionId)),
-    listRetiredSeats: () => unsupported(TRANSPORT, "Retired agents"),
-    restoreSeat: () => unsupported(TRANSPORT, "Restoring agents"),
+    listRetiredSeats: (projectId) =>
+      desktopAccessAvailable
+        ? readHistory("GET /api/v1/projects/:projectId/retired-seats", { params: { projectId } }, isSeatInstanceList)
+        : unsupported(TRANSPORT, "Retired agents"),
+    restoreSeat: (request) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seats/:seatId/restore",
+            { params: { seatId: request.seatId }, body: { request, expectedDaemonEpoch: queueEpoch() } },
+            isSeatInstance,
+          )
+        : unsupported(TRANSPORT, "Restoring agents"),
     listCausalChains: (query) =>
       readHistory("GET /api/v1/causal-chains", { query: historySearch({ ...query }) }, isCausalChainPage),
     stopCausalChain: (rootId) =>
@@ -1002,13 +1438,42 @@ export function createCompanionClient(): DaemonClient {
       readHistory("GET /api/v1/activity/page", { query: historySearch({ ...query }) }, isActivityPage),
     listQuotaHistory: (query) =>
       readHistory("GET /api/v1/quota/history", { query: historySearch({ ...query }) }, isQuotaHistoryPage),
-    listTurns: () => unsupported(TRANSPORT, "Turn history"),
-    turnStats: () => unsupported(TRANSPORT, "Turn statistics"),
-    listApprovalHistory: () => unsupported(TRANSPORT, "Approval history"),
-    readProviderUsage: () => unsupported(TRANSPORT, "Provider usage"),
-    getSeatBriefing: () => unsupported(TRANSPORT, "Seat briefing"),
-    getDiagnostics: () => unsupported(TRANSPORT, "Diagnostics"),
-    readTurnTranscript: () => unsupported(TRANSPORT, "Turn transcript"),
+    listTurns: (query) =>
+      desktopAccessAvailable
+        ? readHistory("POST /api/v1/turns", { body: query }, isTurnPage)
+        : unsupported(TRANSPORT, "Turn history"),
+    turnStats: (query) =>
+      desktopAccessAvailable
+        ? readHistory("POST /api/v1/turns/stats", { body: query }, isTurnStats)
+        : unsupported(TRANSPORT, "Turn statistics"),
+    listApprovalHistory: async (query) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Approval history");
+      const page = await readHistory("POST /api/v1/approvals/history", { body: query }, isApprovalHistoryPage);
+      return {
+        ...page,
+        items: page.items.map((row) =>
+          row.decidedBy === "cli_reviewer"
+            ? { ...row, decidedBy: null, reviewedByCli: true as const }
+            : { ...row, decidedBy: row.decidedBy },
+        ),
+      };
+    },
+    readProviderUsage: (query) =>
+      desktopAccessAvailable
+        ? readHistory("POST /api/v1/provider-usage", { body: query }, isProviderUsage)
+        : unsupported(TRANSPORT, "Provider usage"),
+    getSeatBriefing: (seatId) =>
+      desktopAccessAvailable
+        ? readHistory("GET /api/v1/seats/:seatId/briefing", { params: { seatId } }, isSeatBriefing)
+        : unsupported(TRANSPORT, "Seat briefing"),
+    getDiagnostics: () =>
+      desktopAccessAvailable
+        ? readHistory("GET /api/v1/diagnostics", {}, isAppDiagnostics)
+        : unsupported(TRANSPORT, "Diagnostics"),
+    readTurnTranscript: (query) =>
+      desktopAccessAvailable
+        ? readHistory("POST /api/v1/turns/transcript", { body: query }, isTurnTranscript)
+        : unsupported(TRANSPORT, "Turn transcript"),
     listActivity: async (options?: ListActivityOptions) => {
       const query = new URLSearchParams();
       if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
@@ -1019,12 +1484,81 @@ export function createCompanionClient(): DaemonClient {
       }
       return send("GET /api/v1/activity", { query }, isActivityEntryList);
     },
-    applyBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
-    undoBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
-    createProjectPod: () => unsupported(TRANSPORT, "Project Pod creation"),
-    abandonProjectPod: () => unsupported(TRANSPORT, "Project Pod abandonment"),
-    relocateSeat: () => unsupported(TRANSPORT, "Seat relocation"),
-    showDesktopNotification: () => unsupported(TRANSPORT, "Desktop notifications"),
+    applyBuildEdit: (edit) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/build/edit", { body: edit }, isBuildUndoEntry)
+        : unsupported(TRANSPORT, "Build Mode"),
+    undoBuildEdit: () =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/build/undo", {}, isOptBuildUndoEntry)
+        : unsupported(TRANSPORT, "Build Mode"),
+    createProjectPod: (draft, clientRequestId) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Project Pod creation");
+      assertValidProjectName(draft.name);
+      if (!draft.repoPath) {
+        return Promise.reject(new DaemonClientError("INVALID_INPUT", "project repoPath must be an existing absolute directory"));
+      }
+      return send(
+        "POST /api/v1/projects",
+        { body: { clientRequestId: clientRequestId ?? newClientRequestId(), expectedDaemonEpoch: queueEpoch(), draft: { ...draft, repoPath: draft.repoPath } } },
+        isProjectPod,
+      );
+    },
+    abandonProjectPod: (projectId) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/projects/:projectId/abandon",
+            { params: { projectId }, body: { expectedDaemonEpoch: queueEpoch() } },
+            isNoContent,
+          )
+        : unsupported(TRANSPORT, "Project Pod abandonment"),
+    completeHostPath: (prefix, mode = "directories") => {
+      if (!desktopAccessAvailable) return Promise.resolve({ separator: "/", homeDir: null, entries: [] });
+      const query = new URLSearchParams({ prefix, mode });
+      return send("GET /api/v1/fs/complete", { query }, isHostPathCompletion);
+    },
+    completeLocalPath: async (prefix) => {
+      if (!desktopAccessAvailable) return [];
+      const query = new URLSearchParams({ prefix, mode: "directories" });
+      const result = await send("GET /api/v1/fs/complete", { query }, isHostPathCompletion);
+      return result.entries.map((entry) => entry.path);
+    },
+    relocateSeat: (request) =>
+      desktopAccessAvailable
+        ? send(
+            "POST /api/v1/seats/:seatId/relocate",
+            { params: { seatId: request.seatId }, body: { ...request, expectedDaemonEpoch: queueEpoch() } },
+            isSeatInstance,
+          )
+        : unsupported(TRANSPORT, "Seat relocation"),
+    showDesktopNotification: async (request) => {
+      if (!desktopAccessAvailable || !browserNotificationsSupported()) {
+        return unsupported(TRANSPORT, "Desktop notifications");
+      }
+      if (!request.force && typeof document !== "undefined" && document.hasFocus()) {
+        return { shown: false, reason: "focused" as const };
+      }
+      const now = Date.now();
+      while (recentBrowserNotifications.length > 0 && now - (recentBrowserNotifications[0] ?? 0) >= 60_000) {
+        recentBrowserNotifications.shift();
+      }
+      if (recentBrowserNotifications.length >= 6) {
+        return { shown: false, reason: "rate_limited" as const };
+      }
+      if (Notification.permission === "denied") {
+        throw new DaemonClientError("POLICY_DENIED", "Browser notifications are blocked for this site");
+      }
+      if (Notification.permission === "default") {
+        if (!request.force) return { shown: false, reason: "focused" as const };
+        const granted = await Notification.requestPermission();
+        if (granted !== "granted") {
+          throw new DaemonClientError("POLICY_DENIED", "Browser notification permission was not granted");
+        }
+      }
+      new Notification(request.title.slice(0, 80), { body: request.body.slice(0, 200) });
+      recentBrowserNotifications.push(now);
+      return { shown: true as const };
+    },
     setInterfaceScale: () => unsupported(TRANSPORT, "Native interface scale"),
     checkForUpdates: () =>
       Promise.resolve({
@@ -1035,14 +1569,29 @@ export function createCompanionClient(): DaemonClient {
       }),
     downloadUpdate: () => unsupported(TRANSPORT, "In-app updates"),
     installUpdate: () => unsupported(TRANSPORT, "In-app updates"),
-    getWindowFullscreen: () => unsupported(TRANSPORT, "Native fullscreen"),
-    setWindowFullscreen: () => unsupported(TRANSPORT, "Native fullscreen"),
+    getWindowFullscreen: async () => {
+      if (!desktopAccessAvailable || !browserFullscreenSupported()) return unsupported(TRANSPORT, "Native fullscreen");
+      return document.fullscreenElement !== null;
+    },
+    setWindowFullscreen: async (fullscreen) => {
+      if (!desktopAccessAvailable || !browserFullscreenSupported()) return unsupported(TRANSPORT, "Native fullscreen");
+      if (fullscreen) {
+        if (document.fullscreenElement === null) await document.documentElement.requestFullscreen();
+      } else if (document.fullscreenElement !== null) {
+        await document.exitFullscreen();
+      }
+      return document.fullscreenElement !== null;
+    },
     getSettings: () => send("GET /api/v1/settings", {}, isGuildSettings),
-    updateSettings: () => unsupported(TRANSPORT, "Settings changes"),
+    updateSettings: (settings) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/settings/desktop", { body: settings }, isGuildSettings)
+        : unsupported(TRANSPORT, "Settings changes"),
     listDevices: () => send("GET /api/v1/devices", {}, isDeviceGrantList),
     revokeDevice: () => unsupported(TRANSPORT, "Device revocation"),
     setCompanionPassphrase: () => unsupported(TRANSPORT, "Companion passphrase administration"),
     createPairingChallenge: () => unsupported(TRANSPORT, "Device pairing challenges"),
+    cancelPairingChallenge: () => unsupported(TRANSPORT, "Device pairing challenges"),
     getChatThreads: async () => {
       const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
       return chat.project(await readChatHistory(expectedDaemonEpoch));

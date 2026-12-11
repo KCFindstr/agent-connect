@@ -821,7 +821,7 @@ pub(crate) fn handle_main_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DesktopNotificationKind {
     Approval,
@@ -915,19 +915,50 @@ pub(crate) fn show_desktop_notification(
     kind: DesktopNotificationKind,
     title: String,
     body: String,
+    force: Option<bool>,
 ) -> Result<DesktopNotificationResult, CoreRejection> {
     require_main_window(window.label())?;
-    let _ = kind;
-    let focused = window.is_focused().map_err(|_| unavailable())?;
-    rate.show(focused, Instant::now(), || {
-        window
-            .notification()
+    let focused = if force.unwrap_or(false) {
+        false
+    } else {
+        window.is_focused().map_err(|err| {
+            tracing::warn!(%err, "failed to read main window focus for desktop notification");
+            unavailable()
+        })?
+    };
+    let clean_title = plain_text(&title, 80);
+    let clean_body = plain_text(&body, 200);
+    let result = rate.show(focused, Instant::now(), || {
+        let notif = window.notification();
+        match notif.permission_state() {
+            Ok(tauri_plugin_notification::PermissionState::Denied) => {
+                tracing::warn!(?kind, "OS desktop notification permission is denied");
+                return Err(CoreError::rejected(
+                    RejectionCode::PolicyDenied,
+                    "Desktop notifications are blocked by system settings",
+                )
+                .to_wire_rejection());
+            }
+            Ok(tauri_plugin_notification::PermissionState::Prompt)
+            | Ok(tauri_plugin_notification::PermissionState::PromptWithRationale) => {
+                let _ = notif.request_permission();
+            }
+            Ok(tauri_plugin_notification::PermissionState::Granted) | Err(_) => {}
+        }
+        notif
             .builder()
-            .title(plain_text(&title, 80))
-            .body(plain_text(&body, 200))
+            .title(&clean_title)
+            .body(&clean_body)
             .show()
-            .map_err(|_| unavailable())
-    })
+            .map_err(|err| {
+                tracing::warn!(?kind, %err, "failed to deliver OS desktop notification");
+                unavailable()
+            })
+    })?;
+    if !result.shown {
+        tracing::debug!(?kind, reason = ?result.reason, "desktop notification suppressed");
+    }
+    Ok(result)
 }
 
 #[tauri::command]

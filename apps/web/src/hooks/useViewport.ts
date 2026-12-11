@@ -44,8 +44,17 @@ export function getBreakpoint(width: number, tauriDesktop = false): Breakpoint {
   return "desktop";
 }
 
+let remoteDesktopBreakpoint = false;
+
+/** Allows a Remote PC browser session (`companion:desktop`) to use the 740px desktop layout threshold. */
+export function setDesktopBreakpointMode(enabled: boolean): void {
+  if (remoteDesktopBreakpoint === enabled) return;
+  remoteDesktopBreakpoint = enabled;
+  handleResize();
+}
+
 function readBreakpoint(width: number): Breakpoint {
-  const tauriDesktop = isTauriAvailable();
+  const tauriDesktop = isTauriAvailable() || remoteDesktopBreakpoint;
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const desktopQuery = tauriDesktop ? TAURI_DESKTOP_MEDIA_QUERY : DESKTOP_MEDIA_QUERY;
     if (window.matchMedia(desktopQuery).matches) return "desktop";

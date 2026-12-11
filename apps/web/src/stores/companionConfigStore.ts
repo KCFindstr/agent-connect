@@ -6,7 +6,7 @@ import { translateCurrent } from "../i18n";
 import { isPrivateLanHost } from "../services/companionBridge";
 import { DaemonClientError } from "../services/errors";
 import { tauriInvoke } from "../services/tauriBridge";
-import { reportError } from "./guild/support";
+import { getClient, reportError } from "./guild/support";
 import { useGuildStore } from "./guildStore";
 import type { GuildDataState } from "./guild/types";
 
@@ -20,10 +20,13 @@ export interface PairingChallenge {
   expiresAt: number;
 }
 
+export type PairingAccessTier = "pocket" | "desktop";
+
 export interface CompanionConfigStore {
   remoteApprovalPolicy: RemoteApprovalPolicy;
   pairing: PairingChallenge | null;
   pairingBusy: boolean;
+  pairingTier: PairingAccessTier;
   setup: CompanionSetupView;
   setupBusy: boolean;
   loadSetup: () => Promise<void>;
@@ -31,12 +34,14 @@ export interface CompanionConfigStore {
   /** Hand the passphrase to the daemon; resolves `true` once the daemon confirms it is configured. */
   submitPassphrase: (passphrase: string) => Promise<boolean>;
   setRemoteApprovalPolicy: (policy: RemoteApprovalPolicy) => void;
-  startPairing: () => Promise<void>;
+  setPairingTier: (tier: PairingAccessTier) => void;
+  startPairing: (tier?: PairingAccessTier) => Promise<void>;
   cancelPairing: () => void;
 }
 
 export const PAIRING_TTL_MS = 5 * 60_000;
-const PAIRING_SCOPES: readonly string[] = ["companion:read", "companion:write"];
+const POCKET_PAIRING_SCOPES: readonly string[] = ["companion:read", "companion:write"];
+const DESKTOP_PAIRING_SCOPES: readonly string[] = ["companion:read", "companion:write", "companion:desktop"];
 
 const EMPTY_SETUP: CompanionSetupView = {
   enabled: false,
@@ -61,12 +66,20 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
       set({ setupBusy: false });
     }
   };
+  const cancelServerChallenge = (challenge: PairingChallenge | null): void => {
+    if (!challenge) return;
+    const cancel = getClient().cancelPairingChallenge;
+    if (typeof cancel === "function") {
+      void cancel(challenge.challengeId).catch(() => undefined);
+    }
+  };
   return {
     remoteApprovalPolicy: "low_and_medium_only",
     setup: EMPTY_SETUP,
     setupBusy: false,
     pairing: null,
     pairingBusy: false,
+    pairingTier: "pocket",
     loadSetup: async () => {
       if (useGuildStore.getState().transportMode === "tauri") {
         await runSetup(() => tauriInvoke("get_companion_setup", {}));
@@ -94,7 +107,9 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
           activeOrigin: enabled ? (origin ?? "http://192.168.1.20:41732") : null,
         } });
       }
+      const previous = get().pairing;
       set({ pairing: null });
+      cancelServerChallenge(previous);
     },
     submitPassphrase: async (passphrase) => {
       const configured = await useGuildStore.getState().setCompanionPassphrase(passphrase);
@@ -105,12 +120,22 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
       set({ remoteApprovalPolicy: policy });
       void useGuildStore.getState().updateSettings({ remoteApprovalPolicy: policy });
     },
-    startPairing: async () => {
-      const { setup, pairingBusy } = get();
+    setPairingTier: (pairingTier) => {
+      const previous = get().pairing;
+      if (get().pairingTier !== pairingTier && previous) {
+        cancelServerChallenge(previous);
+      }
+      set({ pairingTier, pairing: null });
+    },
+    startPairing: async (tier) => {
+      const { setup, pairingBusy, pairingTier, pairing } = get();
+      const effectiveTier = tier ?? pairingTier;
       if (pairingBusy || !setup.activeOrigin || setup.restartNeeded || !setup.passwordConfigured) return;
-      set({ pairingBusy: true });
+      if (pairing) cancelServerChallenge(pairing);
+      set({ pairingBusy: true, pairingTier: effectiveTier });
       try {
-        const challenge = await useGuildStore.getState().createPairingChallenge(PAIRING_SCOPES);
+        const scopes = effectiveTier === "desktop" ? DESKTOP_PAIRING_SCOPES : POCKET_PAIRING_SCOPES;
+        const challenge = await useGuildStore.getState().createPairingChallenge(scopes);
         if (challenge) {
           set({
             pairing: {
@@ -128,7 +153,11 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
         set({ pairingBusy: false });
       }
     },
-    cancelPairing: () => set({ pairing: null }),
+    cancelPairing: () => {
+      const previous = get().pairing;
+      set({ pairing: null });
+      cancelServerChallenge(previous);
+    },
   };
 });
 

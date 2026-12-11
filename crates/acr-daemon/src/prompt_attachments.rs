@@ -224,7 +224,7 @@ impl AttachmentStore {
         name: &str,
         bytes: Vec<u8>,
     ) -> CoreResult<PromptAttachment> {
-        let cap = if principal.is_remote() {
+        let cap = if !principal.has_desktop_authority() {
             REMOTE_FILE_LIMIT
         } else {
             FILE_LIMIT

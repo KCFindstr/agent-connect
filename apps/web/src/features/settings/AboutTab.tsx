@@ -106,7 +106,7 @@ export function AboutTab(): ReactElement {
     };
   }, []);
 
-  const liveDesktopDiagnostics = transportMode === "tauri" ? diagnostics.data : null;
+  const liveDesktopDiagnostics = hasDiagnostics ? diagnostics.data : null;
   const appVersion = liveDesktopDiagnostics?.appVersion ?? APP_INFO.version;
   const daemonVersion = liveDesktopDiagnostics?.daemonVersion ?? null;
   const runtimeLabel = t(`about.runtime.${transportMode}`);

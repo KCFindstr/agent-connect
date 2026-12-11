@@ -57,9 +57,10 @@ export interface AttachmentOptions {
 export function useAttachments(enabled: boolean, draft: string, { target, onMentions }: AttachmentOptions): Attachments {
   const supported = useGuildStore((state) => state.capabilities.promptAttachments) && enabled;
   const nativeDrops = useGuildStore((state) => state.capabilities.promptDropPaths);
+  const desktopAuthority = useGuildStore((state) => state.capabilities.desktopAuthority);
   const mode = useGuildStore((state) => state.transportMode);
   const files = useSyncExternalStore(subscribeDrafts, () => readDraft(draft).files);
-  const maxBytes = mode === "companion" ? MAX_FILE_BYTES_REMOTE : MAX_FILE_BYTES;
+  const maxBytes = mode === "companion" && !desktopAuthority ? MAX_FILE_BYTES_REMOTE : MAX_FILE_BYTES;
 
   const current = useCallback((): readonly DraftFile[] => readDraft(draft).files, [draft]);
   const change = useCallback((next: (files: readonly DraftFile[]) => readonly DraftFile[]): void => writeDraft(draft, { files: next(readDraft(draft).files) }), [draft]);

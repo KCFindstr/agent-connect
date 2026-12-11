@@ -1,17 +1,23 @@
 //! Local user CLI queries, diagnostics, layout transfer, and daemon startup.
 //! Connects over authenticated `LocalUser` private IPC (`local-user.token`, P0-5, P2-4).
 
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use acr_core::artifact_fs::{read_regular_file_bounded, write_layout_export_atomic};
 use acr_core::error::{CoreError, RejectionCode};
+use acr_core::policy::COMPANION_DESKTOP_SCOPE;
 use acr_core::settings::{CampusLayoutExport, MAX_LAYOUT_IMPORT_BYTES};
 use acr_core::sqlite::{resolve_existing_canonical_db_path, SqliteStore};
-use acr_daemon::companion::serve_dev_http;
+use acr_daemon::companion::{serve_companion_on, serve_dev_http};
+use acr_daemon::companion_config::{
+    configure_headless_companion, listener_config_path, load_listener_config, normalize_lan_arg,
+    normalize_saved_origin, save_listener_config, CompanionCliOverrides, ListenerConfig,
+};
 use acr_daemon::ipc::{LocalUserMessage, LAYOUT_IMPORT_QUERY};
 use acr_daemon::ipc_transport::connect_local_user_client_verified;
-use acr_daemon::{DaemonConfig, DaemonHandle};
+use acr_daemon::{DaemonConfig, DaemonHandle, SecretVaultKind};
 use clap::Subcommand;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -39,14 +45,87 @@ pub enum StatsAction {
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonAction {
-    /// Run the embedded Rust Core Daemon in the foreground.
+    /// Run the embedded Rust Core Daemon in the foreground (supports headless Remote PC / Companion hosting).
     Run {
         #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
         dev_http: Option<SocketAddr>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        companion_lan: Option<String>,
+        #[arg(long)]
+        companion_origin: Option<String>,
+        #[arg(long)]
+        companion_bind: Option<String>,
+        #[arg(long)]
+        companion_disable: bool,
+        #[arg(long)]
+        cloudflare_aud: Option<String>,
         #[arg(long)]
         web_dist: Option<PathBuf>,
         #[arg(long)]
         assets_dir: Option<PathBuf>,
+        #[arg(long)]
+        vault_file: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CompanionAction {
+    /// Show active Companion / Remote PC listener status from the running daemon or saved config.
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Save `companion-listener.json` for direct LAN HTTP, HTTPS reverse proxy, or disabled mode.
+    Configure {
+        /// Enable direct LAN HTTP mode (optionally specify `IP[:PORT]`, otherwise auto-detect LAN IP).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        lan: Option<String>,
+        /// Enable HTTPS mode behind a reverse proxy or Cloudflare Access (e.g. `https://host.ts.net`).
+        #[arg(long)]
+        origin: Option<String>,
+        /// Disable the Companion / Remote PC listener.
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Set or rotate the host Companion passphrase over authenticated local IPC (reads from TTY or stdin).
+    SetPassphrase {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Generate a short-lived 6-digit pairing code and URL for a Remote PC (`--desktop`) or Pocket Companion (`--pocket`).
+    Pair {
+        /// Grant full Remote PC desktop access (`companion:desktop`, excluding remote security admin).
+        #[arg(long, conflicts_with = "pocket")]
+        desktop: bool,
+        /// Grant standard Pocket Companion access (`companion:read`, `companion:write`).
+        #[arg(long, conflicts_with = "desktop")]
+        pocket: bool,
+        /// Pairing code lifetime in seconds (default: 300).
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// List enrolled Companion / Remote PC devices.
+    Devices {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Revoke an enrolled Companion / Remote PC device and purge its active sessions immediately.
+    Revoke {
+        device_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -278,17 +357,65 @@ pub async fn handle_stats(action: StatsAction) -> Result<(), Box<dyn std::error:
 pub async fn handle_daemon(action: DaemonAction) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         DaemonAction::Run {
+            data_dir,
             dev_http,
+            companion_lan,
+            companion_origin,
+            companion_bind,
+            companion_disable,
+            cloudflare_aud,
             web_dist,
             assets_dir,
+            vault_file,
         } => {
-            let mut config = DaemonConfig::default();
+            let mut config = match data_dir {
+                Some(dir) => DaemonConfig::for_data_dir(dir),
+                None => DaemonConfig::default(),
+            };
+            config.secret_vault = if vault_file {
+                SecretVaultKind::File
+            } else {
+                SecretVaultKind::OsKeychainOrFile
+            };
             config.dev_http_addr = dev_http;
             config.static_web_dir = web_dist;
             config.static_assets_dir = assets_dir;
+            let overrides = CompanionCliOverrides {
+                lan: companion_lan.map(|val| {
+                    let trimmed = val.trim().to_owned();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }),
+                origin: companion_origin,
+                bind: companion_bind,
+                disable: companion_disable,
+                cloudflare_aud,
+            };
+            let reserved_listener = configure_headless_companion(&mut config, &overrides)?;
             let handle = DaemonHandle::bootstrap(config).await?;
             let ipc = handle.start_local_ipc_server()?;
             handle.track_background_task(ipc).await;
+            if let Some(comp) = serve_companion_on(handle.clone(), reserved_listener).await? {
+                handle.track_background_task(comp).await;
+                eprintln!(
+                    "Companion / Remote PC server listening on {} (origin: {})",
+                    handle
+                        .config()
+                        .companion
+                        .bind_address
+                        .as_deref()
+                        .unwrap_or("unknown"),
+                    handle
+                        .config()
+                        .companion
+                        .allowed_origin
+                        .as_deref()
+                        .unwrap_or("none"),
+                );
+            }
             handle.start_dispatch_worker().await;
             if let Some(addr) = handle.config().dev_http_addr {
                 let http = serve_dev_http(handle.clone(), addr).await?;
@@ -301,11 +428,256 @@ pub async fn handle_daemon(action: DaemonAction) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn daemon_config_for(data_dir: Option<PathBuf>) -> DaemonConfig {
+    match data_dir {
+        Some(dir) => DaemonConfig::for_data_dir(dir),
+        None => DaemonConfig::default(),
+    }
+}
+
+pub async fn handle_companion(action: CompanionAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        CompanionAction::Status { json, data_dir } => {
+            let config = daemon_config_for(data_dir.clone());
+            match query_daemon_as_local_user_with_config(&config, "companion.status", Map::new())
+                .await
+            {
+                Ok(payload) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        let enabled = payload
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let origin = payload
+                            .get("allowedOrigin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("disabled");
+                        let bind = payload
+                            .get("bindAddress")
+                            .and_then(Value::as_str)
+                            .unwrap_or("none");
+                        let passphrase = payload
+                            .get("passphraseConfigured")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let active = payload
+                            .get("activeDevices")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        println!("Daemon: running");
+                        println!("Companion enabled: {enabled}");
+                        println!("Origin: {origin}");
+                        println!("Bind address: {bind}");
+                        println!("Passphrase configured: {passphrase}");
+                        println!("Active devices: {active}");
+                    }
+                }
+                Err(_) => {
+                    let saved = load_listener_config(&listener_config_path(&config.data_dir))?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "daemonRunning": false,
+                                "savedConfig": saved,
+                            }))?
+                        );
+                    } else {
+                        println!("Daemon: not running");
+                        println!("Saved enabled: {}", saved.enabled);
+                        println!(
+                            "Saved origin: {}",
+                            saved.origin.as_deref().unwrap_or("auto-detect LAN")
+                        );
+                    }
+                }
+            }
+        }
+        CompanionAction::Configure {
+            lan,
+            origin,
+            disable,
+            data_dir,
+        } => {
+            let modes = usize::from(lan.is_some())
+                + usize::from(origin.is_some())
+                + usize::from(disable);
+            if modes != 1 {
+                return Err(Box::new(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "specify exactly one of --lan, --origin, or --disable",
+                )));
+            }
+            let config = daemon_config_for(data_dir);
+            let path = listener_config_path(&config.data_dir);
+            let next = if disable {
+                let prev = load_listener_config(&path).unwrap_or_default();
+                ListenerConfig {
+                    enabled: false,
+                    origin: prev.origin,
+                }
+            } else if let Some(raw_origin) = origin {
+                let normalized = normalize_saved_origin(&raw_origin)?;
+                ListenerConfig {
+                    enabled: true,
+                    origin: Some(normalized),
+                }
+            } else {
+                let raw_lan = lan.unwrap_or_default();
+                let normalized = if raw_lan.trim().is_empty() {
+                    None
+                } else {
+                    Some(normalize_lan_arg(&raw_lan)?)
+                };
+                ListenerConfig {
+                    enabled: true,
+                    origin: normalized,
+                }
+            };
+            save_listener_config(&path, &next)?;
+            println!("Saved Companion listener configuration to {}", path.display());
+            println!("Enabled: {}", next.enabled);
+            println!(
+                "Origin: {}",
+                next.origin.as_deref().unwrap_or("auto-detect LAN")
+            );
+            println!("Restart the daemon for listener changes to take effect.");
+        }
+        CompanionAction::SetPassphrase { data_dir } => {
+            let config = daemon_config_for(data_dir);
+            let passphrase = read_passphrase_from_stdin()?;
+            let mut args = Map::new();
+            args.insert("passphrase".to_owned(), Value::String(passphrase));
+            query_daemon_as_local_user_with_config(&config, "companion.set_passphrase", args)
+                .await?;
+            println!("Companion passphrase configured.");
+        }
+        CompanionAction::Pair {
+            desktop,
+            pocket,
+            ttl,
+            json,
+            data_dir,
+        } => {
+            let config = daemon_config_for(data_dir);
+            let use_desktop = desktop || !pocket;
+            let scopes: Vec<Value> = if use_desktop {
+                vec![Value::String(COMPANION_DESKTOP_SCOPE.to_owned())]
+            } else {
+                vec![
+                    Value::String("companion:read".to_owned()),
+                    Value::String("companion:write".to_owned()),
+                ]
+            };
+            let mut args = Map::new();
+            args.insert("scopes".to_owned(), Value::Array(scopes));
+            args.insert("ttlSecs".to_owned(), Value::Number(ttl.into()));
+            let payload =
+                query_daemon_as_local_user_with_config(&config, "companion.pair", args).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let url = payload
+                    .get("pairingUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
+                let tier = if use_desktop {
+                    "Remote PC (full desktop, local security admin disabled)"
+                } else {
+                    "Pocket Companion (read/write)"
+                };
+                println!("Access tier: {tier}");
+                println!("Pairing URL: {url}");
+                println!("6-digit code: {code}");
+                println!("Expires in: {ttl}s");
+            }
+        }
+        CompanionAction::Devices { json, data_dir } => {
+            let config = daemon_config_for(data_dir);
+            let payload =
+                query_daemon_as_local_user_with_config(&config, "companion.devices", Map::new())
+                    .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if let Some(devices) = payload.get("devices").and_then(Value::as_array) {
+                if devices.is_empty() {
+                    println!("No enrolled Companion devices.");
+                } else {
+                    for dev in devices {
+                        let id = dev.get("deviceId").and_then(Value::as_str).unwrap_or("?");
+                        let label = dev.get("label").and_then(Value::as_str).unwrap_or("?");
+                        let revoked = dev
+                            .get("revokedAt")
+                            .and_then(Value::as_str)
+                            .map(|ts| format!("revoked {ts}"))
+                            .unwrap_or_else(|| "active".to_owned());
+                        let scopes = dev
+                            .get("scopes")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        println!("{id}\t{label}\t[{scopes}]\t{revoked}");
+                    }
+                }
+            }
+        }
+        CompanionAction::Revoke {
+            device_id,
+            data_dir,
+        } => {
+            let config = daemon_config_for(data_dir);
+            let mut args = Map::new();
+            args.insert("deviceId".to_owned(), Value::String(device_id.clone()));
+            query_daemon_as_local_user_with_config(&config, "companion.revoke", args).await?;
+            println!("Revoked device {device_id} and purged its active sessions.");
+        }
+    }
+    Ok(())
+}
+
+fn read_passphrase_from_stdin() -> Result<String, CoreError> {
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    if is_tty {
+        eprint!("Enter Companion passphrase (min 8 chars): ");
+        let _ = io::stderr().flush();
+    }
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| CoreError::Storage(format!("failed reading passphrase from stdin: {e}")))?;
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+    if trimmed.is_empty() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "passphrase must not be empty",
+        ));
+    }
+    Ok(trimmed)
+}
+
 async fn query_daemon_as_local_user(
     command: &str,
     args: Map<String, Value>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let config = DaemonConfig::default();
+    query_daemon_as_local_user_with_config(&config, command, args).await
+}
+
+async fn query_daemon_as_local_user_with_config(
+    config: &DaemonConfig,
+    command: &str,
+    args: Map<String, Value>,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let token_path = config.data_dir.join("run").join("local-user.token");
     let token = std::fs::read_to_string(&token_path).map_err(|_| {
         CoreError::rejected(

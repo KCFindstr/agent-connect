@@ -1,6 +1,6 @@
 /** Paired Companion devices with last seen, scopes, and revocation. */
 import type { DeviceGrant } from "@acr/shared-types";
-import { Smartphone, Unplug } from "lucide-react";
+import { Monitor, Smartphone, Unplug } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";
 
@@ -18,6 +18,8 @@ function DeviceRow({ device }: { device: DeviceGrant }): ReactElement {
   const canRevoke = useGuildStore((state) => state.capabilities.deviceRevocation);
   const [busy, setBusy] = useState(false);
   const revoked = device.revokedAt !== null;
+  const isDesktopGrant = device.scopes.includes("companion:desktop");
+  const DeviceIcon = isDesktopGrant ? Monitor : Smartphone;
 
   const revoke = async (): Promise<void> => {
     setBusy(true);
@@ -27,12 +29,13 @@ function DeviceRow({ device }: { device: DeviceGrant }): ReactElement {
 
   return (
     <li className={cx("flex flex-wrap items-center gap-2 rounded-2xl border-2 bg-parchment-elevated px-3 py-2", revoked ? "border-gold/25 opacity-70" : "border-gold/50")}>
-      <Smartphone size={18} aria-hidden="true" className="flex-none text-ink-soft" />
+      <DeviceIcon size={18} aria-hidden="true" className="flex-none text-ink-soft" />
       <div className="min-w-0 flex-1">
         <p className="flex flex-wrap items-center gap-1.5">
           <span className={cx("pcr-display truncate text-[13.5px] text-ink", revoked && "line-through")}>
             <IsolatedLabel text={device.label} />
           </span>
+          {isDesktopGrant ? <GuildBadge size="sm" tone="lavender" variant="solid">{t("settings.companion.devices.desktopBadge")}</GuildBadge> : null}
           {revoked ? <GuildBadge size="sm" tone="rose" variant="solid">{t("companion.revoked")}</GuildBadge> : null}
         </p>
         <p className="text-[11.5px] text-ink-muted">
@@ -48,14 +51,12 @@ function DeviceRow({ device }: { device: DeviceGrant }): ReactElement {
           ))}
         </ul>
       </div>
-      {revoked ? null : (
+      {revoked || !canRevoke ? null : (
         <GuildButton
           size="xs"
           variant="rose"
           leadingIcon={<Unplug />}
           loading={busy}
-          disabled={!canRevoke}
-          title={canRevoke ? undefined : t("settings.companion.devices.revokePending")}
           onClick={() => void revoke()}
           aria-label={`${t("companion.revoke")}: ${device.label}`}
         >

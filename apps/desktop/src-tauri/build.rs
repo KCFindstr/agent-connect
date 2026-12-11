@@ -113,6 +113,7 @@ fn main() {
             "restart_for_companion",
             "set_companion_passphrase",
             "create_pairing_challenge",
+            "cancel_pairing_challenge",
             "interrupt_turn",
             "list_activity",
             "query_usage",

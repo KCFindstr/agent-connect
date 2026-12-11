@@ -42,6 +42,9 @@ pub async fn authorize_read(
     if matches!(principal, Principal::Desktop) {
         return Ok(());
     }
+    if principal.has_desktop_authority() {
+        return super::devices::verify_remote_desktop_grant_tx(tx, principal).await;
+    }
     if principal.is_remote() && principal.canonical_id() == owner {
         let write = super::devices::verify_remote_grant_and_scope_tx(
             tx,

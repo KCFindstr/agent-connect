@@ -149,7 +149,9 @@ export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (v): v is Com
   Array.isArray(v.seats) && v.seats.every(isCompanionSeat) &&
   Array.isArray(v.pendingApprovals) && v.pendingApprovals.every(isPendingSummary) &&
   (v.remoteApprovalPolicy === undefined || isRemotePolicy(v.remoteApprovalPolicy)) &&
-  (v.requireStepUpForHighRisk === undefined || isBool(v.requireStepUpForHighRisk));
+  (v.requireStepUpForHighRisk === undefined || isBool(v.requireStepUpForHighRisk)) &&
+  (v.desktopAccess === undefined || isBool(v.desktopAccess)) &&
+  (v.fullSnapshot === undefined || (isRecord(v.fullSnapshot) && isCount(v.fullSnapshot.daemonEpoch) && Array.isArray(v.fullSnapshot.projects) && Array.isArray(v.fullSnapshot.seats) && Array.isArray(v.fullSnapshot.runtimes)));
 
 export const isAdmissionAck: Guard<OperationAdmissionAck> = (v): v is OperationAdmissionAck =>
   isRecord(v) && isBool(v.accepted) && isBool(v.deduplicated) && isStr(v.operationId) &&
@@ -200,6 +202,12 @@ export const isCompanionHarnessHealthList: Guard<CompanionHarnessHealth[]> = arr
   (v): v is CompanionHarnessHealth =>
     isRecord(v) && isNeStr(v.harness) && isNeStr(v.displayName) && isNeStr(v.state) && isNeStr(v.auth) &&
     isOptStr(v.accountLabel) && Array.isArray(v.models) && v.displayPath === undefined && v.quota === undefined,
+);
+
+export const isFullHarnessHealthList: Guard<import("@acr/shared-types").HarnessHealth[]> = arrayOf(
+  (v): v is import("@acr/shared-types").HarnessHealth =>
+    isRecord(v) && isNeStr(v.harness) && isNeStr(v.displayName) && isNeStr(v.state) && isNeStr(v.auth) &&
+    isOptStr(v.accountLabel) && Array.isArray(v.models),
 );
 
 const isWhiteboardPost: Guard<WhiteboardPost> = (v): v is WhiteboardPost =>
@@ -280,7 +288,8 @@ export const isGuildSettings: Guard<GuildSettings> = (v): v is GuildSettings =>
   isStr(v.defaultApprovalMode) && isStr(v.defaultCollaborationMode) && isPos(v.activityRetention) &&
   isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy) && isModelDefaults(v.defaultModels) &&
   (v.preferredUserName === undefined || isStr(v.preferredUserName)) &&
-  (v.stayAwakeMinutes === undefined || v.stayAwakeMinutes === null || (isCount(v.stayAwakeMinutes) && v.stayAwakeMinutes <= 1440));
+  (v.stayAwakeMinutes === undefined || v.stayAwakeMinutes === null || (isCount(v.stayAwakeMinutes) && v.stayAwakeMinutes <= 1440)) &&
+  (v.revision === undefined || isCount(v.revision));
 
 export const isDeviceGrantList: Guard<DeviceGrant[]> = arrayOf(
   (v): v is DeviceGrant =>
@@ -363,6 +372,9 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
     case "approval_resolved": return isNeStr(v.approvalId) && isNeStr(v.seatId);
     case "whiteboard_updated": return isNeStr(v.projectId);
     case "ledger_updated": return isStr(v.ledger);
+    case "settings_updated": return isPos(v.daemonEpoch);
+    case "setup_state_updated": return isPos(v.daemonEpoch);
+    case "devices_updated": return isPos(v.daemonEpoch);
     case "activity_logged": return isActivityEntry(v.entry) && (v.daemonEpoch === undefined || isCount(v.daemonEpoch));
     case "chat_upsert": return isPos(v.daemonEpoch) && isNeStr(v.threadKey) && arrayOf(isChatEntry)(v.entries) && v.entries.length > 0;
     case "command_catalog_updated": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isPos(v.catalogRevision);
@@ -399,3 +411,119 @@ export const isCompanionWsFrame: Guard<CompanionWsEvent> = (v): v is CompanionWs
     default: return false;
   }
 };
+
+// ── Remote PC (`companion:desktop`) guards ──────────────────────────────────
+
+export const isHostPathCompletion: Guard<import("@acr/shared-types").HostPathCompletionResponse> = (v): v is import("@acr/shared-types").HostPathCompletionResponse =>
+  isRecord(v) && isStr(v.separator) && isOptStr(v.homeDir) &&
+  Array.isArray(v.entries) && v.entries.every((e) => isRecord(e) && isStr(e.path) && (e.kind === "dir" || e.kind === "file"));
+
+export const isRepositoryInspection: Guard<import("@acr/shared-types").RepositoryInspection> = (v): v is import("@acr/shared-types").RepositoryInspection =>
+  isRecord(v) && isBool(v.isGit) && isStr(v.displayName);
+
+export const isProjectPod: Guard<import("@acr/shared-types").ProjectPod> = (v): v is import("@acr/shared-types").ProjectPod =>
+  isRecord(v) && isNeStr(v.id) && isStr(v.name) && isCount(v.policyRevision);
+
+export const isProjectTrustInspection: Guard<import("@acr/shared-types").ProjectTrustInspection> = (v): v is import("@acr/shared-types").ProjectTrustInspection =>
+  isRecord(v) && isNeStr(v.projectId) && isStr(v.settingsHash) && Array.isArray(v.entries);
+
+export const isProjectWorktreeList: Guard<import("@acr/shared-types").ProjectWorktree[]> = arrayOf(
+  (v): v is import("@acr/shared-types").ProjectWorktree => isRecord(v) && isNeStr(v.worktreeId) && isStr(v.branch),
+);
+
+export const isRemoveWorktreeOutcome: Guard<import("@acr/shared-types").RemoveWorktreeOutcome> = (v): v is import("@acr/shared-types").RemoveWorktreeOutcome =>
+  isRecord(v) && isNeStr(v.worktreeId) && isStr(v.branch) && isBool(v.branchKept);
+
+export const isPruneWorktreesResult: Guard<import("@acr/shared-types").PruneWorktreesResult> = (v): v is import("@acr/shared-types").PruneWorktreesResult =>
+  isRecord(v) && isCount(v.removedCount) && isCount(v.skippedDirtyCount) && Array.isArray(v.errors);
+
+export const isBuildUndoEntry: Guard<import("@acr/shared-types").BuildUndoEntry> = (v): v is import("@acr/shared-types").BuildUndoEntry =>
+  isRecord(v) && isNeStr(v.undoId) && isStr(v.description);
+
+export const isOptBuildUndoEntry: Guard<import("@acr/shared-types").BuildUndoEntry | null> = (v): v is import("@acr/shared-types").BuildUndoEntry | null =>
+  v === null || isBuildUndoEntry(v);
+
+export const isSeatInstance: Guard<import("@acr/shared-types").SeatInstance> = (v): v is import("@acr/shared-types").SeatInstance =>
+  isRecord(v) && isNeStr(v.seatId) && isNeStr(v.projectId) && isStr(v.displayName) && isStr(v.harness);
+
+export const isSeatInstanceList = arrayOf(isSeatInstance);
+
+export const isOptSeatRuntimeSnapshot: Guard<import("@acr/shared-types").SeatRuntimeSnapshot | null> = (v): v is import("@acr/shared-types").SeatRuntimeSnapshot | null =>
+  v === null || (isRecord(v) && isNeStr(v.seatId) && isStr(v.derivedAnimation));
+
+export const isSeatBriefing: Guard<import("@acr/shared-types").SeatBriefing> = (v): v is import("@acr/shared-types").SeatBriefing =>
+  isRecord(v) && isNeStr(v.seatId) && isRecord(v.nextLaunch);
+
+export const isSeatPersonaRecord: Guard<import("@acr/shared-types").SeatPersonaRecord> = (v): v is import("@acr/shared-types").SeatPersonaRecord =>
+  isRecord(v) && isCount(v.revision) && (v.persona === null || isRecord(v.persona));
+
+export const isSeatPreset: Guard<import("@acr/shared-types").SeatPreset> = (v): v is import("@acr/shared-types").SeatPreset =>
+  isRecord(v) && isNeStr(v.id) && isStr(v.name) && isRecord(v.settings);
+
+export const isSeatPresetList = arrayOf(isSeatPreset);
+
+export const isProjectFiles: Guard<import("@acr/shared-types").SearchProjectFilesResult> = (v): v is import("@acr/shared-types").SearchProjectFilesResult =>
+  isRecord(v) && Array.isArray(v.items) && isBool(v.truncated);
+
+export const isCompletionCandidateList: Guard<import("@acr/shared-types").CompletionCandidate[]> = arrayOf(
+  (v): v is import("@acr/shared-types").CompletionCandidate => isRecord(v) && isStr(v.value) && isStr(v.label),
+);
+
+export const isRewindPointList: Guard<import("@acr/shared-types").RewindPoint[]> = arrayOf(
+  (v): v is import("@acr/shared-types").RewindPoint => isRecord(v) && isNeStr(v.turnId),
+);
+
+export const isRewindResult: Guard<import("@acr/shared-types").RewindResult> = (v): v is import("@acr/shared-types").RewindResult =>
+  isRecord(v) && isStr(v.outcome) && Array.isArray(v.skipped);
+
+export const isTurnChangeSetList: Guard<import("@acr/shared-types").TurnChangeSet[]> = arrayOf(
+  (v): v is import("@acr/shared-types").TurnChangeSet => isRecord(v) && isNeStr(v.turnId) && Array.isArray(v.files),
+);
+
+export const isFileDiff: Guard<import("@acr/shared-types").FileDiff> = (v): v is import("@acr/shared-types").FileDiff =>
+  isRecord(v) && isStr(v.diff) && isBool(v.truncated) && isBool(v.pruned);
+
+export const isWorkingTreeChanges: Guard<import("@acr/shared-types").WorkingTreeChanges> = (v): v is import("@acr/shared-types").WorkingTreeChanges =>
+  isRecord(v) && isBool(v.git) && Array.isArray(v.files) && isBool(v.truncated);
+
+export const isGitBranchList: Guard<import("@acr/shared-types").GitBranchInfo[]> = arrayOf(
+  (v): v is import("@acr/shared-types").GitBranchInfo => isRecord(v) && isStr(v.name) && isBool(v.isCurrent),
+);
+
+export const isGitActionResult: Guard<import("@acr/shared-types").GitActionResult> = (v): v is import("@acr/shared-types").GitActionResult =>
+  isRecord(v) && isBool(v.ok) && isStr(v.message);
+
+export const isPlainString: Guard<string> = isStr;
+export const isOptPlainString: Guard<string | null> = (v): v is string | null => v === null || isStr(v);
+export const isOptHarnessSignInCommand: Guard<import("@acr/shared-types").HarnessSignInCommand | null> = (
+  v,
+): v is import("@acr/shared-types").HarnessSignInCommand | null =>
+  v === null || v === "codex login" || v === "claude auth login" || v === "agy acp --login";
+
+export const isTurnRow: Guard<import("@acr/shared-types").TurnRow> = (v): v is import("@acr/shared-types").TurnRow =>
+  isRecord(v) && isNeStr(v.opId) && isNeStr(v.seatId) && isStr(v.state);
+
+export const isTurnPage = pageOf(isTurnRow);
+
+export const isTurnStats: Guard<import("@acr/shared-types").TurnStats> = (v): v is import("@acr/shared-types").TurnStats =>
+  isRecord(v) && isRecord(v.countsByState) && isRecord(v.toolTotals);
+
+export const isTurnTranscript: Guard<import("@acr/shared-types").TurnTranscript> = (v): v is import("@acr/shared-types").TurnTranscript =>
+  isRecord(v) && Array.isArray(v.items) && isStr(v.source) && isBool(v.truncated);
+
+export const isApprovalHistoryWireRow: Guard<import("@acr/shared-types").ApprovalHistoryWireRow> = (v): v is import("@acr/shared-types").ApprovalHistoryWireRow =>
+  isRecord(v) && isNeStr(v.approvalId) && isNeStr(v.seatId) && isStr(v.title);
+
+export const isApprovalHistoryPage = pageOf(isApprovalHistoryWireRow);
+
+export const isProviderUsage: Guard<import("@acr/shared-types").ProviderUsage> = (v): v is import("@acr/shared-types").ProviderUsage =>
+  isRecord(v) && isStr(v.harness) && isStr(v.readAt);
+
+export const isAppDiagnostics: Guard<import("@acr/shared-types").AppDiagnostics> = (v): v is import("@acr/shared-types").AppDiagnostics =>
+  isRecord(v) && isStr(v.appVersion) && isStr(v.daemonVersion);
+
+export const isHarnessSignInResult: Guard<import("@acr/shared-types").HarnessSignInResult> = (v): v is import("@acr/shared-types").HarnessSignInResult =>
+  isRecord(v) && isNeStr(v.harness) && isStr(v.status) && Array.isArray(v.health);
+
+export const isSetupState: Guard<import("@acr/shared-types").SetupState> = (v): v is import("@acr/shared-types").SetupState =>
+  isRecord(v) && (v.completedAt === null || isStr(v.completedAt)) && (v.lastStep === null || isStr(v.lastStep));

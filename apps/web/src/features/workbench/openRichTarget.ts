@@ -87,7 +87,8 @@ export async function openRichTarget(
 
     case "file": {
       const absolute = normalizeAbsoluteLocalPath(target.relPath);
-      if (absolute && useGuildStore.getState().transportMode !== "tauri") return false;
+      const { transportMode, capabilities } = useGuildStore.getState();
+      if (absolute && transportMode !== "tauri" && !(transportMode === "companion" && capabilities.workspaceFileRead)) return false;
       const safePath = absolute ?? normalizeSafeRelativePath(target.relPath, { allowSpaces: true });
       if (!safePath) return false;
       const context = resolveWorkbenchContext();

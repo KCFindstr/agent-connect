@@ -217,6 +217,18 @@ export interface TransportCapabilities {
   diagnostics: boolean;
   approvalModeOutcome: boolean;
   /**
+   * Full dev-workflow authority (local Tauri Desktop or a remote PC paired with `companion:desktop`).
+   * Bypasses mobile `RemoteApprovalPolicy` caps and allows raising approval modes; Companion security
+   * administration remains strictly gated by `companionAdmin` / `deviceRevocation` (local host only).
+   */
+  desktopAuthority: boolean;
+  /** Writing non-security Guild settings (locale, stay-awake, autonomy defaults, etc.). */
+  settingsEdit: boolean;
+  /** Starting/cancelling/completing interactive CLI sign-in flows. */
+  harnessSignIn: boolean;
+  /** Setting or resetting a CLI executable override via host path completion (without native file dialog). */
+  harnessExecutablePath: boolean;
+  /**
    * `full`: the snapshot carries all five runtime axes. `summary`: the transport only sends a scoped
    * summary, so transport / binding / operation are unknown and must render as such.
    */
@@ -385,6 +397,9 @@ export type DaemonClientEvent =
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
   | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
   | { kind: "ledgers"; ledgers: FourLedgersSnapshot; dispatchGen?: number }
+  | { kind: "settings"; settings: GuildSettings }
+  | { kind: "setup_state"; setupState: SetupState }
+  | { kind: "devices"; devices: DeviceGrant[] }
   | { kind: "activity"; seatId: SeatId; hint: SeatActivityHint | null }
   | { kind: "activity_logged"; entry: ActivityWireEntry; silent?: boolean; daemonEpoch?: number }
   | { kind: "agent_exchange"; fromSeatId: SeatId; toSeatId: SeatId }
@@ -467,6 +482,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   cancelHarnessSignIn?(harness: HarnessKind): Promise<void>;
   submitHarnessSignInInput?(harness: HarnessKind, input: string): Promise<void>;
   changeHarnessExecutable?(harness: HarnessKind, autoDetect: boolean): Promise<HarnessHealth[] | null>;
+  setHarnessExecutablePath?(harness: HarnessKind, path: string | null): Promise<HarnessHealth[]>;
   inspectRepository(path: string): Promise<RepositoryInspection>;
   listProjectWorktrees(projectId: ProjectId): Promise<ProjectWorktree[]>;
   removeWorktree(request: Omit<RemoveWorktreeRequest, "expectedDaemonEpoch">): Promise<RemoveWorktreeOutcome>;
@@ -497,6 +513,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   setProjectTrust(projectId: ProjectId, expectedHash: string | null, trusted: boolean): Promise<ProjectPod>;
   /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
   completeLocalPath?(prefix: string): Promise<string[]>;
+  completeHostPath?(prefix: string, mode?: "directories" | "files"): Promise<import("@acr/shared-types").HostPathCompletionResponse>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
   getWhiteboardPostsPage(
     projectId: ProjectId,
@@ -558,13 +575,15 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getWindowFullscreen(): Promise<boolean>;
   setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   getSettings(): Promise<GuildSettings>;
-  updateSettings(settings: GuildSettings): Promise<void>;
+  updateSettings(settings: GuildSettings): Promise<GuildSettings>;
   listDevices(): Promise<DeviceGrant[]>;
   revokeDevice(deviceId: DeviceId): Promise<void>;
   /** Desktop-only: hand the passphrase to the daemon (Argon2id there); plaintext never persists here. */
   setCompanionPassphrase(passphrase: string): Promise<SetCompanionPassphraseResponse>;
   /** Desktop-only: a daemon-issued, daemon-stored pairing challenge (QR URL + 6-digit code). */
   createPairingChallenge(payload: CreatePairingChallengePayload): Promise<CreatePairingChallengeResponse>;
+  /** Desktop-only: cancels an outstanding pairing challenge server-side so its 6-digit code is invalidated. */
+  cancelPairingChallenge?(challengeId: string): Promise<boolean>;
   /** Seeded chat history (demo); real transports stream chat once the event bus lands. */
   getChatThreads(): Promise<ChatThreads>;
   getChatHistoryPage(query?: { threadKey?: string; beforeSeq?: number; limit?: number }): Promise<{ threads: ChatThreads; cursors: Record<string, number | null> }>;

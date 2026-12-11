@@ -39,6 +39,7 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
   const { t } = useI18n();
   const workbench = useUiStore((state) => state.workbench);
   const pathActions = useGuildStore((state) => state.capabilities.workspacePathActions);
+  const canCopyPath = useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
   const boards = useGuildStore((state) => state.whiteboardsByProject);
   const menuRef = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
@@ -104,7 +105,7 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
   const rightGroup = workbench.groups[groupIndex + 1];
 
   const pathTarget = ((): WorkspacePathTarget | null => {
-    if (!pathActions || tab.projectId === undefined) return null;
+    if (!canCopyPath || tab.projectId === undefined) return null;
     if (tab.kind === "file" && tab.relPath !== undefined) return { projectId: tab.projectId, relPath: tab.relPath, seatId: tab.seatId };
     if (tab.kind !== "artifact" || tab.artifactId === undefined) return null;
     const artifact = boards[tab.projectId]?.artifacts.find((candidate) => candidate.artifactId === tab.artifactId);
@@ -113,17 +114,21 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
     if (!relPath) return null;
     return { projectId: artifact.projectId, relPath, seatId: artifact.pinnedBySeatId ?? undefined };
   })();
-  const pathEntries: (MenuEntry | "separator")[] = pathTarget
-    ? [
-        ...workspacePathActions(pathTarget.relPath).map(({ id, icon, menuLabelKey }) => ({
-          key: id,
-          labelKey: menuLabelKey,
-          icon,
-          run: () => void runWorkspacePathAction(id, pathTarget),
-        })),
-        "separator" as const,
-      ]
+  const visiblePathActions = pathTarget
+    ? workspacePathActions(pathTarget.relPath).filter(({ id }) => pathActions || id === "copyFullPath")
     : [];
+  const pathEntries: (MenuEntry | "separator")[] =
+    pathTarget && visiblePathActions.length > 0
+      ? [
+          ...visiblePathActions.map(({ id, icon, menuLabelKey }) => ({
+            key: id,
+            labelKey: menuLabelKey,
+            icon,
+            run: () => void runWorkspacePathAction(id, pathTarget),
+          })),
+          "separator" as const,
+        ]
+      : [];
 
   const entries: (MenuEntry | "separator")[] = [
     ...pathEntries,

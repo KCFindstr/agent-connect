@@ -18,10 +18,12 @@ export function RemoteCompanionTab(): ReactElement {
     <div className="flex flex-col gap-3">
       <CompanionAdminNote mode={mode} />
       <TransportModeCard />
-      <div className="grid items-start gap-3 lg:grid-cols-2">
-        <PassphraseCard />
-        <PairingCard />
-      </div>
+      {mode !== "unavailable" ? (
+        <div className="grid items-start gap-3 lg:grid-cols-2">
+          <PassphraseCard />
+          <PairingCard />
+        </div>
+      ) : null}
       <ApprovalPolicyCard />
       <DevicesCard />
     </div>

@@ -195,7 +195,7 @@ fn parse_canonical_https_origin(allowed_origin: &str) -> CoreResult<(String, Str
 
 fn companion_spa_csp(connect_src: &str) -> String {
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src {connect_src}; frame-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src {connect_src}; frame-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -449,11 +449,11 @@ pub trait CompanionAuthService: Send + Sync {
 }
 
 /// Enforces action + resource-level (`project:<id>`, `seat:<id>`) device scopes (P0-07).
-fn require_scope(principal: &Principal, required: &str) -> CoreResult<()> {
+pub(crate) fn require_scope(principal: &Principal, required: &str) -> CoreResult<()> {
     match principal {
         Principal::Desktop => Ok(()),
         Principal::RemoteDevice { scopes, .. } => {
-            if scopes.iter().any(|s| s == required || s == "companion:*") {
+            if acr_core::policy::scopes_permit_action(scopes, required) {
                 Ok(())
             } else {
                 Err(CoreError::rejected(
@@ -545,18 +545,31 @@ fn require_unrestricted_campus_scope(principal: &Principal) -> CoreResult<()> {
 
 /// Returns whether a `DaemonEvent` is permitted for a scoped Companion WebSocket client using
 /// live SQLite seat-to-project resolution (no stale upgrade-time cache, P0-07).
+#[cfg(test)]
 async fn event_permitted_for_scope_live(
     store: &acr_core::sqlite::SqliteStore,
     event: &DaemonEvent,
     proj_allow: Option<&[String]>,
     seat_allow: Option<&[String]>,
 ) -> bool {
-    if matches!(
-        event,
-        DaemonEvent::HarnessHealthUpdated { .. }
-            | DaemonEvent::HarnessSignInUpdated { .. }
-            | DaemonEvent::HarnessLaunchRejected { .. }
-    ) {
+    event_permitted_for_scope_live_with_access(store, event, proj_allow, seat_allow, false).await
+}
+
+async fn event_permitted_for_scope_live_with_access(
+    store: &acr_core::sqlite::SqliteStore,
+    event: &DaemonEvent,
+    proj_allow: Option<&[String]>,
+    seat_allow: Option<&[String]>,
+    desktop_access: bool,
+) -> bool {
+    if !desktop_access
+        && matches!(
+            event,
+            DaemonEvent::HarnessHealthUpdated { .. }
+                | DaemonEvent::HarnessSignInUpdated { .. }
+                | DaemonEvent::HarnessLaunchRejected { .. }
+        )
+    {
         return false;
     }
     if let DaemonEvent::ChatUpsert { entries, .. } = event {
@@ -682,7 +695,10 @@ async fn event_permitted_for_scope_live(
         DaemonEvent::ChatUpsert { .. }
         | DaemonEvent::CampusUpdated { .. }
         | DaemonEvent::LedgerUpdated { .. }
+        | DaemonEvent::SettingsUpdated { .. }
         | DaemonEvent::DaemonDraining => true,
+        DaemonEvent::SetupStateUpdated { .. } => desktop_access,
+        DaemonEvent::DevicesUpdated { .. } => false,
         DaemonEvent::CommandCatalogUpdated { seat_id, .. } => {
             seat_allow.is_none_or(|allowed| allowed.contains(seat_id))
                 && match proj_allow {
@@ -734,10 +750,10 @@ const MAX_COMPANION_WS_CONNECTIONS: usize = 32;
 const MAX_WS_PINGS_PER_WINDOW: u32 = 30;
 
 #[derive(Clone)]
-struct CompanionState {
-    daemon: DaemonHandle,
-    auth: Arc<dyn CompanionAuthService>,
-    allowed_origin: String,
+pub(crate) struct CompanionState {
+    pub(crate) daemon: DaemonHandle,
+    pub(crate) auth: Arc<dyn CompanionAuthService>,
+    pub(crate) allowed_origin: String,
     lan_authority: Option<String>,
     spa_csp: HeaderValue,
     ws_registry: Arc<DeviceWsRegistry>,
@@ -1029,9 +1045,17 @@ async fn companion_security_headers_middleware(
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     if attach_document_headers {
-        headers.insert(CONTENT_SECURITY_POLICY, state.spa_csp.clone());
-        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        // Preserve route-specific stricter document policies (e.g. sandboxed `/api/v1/artifact-frame`
+        // responses that set `sandbox allow-scripts` + `X-Frame-Options: SAMEORIGIN`).
+        headers
+            .entry(CONTENT_SECURITY_POLICY)
+            .or_insert_with(|| state.spa_csp.clone());
+        headers
+            .entry(X_FRAME_OPTIONS)
+            .or_insert_with(|| HeaderValue::from_static("DENY"));
+        headers
+            .entry(CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("private, no-cache"));
     }
     response
 }
@@ -1855,6 +1879,7 @@ pub fn build_companion_router(
         .route("/api/v1/harnesses", get(get_harness_health_handler))
         .route("/api/v1/devices", get(list_devices_handler))
         .route("/api/v1/ws", get(ws_readonly_handler))
+        .merge(crate::companion_desktop::desktop_routes())
         // Reserve `/api` and unmatched `/api/*` paths to return JSON 404 rather than falling
         // through to the SPA HTML fallback (which would bypass API 404 semantics and `304` CSP).
         .route("/api", any(api_not_found_handler))
@@ -2255,7 +2280,7 @@ pub async fn serve_dev_http(
     }))
 }
 
-fn map_error_response(err: CoreError) -> (StatusCode, Json<CoreRejection>) {
+pub(crate) fn map_error_response(err: CoreError) -> (StatusCode, Json<CoreRejection>) {
     let wire = err.to_wire_rejection();
     let status = match wire.code {
         RejectionCode::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -2322,6 +2347,7 @@ async fn enroll_device_handler(
         )
         .await
         .map_err(map_error_response)?;
+    state.daemon.notify_devices_updated();
 
     let mut resp_headers = HeaderMap::new();
     let cookie_val = DefaultCompanionAuthService::format_set_cookie_header(
@@ -2370,7 +2396,8 @@ async fn resume_companion_session(
     let session = state
         .daemon
         .companion_auth()
-        .extract_valid_session(&headers)
+        .extract_valid_session_async(&headers)
+        .await
         .map_err(map_error_response)?;
     let mut response = HeaderMap::new();
     response.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2484,7 +2511,7 @@ fn activity_page_query(
     })
 }
 
-fn history_headers(daemon_epoch: acr_core::ids::DaemonEpoch) -> HeaderMap {
+pub(crate) fn history_headers(daemon_epoch: acr_core::ids::DaemonEpoch) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(epoch) = HeaderValue::from_str(&daemon_epoch.to_string()) {
@@ -2906,7 +2933,7 @@ async fn serve_chat_history(
         .get_chat_history(principal, request)
         .await
         .map_err(map_error_response)?;
-    if principal.is_remote() {
+    if !principal.has_desktop_authority() {
         for entry in page
             .threads
             .iter_mut()
@@ -3087,8 +3114,10 @@ async fn list_commands_handler(
         .list_commands(&seat_id)
         .await
         .map_err(map_error_response)?;
-    // Strip host filesystem canonicalCwd from remote catalog views (P0-07).
-    catalog.scope = None;
+    // Strip host filesystem canonicalCwd from standard remote catalog views (P0-07).
+    if !principal.has_desktop_authority() {
+        catalog.scope = None;
+    }
     Ok(Json(catalog))
 }
 
@@ -3566,6 +3595,11 @@ async fn post_whiteboard_handler(
         .await
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
     require_project_scope_live(&state.daemon, &principal, &project_id)
         .await
         .map_err(map_error_response)?;
@@ -3605,6 +3639,11 @@ async fn create_task_handler(
         .await
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
     require_project_scope_live(&state.daemon, &principal, &project_id)
         .await
         .map_err(map_error_response)?;
@@ -3642,6 +3681,11 @@ async fn send_tasks_handler(
         .await
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
     require_project_scope_live(&state.daemon, &principal, &project_id)
         .await
         .map_err(map_error_response)?;
@@ -3803,6 +3847,17 @@ async fn get_harness_health_handler(
         .await
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    if principal.has_desktop_authority() {
+        return state
+            .daemon
+            .read_harness_health(false)
+            .await
+            .into_iter()
+            .map(|item| serde_json::to_value(item).map_err(CoreError::Serialization))
+            .collect::<CoreResult<Vec<_>>>()
+            .map(Json)
+            .map_err(map_error_response);
+    }
     let (projects, seats) = crate::state::extract_resource_scopes(&principal);
     if projects.is_none() && seats.is_none() {
         return public_harness_health(&state.daemon).await;
@@ -3948,7 +4003,8 @@ async fn ws_readonly_handler(
     let session_expires_at = state
         .daemon
         .companion_auth()
-        .verify_ws_session_deadline(&headers)
+        .verify_ws_session_deadline_async(&headers)
+        .await
         .map_err(map_error_response)?;
 
     // Subscribe to revocation BEFORE re-checking live device_grants to prevent race (B4).
@@ -3970,6 +4026,7 @@ async fn ws_readonly_handler(
         )));
     }
     let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(&principal);
+    let desktop_access = principal.has_desktop_authority();
     let action_run_owner = seat_allow.as_ref().map(|_| principal.canonical_id());
     let store = state.daemon.store().clone();
     let shutdown_rx = state.daemon.subscribe_shutdown();
@@ -3992,6 +4049,7 @@ async fn ws_readonly_handler(
                 Some(session_expires_at),
                 Some(ws_permit),
                 action_run_owner,
+                desktop_access,
             )
         }))
 }
@@ -4009,6 +4067,7 @@ async fn handle_readonly_ws(
     session_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     _ws_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     action_run_owner: Option<String>,
+    desktop_access: bool,
 ) {
     let expiry_sleep = async move {
         match session_expires_at {
@@ -4090,17 +4149,18 @@ async fn handle_readonly_ws(
                                 continue;
                             }
                         }
-                        if !event_permitted_for_scope_live(
+                        if !event_permitted_for_scope_live_with_access(
                             &store,
                             &event,
                             proj_allow.as_deref(),
                             seat_allow.as_deref(),
+                            desktop_access,
                         )
                         .await
                         {
                             continue;
                         }
-                        if revoke_rx.is_some() {
+                        if revoke_rx.is_some() && !desktop_access {
                             if let DaemonEvent::ChatUpsert { entries, .. } = &mut event {
                                 for entry in entries { redact_companion_chat(entry); }
                             }
@@ -4520,6 +4580,7 @@ async fn dev_ws_handler(
                 None,
                 None,
                 None,
+                true,
             )
         }))
 }
@@ -4809,7 +4870,7 @@ async fn serve_chat_history_around(
         .chat_history_around(principal, epoch, &parse_history_query(query)?)
         .await
         .map_err(map_error_response)?;
-    if principal.is_remote() {
+    if !principal.has_desktop_authority() {
         result.entries.iter_mut().for_each(redact_companion_chat);
     }
     Ok((history_headers(epoch), Json(result)))
@@ -4844,7 +4905,7 @@ async fn add_attachment_handler(
     State(state): State<CompanionState>,
     request: Request,
 ) -> HistoryHttp<acr_core::policy::PromptAttachment> {
-    use acr_core::attachments::{too_large, unreadable, REMOTE_FILE_LIMIT};
+    use acr_core::attachments::{too_large, unreadable, FILE_LIMIT, REMOTE_FILE_LIMIT};
     let headers = request.headers();
     let principal = state
         .auth
@@ -4900,9 +4961,14 @@ async fn add_attachment_handler(
         .ok_or_else(|| map_error_response(unreadable()))?;
     let name =
         crate::prompt_attachments::decode_attachment_name(name).map_err(map_error_response)?;
+    let upload_cap = if principal.has_desktop_authority() {
+        FILE_LIMIT
+    } else {
+        REMOTE_FILE_LIMIT
+    };
     let bytes = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        axum::body::to_bytes(request.into_body(), REMOTE_FILE_LIMIT),
+        axum::body::to_bytes(request.into_body(), upload_cap),
     )
     .await
     .map_err(|_| map_error_response(unreadable()))?

@@ -41,7 +41,7 @@ function SeatRow({ seat, children }: { seat: SeatInstance; children: ReactNode }
 export function AgentsStep({ pod }: AgentStepProps): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
-  const canAdd = useGuildStore((state) => state.capabilities.seatLifecycle && state.transportMode !== "companion");
+  const canAdd = useGuildStore((state) => state.capabilities.seatLifecycle);
   const health = useHarnessHealth((state) => state.health);
   const [adding, setAdding] = useState(false);
   const seats = podSeats(snapshot, pod.id);

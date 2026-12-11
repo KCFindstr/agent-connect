@@ -17,7 +17,7 @@ This guide covers every desktop workflow in **Agent Connect! Re: Code**, from fi
 7. [Build Mode & Room Customization](#7-build-mode--room-customization)
 8. [Appearance, Window Controls, Audio & Notifications](#8-appearance-window-controls-audio--notifications)
 9. [Automatic Updates & Version Info](#9-automatic-updates--version-info)
-10. [Remote Companion (Mobile Access)](#10-remote-companion-mobile-access)
+10. [Remote Companion & Remote PC Access](#10-remote-companion--remote-pc-access)
 11. [Keyboard Shortcuts](#11-keyboard-shortcuts)
 12. [Data, Backups & Troubleshooting](#12-data-backups--troubleshooting)
 
@@ -264,25 +264,51 @@ Open **Settings -> Appearance & Audio** (`Ctrl/Cmd+,`) to customize the desktop 
 
 ---
 
-## 10. Remote Companion (Mobile Access)
+## 10. Remote Companion & Remote PC Access
 
-Remote Companion is **disabled by default** so your Guildhouse is only reachable from your desktop unless you explicitly turn it on.
+Remote access is **disabled by default** so your Guildhouse is only reachable from your host machine unless you explicitly turn it on. You can pair two access tiers:
 
-### Setting Up Remote Companion
+- **Pocket Companion (mobile):** Read/write access for phones and tablets. Hides host disk paths, persona text, and raw tool outputs, and respects the host's Remote Approval Policy.
+- **Remote PC (full desktop in browser):** Full local-app parity from another computer's browser (projects, host path autocomplete, files, diffs, Git actions, artifacts, CLI sign-in, settings, and Build Mode). Remote PC grants host-level control (it can run host programs via CLI executable paths or project actions, auto-approve agents, and read any folder by creating a project there). Only Companion device/passphrase/listener administration stays local-host-only.
 
-1. Connect your phone and computer to the same trusted Wi-Fi or local network. Direct HTTP is unencrypted.
-2. In **Settings → Remote Companion**, choose **Enable Companion**, then choose **Restart now**. The desktop detects its private IPv4 address, selects an available port, and shows the address your phone can open. If your firewall prompts, allow access on your private network.
-3. Set a passphrase, then choose **Pair a device**. Scan the QR code and enter the six-digit code and passphrase on your phone.
-4. Choose which approvals the phone may answer. The default allows low- and medium-risk approvals. **Read & stop only** keeps approvals on the desktop.
+### Setting Up from the Desktop App
 
-Use **Custom address** if you need to specify a different private IPv4 interface or use your own HTTPS proxy or tunnel. Enter the proxy’s HTTPS address and forward HTTP and WebSocket traffic to `http://127.0.0.1:41732` on the computer running Agent Connect.
+1. Connect your client and host computer to the same trusted Wi-Fi/LAN, Tailscale/WireGuard network, or HTTPS reverse proxy. Direct LAN HTTP is unencrypted.
+2. In **Settings -> Remote Companion**, choose **Enable Companion**, then choose **Restart now**. The desktop detects its private IPv4 address, selects an available port, and displays the address to open. If your firewall prompts, allow access on your private network.
+3. Set a passphrase, choose **Pocket Companion** or **Remote PC** under **Pair a device**, and generate a short-lived 6-digit pairing code and link/QR code.
+4. Open the pairing link on your phone or remote PC browser, enter the 6-digit code and passphrase, and unlock. Paired sessions persist across browser refreshes and host daemon restarts until you sign out or revoke the device.
+
+Use **Custom address** if you need to specify a different private IPv4 interface or use your own HTTPS proxy or Cloudflare Access tunnel. Enter the proxy's HTTPS address and forward HTTP and WebSocket traffic to `http://127.0.0.1:41732` on the host machine.
+
+### Headless Server Mode (`acr-daemon` + `acr companion`)
+
+You can run Agent Connect on a headless Linux, macOS, or Windows server without the Tauri desktop shell:
+
+```bash
+# 1. Start the headless daemon serving the built web UI over LAN or behind an HTTPS proxy
+acr-daemon --companion-lan --web-dist /path/to/apps/web/dist
+# Or behind a Tailscale / Caddy / Nginx / Cloudflare Access HTTPS proxy:
+acr-daemon --companion-origin https://devbox.example.ts.net --web-dist /path/to/apps/web/dist
+
+# 2. Set the Companion passphrase over authenticated local IPC (reads from TTY or stdin)
+acr companion set-passphrase
+
+# 3. Generate a 6-digit Remote PC pairing code and URL (use --pocket for mobile)
+acr companion pair --desktop --ttl 300
+
+# 4. Inspect status or manage enrolled devices locally
+acr companion status
+acr companion devices
+acr companion revoke <device-id>
+```
+
+On headless servers without an OS keychain daemon (such as Linux servers without D-Bus Secret Service), `acr-daemon` automatically falls back to an owner-only (`0600`) `<data_dir>/vault.json` (or pass `--vault-file`).
 
 ### Security Protections
 
-- Paired phones never receive local host filesystem paths, persona text, or raw tool outputs.
-- Remote devices cannot raise a seat or project's approval mode (only downgrade or stop).
-- A paired browser resumes its current session on refresh. Signing out ends the pairing and requires a new code.
-- Revoke any paired device immediately from **Settings -> Remote Companion -> Paired devices**; active WebSocket connections close instantaneously.
+- **Pocket Companion** devices never receive local host filesystem paths, persona text, or raw tool outputs, and cannot raise a seat or project's approval mode.
+- **Remote PC** devices require explicit `companion:desktop` pairing authorization and effectively hold host-level control (running host programs via CLI paths or project actions, auto-approving agents, and reading any folder via projects). Only Companion device, passphrase, remote approval policy, and listener administration remains local-host-only. When using direct LAN `http://`, traffic is unencrypted, so pair Remote PC only on trusted networks or behind HTTPS (Tailscale/reverse proxy/Cloudflare Access).
+- Revoke any paired device immediately from **Settings -> Remote Companion -> Paired devices** or `acr companion revoke <device-id>`; active WebSocket connections and persisted sessions terminate immediately.
 
 ---
 

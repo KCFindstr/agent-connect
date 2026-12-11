@@ -55,5 +55,9 @@ export const NO_TRANSPORT_CAPABILITIES: Readonly<TransportCapabilities> = Object
   seatBriefing: false,
   diagnostics: false,
   approvalModeOutcome: false,
+  desktopAuthority: false,
+  settingsEdit: false,
+  harnessSignIn: false,
+  harnessExecutablePath: false,
   runtimeDetail: "summary",
 });

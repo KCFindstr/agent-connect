@@ -167,6 +167,15 @@ pub enum DaemonEvent {
     LedgerUpdated {
         ledger: String,
     },
+    SettingsUpdated {
+        daemon_epoch: DaemonEpoch,
+    },
+    SetupStateUpdated {
+        daemon_epoch: DaemonEpoch,
+    },
+    DevicesUpdated {
+        daemon_epoch: DaemonEpoch,
+    },
     DaemonDraining,
 }
 

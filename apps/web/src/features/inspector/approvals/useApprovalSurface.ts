@@ -21,9 +21,10 @@ export interface ApprovalSurfacePolicy {
 
 export function useApprovalSurface(surface: ApprovalSurface): ApprovalSurfacePolicy {
   const transportMode = useGuildStore((state) => state.transportMode);
+  const desktopAuthority = useGuildStore((state) => state.capabilities.desktopAuthority);
   const policy = useRemoteApprovalPolicy();
   const confirmedStepUp = useGuildStore(selectConfirmedRequireStepUp);
-  const remote = transportMode === "companion" || (surface === "pocket" && transportMode === "demo");
-  const requireStepUpForHighRisk = transportMode === "companion" ? confirmedStepUp : false;
+  const remote = !desktopAuthority || (surface === "pocket" && transportMode === "demo");
+  const requireStepUpForHighRisk = !desktopAuthority ? confirmedStepUp : false;
   return { policy, requireStepUpForHighRisk, remote, remotePolicy: remote ? policy : null };
 }

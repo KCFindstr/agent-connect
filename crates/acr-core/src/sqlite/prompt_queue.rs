@@ -380,10 +380,7 @@ impl SqliteStore {
             "companion:write"
         };
         if let Principal::RemoteDevice { scopes, .. } = principal {
-            let action = if scopes
-                .iter()
-                .any(|s| s == "companion:write" || s == "companion:*")
-            {
+            let action = if crate::policy::scopes_permit_action(scopes, "companion:write") {
                 "companion:write"
             } else {
                 action

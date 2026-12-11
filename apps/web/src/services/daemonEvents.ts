@@ -15,6 +15,9 @@ export interface DaemonEventSinks {
   refreshSnapshot: () => void;
   refreshWhiteboard: (projectId: ProjectId) => void;
   refreshLedgers: () => void;
+  refreshSettings?: () => void;
+  refreshSetupState?: () => void;
+  refreshDevices?: () => void;
 }
 
 export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmitter, sinks: DaemonEventSinks): void {
@@ -75,6 +78,15 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
     case "ledger_updated":
       sinks.refreshLedgers();
       return;
+    case "settings_updated":
+      sinks.refreshSettings?.();
+      return;
+    case "setup_state_updated":
+      sinks.refreshSetupState?.();
+      return;
+    case "devices_updated":
+      sinks.refreshDevices?.();
+      return;
     case "activity_logged": {
       const daemonEpoch = event.daemonEpoch;
       emitter.emit(
@@ -105,6 +117,9 @@ export function fencedEventEpoch(event: DaemonEvent): number | null {
     case "harness_health_updated":
     case "harness_sign_in_updated":
     case "harness_launch_rejected":
+    case "settings_updated":
+    case "setup_state_updated":
+    case "devices_updated":
     case "seat_speech_bubble":
     case "seat_emote":
     case "seat_move_requested":

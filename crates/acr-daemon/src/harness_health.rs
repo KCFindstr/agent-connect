@@ -298,7 +298,11 @@ impl DaemonHandle {
         epoch: DaemonEpoch,
     ) -> CoreResult<SetupState> {
         self.require_desktop(principal, Some(epoch))?;
-        self.store().patch_setup_state(patch).await
+        let state = self.store().patch_setup_state(patch).await?;
+        let _ = self.events_tx.send(DaemonEvent::SetupStateUpdated {
+            daemon_epoch: self.daemon_epoch(),
+        });
+        Ok(state)
     }
 
     pub async fn cancel_harness_sign_in(
@@ -381,6 +385,12 @@ impl DaemonHandle {
                 "this CLI does not support interactive sign-in",
             ));
         };
+        let auto_open_url = if principal.is_remote() {
+            false
+        } else {
+            spec.auto_open_url
+        };
+        let suppress_host_browser = principal.is_remote();
 
         // Register the sticky cancellation + stdin handle BEFORE executable discovery so an early
         // Cancel arriving while resolving the binary is never missed.
@@ -410,7 +420,7 @@ impl DaemonHandle {
             harness,
             phase: HarnessSignInPhase::Starting,
             auth_url: None,
-            auto_open_url: spec.auto_open_url,
+            auto_open_url,
             accepts_code_input: spec.accepts_code_input,
             needs_input: false,
             input_prompt: None,
@@ -427,7 +437,7 @@ impl DaemonHandle {
                     harness,
                     phase: HarnessSignInPhase::Finished,
                     auth_url: None,
-                    auto_open_url: spec.auto_open_url,
+                    auto_open_url,
                     accepts_code_input: spec.accepts_code_input,
                     needs_input: false,
                     input_prompt: None,
@@ -451,7 +461,7 @@ impl DaemonHandle {
                     harness,
                     phase: HarnessSignInPhase::Finished,
                     auth_url: None,
-                    auto_open_url: spec.auto_open_url,
+                    auto_open_url,
                     accepts_code_input: spec.accepts_code_input,
                     needs_input: false,
                     input_prompt: None,
@@ -468,7 +478,7 @@ impl DaemonHandle {
                     harness,
                     phase: HarnessSignInPhase::Finished,
                     auth_url: None,
-                    auto_open_url: spec.auto_open_url,
+                    auto_open_url,
                     accepts_code_input: spec.accepts_code_input,
                     needs_input: false,
                     input_prompt: None,
@@ -489,7 +499,7 @@ impl DaemonHandle {
                 harness,
                 phase: HarnessSignInPhase::Finished,
                 auth_url: None,
-                auto_open_url: spec.auto_open_url,
+                auto_open_url,
                 accepts_code_input: spec.accepts_code_input,
                 needs_input: false,
                 input_prompt: None,
@@ -518,6 +528,11 @@ impl DaemonHandle {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if suppress_host_browser {
+            // Never launch a browser window on the host PC when sign-in was started remotely;
+            // the remote user clicks "Open sign-in link" in their own browser.
+            command.env("BROWSER", "false").env("NO_BROWSER", "1");
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -534,7 +549,7 @@ impl DaemonHandle {
                     harness,
                     phase: HarnessSignInPhase::Finished,
                     auth_url: None,
-                    auto_open_url: spec.auto_open_url,
+                    auto_open_url,
                     accepts_code_input: spec.accepts_code_input,
                     needs_input: false,
                     input_prompt: None,
@@ -639,7 +654,7 @@ impl DaemonHandle {
                             harness,
                             phase: HarnessSignInPhase::WaitingForBrowser,
                             auth_url,
-                            auto_open_url: spec.auto_open_url,
+                            auto_open_url,
                             accepts_code_input: spec.accepts_code_input,
                             needs_input,
                             input_prompt,
@@ -657,7 +672,7 @@ impl DaemonHandle {
                             harness,
                             phase: HarnessSignInPhase::WaitingForBrowser,
                             auth_url: guard.auth_url.clone(),
-                            auto_open_url: spec.auto_open_url,
+                            auto_open_url,
                             accepts_code_input: spec.accepts_code_input,
                             needs_input: guard.needs_input,
                             input_prompt: guard.input_prompt.clone(),
@@ -689,7 +704,7 @@ impl DaemonHandle {
             harness,
             phase: HarnessSignInPhase::WaitingForBrowser,
             auth_url: None,
-            auto_open_url: spec.auto_open_url,
+            auto_open_url,
             accepts_code_input: spec.accepts_code_input,
             needs_input: false,
             input_prompt: None,
@@ -753,7 +768,7 @@ impl DaemonHandle {
             harness,
             phase: HarnessSignInPhase::Finished,
             auth_url: auth_url.clone(),
-            auto_open_url: spec.auto_open_url,
+            auto_open_url,
             accepts_code_input: spec.accepts_code_input,
             needs_input: false,
             input_prompt: None,

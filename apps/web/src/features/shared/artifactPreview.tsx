@@ -482,6 +482,8 @@ export function ArtifactView({
   onIframeEscape?: () => void;
 }): ReactElement {
   const { t } = useI18n();
+  const transportMode = useGuildStore((state) => state.transportMode);
+  const inlineHtmlProtocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const escapeToken = useMemo(
     () => (onIframeEscape ? createArtifactFrameToken() : undefined),
@@ -492,8 +494,14 @@ export function ArtifactView({
 
   const tauriFrameUrl = useMemo(() => {
     if (content.kind !== "html" || htmlMode !== "rendered" || !artifact) return null;
-    return buildTauriArtifactFrameUrl(artifact.projectId, artifact.artifactId, escapeToken);
-  }, [artifact, content.kind, escapeToken, htmlMode]);
+    const tauriUrl = buildTauriArtifactFrameUrl(artifact.projectId, artifact.artifactId, escapeToken);
+    if (tauriUrl !== null) return tauriUrl;
+    if (transportMode === "companion" && inlineHtmlProtocol) {
+      const base = `/api/v1/artifact-frame/${encodeURIComponent(artifact.projectId)}/${encodeURIComponent(artifact.artifactId)}`;
+      return escapeToken ? `${base}?escapeToken=${encodeURIComponent(escapeToken)}` : base;
+    }
+    return null;
+  }, [artifact, content.kind, escapeToken, htmlMode, inlineHtmlProtocol, transportMode]);
 
   const sandboxedSrcDoc = useMemo(
     () => (content.kind === "html" && tauriFrameUrl === null ? buildSandboxedHtmlSrcDoc(content.html, escapeToken) : ""),

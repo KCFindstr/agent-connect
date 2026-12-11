@@ -607,6 +607,7 @@ export const zhCNCampus = {
   "workspace.trust.unavailable": "工作区信任仅可在桌面端修改。",
   "workspace.path.suggestions": "本地路径建议",
   "workspace.path.browse": "选择文件夹",
+  "workspace.path.drillInto": "展开 {path} 的子文件夹",
 
   // ── collaborationMode ─────────────────────────────────────
   "collaborationMode.label": "协作模式",

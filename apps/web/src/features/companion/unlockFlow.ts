@@ -10,9 +10,9 @@ export interface EnrollmentInput {
   deviceLabel: string;
 }
 
-/** Enroll this browser with the daemon on the pinned Companion origin. */
+/** Enroll this browser with the daemon on the pinned Companion origin using the challenge's authorized scopes. */
 export async function enrollThisDevice(input: EnrollmentInput): Promise<void> {
-  await enrollCompanionDevice({ ...input, scopes: [...COMPANION_DEVICE_SCOPES] });
+  await enrollCompanionDevice({ ...input, scopes: [] });
   clearPairingLink();
 }
 

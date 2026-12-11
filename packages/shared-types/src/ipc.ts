@@ -15,7 +15,7 @@ import type {
   SetupStatePatch,
 } from "./harnessHealth";
 import type { HarnessKind, ModelDefaults } from "./domain";
-import type { CompanionSeatPersona, HealthProblem, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
+import type { CompanionSeatPersona, HealthProblem, SeatPersona, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
 import type { ModelChange, PromptOptions } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
@@ -190,6 +190,10 @@ export interface CompanionCampusSnapshot {
   quotaHistoryAvailable?: boolean;
   seatModel?: boolean;
   projectApprovalMode?: boolean;
+  /** True when the paired device holds unrestricted `companion:desktop` authority. */
+  desktopAccess?: boolean;
+  /** Unredacted full campus snapshot included ONLY for `companion:desktop` grants. */
+  fullSnapshot?: CampusSnapshot;
   generatedAt: IsoTimestamp;
 }
 
@@ -201,6 +205,18 @@ export interface DaemonConfigSummary {
   ipcEndpoint: string;
   debounce: DebouncePolicy;
   companion: CompanionAuthConfig;
+}
+
+export interface HostPathCompletionEntry {
+  path: string;
+  kind: "dir" | "file";
+  isGitRepo?: boolean;
+}
+
+export interface HostPathCompletionResponse {
+  separator: string;
+  homeDir: string | null;
+  entries: HostPathCompletionEntry[];
 }
 
 export interface OpenPreviewWebviewPayload {
@@ -318,6 +334,9 @@ export type DaemonEvent =
   | { kind: "turn_policy_interrupted"; daemonEpoch: DaemonEpoch; seatId: SeatId; connectionId: ConnectionId; reason: "workspace_untrusted" | "APPROVAL_MODE_DOWNGRADED" }
   | { kind: "whiteboard_updated"; projectId: ProjectId }
   | { kind: "ledger_updated"; ledger: string }
+  | { kind: "settings_updated"; daemonEpoch: DaemonEpoch }
+  | { kind: "setup_state_updated"; daemonEpoch: DaemonEpoch }
+  | { kind: "devices_updated"; daemonEpoch: DaemonEpoch }
   | { kind: "daemon_draining" };
 
 /** Complete Project Pod Whiteboard modal snapshot mirroring `acr_daemon::WhiteboardSnapshot`. */
@@ -364,6 +383,8 @@ export interface GuildSettings {
   preferredUserName?: string;
   /** Minutes a character stays visually awake after finishing work (0 = right away, null = always). */
   stayAwakeMinutes?: number | null;
+  /** Server-managed optimistic concurrency revision incremented on every settings write. */
+  revision?: number;
 }
 
 export interface CampusLayoutExport {
@@ -474,6 +495,8 @@ export interface DesktopNotificationRequest {
   kind: DesktopNotificationKind;
   title: string;
   body: string;
+  /** Deliver even while the window is focused (used for explicit Settings test notifications). */
+  force?: boolean;
 }
 
 export type DesktopNotificationResult =
@@ -746,7 +769,7 @@ export interface TauriIpcContract {
   };
   update_settings: {
     args: { settings: GuildSettings };
-    result: void;
+    result: GuildSettings;
   };
   open_preview_webview: {
     args: OpenPreviewWebviewPayload;
@@ -788,6 +811,10 @@ export interface TauriIpcContract {
   create_pairing_challenge: {
     args: CreatePairingChallengePayload;
     result: CreatePairingChallengeResponse;
+  };
+  cancel_pairing_challenge: {
+    args: { challengeId: string };
+    result: boolean;
   };
   interrupt_turn: {
     args: InterruptTurnPayload;
@@ -923,11 +950,112 @@ export interface CompanionHttpContract {
   "GET /api/v1/ledgers": {
     response: FourLedgersSnapshot;
   };
-  "GET /api/v1/harnesses": { response: CompanionHarnessHealth[] };
+  "GET /api/v1/harnesses": { response: CompanionHarnessHealth[] | HarnessHealth[] };
   "GET /api/v1/settings": {
     response: GuildSettings;
   };
   "GET /api/v1/devices": {
     response: DeviceGrant[];
   };
+  // ── Remote PC (`companion:desktop`) dev-workflow routes ───────────────────
+  "GET /api/v1/fs/complete": { response: HostPathCompletionResponse };
+  "POST /api/v1/repository/inspect": { request: { path: string }; response: RepositoryInspection };
+  "POST /api/v1/projects": { request: CreateProjectPodRequest; response: ProjectPod };
+  "POST /api/v1/projects/:projectId/desktop": { request: UpdateProjectRequest; response: ProjectPod };
+  "POST /api/v1/projects/:projectId/abandon": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/projects/:projectId/shelve": { request: { expectedDaemonEpoch: DaemonEpoch }; response: ProjectPod };
+  "GET /api/v1/projects/:projectId/trust": { response: ProjectTrustInspection };
+  "POST /api/v1/projects/:projectId/trust": {
+    request: { expectedHash: string | null; trusted: boolean; expectedDaemonEpoch: DaemonEpoch };
+    response: ProjectPod;
+  };
+  "POST /api/v1/projects/:projectId/settings-change/accept": { request: { expectedHash: string }; response: ProjectPod };
+  "GET /api/v1/projects/:projectId/worktrees": { response: ProjectWorktree[] };
+  "POST /api/v1/worktrees/remove": { request: RemoveWorktreeRequest; response: RemoveWorktreeOutcome };
+  "POST /api/v1/projects/:projectId/worktrees/prune": { response: PruneWorktreesResult };
+  "POST /api/v1/build/edit": { request: BuildEditRequest; response: BuildUndoEntry };
+  "POST /api/v1/build/undo": { response: BuildUndoEntry | null };
+  "POST /api/v1/seats": { request: CreateSeatRequest; response: SeatInstance };
+  "GET /api/v1/seats/:seatId/runtime": { response: SeatRuntimeSnapshot | null };
+  "GET /api/v1/seats/:seatId/briefing": { response: SeatBriefing };
+  "POST /api/v1/seats/:seatId/fork": { request: ForkSeatRequest; response: SeatInstance };
+  "POST /api/v1/seats/:seatId/update": { request: UpdateSeatRequest; response: SeatInstance };
+  "POST /api/v1/seats/:seatId/retire": { request: { expectedDaemonEpoch: DaemonEpoch }; response: SeatInstance };
+  "POST /api/v1/seats/:seatId/restore": { request: { request: RestoreSeatRequest; expectedDaemonEpoch: DaemonEpoch }; response: SeatInstance };
+  "POST /api/v1/seats/:seatId/relocate": { request: SeatRelocationRequest & { expectedDaemonEpoch: DaemonEpoch }; response: SeatInstance };
+  "POST /api/v1/seats/:seatId/awake": { request: { awake: boolean; expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/seats/:seatId/autonomy": { request: { autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/seats/:seatId/background-tasks/stop": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/seats/:seatId/persona": {
+    request: { expectedRevision: number; persona: SeatPersona | null; expectedDaemonEpoch: DaemonEpoch };
+    response: SeatPersonaRecord;
+  };
+  "GET /api/v1/projects/:projectId/retired-seats": { response: SeatInstance[] };
+  "GET /api/v1/seat-presets": { response: SeatPreset[] };
+  "POST /api/v1/seat-presets": { request: { draft: CreateSeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; response: SeatPreset };
+  "POST /api/v1/seat-presets/:presetId/update": { request: { draft: SeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; response: SeatPreset };
+  "POST /api/v1/seat-presets/:presetId/delete": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/projects/:projectId/files/search": { request: SearchProjectFilesRequest; response: SearchProjectFilesResult };
+  "GET /api/v1/projects/:projectId/files/read": { response: WorkspaceFileView };
+  "POST /api/v1/projects/:projectId/files/check": { request: { relPaths: string[]; seatId?: SeatId }; response: string[] };
+  "GET /api/v1/projects/:projectId/files/resolve-path": { response: string };
+  "POST /api/v1/seats/:seatId/commands/complete": {
+    request: { catalogRevision: CatalogRevision; commandId: string; argText: string; cursor: number };
+    response: CompletionCandidate[];
+  };
+  "GET /api/v1/seats/:seatId/rewind-points": { response: RewindPoint[] };
+  "POST /api/v1/seats/:seatId/rewind": { request: RewindRequest; response: RewindResult };
+  "POST /api/v1/turns/changes": { request: TurnChangesQuery; response: TurnChangeSet[] };
+  "POST /api/v1/turns/diff": { request: TurnFileDiffQuery; response: FileDiff };
+  "POST /api/v1/projects/:projectId/git/changes": { request: WorkingTreeQuery; response: WorkingTreeChanges };
+  "POST /api/v1/projects/:projectId/git/diff": { request: WorkingTreeFileQuery; response: FileDiff };
+  "POST /api/v1/projects/:projectId/git/branches": { request: WorkingTreeQuery; response: GitBranchInfo[] };
+  "POST /api/v1/projects/:projectId/git/action": { request: GitActionRequest; response: GitActionResult };
+  // ── Phase 3: Artifacts, actions CRUD, history, harnesses, setup & settings ──
+  "GET /api/v1/projects/:projectId/artifacts/:artifactId": { response: { mime: string; bytes: Uint8Array } };
+  "POST /api/v1/projects/:projectId/artifacts/pin": {
+    request: { seatId?: SeatId; title: string; content: string; filename: string; mimeType?: string };
+    response: WhiteboardArtifact;
+  };
+  "POST /api/v1/projects/:projectId/artifacts/:artifactId/allow-external": { response: void };
+  "POST /api/v1/inline-html-preview": {
+    request: { projectId: ProjectId; seatId?: SeatId; html: string; allowExternal?: boolean };
+    response: InlineHtmlPreviewHandle;
+  };
+  "POST /api/v1/project-actions/save": {
+    request: { action: SaveProjectAction; expectedDaemonEpoch: DaemonEpoch };
+    response: ProjectAction;
+  };
+  "POST /api/v1/project-actions/:id/delete": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/projects/:projectId/actions/reorder": {
+    request: { ids: string[]; expectedDaemonEpoch: DaemonEpoch };
+    response: void;
+  };
+  "POST /api/v1/turns": { request: TurnQuery; response: HistoryPage<TurnRow> };
+  "POST /api/v1/turns/stats": { request: TurnQuery; response: TurnStats };
+  "POST /api/v1/turns/transcript": { request: TranscriptQuery; response: TurnTranscript };
+  "POST /api/v1/approvals/history": { request: ApprovalHistoryQuery; response: HistoryPage<ApprovalHistoryWireRow> };
+  "POST /api/v1/provider-usage": { request: ProviderUsageQuery; response: ProviderUsage };
+  "GET /api/v1/diagnostics": { response: AppDiagnostics };
+  "POST /api/v1/harnesses/probe": {
+    request: { refresh: boolean; expectedDaemonEpoch: DaemonEpoch };
+    response: HarnessHealth[];
+  };
+  "GET /api/v1/harnesses/:harness/sign-in-command": { response: HarnessSignInCommand | null };
+  "POST /api/v1/harnesses/:harness/sign-in/start": {
+    request: { expectedDaemonEpoch: DaemonEpoch };
+    response: HarnessSignInResult;
+  };
+  "POST /api/v1/harnesses/:harness/sign-in/cancel": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/harnesses/:harness/sign-in/input": {
+    request: { input: string; expectedDaemonEpoch: DaemonEpoch };
+    response: void;
+  };
+  "POST /api/v1/harnesses/:harness/executable": {
+    request: { path: string | null; expectedDaemonEpoch: DaemonEpoch };
+    response: HarnessHealth[];
+  };
+  "GET /api/v1/setup-state": { response: SetupState };
+  "POST /api/v1/setup-state": { request: { patch: SetupStatePatch; expectedDaemonEpoch: DaemonEpoch }; response: SetupState };
+  "POST /api/v1/settings/desktop": { request: GuildSettings; response: GuildSettings };
 }

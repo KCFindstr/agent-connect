@@ -1,14 +1,25 @@
 //! Remote Companion Device Grants & Guild Settings persistence.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::Row;
 
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::DeviceId;
-use crate::policy::{DeviceGrant, Principal};
+use crate::policy::{
+    scopes_grant_desktop_authority, scopes_permit_action, DeviceGrant, Principal,
+    COMPANION_DESKTOP_SCOPE,
+};
 use crate::settings::GuildSettings;
 
 use super::{parse_rfc3339, SqliteStore};
+
+/// Persisted Companion session hydrated across host daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedCompanionSession {
+    pub device_id: DeviceId,
+    pub csrf_token: String,
+    pub expires_at: DateTime<Utc>,
+}
 
 /// Atomically verifies inside an active SQLite write transaction that a `Principal::RemoteDevice`
 /// is NOT revoked AND its live `scopes_json` authorizes `required_action` plus the resolved
@@ -53,10 +64,7 @@ pub(super) async fn verified_remote_scopes_tx(
         .map_err(|e| CoreError::Storage(e.to_string()))?;
     let scopes: Vec<String> = serde_json::from_str(&scopes_raw)?;
 
-    if !scopes
-        .iter()
-        .any(|s| s == required_action || s == "companion:*")
-    {
+    if !scopes_permit_action(&scopes, required_action) {
         return Err(CoreError::rejected(
             RejectionCode::Forbidden,
             format!("Companion device grant missing required scope `{required_action}`"),
@@ -132,6 +140,9 @@ pub(super) async fn verified_remote_scopes_tx(
 /// - Rejects any `seat:*` scope (active or retired).
 /// - Requires an explicit `project:<project_id>` or `project:*` scope (bare `companion:write` is rejected).
 pub fn verify_project_admin_scopes(scopes: &[String], project_id: &str) -> CoreResult<()> {
+    if scopes_grant_desktop_authority(scopes) {
+        return Ok(());
+    }
     if !scopes
         .iter()
         .any(|s| s == "companion:write" || s == "companion:*")
@@ -194,6 +205,41 @@ pub(crate) async fn verify_remote_project_admin_tx(
     let scopes: Vec<String> = serde_json::from_str(&scopes_raw)?;
 
     verify_project_admin_scopes(&scopes, project_id)
+}
+
+/// Atomically verifies inside an active SQLite write transaction that a `Principal::RemoteDevice`
+/// is active (not revoked) and holds unrestricted `companion:desktop` authority.
+pub(crate) async fn verify_remote_desktop_grant_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    principal: &Principal,
+) -> CoreResult<()> {
+    let Principal::RemoteDevice { device_id, .. } = principal else {
+        return Ok(());
+    };
+    let row = sqlx::query(
+        "SELECT scopes_json FROM device_grants WHERE device_id = ? AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    .ok_or_else(|| {
+        CoreError::rejected(
+            RejectionCode::Unauthorized,
+            "Companion device grant revoked",
+        )
+    })?;
+    let scopes_raw: String = row
+        .try_get("scopes_json")
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let scopes: Vec<String> = serde_json::from_str(&scopes_raw)?;
+    if !scopes_grant_desktop_authority(&scopes) {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!("Companion device grant missing unrestricted `{COMPANION_DESKTOP_SCOPE}` scope"),
+        ));
+    }
+    Ok(())
 }
 
 impl SqliteStore {
@@ -280,19 +326,111 @@ impl SqliteStore {
 
     pub async fn revoke_device(&self, device_id: &str) -> CoreResult<()> {
         let now = Utc::now();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let res = sqlx::query(
             "UPDATE device_grants SET revoked_at = ?, revoked_at_ms = ? WHERE device_id = ? AND revoked_at IS NULL",
         )
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(device_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         if res.rows_affected() == 0 {
             return Err(CoreError::NotFound(format!("active device `{device_id}`")));
         }
+        sqlx::query("DELETE FROM companion_sessions WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub async fn save_companion_session(
+        &self,
+        session_id_hash: &str,
+        device_id: &str,
+        csrf_token: &str,
+        expires_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO companion_sessions (session_id_hash, device_id, csrf_token, expires_at, expires_at_ms, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(session_id_hash) DO UPDATE SET
+               csrf_token = excluded.csrf_token,
+               expires_at = excluded.expires_at,
+               expires_at_ms = excluded.expires_at_ms",
+        )
+        .bind(session_id_hash)
+        .bind(device_id)
+        .bind(csrf_token)
+        .bind(expires_at.to_rfc3339())
+        .bind(expires_at.timestamp_millis())
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn load_companion_session(
+        &self,
+        session_id_hash: &str,
+    ) -> CoreResult<Option<PersistedCompanionSession>> {
+        let now_ms = Utc::now().timestamp_millis();
+        let row = sqlx::query(
+            "SELECT s.device_id, s.csrf_token, s.expires_at
+             FROM companion_sessions s
+             JOIN device_grants d ON d.device_id = s.device_id
+             WHERE s.session_id_hash = ?
+               AND d.revoked_at IS NULL
+               AND s.expires_at_ms > ?",
+        )
+        .bind(session_id_hash)
+        .bind(now_ms)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        match row {
+            Some(r) => {
+                let expires_raw: String = r.get("expires_at");
+                Ok(Some(PersistedCompanionSession {
+                    device_id: r.get("device_id"),
+                    csrf_token: r.get("csrf_token"),
+                    expires_at: parse_rfc3339(&expires_raw)?,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_companion_sessions_for_device(&self, device_id: &str) -> CoreResult<()> {
+        sqlx::query("DELETE FROM companion_sessions WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn prune_expired_companion_sessions(&self) -> CoreResult<u64> {
+        let now_ms = Utc::now().timestamp_millis();
+        let res = sqlx::query("DELETE FROM companion_sessions WHERE expires_at_ms <= ?")
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(res.rows_affected())
     }
 
     pub async fn load_guild_settings(&self) -> CoreResult<GuildSettings> {
@@ -304,7 +442,17 @@ impl SqliteStore {
         load_guild_settings_from(&mut conn).await
     }
 
-    pub async fn save_guild_settings(&self, settings: &GuildSettings) -> CoreResult<()> {
+    pub async fn save_guild_settings(&self, settings: &GuildSettings) -> CoreResult<GuildSettings> {
+        self.save_guild_settings_checked(settings, None, false)
+            .await
+    }
+
+    pub async fn save_guild_settings_checked(
+        &self,
+        settings: &GuildSettings,
+        expected_revision: Option<u64>,
+        forbid_remote_policy_change: bool,
+    ) -> CoreResult<GuildSettings> {
         if settings.wake_debounce_seconds > 120 {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
@@ -340,8 +488,34 @@ impl SqliteStore {
                 "preferredUserName must be at most 24 characters",
             ));
         }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let existing = load_guild_settings_from(&mut tx).await?;
+        if forbid_remote_policy_change
+            && settings.remote_approval_policy != existing.remote_approval_policy
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "Remote approval policy can only be changed on the local host",
+            ));
+        }
+        if let Some(expected) = expected_revision {
+            if expected != existing.revision {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!(
+                        "Settings were updated elsewhere (expected revision {expected}, current is {}). Reload and retry.",
+                        existing.revision
+                    ),
+                ));
+            }
+        }
         let mut normalized = settings.clone();
         normalized.preferred_user_name = cleaned_name;
+        normalized.revision = existing.revision.saturating_add(1);
         let now = Utc::now();
         let raw = serde_json::to_string(&normalized)?;
         sqlx::query(
@@ -351,10 +525,13 @@ impl SqliteStore {
         .bind(&raw)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(normalized)
     }
 }
 

@@ -20,15 +20,38 @@ use crate::state::DaemonHandle;
 use crate::workspace_trust::{self, WorkspaceReview};
 
 impl DaemonHandle {
+    /// Allows local Desktop or an authenticated remote PC holding unrestricted `companion:desktop`.
     pub(crate) fn require_desktop(
         &self,
         principal: &Principal,
         epoch: Option<DaemonEpoch>,
     ) -> CoreResult<()> {
-        if !matches!(principal, Principal::Desktop) {
+        if !principal.has_desktop_authority() {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
                 "operation requires desktop authority",
+            ));
+        }
+        if epoch.is_some_and(|epoch| epoch != self.daemon_epoch()) {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "stale desktop management daemonEpoch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Strictly local-host-only authority (Tauri Desktop or local IPC CLI). Never granted remotely,
+    /// even to `companion:desktop` devices (Companion security admin & OS-local shell triggers).
+    pub(crate) fn require_local_host(
+        &self,
+        principal: &Principal,
+        epoch: Option<DaemonEpoch>,
+    ) -> CoreResult<()> {
+        if !principal.is_local_host() {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "operation is restricted to the local host",
             ));
         }
         if epoch.is_some_and(|epoch| epoch != self.daemon_epoch()) {
@@ -743,7 +766,7 @@ impl DaemonHandle {
         &self,
         principal: &Principal,
     ) -> CoreResult<Vec<DeviceGrant>> {
-        self.require_desktop(principal, None)?;
+        self.require_local_host(principal, None)?;
         self.store().list_devices().await
     }
 
@@ -753,7 +776,7 @@ impl DaemonHandle {
         device_id: &str,
         epoch: DaemonEpoch,
     ) -> CoreResult<()> {
-        self.require_desktop(principal, Some(epoch))?;
+        self.require_local_host(principal, Some(epoch))?;
         self.revoke_companion_device(device_id).await?;
         self.management_updated("device_revoked");
         Ok(())

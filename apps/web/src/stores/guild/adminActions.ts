@@ -2,33 +2,18 @@
 import type { GuildSettings } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
-import { DaemonClientError, nextResourceGen } from "../../services";
-import type { GuildGet, GuildSet } from "./support";
+import { DaemonClientError, nextResourceGen, toDaemonClientError } from "../../services";
+import type { GuildGet, GuildSet, SettingsOverlay } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, mergeRewardEvents, reportError, tryClaimLedgerApply } from "./support";
 import type { GuildAdminActions } from "./types";
 
-export function createAdminActions(set: GuildSet, get: GuildGet): GuildAdminActions {
-  /** Scope-bound serialized settings queues + pending patch ledgers so old completions never replay into a new epoch (P2 #4). */
+export function createAdminActions(
+  set: GuildSet,
+  get: GuildGet,
+  settingsOverlay: SettingsOverlay,
+): GuildAdminActions {
+  /** Scope-bound serialized settings queues so old completions never replay into a new epoch (P2 #4). */
   const settingsQueues = new Map<string, Promise<void>>();
-  let nextPatchId = 1;
-  const pendingPatchesByScope = new Map<string, Array<{ id: number; patch: Partial<GuildSettings> }>>();
-
-  const foldSettings = (scopeKey: string, confirmed: GuildSettings | null): GuildSettings | null => {
-    if (!confirmed) return null;
-    const entries = pendingPatchesByScope.get(scopeKey);
-    if (!entries || entries.length === 0) return { ...confirmed };
-    let merged: GuildSettings = { ...confirmed };
-    for (const entry of entries) merged = { ...merged, ...entry.patch };
-    return merged;
-  };
-
-  const dropPending = (scopeKey: string, id: number): void => {
-    const entries = pendingPatchesByScope.get(scopeKey);
-    if (!entries) return;
-    const idx = entries.findIndex((entry) => entry.id === id);
-    if (idx >= 0) entries.splice(idx, 1);
-    if (entries.length === 0) pendingPatchesByScope.delete(scopeKey);
-  };
 
   return {
     refreshLedgers: async () => {
@@ -56,48 +41,108 @@ export function createAdminActions(set: GuildSet, get: GuildGet): GuildAdminActi
       if (keys.length === 0) return Promise.resolve();
 
       const scopeKey = `${origin.sessionGen}:${origin.epoch}`;
-      const id = nextPatchId;
-      nextPatchId += 1;
-      const scopedList = pendingPatchesByScope.get(scopeKey) ?? [];
-      scopedList.push({ id, patch });
-      pendingPatchesByScope.set(scopeKey, scopedList);
+      const id = settingsOverlay.add(scopeKey, patch);
       set((state) => {
         const confirmed = state.confirmedSettings ?? state.settings;
-        const optimistic = foldSettings(scopeKey, confirmed);
+        const optimistic = settingsOverlay.fold(scopeKey, confirmed);
         // Never overwrite Companion's snapshot-derived authoritative policy from optimistic settings writes (P1 #2).
         return optimistic ? { confirmedSettings: confirmed, settings: optimistic } : {};
       });
 
+      const applyConfirmed = (confirmed: GuildSettings): void => {
+        set((state) => {
+          const nextConfirmed =
+            state.confirmedSettings &&
+            confirmed.revision !== undefined &&
+            state.confirmedSettings.revision !== undefined &&
+            confirmed.revision < state.confirmedSettings.revision
+              ? state.confirmedSettings
+              : confirmed;
+          const optimistic = settingsOverlay.fold(scopeKey, nextConfirmed);
+          return {
+            confirmedSettings: nextConfirmed,
+            settings: optimistic ?? nextConfirmed,
+            ...(state.transportMode !== "companion" ? { remoteApprovalPolicy: nextConfirmed.remoteApprovalPolicy } : {}),
+          };
+        });
+      };
+
       const task = async (): Promise<void> => {
         if (!isScopeOriginActive(get, origin)) {
-          dropPending(scopeKey, id);
+          settingsOverlay.drop(scopeKey, id);
           return;
         }
         const confirmed = get().confirmedSettings ?? get().settings;
         if (!confirmed) {
-          dropPending(scopeKey, id);
+          settingsOverlay.drop(scopeKey, id);
           return;
         }
         // Wire payload builds strictly from daemon-confirmed settings + this operation's own patch only.
-        const payload: GuildSettings = { ...confirmed, ...patch };
+        const payload: GuildSettings = {
+          ...confirmed,
+          ...patch,
+          ...(confirmed.revision !== undefined ? { revision: confirmed.revision } : {}),
+        };
         try {
-          await origin.client.updateSettings(payload);
-          dropPending(scopeKey, id);
+          const saved = await origin.client.updateSettings(payload);
+          settingsOverlay.drop(scopeKey, id);
           // Discard stale completions after scope/epoch change before they can overwrite the new confirmed base (P2 #4).
           if (!isScopeOriginActive(get, origin)) return;
-          set((state) => {
-            const optimistic = foldSettings(scopeKey, payload);
-            return {
-              confirmedSettings: payload,
-              settings: optimistic,
-              ...(state.transportMode !== "companion" ? { remoteApprovalPolicy: payload.remoteApprovalPolicy } : {}),
-            };
-          });
+          applyConfirmed(saved);
         } catch (error) {
-          dropPending(scopeKey, id);
-          if (!isScopeOriginActive(get, origin)) return;
+          if (!isScopeOriginActive(get, origin)) {
+            settingsOverlay.drop(scopeKey, id);
+            return;
+          }
+          if (toDaemonClientError(error).code === "CONFLICT") {
+            let fresh: GuildSettings | null = null;
+            try {
+              fresh = await origin.client.getSettings();
+            } catch {
+              // Fall through to report the original conflict below.
+            }
+            if (!isScopeOriginActive(get, origin)) {
+              settingsOverlay.drop(scopeKey, id);
+              return;
+            }
+            if (fresh) {
+              applyConfirmed(fresh);
+              try {
+                // Since each save carries only its own patch, reapply onto freshly fetched settings and retry once.
+                const retried = await origin.client.updateSettings({
+                  ...fresh,
+                  ...patch,
+                  ...(fresh.revision !== undefined ? { revision: fresh.revision } : {}),
+                });
+                settingsOverlay.drop(scopeKey, id);
+                if (!isScopeOriginActive(get, origin)) return;
+                applyConfirmed(retried);
+                return;
+              } catch (retryError) {
+                settingsOverlay.drop(scopeKey, id);
+                if (!isScopeOriginActive(get, origin)) return;
+                if (toDaemonClientError(retryError).code === "CONFLICT") {
+                  void origin.client
+                    .getSettings()
+                    .then((latest) => {
+                      if (!isScopeOriginActive(get, origin)) return;
+                      applyConfirmed(latest);
+                    })
+                    .catch(() => undefined);
+                } else {
+                  set((state) => {
+                    const recomputed = settingsOverlay.fold(scopeKey, state.confirmedSettings);
+                    return recomputed ? { settings: recomputed } : {};
+                  });
+                }
+                reportError(retryError);
+                return;
+              }
+            }
+          }
+          settingsOverlay.drop(scopeKey, id);
           set((state) => {
-            const recomputed = foldSettings(scopeKey, state.confirmedSettings);
+            const recomputed = settingsOverlay.fold(scopeKey, state.confirmedSettings);
             return recomputed ? { settings: recomputed } : {};
           });
           reportError(error);

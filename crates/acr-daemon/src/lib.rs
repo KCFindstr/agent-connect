@@ -4,11 +4,14 @@
 //! standalone via `acr-daemon` for headless/testing workflows.
 
 mod activity;
+pub mod artifact_preview;
 pub mod auth;
 mod briefing;
 mod chains;
 mod chat;
 pub mod companion;
+pub mod companion_config;
+mod companion_desktop;
 pub mod config;
 pub mod diagnostics;
 pub mod doctor;
@@ -23,6 +26,7 @@ pub mod ipc_transport;
 mod keep_awake;
 mod management;
 pub mod mcp_tools;
+pub mod path_completion;
 mod project_actions;
 mod project_settings;
 pub mod prompt_attachments;

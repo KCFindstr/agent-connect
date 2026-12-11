@@ -110,6 +110,7 @@ export function useWindowFullscreen(): void {
 
     syncNow();
     window.addEventListener("focus", syncNow);
+    document.addEventListener("fullscreenchange", syncNow);
 
     void listenTauriEvent<unknown>(WINDOW_FULLSCREEN_EVENT, (payload) => {
       if (disposed) return;
@@ -131,6 +132,7 @@ export function useWindowFullscreen(): void {
     return () => {
       disposed = true;
       window.removeEventListener("focus", syncNow);
+      document.removeEventListener("fullscreenchange", syncNow);
       if (resizeFallbackAttached) window.removeEventListener("resize", syncNow);
       unlisten?.();
     };

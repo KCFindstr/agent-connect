@@ -155,6 +155,7 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
+        super::devices::verify_remote_desktop_grant_tx(&mut tx, principal).await?;
         let targets = ProjectTargets::load(&mut tx, &request.project_id).await?;
         let now = Utc::now().to_rfc3339();
         let steps = serde_json::to_string(&request.steps)?;
@@ -212,12 +213,21 @@ impl SqliteStore {
         id: &str,
     ) -> CoreResult<String> {
         desktop_only(principal)?;
-        sqlx::query_scalar("DELETE FROM project_actions WHERE id = ? RETURNING project_id")
-            .bind(id)
-            .fetch_optional(&self.pool)
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(storage)?
-            .ok_or_else(action_missing)
+            .map_err(storage)?;
+        super::devices::verify_remote_desktop_grant_tx(&mut tx, principal).await?;
+        let project_id =
+            sqlx::query_scalar("DELETE FROM project_actions WHERE id = ? RETURNING project_id")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?
+                .ok_or_else(action_missing)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(project_id)
     }
 
     pub async fn reorder_project_actions(
@@ -232,6 +242,7 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
+        super::devices::verify_remote_desktop_grant_tx(&mut tx, principal).await?;
         ProjectTargets::load(&mut tx, project_id).await?;
         let existing: Vec<String> =
             sqlx::query_scalar("SELECT id FROM project_actions WHERE project_id = ?")
@@ -586,7 +597,7 @@ impl ActionAdmission<'_> {
 }
 
 fn desktop_only(principal: &Principal) -> CoreResult<()> {
-    if matches!(principal, Principal::Desktop) {
+    if principal.has_desktop_authority() {
         Ok(())
     } else {
         Err(CoreError::rejected(
@@ -625,7 +636,7 @@ async fn read_access(
 ) -> CoreResult<Option<SeatScopedQuestRead>> {
     let scope = match principal {
         Principal::RemoteDevice { scopes, .. }
-            if !scopes.iter().any(|scope| scope == "companion:read") =>
+            if !crate::policy::scopes_permit_action(scopes, "companion:read") =>
         {
             "companion:write"
         }

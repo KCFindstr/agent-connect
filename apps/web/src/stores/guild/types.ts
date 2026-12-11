@@ -34,6 +34,7 @@ import type {
   SeatPreset,
   SeatPresetDraft,
   SendWhiteboardTasksResult,
+  SetupState,
   WhiteboardChannel,
   WhiteboardPostsPage,
   SnackType,
@@ -157,6 +158,8 @@ export interface GuildDataState {
   settings: GuildSettings | null;
   /** Last daemon-confirmed settings snapshot: every queued settings write builds from this (P1 #4). */
   confirmedSettings: GuildSettings | null;
+  /** Latest daemon-synced setup wizard state (closes open wizards across clients on completion). */
+  setupState: SetupState | null;
   /** Authoritative remote approval policy (from `settings` or scoped `CompanionCampusSnapshot`; `null` = unconfirmed). */
   remoteApprovalPolicy: RemoteApprovalPolicy | null;
   /** Authoritative high-risk step-up requirement (`null` when unconfirmed on a scoped remote device). */

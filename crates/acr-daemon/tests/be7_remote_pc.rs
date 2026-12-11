@@ -1,0 +1,717 @@
+//! Remote PC (`companion:desktop`) authorization, workspace/artifact confinement,
+//! allowlisted localhost preview proxy, persistent session survival across daemon restarts,
+//! local-only security admin enforcement, and LocalUser IPC Companion administration tests.
+
+use std::path::PathBuf;
+
+use acr_core::domain::{CreateProjectPodRequest, ProjectPodDraft};
+use acr_core::policy::{
+    CompanionTransportMode, Principal, RemoteApprovalPolicy, COMPANION_DESKTOP_SCOPE,
+};
+use acr_daemon::companion::build_companion_router;
+use acr_daemon::ipc::LocalUserMessage;
+use acr_daemon::ipc_transport::connect_local_user_client_verified;
+use acr_daemon::{DaemonConfig, DaemonEvent, DaemonHandle, SecretVaultKind};
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request, StatusCode};
+use serde_json::{json, Map, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const TEST_ORIGIN: &str = "http://192.168.1.20:41732";
+const TEST_HOST: &str = "192.168.1.20:41732";
+
+fn req_for(method: Method, uri: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, TEST_HOST)
+}
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("acr-be7-{tag}-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+async fn read_json(resp: axum::response::Response) -> Value {
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Enrolls a device against `router` using the daemon's pairing challenge flow and returns
+/// `(device_id, session_cookie_header, csrf_token)`.
+async fn enroll_device(
+    daemon: &DaemonHandle,
+    router: &axum::Router,
+    label: &str,
+    scopes: Vec<String>,
+    passphrase: &str,
+) -> (String, String, String) {
+    let (challenge, _url) = daemon
+        .create_companion_pairing_challenge(scopes, Some(300))
+        .unwrap();
+    let req = req_for(Method::POST, "/api/v1/auth/enroll")
+        .header(header::ORIGIN, TEST_ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "challengeId": challenge.challenge_id,
+                "sixDigitCode": challenge.six_digit_code,
+                "passphrase": passphrase,
+                "deviceLabel": label,
+                "scopes": []
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "enroll should succeed");
+    let cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie header")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = read_json(resp).await;
+    let device_id = body["deviceId"].as_str().unwrap().to_owned();
+    let csrf = body["csrfToken"].as_str().unwrap().to_owned();
+    (device_id, cookie, csrf)
+}
+
+#[tokio::test]
+async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
+    let root = unique_temp_dir("isolation");
+    let project_dir = root.join("repo");
+    let outside_dir = root.join("outside-secret");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(project_dir.join("README.md"), "# Hello Remote PC\n").unwrap();
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE_FILE").unwrap();
+
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = root.join("data");
+    cfg.worktrees_dir = root.join("worktrees");
+    cfg.blobs_dir = root.join("blobs");
+    cfg.seed_starter_campus = true;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttp;
+    cfg.companion.allowed_origin = Some(TEST_ORIGIN.to_owned());
+    cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
+
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let passphrase = "remote-pc-test-passphrase";
+    daemon.set_companion_passphrase(passphrase).unwrap();
+
+    // Create a project bound to `project_dir`.
+    let created = daemon
+        .create_project_pod(CreateProjectPodRequest {
+            client_request_id: Uuid::new_v4().to_string(),
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            draft: ProjectPodDraft {
+                name: "Remote Test Project".into(),
+                repo_path: project_dir.display().to_string(),
+                accent_color: "#7c5cff".into(),
+                shape_glyph: "diamond".into(),
+                collaboration_mode: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+
+    // Pair Pocket Companion (read+write only) and Remote PC (`companion:desktop`).
+    let (_pocket_id, pocket_cookie, pocket_csrf) = enroll_device(
+        &daemon,
+        &router,
+        "Pocket Phone",
+        vec!["companion:read".into(), "companion:write".into()],
+        passphrase,
+    )
+    .await;
+    let (desktop_id, desktop_cookie, desktop_csrf) = enroll_device(
+        &daemon,
+        &router,
+        "Remote Laptop",
+        vec![COMPANION_DESKTOP_SCOPE.into()],
+        passphrase,
+    )
+    .await;
+
+    // 1. Pocket Companion gets redacted snapshot and is denied on desktop routes.
+    let pocket_snap_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/snapshot")
+                .header(header::COOKIE, &pocket_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pocket_snap_resp.status(), StatusCode::OK);
+    let pocket_snap = read_json(pocket_snap_resp).await;
+    assert_eq!(pocket_snap["desktopAccess"], json!(false));
+    assert!(pocket_snap.get("fullSnapshot").is_none() || pocket_snap["fullSnapshot"].is_null());
+
+    for (method, uri, body) in [
+        (Method::GET, "/api/v1/fs/complete?prefix=", Body::empty()),
+        (Method::GET, "/api/v1/diagnostics", Body::empty()),
+        (
+            Method::GET,
+            &format!("/api/v1/projects/{}/files/read?relPath=README.md", created.id),
+            Body::empty(),
+        ),
+        (
+            Method::POST,
+            "/api/v1/inline-html-preview",
+            Body::from(
+                json!({
+                    "projectId": created.id,
+                    "html": "<h1>blocked</h1>"
+                })
+                .to_string(),
+            ),
+        ),
+    ] {
+        let mut req = req_for(method.clone(), uri)
+            .header(header::COOKIE, &pocket_cookie);
+        if method != Method::GET {
+            req = req
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &pocket_csrf)
+                .header(header::CONTENT_TYPE, "application/json");
+        }
+        let resp = router.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Pocket Companion must be denied on {uri}"
+        );
+    }
+
+    // 2. Remote PC gets full unredacted snapshot.
+    let desktop_snap_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/snapshot")
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(desktop_snap_resp.status(), StatusCode::OK);
+    let desktop_snap = read_json(desktop_snap_resp).await;
+    assert_eq!(desktop_snap["desktopAccess"], json!(true));
+    assert!(desktop_snap["fullSnapshot"]["projects"].is_array());
+
+    // 3. Host path autocomplete works for Remote PC.
+    let complete_uri = format!(
+        "/api/v1/fs/complete?prefix={}&mode=files",
+        percent_encode(&format!("{}/", project_dir.display()))
+    );
+    let complete_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &complete_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(complete_resp.status(), StatusCode::OK);
+    let complete_body = read_json(complete_resp).await;
+    assert!(complete_body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"].as_str().unwrap_or("").ends_with("README.md")));
+
+    // 4. Workspace file read succeeds inside project AND rejects arbitrary host paths outside project.
+    let read_ok_uri = format!("/api/v1/projects/{}/files/read?relPath=README.md", created.id);
+    let read_ok = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &read_ok_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_ok.status(), StatusCode::OK);
+    let read_body = read_json(read_ok).await;
+    assert!(read_body["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Hello Remote PC"));
+
+    let escape_uri = format!(
+        "/api/v1/projects/{}/files/read?relPath={}",
+        created.id,
+        percent_encode(&outside_file.display().to_string())
+    );
+    let read_escape = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &escape_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            read_escape.status(),
+            StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+        ),
+        "outside host path must be refused, got {}",
+        read_escape.status()
+    );
+
+    // 5. Inline HTML preview creation & confined artifact-frame serving.
+    let preview_create = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/inline-html-preview")
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "projectId": created.id,
+                        "html": "<h1>Live Widget</h1>"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview_create.status(), StatusCode::OK);
+    let preview_handle = read_json(preview_create).await;
+    let preview_id = preview_handle["previewId"].as_str().unwrap();
+
+    let frame_uri = format!("/api/v1/artifact-frame/_inline/{preview_id}");
+    let frame_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &frame_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frame_resp.status(), StatusCode::OK);
+    let csp = frame_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("sandbox allow-scripts"),
+        "artifact frame HTTP CSP must isolate top-level tabs in an opaque origin: {csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'self'"),
+        "artifact frame HTTP CSP must restrict frame-ancestors: {csp}"
+    );
+    let frame_html = String::from_utf8(
+        to_bytes(frame_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(frame_html.contains("Live Widget"));
+    let meta_start = frame_html
+        .find(r#"<meta http-equiv="Content-Security-Policy""#)
+        .expect("injected meta CSP tag");
+    let meta_end = frame_html[meta_start..].find('>').unwrap() + meta_start;
+    let meta_tag = &frame_html[meta_start..=meta_end];
+    assert!(
+        !meta_tag.contains("sandbox") && !meta_tag.contains("frame-ancestors"),
+        "injected <meta> CSP must omit directives ignored by browsers in meta tags: {meta_tag}"
+    );
+
+    // 6. Live dev-server preview proxy is removed so untrusted dev-server scripts never share
+    //    the Companion origin.
+    let removed_proxy = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/preview/any-id/")
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed_proxy.status(), StatusCode::NOT_FOUND);
+
+    // 7. Strict local-only Companion security admin, settings optimistic concurrency revision
+    //    check, per-resource sync events, and server-side pairing challenge cancellation.
+    let mut events_rx = daemon.subscribe_events();
+    let mut settings = daemon.store().load_guild_settings().await.unwrap();
+    settings.remote_approval_policy = RemoteApprovalPolicy::ReadAndStopOnly;
+    let forbidden_settings = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/settings/desktop")
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&settings).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        forbidden_settings.status(),
+        StatusCode::FORBIDDEN,
+        "Remote PC must not change remoteApprovalPolicy"
+    );
+
+    let mut ok_settings = daemon.store().load_guild_settings().await.unwrap();
+    let initial_rev = ok_settings.revision;
+    ok_settings.reduce_motion = !ok_settings.reduce_motion;
+    let allowed_settings = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/settings/desktop")
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&ok_settings).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_settings.status(), StatusCode::OK);
+    let saved_settings = read_json(allowed_settings).await;
+    assert_eq!(saved_settings["revision"], json!(initial_rev + 1));
+
+    // Re-sending the stale revision must be rejected with 409 Conflict.
+    let stale_settings = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/settings/desktop")
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&ok_settings).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_settings.status(),
+        StatusCode::CONFLICT,
+        "stale settings revision must fail with 409 Conflict"
+    );
+
+    // Patching setup state emits SetupStateUpdated; settings write emitted SettingsUpdated.
+    let setup_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/setup-state")
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "patch": { "lastStep": "project" },
+                        "expectedDaemonEpoch": daemon.daemon_epoch()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+
+    let mut saw_settings_updated = false;
+    let mut saw_setup_updated = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        match ev {
+            DaemonEvent::SettingsUpdated { .. } => saw_settings_updated = true,
+            DaemonEvent::SetupStateUpdated { .. } => saw_setup_updated = true,
+            _ => {}
+        }
+    }
+    assert!(saw_settings_updated, "expected SettingsUpdated event");
+    assert!(saw_setup_updated, "expected SetupStateUpdated event");
+
+    // Canceling an outstanding pairing challenge invalidates its 6-digit code server-side.
+    let (canceled_ch, _) = daemon
+        .create_companion_pairing_challenge(vec![COMPANION_DESKTOP_SCOPE.into()], Some(300))
+        .unwrap();
+    assert!(daemon
+        .cancel_companion_pairing_challenge(&canceled_ch.challenge_id)
+        .unwrap());
+    let enroll_canceled = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/auth/enroll")
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "challengeId": canceled_ch.challenge_id,
+                        "sixDigitCode": canceled_ch.six_digit_code,
+                        "passphrase": passphrase,
+                        "deviceLabel": "Should Fail",
+                        "scopes": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        enroll_canceled.status(),
+        StatusCode::CONFLICT,
+        "canceled pairing challenge must be rejected server-side"
+    );
+
+    let remote_desktop_principal = Principal::RemoteDevice {
+        device_id: desktop_id.clone(),
+        scopes: vec![COMPANION_DESKTOP_SCOPE.into()],
+    };
+    assert!(daemon
+        .list_managed_devices(&remote_desktop_principal)
+        .await
+        .is_err());
+    assert!(daemon
+        .revoke_device(&remote_desktop_principal, &desktop_id, daemon.daemon_epoch())
+        .await
+        .is_err());
+
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn persisted_session_survives_daemon_restart_and_revocation_purges_it() {
+    let root = unique_temp_dir("restart-persist");
+    let passphrase = "restart-survival-passphrase";
+
+    let make_config = || {
+        let mut cfg = DaemonConfig::for_data_dir(root.clone());
+        cfg.secret_vault = SecretVaultKind::File;
+        cfg.seed_starter_campus = false;
+        cfg.companion.transport_mode = CompanionTransportMode::LanHttp;
+        cfg.companion.allowed_origin = Some(TEST_ORIGIN.to_owned());
+        cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
+        cfg
+    };
+
+    // Boot #1: set passphrase, pair a Remote PC device, verify cookie works.
+    let daemon1 = DaemonHandle::bootstrap(make_config()).await.unwrap();
+    daemon1.set_companion_passphrase(passphrase).unwrap();
+    let router1 = build_companion_router(
+        daemon1.clone(),
+        daemon1.companion_auth().clone(),
+        daemon1.ws_registry().clone(),
+    )
+    .unwrap();
+    let (device_id, cookie, _csrf) = enroll_device(
+        &daemon1,
+        &router1,
+        "Persistent Remote PC",
+        vec![COMPANION_DESKTOP_SCOPE.into()],
+        passphrase,
+    )
+    .await;
+
+    let resp1 = router1
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/snapshot")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    daemon1.graceful_shutdown().await.unwrap();
+    drop(router1);
+    drop(daemon1);
+
+    // Boot #2: fresh DaemonHandle on the same SQLite DB + FileSecretVault.
+    let daemon2 = DaemonHandle::bootstrap(make_config()).await.unwrap();
+    let router2 = build_companion_router(
+        daemon2.clone(),
+        daemon2.companion_auth().clone(),
+        daemon2.ws_registry().clone(),
+    )
+    .unwrap();
+
+    let resp2 = router2
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/snapshot")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp2.status(),
+        StatusCode::OK,
+        "persisted session cookie must remain valid after host daemon restart"
+    );
+    let snap2 = read_json(resp2).await;
+    assert_eq!(snap2["desktopAccess"], json!(true));
+
+    // Revoking the device locally immediately invalidates the persisted session.
+    daemon2.revoke_companion_device(&device_id).await.unwrap();
+    let resp_revoked = router2
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/snapshot")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_revoked.status(),
+        StatusCode::UNAUTHORIZED,
+        "revoked device session must fail closed immediately"
+    );
+
+    daemon2.graceful_shutdown().await.unwrap();
+    drop(router2);
+    drop(daemon2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn local_user_ipc_companion_admin_flow_works_for_headless_cli() {
+    let root = unique_temp_dir("headless-ipc");
+    let mut cfg = DaemonConfig::for_data_dir(root.clone());
+    cfg.secret_vault = SecretVaultKind::File;
+    cfg.seed_starter_campus = false;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttp;
+    cfg.companion.allowed_origin = Some(TEST_ORIGIN.to_owned());
+    cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
+
+    let daemon = DaemonHandle::bootstrap(cfg.clone()).await.unwrap();
+    let ipc_task = daemon.start_local_ipc_server().unwrap();
+    daemon.track_background_task(ipc_task).await;
+
+    let token = std::fs::read_to_string(root.join("run").join("local-user.token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let expected_pid: u32 = std::fs::read_to_string(root.join("run").join("daemon.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let send_ipc = |command: &str, args: Map<String, Value>| {
+        let endpoint = cfg.ipc_endpoint.clone();
+        let token = token.clone();
+        let cmd = command.to_owned();
+        async move {
+            let (mut client, _peer) =
+                connect_local_user_client_verified(&endpoint, &token, expected_pid)
+                    .await
+                    .unwrap();
+            let req_id = Uuid::new_v4().to_string();
+            let msg = LocalUserMessage::CliQuery {
+                request_id: req_id.clone(),
+                command: cmd,
+                args,
+            };
+            client
+                .write_json_timeout(&msg, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            let line = client
+                .read_line_timeout(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            let reply: LocalUserMessage = serde_json::from_str(&line).unwrap();
+            match reply {
+                LocalUserMessage::CliResponse {
+                    request_id,
+                    ok: true,
+                    payload,
+                } if request_id == req_id => payload,
+                other => panic!("unexpected IPC reply: {other:?}"),
+            }
+        }
+    };
+
+    let status0 = send_ipc("companion.status", Map::new()).await;
+    assert_eq!(status0["enabled"], json!(true));
+    assert_eq!(status0["passphraseConfigured"], json!(false));
+
+    let mut pass_args = Map::new();
+    pass_args.insert(
+        "passphrase".into(),
+        Value::String("headless-cli-passphrase".into()),
+    );
+    let set_resp = send_ipc("companion.set_passphrase", pass_args).await;
+    assert_eq!(set_resp["configured"], json!(true));
+
+    let mut pair_args = Map::new();
+    pair_args.insert(
+        "scopes".into(),
+        json!([COMPANION_DESKTOP_SCOPE]),
+    );
+    pair_args.insert("ttlSecs".into(), json!(180));
+    let pair_resp = send_ipc("companion.pair", pair_args).await;
+    assert_eq!(pair_resp["code"].as_str().unwrap().len(), 6);
+    assert!(pair_resp["pairingUrl"]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("{TEST_ORIGIN}/pair?challenge=")));
+    assert_eq!(pair_resp["scopes"], json!([COMPANION_DESKTOP_SCOPE]));
+
+    let devices_resp = send_ipc("companion.devices", Map::new()).await;
+    assert!(devices_resp["devices"].is_array());
+
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
