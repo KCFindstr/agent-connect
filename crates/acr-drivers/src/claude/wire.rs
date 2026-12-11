@@ -253,6 +253,15 @@ pub enum ClaudeSystemEvent {
         summary: Option<String>,
         usage: Option<Value>,
     },
+    TaskUpdated {
+        task_id: String,
+        #[serde(default)]
+        patch: Option<Value>,
+    },
+    CommandsChanged {
+        #[serde(default)]
+        commands: Vec<Value>,
+    },
     ApiRetry {
         attempt: u32,
         max_retries: u32,
@@ -1572,11 +1581,31 @@ pub fn normalize_claude_frame(
                         &skills,
                     );
                     for existing in &state.command_entries {
-                        if let Some(entry) = catalog
-                            .iter_mut()
-                            .find(|entry| entry.command_id == existing.command_id)
-                        {
-                            *entry = existing.clone();
+                        if let Some(entry) = catalog.iter_mut().find(|entry| {
+                            entry.command_id == existing.command_id
+                                || entry.native_spelling == existing.native_spelling
+                        }) {
+                            let pty_only = entry.exec_class == CommandExecClass::PtyOnly
+                                || existing.exec_class == CommandExecClass::PtyOnly;
+                            let mut merged = existing.clone();
+                            if pty_only {
+                                merged.exec_class = CommandExecClass::PtyOnly;
+                                merged.scheduling_policy = CommandSchedulingPolicy::QueueOnTurnSlot;
+                                if entry.exec_class == CommandExecClass::PtyOnly {
+                                    merged.command_id = entry.command_id.clone();
+                                    merged.source = entry.source;
+                                    merged.has_shell_pre_exec = false;
+                                }
+                            } else if matches!(
+                                entry.source,
+                                CommandSource::Skill | CommandSource::Plugin
+                            ) && !matches!(
+                                existing.source,
+                                CommandSource::Skill | CommandSource::Plugin
+                            ) {
+                                merged.has_shell_pre_exec |= entry.has_shell_pre_exec;
+                            }
+                            *entry = merged;
                         } else if existing.command_id == "plan"
                             || !matches!(
                                 existing.source,
@@ -1589,6 +1618,8 @@ pub fn normalize_claude_frame(
                     catalog.retain(|entry| {
                         entry.command_id == "plan" || entry.native_spelling != "/plan"
                     });
+                    let mut seen_spellings = HashSet::new();
+                    catalog.retain(|entry| seen_spellings.insert(entry.native_spelling.clone()));
                     if !state.command_catalog_reported || catalog != state.command_entries {
                         state.command_catalog_reported = true;
                         state.command_entries = catalog.clone();
@@ -1757,7 +1788,7 @@ pub fn normalize_claude_frame(
             } => {
                 if state.background_tasks.contains(&task_id) {
                     out.push((
-                        false,
+                        true,
                         FencedDriverEvent {
                             fence: fence.clone(),
                             thread_scope: ThreadScope::Lead,
@@ -1776,7 +1807,7 @@ pub fn normalize_claude_frame(
                     || !state.background_tasks.contains(&task_id)
                 {
                     out.push((
-                        false,
+                        true,
                         FencedDriverEvent {
                             fence: fence.clone(),
                             thread_scope: ThreadScope::Child {
@@ -1820,11 +1851,25 @@ pub fn normalize_claude_frame(
                         },
                     ));
                 }
-                let was_subagent = tool_use_id
+                let mut matched_tuid = tool_use_id;
+                let mut was_subagent = matched_tuid
                     .as_ref()
                     .and_then(|tuid| state.known_subagents.remove(tuid))
                     .is_some();
-                if let Some(tuid) = tool_use_id {
+                if !was_subagent {
+                    if let Some(found_tuid) = state
+                        .known_subagents
+                        .iter()
+                        .find_map(|(k, v)| (v == &task_id).then(|| k.clone()))
+                    {
+                        state.known_subagents.remove(&found_tuid);
+                        if matched_tuid.is_none() {
+                            matched_tuid = Some(found_tuid);
+                        }
+                        was_subagent = true;
+                    }
+                }
+                if let Some(tuid) = matched_tuid {
                     if let Some(removed) = state.orphan_child_frames.remove(&tuid) {
                         let removed_bytes: usize =
                             removed.iter().map(estimate_claude_frame_bytes).sum();
@@ -1928,7 +1973,41 @@ pub fn normalize_claude_frame(
                     ));
                 }
             }
-            ClaudeSystemEvent::CompactBoundary { .. } | ClaudeSystemEvent::Other => {}
+            ClaudeSystemEvent::CommandsChanged { commands } => {
+                if !commands.is_empty() {
+                    let existing_pty: HashSet<String> = state
+                        .command_entries
+                        .iter()
+                        .filter(|entry| entry.exec_class == CommandExecClass::PtyOnly)
+                        .map(|entry| entry.native_spelling.clone())
+                        .collect();
+                    let mut catalog = parse_claude_command_rows(&commands);
+                    for entry in &mut catalog {
+                        if existing_pty.contains(&entry.native_spelling) {
+                            entry.exec_class = CommandExecClass::PtyOnly;
+                            entry.scheduling_policy = CommandSchedulingPolicy::QueueOnTurnSlot;
+                            entry.has_shell_pre_exec = false;
+                        }
+                    }
+                    if !state.command_catalog_reported || catalog != state.command_entries {
+                        state.command_catalog_reported = true;
+                        state.command_entries = catalog.clone();
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Lead,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: now,
+                                event: DriverEvent::CommandCatalogDiscovered { entries: catalog },
+                            },
+                        ));
+                    }
+                }
+            }
+            ClaudeSystemEvent::TaskUpdated { .. }
+            | ClaudeSystemEvent::CompactBoundary { .. }
+            | ClaudeSystemEvent::Other => {}
         },
         ClaudeInboundFrame::CommandLifecycle {
             command_uuid,
@@ -2013,6 +2092,8 @@ pub fn normalize_claude_frame(
                             .insert(parent_tool_use_id.clone(), id.to_owned());
                     }
                 }
+            } else if event["type"] == "message_stop" {
+                state.stream_item_ids.remove(&parent_tool_use_id);
             }
             // Thinking streams only with `showThinkingSummaries`; otherwise the block start still
             // tells the room that the model is thinking.
@@ -2170,60 +2251,47 @@ pub fn normalize_claude_frame(
             let origin = state.current_origin();
             if let Some(blocks) = message.get("content").and_then(Value::as_array) {
                 use crate::protocol::{append_bounded_text, MAX_ASSISTANT_TEXT_BYTES};
-                let mut text = String::new();
-                let mut truncated = false;
-                for part in blocks
-                    .iter()
-                    .filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str())
-                {
-                    truncated |= append_bounded_text(&mut text, part, MAX_ASSISTANT_TEXT_BYTES);
-                    if truncated {
-                        break;
+                // Keep `stream_item_ids` intact across per-block `assistant` frames (Claude emits
+                // one `assistant` frame per content block: thinking, text, tool_use); it is cleared
+                // on `stream_event(message_stop)` and on `Result`.
+                let stream_id = state.stream_item_ids.get(&parent_tool_use_id).cloned();
+                let base_id = message["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or(stream_id)
+                    .or(uuid);
+                let mut text_buf = String::new();
+                let mut text_truncated = false;
+                let mut text_segments_emitted = 0usize;
+                let flush_text = |text_buf: &mut String,
+                                  text_truncated: &mut bool,
+                                  text_segments_emitted: &mut usize,
+                                  state: &mut ClaudeNormalizerState,
+                                  out: &mut Vec<(bool, FencedDriverEvent)>| {
+                    if text_buf.is_empty() {
+                        return;
                     }
-                }
-                let stream_id = state.stream_item_ids.remove(&parent_tool_use_id);
-                let thinking_id = message["id"].as_str().or(stream_id.as_deref());
-                for thought in blocks
-                    .iter()
-                    .filter(|block| block["type"] == "thinking")
-                    .filter_map(|block| block["thinking"].as_str())
-                    .filter(|text| !text.is_empty())
-                {
-                    let mut bounded = String::new();
-                    append_bounded_text(&mut bounded, thought, MAX_ASSISTANT_TEXT_BYTES);
-                    out.push((
-                        false,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: thread_scope.clone(),
-                            origin,
-                            emitted_at: now,
-                            event: DriverEvent::Thinking {
-                                turn_id: turn_id.clone(),
-                                child_id: child_id.clone(),
-                                item_id: thinking_id.map(thinking_item_id),
-                                text: bounded,
-                                snapshot: true,
-                            },
-                        },
-                    ));
-                }
-                if !text.is_empty() {
                     if child_id.is_none() {
                         state.lead_assistant_text_seen = true;
                     }
-                    let item_id = message["id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or(stream_id)
-                        .or(uuid)
+                    let text = std::mem::take(text_buf);
+                    let truncated = std::mem::take(text_truncated);
+                    let item_id = base_id
+                        .as_ref()
+                        .map(|id| {
+                            if *text_segments_emitted == 0 {
+                                id.clone()
+                            } else {
+                                format!("{id}:part-{}", *text_segments_emitted)
+                            }
+                        })
                         .or_else(|| {
                             Some(format!(
                                 "claude-assistant-{}",
                                 now.timestamp_nanos_opt().unwrap_or_default()
                             ))
                         });
+                    *text_segments_emitted += 1;
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -2239,99 +2307,162 @@ pub fn normalize_claude_frame(
                             },
                         },
                     ));
-                }
+                };
+
                 for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        let tool_call_id = block
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let tool_name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        if child_id.is_none()
-                            && matches!(
-                                tool_name.as_str(),
-                                "TodoWrite" | "TaskCreate" | "TaskUpdate"
-                            )
-                        {
-                            if let Some(event) = state.update_task_list(
-                                &turn_id,
-                                &tool_name,
-                                &tool_call_id,
-                                &block["input"],
-                            ) {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(part) = block.get("text").and_then(Value::as_str) {
+                                if !text_truncated {
+                                    text_truncated |= append_bounded_text(
+                                        &mut text_buf,
+                                        part,
+                                        MAX_ASSISTANT_TEXT_BYTES,
+                                    );
+                                }
+                            }
+                        }
+                        Some("thinking") => {
+                            flush_text(
+                                &mut text_buf,
+                                &mut text_truncated,
+                                &mut text_segments_emitted,
+                                state,
+                                &mut out,
+                            );
+                            if let Some(thought) = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            {
+                                let mut bounded = String::new();
+                                append_bounded_text(&mut bounded, thought, MAX_ASSISTANT_TEXT_BYTES);
                                 out.push((
-                                    true,
+                                    false,
                                     FencedDriverEvent {
                                         fence: fence.clone(),
-                                        thread_scope: ThreadScope::Lead,
+                                        thread_scope: thread_scope.clone(),
                                         origin,
                                         emitted_at: now,
-                                        event,
+                                        event: DriverEvent::Thinking {
+                                            turn_id: turn_id.clone(),
+                                            child_id: child_id.clone(),
+                                            item_id: base_id.as_deref().map(thinking_item_id),
+                                            text: bounded,
+                                            snapshot: true,
+                                        },
                                     },
                                 ));
                             }
                         }
-                        if matches!(
-                            tool_name.as_str(),
-                            "CronCreate"
-                                | "CronDelete"
-                                | "ScheduleWakeup"
-                                | "TaskStop"
-                                | "KillShell"
-                        ) && child_id.is_none()
-                        {
-                            if let Some(input) = block.get("input") {
-                                if state.pending_bg_tools.len() < 32 {
-                                    state.pending_bg_tools.insert(
-                                        tool_call_id.clone(),
-                                        (tool_name.clone(), input.clone()),
-                                    );
+                        Some("tool_use") => {
+                            flush_text(
+                                &mut text_buf,
+                                &mut text_truncated,
+                                &mut text_segments_emitted,
+                                state,
+                                &mut out,
+                            );
+                            let tool_call_id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let tool_name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            if child_id.is_none()
+                                && matches!(
+                                    tool_name.as_str(),
+                                    "TodoWrite" | "TaskCreate" | "TaskUpdate"
+                                )
+                            {
+                                if let Some(event) = state.update_task_list(
+                                    &turn_id,
+                                    &tool_name,
+                                    &tool_call_id,
+                                    &block["input"],
+                                ) {
+                                    out.push((
+                                        true,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Lead,
+                                            origin,
+                                            emitted_at: now,
+                                            event,
+                                        },
+                                    ));
                                 }
                             }
-                        }
-                        if matches!(
-                            tool_name.as_str(),
-                            "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
-                        ) {
-                            if let Some(input) = block.get("input").filter(|input| {
-                                input.to_string().len() <= acr_core::review::FILE_DIFF_LIMIT * 2
-                            }) {
-                                if state.pending_edits.len() < 16 {
-                                    state.pending_edits.insert(
-                                        tool_call_id.clone(),
-                                        (tool_name.clone(), input.clone()),
-                                    );
+                            if matches!(
+                                tool_name.as_str(),
+                                "CronCreate"
+                                    | "CronDelete"
+                                    | "ScheduleWakeup"
+                                    | "TaskStop"
+                                    | "KillShell"
+                            ) && child_id.is_none()
+                            {
+                                if let Some(input) = block.get("input") {
+                                    if state.pending_bg_tools.len() < 32 {
+                                        state.pending_bg_tools.insert(
+                                            tool_call_id.clone(),
+                                            (tool_name.clone(), input.clone()),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        let input = block
-                            .get("input")
-                            .map(redact_claude_value)
-                            .unwrap_or(Value::Null);
-                        out.push((
-                            false,
-                            FencedDriverEvent {
-                                fence: fence.clone(),
-                                thread_scope: thread_scope.clone(),
-                                origin,
-                                emitted_at: now,
-                                event: DriverEvent::ToolStarted {
-                                    turn_id: turn_id.clone(),
-                                    child_id: child_id.clone(),
-                                    tool_call_id,
-                                    tool_name,
-                                    input,
-                                    category: None,
+                            if matches!(
+                                tool_name.as_str(),
+                                "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
+                            ) {
+                                if let Some(input) = block.get("input").filter(|input| {
+                                    input.to_string().len()
+                                        <= acr_core::review::FILE_DIFF_LIMIT * 2
+                                }) {
+                                    if state.pending_edits.len() < 16 {
+                                        state.pending_edits.insert(
+                                            tool_call_id.clone(),
+                                            (tool_name.clone(), input.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                            let input = block
+                                .get("input")
+                                .map(redact_claude_value)
+                                .unwrap_or(Value::Null);
+                            out.push((
+                                false,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: thread_scope.clone(),
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::ToolStarted {
+                                        turn_id: turn_id.clone(),
+                                        child_id: child_id.clone(),
+                                        tool_call_id,
+                                        tool_name,
+                                        input,
+                                        category: None,
+                                    },
                                 },
-                            },
-                        ));
+                            ));
+                        }
+                        _ => {}
                     }
                 }
+                flush_text(
+                    &mut text_buf,
+                    &mut text_truncated,
+                    &mut text_segments_emitted,
+                    state,
+                    &mut out,
+                );
             }
         }
         ClaudeInboundFrame::RateLimitEvent {
@@ -2574,6 +2705,8 @@ pub fn normalize_claude_frame(
             }
             state.lead_assistant_text_seen = false;
             state.stream_item_ids.clear();
+            state.pending_edits.clear();
+            state.pending_bg_tools.clear();
             state.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
             out.push((
                 true,
@@ -2725,6 +2858,8 @@ pub fn normalize_claude_frame(
                             }
                         }
                     }
+                    let output_summary =
+                        extract_claude_tool_output_summary(block, tool_use_result.as_ref());
                     out.push((
                         false,
                         FencedDriverEvent {
@@ -2737,7 +2872,7 @@ pub fn normalize_claude_frame(
                                 child_id: child_id.clone(),
                                 tool_call_id: id.to_owned(),
                                 succeeded,
-                                output_summary: None,
+                                output_summary,
                             },
                         },
                     ));
@@ -3139,9 +3274,21 @@ pub fn build_claude_command_catalog(
         });
     }
     for skill in skills {
-        entries.retain(|entry| entry.native_spelling.strip_prefix('/') != Some(skill.as_str()));
+        let clean = skill.trim_start_matches('/');
+        if clean.is_empty() || clean == "clear" || clean.starts_with("__") {
+            continue;
+        }
+        // Preserve `terminal_slash_commands` (`PtyOnly`) precedence over skills with the same name
+        // (e.g. live Claude lists `doctor` in both `terminal_slash_commands` and `skills`).
+        if term_set.contains(clean)
+            || clean == "usage"
+            || acr_core::command_registry::is_terminal_command(clean)
+        {
+            continue;
+        }
+        entries.retain(|entry| entry.native_spelling.strip_prefix('/') != Some(clean));
         if let Some(mut entry) =
-            acr_core::command_registry::skill_command(skill, None, None, skill.contains(':'), false)
+            acr_core::command_registry::skill_command(clean, None, None, clean.contains(':'), false)
         {
             // Claude can run dynamic shell substitutions before a tool permission request.
             entry.has_shell_pre_exec = true;
@@ -3149,6 +3296,178 @@ pub fn build_claude_command_catalog(
         }
     }
     entries
+}
+
+fn clean_claude_command_text(text: &str) -> Option<String> {
+    let cleaned: String = redact_sensitive_text(
+        &acr_core::redaction::strip_bidi_overrides(text.trim()),
+    )
+    .chars()
+    .take(300)
+    .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Parses Claude `initialize.commands` or `system:commands_changed.commands` rows into
+/// deduplicated `CommandEntry` values (deduplicated by `native_spelling` and `command_id`).
+pub fn parse_claude_command_rows(rows: &[Value]) -> Vec<CommandEntry> {
+    use acr_core::command_registry::{native_plan_command, skill_command};
+
+    let mut entries = vec![native_plan_command(false)];
+    let mut seen_ids = HashSet::new();
+    let mut seen_spellings = HashSet::new();
+    seen_ids.insert("plan".to_owned());
+    seen_spellings.insert("/plan".to_owned());
+
+    for row in rows.iter().take(500) {
+        let Some(name) = row["name"].as_str().or_else(|| row.as_str()) else {
+            continue;
+        };
+        let clean_name = name.trim_start_matches('/');
+        if clean_name.is_empty()
+            || clean_name == "plan"
+            || clean_name == "clear"
+            || clean_name.starts_with("__")
+            || row["userInvocable"].as_bool() == Some(false)
+            || row["user-invocable"].as_bool() == Some(false)
+        {
+            continue;
+        }
+        let source = row["source"].as_str().or_else(|| row["type"].as_str());
+        let is_builtin = row["builtin"].as_bool() == Some(true)
+            || matches!(source, Some("builtin" | "built-in"));
+        let native = is_builtin || matches!(clean_name, "compact" | "model" | "stop" | "usage");
+        let description = row["menuDescription"]
+            .as_str()
+            .or_else(|| row["description"].as_str());
+        let arg_hint = row["argumentHint"]
+            .as_str()
+            .or_else(|| row["argHint"].as_str());
+        let entry = if native {
+            build_claude_command_catalog(&[clean_name.to_owned()], &[], &[])
+                .pop()
+                .map(|mut entry| {
+                    entry.description = description
+                        .and_then(clean_claude_command_text)
+                        .or(entry.description);
+                    if let Some(hint) = arg_hint.and_then(clean_claude_command_text) {
+                        entry.arg_hint = Some(hint.clone());
+                        entry.arg_schema = CommandArgSchema::Freeform { hint };
+                    }
+                    entry
+                })
+        } else {
+            skill_command(
+                clean_name,
+                description,
+                arg_hint,
+                clean_name.contains(':') || source == Some("plugin"),
+                false,
+            )
+        };
+        if let Some(mut entry) = entry {
+            if seen_ids.insert(entry.command_id.clone())
+                && seen_spellings.insert(entry.native_spelling.clone())
+            {
+                if !native {
+                    entry.has_shell_pre_exec = row["hasShellPreExec"].as_bool().unwrap_or(true);
+                }
+                entries.push(entry);
+            }
+        }
+    }
+    entries
+}
+
+fn extract_claude_tool_output_summary(
+    block: &Value,
+    tool_use_result: Option<&Value>,
+) -> Option<String> {
+    const MAX_TOOL_OUTPUT_SUMMARY_BYTES: usize = 4096;
+    let mut text = String::new();
+    if let Some(content) = block.get("content") {
+        match content {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    crate::protocol::append_bounded_text(
+                        &mut text,
+                        &redact_sensitive_text(trimmed),
+                        MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                    );
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(piece) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !text.is_empty() {
+                            crate::protocol::append_bounded_text(
+                                &mut text,
+                                "\n",
+                                MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                            );
+                        }
+                        if crate::protocol::append_bounded_text(
+                            &mut text,
+                            &redact_sensitive_text(piece),
+                            MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if text.is_empty() {
+        if let Some(result) = tool_use_result {
+            match result {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        crate::protocol::append_bounded_text(
+                            &mut text,
+                            &redact_sensitive_text(trimmed),
+                            MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                        );
+                    }
+                }
+                Value::Object(map) => {
+                    for key in ["stdout", "stderr", "content", "text", "result"] {
+                        if let Some(piece) = map
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !text.is_empty() {
+                                crate::protocol::append_bounded_text(
+                                    &mut text,
+                                    "\n",
+                                    MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                                );
+                            }
+                            if crate::protocol::append_bounded_text(
+                                &mut text,
+                                &redact_sensitive_text(piece),
+                                MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// Validates and builds the outbound `control_response` JSON for a LIVE pending approval (`P0.4`).

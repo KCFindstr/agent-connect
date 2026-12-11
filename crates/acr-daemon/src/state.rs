@@ -65,6 +65,42 @@ use crate::vault::{KeyringOrFileSecretVault, KeyringSecretVault};
 use crate::vault::{FileSecretVault, MemorySecretVault, SecretVault};
 use crate::worktree::WorktreeManager;
 
+/// Maximum allowed size (10 MiB) for a user-uploaded whiteboard artifact.
+pub const MAX_UPLOADED_ARTIFACT_BYTES: u64 = 10 * 1024 * 1024;
+/// Upper bound on base64-encoded payload length for `MAX_UPLOADED_ARTIFACT_BYTES`.
+const MAX_UPLOADED_ARTIFACT_BASE64_BYTES: usize = 14 * 1024 * 1024;
+
+/// Decodes a standard base64-encoded uploaded whiteboard artifact payload, enforcing the 10 MiB cap.
+pub fn decode_uploaded_artifact_base64(bytes_base64: &str) -> CoreResult<Vec<u8>> {
+    let trimmed = bytes_base64.trim();
+    if trimmed.len() > MAX_UPLOADED_ARTIFACT_BASE64_BYTES {
+        return Err(CoreError::rejected(
+            RejectionCode::PolicyDenied,
+            format!(
+                "uploaded artifact exceeds maximum allowed ceiling ({MAX_UPLOADED_ARTIFACT_BYTES} bytes)"
+            ),
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "invalid base64 uploaded artifact payload",
+            )
+        })?;
+    if u64::try_from(decoded.len()).unwrap_or(u64::MAX) > MAX_UPLOADED_ARTIFACT_BYTES {
+        return Err(CoreError::rejected(
+            RejectionCode::PolicyDenied,
+            format!(
+                "uploaded artifact size ({} bytes) exceeds maximum allowed ceiling ({MAX_UPLOADED_ARTIFACT_BYTES} bytes)",
+                decoded.len()
+            ),
+        ));
+    }
+    Ok(decoded)
+}
+
 /// Registered local preview origin approved by the daemon (P0-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredPreviewOrigin {
@@ -849,6 +885,15 @@ impl DaemonHandle {
                 .filter(|a| a.seat_id == snap.seat_id)
                 .cloned()
                 .collect();
+            for subagent in &mut snap.subagents {
+                subagent.pending_approval_count = snap
+                    .pending_approvals
+                    .iter()
+                    .filter(|a| a.child_id.as_deref() == Some(subagent.child_id.as_str()))
+                    .count()
+                    .try_into()
+                    .unwrap_or(u32::MAX);
+            }
         }
         let mut views = self.workspace_views().await?;
         for snap in &mut runtimes {
@@ -2156,6 +2201,100 @@ impl DaemonHandle {
         Ok(art)
     }
 
+    /// Durably pins a binary or text uploaded file directly into content-addressed `blobs_dir`
+    /// (max 10 MiB) without touching the user's Git workspace.
+    pub async fn pin_uploaded_artifact(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        file_name: &str,
+        mime_type: Option<&str>,
+        bytes: Vec<u8>,
+        title: Option<&str>,
+    ) -> CoreResult<WhiteboardArtifact> {
+        let clean_filename = sanitize_generated_artifact_filename(file_name)?;
+        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if byte_len > MAX_UPLOADED_ARTIFACT_BYTES {
+            return Err(CoreError::rejected(
+                RejectionCode::PolicyDenied,
+                format!(
+                    "uploaded artifact size ({byte_len} bytes) exceeds maximum allowed ceiling ({MAX_UPLOADED_ARTIFACT_BYTES} bytes)"
+                ),
+            ));
+        }
+        let fallback_title = clean_filename
+            .rsplit('/')
+            .next()
+            .unwrap_or(clean_filename.as_str());
+        let raw_title = title
+            .map(strip_bidi_overrides)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| strip_bidi_overrides(fallback_title).trim().to_owned());
+        if raw_title.is_empty() {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "uploaded artifact title must not be empty",
+            ));
+        }
+
+        let _ = self.store.get_project(project_id).await?;
+        self.store
+            .verify_remote_project_write(principal, project_id)
+            .await?;
+
+        let sha256_hex = hex::encode(Sha256::digest(&bytes));
+        let byte_size = i64::try_from(bytes.len()).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "artifact byte size overflow")
+        })?;
+        let resolved_mime = resolve_artifact_mime_type(mime_type, &clean_filename, &bytes);
+        let blobs_dir = self.config.blobs_dir.clone();
+        let sha_for_task = sha256_hex.clone();
+        let blob_path = tokio::task::spawn_blocking(move || {
+            publish_content_addressed_blob(
+                &blobs_dir,
+                &bytes,
+                &sha_for_task,
+                MAX_UPLOADED_ARTIFACT_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))??;
+
+        let art = self
+            .store
+            .pin_whiteboard_artifact_authorized(
+                principal,
+                project_id,
+                &raw_title,
+                &sha256_hex,
+                byte_size,
+                &resolved_mime,
+                ArtifactProvenance::Generated {
+                    producer: "upload".into(),
+                    rel_path: clean_filename,
+                },
+                &blob_path.to_string_lossy(),
+                None,
+            )
+            .await?;
+
+        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+            project_id: project_id.clone(),
+        });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(project_id),
+            None,
+            "Whiteboard artifact uploaded",
+            None,
+        )
+        .await;
+        Ok(art)
+    }
+
     pub async fn post_human_whiteboard_message(
         &self,
         project_id: &ProjectId,
@@ -2410,66 +2549,77 @@ impl DaemonHandle {
                 undelivered_seat_ids.push(owner_seat_id);
                 continue;
             };
-            let mut body = if is_zh {
-                format!(
-                    "[{}](acr://agent/{}) 以下白板任务已指派给你（共 {} 项）：",
-                    owner_name,
-                    owner_seat_id,
-                    owner_tasks.len()
-                )
-            } else {
-                format!(
-                    "[{}](acr://agent/{}) Assigned whiteboard tasks ({}):",
-                    owner_name,
-                    owner_seat_id,
-                    owner_tasks.len()
-                )
-            };
-            for task in &owner_tasks {
-                body.push_str(&format!("\n- **{}** (`{}`)", task.title, task.task_id));
-                let desc = task.description_md.trim();
-                if !desc.is_empty() {
-                    let snippet: String = desc.chars().take(400).collect();
-                    body.push_str(&format!("\n  {}", snippet.replace('\n', "\n  ")));
+            let chunks = build_whiteboard_handoff_chunks(
+                owner_name,
+                &owner_seat_id,
+                &owner_tasks,
+                is_zh,
+                acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT,
+            );
+            let targets = [owner_seat_id.clone()];
+            let mut owner_sent_any = false;
+            let mut owner_failed = false;
+
+            for (body, chunk_tasks) in chunks {
+                let delivered = match self
+                    .store
+                    .post_inbox_board_message(
+                        principal,
+                        project_id,
+                        author_label,
+                        &body,
+                        &targets,
+                        acr_core::inbox::InboxKind::Handoff,
+                    )
+                    .await
+                {
+                    Ok(posted) => posted.as_ref().is_some_and(|(_, items)| {
+                        items.iter().any(|item| item.target_seat_id == owner_seat_id)
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            project_id = %project_id,
+                            seat_id = %owner_seat_id,
+                            error = %err,
+                            "failed delivering whiteboard task batch to owner"
+                        );
+                        false
+                    }
+                };
+                if delivered {
+                    owner_sent_any = true;
+                    let task_versions: Vec<(acr_core::ids::TaskId, i64)> = chunk_tasks
+                        .iter()
+                        .map(|t| (t.task_id.clone(), t.version))
+                        .collect();
+                    if let Err(err) = self
+                        .store
+                        .mark_whiteboard_tasks_seen_by_assignee(
+                            project_id,
+                            &owner_seat_id,
+                            &task_versions,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            project_id = %project_id,
+                            seat_id = %owner_seat_id,
+                            error = %err,
+                            "failed marking whiteboard tasks seen after sending batch to owner"
+                        );
+                    }
+                    sent_task_count = sent_task_count
+                        .saturating_add(u32::try_from(task_versions.len()).unwrap_or(u32::MAX));
+                } else {
+                    owner_failed = true;
+                    break;
                 }
             }
-            let targets = [owner_seat_id.clone()];
-            let delivered = match self
-                .store
-                .post_inbox_board_message(
-                    principal,
-                    project_id,
-                    author_label,
-                    &body,
-                    &targets,
-                    acr_core::inbox::InboxKind::Handoff,
-                )
-                .await
-            {
-                Ok(posted) => posted.as_ref().is_some_and(|(_, items)| {
-                    items.iter().any(|item| item.target_seat_id == owner_seat_id)
-                }),
-                Err(err) => {
-                    tracing::warn!(
-                        project_id = %project_id,
-                        seat_id = %owner_seat_id,
-                        error = %err,
-                        "failed delivering whiteboard task batch to owner"
-                    );
-                    false
-                }
-            };
-            if delivered {
-                let ids: Vec<acr_core::ids::TaskId> =
-                    owner_tasks.iter().map(|t| t.task_id.clone()).collect();
-                let _ = self
-                    .store
-                    .mark_whiteboard_tasks_seen_by_assignee(project_id, &owner_seat_id, &ids)
-                    .await;
-                sent_task_count =
-                    sent_task_count.saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                sent_seat_ids.push(owner_seat_id);
-            } else {
+
+            if owner_sent_any {
+                sent_seat_ids.push(owner_seat_id.clone());
+            }
+            if owner_failed || !owner_sent_any {
                 undelivered_seat_ids.push(owner_seat_id);
             }
         }
@@ -3347,6 +3497,258 @@ mod command_catalog_tests {
         );
         assert!(windows_explorer_select_raw_arg(r#"D:\bad"quote.txt"#).is_err());
     }
+
+    #[tokio::test]
+    async fn pin_uploaded_artifact_stores_binary_blob_and_enforces_size_limit() {
+        let mut config = DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let project_id: ProjectId = "proj-starter-guild".into();
+        let mut events = daemon.subscribe_events();
+
+        // PNG magic header + dummy payload.
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let decoded = decode_uploaded_artifact_base64(&encoded).unwrap();
+        assert_eq!(decoded, png_bytes);
+
+        let art = daemon
+            .pin_uploaded_artifact(
+                &Principal::Desktop,
+                &project_id,
+                "mockup.png",
+                None,
+                decoded,
+                Some("Design Mockup"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(art.title, "Design Mockup");
+        assert_eq!(art.mime_type, "image/png");
+        assert_eq!(art.byte_size, png_bytes.len() as i64);
+
+        let (read_mime, read_bytes) = daemon
+            .read_whiteboard_artifact(&project_id, &art.artifact_id)
+            .await
+            .unwrap();
+        assert_eq!(read_mime, "image/png");
+        assert_eq!(read_bytes, png_bytes);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+            ev,
+            DaemonEvent::WhiteboardUpdated { project_id: pid } if pid == project_id
+        )));
+
+        // Exceeding 10 MiB is rejected with PolicyDenied.
+        let oversized = vec![0u8; (MAX_UPLOADED_ARTIFACT_BYTES as usize) + 1];
+        let err = daemon
+            .pin_uploaded_artifact(
+                &Principal::Desktop,
+                &project_id,
+                "huge.bin",
+                None,
+                oversized,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::PolicyDenied);
+    }
+
+    #[test]
+    fn whiteboard_handoff_chunks_keep_every_task_within_peer_message_limit() {
+        let make_task = |id: &str, title: &str, desc: String| WhiteboardTask {
+            task_id: id.to_owned(),
+            project_id: "pod-1".to_owned(),
+            title: title.to_owned(),
+            description_md: desc,
+            status: WhiteboardTaskStatus::Todo,
+            claimed_by_seat_id: Some("seat-1".to_owned()),
+            version: 1,
+            assignee_seen_version: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let tasks = vec![
+            make_task("task-1", "First long task", "a\n".repeat(1500)),
+            make_task("task-2", "Second long task", "b".repeat(2500)),
+            make_task("task-3", "Third long task", "c".repeat(2500)),
+        ];
+        let task_refs: Vec<&WhiteboardTask> = tasks.iter().collect();
+        // Tight limit forces splitting into multiple bounded messages without dropping any task.
+        let limit = 4000;
+        let chunks =
+            build_whiteboard_handoff_chunks("Claude", "seat-1", &task_refs, false, limit);
+        assert!(
+            chunks.len() >= 2,
+            "3 long tasks should split into multiple chunks under 4000-char limit"
+        );
+        let mut seen_ids = Vec::new();
+        for (body, chunk_tasks) in &chunks {
+            assert!(
+                body.chars().count() <= limit,
+                "chunk exceeded limit: {} > {}",
+                body.chars().count(),
+                limit
+            );
+            for task in chunk_tasks {
+                assert!(
+                    body.contains(&task.task_id),
+                    "chunk body must include task id {}",
+                    task.task_id
+                );
+                assert!(
+                    body.contains(&task.title),
+                    "chunk body must include task title {}",
+                    task.title
+                );
+                seen_ids.push(task.task_id.clone());
+            }
+        }
+        assert_eq!(seen_ids, vec!["task-1", "task-2", "task-3"]);
+    }
+}
+
+fn format_whiteboard_handoff_header(
+    owner_name: &str,
+    owner_seat_id: &str,
+    total_tasks: usize,
+    part_index: usize,
+    part_count: usize,
+    is_zh: bool,
+) -> String {
+    if part_count <= 1 {
+        if is_zh {
+            format!(
+                "[{}](acr://agent/{}) 以下白板任务已指派给你（共 {} 项）：",
+                owner_name, owner_seat_id, total_tasks
+            )
+        } else {
+            format!(
+                "[{}](acr://agent/{}) Assigned whiteboard tasks ({}):",
+                owner_name, owner_seat_id, total_tasks
+            )
+        }
+    } else if is_zh {
+        format!(
+            "[{}](acr://agent/{}) 以下白板任务已指派给你（第 {}/{} 批，共 {} 项）：",
+            owner_name, owner_seat_id, part_index, part_count, total_tasks
+        )
+    } else {
+        format!(
+            "[{}](acr://agent/{}) Assigned whiteboard tasks (part {}/{}, {} total):",
+            owner_name, owner_seat_id, part_index, part_count, total_tasks
+        )
+    }
+}
+
+fn format_whiteboard_handoff_task_block(task: &WhiteboardTask, max_block_chars: usize) -> String {
+    let mut block = format!("\n- **{}** (`{}`)", task.title, task.task_id);
+    let head_len = block.chars().count();
+    let desc = task.description_md.trim();
+    if desc.is_empty() || max_block_chars <= head_len + 4 {
+        return block;
+    }
+
+    const MAX_EXCERPT_CHARS: usize = 2000;
+    const TRUNCATION_NOTE: &str = "\n  ...(truncated; call board_list_tasks for full details)";
+    let note_len = TRUNCATION_NOTE.chars().count();
+    let indented = format!("\n  {}", desc.replace('\n', "\n  "));
+    let remaining = max_block_chars.saturating_sub(head_len);
+
+    if indented.chars().count() <= remaining && desc.chars().count() <= MAX_EXCERPT_CHARS {
+        block.push_str(&indented);
+        return block;
+    }
+
+    // Account for `\n  ` indentation and the truncation notice so the final formatted block stays
+    // strictly within `max_block_chars`.
+    let max_indented_chars = remaining.saturating_sub(note_len);
+    if max_indented_chars <= 3 {
+        if remaining >= note_len {
+            block.push_str(TRUNCATION_NOTE);
+        }
+        return block;
+    }
+    let mut excerpt = String::from("\n  ");
+    let mut raw_count = 0usize;
+    let mut out_count = 3usize; // "\n  "
+    for ch in desc.chars() {
+        if raw_count >= MAX_EXCERPT_CHARS {
+            break;
+        }
+        let step = if ch == '\n' { 3 } else { 1 };
+        if out_count + step > max_indented_chars {
+            break;
+        }
+        if ch == '\n' {
+            excerpt.push_str("\n  ");
+        } else {
+            excerpt.push(ch);
+        }
+        raw_count += 1;
+        out_count += step;
+    }
+    block.push_str(&excerpt);
+    block.push_str(TRUNCATION_NOTE);
+    block
+}
+
+fn build_whiteboard_handoff_chunks<'a>(
+    owner_name: &str,
+    owner_seat_id: &str,
+    owner_tasks: &[&'a WhiteboardTask],
+    is_zh: bool,
+    max_chars: usize,
+) -> Vec<(String, Vec<&'a WhiteboardTask>)> {
+    if owner_tasks.is_empty() {
+        return Vec::new();
+    }
+    let total = owner_tasks.len();
+    let worst_header_len =
+        format_whiteboard_handoff_header(owner_name, owner_seat_id, total, total, total, is_zh)
+            .chars()
+            .count();
+    let body_budget = max_chars.saturating_sub(worst_header_len).max(128);
+
+    let mut raw_chunks: Vec<(String, Vec<&'a WhiteboardTask>)> = Vec::new();
+    let mut current_blocks = String::new();
+    let mut current_len = 0usize;
+    let mut current_tasks: Vec<&'a WhiteboardTask> = Vec::new();
+
+    for &task in owner_tasks {
+        let block = format_whiteboard_handoff_task_block(task, body_budget);
+        let block_len = block.chars().count();
+        if !current_tasks.is_empty() && current_len + block_len > body_budget {
+            raw_chunks.push((
+                std::mem::take(&mut current_blocks),
+                std::mem::take(&mut current_tasks),
+            ));
+            current_len = 0;
+        }
+        current_blocks.push_str(&block);
+        current_len += block_len;
+        current_tasks.push(task);
+    }
+    if !current_tasks.is_empty() {
+        raw_chunks.push((current_blocks, current_tasks));
+    }
+
+    let part_count = raw_chunks.len();
+    raw_chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (blocks, tasks))| {
+            let header = format_whiteboard_handoff_header(
+                owner_name,
+                owner_seat_id,
+                total,
+                idx + 1,
+                part_count,
+                is_zh,
+            );
+            (format!("{header}{blocks}"), tasks)
+        })
+        .collect()
 }
 
 #[cfg(windows)]

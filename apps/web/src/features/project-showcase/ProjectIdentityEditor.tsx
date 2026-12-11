@@ -12,7 +12,7 @@ import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { hasProjectChanges, isValidProjectName } from "../../services";
 import { projectSavingKey, useGuildStore } from "../../stores";
-import { GuildBadge, GuildButton, GuildTextField, PodShapeGlyph, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildTextField, PodShapeGlyph } from "../../ui";
 import { recordRecentRepoPath } from "../shared/localPathSuggestions";
 import { AccentSwatchPicker, ShapeGlyphPicker } from "../shared/PodIdentityPickers";
 import { POD_NAME_MAX_LENGTH } from "../shared/podIdentityPalette";
@@ -74,9 +74,8 @@ export function ProjectIdentityEditorProvider({ pod, confirmedKey, children }: {
     setBusyKey(submittedKey);
     const updated = await updateProject(patch);
     setBusyKey((current) => (current === submittedKey ? null : current));
-    if (updated) {
-      if (updated.repoPath) recordRecentRepoPath(updated.repoPath, demo);
-      pushToast({ tone: "success", title: t("showcase.identity.saved", { name: updated.name }) });
+    if (updated?.repoPath) {
+      recordRecentRepoPath(updated.repoPath, demo);
     }
   };
 

@@ -676,5 +676,23 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
         return false;
       }
     },
+
+    pinUploadedArtifact: async (input) => {
+      if (!guildBoardWritable(input.projectId)) return null;
+      const origin = captureScopeOrigin(get);
+      try {
+        const artifact = await origin.client.pinUploadedArtifact(input);
+        if (!isScopeOriginActive(get, origin)) return null;
+        updateBoard(input.projectId, (board) => ({
+          ...board,
+          artifacts: [artifact, ...board.artifacts.filter((candidate) => candidate.artifactId !== artifact.artifactId)],
+        }));
+        void get().refreshWhiteboard(input.projectId);
+        return artifact;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) reportError(error);
+        return null;
+      }
+    },
   };
 }

@@ -234,6 +234,12 @@ const CAM_UP_Z = -Math.sin(ISO_ELEVATION) * Math.cos(ISO_AZIMUTH);
 /** World-tile radius where a nearby lantern / neon glow casts strong rim light on a character. */
 const RIM_FALLOFF_TILES = 3.2;
 const RIM_MAX_TILES = 8.5;
+/** Spatial-hash bucket span (tiles): `ceil(RIM_MAX_TILES)` guarantees every lamp within `RIM_MAX_TILES` lies in the 3x3 neighborhood. */
+const GLOW_HASH_CELL_TILES = Math.ceil(RIM_MAX_TILES);
+
+function glowBucketKey(bx: number, bz: number): number {
+  return (bx + 32768) * 65536 + (bz + 32768);
+}
 /** Lamp influence fades to zero over the outer 35% of `RIM_MAX_TILES` (no rim pop at the cutoff). */
 const RIM_EDGE_FADE = 0.35;
 /** Second-strongest lamp weight ratio where the rim starts crossfading toward it (0.5 mix at a tie). */
@@ -269,6 +275,8 @@ export class LightingRig {
   /** The same wash, lighter, over `FOCUS_STENCIL` pixels (null without a stencil buffer). */
   private readonly focusWash: Mesh<BufferGeometry, ShaderMaterial> | null;
   private glows: Array<{ sprite: Sprite; phase: number; hue: GlowPoint["hue"]; position: Vec3 }> = [];
+  /** Spatial hash indexing glow indices by `(bx, bz)` tile bucket for O(1) nearby rim lookups. */
+  private readonly glowBuckets = new Map<number, number[]>();
   private theme: GuildTheme;
   private mood: LightingMood = "morning";
   private readonly current = {
@@ -408,6 +416,14 @@ export class LightingRig {
       this.root.add(sprite);
       return { sprite, phase: i * 1.3, hue: point.hue, position: { ...point.position } };
     });
+    this.glowBuckets.clear();
+    for (let i = 0; i < this.glows.length; i += 1) {
+      const pos = this.glows[i]!.position;
+      const key = glowBucketKey(Math.floor(pos.x / GLOW_HASH_CELL_TILES), Math.floor(pos.z / GLOW_HASH_CELL_TILES));
+      const bucket = this.glowBuckets.get(key);
+      if (bucket) bucket.push(i);
+      else this.glowBuckets.set(key, [i]);
+    }
     this.applyCurrent(false);
   }
 
@@ -444,27 +460,38 @@ export class LightingRig {
       const cx = worldPos.x;
       const cy = worldPos.y + 0.55;
       const cz = worldPos.z;
+      const baseBx = Math.floor(cx / GLOW_HASH_CELL_TILES);
+      const baseBz = Math.floor(cz / GLOW_HASH_CELL_TILES);
+      const maxDistSq = RIM_MAX_TILES * RIM_MAX_TILES;
       let w1 = 0;
       let w2 = 0;
       let i1 = -1;
       let i2 = -1;
-      for (let i = 0; i < this.glows.length; i += 1) {
-        const glow = this.glows[i]!;
-        const dx = glow.position.x - cx;
-        const dy = glow.position.y - cy;
-        const dz = glow.position.z - cz;
-        const distSq = dx * dx + dy * dy + dz * dz;
-        if (distSq >= RIM_MAX_TILES * RIM_MAX_TILES) continue;
-        const edge = smoothstep01(0, RIM_MAX_TILES * RIM_EDGE_FADE, RIM_MAX_TILES - Math.sqrt(distSq));
-        const atten = edge / (1 + distSq / (RIM_FALLOFF_TILES * RIM_FALLOFF_TILES));
-        if (atten > w1) {
-          w2 = w1;
-          i2 = i1;
-          w1 = atten;
-          i1 = i;
-        } else if (atten > w2) {
-          w2 = atten;
-          i2 = i;
+      for (let dzBucket = -1; dzBucket <= 1; dzBucket += 1) {
+        const bz = baseBz + dzBucket;
+        for (let dxBucket = -1; dxBucket <= 1; dxBucket += 1) {
+          const bucket = this.glowBuckets.get(glowBucketKey(baseBx + dxBucket, bz));
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b += 1) {
+            const i = bucket[b]!;
+            const glow = this.glows[i]!;
+            const dx = glow.position.x - cx;
+            const dy = glow.position.y - cy;
+            const dz = glow.position.z - cz;
+            const distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq >= maxDistSq) continue;
+            const edge = smoothstep01(0, RIM_MAX_TILES * RIM_EDGE_FADE, RIM_MAX_TILES - Math.sqrt(distSq));
+            const atten = edge / (1 + distSq / (RIM_FALLOFF_TILES * RIM_FALLOFF_TILES));
+            if (atten > w1) {
+              w2 = w1;
+              i2 = i1;
+              w1 = atten;
+              i1 = i;
+            } else if (atten > w2) {
+              w2 = atten;
+              i2 = i;
+            }
+          }
         }
       }
       if (i1 >= 0 && w1 > 1e-4) {
@@ -636,6 +663,7 @@ export class LightingRig {
   destroy(): void {
     for (const glow of this.glows) glow.sprite.material.dispose();
     this.glows = [];
+    this.glowBuckets.clear();
     this.wash.geometry.dispose();
     this.wash.material.dispose();
     this.focusWash?.material.dispose();

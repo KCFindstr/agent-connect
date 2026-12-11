@@ -675,6 +675,20 @@ export function createTauriClient(): DaemonClient {
       refreshWhiteboard(request.projectId);
       return artifact;
     },
+    pinUploadedArtifact: async (request) => {
+      const artifact = await invokeFenced("pin_uploaded_artifact", {
+        projectId: request.projectId,
+        fileName: request.fileName,
+        ...(request.mimeType !== undefined ? { mimeType: request.mimeType } : {}),
+        bytesBase64: request.bytesBase64,
+        ...(request.title !== undefined ? { title: request.title } : {}),
+      });
+      if (!isWhiteboardArtifact(artifact)) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed uploaded artifact response");
+      }
+      refreshWhiteboard(request.projectId);
+      return artifact;
+    },
     registerInlineHtmlPreview: async (request) => {
       if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
         throw new DaemonClientError("INVALID_INPUT", `Inline HTML preview exceeds ${MAX_INLINE_HTML_BYTES} bytes`);

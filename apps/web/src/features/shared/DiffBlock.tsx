@@ -19,24 +19,66 @@ import { parseUnifiedDiffLines } from "./diffHunkModel";
 export interface DiffStats {
   added: number;
   removed: number;
+  files: number | null;
+  isSummaryOnly: boolean;
 }
 
+const PROSE_DIFF_SUMMARY_RE =
+  /(?:(\d+)\s+files?\s+changed,\s*)?(\d+)\s+lines?\s+added,\s*(\d+)\s+lines?\s+removed\b/i;
+
 export function diffStats(unifiedDiff: string): DiffStats {
+  const trimmed = unifiedDiff.trim();
+  if (trimmed !== "" && !trimmed.includes("\n") && !/^(?:diff --git |@@ |[+-])/.test(trimmed)) {
+    // Daemon turn summaries carry prose counts ("5 files changed, 277 lines added, 37 lines removed") instead of patch lines.
+    const summaryMatch = PROSE_DIFF_SUMMARY_RE.exec(trimmed);
+    if (summaryMatch) {
+      return {
+        added: Number(summaryMatch[2]),
+        removed: Number(summaryMatch[3]),
+        files: summaryMatch[1] !== undefined ? Number(summaryMatch[1]) : null,
+        isSummaryOnly: true,
+      };
+    }
+  }
   let added = 0;
   let removed = 0;
+  let gitHeaders = 0;
+  let plusHeaders = 0;
   for (const line of unifiedDiff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      gitHeaders += 1;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      plusHeaders += 1;
+      continue;
+    }
     if (line.startsWith("+++") || line.startsWith("---")) continue;
     if (line.startsWith("+")) added += 1;
     else if (line.startsWith("-")) removed += 1;
   }
-  if (added === 0 && removed === 0) {
-    // Daemon turn summaries carry prose counts ("1 files changed, 1 lines added, 0 lines removed") instead of patch lines.
-    const summaryMatch = /(\d+)\s+lines?\s+added,\s*(\d+)\s+lines?\s+removed\b/i.exec(unifiedDiff);
-    if (summaryMatch) {
-      return { added: Number(summaryMatch[1]), removed: Number(summaryMatch[2]) };
-    }
-  }
-  return { added, removed };
+  const detectedFiles = gitHeaders > 0 ? gitHeaders : plusHeaders;
+  return {
+    added,
+    removed,
+    files: detectedFiles > 0 ? detectedFiles : null,
+    isSummaryOnly: false,
+  };
+}
+
+export interface DiffStatCountsProps {
+  added: number;
+  removed: number;
+  className?: string;
+}
+
+export function DiffStatCounts({ added, removed, className }: DiffStatCountsProps): ReactElement {
+  return (
+    <span className={cx("inline-flex items-center gap-1.5 font-mono text-[11.5px] font-bold tabular-nums", className)}>
+      <span className="text-mint-deep">+{added}</span>
+      <span className="text-rose-deep">−{removed}</span>
+    </span>
+  );
 }
 
 function rowClass(line: DiffHunkLine): string {

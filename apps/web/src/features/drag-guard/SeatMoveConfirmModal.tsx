@@ -1,4 +1,5 @@
 /** Cross-pod drop confirmation: Move via Summary Fork, or Keep Active & Summon a New Seat. */
+import type { ObjectId, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { ArrowRight, GitFork, UserPlus } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
@@ -8,6 +9,17 @@ import { useI18n } from "../../i18n";
 import type { SeatRelocationStrategy } from "../../services";
 import { findPod, findRuntime, findSeat, isSeatActive, useGuildStore, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, PodShapeGlyph, cx } from "../../ui";
+
+/** True when the seat is running a turn or waiting on an approval, so Summary Fork would conflict. */
+export function isSeatBusyForFork(runtime: SeatRuntimeSnapshot | null): boolean {
+  if (!runtime) return false;
+  return (
+    runtime.activeOperation !== null ||
+    runtime.derivedAnimation === "running_turn" ||
+    runtime.derivedAnimation === "awaiting_approval" ||
+    runtime.pendingApprovals.some((approval) => approval.state === "pending")
+  );
+}
 
 interface OptionProps {
   icon: LucideIcon;
@@ -53,20 +65,23 @@ export function SeatMoveConfirmModal(): ReactElement {
   const seat = findSeat(snapshot, request?.seatId ?? null);
   const fromPod = findPod(snapshot, seat?.projectId ?? null);
   const toPod = findPod(snapshot, request?.targetProjectId ?? null);
-  const targetStation = snapshot?.objects.find((candidate) => candidate.id === request?.targetObjectId) ?? null;
-  const targetWrongPod = Boolean(request && targetStation && targetStation.projectId !== request.targetProjectId);
+  const targetObjectId: ObjectId | null = request?.targetObjectId ?? null;
+  const targetStation = targetObjectId !== null ? snapshot?.objects.find((candidate) => candidate.id === targetObjectId) ?? null : null;
+  const targetWrongPod = Boolean(request && targetObjectId !== null && targetStation && targetStation.projectId !== request.targetProjectId);
   const targetOccupant =
-    request && seat
+    request && seat && targetObjectId !== null
       ? snapshot?.seats.find(
           (candidate) =>
-            candidate.seatObjectId === request.targetObjectId &&
+            candidate.seatObjectId === targetObjectId &&
             candidate.seatId !== seat.seatId &&
             candidate.lifecycleState !== "retired",
         ) ?? null
       : null;
-  const targetUnavailable = !targetStation || targetWrongPod || targetOccupant !== null;
+  const targetUnavailable = !toPod || (targetObjectId !== null && (!targetStation || targetWrongPod || targetOccupant !== null));
   const runtime = findRuntime(snapshot, seat?.seatId ?? null);
   const active = seat ? isSeatActive(seat, runtime) : false;
+  const seatBusy = isSeatBusyForFork(runtime);
+  const forkUnavailable = targetUnavailable || seatBusy;
   const close = (): void => {
     if (busy !== null) return;
     cancelSeatMove();
@@ -74,9 +89,15 @@ export function SeatMoveConfirmModal(): ReactElement {
 
   const choose = async (strategy: SeatRelocationStrategy): Promise<void> => {
     if (!request || busy !== null || targetUnavailable) return;
+    if (strategy === "summary_fork" && seatBusy) return;
     const origin = request;
     setBusy(strategy);
-    const ok = await relocateSeat({ seatId: origin.seatId, targetProjectId: origin.targetProjectId, targetObjectId: origin.targetObjectId, strategy });
+    const ok = await relocateSeat({
+      seatId: origin.seatId,
+      targetProjectId: origin.targetProjectId,
+      targetObjectId: origin.targetObjectId ?? null,
+      strategy,
+    });
     setBusy(null);
     // Only dismiss if this exact request is still active (never race a newer confirmation dialog).
     if (ok && useUiStore.getState().seatMoveRequest === origin) {
@@ -85,6 +106,7 @@ export function SeatMoveConfirmModal(): ReactElement {
   };
 
   const targetNote = targetOccupant ? t("dragGuard.occupied", { name: targetOccupant.displayName }) : null;
+  const forkNote = targetNote ?? (seatBusy ? t("dragGuard.fork.busy") : null);
 
   return (
     <GuildModal open={request !== null} onClose={close} size="md" title={t("dragGuard.title")} subtitle={t("dragGuard.subtitle")} tone="sky">
@@ -108,8 +130,8 @@ export function SeatMoveConfirmModal(): ReactElement {
             icon={GitFork}
             title={t("dragGuard.fork.title")}
             description={t("dragGuard.fork.description", { from: fromPod.name, to: toPod.name })}
-            note={targetNote}
-            disabled={targetUnavailable}
+            note={forkNote}
+            disabled={forkUnavailable}
             busy={busy !== null}
             onChoose={() => void choose("summary_fork")}
           />

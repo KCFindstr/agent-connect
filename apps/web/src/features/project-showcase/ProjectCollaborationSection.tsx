@@ -7,7 +7,7 @@ import { useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { seatsInPod, useGuildStore } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
-import { GuildSelect, pushToast } from "../../ui";
+import { GuildSelect } from "../../ui";
 import { CollaborationModeSwitcher } from "../project-talk";
 import { ShowcaseSection } from "./ShowcaseSection";
 
@@ -41,10 +41,7 @@ export function ProjectCoordinatorSection({ pod }: { pod: ProjectPod }): ReactEl
     const seatId = next === AUTO_COORDINATOR ? null : next;
     setBusy(true);
     try {
-      const updated = await setProjectCoordinator(pod.id, seatId);
-      if (!updated) return;
-      const name = seats.find((seat) => seat.seatId === seatId)?.displayName ?? seatId ?? "";
-      pushToast({ tone: "success", title: seatId === null ? t("projectSettings.coordinator.cleared") : t("projectSettings.coordinator.saved", { name }) });
+      await setProjectCoordinator(pod.id, seatId);
     } finally {
       setBusy(false);
     }

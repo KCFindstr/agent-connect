@@ -170,7 +170,7 @@ export class IdleGestureScheduler {
     private readonly personality: RigPersonalitySpec,
   ) {
     this.rng = new SeededRandom(seed);
-    this.wait = this.nextGap(0.5);
+    this.wait = this.nextGap(0.85);
     this.wingWait = this.nextWingGap();
   }
 

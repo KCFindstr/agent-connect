@@ -715,7 +715,6 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         }
         set({ pendingFoundedPod: null });
         void get().refreshWhiteboard(pod.id);
-        pushToast({ tone: "success", title: translateCurrent("projectSetup.founded", { name: pod.name }) });
         return { pod, placed: true };
       } catch (error) {
         if (isScopeOriginActive(get, origin)) reportError(error);

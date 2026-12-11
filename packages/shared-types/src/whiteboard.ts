@@ -147,6 +147,15 @@ export interface PinGeneratedArtifactRequest {
   mimeType?: string;
 }
 
+/** Request to upload and pin a user-selected file into the project whiteboard artifact store. */
+export interface PinUploadedArtifactRequest {
+  projectId: ProjectId;
+  fileName: string;
+  mimeType?: string;
+  bytesBase64: string;
+  title?: string;
+}
+
 /** Request to register an ephemeral inline HTML snippet for sandboxed iframe rendering. */
 export interface RegisterInlineHtmlPreviewRequest {
   projectId: ProjectId;

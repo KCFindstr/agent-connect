@@ -7,7 +7,7 @@ import { useState } from "react";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { useTrustReview } from "../../stores/trustReviewStore";
-import { GuildBadge, GuildButton, pushToast } from "../../ui";
+import { GuildBadge, GuildButton } from "../../ui";
 import { isProjectTrusted } from "../shared/projectTrust";
 import { ProjectSettingsNotice } from "./ProjectSettingsNotice";
 import { ShowcaseSection } from "./ShowcaseSection";
@@ -41,8 +41,7 @@ export function ProjectTrustSection({ pod }: { pod: ProjectPod }): ReactElement 
     if (busy) return;
     setBusy(true);
     try {
-      const updated = await revokeProjectTrust(pod.id);
-      if (updated) pushToast({ tone: "success", title: t("workspace.trust.untrustedToast") });
+      await revokeProjectTrust(pod.id);
     } finally {
       setBusy(false);
     }

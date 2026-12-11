@@ -1,0 +1,1250 @@
+//! Playback regression tests derived from live `agy 1.5.27`, `codex 0.167`, and `claude`
+//! wire traces:
+//! - Interleaved text -> tool -> text ordering across all 3 CLIs
+//! - Codex `itemsView: "summary"` NOT wiping earlier `phase: "commentary"` text
+//! - Claude per-block `assistant` NOT clearing `stream_item_ids` prematurely + Bash `output_summary`
+//! - Live subagent lifecycle for Agy (`invoke_subagent`), Codex (`subAgentActivity`), and Claude
+//! - Claude built-in skill & `terminal_slash_commands` (`/doctor` `PtyOnly`) deduplication
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use acr_core::commands::CommandExecClass;
+use acr_core::domain::{ApprovalMode, AutonomyMode, CollaborationMode, HarnessKind, TrustProfile};
+use acr_core::runtime::{SessionFence, ThreadScope};
+use acr_drivers::acp::wire::{
+    drain_active_subagent_events, normalize_acp_frame, AcpInboundFrame, AcpNormalizerState,
+};
+use acr_drivers::acp::{AcpVendor, GenericAcpDriver};
+use acr_drivers::claude::wire::{
+    normalize_claude_frame, parse_claude_command_rows, ClaudeInboundFrame, ClaudeNormalizerState,
+};
+use acr_drivers::codex::wire::{normalize_codex_frame, CodexInboundFrame, CodexNormalizerState};
+use acr_drivers::protocol::{
+    DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin, SubagentEvent, TurnOutcome,
+};
+use chrono::Utc;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+fn fence(harness_session_id: &str) -> SessionFence {
+    SessionFence {
+        connection_id: "conn-playback".into(),
+        seat_id: "seat-playback".into(),
+        daemon_epoch: 1,
+        conn_gen: 1,
+        harness_session_id: Some(harness_session_id.into()),
+    }
+}
+
+#[test]
+fn agy_live_interleaved_turn_preserves_text_tool_text_order() {
+    let mut state = AcpNormalizerState {
+        bound_session_id: Some("agy-sess-1".into()),
+        active_turn_id: Some("turn-1".into()),
+        is_antigravity: true,
+        ..Default::default()
+    };
+    let f = fence("agy-sess-1");
+
+    let frames = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "I am about to inspect hello.txt."}
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_read_1",
+                    "name": "read_file",
+                    "args": {"Path": "hello.txt"},
+                    "status": "in_progress",
+                    "kind": "read",
+                    "title": "Read hello.txt",
+                    "rawInput": {"Path": "hello.txt"}
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_read_1",
+                    "name": "read_file",
+                    "args": {"Path": "hello.txt"},
+                    "status": "completed",
+                    "kind": "read",
+                    "title": "Read hello.txt",
+                    "rawOutput": "ACR_HELLO_WORLD_42"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "The file contains ACR_HELLO_WORLD_42."}
+                }
+            }
+        }),
+    ];
+
+    let mut labels = Vec::new();
+    for raw in frames {
+        let frame: AcpInboundFrame = serde_json::from_value(raw).unwrap();
+        for (_, ev) in normalize_acp_frame(&f, &mut state, &frame).events {
+            match ev.event {
+                DriverEvent::AssistantDelta { text_delta, .. } => {
+                    labels.push(format!("delta:{text_delta}"));
+                }
+                DriverEvent::ToolStarted { tool_name, .. } => {
+                    labels.push(format!("tool_start:{tool_name}"));
+                }
+                DriverEvent::ToolCompleted {
+                    succeeded: true,
+                    output_summary,
+                    ..
+                } => {
+                    labels.push(format!("tool_done:{}", output_summary.unwrap_or_default()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(
+        labels,
+        vec![
+            "delta:I am about to inspect hello.txt.",
+            "tool_start:Read hello.txt",
+            "tool_done:\"ACR_HELLO_WORLD_42\"",
+            "delta:The file contains ACR_HELLO_WORLD_42.",
+        ]
+    );
+}
+
+#[test]
+fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_skips_replay() {
+    let mut state = AcpNormalizerState {
+        bound_session_id: Some("agy-sub-1".into()),
+        active_turn_id: Some("turn-sub-1".into()),
+        is_antigravity: true,
+        ..Default::default()
+    };
+    let f = fence("agy-sub-1");
+
+    // 1. Live `agy 1.5.27` `invoke_subagent` tool_call.
+    let spawn_frame: AcpInboundFrame = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "agy-sub-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_12094582542573895882",
+                "name": "invoke_subagent",
+                "args": {
+                    "Model": "flash_lite",
+                    "Prompt": "Read hello.txt and return its exact contents.",
+                    "Role": "File Reader",
+                    "TypeName": "research"
+                },
+                "status": "in_progress",
+                "kind": "other",
+                "title": "Run invoke_subagent",
+                "rawInput": {
+                    "Model": "flash_lite",
+                    "Prompt": "Read hello.txt and return its exact contents.",
+                    "Role": "File Reader",
+                    "TypeName": "research"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let spawn_out = normalize_acp_frame(&f, &mut state, &spawn_frame);
+    assert_eq!(spawn_out.events.len(), 1);
+    assert!(spawn_out.events[0].0, "Subagent Spawned must be on control lane");
+    assert!(matches!(
+        &spawn_out.events[0].1.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Spawned {
+                child_id,
+                nickname,
+                role_label,
+                ..
+            }
+        } if child_id == "call_12094582542573895882"
+            && nickname == "File Reader"
+            && role_label == "research"
+    ));
+    assert!(state.active_subagents.contains_key("call_12094582542573895882"));
+
+    // 2. 64ms later: `agy` marks `invoke_subagent` `tool_call_update` as `completed` (launch ack).
+    let ack_frame: AcpInboundFrame = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "agy-sub-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_12094582542573895882",
+                "name": "invoke_subagent",
+                "status": "completed",
+                "kind": "other",
+                "title": "Run invoke_subagent",
+                "rawInput": {
+                    "Model": "flash_lite",
+                    "Role": "File Reader",
+                    "TypeName": "research"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let ack_out = normalize_acp_frame(&f, &mut state, &ack_frame);
+    // Must NEVER emit an orphaned ToolCompleted card or prematurely Complete the subagent!
+    assert!(
+        !ack_out
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::ToolCompleted { .. })),
+        "invoke_subagent tool_call_update must not leak orphan ToolCompleted card"
+    );
+    assert!(
+        !ack_out.events.iter().any(|(_, ev)| matches!(
+            ev.event,
+            DriverEvent::Subagent {
+                event: SubagentEvent::Completed { .. }
+            }
+        )),
+        "invoke_subagent launch ack must keep subagent alive until lead turn completes"
+    );
+    assert!(ack_out.events.iter().any(|(is_ctrl, ev)| {
+        *is_ctrl
+            && matches!(
+                &ev.event,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Updated {
+                        child_id,
+                        status_label,
+                        ..
+                    }
+                } if child_id == "call_12094582542573895882" && status_label == "Running"
+            )
+    }));
+    assert!(state.active_subagents.contains_key("call_12094582542573895882"));
+
+    // 3. Lead turn ends -> drain emits SubagentEvent::Completed on control lane.
+    let drained = drain_active_subagent_events(
+        &f,
+        &mut state,
+        EventOrigin::LiveTurn,
+        &TurnOutcome::Completed,
+        Utc::now(),
+    );
+    assert_eq!(drained.len(), 1);
+    assert!(drained[0].0);
+    assert!(matches!(
+        &drained[0].1.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Completed { child_id, summary: None }
+        } if child_id == "call_12094582542573895882"
+    ));
+    assert!(state.active_subagents.is_empty());
+
+    // 4. HistoryReplay must SKIP subagent spawning.
+    state.quarantining_load_replay = true;
+    let replay_out = normalize_acp_frame(&f, &mut state, &spawn_frame);
+    assert!(
+        !replay_out
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::Subagent { .. })),
+        "HistoryReplay must not spawn live subagents"
+    );
+    assert!(state.active_subagents.is_empty());
+}
+
+#[tokio::test]
+async fn agy_duplex_subagent_completes_on_end_turn_before_turn_terminal() {
+    let (client_in, mut server_out) = tokio::io::duplex(64 * 1024);
+    let (mut server_in, client_out) = tokio::io::duplex(64 * 1024);
+
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(&mut server_in).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(id) = frame.get("id").cloned() else {
+                continue;
+            };
+            match method {
+                "initialize" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.27"},
+                            "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}}}
+                        }
+                    });
+                    server_out
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                "session/new" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "agy-duplex-sub",
+                            "configOptions": []
+                        }
+                    });
+                    server_out
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                "session/prompt" => {
+                    for note in [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "agy-duplex-sub",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "call_sub_duplex",
+                                    "name": "invoke_subagent",
+                                    "status": "in_progress",
+                                    "kind": "other",
+                                    "title": "Run invoke_subagent",
+                                    "rawInput": {"Role": "File Reader", "TypeName": "research"}
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "agy-duplex-sub",
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "call_sub_duplex",
+                                    "name": "invoke_subagent",
+                                    "status": "completed",
+                                    "kind": "other",
+                                    "title": "Run invoke_subagent"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"stopReason": "end_turn"}
+                        }),
+                    ] {
+                        server_out
+                            .write_all(format!("{note}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+                _ => {
+                    let reply = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                    server_out
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+            server_out.flush().await.unwrap();
+        }
+    });
+
+    let req = DriverLaunchRequest {
+        connection_id: "conn-agy-sub".into(),
+        seat_id: "seat-agy-sub".into(),
+        harness: HarnessKind::Acp,
+        daemon_epoch: 1,
+        conn_gen: 1,
+        canonical_cwd: "/tmp/agy-sub".into(),
+        model_slug: String::new(),
+        effort: None,
+        approval_mode: ApprovalMode::Manual,
+        autonomy_mode: AutonomyMode::WorkFocused,
+        collaboration_mode: CollaborationMode::GuildSwarm,
+        trust_profile: TrustProfile::UserTrusted,
+        resume_binding: None,
+        mcp_config_path: None,
+        world_skill_dir: None,
+        port_base: 44200,
+        env_allowlist: BTreeMap::new(),
+    };
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+        .spawn_with_duplex(req, "1.5.27".into(), 1, client_in, client_out, None)
+        .await
+        .expect("spawn agy duplex");
+
+    session
+        .send_fenced(
+            session.fence(),
+            DriverRequest::StartTurn {
+                client_request_id: "req-1".into(),
+                prompt_text: "Spawn subagent".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start_turn");
+
+    let mut control_events = Vec::new();
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(Duration::from_secs(2), channels.control.recv()).await
+    {
+        let done = matches!(ev.event, DriverEvent::TurnTerminal { .. });
+        control_events.push(ev.event);
+        if done {
+            break;
+        }
+    }
+    let mut delta_events = Vec::new();
+    while let Ok(ev) = channels.deltas.try_recv() {
+        delta_events.push(ev.event);
+    }
+
+    assert!(
+        !delta_events
+            .iter()
+            .any(|ev| matches!(ev, DriverEvent::ToolCompleted { .. })),
+        "no orphan ToolCompleted should leak on delta lane: {delta_events:?}"
+    );
+    let spawned_idx = control_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Spawned {
+                        child_id,
+                        nickname,
+                        role_label,
+                        ..
+                    }
+                } if child_id == "call_sub_duplex"
+                    && nickname == "File Reader"
+                    && role_label == "research"
+            )
+        })
+        .expect("SubagentEvent::Spawned missing");
+    let completed_idx = control_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Completed { child_id, .. }
+                } if child_id == "call_sub_duplex"
+            )
+        })
+        .expect("SubagentEvent::Completed missing");
+    let terminal_idx = control_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                DriverEvent::TurnTerminal {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        })
+        .expect("TurnTerminal missing");
+    assert!(spawned_idx < completed_idx && completed_idx < terminal_idx);
+
+    drop(session);
+    let _ = tokio::time::timeout(Duration::from_millis(500), server).await;
+}
+
+#[test]
+fn codex_live_interleaved_turn_summary_view_never_wipes_commentary() {
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("thread-lead".into()),
+        ..Default::default()
+    };
+    let f = fence("thread-lead");
+
+    let frames = vec![
+        json!({
+            "method": "turn/started",
+            "params": {"threadId": "thread-lead", "turn": {"id": "turn-1", "status": "inProgress"}}
+        }),
+        json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "thread-lead",
+                "turnId": "turn-1",
+                "itemId": "msg_commentary",
+                "delta": "Checking hello.txt now."
+            }
+        }),
+        json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-lead",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "msg_commentary",
+                    "phase": "commentary",
+                    "text": "Checking hello.txt now."
+                }
+            }
+        }),
+        json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-lead",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-1",
+                    "command": "Write-Output 'ACR_TOOL_CHECK'",
+                    "status": "inProgress"
+                }
+            }
+        }),
+        json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-lead",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-1",
+                    "status": "completed",
+                    "aggregatedOutput": "ACR_TOOL_CHECK\nHELLO_42"
+                }
+            }
+        }),
+        json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "thread-lead",
+                "turnId": "turn-1",
+                "itemId": "msg_final",
+                "delta": "hello.txt contains HELLO_42."
+            }
+        }),
+        json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-lead",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "msg_final",
+                    "phase": "final_answer",
+                    "text": "hello.txt contains HELLO_42."
+                }
+            }
+        }),
+        json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-lead",
+                "turn": {
+                    "id": "turn-1",
+                    "itemsView": "summary",
+                    "status": "completed",
+                    "items": [
+                        {
+                            "type": "agentMessage",
+                            "id": "msg_final",
+                            "phase": "final_answer",
+                            "text": "hello.txt contains HELLO_42."
+                        }
+                    ]
+                }
+            }
+        }),
+    ];
+
+    let mut events = Vec::new();
+    for raw in frames {
+        let frame: CodexInboundFrame = serde_json::from_value(raw).unwrap();
+        events.extend(normalize_codex_frame(&f, &mut state, &frame));
+    }
+
+    // Must NEVER emit a turn-wide `item_id: None` AssistantSnapshot that would wipe commentary!
+    assert!(
+        !events.iter().any(|(_, ev)| matches!(
+            ev.event,
+            DriverEvent::AssistantSnapshot { item_id: None, .. }
+        )),
+        "turn/completed itemsView=summary must not emit item_id: None snapshot"
+    );
+
+    let commentary_idx = events
+        .iter()
+        .position(|(_, ev)| {
+            matches!(
+                &ev.event,
+                DriverEvent::AssistantSnapshot { item_id: Some(id), text, .. }
+                    if id == "msg_commentary" && text == "Checking hello.txt now."
+            )
+        })
+        .expect("commentary snapshot missing");
+    let tool_idx = events
+        .iter()
+        .position(|(_, ev)| matches!(&ev.event, DriverEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "exec-1"))
+        .expect("tool started missing");
+    let final_idx = events
+        .iter()
+        .position(|(_, ev)| {
+            matches!(
+                &ev.event,
+                DriverEvent::AssistantSnapshot { item_id: Some(id), text, .. }
+                    if id == "msg_final" && text == "hello.txt contains HELLO_42."
+            )
+        })
+        .expect("final snapshot missing");
+    assert!(commentary_idx < tool_idx && tool_idx < final_idx);
+}
+
+#[test]
+fn codex_live_subagent_activity_lifecycle_and_lineage() {
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("thread-root".into()),
+        ..Default::default()
+    };
+    let f = fence("thread-root");
+
+    let start_item_started: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/started",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "call_spawn_1",
+                "kind": "started",
+                "agentThreadId": "thread-child-1",
+                "agentPath": "/root/read_hello",
+                "model": "gpt-6-luna",
+                "reasoningEffort": "low"
+            }
+        }
+    }))
+    .unwrap();
+    let start_item_completed: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "call_spawn_1",
+                "kind": "started",
+                "agentThreadId": "thread-child-1",
+                "agentPath": "/root/read_hello",
+                "model": "gpt-6-luna",
+                "reasoningEffort": "low"
+            }
+        }
+    }))
+    .unwrap();
+
+    let evs1 = normalize_codex_frame(&f, &mut state, &start_item_started);
+    let evs2 = normalize_codex_frame(&f, &mut state, &start_item_completed);
+    assert_eq!(evs1.len(), 1);
+    assert!(evs1[0].0, "SubagentEvent::Spawned must be on control lane");
+    assert!(matches!(
+        &evs1[0].1.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Spawned {
+                child_id,
+                nickname,
+                role_label,
+                ..
+            }
+        } if child_id == "thread-child-1"
+            && nickname == "read_hello"
+            && role_label == "gpt-6-luna (low)"
+    ));
+    assert!(
+        evs2.is_empty(),
+        "item/completed for same started subAgentActivity must be deduplicated"
+    );
+    assert!(
+        state.is_known_lineage_thread("thread-child-1"),
+        "subAgentActivity started must register child in parent_to_children lineage"
+    );
+
+    // Child executes a tool while active.
+    let child_tool: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/started",
+        "params": {
+            "threadId": "thread-child-1",
+            "turnId": "turn-child-1",
+            "item": {
+                "type": "commandExecution",
+                "id": "exec-child-1",
+                "command": "Get-Content hello.txt",
+                "status": "inProgress"
+            }
+        }
+    }))
+    .unwrap();
+    let child_evs = normalize_codex_frame(&f, &mut state, &child_tool);
+    assert!(child_evs.iter().any(|(_, ev)| {
+        matches!(&ev.thread_scope, ThreadScope::Child { child_id, .. } if child_id == "thread-child-1")
+            && matches!(&ev.event, DriverEvent::ToolStarted { child_id: Some(cid), .. } if cid == "thread-child-1")
+    }));
+
+    // Completion arrives on both item/started and item/completed.
+    let done_started: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/started",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "thread-child-1",
+                "agentPath": "/root/read_hello"
+            }
+        }
+    }))
+    .unwrap();
+    let done_completed: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "thread-child-1",
+                "agentPath": "/root/read_hello"
+            }
+        }
+    }))
+    .unwrap();
+
+    let evs3 = normalize_codex_frame(&f, &mut state, &done_started);
+    let evs4 = normalize_codex_frame(&f, &mut state, &done_completed);
+    assert_eq!(evs3.len(), 1);
+    assert!(evs3[0].0, "SubagentEvent::Completed must be on control lane");
+    assert!(matches!(
+        &evs3[0].1.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Completed { child_id, .. }
+        } if child_id == "thread-child-1"
+    ));
+    assert!(
+        evs4.is_empty(),
+        "item/completed for same completed subAgentActivity must be deduplicated"
+    );
+    assert!(
+        !state.is_known_lineage_thread("thread-child-1"),
+        "completed subAgentActivity must prune child from parent_to_children"
+    );
+
+    // Fallback: `thread/started` using `thread.source.subagent.thread_spawn.parent_thread_id`.
+    let nested_thread_started: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "thread/started",
+        "params": {
+            "thread": {
+                "id": "thread-child-2",
+                "source": {
+                    "subagent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "thread-root"
+                        }
+                    }
+                },
+                "agentNickname": "FallbackWorker",
+                "agentRole": "explorer"
+            }
+        }
+    }))
+    .unwrap();
+    let fallback_evs = normalize_codex_frame(&f, &mut state, &nested_thread_started);
+    assert!(fallback_evs.iter().any(|(is_ctrl, ev)| {
+        *is_ctrl
+            && matches!(
+                &ev.event,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Spawned {
+                        child_id,
+                        nickname,
+                        ..
+                    }
+                } if child_id == "thread-child-2" && nickname == "FallbackWorker"
+            )
+    }));
+    assert!(state.is_known_lineage_thread("thread-child-2"));
+
+    // Closing a parent subagent must emit Completed for BOTH its live grandchild and itself.
+    let grandchild_started: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/started",
+        "params": {
+            "threadId": "thread-child-2",
+            "turnId": "turn-child-2",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "call_grandchild",
+                "kind": "started",
+                "agentThreadId": "thread-grandchild-1",
+                "agentPath": "/root/fallback/leaf_worker",
+                "model": "gpt-6-luna",
+                "reasoningEffort": "low"
+            }
+        }
+    }))
+    .unwrap();
+    let gc_spawn = normalize_codex_frame(&f, &mut state, &grandchild_started);
+    assert!(gc_spawn.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Spawned { child_id, parent_child_id, .. }
+        } if child_id == "thread-grandchild-1" && parent_child_id.as_deref() == Some("thread-child-2")
+    )));
+    assert!(state.is_known_lineage_thread("thread-grandchild-1"));
+
+    let parent_closed: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/started",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root-2",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "subagent-completed-parent",
+                "kind": "completed",
+                "agentThreadId": "thread-child-2",
+                "agentPath": "/root/fallback"
+            }
+        }
+    }))
+    .unwrap();
+    let close_evs = normalize_codex_frame(&f, &mut state, &parent_closed);
+    let completed_ids: Vec<&str> = close_evs
+        .iter()
+        .filter_map(|(is_ctrl, ev)| match (&ev.event, *is_ctrl) {
+            (
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Completed { child_id, .. },
+                },
+                true,
+            ) => Some(child_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed_ids, vec!["thread-grandchild-1", "thread-child-2"]);
+    assert!(!state.is_known_lineage_thread("thread-child-2"));
+    assert!(!state.is_known_lineage_thread("thread-grandchild-1"));
+}
+
+#[test]
+fn claude_live_interleaved_turn_keeps_stream_item_id_populates_output_summary_and_clears_pending() {
+    let mut state = ClaudeNormalizerState {
+        observed_session_id: Some("claude-sess-1".into()),
+        active_human_turn_uuid: Some("turn-claude-1".into()),
+        human_turn_started_on_wire: true,
+        ..Default::default()
+    };
+    let f = fence("claude-sess-1");
+
+    let frames = vec![
+        json!({
+            "type": "stream_event",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "event": {
+                "type": "message_start",
+                "message": {"id": "msg_interleaved_1", "role": "assistant", "content": []}
+            }
+        }),
+        // Per-block assistant frame #1: thinking (must NOT clear stream_item_ids!)
+        json!({
+            "type": "assistant",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_interleaved_1",
+                "content": [{"type": "thinking", "thinking": "Inspecting workspace"}]
+            }
+        }),
+        // Subsequent text delta for the SAME message must STILL carry `item_id: Some("msg_interleaved_1")`!
+        json!({
+            "type": "stream_event",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "event": {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": "Checking workspace now."}
+            }
+        }),
+        // Per-block assistant frame #2: text
+        json!({
+            "type": "assistant",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_interleaved_1",
+                "content": [{"type": "text", "text": "Checking workspace now."}]
+            }
+        }),
+        // Per-block assistant frame #3: tool_use (Bash) + pending Edit that never gets a tool_result
+        json!({
+            "type": "assistant",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_interleaved_1",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_bash_1", "name": "Bash", "input": {"command": "echo ACR_TOOL_CHECK"}},
+                    {"type": "tool_use", "id": "toolu_edit_denied", "name": "Edit", "input": {"file_path": "hello.txt", "old_string": "a", "new_string": "b"}}
+                ]
+            }
+        }),
+        // `message_stop` clears `stream_item_ids`.
+        json!({
+            "type": "stream_event",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "event": {"type": "message_stop"}
+        }),
+        // Live Bash tool_result with stdout.
+        json!({
+            "type": "user",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "role": "user",
+                "content": [
+                    {"tool_use_id": "toolu_bash_1", "type": "tool_result", "content": "ACR_TOOL_CHECK", "is_error": false}
+                ]
+            },
+            "tool_use_result": {"stdout": "ACR_TOOL_CHECK", "stderr": "", "interrupted": false}
+        }),
+        // Final assistant message.
+        json!({
+            "type": "assistant",
+            "session_id": "claude-sess-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_interleaved_2",
+                "content": [{"type": "text", "text": "Done: ACR_TOOL_CHECK."}]
+            }
+        }),
+    ];
+
+    let mut all_events = Vec::new();
+    for raw in frames {
+        let frame: ClaudeInboundFrame = serde_json::from_value(raw).unwrap();
+        all_events.extend(normalize_claude_frame(&f, &mut state, frame).unwrap());
+    }
+
+    // Verify stream_item_ids was NOT cleared prematurely before text delta, and WAS cleared on message_stop.
+    assert!(all_events.iter().any(|(_, ev)| {
+        matches!(
+            &ev.event,
+            DriverEvent::AssistantDelta {
+                item_id: Some(id),
+                text_delta,
+                ..
+            } if id == "msg_interleaved_1" && text_delta == "Checking workspace now."
+        )
+    }));
+    assert!(state.stream_item_ids.is_empty());
+
+    // Verify Bash ToolCompleted populates `output_summary`.
+    assert!(all_events.iter().any(|(_, ev)| {
+        matches!(
+            &ev.event,
+            DriverEvent::ToolCompleted {
+                tool_call_id,
+                succeeded: true,
+                output_summary: Some(summary),
+                ..
+            } if tool_call_id == "toolu_bash_1" && summary == "ACR_TOOL_CHECK"
+        )
+    }));
+
+    // Verify ordering: text -> tool -> text.
+    let first_text_idx = all_events
+        .iter()
+        .position(|(_, ev)| matches!(&ev.event, DriverEvent::AssistantSnapshot { text, .. } if text == "Checking workspace now."))
+        .unwrap();
+    let bash_done_idx = all_events
+        .iter()
+        .position(|(_, ev)| matches!(&ev.event, DriverEvent::ToolCompleted { tool_call_id, .. } if tool_call_id == "toolu_bash_1"))
+        .unwrap();
+    let final_text_idx = all_events
+        .iter()
+        .position(|(_, ev)| matches!(&ev.event, DriverEvent::AssistantSnapshot { text, .. } if text == "Done: ACR_TOOL_CHECK."))
+        .unwrap();
+    assert!(first_text_idx < bash_done_idx && bash_done_idx < final_text_idx);
+
+    // Before Result, denied Edit is still tracked in `pending_edits`.
+    assert!(state.pending_edits.contains_key("toolu_edit_denied"));
+    let result_frame: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "result",
+        "subtype": "success",
+        "session_id": "claude-sess-1",
+        "stop_reason": "end_turn"
+    }))
+    .unwrap();
+    let _ = normalize_claude_frame(&f, &mut state, result_frame).unwrap();
+    assert!(
+        state.pending_edits.is_empty() && state.pending_bg_tools.is_empty(),
+        "Result must clear pending_edits and pending_bg_tools"
+    );
+}
+
+#[test]
+fn claude_live_subagent_routes_task_progress_to_control_and_handles_missing_tool_use_id() {
+    let mut state = ClaudeNormalizerState {
+        observed_session_id: Some("claude-sub-1".into()),
+        active_human_turn_uuid: Some("turn-sub-1".into()),
+        human_turn_started_on_wire: true,
+        ..Default::default()
+    };
+    let f = fence("claude-sub-1");
+
+    let frames = vec![
+        json!({
+            "type": "assistant",
+            "session_id": "claude-sub-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_agent_1",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_agent_1",
+                    "name": "Agent",
+                    "input": {"description": "Read hello.txt contents", "subagent_type": "Explore"}
+                }]
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "task_sub_1",
+            "tool_use_id": "toolu_agent_1",
+            "description": "Read hello.txt contents",
+            "subagent_type": "Explore",
+            "is_backgrounded": false,
+            "spawn_depth": 1,
+            "task_type": "local_agent"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "task_progress",
+            "task_id": "task_sub_1",
+            "tool_use_id": "toolu_agent_1",
+            "description": "Reading hello.txt",
+            "last_tool_name": "Read"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "task_updated",
+            "task_id": "task_sub_1",
+            "patch": {"status": "completed", "end_time": 1797018024015u64}
+        }),
+        // Omit `tool_use_id` to verify fallback lookup by `task_id` cleans up `known_subagents`!
+        json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "task_sub_1",
+            "status": "completed",
+            "summary": "Hello from ACR live verification!"
+        }),
+    ];
+
+    let mut events = Vec::new();
+    for raw in frames {
+        let frame: ClaudeInboundFrame = serde_json::from_value(raw).unwrap();
+        events.extend(normalize_claude_frame(&f, &mut state, frame).unwrap());
+    }
+
+    assert!(events.iter().any(|(is_ctrl, ev)| {
+        *is_ctrl
+            && matches!(
+                &ev.event,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Spawned {
+                        child_id,
+                        nickname,
+                        role_label,
+                        ..
+                    }
+                } if child_id == "task_sub_1"
+                    && nickname == "Read hello.txt contents"
+                    && role_label == "Explore"
+            )
+    }));
+    assert!(
+        events.iter().any(|(is_ctrl, ev)| {
+            *is_ctrl
+                && matches!(
+                    &ev.event,
+                    DriverEvent::Subagent {
+                        event: SubagentEvent::Updated {
+                            child_id,
+                            status_label,
+                            active_tool,
+                        }
+                    } if child_id == "task_sub_1"
+                        && status_label == "Reading hello.txt"
+                        && active_tool.as_deref() == Some("Read")
+                )
+        }),
+        "task_progress must route SubagentEvent::Updated to control lane (is_control = true)"
+    );
+    assert!(events.iter().any(|(is_ctrl, ev)| {
+        *is_ctrl
+            && matches!(
+                &ev.event,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Completed {
+                        child_id,
+                        summary: Some(summary),
+                    }
+                } if child_id == "task_sub_1" && summary == "Hello from ACR live verification!"
+            )
+    }));
+    assert!(
+        state.known_subagents.is_empty(),
+        "task_notification without tool_use_id must still clear known_subagents"
+    );
+}
+
+#[test]
+fn claude_builtin_skills_and_terminal_commands_are_deduplicated_with_pty_only_precedence() {
+    let init_rows = vec![
+        json!({"name": "deep-research", "description": "Deep research harness", "builtin": true}),
+        json!({"name": "design", "description": "Design projects", "argumentHint": "consent | revoke", "builtin": true}),
+        json!({"name": "doctor", "description": "Check Claude Code health", "builtin": true}),
+        json!({"name": "compact", "description": "Compact conversation", "builtin": true}),
+        json!({"name": "unity-cli", "description": "Controls the Unity Editor"}),
+    ];
+
+    let mut state = ClaudeNormalizerState {
+        command_entries: parse_claude_command_rows(&init_rows),
+        command_catalog_reported: true,
+        ..Default::default()
+    };
+    let f = fence("claude-cmd-1");
+
+    // 1. Live `system/init` arrives listing `doctor`, `deep-research`, `design` in BOTH
+    // `slash_commands` and `skills`, plus `doctor` in `terminal_slash_commands`.
+    let init_frame: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-cmd-1",
+        "cwd": "/tmp/claude-cmd",
+        "model": "claude-opus-5-5",
+        "claude_code_version": "2.1.330",
+        "slash_commands": ["deep-research", "design", "doctor", "compact", "color", "focus"],
+        "terminal_slash_commands": ["doctor", "color", "focus", "reload-plugins"],
+        "skills": ["deep-research", "design", "doctor"]
+    }))
+    .unwrap();
+    let evs = normalize_claude_frame(&f, &mut state, init_frame).unwrap();
+    let catalog = evs
+        .iter()
+        .find_map(|(_, ev)| match &ev.event {
+            DriverEvent::CommandCatalogDiscovered { entries } => Some(entries),
+            _ => None,
+        })
+        .expect("system/init should publish merged CommandCatalogDiscovered");
+
+    let mut spellings = HashSet::new();
+    for entry in catalog {
+        assert!(
+            spellings.insert(entry.native_spelling.clone()),
+            "duplicate command spelling `{}` in catalog: {catalog:?}",
+            entry.native_spelling
+        );
+    }
+
+    let doctor_matches: Vec<_> = catalog
+        .iter()
+        .filter(|e| e.native_spelling == "/doctor")
+        .collect();
+    assert_eq!(doctor_matches.len(), 1, "/doctor must appear exactly once");
+    assert_eq!(doctor_matches[0].exec_class, CommandExecClass::PtyOnly);
+    assert_eq!(
+        doctor_matches[0].description.as_deref(),
+        Some("Check Claude Code health")
+    );
+
+    let deep_research_matches: Vec<_> = catalog
+        .iter()
+        .filter(|e| e.native_spelling == "/deep-research")
+        .collect();
+    assert_eq!(
+        deep_research_matches.len(),
+        1,
+        "built-in skill /deep-research must not be duplicated as claude:* and skill:*"
+    );
+
+    // 2. Subsequent `system:commands_changed` must update cleanly without downgrading `/doctor`.
+    let changed_frame: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "system",
+        "subtype": "commands_changed",
+        "commands": [
+            {"name": "doctor", "description": "Check Claude Code health", "builtin": true},
+            {"name": "unity:using-unity", "description": "Unity guide"}
+        ]
+    }))
+    .unwrap();
+    let changed_evs = normalize_claude_frame(&f, &mut state, changed_frame).unwrap();
+    let updated_catalog = changed_evs
+        .iter()
+        .find_map(|(_, ev)| match &ev.event {
+            DriverEvent::CommandCatalogDiscovered { entries } => Some(entries),
+            _ => None,
+        })
+        .expect("commands_changed should publish updated CommandCatalogDiscovered");
+    let doctor = updated_catalog
+        .iter()
+        .find(|e| e.native_spelling == "/doctor")
+        .expect("/doctor should remain in updated catalog");
+    assert_eq!(doctor.exec_class, CommandExecClass::PtyOnly);
+    assert!(updated_catalog
+        .iter()
+        .any(|e| e.command_id == "plugin:unity:using-unity"));
+}

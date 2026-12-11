@@ -1280,6 +1280,26 @@ export function createCompanionClient(): DaemonClient {
       refreshWhiteboard(request.projectId);
       return artifact;
     },
+    pinUploadedArtifact: async (request) => {
+      if (!desktopAccessAvailable) {
+        return Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Uploading artifacts is not available on the Remote Companion"));
+      }
+      const artifact = await send(
+        "POST /api/v1/projects/:projectId/artifacts/upload",
+        {
+          params: { projectId: request.projectId },
+          body: {
+            fileName: request.fileName,
+            ...(request.mimeType !== undefined ? { mimeType: request.mimeType } : {}),
+            bytesBase64: request.bytesBase64,
+            ...(request.title !== undefined ? { title: request.title } : {}),
+          },
+        },
+        isWhiteboardArtifact,
+      );
+      refreshWhiteboard(request.projectId);
+      return artifact;
+    },
     registerInlineHtmlPreview: (request) => {
       if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
         return Promise.reject(

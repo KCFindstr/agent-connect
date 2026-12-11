@@ -93,6 +93,7 @@
     "allow-read-workspace-file",
     "allow-check-workspace-paths",
     "allow-pin-generated-artifact",
+    "allow-pin-uploaded-artifact",
     "allow-register-inline-html-preview",
     "allow-allow-artifact-external-assets",
     "allow-post-whiteboard-message",

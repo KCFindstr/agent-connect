@@ -3147,6 +3147,7 @@ impl RuntimeManager {
                         .await;
                     }
                     DriverEvent::Subagent { event } => {
+                        self.apply_subagent_event(&seat.seat_id, &event).await;
                         if let SubagentEvent::Spawned {
                             child_id, nickname, ..
                         } = &event
@@ -3302,7 +3303,7 @@ impl RuntimeManager {
                 .await;
         }
         let keep_pinned = target == Some(OperationState::Completed)
-            && self.has_active_background_tasks(&seat.seat_id).await
+            && self.should_keep_pinned(&seat.seat_id).await
             && !seat.user_paused
             && !seat.user_asleep
             && shutdown_rx.try_recv().is_err();
@@ -3395,6 +3396,7 @@ impl RuntimeManager {
             return;
         }
         self.clear_background_tasks(&seat.seat_id).await;
+        self.clear_seat_subagents(&seat.seat_id).await;
         self.teardown_and_finalize(
             &seat.seat_id,
             &op.op_id,
@@ -5175,7 +5177,17 @@ impl RuntimeManager {
         entry.active_operation = active_operation;
         entry.pending_approvals = pending_approvals;
         entry.writer_lease = writer_lease;
-        entry.subagents = subagents;
+        if matches!(transport, TransportState::Stopped | TransportState::Faulted) {
+            entry.subagents.clear();
+        } else if !subagents.is_empty() {
+            entry.subagents = subagents;
+        }
+        for subagent in &mut entry.subagents {
+            subagent.pending_approval_count = pinned::pending_approval_count_for_child(
+                &entry.pending_approvals,
+                &subagent.child_id,
+            );
+        }
         entry.derived_animation = derived;
         entry.updated_at = Utc::now();
 
@@ -5713,6 +5725,227 @@ mod health_tests {
             taken.is_some(),
             "pinned session was prematurely reaped while background task was active"
         );
+        if let Some(res) = taken {
+            runtime.teardown_pinned_resources(res).await;
+        }
+        drop(shutdown_tx);
+    }
+
+    #[tokio::test]
+    async fn subagent_events_populate_snapshot_survive_axes_and_keep_pinned_session_alive() {
+        use acr_core::domain::{ChildAddressHandle, SubagentAction, SubagentInteractionTier};
+        use acr_drivers::{AgentDriver, DriverLaunchRequest, FakeDriver};
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        let runtime = daemon.runtime();
+        let mut events = daemon.subscribe_events();
+
+        // 1. Spawned populates SeatRuntimeSnapshot.subagents and broadcasts SeatRuntimeUpdated.
+        runtime
+            .apply_subagent_event(
+                &seat.seat_id,
+                &SubagentEvent::Spawned {
+                    child_id: "child-1".into(),
+                    parent_child_id: None,
+                    nickname: "Scout".into(),
+                    role_label: "Researcher".into(),
+                    native_thread_id: Some("thread-child-1".into()),
+                    address_handle: ChildAddressHandle::CodexThread {
+                        thread_id: "thread-child-1".into(),
+                    },
+                    interaction_tier: SubagentInteractionTier::DirectNativeThread,
+                    supported_actions: vec![SubagentAction::DirectChat, SubagentAction::Cancel],
+                    depth: 1,
+                },
+            )
+            .await;
+        assert!(runtime.has_active_subagents(&seat.seat_id).await);
+        assert!(runtime.should_keep_pinned(&seat.seat_id).await);
+        let snap = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(snap.subagents.len(), 1);
+        assert_eq!(snap.subagents[0].child_id, "child-1");
+        assert_eq!(snap.subagents[0].nickname, "Scout");
+        assert_eq!(snap.subagents[0].status_label, "Running");
+        assert_eq!(snap.subagents[0].active_tool, None);
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+                ev,
+                DaemonEvent::SeatRuntimeUpdated { seat_id, .. } if seat_id == seat.seat_id
+            ))
+        );
+
+        // 2. Updated modifies status_label and active_tool and broadcasts SeatRuntimeUpdated.
+        runtime
+            .apply_subagent_event(
+                &seat.seat_id,
+                &SubagentEvent::Updated {
+                    child_id: "child-1".into(),
+                    status_label: "Searching files".into(),
+                    active_tool: Some("rg".into()),
+                },
+            )
+            .await;
+        let snap = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(snap.subagents.len(), 1);
+        assert_eq!(snap.subagents[0].status_label, "Searching files");
+        assert_eq!(snap.subagents[0].active_tool.as_deref(), Some("rg"));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+                ev,
+                DaemonEvent::SeatRuntimeUpdated { seat_id, .. } if seat_id == seat.seat_id
+            ))
+        );
+
+        // 3. Normal axis updates (Connected/Bound) preserve active subagents.
+        runtime
+            .update_seat_axes_with_fence(
+                &seat.seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                None,
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+        let snap = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(snap.subagents.len(), 1);
+        assert_eq!(snap.subagents[0].child_id, "child-1");
+
+        // 4. Parking a pinned session with an active subagent (and zero background tasks) keeps
+        // the live session alive past PINNED_IDLE_GRACE.
+        assert!(!runtime.has_active_background_tasks(&seat.seat_id).await);
+        let driver = FakeDriver::new(seat.harness);
+        let req = DriverLaunchRequest {
+            connection_id: "conn-subagent-pinned".into(),
+            seat_id: seat.seat_id.clone(),
+            harness: seat.harness,
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            model_slug: seat.model_slug.clone(),
+            effort: None,
+            approval_mode: seat.approval_mode,
+            autonomy_mode: seat.autonomy_mode,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: seat.trust_profile,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 0,
+            env_allowlist: std::collections::BTreeMap::new(),
+            resume_binding: None,
+        };
+        let plan = driver.prepare_launch(req).await.unwrap();
+        let (session, channels) = driver.spawn_session(plan).await.unwrap();
+        let fence = SessionFence {
+            connection_id: "conn-subagent-pinned".into(),
+            seat_id: seat.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: Some("fake-sub-sid".into()),
+        };
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(4);
+        runtime
+            .park_pinned_session(
+                pinned::PinnedSessionResources {
+                    seat: seat.clone(),
+                    session: Arc::from(session),
+                    fence,
+                    channels,
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    trust_profile: seat.trust_profile,
+                    leased_worktree: false,
+                    mcp_config_path: None,
+                    world_skill_dir: None,
+                    briefing: acr_core::briefing::SeatBriefingSnapshot {
+                        persona_section: None,
+                        world_prompt: None,
+                        tools: Vec::new(),
+                        working_folder: None,
+                        launch: acr_core::briefing::DriverLaunchDetails::default(),
+                        approval_mode: seat.approval_mode,
+                        autonomy_mode: seat.autonomy_mode,
+                        autonomy_settings: std::collections::BTreeMap::new(),
+                        requested_model: None,
+                        effort: None,
+                        actual_model: None,
+                        native_session_id: None,
+                        project_instruction_files: Vec::new(),
+                        trust_profile: seat.trust_profile,
+                        blocked_code: None,
+                        asks_questions: acr_core::domain::AsksQuestions::Native,
+                    },
+                    isolate_project_config: false,
+                    pre_spawn_marker: "fake-marker".into(),
+                    active_worktree: None,
+                    conversation: Some("fake-sub-sid".into()),
+                },
+                shutdown_rx,
+            )
+            .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        assert!(runtime.has_active_subagents(&seat.seat_id).await);
+        let snap = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(snap.subagents.len(), 1);
+        let taken = runtime.take_pinned_session(&seat.seat_id).await;
+        assert!(
+            taken.is_some(),
+            "pinned session was prematurely reaped while subagent was running"
+        );
+
+        // 5. Completing a parent subagent also retires any still-running nested descendants so
+        // stale children cannot keep the session pinned indefinitely.
+        runtime
+            .apply_subagent_event(
+                &seat.seat_id,
+                &SubagentEvent::Spawned {
+                    child_id: "child-1-leaf".into(),
+                    parent_child_id: Some("child-1".into()),
+                    nickname: "Leaf".into(),
+                    role_label: "worker".into(),
+                    native_thread_id: Some("thr-leaf".into()),
+                    address_handle: ChildAddressHandle::CodexThread {
+                        thread_id: "thr-leaf".into(),
+                    },
+                    interaction_tier: SubagentInteractionTier::DirectNativeThread,
+                    supported_actions: Vec::new(),
+                    depth: 2,
+                },
+            )
+            .await;
+        assert_eq!(
+            runtime.get_snapshot(&seat.seat_id).await.unwrap().subagents.len(),
+            2
+        );
+        let _ = std::iter::from_fn(|| events.try_recv().ok()).count();
+        runtime
+            .apply_subagent_event(
+                &seat.seat_id,
+                &SubagentEvent::Completed {
+                    child_id: "child-1".into(),
+                    summary: Some("Done".into()),
+                },
+            )
+            .await;
+        assert!(!runtime.has_active_subagents(&seat.seat_id).await);
+        assert!(runtime
+            .get_snapshot(&seat.seat_id)
+            .await
+            .unwrap()
+            .subagents
+            .is_empty());
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+                ev,
+                DaemonEvent::SeatRuntimeUpdated { seat_id, .. } if seat_id == seat.seat_id
+            ))
+        );
+
         if let Some(res) = taken {
             runtime.teardown_pinned_resources(res).await;
         }

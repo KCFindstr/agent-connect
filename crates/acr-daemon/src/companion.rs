@@ -1113,13 +1113,59 @@ const ALLOWED_ASSET_PACKS: &[&str] = &["pack-default", "pack-modern", "pack-cybe
 const MAX_PACK_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 const DEV_STATIC_CSP: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:;";
 
+/// Purely lexical path normalization that collapses `.` and `foo/..` segments without touching
+/// the filesystem or following symlinks (preserving symlink containment checks).
+fn normalize_path_lexically(path: &FsPath) -> std::path::PathBuf {
+    use std::path::Component;
+    #[cfg(windows)]
+    let base = acr_core::artifact_fs::normalize_windows_verbatim_prefix(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(not(windows))]
+    let base = path.to_path_buf();
+
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in base.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir) => {
+                    stack.push(comp);
+                }
+                Some(Component::CurDir) => unreachable!(),
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = std::path::PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 fn resolve_static_asset_pack_mounts(
     packs_root: &FsPath,
 ) -> Vec<(&'static str, acr_core::artifact_fs::PinnedContainmentRoot)> {
     // Pin the configured asset root FIRST via component-by-component no-follow walk so
     // mount validation and request serving operate on the exact same kernel directory handles.
-    let Ok(root) = acr_core::artifact_fs::PinnedContainmentRoot::open(packs_root) else {
-        return Vec::new();
+    let normalized = normalize_path_lexically(packs_root);
+    let root = match acr_core::artifact_fs::PinnedContainmentRoot::open(&normalized) {
+        Ok(root) => root,
+        Err(err) => {
+            tracing::warn!(
+                packs_root = %normalized.display(),
+                error = %err,
+                "failed to open static asset packs containment root"
+            );
+            return Vec::new();
+        }
     };
     ALLOWED_ASSET_PACKS
         .iter()
@@ -1886,6 +1932,8 @@ pub fn build_companion_router(
         .route("/api/", any(api_not_found_handler))
         .route("/api/{*rest}", any(api_not_found_handler));
 
+    let static_assets = static_assets.map(|dir| normalize_path_lexically(&dir));
+    let static_web = static_web.map(|dir| normalize_path_lexically(&dir));
     let pack_mounts = if let Some(ref assets_dir) = static_assets {
         resolve_static_asset_pack_mounts(assets_dir)
     } else if let Some(ref web_dir) = static_web {
@@ -1893,6 +1941,13 @@ pub fn build_companion_router(
     } else {
         Vec::new()
     };
+    if (static_assets.is_some() || static_web.is_some()) && pack_mounts.is_empty() {
+        tracing::warn!(
+            static_assets = ?static_assets,
+            static_web = ?static_web,
+            "Companion router mounted 0 static asset packs despite static directory configuration"
+        );
+    }
     for (pack_id, pinned_root) in pack_mounts {
         let pack_router = build_pack_asset_router(pinned_root, state.spa_csp.clone());
         router = router.nest_service(&format!("/assets/{pack_id}"), pack_router);
@@ -1901,12 +1956,20 @@ pub fn build_companion_router(
         // SPA fallback serves `index.html` for non-API client routes such as `/pair` (FE-P0-05).
         // Pin `web/assets` via no-follow walk so flat Vite assets are served strictly from the
         // validated handle (never escaping through a symlinked/junctioned `web/assets` dir).
-        let pinned_web_assets = PinnedWebAssetsState {
-            pinned_assets: acr_core::artifact_fs::PinnedContainmentRoot::open(&web_dir)
-                .and_then(|web_root| web_root.open_child_dir("assets"))
-                .ok()
-                .map(Arc::new),
+        let pinned_assets = match acr_core::artifact_fs::PinnedContainmentRoot::open(&web_dir)
+            .and_then(|web_root| web_root.open_child_dir("assets"))
+        {
+            Ok(root) => Some(Arc::new(root)),
+            Err(err) => {
+                tracing::warn!(
+                    web_dir = %web_dir.display(),
+                    error = %err,
+                    "failed to pin Companion web/assets containment root"
+                );
+                None
+            }
         };
+        let pinned_web_assets = PinnedWebAssetsState { pinned_assets };
         let index_html = web_dir.join("index.html");
         let spa_index = Router::new()
             .fallback_service(ServeFile::new(index_html))
@@ -2137,6 +2200,8 @@ pub fn build_dev_http_router_with_token(
         .route("/api/v1/harnesses", get(dev_get_harness_health_handler))
         .route("/api/v1/ws", get(dev_ws_handler));
 
+    let static_assets = static_assets.map(|dir| normalize_path_lexically(&dir));
+    let static_web = static_web.map(|dir| normalize_path_lexically(&dir));
     let pack_mounts = if let Some(ref assets_dir) = static_assets {
         resolve_static_asset_pack_mounts(assets_dir)
     } else if let Some(ref web_dir) = static_web {
@@ -2144,18 +2209,33 @@ pub fn build_dev_http_router_with_token(
     } else {
         Vec::new()
     };
+    if (static_assets.is_some() || static_web.is_some()) && pack_mounts.is_empty() {
+        tracing::warn!(
+            static_assets = ?static_assets,
+            static_web = ?static_web,
+            "dev HTTP router mounted 0 static asset packs despite static directory configuration"
+        );
+    }
     let dev_csp = HeaderValue::from_static(DEV_STATIC_CSP);
     for (pack_id, pinned_root) in pack_mounts {
         let pack_router = build_pack_asset_router(pinned_root, dev_csp.clone());
         router = router.nest_service(&format!("/assets/{pack_id}"), pack_router);
     }
     if let Some(web_dir) = static_web {
-        let pinned_web_assets = PinnedWebAssetsState {
-            pinned_assets: acr_core::artifact_fs::PinnedContainmentRoot::open(&web_dir)
-                .and_then(|web_root| web_root.open_child_dir("assets"))
-                .ok()
-                .map(Arc::new),
+        let pinned_assets = match acr_core::artifact_fs::PinnedContainmentRoot::open(&web_dir)
+            .and_then(|web_root| web_root.open_child_dir("assets"))
+        {
+            Ok(root) => Some(Arc::new(root)),
+            Err(err) => {
+                tracing::warn!(
+                    web_dir = %web_dir.display(),
+                    error = %err,
+                    "failed to pin dev HTTP web/assets containment root"
+                );
+                None
+            }
         };
+        let pinned_web_assets = PinnedWebAssetsState { pinned_assets };
         router = router.fallback_service(
             Router::new()
                 .fallback_service(ServeDir::new(web_dir))
@@ -4666,6 +4746,94 @@ mod asset_pack_tests {
         assert_eq!(bad_ids, ["pack-modern"]);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod static_asset_normalization_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn companion_serves_nested_pack_image_with_parent_dir_and_verbatim_prefix() {
+        let root = std::env::temp_dir().join(format!("acr-companion-img-{}", uuid::Uuid::new_v4()));
+        let nested_cwd = root.join("apps").join("desktop").join("src-tauri");
+        let web_dist = root.join("apps").join("web").join("dist");
+        let furniture_dir = web_dist
+            .join("assets")
+            .join("pack-default")
+            .join("furniture");
+        std::fs::create_dir_all(&nested_cwd).unwrap();
+        std::fs::create_dir_all(&furniture_dir).unwrap();
+        std::fs::write(web_dist.join("index.html"), "<!doctype html><html></html>").unwrap();
+        let fake_webp = b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00test";
+        std::fs::write(furniture_dir.join("desk_front.webp"), fake_webp).unwrap();
+
+        let web_dir_with_parent = nested_cwd.join("../../web/dist");
+        let mut config = crate::DaemonConfig::for_testing();
+        config.static_web_dir = Some(web_dir_with_parent);
+        config.static_assets_dir = None;
+        config.companion.transport_mode = CompanionTransportMode::LanHttp;
+        config.companion.allowed_origin = Some("http://192.168.1.20:41732".to_owned());
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let router = build_companion_router(
+            daemon.clone(),
+            daemon.companion_auth().clone(),
+            daemon.ws_registry().clone(),
+        )
+        .unwrap();
+
+        let req = axum::http::Request::builder()
+            .uri("/assets/pack-default/furniture/desk_front.webp")
+            .header(HOST, "192.168.1.20:41732")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/webp")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), fake_webp);
+
+        // On Windows, also verify a `\\?\` verbatim path (as returned by Tauri `resource_dir()`)
+        // resolves and serves nested pack files cleanly via PinnedContainmentRoot.
+        #[cfg(windows)]
+        {
+            let canon = std::fs::canonicalize(&web_dist).unwrap();
+            let verbatim_str = canon.to_string_lossy().into_owned();
+            let verbatim_path = if verbatim_str.starts_with(r"\\?\") {
+                std::path::PathBuf::from(verbatim_str)
+            } else {
+                std::path::PathBuf::from(format!(r"\\?\{verbatim_str}"))
+            };
+            let mut win_config = crate::DaemonConfig::for_testing();
+            win_config.static_web_dir = Some(verbatim_path);
+            win_config.static_assets_dir = None;
+            win_config.companion.transport_mode = CompanionTransportMode::LanHttp;
+            win_config.companion.allowed_origin = Some("http://192.168.1.20:41732".to_owned());
+            let win_daemon = crate::DaemonHandle::bootstrap(win_config).await.unwrap();
+            let win_router = build_companion_router(
+                win_daemon.clone(),
+                win_daemon.companion_auth().clone(),
+                win_daemon.ws_registry().clone(),
+            )
+            .unwrap();
+            let req = axum::http::Request::builder()
+                .uri("/assets/pack-default/furniture/desk_front.webp")
+                .header(HOST, "192.168.1.20:41732")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = win_router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(body.as_ref(), fake_webp);
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

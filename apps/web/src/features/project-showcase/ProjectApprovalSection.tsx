@@ -67,9 +67,24 @@ export function ProjectApprovalSection({ pod }: { pod: ProjectPod }): ReactEleme
           onChoose={choose}
           onPreview={setPreview}
         />
-        <p id={effectId} className="text-[12px] leading-snug text-ink-muted">
-          {t(shown === "full_control" ? "showcase.permissions.full_control" : `approvalMode.${shown}.description`)}
-        </p>
+        <div className="grid">
+          {modes.map((mode) => {
+            const active = mode === shown;
+            return (
+              <p
+                key={mode}
+                id={active ? effectId : undefined}
+                aria-hidden={active ? undefined : true}
+                className={cx(
+                  "col-start-1 row-start-1 text-[12px] leading-snug text-ink-muted",
+                  !active && "invisible pointer-events-none select-none",
+                )}
+              >
+                {t(mode === "full_control" ? "showcase.permissions.full_control" : `approvalMode.${mode}.description`)}
+              </p>
+            );
+          })}
+        </div>
         {!trusted ? <p className="text-[11.5px] leading-snug text-ink-muted">{t("approvalMode.needsTrust")}</p> : null}
         {others > 0 && !confirming ? (
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-gold/45 bg-parchment-elevated/80 px-2.5 py-1.5">

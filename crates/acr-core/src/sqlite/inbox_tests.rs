@@ -339,7 +339,7 @@ async fn inbox_limit_read_dedup_and_quoted_delivery() {
         .await
         .unwrap()
         .is_empty());
-    let message_text = "例".repeat(4001);
+    let message_text = "例".repeat(PEER_MESSAGE_LIMIT + 1);
     for i in 0..500 {
         let got = message(
             &store,
@@ -351,7 +351,7 @@ async fn inbox_limit_read_dedup_and_quoted_delivery() {
             0,
         )
         .await;
-        assert_eq!(got[0].text.chars().count(), 4000);
+        assert_eq!(got[0].text.chars().count(), PEER_MESSAGE_LIMIT);
         assert!(got[0].text.ends_with(" [truncated]"));
     }
     let (post, delivered) = store
@@ -374,7 +374,7 @@ async fn inbox_limit_read_dedup_and_quoted_delivery() {
         .await
         .unwrap();
     assert_eq!(batch.len(), 1);
-    assert_eq!(batch[0].text.chars().count(), 4000);
+    assert_eq!(batch[0].text.chars().count(), PEER_MESSAGE_LIMIT);
     assert_eq!(store.inbox_seats().await.unwrap().len(), 2);
 }
 

@@ -151,7 +151,7 @@
     "tailMass": 0.8,
     "headTiltDeg": 2.4,
     "pageTurnS": 2.6,
-    "gestureEveryS": 6.5,
+    "gestureEveryS": 50,
     "wingStretchEveryS": 0,
     "postureDeg": 0.5,
     "gestures": {
@@ -967,7 +967,7 @@
     "tailMass": 1,
     "headTiltDeg": 3.2,
     "pageTurnS": 3.8,
-    "gestureEveryS": 9.5,
+    "gestureEveryS": 55,
     "wingStretchEveryS": 0,
     "postureDeg": -0.5,
     "gestures": {
@@ -1727,8 +1727,8 @@
     "tailMass": 2.4,
     "headTiltDeg": 1.4,
     "pageTurnS": 3.6,
-    "gestureEveryS": 10.5,
-    "wingStretchEveryS": 14,
+    "gestureEveryS": 60,
+    "wingStretchEveryS": 75,
     "postureDeg": -2.6,
     "gestures": {
      "glance": 2.8,

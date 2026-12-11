@@ -71,7 +71,7 @@ import { detectExternalHtmlUrls, isArtifactMentionList } from "./wireGuards";
 
 const LATENCY_MS = typeof window === "undefined" ? 0 : 120;
 const PAIRING_TTL_SECS = 300;
-const MIN_PASSPHRASE_LENGTH = 12;
+const MIN_PASSPHRASE_LENGTH = 6;
 
 /** The sandbox simulates every surface locally (clearly badged "Demo Sandbox" in the UI). */
 const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
@@ -220,6 +220,7 @@ function demoModels(harness: keyof typeof DEMO_MODEL_OPTIONS): HarnessHealth["mo
 const DEMO_FILES = ["README.md", "src", "src/main.ts", "src/config.ts", "docs", "docs/architecture.md", "tests", "tests/smoke.test.ts", "src/chat.ts", "src/composer.ts", "docs/setup.md", "docs/preview.png"];
 
 const MAX_DEMO_GENERATED_ARTIFACT_BYTES = 2 * 1024 * 1024;
+const MAX_DEMO_UPLOADED_ARTIFACT_BYTES = 10 * 1024 * 1024;
 const DEFAULT_DEMO_WORKSPACE_FILE_BYTES = 512 * 1024;
 const MAX_DEMO_WORKSPACE_FILE_BYTES = 5 * 1024 * 1024;
 const DEMO_1X1_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/D1sAAAAASUVORK5CYII=";
@@ -388,6 +389,17 @@ function inferDemoMimeType(filename: string, explicitMime?: string): string {
     case "ts":
     case "tsx":
       return "text/typescript";
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "gif":
+      return "image/gif";
+    case "webp":
+      return "image/webp";
+    case "pdf":
+      return "application/pdf";
     default:
       return "text/plain";
   }
@@ -1535,6 +1547,56 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           projectId: request.projectId,
           seatId: null,
           title: isZh ? `已固定生成产物：${title}` : `Pinned generated artifact: ${title}`,
+          detail: cleanFilename,
+        });
+        return artifact;
+      }),
+    pinUploadedArtifact: (request) =>
+      respond(() => {
+        const board = demoWhiteboard(ctx, request.projectId);
+        const rawBase = request.fileName.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? "";
+        const cleanFilename = normalizeDemoRelPath(rawBase);
+        if (!cleanFilename) throw new DaemonClientError("INVALID_INPUT", `Invalid artifact filename: ${request.fileName}`);
+        const title = request.title?.trim() || cleanFilename;
+        let binary: string;
+        try {
+          binary = atob(request.bytesBase64);
+        } catch {
+          throw new DaemonClientError("INVALID_INPUT", "Invalid base64 artifact payload");
+        }
+        if (binary.length > MAX_DEMO_UPLOADED_ARTIFACT_BYTES) {
+          throw new DaemonClientError("INVALID_INPUT", `Uploaded artifact exceeds ${MAX_DEMO_UPLOADED_ARTIFACT_BYTES} bytes`);
+        }
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const mimeType = inferDemoMimeType(cleanFilename, request.mimeType);
+        const artifactId = randomId("art");
+        const artifact: WhiteboardArtifact = {
+          artifactId,
+          projectId: request.projectId,
+          title,
+          sha256: pseudoSha256(`${artifactId}:${cleanFilename}:${bytes.length}:${request.bytesBase64.slice(0, 64)}`),
+          byteSize: bytes.length,
+          mimeType,
+          provenance: { kind: "generated", producer: "guild_upload", relPath: cleanFilename },
+          sourceBranch: null,
+          sourceCommitSha: null,
+          sourceRelPath: cleanFilename,
+          pinnedBySeatId: null,
+          createdAt: nowIso(),
+        };
+        generatedArtifacts.set(artifactId, { projectId: request.projectId, mime: mimeType, bytes });
+        const nextBoard = { ...board, artifacts: [artifact, ...board.artifacts] };
+        world.whiteboards[request.projectId] = nextBoard;
+        emitter.emit({ kind: "whiteboard", snapshot: cloneOut(nextBoard) });
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId: request.projectId,
+          seatId: null,
+          title: isZh ? `已上传产物：${title}` : `Uploaded artifact: ${title}`,
           detail: cleanFilename,
         });
         return artifact;

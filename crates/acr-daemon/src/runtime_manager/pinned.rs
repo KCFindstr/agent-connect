@@ -1,11 +1,25 @@
 use super::*;
+use acr_core::domain::{ChildAddressHandle, SubagentInteractionTier};
 use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary};
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_BACKGROUND_TASKS_PER_SEAT: usize = 32;
-/// Brief grace period after the last background task finishes so any final autonomous wake
-/// message flushes cleanly before reaping the idle CLI process.
+const MAX_SUBAGENTS_PER_SEAT: usize = 32;
+/// Brief grace period after the last background task or subagent finishes so any final autonomous
+/// wake message flushes cleanly before reaping the idle CLI process.
 const PINNED_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub(super) fn pending_approval_count_for_child(
+    pending: &[ApprovalRecord],
+    child_id: &str,
+) -> u32 {
+    pending
+        .iter()
+        .filter(|a| a.child_id.as_deref() == Some(child_id))
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
 
 pub(super) struct PinnedSessionResources {
     pub seat: SeatInstance,
@@ -204,12 +218,187 @@ impl RuntimeManager {
         }
     }
 
+    pub(super) async fn apply_subagent_event(&self, seat_id: &str, event: &SubagentEvent) {
+        let derived = {
+            let mut snapshots = self.seats.write().await;
+            let Some(runtime) = snapshots.get_mut(seat_id) else {
+                return;
+            };
+            match event {
+                SubagentEvent::Spawned {
+                    child_id,
+                    parent_child_id,
+                    nickname,
+                    role_label,
+                    native_thread_id,
+                    address_handle,
+                    interaction_tier,
+                    supported_actions,
+                    depth,
+                } => {
+                    let pending_approval_count =
+                        pending_approval_count_for_child(&runtime.pending_approvals, child_id);
+                    if let Some(existing) = runtime
+                        .subagents
+                        .iter_mut()
+                        .find(|s| s.child_id == *child_id)
+                    {
+                        existing.parent_child_id = parent_child_id.clone();
+                        existing.nickname = nickname.clone();
+                        existing.role_label = role_label.clone();
+                        existing.native_thread_id = native_thread_id.clone();
+                        existing.address_handle = address_handle.clone();
+                        existing.interaction_tier = *interaction_tier;
+                        existing.supported_actions = supported_actions.clone();
+                        existing.depth = *depth;
+                        existing.status_label = "Running".to_owned();
+                        existing.active_tool = None;
+                        existing.pending_approval_count = pending_approval_count;
+                    } else {
+                        if runtime.subagents.len() >= MAX_SUBAGENTS_PER_SEAT {
+                            runtime.subagents.remove(0);
+                        }
+                        runtime.subagents.push(SubagentSummary {
+                            child_id: child_id.clone(),
+                            parent_seat_id: seat_id.to_owned(),
+                            parent_child_id: parent_child_id.clone(),
+                            nickname: nickname.clone(),
+                            role_label: role_label.clone(),
+                            native_thread_id: native_thread_id.clone(),
+                            address_handle: address_handle.clone(),
+                            interaction_tier: *interaction_tier,
+                            supported_actions: supported_actions.clone(),
+                            depth: *depth,
+                            status_label: "Running".to_owned(),
+                            active_tool: None,
+                            pending_approval_count,
+                        });
+                    }
+                    runtime.updated_at = Utc::now();
+                    Some(runtime.derived_animation)
+                }
+                SubagentEvent::Updated {
+                    child_id,
+                    status_label,
+                    active_tool,
+                } => {
+                    let pending_approval_count =
+                        pending_approval_count_for_child(&runtime.pending_approvals, child_id);
+                    if let Some(existing) = runtime
+                        .subagents
+                        .iter_mut()
+                        .find(|s| s.child_id == *child_id)
+                    {
+                        existing.status_label = status_label.clone();
+                        existing.active_tool = active_tool.clone();
+                        existing.pending_approval_count = pending_approval_count;
+                    } else {
+                        if runtime.subagents.len() >= MAX_SUBAGENTS_PER_SEAT {
+                            runtime.subagents.remove(0);
+                        }
+                        runtime.subagents.push(SubagentSummary {
+                            child_id: child_id.clone(),
+                            parent_seat_id: seat_id.to_owned(),
+                            parent_child_id: None,
+                            nickname: child_id.clone(),
+                            role_label: "Subagent".to_owned(),
+                            native_thread_id: None,
+                            address_handle: ChildAddressHandle::ParentRelayOnly {
+                                tool_use_id: child_id.clone(),
+                            },
+                            interaction_tier: SubagentInteractionTier::ApprovalAndCancel,
+                            supported_actions: Vec::new(),
+                            depth: 1,
+                            status_label: status_label.clone(),
+                            active_tool: active_tool.clone(),
+                            pending_approval_count,
+                        });
+                    }
+                    runtime.updated_at = Utc::now();
+                    Some(runtime.derived_animation)
+                }
+                SubagentEvent::Completed { child_id, .. } => {
+                    let before = runtime.subagents.len();
+                    let mut retired: std::collections::HashSet<String> =
+                        std::collections::HashSet::from([child_id.clone()]);
+                    loop {
+                        let prev = retired.len();
+                        for s in &runtime.subagents {
+                            if s.parent_child_id
+                                .as_deref()
+                                .is_some_and(|parent| retired.contains(parent))
+                            {
+                                retired.insert(s.child_id.clone());
+                            }
+                        }
+                        if retired.len() == prev {
+                            break;
+                        }
+                    }
+                    runtime.subagents.retain(|s| !retired.contains(&s.child_id));
+                    if runtime.subagents.len() != before {
+                        runtime.updated_at = Utc::now();
+                        Some(runtime.derived_animation)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(derived_animation) = derived {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id: seat_id.to_owned(),
+                derived_animation,
+            });
+        }
+    }
+
+    /// Clears live subagents ONLY on session teardown/stop/fault, never on normal turn transitions
+    /// or pinning.
+    pub(super) async fn clear_seat_subagents(&self, seat_id: &str) {
+        let derived = {
+            let mut snapshots = self.seats.write().await;
+            snapshots.get_mut(seat_id).and_then(|runtime| {
+                if runtime.subagents.is_empty() {
+                    return None;
+                }
+                runtime.subagents.clear();
+                runtime.updated_at = Utc::now();
+                Some(runtime.derived_animation)
+            })
+        };
+        if let Some(derived_animation) = derived {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id: seat_id.to_owned(),
+                derived_animation,
+            });
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn has_active_background_tasks(&self, seat_id: &str) -> bool {
         self.seats
             .read()
             .await
             .get(seat_id)
             .is_some_and(|r| r.background_tasks.iter().any(|t| t.status.is_active()))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn has_active_subagents(&self, seat_id: &str) -> bool {
+        self.seats
+            .read()
+            .await
+            .get(seat_id)
+            .is_some_and(|r| !r.subagents.is_empty())
+    }
+
+    /// Returns true if the seat has any active background tasks or running subagents that require
+    /// keeping the underlying CLI session process alive.
+    pub(super) async fn should_keep_pinned(&self, seat_id: &str) -> bool {
+        self.seats.read().await.get(seat_id).is_some_and(|r| {
+            r.background_tasks.iter().any(|t| t.status.is_active()) || !r.subagents.is_empty()
+        })
     }
 
     /// Returns true if any parked pinned session (background task, timer, or autonomous wake)
@@ -257,10 +446,12 @@ impl RuntimeManager {
         true
     }
 
-    /// Stops and reaps any parked pinned session for `seat_id` and clears its background tasks.
+    /// Stops and reaps any parked pinned session for `seat_id` and clears its background tasks
+    /// and subagents.
     pub async fn stop_pinned_session(&self, seat_id: &str) {
         self.stop_pinned_handle_only(seat_id).await;
         self.clear_background_tasks(seat_id).await;
+        self.clear_seat_subagents(seat_id).await;
     }
 
     /// Gracefully stops and reaps every parked pinned session (used on daemon shutdown).
@@ -332,6 +523,7 @@ impl RuntimeManager {
         cleanup_temp_mcp_config(res.mcp_config_path.as_deref());
         cleanup_temp_world_skill_dir(res.world_skill_dir.as_deref());
         self.clear_background_tasks(&seat_id).await;
+        self.clear_seat_subagents(&seat_id).await;
         self.last_awake_at
             .write()
             .await
@@ -357,26 +549,45 @@ impl RuntimeManager {
     ) {
         let seat_id = res.seat.seat_id.clone();
         // Only tear down an already-parked stale handle; preserve newly active background tasks
-        // belonging to the session being parked right now.
-        let preserved_tasks = self
+        // and running subagents belonging to the session being parked right now.
+        let (preserved_tasks, preserved_subagents) = self
             .seats
             .read()
             .await
             .get(&seat_id)
-            .map(|r| r.background_tasks.clone())
+            .map(|r| (r.background_tasks.clone(), r.subagents.clone()))
             .unwrap_or_default();
-        if self.stop_pinned_handle_only(&seat_id).await && !preserved_tasks.is_empty() {
-            let mut snapshots = self.seats.write().await;
-            if let Some(runtime) = snapshots.get_mut(&seat_id) {
-                runtime.background_tasks = preserved_tasks.clone();
+        if self.stop_pinned_handle_only(&seat_id).await
+            && (!preserved_tasks.is_empty() || !preserved_subagents.is_empty())
+        {
+            let derived = {
+                let mut snapshots = self.seats.write().await;
+                snapshots.get_mut(&seat_id).map(|runtime| {
+                    if !preserved_tasks.is_empty() {
+                        runtime.background_tasks = preserved_tasks.clone();
+                    }
+                    if !preserved_subagents.is_empty() {
+                        runtime.subagents = preserved_subagents.clone();
+                    }
+                    runtime.derived_animation
+                })
+            };
+            if !preserved_tasks.is_empty() {
+                let _ = self
+                    .events_tx
+                    .send(DaemonEvent::SeatBackgroundTasksUpdated {
+                        seat_id: seat_id.clone(),
+                        tasks: preserved_tasks,
+                    });
             }
-            drop(snapshots);
-            let _ = self
-                .events_tx
-                .send(DaemonEvent::SeatBackgroundTasksUpdated {
-                    seat_id: seat_id.clone(),
-                    tasks: preserved_tasks,
-                });
+            if !preserved_subagents.is_empty() {
+                if let Some(derived_animation) = derived {
+                    let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                        seat_id: seat_id.clone(),
+                        derived_animation,
+                    });
+                }
+            }
         }
         let (cmd_tx, cmd_rx) = mpsc::channel(4);
         let my_cmd_tx = cmd_tx.clone();
@@ -443,7 +654,7 @@ impl RuntimeManager {
 
         let mut wake_chat: Option<(String, ChatCapture)> = None;
         let mut idle_deadline: Option<tokio::time::Instant> =
-            if self.has_active_background_tasks(&seat_id).await {
+            if self.should_keep_pinned(&seat_id).await {
                 None
             } else {
                 Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE)
@@ -563,6 +774,21 @@ impl RuntimeManager {
                                                         envelope.emitted_at,
                                                     )
                                                     .await;
+                                                }
+                                                DriverEvent::Subagent { event } => {
+                                                    self.apply_subagent_event(&seat_id, &event)
+                                                        .await;
+                                                    if let (
+                                                        Some((_, chat)),
+                                                        SubagentEvent::Spawned {
+                                                            child_id,
+                                                            nickname,
+                                                            ..
+                                                        },
+                                                    ) = (wake_chat.as_mut(), &event)
+                                                    {
+                                                        chat.name_child(child_id, nickname);
+                                                    }
                                                 }
                                                 DriverEvent::TurnTerminal { turn_id, outcome } => {
                                                     if let Some((wake_id, mut chat)) = wake_chat.take() {
@@ -684,11 +910,56 @@ impl RuntimeManager {
                                 envelope.emitted_at,
                             )
                             .await;
-                            if !self.has_active_background_tasks(&seat_id).await
+                            if !self.should_keep_pinned(&seat_id).await
                                 && wake_chat.is_none()
                             {
                                 idle_deadline =
                                     Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
+                            }
+                        }
+                        DriverEvent::Subagent { event } => {
+                            self.apply_subagent_event(&seat_id, &event).await;
+                            match &event {
+                                SubagentEvent::Spawned {
+                                    child_id, nickname, ..
+                                } => {
+                                    idle_deadline = None;
+                                    if let Some((_, chat)) = wake_chat.as_mut() {
+                                        chat.name_child(child_id, nickname);
+                                    }
+                                    record_and_broadcast_activity(
+                                        &self.store,
+                                        &self.events_tx,
+                                        ActivityKind::SubagentSpawned,
+                                        Some(&res.seat.project_id),
+                                        Some(&seat_id),
+                                        "Subagent spawned",
+                                        None,
+                                    )
+                                    .await;
+                                }
+                                SubagentEvent::Updated { .. } => {
+                                    idle_deadline = None;
+                                }
+                                SubagentEvent::Completed { .. } => {
+                                    record_and_broadcast_activity(
+                                        &self.store,
+                                        &self.events_tx,
+                                        ActivityKind::SubagentFinished,
+                                        Some(&res.seat.project_id),
+                                        Some(&seat_id),
+                                        "Subagent finished",
+                                        None,
+                                    )
+                                    .await;
+                                    if !self.should_keep_pinned(&seat_id).await
+                                        && wake_chat.is_none()
+                                    {
+                                        idle_deadline = Some(
+                                            tokio::time::Instant::now() + PINNED_IDLE_GRACE,
+                                        );
+                                    }
+                                }
                             }
                         }
                         DriverEvent::TurnTerminal { turn_id, outcome } => {
@@ -734,7 +1005,7 @@ impl RuntimeManager {
                                 Vec::new(),
                             )
                             .await;
-                            if !self.has_active_background_tasks(&seat_id).await {
+                            if !self.should_keep_pinned(&seat_id).await {
                                 idle_deadline =
                                     Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
                             }

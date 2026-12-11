@@ -83,6 +83,87 @@ fn kind_name(kind: StationKind) -> Option<&'static str> {
 
 const MAX_LISTED: usize = 16;
 
+/// Default spatial radius (in grid tiles, Chebyshev distance) for `world_look`.
+pub(crate) const WORLD_LOOK_RADIUS_TILES: i32 = 18;
+pub(crate) const WORLD_LOOK_MIN_RADIUS_TILES: i32 = 4;
+pub(crate) const WORLD_LOOK_MAX_RADIUS_TILES: i32 = 32;
+/// Cap on per-project stations returned for each neighboring pod in `world_look` campus scope.
+pub(crate) const WORLD_LOOK_OTHER_PROJECT_STATIONS_CAP: usize = 12;
+
+/// Computes a seat's anchor tile `(gx, gz)`:
+/// 1. Its seated object (`seat.seat_object_id`)
+/// 2. Its project's rug center (`StationKind::RugPod`)
+/// 3. The first object belonging to its project
+/// 4. Fallback `(0, 0)`
+pub(crate) fn seat_anchor_tile(seat: &SeatInstance, objects: &[TownObject]) -> (i32, i32) {
+    if let Some(seat_obj_id) = seat.seat_object_id.as_deref() {
+        if let Some(obj) = objects.iter().find(|o| o.id == seat_obj_id) {
+            return (obj.gx, obj.gz);
+        }
+    }
+    if let Some(rug) = objects
+        .iter()
+        .find(|o| o.kind == StationKind::RugPod && o.project_id.as_deref() == Some(seat.project_id.as_str()))
+    {
+        let bounds = extract_rug_bounds(rug);
+        return (
+            bounds.gx + (bounds.w as i32) / 2,
+            bounds.gz + (bounds.h as i32) / 2,
+        );
+    }
+    if let Some(obj) = objects
+        .iter()
+        .find(|o| o.project_id.as_deref() == Some(seat.project_id.as_str()))
+    {
+        return (obj.gx, obj.gz);
+    }
+    (0, 0)
+}
+
+/// Grid Chebyshev distance (`max(|dx|, |dz|)`) between two tiles.
+pub(crate) fn tile_chebyshev_distance(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs())
+}
+
+/// Squared Euclidean distance between two tiles (for closest-first sorting).
+pub(crate) fn tile_squared_distance(a: (i32, i32), b: (i32, i32)) -> i64 {
+    let dx = i64::from(a.0) - i64::from(b.0);
+    let dz = i64::from(a.1) - i64::from(b.1);
+    dx * dx + dz * dz
+}
+
+/// Minimum `(chebyshev, squared)` distance from `anchor` to any rug tile or object of `project_id`.
+pub(crate) fn project_distance_from_anchor(
+    anchor: (i32, i32),
+    project_id: &str,
+    objects: &[TownObject],
+) -> Option<(i32, i64)> {
+    let mut best: Option<(i32, i64)> = None;
+    for obj in objects
+        .iter()
+        .filter(|o| o.project_id.as_deref() == Some(project_id))
+    {
+        let point = if obj.kind == StationKind::RugPod {
+            let bounds = extract_rug_bounds(obj);
+            let min_x = bounds.gx;
+            let max_x = bounds.gx + (bounds.w as i32).saturating_sub(1);
+            let min_z = bounds.gz;
+            let max_z = bounds.gz + (bounds.h as i32).saturating_sub(1);
+            (anchor.0.clamp(min_x, max_x), anchor.1.clamp(min_z, max_z))
+        } else {
+            (obj.gx, obj.gz)
+        };
+        let dist = (
+            tile_chebyshev_distance(anchor, point),
+            tile_squared_distance(anchor, point),
+        );
+        if best.is_none_or(|curr| dist < curr) {
+            best = Some(dist);
+        }
+    }
+    best
+}
+
 /// Why `world_move_to` will not walk somewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WalkRefusal {

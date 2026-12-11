@@ -242,6 +242,11 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
             post(pin_generated_artifact_handler),
         )
         .route(
+            "/api/v1/projects/{project_id}/artifacts/upload",
+            post(pin_uploaded_artifact_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
             "/api/v1/projects/{project_id}/artifacts/{artifact_id}/allow-external",
             post(allow_artifact_external_handler),
         )
@@ -1191,6 +1196,39 @@ async fn pin_generated_artifact_handler(
             &body.content,
             &body.filename,
             body.mime_type.as_deref(),
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok((StatusCode::CREATED, Json(artifact)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PinUploadedArtifactBody {
+    file_name: String,
+    mime_type: Option<String>,
+    bytes_base64: String,
+    title: Option<String>,
+}
+
+async fn pin_uploaded_artifact_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<PinUploadedArtifactBody>,
+) -> Result<(StatusCode, Json<WhiteboardArtifact>), DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    let bytes = crate::state::decode_uploaded_artifact_base64(&body.bytes_base64)
+        .map_err(map_error_response)?;
+    let artifact = state
+        .daemon
+        .pin_uploaded_artifact(
+            &principal,
+            &project_id,
+            &body.file_name,
+            body.mime_type.as_deref(),
+            bytes,
+            body.title.as_deref(),
         )
         .await
         .map_err(map_error_response)?;

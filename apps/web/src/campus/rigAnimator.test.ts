@@ -518,7 +518,7 @@ function testChoreographyAndLighting(manifest: RigManifest): void {
   // Seeded idle gestures + lounge visit mapping.
   const scheduler = new IdleGestureScheduler("claude-idle", manifest.characters.claude!.personality);
   let sawGesture = false;
-  for (let i = 0; i < 60 * 15; i += 1) {
+  for (let i = 0; i < 60 * 95; i += 1) {
     scheduler.update(1 / 60, { idle: true, sleeping: false, hasTail: false, hasWings: false, reduceMotion: false });
     if (scheduler.active !== null) sawGesture = true;
   }
@@ -946,7 +946,10 @@ function testHandsStayInFront(manifest: RigManifest): void {
       }
     }
     // Idle gestures play out on their own schedule: hands stay in front through every one of them.
-    const idleRig = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
+    const idleRig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), (s) => ({
+      ...s,
+      personality: { ...s.personality, gestureEveryS: 8 },
+    }));
     const charSeen = new Set<string>();
     for (let i = 0; i < 4500 && !(charSeen.has("stretch") && charSeen.has("yawn")); i += 1) {
       idleRig.update(baseFrame({ dt: 1 / 15 }));
@@ -1230,8 +1233,11 @@ function testSipArmOf(manifest: RigManifest, id: string, spec: RigCharacterSpec)
     rig.destroy();
   }
 
-  // An idle yawn still covers the mouth with the empty hand.
-  const idle = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
+  // An idle yawn still covers the mouth with the empty hand (accelerate test cadence to reach a yawn quickly).
+  const idle = createRig(manifest, id, makeStubLoader(phase4Files(spec)), (s) => ({
+    ...s,
+    personality: { ...s.personality, gestureEveryS: 8 },
+  }));
   let yawning = 0;
   for (let i = 0; i < 4500 && yawning < 4; i += 1) {
     idle.update(baseFrame({ dt: 1 / 15 }));
@@ -1724,7 +1730,7 @@ function testCharacterLayerFallbackReturnIntegration(manifest: RigManifest): voi
   // 1. Stroll to the left-side lounge prop via row 1 detour around (2,0).
   layer.setIdleWorld(baseWorld);
   layer.sync(index, homes);
-  tickUntil(1800, () => at(0.5, 0.5));
+  tickUntil(3000, () => at(0.5, 0.5));
   assert(at(0.5, 0.5), "CharacterLayer fallback integration: seat must reach left-side stroll spot");
 
   // 2. Pause for Build Mode while wall (2,0)+(2,1) & home (4,0) block direct return -> completes fallback at (1,0).
@@ -1839,6 +1845,102 @@ function testWorkingHandsClearTheChin(manifest: RigManifest): void {
   }
 }
 
+function testPerfSpatialHashAndOffscreenSkip(manifest: RigManifest): void {
+  // 1. LightingRig spatial hash finds lamps across 9-tile bucket boundaries and ignores distant lamps.
+  const glowTex = makeStubTexture();
+  const lighting = new LightingRig(glowTex, "cyberpunk");
+  lighting.setMood("lantern-evening", true);
+  // Put character right across a bucket boundary (x = 8.95 -> bucket 0, lamp at x = 9.2 -> bucket 1, dist ~ 0.25)
+  // plus a distant lamp at x = 120 that must not interfere.
+  lighting.setGlowPoints([
+    { position: { x: 120, y: 1.2, z: 120 }, radius: 1.2, hue: "secondary" },
+    { position: { x: 9.2, y: 1.2, z: 0.2 }, radius: 1.2, hue: "primary" },
+    { position: { x: 17.1, y: 1.2, z: 0.2 }, radius: 1.2, hue: "secondary" }, // 8.15 tiles away from x=8.95 (bucket 1 -> within RIM_MAX_TILES 8.5)
+  ]);
+  const nearPrimary = lighting.sampleCharacterLight({ x: 8.95, y: 0, z: 0.2 }, createNeutralLightSample());
+  assert(nearPrimary.rimB > nearPrimary.rimR && nearPrimary.rimB > 0.2, "spatial hash must detect cross-boundary cyan lamp");
+  const farEmpty = lighting.sampleCharacterLight({ x: 60, y: 0, z: 60 }, createNeutralLightSample());
+  assert(farEmpty.rimB < nearPrimary.rimB * 0.6, "distant region with no nearby glows must fall back to baseline rim");
+  lighting.destroy();
+  glowTex.dispose();
+
+  // 2. CharacterLayer skips sampleLight for off-screen grounded awake characters while still advancing locomotion.
+  const palette = resolveCampusPalette();
+  const furniture = getFurnitureManifest("fantasy");
+  const layer = new CharacterLayer({
+    loader: makeStubLoader(new Set()) as unknown as AssetPackLoader,
+    rigs: manifest,
+    proj: DEFAULT_ISO,
+    palette,
+    shadow: { color: 0x000000, alpha: 0.2 },
+  });
+  const baseProj = seedProjects("en")[0]!;
+  const baseSeat = seedSeats("en").find((s) => s.canonicalModelFamily === "gemini")!;
+  const seatId = "seat-offscreen-walk";
+  const snap: CampusSnapshot = {
+    daemonEpoch: 1,
+    schemaVersion: 1,
+    tiles: [],
+    objects: [],
+    projects: [baseProj],
+    seats: [{ ...baseSeat, seatId, projectId: baseProj.id, seatObjectId: null, autonomyMode: "living" }],
+    runtimes: [
+      {
+        seatId,
+        transport: "connected",
+        binding: "bound",
+        fence: { daemonEpoch: 1, connGen: 1, harnessSessionId: null },
+        userPaused: false,
+        activeOperation: null,
+        pendingApprovals: [],
+        writerLease: null,
+        authState: { kind: "ok" },
+        subagents: [],
+        derivedAnimation: "ready_hot",
+        updatedAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+    generatedAt: "2026-12-01T00:00:00Z",
+  };
+  const homes = new Map<string, SeatHome>([
+    [seatId, { objectId: null, point: { gx: 0.5, gz: 0.5 }, placement: null }],
+  ]);
+  layer.sync(indexScene(snap, furniture), homes);
+  // Move target 4 tiles away so character walks while projected far off-screen.
+  homes.set(seatId, { objectId: null, point: { gx: 4.5, gz: 0.5 }, placement: null });
+  layer.sync(indexScene(snap, furniture), homes);
+  const calls = { count: 0 };
+  const sampleCount = (): number => calls.count;
+  for (let i = 0; i < 120; i += 1) {
+    layer.update({
+      dt: 1 / 30,
+      reduceMotion: false,
+      project: () => ({ x: -500, y: -500, depth: 0, inFront: true }),
+      viewport: { width: 800, height: 600 },
+      sampleLight: (_pos, out) => {
+        calls.count += 1;
+        return out;
+      },
+    });
+  }
+  assert(sampleCount() === 0, `off-screen grounded awake character must skip sampleLight (got ${sampleCount()})`);
+  const endPos = layer.getSeatGridPoint(seatId);
+  assert(endPos !== null && Math.hypot(endPos.gx - 4.5, endPos.gz - 0.5) < 0.1, "off-screen walking character must still arrive on time");
+  // Re-enter viewport -> lighting & rig animation immediately resume!
+  layer.update({
+    dt: 1 / 30,
+    reduceMotion: false,
+    project: () => ({ x: 400, y: 300, depth: 0, inFront: true }),
+    viewport: { width: 800, height: 600 },
+    sampleLight: (_pos, out) => {
+      calls.count += 1;
+      return out;
+    },
+  });
+  assert(sampleCount() === 1, "re-entering viewport must immediately resume light sampling & animation");
+  layer.destroy();
+}
+
 export function runRigAnimatorTests(): { passed: number } {
   const manifest = BUNDLED_RIGS;
   testManifestCalibrationAndPersonalities(manifest);
@@ -1862,5 +1964,6 @@ export function runRigAnimatorTests(): { passed: number } {
   testCharacterLayerFallbackReturnIntegration(manifest);
   testWorkAndMiniArms(manifest);
   testWorkingHandsClearTheChin(manifest);
-  return { passed: 20 };
+  testPerfSpatialHashAndOffscreenSkip(manifest);
+  return { passed: 21 };
 }

@@ -15,16 +15,20 @@ import type {
   ChatToolCallEntry,
   ToolCallStatus,
 } from "../../services";
+import { findSeat, useGuildStore, useUiStore } from "../../stores";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx, toneClass } from "../../ui";
 import { diffReviewKey } from "../review/reviewDraftStore";
+import { openRichTarget } from "../workbench/openRichTarget";
+import { BidiSafeText } from "./bidiSafe";
 import { Collapsible } from "./Collapsible";
 import type { DiffReviewTarget } from "./DiffBlock";
-import { DiffBlock, diffStats } from "./DiffBlock";
+import { DiffBlock, DiffStatCounts, diffStats } from "./DiffBlock";
 import { useFormatters } from "./format";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
+import { AgentChip } from "./RichChips";
 import { pathBasename } from "./richMedia";
 import { SentFiles } from "./SentFiles";
 import { ActivityView, LiveElapsed, LiveLabel, ThinkingView } from "./WorkViews";
@@ -279,6 +283,8 @@ function ToolCallView({ entry }: { entry: ChatToolCallEntry }): ReactElement {
   );
 }
 
+const PEER_SLOT = "\u0000";
+
 function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actions?: ReactNode; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
   const projectId = richContext?.projectId;
@@ -288,22 +294,37 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
       ? { reviewKey: diffReviewKey(entry.seatId, entry.turnId ?? entry.id, entry.filePath), title: pathBasename(entry.filePath), relPath: entry.filePath, projectId }
       : undefined;
   const stats = diffStats(entry.unifiedDiff);
-  const isSummaryOnly = entry.filePath === "" && !entry.unifiedDiff.includes("\n") && !/^(?:diff --git |@@ |[+-])/.test(entry.unifiedDiff);
+  const title = entry.filePath || t("chat.diff.changes");
+  const fileCountLabel =
+    stats.files !== null && (entry.filePath === "" || stats.files > 1)
+      ? t(stats.files === 1 ? "changes.files.one" : "changes.files", { count: stats.files })
+      : null;
+  if (stats.isSummaryOnly) {
+    return (
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border-2 border-gold/60 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
+        <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{title}</span>
+        {fileCountLabel ? (
+          <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
+        ) : null}
+        <DiffStatCounts added={stats.added} removed={stats.removed} className="flex-none" />
+        {actions ? <div className="ms-auto flex flex-none items-center">{actions}</div> : null}
+      </div>
+    );
+  }
   return (
     <Collapsible
       defaultOpen
       header={
         <>
-          <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{entry.filePath || t("chat.diff.changes")}</span>
-          <span className="flex-none font-mono text-[11.5px] font-bold text-mint-deep">{t("chat.diff.stats", { added: stats.added, removed: stats.removed })}</span>
+          <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{title}</span>
+          {fileCountLabel ? (
+            <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
+          ) : null}
+          <DiffStatCounts added={stats.added} removed={stats.removed} className="flex-none" />
         </>
       }
     >
-      {isSummaryOnly ? (
-        <p className="rounded-xl border border-gold/35 bg-vellum/45 px-2.5 py-1.5 font-mono text-[12px] text-ink-soft">{entry.unifiedDiff}</p>
-      ) : (
-        <DiffBlock unifiedDiff={entry.unifiedDiff} reviewTarget={reviewTarget} />
-      )}
+      <DiffBlock unifiedDiff={entry.unifiedDiff} reviewTarget={reviewTarget} />
       {actions ? <div className="flex justify-end">{actions}</div> : null}
     </Collapsible>
   );
@@ -313,6 +334,9 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const outgoing = entry.direction === "to";
+  const peerSeatId = outgoing ? entry.toSeatId : entry.fromSeatId;
+  const peerSeat = useGuildStore((state) => (peerSeatId !== "human" ? findSeat(state.snapshot, peerSeatId) : null));
+  const interactive = useUiStore((state) => state.workbenchHosted);
   const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
   const bodyRef = useRef<HTMLDivElement>(null);
   // Offer the toggle only when the 3-line clamp actually hides text at the current width.
@@ -328,11 +352,49 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
     return () => observer.disconnect();
   }, [entry.text, expanded]);
   const collapsible = expanded || overflows;
+  const templateKey = outgoing ? "chat.exchange.to" : "chat.exchange.from";
+  const peerHeader = (() => {
+    if (peerSeatId === "human") {
+      return <span>{t(templateKey, { name: entry.peerLabel })}</span>;
+    }
+    const label = peerSeat?.displayName ?? entry.peerLabel;
+    const [prefix = "", suffix = ""] = t(templateKey, { name: PEER_SLOT }).split(PEER_SLOT);
+    return (
+      <span className="inline-flex min-w-0 flex-wrap items-center gap-1">
+        {prefix.trim() ? <span>{prefix.trim()}</span> : null}
+        <AgentChip
+          label={<BidiSafeText text={label} />}
+          modelFamily={peerSeat?.canonicalModelFamily ?? null}
+          interactive={interactive && peerSeat !== null}
+          onOpen={
+            peerSeat
+              ? (event) => {
+                  void openRichTarget(
+                    { kind: "agent", seatId: peerSeat.seatId },
+                    {
+                      openBeside: event.shiftKey,
+                      projectId: richContext?.projectId ?? peerSeat.projectId,
+                      title: peerSeat.displayName,
+                    },
+                  );
+                }
+              : undefined
+          }
+          title={
+            peerSeat
+              ? `${t("richOutput.link.openAgent", { name: peerSeat.displayName })}\n${t("richOutput.link.shiftClickBeside")}`
+              : undefined
+          }
+        />
+        {suffix.trim() ? <span>{suffix.trim()}</span> : null}
+      </span>
+    );
+  })();
   return (
     <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
-      <div className="mb-1 flex items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
+      <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
         <DirectionIcon size={14} strokeWidth={2.4} aria-hidden="true" className={cx("flex-none", outgoing ? "text-sky-deep" : "text-lavender-deep")} />
-        {t(outgoing ? "chat.exchange.to" : "chat.exchange.from", { name: entry.peerLabel })}
+        {peerHeader}
         <GuildBadge size="sm" tone="lavender" variant="outline" className="ms-auto">
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>

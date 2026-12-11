@@ -759,8 +759,8 @@ impl SqliteStore {
             (!summon).then_some(seat.seat_id.as_str()),
         )
         .await?;
-        if !summon {
-            require_idle(&mut tx, &seat.seat_id, !crossing).await?;
+        if crossing && !summon {
+            require_idle(&mut tx, &seat.seat_id, false).await?;
         }
         let mut summary = None;
         let mut promoted = None;

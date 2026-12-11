@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { useTrustReview } from "../../stores/trustReviewStore";
-import { GuildBadge, GuildButton, GuildModal, cx, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildModal, cx } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import type { TrustGroup } from "./trustReviewModel";
 import { activeEntryCount, groupTrustEntries } from "./trustReviewModel";
@@ -79,10 +79,7 @@ export function TrustReviewModal(): ReactElement {
     const outcome = await grant(phase.inspection, repoPath);
     setBusy(false);
     if (outcome === "stale") await load(true);
-    else if (outcome === "granted") {
-      pushToast({ tone: "success", title: t("workspace.trust.trustedToast") });
-      close();
-    }
+    else if (outcome === "granted") close();
   };
 
   return (

@@ -23,13 +23,17 @@ const MAX_ITEMS: usize = 32;
 const MAX_EARLY_EVENTS: usize = 512;
 const MAX_EARLY_BYTES: usize = 512 * 1024;
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum EntryKey {
-    Assistant,
+    /// One assistant message segment. Anonymous segments (`None`) continue only the turn's latest
+    /// visible entry; native-id segments (`Some(id)`) match their own segment or upgrade a
+    /// compatible trailing anonymous segment.
+    Assistant(Option<String>),
     Tool(String),
     Diff,
     Plan,
-    /// One block of reasoning. Blocks without a native id continue only the turn's latest entry.
+    /// One block of reasoning. Blocks without a native id continue only the turn's latest visible
+    /// entry.
     Thinking(Option<String>),
     Compaction,
     Retry,
@@ -107,6 +111,19 @@ impl AssistantText {
             text,
             CHAT_TEXT_BYTES.saturating_sub(used_elsewhere),
         );
+    }
+
+    fn has_text(&self) -> bool {
+        self.full.as_ref().is_some_and(|(t, _)| !t.is_empty())
+            || self.parts.iter().any(|p| !p.text.is_empty())
+    }
+
+    fn is_upgradeable_anonymous_for_snapshot(&self, snapshot_text: &str) -> bool {
+        self.full.is_none()
+            && (self.parts.is_empty()
+                || (self.parts.len() == 1
+                    && self.parts[0].item_id.is_none()
+                    && snapshot_text.starts_with(&self.parts[0].text)))
     }
 
     fn render(&self, loss: bool, streaming: bool) -> (String, bool) {
@@ -419,7 +436,11 @@ impl ChatCapture {
             } => EntryKey::Retry,
             DriverEvent::TurnActivity { .. } => EntryKey::Compaction,
             DriverEvent::TaskSummary { .. } => EntryKey::Status,
-            _ => EntryKey::Assistant,
+            DriverEvent::AssistantDelta { item_id, .. }
+            | DriverEvent::AssistantSnapshot { item_id, .. } => {
+                EntryKey::Assistant(item_id.clone().filter(|id| valid_id(id)))
+            }
+            _ => EntryKey::Assistant(None),
         };
         let starts_compaction = matches!(
             envelope.event,
@@ -428,18 +449,66 @@ impl ChatCapture {
                 ..
             }
         );
-        let existing = find_entry(
-            &self.entries,
-            &key,
-            &thread_key,
-            &turn_id,
-            starts_compaction,
+        let snapshot_text = match &envelope.event {
+            DriverEvent::AssistantSnapshot { text, .. } => Some(text.as_str()),
+            _ => None,
+        };
+        let is_turn_wide_fallback = matches!(
+            envelope.event,
+            DriverEvent::AssistantSnapshot { item_id: None, .. }
         );
+        let existing = if is_turn_wide_fallback {
+            let assistant_indices: Vec<usize> = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.entry.thread_key == thread_key
+                        && c.entry.turn_id == turn_id
+                        && matches!(c.key, EntryKey::Assistant(_))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let any_non_empty = assistant_indices
+                .iter()
+                .any(|&idx| self.entries[idx].assistant.has_text());
+            if any_non_empty {
+                let single_trailing_anonymous = assistant_indices.len() == 1
+                    && self.entries[assistant_indices[0]].key == EntryKey::Assistant(None)
+                    && latest_visible_in_turn(&self.entries, &thread_key, &turn_id)
+                        == Some(assistant_indices[0]);
+                if single_trailing_anonymous && !snapshot_text.unwrap_or_default().is_empty() {
+                    Some(assistant_indices[0])
+                } else {
+                    // Turn-wide fallback must never erase or duplicate already-captured assistant segments.
+                    return;
+                }
+            } else {
+                latest_visible_in_turn(&self.entries, &thread_key, &turn_id)
+                    .filter(|&idx| self.entries[idx].key == EntryKey::Assistant(None))
+            }
+        } else {
+            find_entry(
+                &self.entries,
+                &key,
+                &thread_key,
+                &turn_id,
+                starts_compaction,
+                snapshot_text,
+            )
+        };
         let index = match existing {
-            Some(index) => index,
+            Some(index) => {
+                if matches!(self.entries[index].key, EntryKey::Assistant(None))
+                    && matches!(key, EntryKey::Assistant(Some(_)))
+                {
+                    self.entries[index].key = key;
+                }
+                index
+            }
             None if self.entries.len() < MAX_ENTRIES => {
                 let content = match key {
-                    EntryKey::Assistant => {
+                    EntryKey::Assistant(_) => {
                         let name = match &envelope.thread_scope {
                             ThreadScope::Child { child_id, .. } => {
                                 self.child_names.get(child_id).unwrap_or(&self.author_label)
@@ -670,7 +739,7 @@ impl ChatCapture {
                 let target_scope = self.target.clone();
                 let thread = self.thread_key(&target_scope, EventOrigin::LiveTurn);
                 if !self.entries.iter().any(|c| {
-                    c.key == EntryKey::Assistant
+                    matches!(c.key, EntryKey::Assistant(_))
                         && c.entry.turn_id == turn_id
                         && c.entry.thread_key == thread
                 }) {
@@ -761,23 +830,65 @@ impl ChatCapture {
     }
 }
 
-/// The entry an event updates. Thinking without a native id continues only the turn's latest
-/// entry, and a starting compaction reuses a row only while it is still compacting.
+fn is_invisible_in_timeline(key: &EntryKey) -> bool {
+    matches!(key, EntryKey::Status | EntryKey::Diff)
+}
+
+/// The last visible timeline entry in `(thread_key, turn_id)`, skipping invisible/deferred rows
+/// (`Status`, `Diff`) so mid-stream status updates do not split adjacent text or thinking deltas.
+fn latest_visible_in_turn(
+    entries: &[CapturedEntry],
+    thread_key: &str,
+    turn_id: &str,
+) -> Option<usize> {
+    entries.iter().rposition(|captured| {
+        captured.entry.thread_key == thread_key
+            && captured.entry.turn_id == turn_id
+            && !is_invisible_in_timeline(&captured.key)
+    })
+}
+
+/// The entry an event updates. Anonymous thinking and assistant deltas continue only the turn's
+/// latest visible entry; native-id assistant snapshots match their id or upgrade a compatible
+/// trailing anonymous assistant entry; a starting compaction reuses a row only while still compacting.
 fn find_entry(
     entries: &[CapturedEntry],
     key: &EntryKey,
     thread_key: &str,
     turn_id: &str,
     starts_compaction: bool,
+    snapshot_text: Option<&str>,
 ) -> Option<usize> {
     let same_turn = |captured: &CapturedEntry| {
         captured.entry.thread_key == thread_key && captured.entry.turn_id == turn_id
     };
-    if *key == EntryKey::Thinking(None) {
-        return entries
-            .iter()
-            .rposition(same_turn)
-            .filter(|index| entries[*index].key == *key);
+    match key {
+        EntryKey::Thinking(None) => {
+            return latest_visible_in_turn(entries, thread_key, turn_id)
+                .filter(|&index| entries[index].key == EntryKey::Thinking(None));
+        }
+        EntryKey::Assistant(None) => {
+            return latest_visible_in_turn(entries, thread_key, turn_id)
+                .filter(|&index| entries[index].key == EntryKey::Assistant(None));
+        }
+        EntryKey::Assistant(Some(_)) => {
+            if let Some(index) = entries
+                .iter()
+                .rposition(|captured| captured.key == *key && same_turn(captured))
+            {
+                return Some(index);
+            }
+            if let Some(text) = snapshot_text {
+                return latest_visible_in_turn(entries, thread_key, turn_id).filter(|&index| {
+                    entries[index].key == EntryKey::Assistant(None)
+                        && entries[index]
+                            .assistant
+                            .is_upgradeable_anonymous_for_snapshot(text)
+                });
+            }
+            return None;
+        }
+        _ => {}
     }
     let index = entries
         .iter()
@@ -868,7 +979,7 @@ mod tests {
         };
         let mut entries = vec![captured(EntryKey::Thinking(None), "turn", thinking())];
         let find = |entries: &[CapturedEntry], key: EntryKey, compacting| {
-            find_entry(entries, &key, "seat", "turn", compacting)
+            find_entry(entries, &key, "seat", "turn", compacting, None)
         };
         // Anonymous thought chunks continue the block while nothing else came after it.
         assert_eq!(find(&entries, EntryKey::Thinking(None), false), Some(0));
@@ -899,7 +1010,14 @@ mod tests {
             None
         );
         assert_eq!(
-            find_entry(&entries, &EntryKey::Thinking(None), "seat", "other", false),
+            find_entry(
+                &entries,
+                &EntryKey::Thinking(None),
+                "seat",
+                "other",
+                false,
+                None
+            ),
             None
         );
 
@@ -937,5 +1055,385 @@ mod tests {
         assert!(truncated);
         assert!(text.len() <= CHAT_TEXT_BYTES);
         assert!(text.starts_with("abc ? abc"));
+    }
+
+    async fn make_capture() -> (ChatCapture, acr_core::runtime::SessionFence, SqliteStore) {
+        let store = SqliteStore::open(std::path::Path::new("unused"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let seat = store.get_seat("seat-claude-lead").await.unwrap();
+        let fence = SessionFence {
+            connection_id: "conn-1".into(),
+            seat_id: seat.seat_id.clone(),
+            daemon_epoch: store.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: None,
+        };
+        let (events_tx, _) = broadcast::channel(16);
+        let capture = ChatCapture::new_wake(
+            store.clone(),
+            events_tx,
+            fence.clone(),
+            &seat,
+            "op-timeline".into(),
+            ".",
+        );
+        (capture, fence, store)
+    }
+
+    fn fenced(fence: &SessionFence, event: DriverEvent) -> FencedDriverEvent {
+        FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::LiveTurn,
+            emitted_at: Utc::now(),
+            event,
+        }
+    }
+
+    #[tokio::test]
+    async fn chronological_timeline_splits_assistant_segments_around_thinking_and_tools() {
+        // 1. ACP style (`item_id: None`): Pre-thinking text -> Thinking -> Tool -> post-tool text
+        let (mut acp, fence, _) = make_capture().await;
+        acp.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "Let me check. ".into(),
+                },
+            ),
+            Some("t1"),
+        );
+        acp.ingest(
+            fenced(
+                &fence,
+                DriverEvent::Thinking {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text: "Planning command".into(),
+                    snapshot: false,
+                },
+            ),
+            Some("t1"),
+        );
+        acp.ingest(
+            fenced(
+                &fence,
+                DriverEvent::ToolStarted {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    tool_call_id: "call-1".into(),
+                    tool_name: "run_command".into(),
+                    input: serde_json::json!({ "cmd": "ls" }),
+                    category: Some("command".into()),
+                },
+            ),
+            Some("t1"),
+        );
+        acp.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "All done! ".into(),
+                },
+            ),
+            Some("t1"),
+        );
+        let acp_rendered = snapshot_entries(&mut acp.entries, false, true);
+        assert_eq!(acp_rendered.len(), 4);
+        assert!(matches!(
+            &acp_rendered[0].content,
+            ChatContent::Assistant { text, .. } if text == "Let me check. "
+        ));
+        assert!(matches!(
+            &acp_rendered[1].content,
+            ChatContent::Thinking { text } if text.starts_with("Planning")
+        ));
+        assert!(matches!(
+            &acp_rendered[2].content,
+            ChatContent::ToolCall { tool_name, .. } if tool_name == "run_command"
+        ));
+        assert!(matches!(
+            &acp_rendered[3].content,
+            ChatContent::Assistant { text, .. } if text == "All done! "
+        ));
+        assert_ne!(acp_rendered[0].id, acp_rendered[3].id);
+
+        // 2. Codex/Claude style (`item_id: Some(...)`): 4 distinct entries in chronological order
+        let (mut native, fence, _) = make_capture().await;
+        native.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t2".into(),
+                    child_id: None,
+                    item_id: Some("msg-1".into()),
+                    text_delta: "Checking now. ".into(),
+                },
+            ),
+            Some("t2"),
+        );
+        native.ingest(
+            fenced(
+                &fence,
+                DriverEvent::Thinking {
+                    turn_id: "t2".into(),
+                    child_id: None,
+                    item_id: Some("reason-1".into()),
+                    text: "Inspecting workspace ".into(),
+                    snapshot: false,
+                },
+            ),
+            Some("t2"),
+        );
+        native.ingest(
+            fenced(
+                &fence,
+                DriverEvent::ToolStarted {
+                    turn_id: "t2".into(),
+                    child_id: None,
+                    tool_call_id: "call-2".into(),
+                    tool_name: "run_command".into(),
+                    input: serde_json::json!({ "cmd": "cargo test" }),
+                    category: Some("command".into()),
+                },
+            ),
+            Some("t2"),
+        );
+        native.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t2".into(),
+                    child_id: None,
+                    item_id: Some("msg-2".into()),
+                    text_delta: "Tests passed. ".into(),
+                },
+            ),
+            Some("t2"),
+        );
+        let native_rendered = snapshot_entries(&mut native.entries, false, true);
+        assert_eq!(native_rendered.len(), 4);
+        assert!(matches!(
+            &native_rendered[0].content,
+            ChatContent::Assistant { text, .. } if text == "Checking now. "
+        ));
+        assert!(matches!(
+            &native_rendered[1].content,
+            ChatContent::Thinking { text } if text == "Inspecting workspace "
+        ));
+        assert!(matches!(
+            &native_rendered[2].content,
+            ChatContent::ToolCall { tool_name, .. } if tool_name == "run_command"
+        ));
+        assert!(matches!(
+            &native_rendered[3].content,
+            ChatContent::Assistant { text, .. } if text == "Tests passed. "
+        ));
+        assert_ne!(native_rendered[0].id, native_rendered[3].id);
+    }
+
+    #[tokio::test]
+    async fn task_summary_mid_stream_does_not_split_adjacent_text_or_thinking() {
+        let (mut capture, fence, _) = make_capture().await;
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::Thinking {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text: "First thought ".into(),
+                    snapshot: false,
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::TaskSummary {
+                    turn_id: "t1".into(),
+                    text: Some("Analyzing".into()),
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::Thinking {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text: "and second thought ".into(),
+                    snapshot: false,
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "Hello ".into(),
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::TaskSummary {
+                    turn_id: "t1".into(),
+                    text: Some("Writing reply".into()),
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "world! ".into(),
+                },
+            ),
+            Some("t1"),
+        );
+
+        let rendered = snapshot_entries(&mut capture.entries, false, true);
+        let thinking_entries: Vec<_> = rendered
+            .iter()
+            .filter(|e| matches!(e.content, ChatContent::Thinking { .. }))
+            .collect();
+        let assistant_entries: Vec<_> = rendered
+            .iter()
+            .filter(|e| matches!(e.content, ChatContent::Assistant { .. }))
+            .collect();
+        assert_eq!(thinking_entries.len(), 1);
+        assert_eq!(assistant_entries.len(), 1);
+        assert!(matches!(
+            &thinking_entries[0].content,
+            ChatContent::Thinking { text } if text == "First thought and second thought "
+        ));
+        assert!(matches!(
+            &assistant_entries[0].content,
+            ChatContent::Assistant { text, .. } if text == "Hello world! "
+        ));
+    }
+
+    #[tokio::test]
+    async fn turn_wide_fallback_snapshot_does_not_erase_earlier_segments() {
+        let (mut capture, fence, _) = make_capture().await;
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: Some("m1".into()),
+                    text_delta: "Commentary before tool. ".into(),
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::ToolStarted {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    tool_call_id: "call-1".into(),
+                    tool_name: "run_command".into(),
+                    input: serde_json::json!({}),
+                    category: None,
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: Some("m2".into()),
+                    text_delta: "Final answer. ".into(),
+                },
+            ),
+            Some("t1"),
+        );
+        // Turn-wide fallback snapshot arrives at turn end with only the final answer text.
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantSnapshot {
+                    turn_id: "t1".into(),
+                    item_id: None,
+                    text: "Final answer.".into(),
+                    truncated: false,
+                },
+            ),
+            Some("t1"),
+        );
+
+        let rendered = snapshot_entries(&mut capture.entries, false, true);
+        let assistants: Vec<&str> = rendered
+            .iter()
+            .filter_map(|e| match &e.content {
+                ChatContent::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec!["Commentary before tool. ", "Final answer. "]);
+
+        // When no assistant text was captured yet, fallback snapshot still populates the entry.
+        let (mut fallback_only, fence, _) = make_capture().await;
+        fallback_only.ingest(
+            fenced(
+                &fence,
+                DriverEvent::ToolStarted {
+                    turn_id: "t2".into(),
+                    child_id: None,
+                    tool_call_id: "call-2".into(),
+                    tool_name: "run_command".into(),
+                    input: serde_json::json!({}),
+                    category: None,
+                },
+            ),
+            Some("t2"),
+        );
+        fallback_only.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantSnapshot {
+                    turn_id: "t2".into(),
+                    item_id: None,
+                    text: "Fallback summary".into(),
+                    truncated: false,
+                },
+            ),
+            Some("t2"),
+        );
+        let fallback_rendered = snapshot_entries(&mut fallback_only.entries, false, true);
+        assert_eq!(fallback_rendered.len(), 2);
+        assert!(matches!(
+            &fallback_rendered[1].content,
+            ChatContent::Assistant { text, .. } if text == "Fallback summary"
+        ));
     }
 }

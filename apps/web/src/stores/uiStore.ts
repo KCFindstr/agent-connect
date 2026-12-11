@@ -67,11 +67,11 @@ export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "turns" | "approvals" | "context" | "careers";
 export type SettingsTab = "harnesses" | "swarm" | "appearance" | "shortcuts" | "companion" | "data" | "about";
 
-/** Layer 2 of the drag guard: an active seat was dropped onto another pod's station. */
+/** Layer 2 of the drag guard: an active seat was dropped onto another pod's station or rug. */
 export interface SeatMoveRequest {
   seatId: SeatId;
   targetProjectId: ProjectId;
-  targetObjectId: ObjectId;
+  targetObjectId: ObjectId | null;
 }
 
 export { DEFAULT_HOVER_TIP_DELAY_MS };

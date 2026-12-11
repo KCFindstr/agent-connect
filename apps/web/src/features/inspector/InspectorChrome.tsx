@@ -210,7 +210,6 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
       const created = await forkSeat(seat.seatId, forkName.trim() || undefined);
       if (created) {
         setForkOpen(false);
-        pushToast({ tone: "success", title: t("chat.fork.success", { name: created.displayName }) });
         openInspector(created.seatId, { childId: null, tab: "chat" });
       }
     } finally {

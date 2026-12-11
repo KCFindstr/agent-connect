@@ -445,12 +445,15 @@ impl DefaultCompanionAuthService {
         Ok(self.vault.get_secret(VAULT_PASSPHRASE_HASH_KEY)?.is_some())
     }
 
+    /// Minimum character length for the Companion enrollment passphrase.
+    pub const MIN_COMPANION_PASSPHRASE_LEN: usize = 6;
+
     /// Sets or rotates the Companion passphrase hashed with Argon2id inside `SecretVault` (§10.1).
     pub fn set_passphrase(&self, passphrase: &str) -> CoreResult<()> {
-        if passphrase.len() < 8 {
+        if passphrase.chars().count() < Self::MIN_COMPANION_PASSPHRASE_LEN {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
-                "Companion passphrase must be at least 8 characters",
+                "Companion passphrase must be at least 6 characters",
             ));
         }
         let salt_bytes = Uuid::new_v4().as_bytes().to_vec();
@@ -1164,5 +1167,31 @@ impl CompanionAuthService for DefaultCompanionAuthService {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod passphrase_tests {
+    use super::*;
+    use crate::vault::MemorySecretVault;
+
+    #[tokio::test]
+    async fn passphrase_min_length_is_six_chars() {
+        let store = SqliteStore::open(std::path::Path::new("unused"), true)
+            .await
+            .unwrap();
+        let vault: Arc<dyn SecretVault> = Arc::new(MemorySecretVault::default());
+        let auth = DefaultCompanionAuthService::new(
+            store,
+            vault,
+            CompanionTransportMode::LanHttp,
+            None,
+        );
+
+        let err = auth.set_passphrase("12345").unwrap_err();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+
+        auth.set_passphrase("123456").unwrap();
+        assert!(auth.passphrase_configured().unwrap());
     }
 }

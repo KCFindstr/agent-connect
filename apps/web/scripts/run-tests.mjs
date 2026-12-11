@@ -28,6 +28,9 @@ try {
   const landingRes = landingMod.runDragLandingTests();
   console.log(`PASS dragLanding.test.ts (${landingRes.passed} groups)`);
 
+  const dragGuardMod = await server.ssrLoadModule("/src/features/drag-guard/handleCharacterDrop.test.ts");
+  console.log(`PASS handleCharacterDrop.test.ts (${dragGuardMod.runDragGuardTests().passed} groups)`);
+
   const turnMod = await server.ssrLoadModule("/src/campus/turnInPlace.test.ts");
   const turnRes = turnMod.runTurnInPlaceTests();
   console.log(`PASS turnInPlace.test.ts (${turnRes.passed} groups)`);

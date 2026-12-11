@@ -44,7 +44,12 @@ pub fn run() {
             let web_dir = if cfg!(feature = "custom-protocol") {
                 app.path().resource_dir()?.join("companion-web")
             } else {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist")
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .expect("desktop crate must live under apps/desktop/src-tauri")
+                    .join("web")
+                    .join("dist")
             };
             let mut companion = companion_setup::CompanionSetup::load(&mut daemon_config, web_dir);
             let window_state_path = window_settings::window_state_path(&daemon_config.data_dir);
@@ -196,6 +201,7 @@ pub fn run() {
             ipc_commands::read_workspace_file,
             ipc_commands::check_workspace_paths,
             ipc_commands::pin_generated_artifact,
+            ipc_commands::pin_uploaded_artifact,
             ipc_commands::register_inline_html_preview,
             ipc_commands::allow_artifact_external_assets,
             ipc_commands::post_whiteboard_message,

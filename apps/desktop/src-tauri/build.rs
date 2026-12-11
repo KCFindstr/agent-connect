@@ -40,6 +40,7 @@ fn main() {
             "read_workspace_file",
             "check_workspace_paths",
             "pin_generated_artifact",
+            "pin_uploaded_artifact",
             "register_inline_html_preview",
             "allow_artifact_external_assets",
             "open_prompt_attachment",

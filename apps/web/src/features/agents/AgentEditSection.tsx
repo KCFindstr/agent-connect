@@ -62,7 +62,6 @@ export function AgentEditSection({ seat }: { seat: SeatInstance }): ReactElement
     setBusy(null);
     if (!updated) return;
     setOpen(false);
-    pushToast({ tone: "success", title: t("agents.edit.saved", { name: updated.displayName }) });
   };
 
   const retire = async (): Promise<void> => {

@@ -13,11 +13,11 @@ use crate::policy::Principal;
 
 use super::{enum_str, parse_enum, SqliteStore};
 
-pub const PEER_MESSAGE_LIMIT: usize = 4000;
+pub const PEER_MESSAGE_LIMIT: usize = 16_000;
 const TRUNCATION_MARKER: &str = " [truncated]";
 
 const DELIVERY_ITEMS: i64 = 10;
-const DELIVERY_CHARS: usize = 6000;
+const DELIVERY_CHARS: usize = 24_000;
 const INBOX_LIMIT: i64 = 500;
 const CREDIT_PER_TURN: i64 = 60_000;
 

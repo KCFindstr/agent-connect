@@ -7,7 +7,7 @@ import { useI18n } from "../../i18n";
 import { GuildBadge, GuildButton, GuildModal, cx } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { Collapsible } from "../shared/Collapsible";
-import { DiffBlock } from "../shared/DiffBlock";
+import { DiffBlock, DiffStatCounts, diffStats } from "../shared/DiffBlock";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { OakConsole } from "../shared/OakConsole";
 import { useClientQuery } from "../shared/useClientQuery";
@@ -65,20 +65,48 @@ function Item({ item, agent }: { item: TranscriptItem; agent: string }): ReactEl
           {item.output === null ? <p className="text-[12.5px] text-ink-muted">{t("transcript.noOutput")}</p> : <OakConsole label={t("chat.tool.output")} wrap>{item.output}</OakConsole>}
         </Collapsible>
       );
-    case "file_change":
+    case "file_change": {
+      const diffSource = item.diff ?? item.summary;
+      const stats = diffSource !== null ? diffStats(diffSource) : null;
+      const title = item.path ?? t("chat.diff.changes");
+      const fileCountLabel =
+        stats !== null && stats.files !== null && (item.path === null || stats.files > 1)
+          ? t(stats.files === 1 ? "changes.files.one" : "changes.files", { count: stats.files })
+          : null;
+      if (stats?.isSummaryOnly) {
+        return (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border-2 border-gold/60 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
+            <FileDiff size={13} aria-hidden="true" className="flex-none text-mint-deep" />
+            <span className="min-w-0 truncate font-mono text-[12px] font-bold text-ink"><IsolatedLabel text={title} /></span>
+            {fileCountLabel ? (
+              <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
+            ) : null}
+            <DiffStatCounts added={stats.added} removed={stats.removed} className="ms-auto flex-none" />
+          </div>
+        );
+      }
+      const summaryStats = item.summary !== null ? diffStats(item.summary) : null;
+      const showSummaryNote = item.summary !== null && !summaryStats?.isSummaryOnly;
       return (
         <Collapsible
           header={
             <>
               <FileDiff size={13} aria-hidden="true" className="flex-none text-mint-deep" />
               <span className="min-w-0 truncate font-mono text-[12px] font-bold text-ink"><IsolatedLabel text={item.path ?? t("transcript.files")} /></span>
-              {item.summary === null ? null : <span className="min-w-0 truncate text-[12.5px] text-ink-muted"><IsolatedLabel text={firstLine(item.summary)} /></span>}
+              {fileCountLabel ? (
+                <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
+              ) : null}
+              {stats !== null && (item.diff !== null || summaryStats?.isSummaryOnly) ? (
+                <DiffStatCounts added={stats.added} removed={stats.removed} className="flex-none" />
+              ) : null}
+              {showSummaryNote ? <span className="min-w-0 truncate text-[12.5px] text-ink-muted"><IsolatedLabel text={firstLine(item.summary!)} /></span> : null}
             </>
           }
         >
           {item.diff === null ? <p className="text-[12.5px] text-ink-muted">{t("transcript.noDiff")}</p> : <DiffBlock unifiedDiff={item.diff} />}
         </Collapsible>
       );
+    }
     case "approval":
       return (
         <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl border-2 border-gold/60 bg-gold/8 px-2.5 py-1.5">

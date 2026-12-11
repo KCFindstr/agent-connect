@@ -5,14 +5,15 @@
  */
 import type { ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 import { Plus } from "lucide-react";
-import type { KeyboardEvent, ReactElement } from "react";
-import { useState } from "react";
+import type { ReactElement } from "react";
+import { useId, useState } from "react";
 
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { GuildButton, GuildTextField } from "../../ui";
 import { AgentPicker } from "../shared/AgentPicker";
+import { QuestDescriptionEditor } from "./QuestDescriptionEditor";
 
 export interface NewQuestFormProps {
   pod: ProjectPod;
@@ -22,32 +23,28 @@ export interface NewQuestFormProps {
 
 export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): ReactElement {
   const { t } = useI18n();
+  const descriptionId = useId();
   const ime = useImeGuard();
   const createWhiteboardTask = useGuildStore((state) => state.createWhiteboardTask);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [assignee, setAssignee] = useState<SeatId | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
 
   const selectedSeat = assignee ? (podSeats.find((seat) => seat.seatId === assignee) ?? null) : null;
 
   const submit = async (): Promise<void> => {
-    if (!title.trim() || busy) return;
+    if (!title.trim() || busy || uploading) return;
     setBusy(true);
     const ok = await createWhiteboardTask(pod.id, title, description.trim(), assignee);
     setBusy(false);
     if (ok) onDone();
   };
 
-  const onDescriptionKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (ime.isComposing(event)) return;
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      void submit();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      onDone();
-    }
+  const cancel = (): void => {
+    if (busy || uploading) return;
+    onDone();
   };
 
   return (
@@ -67,18 +64,23 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
         onValueChange={setTitle}
         onEnter={() => void submit()}
       />
-      <label className="flex flex-col gap-1">
-        <span className="pcr-display text-[13px] text-ink-soft">{t("whiteboard.quests.descriptionLabel")}</span>
-        <textarea
-          rows={2}
+      <div className="flex flex-col gap-1">
+        <label htmlFor={descriptionId} className="pcr-display text-[13px] text-ink-soft">
+          {t("whiteboard.quests.descriptionLabel")}
+        </label>
+        <QuestDescriptionEditor
+          id={descriptionId}
+          projectId={pod.id}
           value={description}
+          onChange={setDescription}
+          disabled={busy}
           maxLength={8000}
           placeholder={t("whiteboard.quests.descriptionPlaceholder")}
-          onChange={(event) => setDescription(event.target.value)}
-          onKeyDown={onDescriptionKeyDown}
-          className="resize-none rounded-xl border-2 border-gold bg-parchment-elevated px-2.5 py-1.5 text-[13px] text-ink outline-none placeholder:text-ink-muted focus-visible:ring-[3px] focus-visible:ring-sky/40"
+          onSubmit={() => void submit()}
+          onCancel={cancel}
+          onUploadingChange={setUploading}
         />
-      </label>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         {podSeats.length > 0 ? (
           <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-ink-soft">
@@ -105,10 +107,10 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
           </div>
         ) : null}
         <div className="ms-auto flex items-center gap-1.5">
-          <GuildButton size="sm" variant="ghost" onClick={onDone}>
+          <GuildButton size="sm" variant="ghost" disabled={busy || uploading} onClick={cancel}>
             {t("common.cancel")}
           </GuildButton>
-          <GuildButton size="sm" variant="sky" type="submit" leadingIcon={<Plus />} loading={busy} disabled={!title.trim()}>
+          <GuildButton size="sm" variant="sky" type="submit" leadingIcon={<Plus />} loading={busy} disabled={!title.trim() || uploading}>
             {t("whiteboard.quests.create")}
           </GuildButton>
         </div>

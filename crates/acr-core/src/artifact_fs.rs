@@ -1835,11 +1835,11 @@ fn walk_windows_directories(
     const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1_073_741_766;
     const STATUS_NOT_A_DIRECTORY: i32 = -1_073_741_565;
 
-    let _ = normalize_windows_verbatim_prefix(dir)?;
+    let normalized = normalize_windows_verbatim_prefix(dir)?;
 
     let mut root_path = PathBuf::new();
     let mut segments: Vec<std::ffi::OsString> = Vec::new();
-    for comp in dir.components() {
+    for comp in normalized.components() {
         match comp {
             Component::Prefix(p) => root_path.push(p.as_os_str()),
             Component::RootDir => root_path.push(comp.as_os_str()),
@@ -2647,6 +2647,7 @@ impl PinnedContainmentRoot {
             const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
             const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
             const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+            const FILE_DIR_READ_TRAVERSE: u32 = 0x0010_00A1; // FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
             const FILE_READ_DATA_AND_ATTRS: u32 = 0x0012_0089;
             const FILE_SHARE_ALL: u32 = 0x0000_0007;
             const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
@@ -2694,10 +2695,15 @@ impl PinnedContainmentRoot {
                 } else {
                     FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT
                 };
+                let desired_access = if is_last {
+                    FILE_READ_DATA_AND_ATTRS
+                } else {
+                    FILE_DIR_READ_TRAVERSE
+                };
                 let status = unsafe {
                     NtCreateFile(
                         &mut raw_handle,
-                        FILE_READ_DATA_AND_ATTRS,
+                        desired_access,
                         &mut obj_attr,
                         &mut iosb,
                         std::ptr::null(),

@@ -2102,7 +2102,10 @@ impl AcpSession {
                 }
             }
             turn_epoch.fetch_add(1, Ordering::SeqCst);
-            let settled_bg_tool_calls: Vec<String> = {
+            let (settled_bg_tool_calls, completed_subagent_events): (
+                Vec<String>,
+                Vec<(bool, FencedDriverEvent)>,
+            ) = {
                 let mut norm = normalizer.lock().await;
                 if !timed_out && norm.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                     norm.active_turn_id = None;
@@ -2115,7 +2118,14 @@ impl AcpSession {
                 norm.suppressed_tool_call_ids.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 norm.revoke_all_pending_permissions();
-                if outcome == TurnOutcome::Completed {
+                let subagent_events = wire::drain_active_subagent_events(
+                    &fence,
+                    &mut norm,
+                    EventOrigin::LiveTurn,
+                    &outcome,
+                    Utc::now(),
+                );
+                let settled_bg = if outcome == TurnOutcome::Completed {
                     let settled: Vec<String> =
                         norm.turn_in_progress_bg_tool_calls.drain().collect();
                     for tool_call_id in &settled {
@@ -2125,7 +2135,8 @@ impl AcpSession {
                 } else {
                     norm.turn_in_progress_bg_tool_calls.clear();
                     Vec::new()
-                }
+                };
+                (settled_bg, subagent_events)
             };
             turn_settled.notify_waiters();
             for tool_call_id in settled_bg_tool_calls {
@@ -2149,6 +2160,22 @@ impl AcpSession {
                 )
                 .await;
             }
+            let mut control_faulted = false;
+            for (is_control, subagent_ev) in completed_subagent_events {
+                if let Err(err) =
+                    emit_fenced_event(&control_tx, &delta_tx, is_control, subagent_ev).await
+                {
+                    let reason = format!("ACP subagent completion control emit faulted: {err}");
+                    pub_queue.mark_faulted();
+                    let _ = reader_cancel_tx.send(true);
+                    writer_timeout_fence.close();
+                    pending_cleanup.fail_all(&reason).await;
+                    emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
+                    let _ = fault_tx.send(Some(reason));
+                    control_faulted = true;
+                    break;
+                }
+            }
             if compacting && outcome == TurnOutcome::Completed {
                 reported_events.push(DriverEvent::TurnActivity {
                     turn_id: turn_id.clone(),
@@ -2156,29 +2183,31 @@ impl AcpSession {
                 });
             }
             reported_events.push(DriverEvent::TurnTerminal { turn_id, outcome });
-            for event in reported_events {
-                let result = emit_fenced_event(
-                    &control_tx,
-                    &delta_tx,
-                    true,
-                    FencedDriverEvent {
-                        fence: fence.clone(),
-                        thread_scope: ThreadScope::Lead,
-                        origin: EventOrigin::LiveTurn,
-                        emitted_at: Utc::now(),
-                        event,
-                    },
-                )
-                .await;
-                if let Err(err) = result {
-                    let reason = format!("ACP TurnTerminal control emit faulted: {err}");
-                    pub_queue.mark_faulted();
-                    let _ = reader_cancel_tx.send(true);
-                    writer_timeout_fence.close();
-                    pending_cleanup.fail_all(&reason).await;
-                    emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
-                    let _ = fault_tx.send(Some(reason));
-                    break;
+            if !control_faulted {
+                for event in reported_events {
+                    let result = emit_fenced_event(
+                        &control_tx,
+                        &delta_tx,
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event,
+                        },
+                    )
+                    .await;
+                    if let Err(err) = result {
+                        let reason = format!("ACP TurnTerminal control emit faulted: {err}");
+                        pub_queue.mark_faulted();
+                        let _ = reader_cancel_tx.send(true);
+                        writer_timeout_fence.close();
+                        pending_cleanup.fail_all(&reason).await;
+                        emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
+                        let _ = fault_tx.send(Some(reason));
+                        break;
+                    }
                 }
             }
             if timed_out {
@@ -3251,7 +3280,11 @@ fn acp_probe_details(
     let account_label = usage
         .and_then(|value| value.get("plan"))
         .and_then(Value::as_str)
-        .and_then(|plan| plan_label("Google AI", plan));
+        .and_then(|plan| plan_label("Google AI", plan))
+        .or_else(|| {
+            model_field(session.pointer("/_meta/antigravity/tier/name"), 80)
+                .map(|tier| tier.trim().to_owned())
+        });
     let quota = agy_quota(usage);
     let named_account = session
         .pointer("/_meta/account")
@@ -3396,6 +3429,23 @@ mod quota_probe_tests {
                 "{usage}"
             );
         }
+
+        let with_agy_tier = json!({
+            "sessionId": "s1",
+            "configOptions": [],
+            "_meta": {
+                "antigravity": {
+                    "tier": {
+                        "name": "Google AI Pro",
+                        "id": "g1-pro-tier",
+                        "upgradeUri": "https://antigravity.google/g1-upgrade"
+                    }
+                }
+            }
+        });
+        let details = acp_probe_details(&with_agy_tier, None, None);
+        assert_eq!(details.auth, HarnessAuth::SignedIn);
+        assert_eq!(details.account_label.as_deref(), Some("Google AI Pro"));
     }
 
     #[test]

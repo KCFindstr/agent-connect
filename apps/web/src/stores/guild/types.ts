@@ -18,6 +18,7 @@ import type {
   ObjectId,
   OperationAdmissionAck,
   PendingRequestResolution,
+  PinUploadedArtifactRequest,
   ProjectId,
   ProjectPod,
   PruneWorktreesResult,
@@ -40,6 +41,7 @@ import type {
   SnackType,
   UpdateProjectRequest,
   UpdateSeatPatch,
+  WhiteboardArtifact,
   WhiteboardTask,
   WhiteboardTaskStatus,
 } from "@acr/shared-types";
@@ -288,6 +290,7 @@ export interface GuildPodActions {
   deleteWhiteboardTask: (task: WhiteboardTask) => Promise<boolean>;
   sendWhiteboardTasksToOwners: (projectId: ProjectId, taskIds: readonly string[]) => Promise<SendWhiteboardTasksResult | null>;
   transitionWhiteboardTask: (task: WhiteboardTask, status: WhiteboardTaskStatus, claimSeatId?: SeatId | null) => Promise<boolean>;
+  pinUploadedArtifact: (input: PinUploadedArtifactRequest) => Promise<WhiteboardArtifact | null>;
 }
 
 export interface BuildChunksOutcome {

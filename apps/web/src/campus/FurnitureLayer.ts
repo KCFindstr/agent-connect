@@ -103,7 +103,10 @@ export class FurnitureLayer {
   private readonly placed = new Map<string, PlacedFurniture>();
   private readonly cellOwners = new Map<string, string>();
   private readonly pickOwners = new Map<Object3D, { key: string; file: string }>();
-  private pickables: Object3D[] = [];
+  private visiblePickables: Object3D[] = [];
+  private visiblePickablesDirty = true;
+  private matricesDirty = true;
+  private hasActiveHighlights = false;
   private hoverKey: string | null = null;
   private selectedObjectId: ObjectId | null = null;
   private movingObjectId: ObjectId | null = null;
@@ -143,6 +146,7 @@ export class FurnitureLayer {
       for (const cell of entry.cells) this.cellOwners.set(cellKey(cell.gx, cell.gz), entry.key);
     }
     this.rebuildPickables();
+    this.matricesDirty = true;
     this.applyOpacity();
     this.applyFocus();
   }
@@ -162,7 +166,9 @@ export class FurnitureLayer {
   }
 
   setMovingObject(objectId: ObjectId | null): void {
+    if (this.movingObjectId === objectId) return;
     this.movingObjectId = objectId;
+    this.visiblePickablesDirty = true;
     this.applyOpacity();
   }
 
@@ -268,8 +274,15 @@ export class FurnitureLayer {
   ): { hit: CampusHitResult; distance: number } | null {
     const opaqueOnly = options?.opaqueOnly ?? false;
     const minAlpha = opaqueOnly ? CUTOUT_ALPHA_TEST : HIT_ALPHA;
-    this.root.updateMatrixWorld(true);
-    const hits = raycaster.intersectObjects(this.pickables, false);
+    if (this.matricesDirty) {
+      this.root.updateMatrixWorld(true);
+      this.matricesDirty = false;
+    }
+    if (this.visiblePickablesDirty) {
+      this.rebuildVisiblePickables();
+    }
+    if (this.visiblePickables.length === 0) return null;
+    const hits = raycaster.intersectObjects(this.visiblePickables, false);
     for (const hit of hits) {
       if (opaqueOnly && !hit.object.visible) continue;
       const owner = this.pickOwners.get(hit.object);
@@ -323,7 +336,10 @@ export class FurnitureLayer {
         b.minGx <= visibleBounds.maxGx &&
         b.maxGz >= visibleBounds.minGz &&
         b.minGz <= visibleBounds.maxGz;
-      entry.group.visible = onScreen;
+      if (entry.group.visible !== onScreen) {
+        entry.group.visible = onScreen;
+        this.visiblePickablesDirty = true;
+      }
       entry.decals.visible = onScreen;
       if (onScreen) visible += 1;
     }
@@ -337,7 +353,10 @@ export class FurnitureLayer {
 
   destroy(): void {
     for (const key of [...this.placed.keys()]) this.removeEntry(key);
-    this.pickables = [];
+    this.visiblePickables = [];
+    this.visiblePickablesDirty = true;
+    this.matricesDirty = true;
+    this.hasActiveHighlights = false;
     this.pickOwners.clear();
     this.root.removeFromParent();
     this.decalRoot.removeFromParent();
@@ -454,13 +473,23 @@ export class FurnitureLayer {
 
   private rebuildPickables(): void {
     this.pickOwners.clear();
-    this.pickables = [];
     for (const entry of this.placed.values()) {
       for (const sprite of entry.sprites) {
-        this.pickables.push(sprite.quad.cutout);
         this.pickOwners.set(sprite.quad.cutout, { key: entry.key, file: sprite.plane.file });
       }
     }
+    this.visiblePickablesDirty = true;
+  }
+
+  private rebuildVisiblePickables(): void {
+    this.visiblePickables = [];
+    for (const entry of this.placed.values()) {
+      if (!entry.group.visible || this.isMoving(entry)) continue;
+      for (const sprite of entry.sprites) {
+        this.visiblePickables.push(sprite.quad.cutout);
+      }
+    }
+    this.visiblePickablesDirty = false;
   }
 
   private applyOpacity(): void {
@@ -504,8 +533,18 @@ export class FurnitureLayer {
   }
 
   private drawHighlights(): void {
+    const anyActive = this.compatibility !== null || this.selectedObjectId !== null || this.hoverKey !== null;
+    if (!anyActive) {
+      if (!this.hasActiveHighlights) return;
+      for (const entry of this.placed.values()) {
+        if (entry.highlight) entry.highlight.group.visible = false;
+      }
+      this.hasActiveHighlights = false;
+      return;
+    }
     const { palette } = this.deps;
     const pulse = this.reduceMotion ? 0.75 : 0.6 + 0.4 * Math.sin(this.time * 4.2);
+    let anyVisible = false;
     for (const entry of this.placed.values()) {
       const objectId = entry.source.kind === "object" ? entry.source.objectId : null;
       const compatible = this.compatibility && objectId !== null ? this.compatibility.get(objectId) === true : false;
@@ -517,6 +556,7 @@ export class FurnitureLayer {
       }
       const h = this.ensureHighlight(entry);
       h.group.visible = true;
+      anyVisible = true;
       if (compatible) {
         h.fill.color.setHex(palette.mint);
         h.fill.opacity = 0.18 + 0.12 * pulse;
@@ -534,6 +574,7 @@ export class FurnitureLayer {
         h.edge.opacity = 0.85;
       }
     }
+    this.hasActiveHighlights = anyVisible;
   }
 
   private removeEntry(key: string): void {

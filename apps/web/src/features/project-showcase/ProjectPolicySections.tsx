@@ -15,7 +15,7 @@ import { hasProjectChanges } from "../../services";
 import { normalizeCustomInstructions } from "../../services/projectPatch";
 import { useGuildStore } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
-import { GuildBadge, GuildButton, GuildSelect, GuildTextField, GuildToggle, cx, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildSelect, GuildTextField, GuildToggle, cx } from "../../ui";
 import { ShowcaseSection } from "./ShowcaseSection";
 
 export const CUSTOM_INSTRUCTIONS_MAX_BYTES = 8192;
@@ -28,17 +28,15 @@ function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
-/** Draft-to-patch save with the shared busy flag and success toast. */
+/** Draft-to-patch save with the shared busy flag. */
 function useProjectPatchSave(): { busy: boolean; save: (patch: UpdateProjectRequest) => Promise<void> } {
-  const { t } = useI18n();
   const updateProject = useGuildStore((state) => state.updateProject);
   const [busy, setBusy] = useState(false);
   const save = async (patch: UpdateProjectRequest): Promise<void> => {
     if (busy || !hasProjectChanges(patch)) return;
     setBusy(true);
     try {
-      const updated = await updateProject(patch);
-      if (updated) pushToast({ tone: "success", title: t("showcase.identity.saved", { name: updated.name }) });
+      await updateProject(patch);
     } finally {
       setBusy(false);
     }

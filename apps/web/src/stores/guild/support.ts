@@ -112,7 +112,37 @@ export function settle<T>(promise: Promise<T>, fallback: T): Promise<T> {
 
 function reconcileEntry(old: ChatEntry, next: ChatEntry): ChatEntry {
   if (old.turnId !== undefined && next.turnId === undefined) return old;
-  return next.attachments === undefined && old.attachments !== undefined ? { ...next, attachments: old.attachments } : next;
+  const needsAttachments = next.attachments === undefined && old.attachments !== undefined;
+  const needsSeq = next.seq === undefined && old.seq !== undefined;
+  if (!needsAttachments && !needsSeq) return next;
+  return {
+    ...next,
+    ...(needsSeq ? { seq: old.seq } : {}),
+    ...(needsAttachments ? { attachments: old.attachments } : {}),
+  };
+}
+
+function comparableChatTimestamp(time: string): string {
+  const [second = "", fraction = ""] = time.replace(/Z$/, "").split(".");
+  return `${second}.${fraction.padEnd(9, "0")}`;
+}
+
+function compareChatEntries(a: ChatEntry, b: ChatEntry): number {
+  const aSeq = typeof a.seq === "number" && Number.isFinite(a.seq) && a.seq > 0 ? a.seq : null;
+  const bSeq = typeof b.seq === "number" && Number.isFinite(b.seq) && b.seq > 0 ? b.seq : null;
+  if (aSeq !== null && bSeq !== null && aSeq !== bSeq) {
+    return aSeq - bSeq;
+  }
+  const aMs = Date.parse(a.createdAt);
+  const bMs = Date.parse(b.createdAt);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return aMs - bMs;
+  }
+  const timeCmp = comparableChatTimestamp(a.createdAt).localeCompare(comparableChatTimestamp(b.createdAt));
+  if (timeCmp !== 0) return timeCmp;
+  if (aSeq !== null && bSeq === null) return -1;
+  if (aSeq === null && bSeq !== null) return 1;
+  return 0;
 }
 
 /** Insert or replace a chat entry, including daemon copies of local prompts. */
@@ -153,7 +183,7 @@ export function mergeThreads(base: ChatThreads, extra: ChatThreads): ChatThreads
       const current = combined.get(entryKey);
       combined.set(entryKey, current === undefined ? entry : reconcileEntry(entry, current));
     }
-    merged[key] = [...combined.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    merged[key] = [...combined.values()].sort(compareChatEntries);
   }
   return merged;
 }

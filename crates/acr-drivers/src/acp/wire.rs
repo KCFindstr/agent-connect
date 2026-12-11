@@ -14,7 +14,7 @@
 //! - Validates live pending permission entries & offered `optionId` choices (`P0.4`), redacts
 //!   tool inputs/outputs (`P0.7`), and assigns unique monotonic detached wake IDs (`P1.10`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use acr_core::domain::{ApprovalMode, ChildAddressHandle, SubagentAction, SubagentInteractionTier};
@@ -379,6 +379,10 @@ pub enum AcpSessionUpdate {
     ToolCall {
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        args: Option<Value>,
         title: Option<String>,
         kind: Option<String>,
         status: Option<String>,
@@ -391,8 +395,14 @@ pub enum AcpSessionUpdate {
     ToolCallUpdate {
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        args: Option<Value>,
         status: Option<String>,
         title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
         #[serde(rename = "rawInput", default)]
         raw_input: Option<Value>,
         #[serde(default)]
@@ -1219,6 +1229,13 @@ const MAX_PENDING_ACP_PERMISSIONS: usize = 256;
 const MAX_SEEN_ACP_PERMISSION_IDS: usize = 1024;
 
 #[derive(Debug, Clone)]
+pub struct ActiveAcpSubagent {
+    /// True when `tool_call_update(completed)` is only an async launch acknowledgment
+    /// (e.g. Antigravity `invoke_subagent`) and the child continues running until lead turn end.
+    pub is_async_launch: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingAcpBgTool {
     pub tool_kind: AcpBgToolKind,
 }
@@ -1249,6 +1266,9 @@ pub struct AcpNormalizerState {
     pub pending_file_edits: HashMap<String, PendingAcpFileEdit>,
     pub pending_bg_tools: HashMap<String, PendingAcpBgTool>,
     pub active_bg_tasks: HashMap<String, acr_core::runtime::BackgroundTaskKind>,
+    /// Active ACP subagent tool calls (`toolCallId` -> lifecycle metadata) so `tool_call_update`
+    /// never leaks orphaned `ToolCompleted` cards and async launches stay alive until turn end.
+    pub active_subagents: BTreeMap<String, ActiveAcpSubagent>,
     /// Maps ACP `toolCallId` -> emitted `BackgroundTaskStarted.task_id` for active background tools.
     pub bg_tool_call_to_task_id: HashMap<String, String>,
     /// Maps external task IDs (e.g. `rawOutput.taskId` or `<conv>/task-N`) -> emitted `task_id`.
@@ -1757,6 +1777,8 @@ pub fn normalize_acp_frame(
             }
             AcpSessionUpdate::ToolCall {
                 tool_call_id,
+                name,
+                args,
                 title,
                 kind,
                 raw_input,
@@ -1764,6 +1786,7 @@ pub fn normalize_acp_frame(
                 status,
                 content,
             } => {
+                let effective_input = raw_input.as_ref().or(args.as_ref());
                 let turn_id = if let Some(tid) = &state.active_turn_id {
                     tid.clone()
                 } else if origin == EventOrigin::AutonomousWake {
@@ -1861,6 +1884,7 @@ pub fn normalize_acp_frame(
                 }
                 let tool_name = title
                     .clone()
+                    .or_else(|| name.clone())
                     .or_else(|| kind.clone())
                     .unwrap_or_else(|| "tool".to_string());
                 let lower = tool_name.to_ascii_lowercase();
@@ -2035,7 +2059,35 @@ pub fn normalize_acp_frame(
                         }
                     }
                 }
-                if lower.contains("invoke_subagent") || lower.contains("subagent") {
+                if origin != EventOrigin::HistoryReplay
+                    && is_acp_subagent_tool(
+                        name.as_deref(),
+                        title.as_deref(),
+                        kind.as_deref(),
+                        effective_input,
+                    )
+                {
+                    let (nickname, role_label) = extract_acp_subagent_metadata(
+                        name.as_deref(),
+                        title.as_deref(),
+                        effective_input,
+                    );
+                    let is_async_launch = is_acp_async_subagent_launch(
+                        name.as_deref(),
+                        title.as_deref(),
+                        kind.as_deref(),
+                        effective_input,
+                    );
+                    let st = status.as_deref();
+                    if !matches!(st, Some("failed" | "cancelled"))
+                        && (state.active_subagents.len() < 64
+                            || state.active_subagents.contains_key(&tool_call_id))
+                    {
+                        state.active_subagents.insert(
+                            tool_call_id.clone(),
+                            ActiveAcpSubagent { is_async_launch },
+                        );
+                    }
                     out.events.push((
                         true,
                         FencedDriverEvent {
@@ -2050,8 +2102,8 @@ pub fn normalize_acp_frame(
                                 event: SubagentEvent::Spawned {
                                     child_id: tool_call_id.clone(),
                                     parent_child_id: None,
-                                    nickname: title.unwrap_or_else(|| "ACP Subagent".to_string()),
-                                    role_label: "subagent".to_string(),
+                                    nickname,
+                                    role_label,
                                     native_thread_id: None,
                                     address_handle: ChildAddressHandle::ParentRelayOnly {
                                         tool_use_id: tool_call_id.clone(),
@@ -2067,9 +2119,54 @@ pub fn normalize_acp_frame(
                             },
                         },
                     ));
+                    if matches!(st, Some("failed" | "cancelled")) {
+                        let summary = extract_acp_tool_output_summary(None, content.as_ref())
+                            .or_else(|| st.map(str::to_owned));
+                        out.events.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: tool_call_id.clone(),
+                                    native_thread_id: None,
+                                },
+                                origin,
+                                emitted_at: now,
+                                event: DriverEvent::Subagent {
+                                    event: SubagentEvent::Completed {
+                                        child_id: tool_call_id,
+                                        summary,
+                                    },
+                                },
+                            },
+                        ));
+                    } else if st == Some("completed") && !is_async_launch {
+                        if let Some(summary) =
+                            extract_acp_tool_output_summary(None, content.as_ref())
+                        {
+                            state.active_subagents.remove(&tool_call_id);
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: tool_call_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::Subagent {
+                                        event: SubagentEvent::Completed {
+                                            child_id: tool_call_id,
+                                            summary: Some(summary),
+                                        },
+                                    },
+                                },
+                            ));
+                        }
+                    }
                 } else {
-                    let redacted_input = raw_input
-                        .as_ref()
+                    let redacted_input = effective_input
                         .map(redact_json_value)
                         .unwrap_or(Value::Null);
                     out.events.push((
@@ -2093,8 +2190,11 @@ pub fn normalize_acp_frame(
             }
             AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
+                name: _,
+                args: _,
                 status,
                 title,
+                kind: _,
                 raw_input,
                 raw_output,
                 content,
@@ -2106,6 +2206,81 @@ pub fn normalize_acp_frame(
                         Some("completed" | "failed" | "cancelled")
                     ) {
                         state.suppressed_tool_call_ids.remove(&tool_call_id);
+                    }
+                    return out;
+                }
+                if let Some(active_sub) = state.active_subagents.get(&tool_call_id).cloned() {
+                    let st = status.as_deref();
+                    let summary =
+                        extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref());
+                    match st {
+                        Some("failed" | "cancelled") => {
+                            state.active_subagents.remove(&tool_call_id);
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: tool_call_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::Subagent {
+                                        event: SubagentEvent::Completed {
+                                            child_id: tool_call_id,
+                                            summary: summary.or_else(|| st.map(str::to_owned)),
+                                        },
+                                    },
+                                },
+                            ));
+                        }
+                        Some("completed") if !active_sub.is_async_launch && summary.is_some() => {
+                            state.active_subagents.remove(&tool_call_id);
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: tool_call_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::Subagent {
+                                        event: SubagentEvent::Completed {
+                                            child_id: tool_call_id,
+                                            summary,
+                                        },
+                                    },
+                                },
+                            ));
+                        }
+                        _ => {
+                            let status_label = match st {
+                                Some("pending") => "Pending".to_string(),
+                                _ => "Running".to_string(),
+                            };
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: tool_call_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::Subagent {
+                                        event: SubagentEvent::Updated {
+                                            child_id: tool_call_id,
+                                            status_label,
+                                            active_tool: None,
+                                        },
+                                    },
+                                },
+                            ));
+                        }
                     }
                     return out;
                 }
@@ -2519,6 +2694,13 @@ pub fn normalize_acp_frame(
                                 },
                             ));
                         }
+                        out.events.extend(drain_active_subagent_events(
+                            fence,
+                            state,
+                            EventOrigin::AutonomousWake,
+                            &TurnOutcome::Completed,
+                            now,
+                        ));
                         out.events.push((
                             true,
                             FencedDriverEvent {
@@ -2593,6 +2775,254 @@ pub fn normalize_acp_frame(
     }
 
     out
+}
+
+fn clean_acp_subagent_label(raw: &str, max_chars: usize) -> Option<String> {
+    let redacted = redact_sensitive_text(raw);
+    let collapsed: String = redacted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect();
+    let trimmed = collapsed.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn acp_label_matches_subagent(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("invoke_subagent")
+        || lower.contains("subagent")
+        || lower.contains("spawn_agent")
+        || lower == "agent"
+        || lower.starts_with("agent ")
+        || lower.starts_with("agent:")
+        || lower.starts_with("agent_")
+        || lower.starts_with("agent-")
+        || lower == "run agent"
+        || lower.starts_with("run agent ")
+        || lower.starts_with("run agent:")
+        || lower == "run_agent"
+        || lower.starts_with("run_agent ")
+}
+
+/// Detects whether an ACP `tool_call` spawns a subagent from its tool `name`, `title`, `kind`,
+/// or structured `rawInput`/`args`. Callers must skip this for `EventOrigin::HistoryReplay`.
+pub fn is_acp_subagent_tool(
+    name: Option<&str>,
+    title: Option<&str>,
+    kind: Option<&str>,
+    raw_input: Option<&Value>,
+) -> bool {
+    if [name, title, kind]
+        .into_iter()
+        .flatten()
+        .any(acp_label_matches_subagent)
+    {
+        return true;
+    }
+    if let Some(obj) = raw_input.and_then(Value::as_object) {
+        if obj.contains_key("subagent_type")
+            || obj.contains_key("SubagentType")
+            || obj.contains_key("agent_type")
+            || obj.contains_key("AgentType")
+        {
+            return true;
+        }
+        let has_role = obj.contains_key("Role") || obj.contains_key("role");
+        let has_type_name = obj.contains_key("TypeName") || obj.contains_key("type_name");
+        if has_role && has_type_name {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_acp_async_subagent_launch(
+    name: Option<&str>,
+    title: Option<&str>,
+    kind: Option<&str>,
+    raw_input: Option<&Value>,
+) -> bool {
+    if [name, title, kind]
+        .into_iter()
+        .flatten()
+        .any(|s| s.to_ascii_lowercase().contains("invoke_subagent"))
+    {
+        return true;
+    }
+    raw_input.and_then(Value::as_object).is_some_and(|obj| {
+        (obj.contains_key("Role") || obj.contains_key("role"))
+            && (obj.contains_key("TypeName") || obj.contains_key("type_name"))
+    })
+}
+
+fn extract_acp_subagent_metadata(
+    name: Option<&str>,
+    title: Option<&str>,
+    raw_input: Option<&Value>,
+) -> (String, String) {
+    let obj = raw_input.and_then(Value::as_object);
+    let pick = |keys: &[&str]| -> Option<String> {
+        let map = obj?;
+        for key in keys {
+            if let Some(val) = map.get(*key).and_then(Value::as_str) {
+                if let Some(cleaned) = clean_acp_subagent_label(val, 120) {
+                    return Some(cleaned);
+                }
+            }
+        }
+        None
+    };
+
+    let nickname = pick(&[
+        "Role",
+        "role",
+        "Name",
+        "name",
+        "nickname",
+        "Description",
+        "description",
+        "toolSummary",
+    ])
+    .or_else(|| title.and_then(|t| clean_acp_subagent_label(t, 120)))
+    .or_else(|| name.and_then(|n| clean_acp_subagent_label(n, 120)))
+    .unwrap_or_else(|| "ACP Subagent".to_string());
+
+    let role_label = pick(&[
+        "TypeName",
+        "type_name",
+        "subagent_type",
+        "SubagentType",
+        "agent_type",
+        "AgentType",
+    ])
+    .unwrap_or_else(|| "subagent".to_string());
+
+    (nickname, role_label)
+}
+
+fn extract_acp_tool_output_summary(
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+) -> Option<String> {
+    const MAX_SUMMARY_BYTES: usize = 4096;
+    let mut text = String::new();
+    if let Some(out) = raw_output {
+        match out {
+            Value::Null => {}
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    crate::protocol::append_bounded_text(
+                        &mut text,
+                        &redact_sensitive_text(trimmed),
+                        MAX_SUMMARY_BYTES,
+                    );
+                }
+            }
+            Value::Object(map) if map.is_empty() => {}
+            Value::Array(arr) if arr.is_empty() => {}
+            other => {
+                let rendered = redact_json_value(other).to_string();
+                if !rendered.trim().is_empty() {
+                    crate::protocol::append_bounded_text(&mut text, &rendered, MAX_SUMMARY_BYTES);
+                }
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(content) = content {
+            match content {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        crate::protocol::append_bounded_text(
+                            &mut text,
+                            &redact_sensitive_text(trimmed),
+                            MAX_SUMMARY_BYTES,
+                        );
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        let piece = item
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .or_else(|| item.pointer("/content/text").and_then(Value::as_str));
+                        if let Some(piece) = piece.map(str::trim).filter(|s| !s.is_empty()) {
+                            if !text.is_empty() {
+                                crate::protocol::append_bounded_text(
+                                    &mut text,
+                                    "\n",
+                                    MAX_SUMMARY_BYTES,
+                                );
+                            }
+                            if crate::protocol::append_bounded_text(
+                                &mut text,
+                                &redact_sensitive_text(piece),
+                                MAX_SUMMARY_BYTES,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Drains any remaining active ACP subagents when the lead turn (or detached wake) terminates,
+/// emitting control-lane `SubagentEvent::Completed` events in deterministic order.
+pub fn drain_active_subagent_events(
+    fence: &SessionFence,
+    state: &mut AcpNormalizerState,
+    origin: EventOrigin,
+    outcome: &TurnOutcome,
+    emitted_at: chrono::DateTime<Utc>,
+) -> Vec<(bool, FencedDriverEvent)> {
+    if state.active_subagents.is_empty() {
+        return Vec::new();
+    }
+    let summary = match outcome {
+        TurnOutcome::Completed => None,
+        TurnOutcome::Interrupted => Some("Interrupted".to_string()),
+        TurnOutcome::Cancelled => Some("Cancelled".to_string()),
+        TurnOutcome::Failed { error_message } => Some(redact_sensitive_text(error_message)),
+    };
+    let active: Vec<String> = std::mem::take(&mut state.active_subagents)
+        .into_keys()
+        .collect();
+    active
+        .into_iter()
+        .map(|child_id| {
+            (
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Child {
+                        child_id: child_id.clone(),
+                        native_thread_id: None,
+                    },
+                    origin,
+                    emitted_at,
+                    event: DriverEvent::Subagent {
+                        event: SubagentEvent::Completed {
+                            child_id,
+                            summary: summary.clone(),
+                        },
+                    },
+                },
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -221,6 +221,8 @@ pub struct ThreadResumeParams {
     pub developer_instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<HashMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_turns: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -542,6 +544,13 @@ pub struct CodexNormalizerState {
     pub item_summaries: HashMap<String, String>,
     /// Authoritative parent -> children edges discovered strictly from verified `thread/started` (`P1.6`).
     pub parent_to_children: HashMap<String, Vec<String>>,
+    /// Subagent thread IDs for which `SubagentEvent::Spawned` was already emitted (deduplicates
+    /// `item/started` + `item/completed` `subAgentActivity` and `thread/started`).
+    pub spawned_subagent_threads: HashSet<String>,
+    /// Subagent thread IDs for which terminal `subAgentActivity` completion was already emitted.
+    pub completed_subagent_threads: HashSet<String>,
+    /// `(thread_id, turn_id)` pairs that already emitted live `agentMessage` deltas or completed items.
+    pub streamed_agent_message_turns: HashSet<(String, String)>,
     /// Active turn ID per thread (root and descendants).
     pub active_turn_by_thread: HashMap<String, String>,
     /// Queued native turn IDs (`startedAt: null`) per thread awaiting `turn/started` (`P1.5`, `R13 P1 #4`).
@@ -621,9 +630,12 @@ impl CodexNormalizerState {
     }
 
     /// Revokes a closed child thread AND its entire descendant subtree from active lineage (`P1.6`),
-    /// flipping lock-free revocation flags on every invalidated pending approval (`P0.4`).
-    pub fn prune_child_thread(&mut self, child_id: &str) {
-        let mut to_revoke = self.collect_descendants(child_id);
+    /// flipping lock-free revocation flags on every invalidated pending approval (`P0.4`), and
+    /// returns the pruned descendant thread IDs (deepest-first, excluding `child_id` itself).
+    pub fn prune_child_thread(&mut self, child_id: &str) -> Vec<String> {
+        let mut descendants = self.collect_descendants(child_id);
+        descendants.reverse();
+        let mut to_revoke = descendants.clone();
         to_revoke.push(child_id.to_string());
         let revoke_set: HashSet<String> = to_revoke.into_iter().collect();
 
@@ -632,6 +644,7 @@ impl CodexNormalizerState {
         }
         for tid in &revoke_set {
             self.parent_to_children.remove(tid);
+            self.spawned_subagent_threads.remove(tid);
             self.active_turn_by_thread.remove(tid);
             self.queued_turns_by_thread.remove(tid);
             self.provisional_requests_by_thread.remove(tid);
@@ -648,6 +661,7 @@ impl CodexNormalizerState {
                 true
             }
         });
+        descendants
     }
 
     /// Atomically revokes all pending requests across all threads (e.g. on kill/shutdown, `P0.4`).
@@ -1309,10 +1323,10 @@ fn normalize_notification(
     match method {
         "thread/started" => {
             if let Some(thread) = params.get("thread") {
+                let parent_tid = codex_thread_parent_id(thread);
                 if let Some(tid) = thread.get("id").and_then(Value::as_str) {
-                    let parent = thread.get("parentThreadId").and_then(Value::as_str);
                     if state.is_known_lineage_thread(tid)
-                        || parent.is_some_and(|id| state.is_known_lineage_thread(id))
+                        || parent_tid.is_some_and(|id| state.is_known_lineage_thread(id))
                     {
                         if let Some(model) = crate::health::model_field(
                             thread.get("model").or_else(|| params.get("model")),
@@ -1322,10 +1336,9 @@ fn normalize_notification(
                         }
                     }
                 }
-                if let (Some(tid), Some(parent_tid)) = (
-                    thread.get("id").and_then(Value::as_str),
-                    thread.get("parentThreadId").and_then(Value::as_str),
-                ) {
+                if let (Some(tid), Some(parent_tid)) =
+                    (thread.get("id").and_then(Value::as_str), parent_tid)
+                {
                     // Authoritative lineage check: only admit children whose parent is our root
                     // or an already-verified descendant (`P1.6`).
                     if state.is_known_lineage_thread(parent_tid) {
@@ -1336,6 +1349,13 @@ fn normalize_notification(
                         if !entry.iter().any(|c| c == tid) {
                             entry.push(tid.to_string());
                         }
+                        if state.spawned_subagent_threads.contains(tid) {
+                            return out;
+                        }
+                        if state.spawned_subagent_threads.len() < MAX_SETTLED_TURNS {
+                            state.spawned_subagent_threads.insert(tid.to_string());
+                        }
+                        state.completed_subagent_threads.remove(tid);
                         let parent_child_id = if state.root_thread_id.as_deref() == Some(parent_tid)
                         {
                             None
@@ -1522,6 +1542,11 @@ fn normalize_notification(
             {
                 out.push((true, event));
             }
+            let already_streamed = state
+                .streamed_agent_message_turns
+                .remove(&(thread_key.clone(), turn_id.clone()));
+            let is_summary_view =
+                turn.get("itemsView").and_then(Value::as_str) == Some("summary");
             out.push((
                 true,
                 FencedDriverEvent {
@@ -1532,25 +1557,73 @@ fn normalize_notification(
                     event: DriverEvent::TurnTerminal { turn_id, outcome },
                 },
             ));
-            // Some app-server versions include all items on the terminal turn.
+            // Some app-server versions include items on the terminal turn (`itemsView: "summary"`
+            // omits earlier `phase: "commentary"` messages!). Never emit a turn-wide `item_id: None`
+            // snapshot when `agentMessage` items were already streamed or when `itemsView == "summary"`.
             if let Some(items) = turn.get("items").and_then(Value::as_array) {
-                let parts = items
-                    .iter()
-                    .filter(|item| item["type"] == "agentMessage")
-                    .filter_map(|item| item["text"].as_str());
-                let (text, truncated) = collect_assistant_text(parts);
-                if !text.is_empty() {
-                    let (_, terminal) = out.last().expect("terminal was just emitted");
-                    let snapshot = FencedDriverEvent {
-                        event: DriverEvent::AssistantSnapshot {
-                            turn_id: turn["id"].as_str().unwrap_or_default().to_owned(),
-                            item_id: None,
-                            text,
-                            truncated,
-                        },
-                        ..terminal.clone()
-                    };
-                    out.insert(out.len() - 1, (true, snapshot));
+                let terminal = out.last().expect("terminal was just emitted").1.clone();
+                let turn_id_str = turn["id"].as_str().unwrap_or_default();
+                if !already_streamed && !is_summary_view {
+                    let parts = items
+                        .iter()
+                        .filter(|item| item["type"] == "agentMessage")
+                        .filter_map(|item| item["text"].as_str());
+                    let (text, truncated) = collect_assistant_text(parts);
+                    if !text.is_empty() {
+                        let snapshot = FencedDriverEvent {
+                            event: DriverEvent::AssistantSnapshot {
+                                turn_id: turn_id_str.to_owned(),
+                                item_id: None,
+                                text,
+                                truncated,
+                            },
+                            ..terminal
+                        };
+                        out.insert(out.len() - 1, (true, snapshot));
+                    }
+                } else {
+                    let mut emitted_per_item = 0usize;
+                    for item in items.iter().filter(|item| item["type"] == "agentMessage") {
+                        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+                            continue;
+                        };
+                        let Some(content) = item["text"].as_str().filter(|t| !t.is_empty()) else {
+                            continue;
+                        };
+                        let (text, truncated) = collect_assistant_text(std::iter::once(content));
+                        if !text.is_empty() {
+                            let snapshot = FencedDriverEvent {
+                                event: DriverEvent::AssistantSnapshot {
+                                    turn_id: turn_id_str.to_owned(),
+                                    item_id: Some(id.to_owned()),
+                                    text,
+                                    truncated,
+                                },
+                                ..terminal.clone()
+                            };
+                            out.insert(out.len() - 1, (true, snapshot));
+                            emitted_per_item += 1;
+                        }
+                    }
+                    if emitted_per_item == 0 && !already_streamed {
+                        let parts = items
+                            .iter()
+                            .filter(|item| item["type"] == "agentMessage")
+                            .filter_map(|item| item["text"].as_str());
+                        let (text, truncated) = collect_assistant_text(parts);
+                        if !text.is_empty() {
+                            let snapshot = FencedDriverEvent {
+                                event: DriverEvent::AssistantSnapshot {
+                                    turn_id: turn_id_str.to_owned(),
+                                    item_id: None,
+                                    text,
+                                    truncated,
+                                },
+                                ..terminal
+                            };
+                            out.insert(out.len() - 1, (true, snapshot));
+                        }
+                    }
                 }
             }
         }
@@ -1572,6 +1645,11 @@ fn normalize_notification(
                 ThreadScope::Lead => None,
             };
             if !delta.is_empty() {
+                if state.streamed_agent_message_turns.len() < MAX_SETTLED_TURNS {
+                    state
+                        .streamed_agent_message_turns
+                        .insert((thread_id.unwrap_or_default().to_string(), turn_id.clone()));
+                }
                 out.push((
                     false,
                     FencedDriverEvent {
@@ -2051,6 +2129,245 @@ fn redact_tool_value(val: &Value) -> Value {
     }
 }
 
+fn codex_thread_parent_id(thread: &Value) -> Option<&str> {
+    thread
+        .get("parentThreadId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            thread
+                .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            thread
+                .pointer("/source/subagent/threadSpawn/parentThreadId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn codex_subagent_nickname_from_path(agent_path: &str) -> Option<String> {
+    let seg = agent_path
+        .split('/')
+        .map(str::trim)
+        .rfind(|seg| !seg.is_empty())?;
+    let cleaned = redact_sensitive_text(seg);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(120).collect())
+}
+
+fn normalize_codex_subagent_activity(
+    fence: &SessionFence,
+    state: &mut CodexNormalizerState,
+    item: &Value,
+    parent_thread_id: Option<&str>,
+    emitted_at: DateTime<Utc>,
+    out: &mut Vec<(bool, FencedDriverEvent)>,
+) {
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let Some(agent_thread_id) = item
+        .get("agentThreadId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    match kind {
+        "started" => {
+            let Some(parent_tid) = parent_thread_id.or(state.root_thread_id.as_deref()) else {
+                return;
+            };
+            if !state.is_known_lineage_thread(parent_tid) {
+                return;
+            }
+            let entry = state
+                .parent_to_children
+                .entry(parent_tid.to_string())
+                .or_default();
+            if !entry.iter().any(|c| c == agent_thread_id) {
+                entry.push(agent_thread_id.to_string());
+            }
+            let model = crate::health::model_field(item.get("model"), 160);
+            if let Some(m) = &model {
+                state
+                    .reported_thread_models
+                    .insert(agent_thread_id.to_owned(), m.clone());
+            }
+            if state.spawned_subagent_threads.contains(agent_thread_id) {
+                return;
+            }
+            if state.spawned_subagent_threads.len() < MAX_SETTLED_TURNS {
+                state
+                    .spawned_subagent_threads
+                    .insert(agent_thread_id.to_owned());
+            }
+            state.completed_subagent_threads.remove(agent_thread_id);
+
+            let agent_path = item.get("agentPath").and_then(Value::as_str);
+            let nickname = agent_path
+                .and_then(codex_subagent_nickname_from_path)
+                .or_else(|| {
+                    item.get("agentNickname")
+                        .and_then(Value::as_str)
+                        .map(redact_sensitive_text)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| "Codex Subagent".to_string());
+
+            let effort = crate::health::model_field(item.get("reasoningEffort"), 64);
+            let role_label = item
+                .get("agentRole")
+                .and_then(Value::as_str)
+                .map(redact_sensitive_text)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| match (model.as_deref(), effort.as_deref()) {
+                    (Some(m), Some(e)) => format!("{m} ({e})"),
+                    (Some(m), None) => m.to_owned(),
+                    _ => "subagent".to_string(),
+                });
+
+            let parent_child_id = if state.root_thread_id.as_deref() == Some(parent_tid) {
+                None
+            } else {
+                Some(parent_tid.to_string())
+            };
+            let depth = agent_path
+                .map(|p| {
+                    p.split('/')
+                        .filter(|seg| !seg.trim().is_empty())
+                        .count()
+                        .saturating_sub(1)
+                        .max(1)
+                        .min(u8::MAX as usize) as u8
+                })
+                .unwrap_or(if parent_child_id.is_some() { 2 } else { 1 });
+
+            out.push((
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Child {
+                        child_id: agent_thread_id.to_string(),
+                        native_thread_id: Some(agent_thread_id.to_string()),
+                    },
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::Subagent {
+                        event: SubagentEvent::Spawned {
+                            child_id: agent_thread_id.to_string(),
+                            parent_child_id,
+                            nickname,
+                            role_label,
+                            native_thread_id: Some(agent_thread_id.to_string()),
+                            address_handle: ChildAddressHandle::CodexThread {
+                                thread_id: agent_thread_id.to_string(),
+                            },
+                            interaction_tier: SubagentInteractionTier::DirectNativeThread,
+                            supported_actions: vec![
+                                SubagentAction::ApproveOrAnswer,
+                                SubagentAction::Cancel,
+                                SubagentAction::DirectChat,
+                                SubagentAction::DirectSteer,
+                            ],
+                            depth,
+                        },
+                    },
+                },
+            ));
+        }
+        "completed" | "failed" | "cancelled" | "canceled" | "interrupted" | "errored" => {
+            if state.completed_subagent_threads.contains(agent_thread_id) {
+                return;
+            }
+            let authorized = state.is_known_lineage_thread(agent_thread_id)
+                || state.spawned_subagent_threads.contains(agent_thread_id)
+                || parent_thread_id.is_some_and(|p| state.is_known_lineage_thread(p));
+            if !authorized {
+                return;
+            }
+            let summary = item
+                .get("summary")
+                .or_else(|| item.get("message"))
+                .and_then(Value::as_str)
+                .map(redact_sensitive_text)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (kind != "completed").then(|| kind.to_string()));
+            emit_pruned_subagent_completions(
+                fence,
+                state,
+                agent_thread_id,
+                summary,
+                emitted_at,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn emit_pruned_subagent_completions(
+    fence: &SessionFence,
+    state: &mut CodexNormalizerState,
+    root_child_id: &str,
+    root_summary: Option<String>,
+    emitted_at: DateTime<Utc>,
+    out: &mut Vec<(bool, FencedDriverEvent)>,
+) {
+    let pruned_descendants = state.prune_child_thread(root_child_id);
+    for desc_id in pruned_descendants {
+        if state.completed_subagent_threads.contains(&desc_id) {
+            continue;
+        }
+        if state.completed_subagent_threads.len() < MAX_SETTLED_TURNS {
+            state.completed_subagent_threads.insert(desc_id.clone());
+        }
+        out.push((
+            true,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: ThreadScope::Child {
+                    child_id: desc_id.clone(),
+                    native_thread_id: Some(desc_id.clone()),
+                },
+                origin: EventOrigin::LiveTurn,
+                emitted_at,
+                event: DriverEvent::Subagent {
+                    event: SubagentEvent::Completed {
+                        child_id: desc_id,
+                        summary: Some("Parent subagent closed".to_owned()),
+                    },
+                },
+            },
+        ));
+    }
+    if state.completed_subagent_threads.len() < MAX_SETTLED_TURNS {
+        state
+            .completed_subagent_threads
+            .insert(root_child_id.to_owned());
+    }
+    out.push((
+        true,
+        FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Child {
+                child_id: root_child_id.to_owned(),
+                native_thread_id: Some(root_child_id.to_owned()),
+            },
+            origin: EventOrigin::LiveTurn,
+            emitted_at,
+            event: DriverEvent::Subagent {
+                event: SubagentEvent::Completed {
+                    child_id: root_child_id.to_owned(),
+                    summary: root_summary,
+                },
+            },
+        },
+    ));
+}
+
 fn normalize_item_started(
     fence: &SessionFence,
     state: &mut CodexNormalizerState,
@@ -2268,6 +2585,9 @@ fn normalize_item_started(
                 },
             ));
         }
+        "subAgentActivity" => {
+            normalize_codex_subagent_activity(fence, state, item, thread_id, emitted_at, out);
+        }
         "collabAgentToolCall" => {
             if let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item.clone()) {
                 for rid in &collab.receiver_thread_ids {
@@ -2417,6 +2737,11 @@ fn normalize_item_completed(
         }
         "agentMessage" => {
             if let Some(content) = item.get("text").and_then(Value::as_str) {
+                if state.streamed_agent_message_turns.len() < MAX_SETTLED_TURNS {
+                    state
+                        .streamed_agent_message_turns
+                        .insert((thread_id.unwrap_or_default().to_string(), turn_id.clone()));
+                }
                 let (text, truncated) = collect_assistant_text(std::iter::once(content));
                 out.push((
                     true,
@@ -2511,6 +2836,9 @@ fn normalize_item_completed(
                 },
             ));
         }
+        "subAgentActivity" => {
+            normalize_codex_subagent_activity(fence, state, item, thread_id, emitted_at, out);
+        }
         "collabAgentToolCall" => {
             if let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item.clone()) {
                 for (rid, astate) in &collab.agents_states {
@@ -2518,26 +2846,15 @@ fn normalize_item_completed(
                         astate.status.as_str(),
                         "completed" | "errored" | "shutdown" | "interrupted"
                     ) {
-                        // P1.6: Revoke closed child address from active lineage!
-                        state.prune_child_thread(rid);
-                        out.push((
-                            true,
-                            FencedDriverEvent {
-                                fence: fence.clone(),
-                                thread_scope: ThreadScope::Child {
-                                    child_id: rid.clone(),
-                                    native_thread_id: Some(rid.clone()),
-                                },
-                                origin: EventOrigin::LiveTurn,
-                                emitted_at,
-                                event: DriverEvent::Subagent {
-                                    event: SubagentEvent::Completed {
-                                        child_id: rid.clone(),
-                                        summary: astate.message.clone(),
-                                    },
-                                },
-                            },
-                        ));
+                        // P1.6: Revoke closed child address AND its entire descendant subtree!
+                        emit_pruned_subagent_completions(
+                            fence,
+                            state,
+                            rid,
+                            astate.message.clone(),
+                            emitted_at,
+                            out,
+                        );
                     }
                 }
             }

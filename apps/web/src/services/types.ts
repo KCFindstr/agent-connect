@@ -57,6 +57,7 @@ import type {
   OperationAdmissionAck,
   OperationAdmissionRequest,
   PinGeneratedArtifactRequest,
+  PinUploadedArtifactRequest,
   ProjectId,
   ProjectPod,
   DaemonEpoch,
@@ -273,6 +274,8 @@ export type ChatTone = "info" | "success" | "warning" | "danger";
 
 interface ChatEntryBase {
   id: string;
+  /** Monotonic daemon-assigned sequence number when loaded from or pushed by the daemon. */
+  seq?: number;
   createdAt: IsoTimestamp;
   updatedAt?: IsoTimestamp;
   /** The turn this entry belongs to, when the history carried it. */
@@ -531,6 +534,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   checkWorkspacePaths(projectId: ProjectId, relPaths: readonly string[], seatId?: SeatId): Promise<string[]>;
   /** Pins an in-memory generated artifact into the project's whiteboard blob store without touching Git. */
   pinGeneratedArtifact(request: PinGeneratedArtifactRequest): Promise<WhiteboardArtifact>;
+  /** Uploads and pins a user-selected file into the project's whiteboard blob store. */
+  pinUploadedArtifact(request: PinUploadedArtifactRequest): Promise<WhiteboardArtifact>;
   /** Registers an inline HTML snippet for sandboxed iframe rendering (or returns a local srcDoc fallback handle). */
   registerInlineHtmlPreview(request: RegisterInlineHtmlPreviewRequest): Promise<InlineHtmlPreviewHandle>;
   /** Records explicit user opt-in to load external HTTPS assets inside a pinned artifact preview on desktop. */

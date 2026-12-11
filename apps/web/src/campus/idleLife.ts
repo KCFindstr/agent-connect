@@ -30,10 +30,14 @@ import { placementCells } from "./furnitureGeometry";
 import type { FurnitureManifest, GridPoint } from "./types";
 
 export const IDLE_STROLL_SPEED_MULTIPLIER = 0.65;
-export const IDLE_MIN_WAIT_S = 10;
-export const IDLE_MAX_WAIT_S = 18;
-export const IDLE_MIN_PAUSE_S = 6;
-export const IDLE_MAX_PAUSE_S = 11;
+export const IDLE_MIN_WAIT_S = 45;
+export const IDLE_MAX_WAIT_S = 75;
+export const IDLE_MIN_PAUSE_S = 10;
+export const IDLE_MAX_PAUSE_S = 18;
+/** Per-seat cooldown (s) after a congestion hold so blocked seats don't run 2 BFS passes every 60Hz frame. */
+export const IDLE_REPLAN_COOLDOWN_S = 0.35;
+/** Preferred radius (tiles from home anchor) for idle stroll destinations before falling back campus-wide. */
+export const IDLE_STROLL_NEARBY_RADIUS_TILES = 20;
 /** How long a character stays at a place she walked to on an errand. */
 export const ERRAND_PAUSE_S = 20;
 /** Brief visible pause at an intermediate errand stop when another errand is queued right behind it. */
@@ -153,6 +157,8 @@ interface SeatStrollState {
   visitsThisTrip: number;
   /** Remaining tile path (starts with current/anchor tile and ends at destination tile). */
   path: GridCoord[];
+  /** Remaining cooldown (s) before re-running BFS after a transient congestion hold. */
+  replanCooldownS?: number;
   /** This trip is an errand the agent asked for. */
   errand?: boolean;
   /** True once the seat has reached the current errand destination tile. */
@@ -230,6 +236,7 @@ export function computeIdleReachabilityMap(
   walkable: ReadonlySet<string>,
   blocked: ReadonlySet<string>,
   allowStartBlocked = true,
+  maxRadiusTiles?: number,
 ): IdleReachabilityMap {
   const startKey = cellKey(start.gx, start.gz);
   const parent = new Map<string, string | null>();
@@ -253,6 +260,9 @@ export function computeIdleReachabilityMap(
     for (const [dx, dz] of ADJACENT_OFFSETS) {
       const nx = current.gx + dx;
       const nz = current.gz + dz;
+      if (maxRadiusTiles !== undefined && Math.max(Math.abs(nx - start.gx), Math.abs(nz - start.gz)) > maxRadiusTiles) {
+        continue;
+      }
       const nextKey = cellKey(nx, nz);
       if (parent.has(nextKey)) continue;
       if (!walkable.has(nextKey) || blocked.has(nextKey)) continue;
@@ -735,6 +745,7 @@ export class IdleLifePlanner {
     existing.phase = "at_home";
     existing.spot = null;
     existing.path = [];
+    existing.replanCooldownS = 0;
     existing.visitsThisTrip = 0;
     existing.step += 1;
     existing.timerS = nextIdleWaitS(seatId, existing.step);
@@ -917,6 +928,9 @@ export class IdleLifePlanner {
           path: [],
         };
         this.states.set(seat.seatId, state);
+      }
+      if (state.replanCooldownS && state.replanCooldownS > 0) {
+        state.replanCooldownS = Math.max(0, state.replanCooldownS - dt);
       }
 
       const currentTile = tileOfPoint(seat.pos);
@@ -1280,6 +1294,8 @@ export class IdleLifePlanner {
           currentTile,
           world,
           seatBlocked,
+          undefined,
+          homeTile,
         );
         state.step += 1;
         if (!picked) {
@@ -1293,6 +1309,7 @@ export class IdleLifePlanner {
         state.phase = "visiting";
         state.spot = picked.spot;
         state.path = picked.path;
+        state.replanCooldownS = 0;
         state.lastObjectId = picked.spot.objectId;
         state.visitsThisTrip = 1;
         state.timerS = nextIdlePauseS(seat.seatId, state.step);
@@ -1322,7 +1339,20 @@ export class IdleLifePlanner {
         let activePath = spotStillValid
           ? trimAndValidatePath(state.path, seat.pos, spot.tile, world.walkable, seatBlocked, hardBlocked, false)
           : null;
-        if (spotStillValid && !activePath) {
+        if (spot && spotStillValid && !activePath) {
+          if ((state.replanCooldownS ?? 0) > 0) {
+            claimedTransitBySeat.set(seat.seatId, currentKey);
+            directives.set(seat.seatId, {
+              kind: "stroll",
+              point: spot.point,
+              waypoints: [{ ...seat.pos }],
+              faceDir: spot.faceDir,
+              objectId: spot.objectId,
+              tileKey,
+              speedMultiplier,
+            });
+            continue;
+          }
           activePath = findIdleGridPath(currentTile, spot.tile, world.walkable, seatBlocked, {
             allowStartBlocked: true,
             allowGoalBlocked: false,
@@ -1331,7 +1361,7 @@ export class IdleLifePlanner {
         }
 
         // If the spot is still statically reachable, only blocked transiently by another seat's transit
-        // claim this tick (e.g. a narrow plus-corridor bottleneck), HOLD in current cell for this tick!
+        // claim this tick (e.g. a narrow plus-corridor bottleneck), HOLD in current cell for a brief cooldown!
         if (spot && spotStillValid && !activePath) {
           const staticBlocked = new Set<string>(world.blocked);
           const staticHardBlocked = new Set<string>();
@@ -1353,6 +1383,7 @@ export class IdleLifePlanner {
             hardBlocked: staticHardBlocked,
           });
           if (staticPath) {
+            state.replanCooldownS = IDLE_REPLAN_COOLDOWN_S;
             claimedTransitBySeat.set(seat.seatId, currentKey);
             directives.set(seat.seatId, {
               kind: "stroll",
@@ -1371,6 +1402,7 @@ export class IdleLifePlanner {
           reservedSpotBySeat.delete(seat.seatId);
           state.phase = "returning";
           state.spot = null;
+          state.replanCooldownS = 0;
           state.visitsThisTrip = 0;
           state.step += 1;
           const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
@@ -1387,6 +1419,7 @@ export class IdleLifePlanner {
           continue;
         }
 
+        state.replanCooldownS = 0;
         state.path = activePath;
         claimNextCellForPath(seat.seatId, activePath, currentKey);
         const dist = Math.hypot(seat.pos.gx - spot.point.gx, seat.pos.gz - spot.point.gz);
@@ -1410,47 +1443,24 @@ export class IdleLifePlanner {
           continue;
         }
 
-        // Cozy pause finished: optionally visit one more BFS-reachable decor item, otherwise stroll home.
+        // Cozy pause finished: calm single-stop stroll returns home directly.
         reservedSpotBySeat.delete(seat.seatId);
-        const visitAnother = state.visitsThisTrip < 2 && hashSeatStep(seat.seatId, state.step + 31) % 2 === 1;
-        const nextPick = visitAnother
-          ? this.pickReachableSpot(seat.seatId, state.step, state.lastObjectId, currentTile, world, seatBlocked)
-          : null;
         state.step += 1;
-        if (nextPick) {
-          const nextKey = cellKey(nextPick.spot.tile.gx, nextPick.spot.tile.gz);
-          reservedSpotBySeat.set(seat.seatId, nextKey);
-          claimNextCellForPath(seat.seatId, nextPick.path, currentKey);
-          state.spot = nextPick.spot;
-          state.path = nextPick.path;
-          state.lastObjectId = nextPick.spot.objectId;
-          state.visitsThisTrip += 1;
-          state.timerS = nextIdlePauseS(seat.seatId, state.step);
-          directives.set(seat.seatId, {
-            kind: "stroll",
-            point: nextPick.spot.point,
-            waypoints: idlePathToWaypoints(nextPick.path, nextPick.spot.point),
-            faceDir: nextPick.spot.faceDir,
-            objectId: nextPick.spot.objectId,
-            tileKey: nextKey,
-            speedMultiplier,
-          });
-        } else {
-          state.phase = "returning";
-          state.spot = null;
-          state.visitsThisTrip = 0;
-          const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
-          if (resolved.snap) {
-            state.phase = "at_home";
-            state.path = [];
-          }
-          directives.set(seat.seatId, {
-            kind: "return_home",
-            waypoints: resolved.waypoints,
-            snap: resolved.snap,
-            speedMultiplier,
-          });
+        state.phase = "returning";
+        state.spot = null;
+        state.replanCooldownS = 0;
+        state.visitsThisTrip = 0;
+        const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
+        if (resolved.snap) {
+          state.phase = "at_home";
+          state.path = [];
         }
+        directives.set(seat.seatId, {
+          kind: "return_home",
+          waypoints: resolved.waypoints,
+          snap: resolved.snap,
+          speedMultiplier,
+        });
         continue;
       }
 
@@ -1506,17 +1516,49 @@ export class IdleLifePlanner {
     seatBlocked: ReadonlySet<string>,
     /** Errand destinations: pick among these spots (errand spots included) instead of the stroll list. */
     errandFilter?: (spot: IdleDecorSpot) => boolean,
+    /** Home anchor for proximity-capped idle strolls (ignored for errands). */
+    homeTile?: GridCoord,
   ): { spot: IdleDecorSpot; path: GridCoord[] } | null {
     const startKey = cellKey(startTile.gx, startTile.gz);
-    const reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true);
-    const reachableSpots: IdleDecorSpot[] = [];
     const candidates = errandFilter ? [...world.spots, ...(world.errandSpots ?? [])].filter(errandFilter) : world.spots;
+    if (candidates.length === 0) return null;
 
-    for (const spot of candidates) {
-      const key = cellKey(spot.tile.gx, spot.tile.gz);
-      if (key === startKey) continue;
-      if (!reach.parent.has(key)) continue;
-      reachableSpots.push(spot);
+    let reach: IdleReachabilityMap | null = null;
+    const reachableSpots: IdleDecorSpot[] = [];
+
+    if (!errandFilter) {
+      const anchor = homeTile ?? startTile;
+      const nearbyCandidates = candidates.filter(
+        (spot) => Math.hypot(spot.tile.gx - anchor.gx, spot.tile.gz - anchor.gz) <= IDLE_STROLL_NEARBY_RADIUS_TILES,
+      );
+      if (nearbyCandidates.length > 0) {
+        const localReach = computeIdleReachabilityMap(
+          startTile,
+          world.walkable,
+          seatBlocked,
+          true,
+          IDLE_STROLL_NEARBY_RADIUS_TILES + 8,
+        );
+        for (const spot of nearbyCandidates) {
+          const key = cellKey(spot.tile.gx, spot.tile.gz);
+          if (key === startKey) continue;
+          if (!localReach.parent.has(key)) continue;
+          reachableSpots.push(spot);
+        }
+        if (reachableSpots.length > 0) {
+          reach = localReach;
+        }
+      }
+    }
+
+    if (reach === null) {
+      reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true);
+      for (const spot of candidates) {
+        const key = cellKey(spot.tile.gx, spot.tile.gz);
+        if (key === startKey) continue;
+        if (!reach.parent.has(key)) continue;
+        reachableSpots.push(spot);
+      }
     }
     if (reachableSpots.length === 0) return null;
 

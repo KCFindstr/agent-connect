@@ -515,7 +515,7 @@ CREATE TABLE agent_inbox (
     from_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     sender_name TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
-    text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4000),
+    text TEXT NOT NULL CHECK (length(text) >= 1),
     post_id TEXT NOT NULL,
     root_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE CASCADE,
     depth INTEGER NOT NULL CHECK (depth > 0),

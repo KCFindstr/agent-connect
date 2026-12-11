@@ -619,6 +619,10 @@ export interface TauriIpcContract {
     args: { projectId: ProjectId; title: string; content: string; filename: string; mimeType?: string };
     result: WhiteboardArtifact;
   };
+  pin_uploaded_artifact: {
+    args: { projectId: ProjectId; fileName: string; mimeType?: string; bytesBase64: string; title?: string };
+    result: WhiteboardArtifact;
+  };
   register_inline_html_preview: {
     args: { projectId: ProjectId; seatId?: SeatId; html: string; allowExternal?: boolean };
     result: InlineHtmlPreviewHandle;
@@ -1015,6 +1019,10 @@ export interface CompanionHttpContract {
   "GET /api/v1/projects/:projectId/artifacts/:artifactId": { response: { mime: string; bytes: Uint8Array } };
   "POST /api/v1/projects/:projectId/artifacts/pin": {
     request: { seatId?: SeatId; title: string; content: string; filename: string; mimeType?: string };
+    response: WhiteboardArtifact;
+  };
+  "POST /api/v1/projects/:projectId/artifacts/upload": {
+    request: { fileName: string; mimeType?: string; bytesBase64: string; title?: string };
     response: WhiteboardArtifact;
   };
   "POST /api/v1/projects/:projectId/artifacts/:artifactId/allow-external": { response: void };

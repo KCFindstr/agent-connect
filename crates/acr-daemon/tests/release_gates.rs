@@ -5086,6 +5086,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                 "mcp_servers".into(),
                 json!({"acr_world": {}}),
             )])),
+            exclude_turns: None,
         };
         let resume_json = serde_json::to_value(&resume_wire).unwrap();
         assert_eq!(

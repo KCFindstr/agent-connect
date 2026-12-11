@@ -18,7 +18,12 @@ import { buildOccupancy, seatPlacementFor } from "./furnitureGeometry";
 import {
   ERRAND_PAUSE_S,
   ERRAND_REQUEST_TTL_S,
+  IDLE_MAX_PAUSE_S,
   IDLE_MAX_WAIT_S,
+  IDLE_MIN_PAUSE_S,
+  IDLE_MIN_WAIT_S,
+  IDLE_REPLAN_COOLDOWN_S,
+  IDLE_STROLL_NEARBY_RADIUS_TILES,
   IDLE_STROLL_SPEED_MULTIPLIER,
   IdleLifePlanner,
   collectIdleDecorSpots,
@@ -1411,6 +1416,101 @@ export function runIdleLifeTests(): { passed: number } {
     const tileDistToCafe = Math.abs(Math.floor(pos.gx) - 7) + Math.abs(Math.floor(pos.gz) - 7);
     assert(tileDistToCafe === 1, `GPT Plain must stand directly beside obj-cafe-1 (7,7), ended at (${pos.gx.toFixed(2)}, ${pos.gz.toFixed(2)})`);
     assert(!foreignRugCells.has(cellKey(Math.floor(pos.gx), Math.floor(pos.gz))), "GPT Plain never steps onto QA Studio's carpet");
+    passed += 1;
+  }
+
+  // 15. Calm ~1 min cadence, single-stop strolls (no 2-stop chaining), 20-tile proximity cap + fallback, and congestion cooldown.
+  {
+    assert(IDLE_MIN_WAIT_S === 45 && IDLE_MAX_WAIT_S === 75, "idle wait window must be 45-75s");
+    assert(IDLE_MIN_PAUSE_S === 10 && IDLE_MAX_PAUSE_S === 18, "idle pause window must be 10-18s");
+    assert(IDLE_STROLL_NEARBY_RADIUS_TILES === 20, "idle proximity radius must be 20 tiles");
+    assert(IDLE_REPLAN_COOLDOWN_S >= 0.3, "congestion replan cooldown must be set");
+
+    // (a) Single-stop strolls: even with multiple decor items, every seat returns home directly after 1 stop.
+    const multiDecorWorld = makeWorld([
+      { id: "plant-a", kind: "decor", assetId: "prop_plant", gx: 3, gz: 2, rot: 0, projectId: null, metadata: {} },
+      { id: "plant-b", kind: "decor", assetId: "prop_plant", gx: 6, gz: 2, rot: 0, projectId: null, metadata: {} },
+      { id: "plant-c", kind: "decor", assetId: "prop_plant", gx: 5, gz: 5, rot: 0, projectId: null, metadata: {} },
+    ]);
+    for (let s = 0; s < 6; s += 1) {
+      const seatId = `seat-single-${s}`;
+      const p = new IdleLifePlanner();
+      const seat = baseSeat({ seatId, pos: { gx: 1.5, gz: 1.5 }, homePoint: { gx: 1.5, gz: 1.5 } });
+      let firstObj: string | null = null;
+      let targetPt: GridPoint | null = null;
+      for (let t = 0; t <= IDLE_MAX_WAIT_S + 2; t += 1) {
+        const d = p.update(1, [seat], multiDecorWorld, { reduceMotion: false }).get(seatId);
+        if (d?.kind === "stroll") {
+          firstObj = d.objectId;
+          targetPt = d.point;
+          break;
+        }
+      }
+      assert(firstObj !== null && targetPt !== null, `${seatId} must start a stroll`);
+      // Arrive at first decor and wait out the full max pause -> must transition to return_home, NEVER a second stroll!
+      const atSpot = baseSeat({ seatId, pos: targetPt, homePoint: { gx: 1.5, gz: 1.5 } });
+      let returnedHome = false;
+      for (let t = 0; t <= IDLE_MAX_PAUSE_S + 2; t += 1) {
+        const d = p.update(1, [atSpot], multiDecorWorld, { reduceMotion: false }).get(seatId);
+        if (d?.kind === "stroll") {
+          assert(d.objectId === firstObj, `${seatId} must NOT chain to a second decor item (chained ${firstObj} -> ${d.objectId})`);
+        } else if (d?.kind === "return_home") {
+          returnedHome = true;
+          break;
+        }
+      }
+      assert(returnedHome, `${seatId} must return home directly after 1 stop`);
+    }
+
+    // (b) Proximity cap: prefer decor within 20 tiles of home; fall back to far decor only when none nearby.
+    const hugeWalkable = new Set<string>();
+    for (let gx = 0; gx < 45; gx += 1) {
+      for (let gz = 0; gz < 10; gz += 1) {
+        hugeWalkable.add(cellKey(gx, gz));
+      }
+    }
+    const nearAndFarWorld: IdleWorldContext = {
+      walkable: hugeWalkable,
+      blocked: new Set<string>([cellKey(10, 5), cellKey(40, 5)]),
+      spots: [
+        { objectId: "near-plant", assetId: "prop_plant", tile: { gx: 9, gz: 5 }, point: { gx: 9.5, gz: 5.5 }, faceDir: { gx: 1, gz: 0 } },
+        { objectId: "far-plant-1", assetId: "prop_plant", tile: { gx: 39, gz: 5 }, point: { gx: 39.5, gz: 5.5 }, faceDir: { gx: 1, gz: 0 } },
+        { objectId: "far-plant-2", assetId: "prop_plant", tile: { gx: 41, gz: 5 }, point: { gx: 41.5, gz: 5.5 }, faceDir: { gx: -1, gz: 0 } },
+      ],
+    };
+    for (let s = 0; s < 8; s += 1) {
+      const seatId = `seat-prox-${s}`;
+      const p = new IdleLifePlanner();
+      const seat = baseSeat({ seatId, pos: { gx: 2.5, gz: 5.5 }, homePoint: { gx: 2.5, gz: 5.5 } });
+      let pickedId: string | null = null;
+      for (let t = 0; t <= IDLE_MAX_WAIT_S + 2; t += 1) {
+        const d = p.update(1, [seat], nearAndFarWorld, { reduceMotion: false }).get(seatId);
+        if (d?.kind === "stroll") {
+          pickedId = d.objectId;
+          break;
+        }
+      }
+      assert(pickedId === "near-plant", `${seatId} must pick nearby decor within 20 tiles (got ${pickedId})`);
+    }
+    const farOnlyWorld: IdleWorldContext = {
+      walkable: hugeWalkable,
+      blocked: new Set<string>([cellKey(40, 5)]),
+      spots: [
+        { objectId: "far-only", assetId: "prop_plant", tile: { gx: 39, gz: 5 }, point: { gx: 39.5, gz: 5.5 }, faceDir: { gx: 1, gz: 0 } },
+      ],
+    };
+    const farPlanner = new IdleLifePlanner();
+    const farSeat = baseSeat({ seatId: "seat-far-fallback", pos: { gx: 2.5, gz: 5.5 }, homePoint: { gx: 2.5, gz: 5.5 } });
+    let farPicked: string | null = null;
+    for (let t = 0; t <= IDLE_MAX_WAIT_S + 2; t += 1) {
+      const d = farPlanner.update(1, [farSeat], farOnlyWorld, { reduceMotion: false }).get("seat-far-fallback");
+      if (d?.kind === "stroll") {
+        farPicked = d.objectId;
+        break;
+      }
+    }
+    assert(farPicked === "far-only", "must fall back to far reachable decor when none exist within 20 tiles");
+
     passed += 1;
   }
 

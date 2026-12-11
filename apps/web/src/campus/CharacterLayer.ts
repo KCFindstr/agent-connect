@@ -263,6 +263,7 @@ export class CharacterLayer {
   private sceneIndex: SceneIndex | null = null;
   private idleWorld: IdleWorldContext = { walkable: new Set(), blocked: new Set(), spots: [] };
   private idlePausedForBuild = false;
+  private matricesDirty = true;
 
   constructor(private readonly deps: CharacterLayerDeps) {
     this.root.name = "campus:characters";
@@ -532,6 +533,7 @@ export class CharacterLayer {
     entity.rig.resetTransientMotion();
     this.anyMoved = true;
     this.pendingMoved = true;
+    this.matricesDirty = true;
   }
 
   /** Live rig handle for a lead seat (tests / diagnostics). */
@@ -634,6 +636,7 @@ export class CharacterLayer {
     if (!entity) return;
     entity.dragPoint = { ...point };
     entity.rig.nudgeDrag(pointerVx);
+    this.matricesDirty = true;
   }
 
   /** Grab-point height above the feet of the held character (scene units), for pointer alignment. */
@@ -676,6 +679,7 @@ export class CharacterLayer {
       else this.clearPendingHome(entity.seatId);
       this.anyMoved = true;
       this.pendingMoved = true;
+      this.matricesDirty = true;
       return entity.seatId;
     }
     // No new home (invalid or cancelled drop): back to where they stood when picked up, and they stay
@@ -694,6 +698,7 @@ export class CharacterLayer {
     else entity.target = { ...point };
     this.anyMoved = true;
     this.pendingMoved = true;
+    this.matricesDirty = true;
     return entity.seatId;
   }
 
@@ -751,11 +756,14 @@ export class CharacterLayer {
     excludeKey?: string,
     minAlpha = 0.1,
   ): { hit: CampusHitResult; distance: number; entityKey: string } | null {
-    this.root.updateMatrixWorld(true);
+    if (this.matricesDirty) {
+      this.root.updateMatrixWorld(true);
+      this.matricesDirty = false;
+    }
     const meshes: Object3D[] = [];
     const owners = new Map<Object3D, { entity: CharacterEntity; file: string }>();
     for (const entity of this.entities.values()) {
-      if (entity.dragging || entity.kind === "dock_ghost" || entity.key === excludeKey) continue;
+      if (entity.dragging || entity.kind === "dock_ghost" || entity.key === excludeKey || !entity.rig.root.visible) continue;
       for (const part of entity.rig.pickableParts()) {
         meshes.push(part.mesh);
         owners.set(part.mesh, { entity, file: part.file });
@@ -811,6 +819,7 @@ export class CharacterLayer {
       if (entity.kind === "subagent") this.updateMiniTarget(entity, ctx.reduceMotion);
       this.updateEntity(entity, ctx);
     }
+    this.matricesDirty = true;
     this.drawFloorFx(ctx);
   }
 
@@ -891,6 +900,7 @@ export class CharacterLayer {
       lightSample: createNeutralLightSample(),
     };
     this.entities.set(key, entity);
+    this.matricesDirty = true;
     return entity;
   }
 
@@ -1020,6 +1030,7 @@ export class CharacterLayer {
     entity.rig.resetTransientMotion();
     this.anyMoved = true;
     this.pendingMoved = true;
+    this.matricesDirty = true;
   }
 
   private snapEntityToHome(entity: CharacterEntity, home: SeatHome): void {
@@ -1037,6 +1048,7 @@ export class CharacterLayer {
     entity.rig.resetTransientMotion();
     this.anyMoved = true;
     this.pendingMoved = true;
+    this.matricesDirty = true;
   }
 
   private tickIdleLife(dt: number, reduceMotion: boolean, wanderingEnabled: boolean): void {
@@ -1287,9 +1299,10 @@ export class CharacterLayer {
       entity.mood === "idle_sleeping" &&
       (moving || this.idlePlanner.isOnErrand(entity.seatId));
     const effectiveMood: DerivedAnimationState = awakeForErrand ? "ready_hot" : entity.mood;
-    const frozenOffscreen = entity.offscreen && effectiveMood === "idle_sleeping" && !moving && grounded;
-    if (ctx.sampleLight) rig.applyLighting(ctx.sampleLight(entity.feet, entity.lightSample));
-    if (!frozenOffscreen) {
+    // Skip heavy rig animation & light sampling for off-screen grounded characters (locomotion above still advances on time).
+    const skipOffscreenVisuals = entity.offscreen && grounded;
+    if (!skipOffscreenVisuals) {
+      if (ctx.sampleLight) rig.applyLighting(ctx.sampleLight(entity.feet, entity.lightSample));
       const errandWorkStyle =
         arrived && !atStation && entity.kind === "lead"
           ? errandWorkStyleForAsset(entity.idleVisitAssetId)
@@ -1320,9 +1333,9 @@ export class CharacterLayer {
         freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: rigMood }),
         visit,
       });
+      rig.setDepthOrder(rx + rz);
+      this.placeShadow(entity, groundX, groundZ, height + rig.lift / this.elevPpu);
     }
-    rig.setDepthOrder(rx + rz);
-    this.placeShadow(entity, groundX, groundZ, height + rig.lift / this.elevPpu);
   }
 
   /** Contact shadow on the floor under `(x, z)`, shrinking and fading with height above it. */

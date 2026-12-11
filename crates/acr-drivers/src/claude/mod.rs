@@ -280,7 +280,7 @@ impl ClaudeCodeDriver {
                 return Ok((init, Value::Null));
             }
             let usage = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(12),
                 send_claude_control(
                     &writer,
                     &pending,
@@ -3310,80 +3310,14 @@ fn expected_claude_version(verified_cli_version: &str) -> Option<String> {
         })
 }
 
-fn clean_command_text(text: &str) -> Option<String> {
-    let cleaned: String = acr_core::redaction::redact_sensitive_text(
-        &acr_core::redaction::strip_bidi_overrides(text.trim()),
-    )
-    .chars()
-    .take(300)
-    .collect();
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
 fn claude_initial_commands(
     response: &Value,
     trust: TrustProfile,
 ) -> Vec<acr_core::commands::CommandEntry> {
-    use acr_core::command_registry::{native_plan_command, skill_command};
-    use acr_core::commands::CommandArgSchema;
-    let mut entries = vec![native_plan_command(false)];
-    let mut seen = std::collections::HashSet::new();
-    for row in response["commands"]
+    let _ = trust;
+    let rows = response["commands"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .take(500)
-    {
-        let Some(name) = row["name"].as_str().or_else(|| row.as_str()) else {
-            continue;
-        };
-        if name == "plan"
-            || name == "clear"
-            || name.starts_with("__")
-            || row["userInvocable"].as_bool() == Some(false)
-            || row["user-invocable"].as_bool() == Some(false)
-        {
-            continue;
-        }
-        let source = row["source"].as_str().or_else(|| row["type"].as_str());
-        let is_builtin = row["builtin"].as_bool() == Some(true)
-            || matches!(source, Some("builtin" | "built-in"));
-        let native = is_builtin || matches!(name, "compact" | "model" | "stop" | "usage");
-        let description = row["menuDescription"]
-            .as_str()
-            .or_else(|| row["description"].as_str());
-        let arg_hint = row["argumentHint"]
-            .as_str()
-            .or_else(|| row["argHint"].as_str());
-        let entry = if native {
-            self::wire::build_claude_command_catalog(&[name.to_owned()], &[], &[])
-                .pop()
-                .map(|mut entry| {
-                    entry.description = description
-                        .and_then(clean_command_text)
-                        .or(entry.description);
-                    if let Some(hint) = arg_hint.and_then(clean_command_text) {
-                        entry.arg_hint = Some(hint.clone());
-                        entry.arg_schema = CommandArgSchema::Freeform { hint };
-                    }
-                    entry
-                })
-        } else {
-            let _ = trust;
-            skill_command(
-                name,
-                description,
-                arg_hint,
-                name.contains(':') || source == Some("plugin"),
-                false,
-            )
-        };
-        if let Some(mut entry) = entry.filter(|entry| seen.insert(entry.command_id.clone())) {
-            if !native {
-                entry.has_shell_pre_exec = row["hasShellPreExec"].as_bool().unwrap_or(true);
-            }
-            entries.push(entry);
-        }
-    }
-    entries
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    self::wire::parse_claude_command_rows(rows)
 }

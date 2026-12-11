@@ -17,15 +17,24 @@ export function runDiffHunkModelTests(): { passed: number } {
   if (JSON.stringify(numbering) !== JSON.stringify(expected) || lines[7]?.text !== "+++added" || lines[7].index !== 7) {
     throw new Error("diffHunkModel: expected exact counters, source text and indices across hunks");
   }
-  const summaryStats = diffStats("1 files changed, 1 lines added, 0 lines removed");
-  const multiSummaryStats = diffStats("3 files changed, 12 lines added, 4 lines removed");
+  const summaryStats = diffStats("1 file changed, 1 line added, 0 lines removed");
+  const pluralSummaryStats = diffStats("5 files changed, 277 lines added, 37 lines removed");
+  const linesOnlySummaryStats = diffStats("12 lines added, 4 lines removed");
   const patchStats = diffStats("--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n Line\n+Added");
+  const multiPatchStats = diffStats([
+    "diff --git a/a.ts b/a.ts", "--- a/a.ts", "+++ b/a.ts", "@@ -1 +1 @@", "-old", "+new",
+    "diff --git a/b.ts b/b.ts", "--- a/b.ts", "+++ b/b.ts", "@@ -1 +1,2 @@", " keep", "+extra",
+  ].join("\n"));
+  const bareHunkStats = diffStats("@@ -1 +1 @@\n-old\n+new");
   if (
-    summaryStats.added !== 1 || summaryStats.removed !== 0 ||
-    multiSummaryStats.added !== 12 || multiSummaryStats.removed !== 4 ||
-    patchStats.added !== 1 || patchStats.removed !== 0
+    summaryStats.added !== 1 || summaryStats.removed !== 0 || summaryStats.files !== 1 || !summaryStats.isSummaryOnly ||
+    pluralSummaryStats.added !== 277 || pluralSummaryStats.removed !== 37 || pluralSummaryStats.files !== 5 || !pluralSummaryStats.isSummaryOnly ||
+    linesOnlySummaryStats.added !== 12 || linesOnlySummaryStats.removed !== 4 || linesOnlySummaryStats.files !== null || !linesOnlySummaryStats.isSummaryOnly ||
+    patchStats.added !== 1 || patchStats.removed !== 0 || patchStats.files !== 1 || patchStats.isSummaryOnly ||
+    multiPatchStats.added !== 2 || multiPatchStats.removed !== 1 || multiPatchStats.files !== 2 || multiPatchStats.isSummaryOnly ||
+    bareHunkStats.added !== 1 || bareHunkStats.removed !== 1 || bareHunkStats.files !== null || bareHunkStats.isSummaryOnly
   ) {
-    throw new Error("diffHunkModel: diffStats must parse both daemon prose summaries and unified diffs");
+    throw new Error("diffHunkModel: diffStats must parse daemon prose summaries and unified diffs with file counts");
   }
   return { passed: 2 };
 }

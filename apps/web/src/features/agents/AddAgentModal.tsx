@@ -12,7 +12,7 @@ import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { newClientRequestId } from "../../services";
 import { healthFor, useGuildStore, useHarnessHealth } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildSelect, GuildTextField, PodShapeGlyph, cx, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildSelect, GuildTextField, PodShapeGlyph, cx } from "../../ui";
 import { rankMatches } from "../shared/fuzzy";
 import { SearchPickerModal } from "../shared/SearchPicker";
 import { SMART_MODE, approvalEffectText, smartApprovalOf, smartBlockText } from "../shared/approvalModes";
@@ -261,7 +261,6 @@ export function AddAgentModal({ open, onClose, pod, projects, onProjectChange }:
     const seat = await createSeat(draft, requestId.current.id);
     setBusy(null);
     if (!seat) return;
-    pushToast({ tone: "success", title: t("agents.add.done", { name: seat.displayName, pod: pod.name }) });
     onClose();
   };
 
@@ -271,7 +270,6 @@ export function AddAgentModal({ open, onClose, pod, projects, onProjectChange }:
     const back = await restoreSeat({ seatId: seat.seatId, ...(form?.stationId ? { seatObjectId: form.stationId } : {}) });
     setRestoring(null);
     if (!back) return;
-    pushToast({ tone: "success", title: t("agents.restore.done", { name: back.displayName, pod: pod.name }) });
     onClose();
   };
 
@@ -283,7 +281,6 @@ export function AddAgentModal({ open, onClose, pod, projects, onProjectChange }:
       await load();
       change({ presetId: saved.id });
       setPresetName(saved.name);
-      pushToast({ tone: "success", title: t("agents.preset.saved", { name: saved.name }) });
     }
     setBusy(null);
   };
@@ -295,7 +292,6 @@ export function AddAgentModal({ open, onClose, pod, projects, onProjectChange }:
     if (saved) {
       await load();
       setPresetName(saved.name);
-      pushToast({ tone: "success", title: t("agents.preset.saved", { name: saved.name }) });
     }
     setBusy(null);
   };

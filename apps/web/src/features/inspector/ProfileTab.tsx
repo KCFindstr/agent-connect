@@ -66,7 +66,6 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
     setSavingName(false);
     if (!updated) return;
     setRenaming(false);
-    pushToast({ tone: "success", title: t("agents.edit.saved", { name: updated.displayName }) });
   };
 
   return (

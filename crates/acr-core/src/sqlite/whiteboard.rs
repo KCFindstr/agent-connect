@@ -978,15 +978,17 @@ impl SqliteStore {
         rows.into_iter().map(row_to_task).collect()
     }
 
-    /// Marks the given tasks as seen at their current version by `seat_id` (only when `seat_id` is
-    /// the current assignee and `assignee_seen_version < version`). Returns number of rows updated.
+    /// Marks the given `(task_id, seen_version)` pairs as seen by `seat_id` up to
+    /// `MIN(version, seen_version)` (only when `seat_id` is the current assignee and
+    /// `assignee_seen_version < MIN(version, seen_version)`). Bounding by `seen_version` prevents
+    /// concurrent edits (`v1 -> v2`) from being falsely marked read. Returns rows updated.
     pub async fn mark_whiteboard_tasks_seen_by_assignee(
         &self,
         project_id: &ProjectId,
         seat_id: &SeatId,
-        task_ids: &[TaskId],
+        task_versions: &[(TaskId, i64)],
     ) -> CoreResult<u64> {
-        if task_ids.is_empty() {
+        if task_versions.is_empty() {
             return Ok(0);
         }
         let mut tx = self
@@ -995,16 +997,18 @@ impl SqliteStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let mut updated = 0u64;
-        for task_id in task_ids {
+        for (task_id, seen_version) in task_versions {
             let res = sqlx::query(
                 "UPDATE whiteboard_tasks
-                 SET assignee_seen_version = version
+                 SET assignee_seen_version = MIN(version, ?)
                  WHERE project_id = ? AND task_id = ? AND claimed_by_seat_id = ?
-                   AND assignee_seen_version < version",
+                   AND assignee_seen_version < MIN(version, ?)",
             )
+            .bind(*seen_version)
             .bind(project_id)
             .bind(task_id)
             .bind(seat_id)
+            .bind(*seen_version)
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -1085,14 +1089,28 @@ impl SqliteStore {
             }
         }
 
+        let existing_status_raw: String = existing.get("status");
+        let existing_status: WhiteboardTaskStatus = parse_enum(&existing_status_raw)?;
         let next_owner = claim_seat_id
             .map(String::as_str)
             .or(existing_owner.as_deref());
+        let reopened_for_work = !is_seat_mcp
+            && next_owner.is_some()
+            && matches!(
+                (existing_status, effective_status),
+                (
+                    WhiteboardTaskStatus::Review
+                        | WhiteboardTaskStatus::Done
+                        | WhiteboardTaskStatus::Archived,
+                    WhiteboardTaskStatus::Todo | WhiteboardTaskStatus::InProgress
+                )
+            );
         let next_seen_version = match (principal, next_owner) {
             (Principal::SeatMcp { seat_id, .. }, Some(owner)) if seat_id == owner => {
                 existing_version + 1
             }
             (_, owner) if owner != existing_owner.as_deref() => 0,
+            _ if reopened_for_work => existing_seen,
             _ if existing_seen >= existing_version => existing_version + 1,
             _ => existing_seen,
         };
@@ -1209,9 +1227,19 @@ impl SqliteStore {
         let status = request.status.unwrap_or(existing.status);
         let assignee_changed = next_assignee != existing.claimed_by_seat_id;
         let content_changed = title != existing.title || description_md != existing.description_md;
+        let reopened_for_work = next_assignee.is_some()
+            && matches!(
+                (existing.status, status),
+                (
+                    WhiteboardTaskStatus::Review
+                        | WhiteboardTaskStatus::Done
+                        | WhiteboardTaskStatus::Archived,
+                    WhiteboardTaskStatus::Todo | WhiteboardTaskStatus::InProgress
+                )
+            );
         let next_seen_version = if assignee_changed {
             0
-        } else if content_changed {
+        } else if content_changed || reopened_for_work {
             existing.assignee_seen_version
         } else if existing.assignee_seen_version >= existing.version {
             existing.version + 1
@@ -1806,4 +1834,107 @@ async fn validate_task_assignee_tx(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod read_unread_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn seen_version_respects_concurrent_edit_and_human_reopen_marks_unread() {
+        let store = SqliteStore::open(Path::new("unused"), true).await.unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let project_id: ProjectId = "proj-starter-guild".into();
+        let seat_id: SeatId = "seat-claude-lead".into();
+
+        // 1. Create assigned task (v1, seen=0).
+        let t1 = store
+            .create_whiteboard_task_with_assignee_authorized(
+                &Principal::Desktop,
+                &project_id,
+                "Initial task",
+                "Spec v1",
+                Some(&seat_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t1.version, 1);
+        assert_eq!(t1.assignee_seen_version, 0);
+
+        // Concurrent human edit bumps task to v2 while agent only read snapshot at v1.
+        let t2 = store
+            .update_whiteboard_task_authorized(
+                &Principal::Desktop,
+                &UpdateWhiteboardTaskRequest {
+                    task_id: t1.task_id.clone(),
+                    expected_version: t1.version,
+                    title: None,
+                    description_md: Some("Spec v2 with new requirements".into()),
+                    status: None,
+                    claimed_by_seat_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(t2.version, 2);
+        assert_eq!(t2.assignee_seen_version, 0);
+
+        // Marking seen at v1 must only advance assignee_seen_version to 1 (leaving v2 unread!).
+        let updated = store
+            .mark_whiteboard_tasks_seen_by_assignee(&project_id, &seat_id, &[(t1.task_id.clone(), 1)])
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        let after_v1 = store
+            .list_whiteboard_tasks(&project_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.task_id == t1.task_id)
+            .unwrap();
+        assert_eq!(after_v1.version, 2);
+        assert_eq!(after_v1.assignee_seen_version, 1);
+
+        // Mark seen at v2, move to review, then human reopens review -> in_progress.
+        store
+            .mark_whiteboard_tasks_seen_by_assignee(&project_id, &seat_id, &[(t1.task_id.clone(), 2)])
+            .await
+            .unwrap();
+        let in_review = store
+            .update_whiteboard_task_authorized(
+                &Principal::Desktop,
+                &UpdateWhiteboardTaskRequest {
+                    task_id: t1.task_id.clone(),
+                    expected_version: 2,
+                    title: None,
+                    description_md: None,
+                    status: Some(WhiteboardTaskStatus::Review),
+                    claimed_by_seat_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_review.version, 3);
+        assert_eq!(in_review.assignee_seen_version, 3);
+
+        // Human requests changes (review -> in_progress): must leave assignee_seen_version behind!
+        let reopened = store
+            .update_whiteboard_task_authorized(
+                &Principal::Desktop,
+                &UpdateWhiteboardTaskRequest {
+                    task_id: t1.task_id.clone(),
+                    expected_version: 3,
+                    title: None,
+                    description_md: None,
+                    status: Some(WhiteboardTaskStatus::InProgress),
+                    claimed_by_seat_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened.version, 4);
+        assert_eq!(reopened.assignee_seen_version, 3);
+        assert!(reopened.assignee_seen_version < reopened.version);
+    }
 }

@@ -82,7 +82,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
 
   const save = (): void => {
     const clean = draft ? parseCustomPersona(draft) : null;
-    if (clean && store(clean)) pushToast({ tone: "success", title: t("persona.studio.saved") });
+    if (clean) store(clean);
   };
 
   const applyImport = (): void => {

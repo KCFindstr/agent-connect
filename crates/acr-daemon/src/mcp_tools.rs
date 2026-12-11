@@ -36,8 +36,10 @@ use tokio::sync::broadcast;
 use crate::activity::record_and_broadcast_activity;
 use crate::events::DaemonEvent;
 use crate::world_room::{
+    project_distance_from_anchor, seat_anchor_tile, tile_chebyshev_distance, tile_squared_distance,
     walk_target, walkable_objects, RoomAction, RoomDeed, RoomLimits, RoomLog, WalkRefusal, EMOTES,
-    EMOTIONS, ROOM_LOG_PAGE,
+    EMOTIONS, ROOM_LOG_PAGE, WORLD_LOOK_MAX_RADIUS_TILES, WORLD_LOOK_MIN_RADIUS_TILES,
+    WORLD_LOOK_OTHER_PROJECT_STATIONS_CAP, WORLD_LOOK_RADIUS_TILES,
 };
 
 /// How another project's agent is named while the Guild scopes agents to projects.
@@ -112,12 +114,13 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_look",
-            "Return a compact structured spatial summary of this agent's Project Pod, its stations, and the shared furniture it may walk to. scope campus adds the rest of the Guild (anonymized while the Guild scopes agents to projects).",
+            "Return a compact structured spatial summary of this agent's Project Pod, its stations, and nearby shared furniture it may walk to within `radius` tiles (default 18, clamped 4..=32). scope campus adds nearby neighboring pods (anonymized while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
                     "include_screenshot": { "type": "boolean" },
-                    "scope": { "type": "string", "enum": ["project", "campus"] }
+                    "scope": { "type": "string", "enum": ["project", "campus"] },
+                    "radius": { "type": "integer", "minimum": 4, "maximum": 32 }
                 }
             }),
         ),
@@ -179,7 +182,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_message_agent",
-            "Send a peer message. Use ask for a question, answer to reply, handoff to pass work, and notify when no reply is needed. Messages longer than 4000 characters are truncated. Peers of other projects are reachable only when the Guild does not scope agents to projects.",
+            "Send a peer message. Use ask for a question, answer to reply, handoff to pass work, and notify when no reply is needed. Messages longer than 16000 characters are truncated. Peers of other projects are reachable only when the Guild does not scope agents to projects.",
             json!({
                 "type": "object",
                 "properties": {
@@ -512,6 +515,16 @@ impl WorldToolHandler {
                     }
                 }
                 let campus = args.get("scope").and_then(Value::as_str) == Some("campus");
+                let radius = args
+                    .get("radius")
+                    .and_then(Value::as_i64)
+                    .map(|r| {
+                        r.clamp(
+                            i64::from(WORLD_LOOK_MIN_RADIUS_TILES),
+                            i64::from(WORLD_LOOK_MAX_RADIUS_TILES),
+                        ) as i32
+                    })
+                    .unwrap_or(WORLD_LOOK_RADIUS_TILES);
                 let scoped = settings.scope_agents_to_projects;
                 let seats: Vec<SeatInstance> = self
                     .store
@@ -521,6 +534,7 @@ impl WorldToolHandler {
                     .filter(|s| s.lifecycle_state == SeatLifecycleState::Active)
                     .collect();
                 let objects = self.store.list_objects().await?;
+                let anchor = seat_anchor_tile(&seat, &objects);
                 let peer_entry = |s: &SeatInstance| {
                     json!({
                         "seatId": s.seat_id,
@@ -539,22 +553,39 @@ impl WorldToolHandler {
                     .filter(|o| o.project_id.as_deref() == Some(project.id.as_str()))
                     .map(object_entry)
                     .collect();
-                // Shared furniture this seat may walk to (`world_move_to`): no project, and not on
-                // another project's carpet.
-                let shared: Vec<Value> = walkable_objects(&seat, &objects)
+                // Shared furniture this seat may walk to (`world_move_to`): no project, not on
+                // another project's carpet, filtered within `radius` tiles and sorted closest-first.
+                let all_shared: Vec<&TownObject> = walkable_objects(&seat, &objects)
                     .into_iter()
                     .filter(|o| o.project_id.is_none())
+                    .collect();
+                let total_shared = all_shared.len();
+                let mut nearby_shared: Vec<&TownObject> = all_shared
+                    .into_iter()
+                    .filter(|o| tile_chebyshev_distance(anchor, (o.gx, o.gz)) <= radius)
+                    .collect();
+                nearby_shared.sort_by(|a, b| {
+                    tile_squared_distance(anchor, (a.gx, a.gz))
+                        .cmp(&tile_squared_distance(anchor, (b.gx, b.gz)))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let shared: Vec<Value> = nearby_shared
+                    .into_iter()
                     .take(LOOK_LIST_CAP)
                     .map(object_entry)
                     .collect();
+                let omitted_shared = total_shared.saturating_sub(shared.len());
                 let mut out = json!({
                     "projectId": project.id,
                     "projectName": project.name,
                     "scope": if campus { "campus" } else { "project" },
                     "projectScoped": scoped,
+                    "origin": { "gx": anchor.0, "gz": anchor.1 },
+                    "radiusTiles": radius,
                     "peers": peers,
                     "stations": stations,
                     "sharedFurniture": shared,
+                    "omittedSharedFurniture": omitted_shared,
                     "screenshotStatus": screenshot_note
                 });
                 if campus {
@@ -567,14 +598,38 @@ impl WorldToolHandler {
                             .collect();
                         out["otherPods"] = Value::Array(anon);
                     } else {
-                        let pods: Vec<Value> = self
+                        let all_other_projects: Vec<_> = self
                             .store
                             .list_projects()
                             .await?
                             .into_iter()
                             .filter(|p| p.id != project.id && p.orphaned_at.is_none())
+                            .collect();
+                        let total_other_projects = all_other_projects.len();
+                        let mut nearby_projects: Vec<_> = all_other_projects
+                            .into_iter()
+                            .filter_map(|p| {
+                                let (cheb, sq) =
+                                    project_distance_from_anchor(anchor, &p.id, &objects)?;
+                                (cheb <= radius).then_some((sq, p))
+                            })
+                            .collect();
+                        nearby_projects.sort_by(|(sq_a, a), (sq_b, b)| {
+                            sq_a.cmp(sq_b).then_with(|| a.id.cmp(&b.id))
+                        });
+                        let pods: Vec<Value> = nearby_projects
+                            .into_iter()
                             .take(LOOK_LIST_CAP)
-                            .map(|p| {
+                            .map(|(_, p)| {
+                                let mut pod_stations: Vec<&TownObject> = objects
+                                    .iter()
+                                    .filter(|o| o.project_id.as_deref() == Some(p.id.as_str()))
+                                    .collect();
+                                pod_stations.sort_by(|a, b| {
+                                    tile_squared_distance(anchor, (a.gx, a.gz))
+                                        .cmp(&tile_squared_distance(anchor, (b.gx, b.gz)))
+                                        .then_with(|| a.id.cmp(&b.id))
+                                });
                                 json!({
                                     "projectId": p.id,
                                     "projectName": p.name,
@@ -583,16 +638,18 @@ impl WorldToolHandler {
                                         .filter(|s| s.project_id == p.id)
                                         .map(peer_entry)
                                         .collect::<Vec<_>>(),
-                                    "stations": objects
-                                        .iter()
-                                        .filter(|o| o.project_id.as_deref() == Some(p.id.as_str()))
-                                        .take(LOOK_LIST_CAP)
+                                    "stations": pod_stations
+                                        .into_iter()
+                                        .take(WORLD_LOOK_OTHER_PROJECT_STATIONS_CAP)
                                         .map(object_entry)
                                         .collect::<Vec<_>>(),
                                 })
                             })
                             .collect();
+                        let omitted_other_projects =
+                            total_other_projects.saturating_sub(pods.len());
                         out["otherProjects"] = Value::Array(pods);
+                        out["omittedOtherProjects"] = json!(omitted_other_projects);
                     }
                 }
                 Ok(McpToolOutcome::ok(out))
@@ -1373,15 +1430,25 @@ impl WorldToolHandler {
                     || lower_path.ends_with(".webp")
                     || lower_path.ends_with(".html")
                     || lower_path.ends_with(".htm");
-                let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
-                    daemon_epoch: self.store.daemon_epoch(),
-                    seat_id: seat.seat_id.clone(),
-                    target: if is_visual {
-                        "drawing_corner".to_owned()
-                    } else {
-                        "whiteboard".to_owned()
-                    },
-                });
+                let move_target = if is_visual {
+                    Some("drawing_corner".to_owned())
+                } else if self
+                    .store
+                    .project_has_physical_whiteboard(&project.id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    Some("whiteboard".to_owned())
+                } else {
+                    None
+                };
+                if let Some(target) = move_target {
+                    let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
+                        daemon_epoch: self.store.daemon_epoch(),
+                        seat_id: seat.seat_id.clone(),
+                        target,
+                    });
+                }
                 record_and_broadcast_activity(
                     &self.store,
                     &self.events_tx,
@@ -1405,18 +1472,6 @@ impl WorldToolHandler {
             }
             "board_read" | "board_list_tasks" | "board_post" | "board_create_task"
             | "board_claim_task" | "board_update_task" => {
-                // Call-time physical Whiteboard gate (§6.3, §7.1).
-                if !self
-                    .store
-                    .project_has_physical_whiteboard(&project.id)
-                    .await?
-                {
-                    return Ok(McpToolOutcome::denied(
-                        "no_whiteboard_in_pod",
-                        "ask_guild_master_to_place_whiteboard",
-                    ));
-                }
-
                 let is_write = !matches!(tool_name, "board_read" | "board_list_tasks");
                 if is_write {
                     // Collaboration Mode enforcement (§3.2, P1-8):
@@ -1436,11 +1491,18 @@ impl WorldToolHandler {
                     }
                 }
 
-                let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
-                    daemon_epoch: self.store.daemon_epoch(),
-                    seat_id: seat.seat_id.clone(),
-                    target: "whiteboard".to_owned(),
-                });
+                // Physical whiteboard is optional: walk to it only if placed in this pod.
+                if self
+                    .store
+                    .project_has_physical_whiteboard(&project.id)
+                    .await?
+                {
+                    let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
+                        daemon_epoch: self.store.daemon_epoch(),
+                        seat_id: seat.seat_id.clone(),
+                        target: "whiteboard".to_owned(),
+                    });
+                }
 
                 match tool_name {
                     "board_read" => {
@@ -1494,29 +1556,44 @@ impl WorldToolHandler {
                                 }
                             })
                             .collect();
-                        let own_task_ids: Vec<acr_core::ids::TaskId> = filtered_tasks
+                        let own_task_versions: Vec<(acr_core::ids::TaskId, i64)> = filtered_tasks
                             .iter()
                             .filter(|t| t.claimed_by_seat_id.as_deref() == Some(seat.seat_id.as_str()))
-                            .map(|t| t.task_id.clone())
+                            .map(|t| (t.task_id.clone(), t.version))
                             .collect();
-                        let marked_seen = self
+                        let marked_ok = match self
                             .store
                             .mark_whiteboard_tasks_seen_by_assignee(
                                 &project.id,
                                 &seat.seat_id,
-                                &own_task_ids,
+                                &own_task_versions,
                             )
                             .await
-                            .unwrap_or(0);
-                        if marked_seen > 0 {
-                            let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
-                                project_id: project.id.clone(),
-                            });
-                        }
+                        {
+                            Ok(marked_seen) => {
+                                if marked_seen > 0 {
+                                    let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                                        project_id: project.id.clone(),
+                                    });
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    project_id = %project.id,
+                                    seat_id = %seat.seat_id,
+                                    error = %err,
+                                    "failed marking whiteboard tasks seen by assignee during board_list_tasks"
+                                );
+                                false
+                            }
+                        };
                         let tasks: Vec<Value> = filtered_tasks
                             .into_iter()
                             .map(|mut t| {
-                                if t.claimed_by_seat_id.as_deref() == Some(seat.seat_id.as_str()) {
+                                if marked_ok
+                                    && t.claimed_by_seat_id.as_deref() == Some(seat.seat_id.as_str())
+                                {
                                     t.assignee_seen_version = t.version;
                                 }
                                 let claimed_name = t
@@ -1940,4 +2017,160 @@ fn check_rate_limit(
     }
     guard.insert(seat_id.to_string(), now);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn world_look_applies_spatial_radius_and_sorts_closest_first() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let pool = daemon.db_pool();
+
+        // Starter seat `seat-claude-lead` sits at `obj-desk-claude` (2, 3).
+        // Add a very close shared item at (3, 3) (dist 1) and a distant shared item at (40, 40) (dist 38).
+        for (id, asset, gx, gz) in [
+            ("obj-close-mug", "prop_plant", 3, 3),
+            ("obj-far-statue", "prop_lantern", 40, 40),
+        ] {
+            sqlx::query(
+                "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+                 VALUES (?, 'decor', ?, ?, ?, 0, NULL, '{}')",
+            )
+            .bind(id)
+            .bind(asset)
+            .bind(gx)
+            .bind(gz)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        // Also add a distant other project at (50, 50) and a near other project at (8, 8).
+        for (pid, name, rug_id, gx, gz) in [
+            ("proj-near", "Near Pod", "obj-rug-near", 8, 8),
+            ("proj-far", "Far Pod", "obj-rug-far", 50, 50),
+        ] {
+            sqlx::query(
+                "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+                 VALUES (?, ?, '#38BDF8', '◆', 'guild_swarm', 1, '2026-11-24T00:00:00Z', 1)",
+            )
+            .bind(pid)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+                 VALUES (?, 'rug_pod', 'rug_pod', ?, ?, 0, ?, '{\"w\":4,\"h\":4}')",
+            )
+            .bind(rug_id)
+            .bind(gx)
+            .bind(gz)
+            .bind(pid)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        // Unscope agents so campus scope lists `otherProjects`.
+        let mut settings = daemon.store().load_guild_settings().await.unwrap();
+        settings.scope_agents_to_projects = false;
+        daemon.store().save_guild_settings(&settings).await.unwrap();
+
+        let mut args = Map::new();
+        args.insert("scope".into(), json!("campus"));
+        args.insert("radius".into(), json!(10));
+        let seat_id: SeatId = "seat-claude-lead".into();
+        let look = daemon
+            .tools()
+            .handle_call(&seat_id, "conn-look", "world_look", &args)
+            .await
+            .unwrap();
+        assert!(!look.denied);
+        assert_eq!(look.structured_content["origin"], json!({ "gx": 2, "gz": 3 }));
+        assert_eq!(look.structured_content["radiusTiles"], json!(10));
+
+        let shared = look.structured_content["sharedFurniture"]
+            .as_array()
+            .unwrap();
+        let shared_ids: Vec<&str> = shared
+            .iter()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        assert_eq!(shared_ids.first().copied(), Some("obj-close-mug"));
+        assert!(!shared_ids.contains(&"obj-far-statue"));
+        assert!(
+            look.structured_content["omittedSharedFurniture"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+
+        let other_projects = look.structured_content["otherProjects"]
+            .as_array()
+            .unwrap();
+        let other_ids: Vec<&str> = other_projects
+            .iter()
+            .filter_map(|p| p["projectId"].as_str())
+            .collect();
+        assert!(other_ids.contains(&"proj-near"));
+        assert!(!other_ids.contains(&"proj-far"));
+        assert_eq!(look.structured_content["omittedOtherProjects"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn board_list_tasks_succeeds_without_physical_whiteboard_and_skips_walk() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let pool = daemon.db_pool();
+
+        sqlx::query("UPDATE projects SET whiteboard_object_id = NULL WHERE id = 'proj-starter-guild'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM town_objects WHERE kind = 'guild_whiteboard'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!daemon
+            .store()
+            .project_has_physical_whiteboard(&"proj-starter-guild".into())
+            .await
+            .unwrap());
+
+        // Create a task assigned to `seat-claude-lead` so we also verify read/unread marking works.
+        let created = daemon
+            .store()
+            .create_whiteboard_task_with_assignee_authorized(
+                &Principal::Desktop,
+                &"proj-starter-guild".into(),
+                "Fix timeline",
+                "Check details",
+                Some(&"seat-claude-lead".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.assignee_seen_version, 0);
+
+        let mut events = daemon.subscribe_events();
+        let seat_id: SeatId = "seat-claude-lead".into();
+        let outcome = daemon
+            .tools()
+            .handle_call(&seat_id, "conn-wb", "board_list_tasks", &Map::new())
+            .await
+            .unwrap();
+        assert!(!outcome.denied, "expected board_list_tasks to succeed without physical whiteboard: {:?}", outcome);
+        let tasks = outcome.structured_content["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["assigneeSeenVersion"], json!(created.version));
+
+        // Verify NO SeatMoveRequested event was emitted since there is no physical whiteboard.
+        let saw_move = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|ev| matches!(ev, DaemonEvent::SeatMoveRequested { .. }));
+        assert!(!saw_move, "must not emit SeatMoveRequested without a physical whiteboard");
+    }
 }

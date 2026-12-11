@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import { findRuntime, liveSeats, useGuildStore, useUiStore } from "../../stores";
 import { useSetupWizard } from "../../stores/setupWizardStore";
 import { useTrustReview } from "../../stores/trustReviewStore";
-import { GuildBadge, GuildButton, GuildToggle, PodShapeGlyph, ShapeGlyph, cx, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildToggle, PodShapeGlyph, ShapeGlyph, cx } from "../../ui";
 import { HarnessHealthList, MANAGED_HARNESSES } from "../harness";
 import { isProjectTrusted } from "../shared/projectTrust";
 import { SettingsSection } from "./SettingsSection";
@@ -73,9 +73,8 @@ export function HarnessesTrustTab(): ReactElement {
       return;
     }
     setBusyPodId(pod.id);
-    const updated = await revokeProjectTrust(pod.id);
+    await revokeProjectTrust(pod.id);
     setBusyPodId(null);
-    if (updated) pushToast({ tone: "success", title: t("workspace.trust.untrustedToast") });
   };
 
   return (

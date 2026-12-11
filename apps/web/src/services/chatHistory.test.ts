@@ -112,6 +112,18 @@ export function runChatHistoryTests(): number {
   check(chatEntryKey(optimistic) === chatEntryKey(settled), "the timeline keeps the same mounted card across settlement");
   check(upsertThreadEntry(reconciled, threadKey, { ...optimistic, delivery: "queued" })[threadKey]?.[0]?.id === user.id, "an admission ack cannot replace an already settled prompt");
   check(mergeThreads({ [threadKey]: [settled] }, local)[threadKey]?.length === 1, "history hydration also reconciles the prompt");
+  check(settled.seq === user.seq, "chatEntryForUi preserves positive finite seq");
+
+  // Timeline ordering: seq takes precedence over timestamps, and whole-second Z sorts before fractional .123Z.
+  const earlierSeqLaterClock = chatEntryForUi({ ...user, id: "seq-10", seq: 10, createdAt: "2026-12-02T00:00:05.000Z" });
+  const laterSeqEarlierClock = chatEntryForUi({ ...assistant, id: "seq-11", seq: 11, createdAt: "2026-12-02T00:00:01.000Z" });
+  const seqMerged = mergeThreads({ [threadKey]: [laterSeqEarlierClock] }, { [threadKey]: [earlierSeqLaterClock] })[threadKey] ?? [];
+  check(seqMerged.map((entry) => entry.id).join(",") === "seq-10,seq-11", "mergeThreads sorts by seq when both entries carry seq > 0");
+
+  const wholeSecond = { ...humanMessage("Whole", "delivered"), id: "ts-whole", createdAt: "2026-12-02T00:00:00Z" };
+  const fractionalSecond = { ...humanMessage("Frac", "delivered"), id: "ts-frac", createdAt: "2026-12-02T00:00:00.123Z" };
+  const tsMerged = mergeThreads({ [threadKey]: [fractionalSecond] }, { [threadKey]: [wholeSecond] })[threadKey] ?? [];
+  check(tsMerged.map((entry) => entry.id).join(",") === "ts-whole,ts-frac", "mergeThreads orders whole-second Z before fractional .123Z");
   check(createChatProjection().shouldPublish(user), "prompt echoes are delivered for reconciliation");
   const deliveryProjection = createChatProjection();
   const queuedUser: ChatWireEntry = { ...user, id: "user-q", turnStatus: "streaming", delivery: "queued" };

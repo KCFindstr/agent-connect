@@ -40,7 +40,6 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
   const harness = healthFor(health, seat.harness);
   const smart = smartApprovalOf(seat) ?? smartApprovalOf(harness);
   const [preview, setPreview] = useState<ApprovalMode | null>(null);
-  const effect = approvalEffectText(harness, preview ?? seat.approvalMode, t, locale);
   const smartBlock = smartBlockText(smart);
   const setSeatApprovalMode = useGuildStore((state) => state.setSeatApprovalMode);
   const remote = useGuildStore((state) => !state.capabilities.desktopAuthority);
@@ -54,6 +53,11 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
     return remote && remoteApprovalModeBlock(seat.approvalMode, mode) !== null ? "approvalMode.blocked.remote" : null;
   };
   const modes: readonly ApprovalMode[] = [...approvalChoices(smart, seat.approvalMode), "full_control"];
+  const activeMode = preview ?? seat.approvalMode;
+  const effectEntries = modes
+    .map((mode) => ({ mode, text: approvalEffectText(harness, mode, t, locale) }))
+    .filter((entry): entry is { mode: ApprovalMode; text: string } => Boolean(entry.text));
+  const hasEffect = effectEntries.some((entry) => entry.mode === activeMode);
 
   const choose = (mode: ApprovalMode): void => {
     if (mode === seat.approvalMode || blockFor(mode) !== null) return;
@@ -68,9 +72,9 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
   return (
     <div className="flex flex-col gap-2">
       {layout === "chips" ? (
-        <ApprovalModeChips modes={modes} value={seat.approvalMode} label={t("approvalMode.label")} describedBy={effect ? effectId : undefined} blockFor={blockFor} onChoose={choose} onPreview={setPreview} />
+        <ApprovalModeChips modes={modes} value={seat.approvalMode} label={t("approvalMode.label")} describedBy={hasEffect ? effectId : undefined} blockFor={blockFor} onChoose={choose} onPreview={setPreview} />
       ) : (
-        <div role="radiogroup" aria-label={t("approvalMode.label")} aria-describedby={effect ? effectId : undefined} onPointerLeave={() => setPreview(null)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null); }} className="flex min-w-0 flex-col">
+        <div role="radiogroup" aria-label={t("approvalMode.label")} aria-describedby={hasEffect ? effectId : undefined} onPointerLeave={() => setPreview(null)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null); }} className="flex min-w-0 flex-col">
           {modes.map((mode) => {
             const visual = APPROVAL_MODE_VISUALS[mode];
             const selected = seat.approvalMode === mode;
@@ -102,7 +106,26 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
           })}
         </div>
       )}
-      {effect ? <p id={effectId} className="text-[12px] leading-snug text-ink-muted">{effect}</p> : null}
+      {effectEntries.length > 0 ? (
+        <div className={cx("grid", layout === "menu" && "px-2 pb-0.5")}>
+          {effectEntries.map(({ mode, text }) => {
+            const active = mode === activeMode;
+            return (
+              <p
+                key={mode}
+                id={active ? effectId : undefined}
+                aria-hidden={active ? undefined : true}
+                className={cx(
+                  "col-start-1 row-start-1 text-[12px] leading-snug text-ink-muted",
+                  !active && "invisible pointer-events-none select-none",
+                )}
+              >
+                {text}
+              </p>
+            );
+          })}
+        </div>
+      ) : null}
       {!trusted && layout === "chips" ? (
         <p className="text-[11.5px] leading-snug text-ink-muted">{t("approvalMode.needsTrust")}</p>
       ) : null}

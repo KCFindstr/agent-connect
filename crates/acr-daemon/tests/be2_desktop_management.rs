@@ -402,11 +402,45 @@ async fn live_approvals_block_relocation_and_retire_reaps_before_releasing_stati
         .await
         .unwrap();
     assert!(!pending.is_empty());
+    let desk = daemon.store().get_seat(SEAT).await.unwrap().seat_object_id;
+    // Same-project / shared-furniture seating is allowed while working or awaiting approval.
+    let moved_same_pod = daemon
+        .relocate_seat(&LOCAL, relocation(epoch, Some("obj-research-nook-1".into())))
+        .await
+        .unwrap();
     assert_eq!(
-        code(daemon.relocate_seat(&LOCAL, relocation(epoch, None)).await),
+        moved_same_pod.seat_object_id.as_deref(),
+        Some("obj-research-nook-1")
+    );
+    let moved_back = daemon
+        .relocate_seat(&LOCAL, relocation(epoch, desk.clone()))
+        .await
+        .unwrap();
+    assert_eq!(moved_back.seat_object_id, desk);
+
+    // Cross-project SummaryFork still requires the seat to be idle.
+    let other_repo = daemon.config().data_dir.join("other-fork-repo");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    let other_project = found(&daemon, &other_repo.to_string_lossy(), "other-fork-pod")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            daemon
+                .relocate_seat(
+                    &LOCAL,
+                    SeatRelocationRequest {
+                        expected_daemon_epoch: epoch,
+                        seat_id: SEAT.into(),
+                        target_project_id: other_project.id.clone(),
+                        target_object_id: None,
+                        strategy: SeatRelocationStrategy::SummaryFork,
+                    },
+                )
+                .await
+        ),
         RejectionCode::Conflict
     );
-    let desk = daemon.store().get_seat(SEAT).await.unwrap().seat_object_id;
     let retired = daemon.retire_seat(&LOCAL, SEAT, epoch).await.unwrap();
     assert_eq!(retired.lifecycle_state, SeatLifecycleState::Retired);
     assert_eq!(retired.seat_object_id, None);

@@ -10,7 +10,7 @@ import { isValidProjectName } from "../../services";
 import { useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { useSetupWizard } from "../../stores/setupWizardStore";
-import { GuildButton, GuildTextField, PodShapeGlyph, cx, pushToast } from "../../ui";
+import { GuildButton, GuildTextField, PodShapeGlyph, cx } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import { recordRecentRepoPath } from "../shared/localPathSuggestions";
@@ -100,7 +100,6 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
     setBusy(false);
     if (!updated) return;
     if (updated.repoPath) recordRecentRepoPath(updated.repoPath, demo);
-    pushToast({ tone: "success", title: t("setup.project.saved") });
   };
 
   return (

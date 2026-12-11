@@ -62,6 +62,14 @@ pub(super) fn parse(response: &Value, session_id: &str, turn_id: &str) -> Option
                 input: json("command"),
                 output: json("aggregatedOutput").or_else(|| json("output")),
             }),
+            "subAgentActivity" => {
+                let kind = text("kind").unwrap_or_else(|| "activity".into());
+                Some(TranscriptItem::ToolCall {
+                    name: format!("subagent:{kind}"),
+                    input: text("agentPath").or_else(|| text("agentThreadId")),
+                    output: text("model"),
+                })
+            }
             "mcpToolCall" | "dynamicToolCall" | "webSearch" | "collabAgentToolCall" => {
                 Some(TranscriptItem::ToolCall {
                     name: text("tool")

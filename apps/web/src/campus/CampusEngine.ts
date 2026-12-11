@@ -2194,31 +2194,31 @@ export class CampusEngine {
       switch (item.kind) {
         case "nameplate": {
           if (!item.hovered) {
+            // Skip off-screen raycasts: check viewport bounds before querying scene occlusion.
+            const feetScreen = anchor ? toScreen(anchor.feet) : null;
+            if (!anchor || !feetScreen || !isPointInViewport({ x: feetScreen.x, y: feetScreen.y + 10 }, viewport, 48)) {
+              this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+              break;
+            }
             // Keep seated lead nameplates visible whenever their head is unobscured above the desk;
             // hide only if an opaque foreground object covers the lead's head & upper body.
-            const headTop = anchor?.headTop ?? null;
-            const headScreen = headTop ? toScreen(headTop) : null;
-            const midWorld =
-              anchor && headTop
-                ? {
-                    x: (anchor.feet.x + headTop.x) / 2,
-                    y: (anchor.feet.y + headTop.y) / 2,
-                    z: (anchor.feet.z + headTop.z) / 2,
-                  }
-                : null;
-            const midScreen = midWorld ? toScreen(midWorld) : null;
+            const headTop = anchor.headTop;
+            const headScreen = toScreen(headTop);
+            const midWorld = {
+              x: (anchor.feet.x + headTop.x) / 2,
+              y: (anchor.feet.y + headTop.y) / 2,
+              z: (anchor.feet.z + headTop.z) / 2,
+            };
+            const midScreen = toScreen(midWorld);
             const fullyOccluded =
-              anchor !== null &&
-              headTop !== null &&
               headScreen !== null &&
-              midWorld !== null &&
               midScreen !== null &&
               this.isAnchorOccluded(headScreen.x, headScreen.y + 4, ownerPlaneDepthSum, item.seatId) &&
               this.isAnchorOccluded(midScreen.x, midScreen.y, ownerPlaneDepthSum, item.seatId);
             if (fullyOccluded) {
               this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
             } else {
-              place(item.key, anchor?.feet ?? null, 0, 10);
+              this.writeAnchor(item.key, feetScreen.x, feetScreen.y + 10, true, 0);
             }
             break;
           }
@@ -2284,10 +2284,12 @@ export class CampusEngine {
             break;
           }
           const y = p.y - 12;
-          // Suppress bubbles for speakers occluded behind an open right-hand drawer, foreground scene, or off-screen.
+          // Suppress bubbles for speakers occluded behind an open right-hand drawer, off-screen, or foreground scene.
+          // Check viewport bounds BEFORE raycasting so off-screen characters never trigger scene raycasts.
           const occludedByDrawer = this.rightInsetPx > 0 && p.x > visibleWidth;
-          const occludedByScene = anchor !== null && world !== null && this.isAnchorOccluded(p.x, p.y + 4, ownerPlaneDepthSum, item.seatId);
-          const visible = !occludedByDrawer && !occludedByScene && isPointInViewport({ x: p.x, y }, { width: visibleWidth, height: viewportHeight }, 48);
+          const inView = !occludedByDrawer && isPointInViewport({ x: p.x, y }, { width: visibleWidth, height: viewportHeight }, 48);
+          const occludedByScene = inView && anchor !== null && world !== null && this.isAnchorOccluded(p.x, p.y + 4, ownerPlaneDepthSum, item.seatId);
+          const visible = inView && !occludedByScene;
           if (!visible) {
             this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
             break;
@@ -2898,7 +2900,8 @@ export class CampusEngine {
     const pack = this.pack;
     const blocked = pack ? this.furnitureOccupancy(pack.furniture, null) : null;
     const cellOccupied = blocked?.has(cellKey(gx, gz)) ?? false;
-    return this.index.walkable.has(cellKey(gx, gz)) && !cellOccupied ? { kind: "floor", gx, gz } : { kind: "none" };
+    if (!this.index.walkable.has(cellKey(gx, gz)) || cellOccupied) return { kind: "none" };
+    return { kind: "floor", gx, gz, projectId: layers.tileMap.hitTestPodRug(landing) };
   }
 
   /** Ring under the held character previewing where (and how) it will land. */

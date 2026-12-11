@@ -647,7 +647,7 @@ fn read_passphrase_from_stdin() -> Result<String, CoreError> {
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
     if is_tty {
-        eprint!("Enter Companion passphrase (min 8 chars): ");
+        eprint!("Enter Companion passphrase (min 6 chars): ");
         let _ = io::stderr().flush();
     }
     let mut line = String::new();

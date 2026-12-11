@@ -15,7 +15,7 @@ import { GuildBadge, GuildButton, GuildTextField, pushToast } from "../../../ui"
 import { SettingsSection } from "../SettingsSection";
 import { useCompanionAdminMode } from "./adminMode";
 
-const MIN_LENGTH = 12;
+const MIN_LENGTH = 6;
 
 export function PassphraseCard(): ReactElement {
   const { t } = useI18n();

@@ -709,7 +709,7 @@ export type CharacterDragSource =
 
 export type CampusDropTarget =
   | { kind: "station"; objectId: ObjectId; compatible: boolean }
-  | { kind: "floor"; gx: number; gz: number }
+  | { kind: "floor"; gx: number; gz: number; projectId?: ProjectId | null }
   | { kind: "none" };
 
 export interface CharacterDropResult {

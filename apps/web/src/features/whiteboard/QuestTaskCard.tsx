@@ -6,7 +6,7 @@
 import type { ProjectPod, SeatInstance, WhiteboardTask, WhiteboardTaskStatus } from "@acr/shared-types";
 import { Check, CheckCheck, Mail, MailOpen, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { KeyboardEvent, ReactElement } from "react";
+import type { ReactElement } from "react";
 import { useEffect, useMemo, useState } from "react";
 
 import { useImeGuard } from "../../hooks";
@@ -18,6 +18,7 @@ import { AgentPicker } from "../shared/AgentPicker";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { useFormatters } from "../shared/format";
 import { MarkdownLite } from "../shared/MarkdownLite";
+import { QuestDescriptionEditor } from "./QuestDescriptionEditor";
 import type { TaskAction, TaskTransition } from "./whiteboardMeta";
 import { ALL_TASK_STATUSES, TASK_STATUS_VISUALS, transitionsFor } from "./whiteboardMeta";
 
@@ -58,6 +59,7 @@ export function QuestTaskCard({
   const [editing, setEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [descDraft, setDescDraft] = useState(task.descriptionMd);
+  const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
@@ -108,7 +110,7 @@ export function QuestTaskCard({
 
   const saveEdit = async (): Promise<void> => {
     const nextTitle = titleDraft.trim();
-    if (!nextTitle || disabled) return;
+    if (!nextTitle || disabled || uploading) return;
     const nextDesc = descDraft.trim();
     if (nextTitle === task.title && nextDesc === task.descriptionMd) {
       setEditing(false);
@@ -118,15 +120,9 @@ export function QuestTaskCard({
     if (ok) setEditing(false);
   };
 
-  const onEditDescKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (ime.isComposing(event)) return;
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      void saveEdit();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      setEditing(false);
-    }
+  const cancelEdit = (): void => {
+    if (disabled || uploading) return;
+    setEditing(false);
   };
 
   const handleDelete = async (): Promise<void> => {
@@ -162,22 +158,24 @@ export function QuestTaskCard({
             onValueChange={setTitleDraft}
             onEnter={() => void saveEdit()}
           />
-          <textarea
-            rows={3}
+          <QuestDescriptionEditor
+            projectId={task.projectId}
             value={descDraft}
-            maxLength={8000}
+            onChange={setDescDraft}
             disabled={disabled}
-            aria-label={t("whiteboard.quests.descriptionLabel")}
+            maxLength={8000}
+            ariaLabel={t("whiteboard.quests.descriptionLabel")}
             placeholder={t("whiteboard.quests.descriptionPlaceholder")}
-            onChange={(event) => setDescDraft(event.target.value)}
-            onKeyDown={onEditDescKeyDown}
-            className="resize-y rounded-xl border-2 border-gold bg-parchment px-2.5 py-1.5 text-[12.5px] text-ink outline-none placeholder:text-ink-muted focus-visible:ring-[3px] focus-visible:ring-sky/40"
+            onSubmit={() => void saveEdit()}
+            onCancel={cancelEdit}
+            onUploadingChange={setUploading}
+            className="bg-parchment"
           />
           <div className="flex justify-end gap-1.5">
-            <GuildButton size="xs" variant="ghost" leadingIcon={<X />} disabled={disabled} onClick={() => setEditing(false)}>
+            <GuildButton size="xs" variant="ghost" leadingIcon={<X />} disabled={disabled || uploading} onClick={cancelEdit}>
               {t("common.cancel")}
             </GuildButton>
-            <GuildButton size="xs" variant="gold" type="submit" leadingIcon={<Check />} loading={busy === "edit"} disabled={!titleDraft.trim() || disabled}>
+            <GuildButton size="xs" variant="gold" type="submit" leadingIcon={<Check />} loading={busy === "edit"} disabled={!titleDraft.trim() || disabled || uploading}>
               {t("common.save")}
             </GuildButton>
           </div>

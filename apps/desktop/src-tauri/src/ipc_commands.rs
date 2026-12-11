@@ -1623,6 +1623,30 @@ pub async fn pin_generated_artifact(
 }
 
 #[tauri::command]
+pub async fn pin_uploaded_artifact(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    file_name: String,
+    mime_type: Option<String>,
+    bytes_base64: String,
+    title: Option<String>,
+) -> Result<acr_core::whiteboard::WhiteboardArtifact, CoreRejection> {
+    let bytes = acr_daemon::state::decode_uploaded_artifact_base64(&bytes_base64)
+        .map_err(|error| error.to_wire_rejection())?;
+    daemon
+        .pin_uploaded_artifact(
+            &Principal::Desktop,
+            &project_id,
+            &file_name,
+            mime_type.as_deref(),
+            bytes,
+            title.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn register_inline_html_preview(
     daemon: State<'_, DaemonHandle>,
     previews: State<'_, crate::artifact_protocol::InlineHtmlPreviewStore>,

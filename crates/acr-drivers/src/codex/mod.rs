@@ -1085,6 +1085,7 @@ impl CodexDriver {
                                 sandbox: Some(sandbox.to_string()),
                                 developer_instructions: world_instructions.clone(),
                                 config: thread_config.clone(),
+                                exclude_turns: Some(true),
                             }),
                         },
                         RPC_TIMEOUT,
@@ -1158,6 +1159,7 @@ impl CodexDriver {
                             sandbox: Some(sandbox.to_string()),
                             developer_instructions: world_instructions,
                             config: thread_config,
+                            exclude_turns: None,
                         }),
                     },
                     RPC_TIMEOUT,
@@ -2614,9 +2616,10 @@ impl DriverSession for CodexSession {
                         &CodexOutboundRequest {
                             id,
                             method: "thread/fork",
-                            params: Some(ThreadIdOnlyParams {
-                                thread_id: self.root_thread_id.clone(),
-                            }),
+                            params: Some(json!({
+                                "threadId": self.root_thread_id,
+                                "excludeTurns": true,
+                            })),
                         },
                         RPC_TIMEOUT,
                         false,
@@ -4627,6 +4630,12 @@ mod fork_bootstrap_tests {
                         assert_eq!(
                             frame.pointer("/params/sandbox").and_then(Value::as_str),
                             Some("workspace-write")
+                        );
+                        assert_eq!(
+                            frame
+                                .pointer("/params/excludeTurns")
+                                .and_then(Value::as_bool),
+                            Some(true)
                         );
                         if fail_fork {
                             json!({"id": id, "error": {"code": -32601, "message": "Method not found"}})
