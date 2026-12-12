@@ -2,7 +2,7 @@
  * All `TownObject` stations + per-Pod Guild Tables as crisp hand-drawn 2D art composed in real 3D.
  *
  * Each station draws the grid-locked art of its axial direction (`furniture.json → rotations`,
- * `0=SE, 1=SW, 2=NW, 3=NE`, SW/NE mirrored by `flipX`): every `front` vertical strip and the separate
+ * `0=SE, 1=SW, 2=NW, 3=NE`, optional `flipX` for shared views): every `front` vertical strip and the separate
  * chair (`art.back`) is a 2-pass alpha sprite quad standing in the camera-facing vertical plane of its
  * true floor point (`spritePlanes.ts`), so the hardware depth buffer resolves desks, chairs, sitters
  * and passing walkers per pixel with no painter keys. Soft elliptical contact shadows, hover /

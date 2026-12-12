@@ -474,7 +474,7 @@ export interface SitFacingSpec {
 /** One authored axial direction of a rotatable station (`furniture.json → items.*.rotations`). */
 export interface FurnitureRotationSpec {
   dir: FurnitureDirection;
-  /** Mirror the art horizontally: SW / NE reuse the SE / NW art flipped. */
+  /** Mirror the station body when reusing another view. Chair orientation follows the sitter. */
   flipX: boolean;
   footprint: FootprintSpec;
   /** Station body; its strip `tileAnchor`s are already oriented for this rotation. */

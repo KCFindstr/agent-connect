@@ -43,11 +43,12 @@ import { useI18n } from "../../i18n";
 import { isProjectAnchorKind } from "../../services";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
-import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, pushToast, useImageFallback } from "../../ui";
+import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, packIdForTheme, pushToast, useImageFallback } from "../../ui";
 import type { BuildCatalogCategory, BuildCatalogItem } from "./buildCatalog";
 import {
   BUILD_CATALOG_CATEGORIES,
   catalogItemFor,
+  catalogLabelKey,
   catalogItemsForCategory,
   catalogThumbnailUrl,
 } from "./buildCatalog";
@@ -118,7 +119,7 @@ function CatalogButton({
   onPick: () => void;
 }): ReactElement {
   const { t } = useI18n();
-  const label = t(item.labelKey);
+  const label = t(catalogLabelKey(item, packIdForTheme(theme)));
   const lockedHint = t("build.lockedHint", { coins: item.unlockCoins });
   const isDisabled = locked || disabled;
 
@@ -366,7 +367,10 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   const guild = useGuildStore.getState;
   const visibleItems = catalogItemsForCategory(category);
   const moving = draft?.movingObjectId ? (snapshot?.objects.find((object) => object.id === draft.movingObjectId) ?? null) : null;
-  const movingLabel = moving ? t(catalogItemFor(moving.assetId)?.labelKey ?? `campus.station.${moving.kind}`) : null;
+  const movingItem = moving && catalogItemFor(moving.assetId);
+  const movingLabel = moving
+    ? t(movingItem ? catalogLabelKey(movingItem, packIdForTheme(guildTheme)) : `campus.station.${moving.kind}`)
+    : null;
   const sendsToStorage = moving !== null && isProjectAnchorKind(moving.kind) && moving.projectId !== null;
   const isTileBrush = draft?.mode === "tile";
   const isCarpet = !isTileBrush && draft?.stationKind === "rug_pod";

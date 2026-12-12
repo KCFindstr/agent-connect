@@ -227,6 +227,8 @@ export function furnitureSpritePlanes(item: FurnitureItemSpec, at: FurniturePlac
   const chair = art.back;
   if (chair && seat && chairDrawOrder) {
     const base = gridToWorld(seat.point.gx, seat.point.gz, 0, proj);
+    // The two shared chair views are authored for NW and SE sitters, even on four-view desks.
+    const chairMirror = seat.isBack ? (seat.facing === 1 ? -1 : 1) : seat.facing;
     const ground = chairGround(seat, chairDrawOrder);
     for (const strip of layerStrips(chair)) {
       const backrest: SpritePlane = {
@@ -235,8 +237,8 @@ export function furnitureSpritePlanes(item: FurnitureItemSpec, at: FurniturePlac
         src: { x: strip.x, y: strip.y, width: strip.width, height: strip.height },
         artWidth: chair.width,
         artHeight: chair.height,
-        rect: stripRect(chair, strip, base, art.mirror, artScale),
-        mirror: art.mirror,
+        rect: stripRect(chair, strip, base, chairMirror, artScale),
+        mirror: chairMirror,
         ground,
         tile: null,
       };
@@ -271,23 +273,30 @@ export interface GlowAnchorSpec {
 const DEFAULT_GLOW_ANCHORS: Readonly<Record<string, GlowAnchorSpec>> = {
   "furniture/prop_lantern.webp": { u: 0.5, v: 0.14, radiusPx: 150, hue: "primary" },
   "furniture/prop_lantern_nw.webp": { u: 0.5, v: 0.14, radiusPx: 150, hue: "primary" },
-  "furniture/desk_front_se.webp": { u: 0.22, v: 0.2, radiusPx: 80, hue: "primary" },
-  "furniture/desk_front_nw.webp": { u: 0.79, v: 0.2, radiusPx: 80, hue: "primary" },
+  "furniture/desk_front_se.webp": { u: 0.25, v: 0.3, radiusPx: 80, hue: "primary" },
+  "furniture/desk_front_sw.webp": { u: 0.39, v: 0.15, radiusPx: 80, hue: "primary" },
+  "furniture/desk_front_nw.webp": { u: 0.76, v: 0.22, radiusPx: 80, hue: "primary" },
+  "furniture/desk_front_ne.webp": { u: 0.62, v: 0.39, radiusPx: 80, hue: "primary" },
 };
 
 const PACK_GLOW_ANCHORS: Readonly<Record<string, Readonly<Record<string, GlowAnchorSpec>>>> = {
   "pack-modern": {
     "furniture/prop_lantern.webp": { u: 0.5, v: 0.08, radiusPx: 150, hue: "primary" },
     "furniture/prop_lantern_nw.webp": { u: 0.5, v: 0.08, radiusPx: 150, hue: "primary" },
-    "furniture/desk_front_se.webp": { u: 0.24, v: 0.07, radiusPx: 80, hue: "primary" },
-    "furniture/desk_front_nw.webp": { u: 0.78, v: 0.06, radiusPx: 80, hue: "primary" },
+    "furniture/desk_front_se.webp": { u: 0.29, v: 0.2, radiusPx: 80, hue: "primary" },
+    "furniture/desk_front_sw.webp": { u: 0.4, v: 0.07, radiusPx: 80, hue: "primary" },
+    "furniture/desk_front_nw.webp": { u: 0.72, v: 0.1, radiusPx: 80, hue: "primary" },
+    "furniture/desk_front_ne.webp": { u: 0.64, v: 0.25, radiusPx: 80, hue: "primary" },
   },
   "pack-cyberpunk": {
     "furniture/prop_lantern.webp": { u: 0.5, v: 0.27, radiusPx: 150, hue: "secondary" },
     "furniture/prop_lantern_nw.webp": { u: 0.5, v: 0.27, radiusPx: 150, hue: "secondary" },
     "furniture/desk_front_se.webp": { u: 0.3, v: 0.24, radiusPx: 84, hue: "primary" },
+    "furniture/desk_front_sw.webp": { u: 0.36, v: 0.21, radiusPx: 84, hue: "primary" },
     "furniture/desk_front_nw.webp": { u: 0.72, v: 0.2, radiusPx: 84, hue: "secondary" },
+    "furniture/desk_front_ne.webp": { u: 0.66, v: 0.26, radiusPx: 84, hue: "secondary" },
     "furniture/browser_bay_se.webp": { u: 0.42, v: 0.22, radiusPx: 84, hue: "secondary" },
+    "furniture/browser_bay_sw.webp": { u: 0.48, v: 0.22, radiusPx: 84, hue: "secondary" },
     "furniture/research_nook_se.webp": { u: 0.5, v: 0.06, radiusPx: 70, hue: "primary" },
   },
 };

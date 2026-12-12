@@ -6,8 +6,8 @@
  * Orientation notes (verified against the WebP art):
  * - Footprint cell `(0,0)` is the anchor tile holding the station body; for 2-tile stations the
  *   second cell lies toward the seat (`rotOffset(1, 0, rot)`), exactly like the PoC chair offset.
- * - Rotatable stations ship grid-locked art per axial direction (`rotations`): SE / NW are drawn,
- *   SW / NE mirror them (`flipX`), and their strip `tileAnchor`s are already oriented.
+ * - Each rotation can use a unique body sprite or mirror a shared one with `flipX`.
+ *   Strip `tileAnchor`s are already oriented.
  * - Legacy single-view props are authored for rot 1; rot 0/2 mirror them horizontally.
  */
 import type { GridCoord, ObjectId, StationKind, TownObject } from "@acr/shared-types";
@@ -89,8 +89,7 @@ export interface FurnitureArt {
 }
 
 /**
- * Per-direction art wins whenever the pack authors it and mirrors strictly by `flipX` (`0=SE` and
- * `2=NW` draw as authored, `1=SW` and `3=NE` flip); legacy single-view items mirror on even rotations.
+ * Per-direction bodies mirror only when requested. Legacy single-view items mirror on even rotations.
  */
 export function resolveFurnitureArt(item: FurnitureItemSpec, rot: number): FurnitureArt {
   const spec = rotationSpecFor(item, rot);

@@ -453,7 +453,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     assert(imported.ok, "clean decor import succeeds");
     const placeEdit = imported.plan.edits.find((e) => e.kind === "place_object");
     assert(placeEdit?.kind === "place_object", "emitted place_object edit");
-    assert(placeEdit.object.metadata.label === "Arcade Cabinet", "imported decor derives label from buildCatalog");
+    assert(placeEdit.object.metadata.label === "Guild Harp", "imported decor derives the fantasy pack label");
     passed += 1;
   }
 

@@ -17,7 +17,7 @@ import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
 import { randomId } from "../../services";
 import type { AllowedDecorAssetId, AllowedFloorTileKind } from "./buildCatalog";
-import { catalogItemFor } from "./buildCatalog";
+import { catalogItemFor, catalogLabelKey } from "./buildCatalog";
 
 export type RoomPresetId = "cozy_studio" | "focus_atelier" | "arcade_cafe";
 
@@ -99,9 +99,9 @@ export function objectFootprintCells(
   return placementCells(activeFurniture, obj);
 }
 
-function decorDisplayMetadata(assetId: AllowedDecorAssetId): Record<string, unknown> {
+function decorDisplayMetadata(assetId: AllowedDecorAssetId, packId: string): Record<string, unknown> {
   const item = catalogItemFor(assetId);
-  return item ? { label: translateCurrent(item.labelKey) } : {};
+  return item ? { label: translateCurrent(catalogLabelKey(item, packId)) } : {};
 }
 
 /**
@@ -258,7 +258,7 @@ export function buildSafeLayoutDiff(
         gz: item.gz,
         rot: item.rot,
         projectId: null,
-        metadata: decorDisplayMetadata(item.assetId),
+        metadata: decorDisplayMetadata(item.assetId, activeFurniture.packId),
       },
     });
   }

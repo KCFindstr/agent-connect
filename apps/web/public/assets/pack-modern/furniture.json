@@ -281,15 +281,15 @@
         },
         "front": {
           "file": "furniture/desk_front.webp",
-          "width": 476,
-          "height": 449,
+          "width": 444,
+          "height": 456,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 238,
-              "height": 449,
+              "width": 222,
+              "height": 456,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -298,10 +298,10 @@
             },
             {
               "stripIndex": 1,
-              "x": 238,
+              "x": 222,
               "y": 0,
-              "width": 238,
-              "height": 449,
+              "width": 222,
+              "height": 456,
               "tileAnchor": {
                 "dx": 1,
                 "dz": 0
@@ -311,7 +311,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.738
+            "py": 0.76096
           },
           "offset": {
             "dx": 0.0,
@@ -335,15 +335,15 @@
           },
           "frontLayer": {
             "file": "furniture/desk_front_se.webp",
-            "width": 476,
-            "height": 449,
+            "width": 444,
+            "height": 456,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 238,
-                "height": 449,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -352,10 +352,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 238,
+                "x": 222,
                 "y": 0,
-                "width": 238,
-                "height": 449,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -365,7 +365,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.738
+              "py": 0.76096
             },
             "offset": {
               "dx": 0.0,
@@ -423,22 +423,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 2
           },
           "frontLayer": {
-            "file": "furniture/desk_front_se.webp",
-            "width": 476,
-            "height": 449,
+            "file": "furniture/desk_front_sw.webp",
+            "width": 444,
+            "height": 456,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 238,
-                "height": 449,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -447,10 +447,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 238,
+                "x": 222,
                 "y": 0,
-                "width": 238,
-                "height": 449,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -460,7 +460,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.738
+              "py": 0.76096
             },
             "offset": {
               "dx": 0.0,
@@ -525,15 +525,15 @@
           },
           "frontLayer": {
             "file": "furniture/desk_front_nw.webp",
-            "width": 476,
-            "height": 484,
+            "width": 444,
+            "height": 456,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 238,
-                "height": 484,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -542,10 +542,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 238,
+                "x": 222,
                 "y": 0,
-                "width": 238,
-                "height": 484,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -555,7 +555,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7711
+              "py": 0.76096
             },
             "offset": {
               "dx": 0.0,
@@ -613,22 +613,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 2
           },
           "frontLayer": {
-            "file": "furniture/desk_front_nw.webp",
-            "width": 476,
-            "height": 484,
+            "file": "furniture/desk_front_ne.webp",
+            "width": 444,
+            "height": 456,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 238,
-                "height": 484,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -637,10 +637,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 238,
+                "x": 222,
                 "y": 0,
-                "width": 238,
-                "height": 484,
+                "width": 222,
+                "height": 456,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -650,7 +650,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7711
+              "py": 0.76096
             },
             "offset": {
               "dx": 0.0,
@@ -1116,15 +1116,15 @@
         },
         "front": {
           "file": "furniture/browser_bay.webp",
-          "width": 486,
-          "height": 389,
+          "width": 462,
+          "height": 436,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 243,
-              "height": 389,
+              "width": 231,
+              "height": 436,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -1133,10 +1133,10 @@
             },
             {
               "stripIndex": 1,
-              "x": 243,
+              "x": 231,
               "y": 0,
-              "width": 243,
-              "height": 389,
+              "width": 231,
+              "height": 436,
               "tileAnchor": {
                 "dx": 1,
                 "dz": 0
@@ -1146,7 +1146,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.77
+            "py": 0.74312
           },
           "offset": {
             "dx": 0.0,
@@ -1170,15 +1170,15 @@
           },
           "frontLayer": {
             "file": "furniture/browser_bay_se.webp",
-            "width": 486,
-            "height": 389,
+            "width": 462,
+            "height": 436,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 243,
-                "height": 389,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -1187,10 +1187,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 243,
+                "x": 231,
                 "y": 0,
-                "width": 243,
-                "height": 389,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -1200,7 +1200,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.77
+              "py": 0.74312
             },
             "offset": {
               "dx": 0.0,
@@ -1258,22 +1258,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 2
           },
           "frontLayer": {
-            "file": "furniture/browser_bay_se.webp",
-            "width": 486,
-            "height": 389,
+            "file": "furniture/browser_bay_sw.webp",
+            "width": 462,
+            "height": 436,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 243,
-                "height": 389,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -1282,10 +1282,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 243,
+                "x": 231,
                 "y": 0,
-                "width": 243,
-                "height": 389,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -1295,7 +1295,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.77
+              "py": 0.74312
             },
             "offset": {
               "dx": 0.0,
@@ -1360,15 +1360,15 @@
           },
           "frontLayer": {
             "file": "furniture/browser_bay_nw.webp",
-            "width": 490,
-            "height": 448,
+            "width": 462,
+            "height": 436,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 245,
-                "height": 448,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -1377,10 +1377,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 245,
+                "x": 231,
                 "y": 0,
-                "width": 245,
-                "height": 448,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -1390,7 +1390,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.778
+              "py": 0.74312
             },
             "offset": {
               "dx": 0.0,
@@ -1448,22 +1448,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 2
           },
           "frontLayer": {
-            "file": "furniture/browser_bay_nw.webp",
-            "width": 490,
-            "height": 448,
+            "file": "furniture/browser_bay_ne.webp",
+            "width": 462,
+            "height": 436,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 245,
-                "height": 448,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -1472,10 +1472,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 245,
+                "x": 231,
                 "y": 0,
-                "width": 245,
-                "height": 448,
+                "width": 231,
+                "height": 436,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -1485,7 +1485,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.778
+              "py": 0.74312
             },
             "offset": {
               "dx": 0.0,
@@ -1924,15 +1924,15 @@
         },
         "front": {
           "file": "furniture/research_nook.webp",
-          "width": 263,
-          "height": 536,
+          "width": 286,
+          "height": 526,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 131,
-              "height": 536,
+              "width": 143,
+              "height": 526,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -1941,10 +1941,10 @@
             },
             {
               "stripIndex": 1,
-              "x": 131,
+              "x": 143,
               "y": 0,
-              "width": 132,
-              "height": 536,
+              "width": 143,
+              "height": 526,
               "tileAnchor": {
                 "dx": 1,
                 "dz": 0
@@ -1954,7 +1954,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.8309
+            "py": 0.87262
           },
           "offset": {
             "dx": 0.0,
@@ -1978,15 +1978,15 @@
           },
           "frontLayer": {
             "file": "furniture/research_nook_se.webp",
-            "width": 263,
-            "height": 536,
+            "width": 286,
+            "height": 526,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 131,
-                "height": 536,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -1995,10 +1995,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 131,
+                "x": 143,
                 "y": 0,
-                "width": 132,
-                "height": 536,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -2008,7 +2008,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8309
+              "py": 0.87262
             },
             "offset": {
               "dx": 0.0,
@@ -2038,22 +2038,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 2
           },
           "frontLayer": {
-            "file": "furniture/research_nook_se.webp",
-            "width": 263,
-            "height": 536,
+            "file": "furniture/research_nook_sw.webp",
+            "width": 286,
+            "height": 526,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 131,
-                "height": 536,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -2062,10 +2062,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 131,
+                "x": 143,
                 "y": 0,
-                "width": 132,
-                "height": 536,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2075,7 +2075,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8309
+              "py": 0.87262
             },
             "offset": {
               "dx": 0.0,
@@ -2112,15 +2112,15 @@
           },
           "frontLayer": {
             "file": "furniture/research_nook_nw.webp",
-            "width": 266,
-            "height": 532,
+            "width": 286,
+            "height": 526,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 133,
-                "height": 532,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2129,10 +2129,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 133,
+                "x": 143,
                 "y": 0,
-                "width": 133,
-                "height": 532,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -2142,7 +2142,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8347
+              "py": 0.87262
             },
             "offset": {
               "dx": 0.0,
@@ -2172,22 +2172,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 2
           },
           "frontLayer": {
-            "file": "furniture/research_nook_nw.webp",
-            "width": 266,
-            "height": 532,
+            "file": "furniture/research_nook_ne.webp",
+            "width": 286,
+            "height": 526,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 133,
-                "height": 532,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -2196,10 +2196,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 133,
+                "x": 143,
                 "y": 0,
-                "width": 133,
-                "height": 532,
+                "width": 143,
+                "height": 526,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2209,7 +2209,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8347
+              "py": 0.87262
             },
             "offset": {
               "dx": 0.0,
@@ -2505,15 +2505,15 @@
         "seat": null,
         "front": {
           "file": "furniture/prop_plant.webp",
-          "width": 420,
-          "height": 502,
+          "width": 390,
+          "height": 505,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 420,
-              "height": 502,
+              "width": 390,
+              "height": 505,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -2523,7 +2523,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.9
+            "py": 0.88515
           },
           "offset": {
             "dx": 0.0,
@@ -2547,15 +2547,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_plant.webp",
-            "width": 420,
-            "height": 502,
+            "width": 390,
+            "height": 505,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 420,
-                "height": 502,
+                "width": 390,
+                "height": 505,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2565,7 +2565,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.9
+              "py": 0.88515
             },
             "offset": {
               "dx": 0.0,
@@ -2582,22 +2582,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_plant.webp",
-            "width": 420,
-            "height": 502,
+            "file": "furniture/prop_plant_sw.webp",
+            "width": 390,
+            "height": 505,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 420,
-                "height": 502,
+                "width": 390,
+                "height": 505,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2607,7 +2607,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.9
+              "py": 0.88515
             },
             "offset": {
               "dx": 0.0,
@@ -2631,15 +2631,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_plant_nw.webp",
-            "width": 420,
-            "height": 502,
+            "width": 390,
+            "height": 505,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 420,
-                "height": 502,
+                "width": 390,
+                "height": 505,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2649,7 +2649,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.9
+              "py": 0.88515
             },
             "offset": {
               "dx": 0.0,
@@ -2666,22 +2666,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_plant_nw.webp",
-            "width": 420,
-            "height": 502,
+            "file": "furniture/prop_plant_ne.webp",
+            "width": 390,
+            "height": 505,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 420,
-                "height": 502,
+                "width": 390,
+                "height": 505,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2691,7 +2691,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.9
+              "py": 0.88515
             },
             "offset": {
               "dx": 0.0,
@@ -2739,15 +2739,15 @@
         "seat": null,
         "front": {
           "file": "furniture/prop_cafe.webp",
-          "width": 470,
-          "height": 476,
+          "width": 466,
+          "height": 466,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 470,
-              "height": 476,
+              "width": 466,
+              "height": 466,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -2757,7 +2757,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.86
+            "py": 0.80258
           },
           "offset": {
             "dx": 0.0,
@@ -2781,15 +2781,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_cafe.webp",
-            "width": 470,
-            "height": 476,
+            "width": 466,
+            "height": 466,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 470,
-                "height": 476,
+                "width": 466,
+                "height": 466,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2799,7 +2799,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.86
+              "py": 0.80258
             },
             "offset": {
               "dx": 0.0,
@@ -2823,15 +2823,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_cafe_sw.webp",
-            "width": 470,
-            "height": 476,
+            "width": 466,
+            "height": 466,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 470,
-                "height": 476,
+                "width": 466,
+                "height": 466,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2841,7 +2841,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.86
+              "py": 0.80258
             },
             "offset": {
               "dx": 0.0,
@@ -2865,15 +2865,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_cafe_nw.webp",
-            "width": 470,
-            "height": 476,
+            "width": 466,
+            "height": 466,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 470,
-                "height": 476,
+                "width": 466,
+                "height": 466,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2883,7 +2883,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.86
+              "py": 0.80258
             },
             "offset": {
               "dx": 0.0,
@@ -2900,22 +2900,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_cafe_sw.webp",
-            "width": 470,
-            "height": 476,
+            "file": "furniture/prop_cafe_ne.webp",
+            "width": 466,
+            "height": 466,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 470,
-                "height": 476,
+                "width": 466,
+                "height": 466,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -2925,7 +2925,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.86
+              "py": 0.80258
             },
             "offset": {
               "dx": 0.0,
@@ -3208,14 +3208,14 @@
         "front": {
           "file": "furniture/prop_sofa_se.webp",
           "width": 476,
-          "height": 501,
+          "height": 415,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
               "width": 238,
-              "height": 501,
+              "height": 415,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 1
@@ -3227,7 +3227,7 @@
               "x": 238,
               "y": 0,
               "width": 238,
-              "height": 501,
+              "height": 415,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -3237,7 +3237,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.7434
+            "py": 0.73253
           },
           "offset": {
             "dx": -32.0,
@@ -3262,14 +3262,14 @@
           "frontLayer": {
             "file": "furniture/prop_sofa_se.webp",
             "width": 476,
-            "height": 501,
+            "height": 415,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
                 "width": 238,
-                "height": 501,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -3281,7 +3281,7 @@
                 "x": 238,
                 "y": 0,
                 "width": 238,
-                "height": 501,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3291,7 +3291,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7434
+              "py": 0.73253
             },
             "offset": {
               "dx": -32.0,
@@ -3308,22 +3308,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 2,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_sofa_se.webp",
+            "file": "furniture/prop_sofa_sw.webp",
             "width": 476,
-            "height": 501,
+            "height": 415,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
                 "width": 238,
-                "height": 501,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3335,7 +3335,7 @@
                 "x": 238,
                 "y": 0,
                 "width": 238,
-                "height": 501,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -3345,10 +3345,10 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7434
+              "py": 0.73253
             },
             "offset": {
-              "dx": 32.0,
+              "dx": -32,
               "dy": -16.0
             },
             "depthOffset": 0.0
@@ -3369,15 +3369,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_sofa_nw.webp",
-            "width": 472,
-            "height": 477,
+            "width": 476,
+            "height": 415,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 236,
-                "height": 477,
+                "width": 238,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3386,10 +3386,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 236,
+                "x": 238,
                 "y": 0,
-                "width": 236,
-                "height": 477,
+                "width": 238,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -3399,7 +3399,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7353
+              "py": 0.73253
             },
             "offset": {
               "dx": 32.0,
@@ -3416,22 +3416,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 2,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_sofa_nw.webp",
-            "width": 472,
-            "height": 477,
+            "file": "furniture/prop_sofa_ne.webp",
+            "width": 476,
+            "height": 415,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 236,
-                "height": 477,
+                "width": 238,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3440,10 +3440,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 236,
+                "x": 238,
                 "y": 0,
-                "width": 236,
-                "height": 477,
+                "width": 238,
+                "height": 415,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -3453,10 +3453,10 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7353
+              "py": 0.73253
             },
             "offset": {
-              "dx": -32.0,
+              "dx": 32,
               "dy": 16.0
             },
             "depthOffset": 0.0
@@ -3502,14 +3502,14 @@
         "front": {
           "file": "furniture/prop_coffee_bar_se.webp",
           "width": 470,
-          "height": 544,
+          "height": 502,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
               "width": 235,
-              "height": 544,
+              "height": 502,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 1
@@ -3521,7 +3521,7 @@
               "x": 235,
               "y": 0,
               "width": 235,
-              "height": 544,
+              "height": 502,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -3531,7 +3531,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.7713
+            "py": 0.7988
           },
           "offset": {
             "dx": -32.0,
@@ -3556,14 +3556,14 @@
           "frontLayer": {
             "file": "furniture/prop_coffee_bar_se.webp",
             "width": 470,
-            "height": 544,
+            "height": 502,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
                 "width": 235,
-                "height": 544,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -3575,7 +3575,7 @@
                 "x": 235,
                 "y": 0,
                 "width": 235,
-                "height": 544,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3585,7 +3585,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7713
+              "py": 0.7988
             },
             "offset": {
               "dx": -32.0,
@@ -3602,22 +3602,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 2,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_coffee_bar_se.webp",
+            "file": "furniture/prop_coffee_bar_sw.webp",
             "width": 470,
-            "height": 544,
+            "height": 502,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
                 "width": 235,
-                "height": 544,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3629,7 +3629,7 @@
                 "x": 235,
                 "y": 0,
                 "width": 235,
-                "height": 544,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -3639,10 +3639,10 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7713
+              "py": 0.7988
             },
             "offset": {
-              "dx": 32.0,
+              "dx": -32,
               "dy": -16.0
             },
             "depthOffset": 0.0
@@ -3663,15 +3663,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_coffee_bar_nw.webp",
-            "width": 457,
-            "height": 591,
+            "width": 470,
+            "height": 502,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 228,
-                "height": 591,
+                "width": 235,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3680,10 +3680,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 228,
+                "x": 235,
                 "y": 0,
-                "width": 229,
-                "height": 591,
+                "width": 235,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 1
@@ -3693,7 +3693,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7751
+              "py": 0.7988
             },
             "offset": {
               "dx": 32.0,
@@ -3710,22 +3710,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 2,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_coffee_bar_nw.webp",
-            "width": 457,
-            "height": 591,
+            "file": "furniture/prop_coffee_bar_ne.webp",
+            "width": 470,
+            "height": 502,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 228,
-                "height": 591,
+                "width": 235,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3734,10 +3734,10 @@
               },
               {
                 "stripIndex": 1,
-                "x": 228,
+                "x": 235,
                 "y": 0,
-                "width": 229,
-                "height": 591,
+                "width": 235,
+                "height": 502,
                 "tileAnchor": {
                   "dx": 1,
                   "dz": 0
@@ -3747,10 +3747,10 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.7751
+              "py": 0.7988
             },
             "offset": {
-              "dx": -32.0,
+              "dx": 32,
               "dy": 16.0
             },
             "depthOffset": 0.0
@@ -3795,15 +3795,15 @@
         "seat": null,
         "front": {
           "file": "furniture/prop_arcade_se.webp",
-          "width": 340,
-          "height": 414,
+          "width": 344,
+          "height": 524,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 340,
-              "height": 414,
+              "width": 344,
+              "height": 524,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -3813,7 +3813,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.8518
+            "py": 0.87214
           },
           "offset": {
             "dx": 0.0,
@@ -3837,15 +3837,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_arcade_se.webp",
-            "width": 340,
-            "height": 414,
+            "width": 344,
+            "height": 524,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 340,
-                "height": 414,
+                "width": 344,
+                "height": 524,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3855,7 +3855,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8518
+              "py": 0.87214
             },
             "offset": {
               "dx": 0.0,
@@ -3872,22 +3872,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_arcade_se.webp",
-            "width": 340,
-            "height": 414,
+            "file": "furniture/prop_arcade_sw.webp",
+            "width": 344,
+            "height": 524,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 340,
-                "height": 414,
+                "width": 344,
+                "height": 524,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3897,7 +3897,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8518
+              "py": 0.87214
             },
             "offset": {
               "dx": 0.0,
@@ -3921,15 +3921,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_arcade_nw.webp",
-            "width": 332,
-            "height": 407,
+            "width": 344,
+            "height": 524,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 332,
-                "height": 407,
+                "width": 344,
+                "height": 524,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3939,7 +3939,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8545
+              "py": 0.87214
             },
             "offset": {
               "dx": 0.0,
@@ -3956,22 +3956,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_arcade_nw.webp",
-            "width": 332,
-            "height": 407,
+            "file": "furniture/prop_arcade_ne.webp",
+            "width": 344,
+            "height": 524,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 332,
-                "height": 407,
+                "width": 344,
+                "height": 524,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -3981,7 +3981,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8545
+              "py": 0.87214
             },
             "offset": {
               "dx": 0.0,
@@ -4029,15 +4029,15 @@
         "seat": null,
         "front": {
           "file": "furniture/prop_cat_tree.webp",
-          "width": 255,
-          "height": 502,
+          "width": 284,
+          "height": 484,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 255,
-              "height": 502,
+              "width": 284,
+              "height": 484,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -4047,7 +4047,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.88
+            "py": 0.85744
           },
           "offset": {
             "dx": 0.0,
@@ -4071,15 +4071,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_cat_tree.webp",
-            "width": 255,
-            "height": 502,
+            "width": 284,
+            "height": 484,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 255,
-                "height": 502,
+                "width": 284,
+                "height": 484,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4089,7 +4089,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.88
+              "py": 0.85744
             },
             "offset": {
               "dx": 0.0,
@@ -4106,22 +4106,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_cat_tree.webp",
-            "width": 255,
-            "height": 502,
+            "file": "furniture/prop_cat_tree_sw.webp",
+            "width": 284,
+            "height": 484,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 255,
-                "height": 502,
+                "width": 284,
+                "height": 484,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4131,7 +4131,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.88
+              "py": 0.85744
             },
             "offset": {
               "dx": 0.0,
@@ -4155,15 +4155,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_cat_tree_nw.webp",
-            "width": 255,
-            "height": 502,
+            "width": 284,
+            "height": 484,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 255,
-                "height": 502,
+                "width": 284,
+                "height": 484,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4173,7 +4173,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.88
+              "py": 0.85744
             },
             "offset": {
               "dx": 0.0,
@@ -4190,22 +4190,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_cat_tree_nw.webp",
-            "width": 255,
-            "height": 502,
+            "file": "furniture/prop_cat_tree_ne.webp",
+            "width": 284,
+            "height": 484,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 255,
-                "height": 502,
+                "width": 284,
+                "height": 484,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4215,7 +4215,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.88
+              "py": 0.85744
             },
             "offset": {
               "dx": 0.0,
@@ -4263,15 +4263,15 @@
         "seat": null,
         "front": {
           "file": "furniture/prop_trophy_case_se.webp",
-          "width": 294,
-          "height": 570,
+          "width": 272,
+          "height": 556,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 294,
-              "height": 570,
+              "width": 272,
+              "height": 556,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -4281,7 +4281,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.8638
+            "py": 0.88669
           },
           "offset": {
             "dx": 0.0,
@@ -4305,15 +4305,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_trophy_case_se.webp",
-            "width": 294,
-            "height": 570,
+            "width": 272,
+            "height": 556,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 294,
-                "height": 570,
+                "width": 272,
+                "height": 556,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4323,7 +4323,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8638
+              "py": 0.88669
             },
             "offset": {
               "dx": 0.0,
@@ -4340,22 +4340,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_trophy_case_se.webp",
-            "width": 294,
-            "height": 570,
+            "file": "furniture/prop_trophy_case_sw.webp",
+            "width": 272,
+            "height": 556,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 294,
-                "height": 570,
+                "width": 272,
+                "height": 556,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4365,7 +4365,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8638
+              "py": 0.88669
             },
             "offset": {
               "dx": 0.0,
@@ -4389,15 +4389,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_trophy_case_nw.webp",
-            "width": 290,
-            "height": 512,
+            "width": 272,
+            "height": 556,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 290,
-                "height": 512,
+                "width": 272,
+                "height": 556,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4407,7 +4407,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.87
+              "py": 0.88669
             },
             "offset": {
               "dx": 0.0,
@@ -4424,22 +4424,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_trophy_case_nw.webp",
-            "width": 290,
-            "height": 512,
+            "file": "furniture/prop_trophy_case_ne.webp",
+            "width": 272,
+            "height": 556,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 290,
-                "height": 512,
+                "width": 272,
+                "height": 556,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -4449,7 +4449,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.87
+              "py": 0.88669
             },
             "offset": {
               "dx": 0.0,
@@ -5025,15 +5025,15 @@
         "seat": null,
         "front": {
           "file": "furniture/prop_vinyl_deck_se.webp",
-          "width": 376,
-          "height": 475,
+          "width": 402,
+          "height": 420,
           "verticalStrips": [
             {
               "stripIndex": 0,
               "x": 0,
               "y": 0,
-              "width": 376,
-              "height": 475,
+              "width": 402,
+              "height": 420,
               "tileAnchor": {
                 "dx": 0,
                 "dz": 0
@@ -5043,7 +5043,7 @@
           ],
           "pivot": {
             "px": 0.5,
-            "py": 0.8166
+            "py": 0.78095
           },
           "offset": {
             "dx": 0.0,
@@ -5067,15 +5067,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_vinyl_deck_se.webp",
-            "width": 376,
-            "height": 475,
+            "width": 402,
+            "height": 420,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 376,
-                "height": 475,
+                "width": 402,
+                "height": 420,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -5085,7 +5085,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8166
+              "py": 0.78095
             },
             "offset": {
               "dx": 0.0,
@@ -5102,22 +5102,22 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_vinyl_deck_se.webp",
-            "width": 376,
-            "height": 475,
+            "file": "furniture/prop_vinyl_deck_sw.webp",
+            "width": 402,
+            "height": 420,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 376,
-                "height": 475,
+                "width": 402,
+                "height": 420,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -5127,7 +5127,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8166
+              "py": 0.78095
             },
             "offset": {
               "dx": 0.0,
@@ -5151,15 +5151,15 @@
           },
           "frontLayer": {
             "file": "furniture/prop_vinyl_deck_nw.webp",
-            "width": 371,
-            "height": 442,
+            "width": 402,
+            "height": 420,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 371,
-                "height": 442,
+                "width": 402,
+                "height": 420,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -5169,7 +5169,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8145
+              "py": 0.78095
             },
             "offset": {
               "dx": 0.0,
@@ -5186,22 +5186,22 @@
         },
         "3": {
           "dir": "NE",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_vinyl_deck_nw.webp",
-            "width": 371,
-            "height": 442,
+            "file": "furniture/prop_vinyl_deck_ne.webp",
+            "width": 402,
+            "height": 420,
             "verticalStrips": [
               {
                 "stripIndex": 0,
                 "x": 0,
                 "y": 0,
-                "width": 371,
-                "height": 442,
+                "width": 402,
+                "height": 420,
                 "tileAnchor": {
                   "dx": 0,
                   "dz": 0
@@ -5211,7 +5211,7 @@
             ],
             "pivot": {
               "px": 0.5,
-              "py": 0.8145
+              "py": 0.78095
             },
             "offset": {
               "dx": 0.0,

@@ -293,6 +293,11 @@ export function runDepthOrdering3dTests(): { passed: number } {
         const fronts: SpritePlane[] = layout.planes.filter((p) => p.role === "front").sort((a, b) => a.rect.x - b.rect.x);
         assert(fronts.length === spec.frontLayer.verticalStrips.length, `${label}: one sprite per vertical strip`);
         assert(layout.art.mirror === (spec.flipX ? -1 : 1), `${label}: flipX mirrors the art`);
+        if (spec.backLayer) {
+          const chair = layout.planes.filter((p) => p.role !== "front");
+          const expected = spec.dir === "SW" || spec.dir === "NE" ? -1 : 1;
+          assert(chair.length > 0 && chair.every((p) => p.mirror === expected), `${label}: chair faces the desk independently of body mirroring`);
+        }
         const anchor = gridToWorld(AT.gx + 0.5, AT.gz + 0.5, 0, proj);
         const layer = spec.frontLayer;
         const totalW = fronts.reduce((sum, p) => sum + p.rect.width, 0);
