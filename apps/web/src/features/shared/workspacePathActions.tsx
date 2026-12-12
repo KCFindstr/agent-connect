@@ -12,6 +12,7 @@ import { translateCurrent, useI18n, type TranslationKey } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import { GuildButton, cx, pushToast } from "../../ui";
+import { showManualCopy, writeClipboardText } from "./clipboard";
 
 export interface WorkspacePathTarget {
   projectId: ProjectId;
@@ -49,9 +50,12 @@ export async function runWorkspacePathAction(action: WorkspacePathActionId, targ
     const client = getClient();
     if (action === "copyFullPath") {
       const fullPath = await client.resolveWorkspaceFullPath(target.projectId, target.relPath, target.seatId);
-      if (!navigator.clipboard) return;
-      await navigator.clipboard.writeText(fullPath);
-      pushToast({ tone: "success", title: translateCurrent("artifacts.copiedFullPath") });
+      try {
+        await writeClipboardText(fullPath);
+        pushToast({ tone: "success", title: translateCurrent("artifacts.copiedFullPath") });
+      } catch {
+        showManualCopy(fullPath);
+      }
       return;
     }
     await client.openWorkspacePath(target.projectId, target.relPath, OPEN_MODE[action], target.seatId);

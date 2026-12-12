@@ -60,6 +60,7 @@ async fn create_second_project_and_seat(daemon: &DaemonHandle, repo_path: Option
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
+            auto_wake: None,
             trusted: false,
             default_approval_mode: None,
             agent_wakes: true,
@@ -99,6 +100,7 @@ async fn create_second_project_and_seat(daemon: &DaemonHandle, repo_path: Option
             trust_profile: TrustProfile::Untrusted,
             user_paused: false,
             user_asleep: false,
+            auto_wake: None,
         })
         .await
         .unwrap();
@@ -846,6 +848,7 @@ async fn board_list_tasks_and_task_management_lifecycle() {
             effort: None,
             approval_mode: None,
             autonomy_mode: None,
+            auto_wake: None,
         })
         .await
         .unwrap();
@@ -1007,6 +1010,7 @@ async fn partner_rename_uses_live_names_and_stable_seat_mentions() {
             effort: None,
             approval_mode: None,
             autonomy_mode: None,
+            auto_wake: None,
         })
         .await
         .unwrap();
@@ -1309,6 +1313,7 @@ async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
             effort: None,
             approval_mode: None,
             autonomy_mode: Some(acr_core::domain::AutonomyMode::WorkFocused),
+            auto_wake: None,
         })
         .await
         .unwrap();

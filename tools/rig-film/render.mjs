@@ -39,7 +39,7 @@ await esbuild.build({
   format: "iife",
   nodePaths: [join(root, "apps", "web", "node_modules")],
   alias: { "@acr/shared-types": join(root, "packages", "shared-types", "src", "index.ts") },
-  define: { ART: JSON.stringify(art) },
+  define: { "import.meta.env": JSON.stringify({ BASE_URL: "/", DEV: false }), ART: JSON.stringify(art) },
   loader: { ".json": "json" },
   logLevel: "error",
 });

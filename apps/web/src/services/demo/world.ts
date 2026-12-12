@@ -1,4 +1,5 @@
 /** Mutable in-memory world backing the local sandbox (fresh deep copies of every seed). */
+import { DEFAULT_AUTO_WAKE_SETTINGS } from "@acr/shared-types";
 import type {
   ActivityWireEntry,
   CampusSnapshot,
@@ -61,6 +62,7 @@ export const DEMO_SETTINGS: GuildSettings = {
   defaultModels: {},
   preferredUserName: "",
   stayAwakeMinutes: 15,
+  autoWake: DEFAULT_AUTO_WAKE_SETTINGS,
 };
 
 /** Seeded branches for the starter pods; freshly founded pods start on `main`. */

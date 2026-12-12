@@ -1,5 +1,6 @@
 import type {
   ApprovalChoice,
+  SubagentSummary,
   ApprovalFullPayloadView,
   ApprovalId,
   ApprovalMode,
@@ -78,6 +79,7 @@ export type HydrationState = "idle" | "loading" | "ready" | "error";
  * composer's draft entries; the send path turns them into `artifactMentions` and attributed context blocks.
  */
 export interface PromptSubmitExtras extends Omit<PromptExtras, "artifactMentions"> {
+  command?: { commandId: string; args: string; catalogRevision: number };
   clientRequestId?: string;
   artifactMentions?: readonly ArtifactDraftRef[];
   lineComments?: readonly DraftLineComment[];
@@ -224,7 +226,7 @@ export interface GuildSeatActions {
   setSeatAutonomyMode: (seatId: SeatId, mode: AutonomyMode) => Promise<void>;
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
   stopSeatBackgroundTasks: (seatId: SeatId) => Promise<void>;
-  interruptSeat: (seatId: SeatId) => Promise<void>;
+  interruptSeat: (seatId: SeatId, child?: SubagentSummary | null) => Promise<void>;
   awardReward: (seatId: SeatId, input: RewardInput) => Promise<RewardEvent | null>;
   /** Two-Layer Drag Guard outcome: re-seat in-pod, summary-fork move, or summon a new seat. */
   relocateSeat: (request: SeatRelocationRequest) => Promise<boolean>;

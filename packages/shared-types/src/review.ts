@@ -71,8 +71,19 @@ export interface WorkingTreeQuery {
   seatId?: SeatId;
 }
 
+export type WorkingTreeDiffScope = "combined" | "staged" | "unstaged";
+
 export interface WorkingTreeFileQuery extends WorkingTreeQuery {
   path: string;
+  scope?: WorkingTreeDiffScope;
+}
+
+export interface WorkingTreeSideChange {
+  status: WorkingTreeFile["status"];
+  oldPath: string | null;
+  additions: number;
+  deletions: number;
+  binary: boolean;
 }
 
 export interface WorkingTreeFile {
@@ -84,6 +95,8 @@ export interface WorkingTreeFile {
   binary: boolean;
   staged?: boolean;
   unstaged?: boolean;
+  stagedChange?: WorkingTreeSideChange | null;
+  unstagedChange?: WorkingTreeSideChange | null;
 }
 
 export interface WorkingTreeChanges {
@@ -98,12 +111,26 @@ export interface GitBranchInfo {
   isCurrent: boolean;
 }
 
+export type GitDiscardScope = "unstaged" | "all";
+
+export interface GitPushTarget {
+  branch: string;
+  commit: string;
+  remote: string;
+  destination: string;
+  repository: string;
+  fingerprint: string;
+  publish: boolean;
+}
+
 export type GitAction =
+  | { kind: "preview_push" }
+  | { kind: "push"; target: GitPushTarget }
   | { kind: "stage_files"; paths: string[] }
   | { kind: "unstage_files"; paths: string[] }
   | { kind: "stage_all" }
   | { kind: "unstage_all" }
-  | { kind: "discard_files"; paths: string[] }
+  | { kind: "discard_files"; paths: string[]; scope?: GitDiscardScope }
   | { kind: "commit"; message: string }
   | { kind: "checkout_branch"; name: string; create?: boolean };
 
@@ -113,6 +140,7 @@ export interface GitActionRequest extends WorkingTreeQuery {
 }
 
 export interface GitActionResult {
+  push?: GitPushTarget;
   ok: boolean;
   message: string;
   commitSha: string | null;

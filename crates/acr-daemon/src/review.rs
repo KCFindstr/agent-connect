@@ -101,7 +101,7 @@ impl DaemonHandle {
             .mention_folder(&query.tree.project_id, query.tree.seat_id.as_deref())
             .await?;
         let git = ReviewGit::open(folder).await?.ok_or_else(file_not_found)?;
-        git.file_diff(&query.path).await
+        git.file_diff(&query.path, query.scope).await
     }
 
     pub async fn list_git_branches(
@@ -137,7 +137,9 @@ impl DaemonHandle {
                 "An agent is currently working in this folder. Wait for the turn to finish or stop it before running this Git action.",
             ));
         }
-        crate::git_actions::run_git_action(folder, request.action).await
+        let project = self.store().get_project(&request.tree.project_id).await?;
+        crate::git_actions::run_git_action_with_trust(folder, request.action, project.trusted)
+            .await
     }
 }
 

@@ -837,7 +837,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     }
     if (!seatId) throw new DaemonClientError("NOT_FOUND", "Seat not found");
     const seat = requireManagedDemoSeat(world, seatId);
-    if (request.input.kind !== "literal_prompt" && (request.artifactMentions?.length ?? 0) > 0) {
+    const nativeTurn = request.input.kind === "registry_command" && /^(plan$|skill:|plugin:)/.test(request.input.request.commandId);
+    if (!nativeTurn && request.input.kind !== "literal_prompt" && (request.artifactMentions?.length ?? 0) > 0) {
       throw new DaemonClientError("INVALID_INPUT", "artifactMentions are only supported on literal prompts");
     }
     const resolvedArtifactBlocks = validateDemoArtifactMentions(world, seat.projectId, request.artifactMentions ?? []);
@@ -848,7 +849,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       throw new DaemonClientError("POLICY_DENIED", "This command runs only in the CLI's own terminal.");
     }
     const attachments = draftFiles.resolve(request.attachmentIds ?? []);
-    if (request.input.kind !== "literal_prompt" && attachments.length) {
+    if (!nativeTurn && request.input.kind !== "literal_prompt" && attachments.length) {
       throw new DaemonClientError("INVALID_INPUT", "Attachments require a literal prompt");
     }
     if (request.input.kind === "literal_prompt" && !request.input.text.trim() && !attachments.length) {
@@ -1298,7 +1299,23 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       scheduler.emitSnapshot();
       return pod;
     }),
-    resolveWorkspaceFullPath: () => unsupported("Demo Sandbox", "Workspace path actions"),
+    resolveWorkspaceFullPath: (projectId, relPath, seatId) => respond(() => {
+      const pod = world.snapshot.projects.find((item) => item.id === projectId);
+      if (!pod) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+      const seat = seatId ? world.snapshot.seats.find((item) => item.seatId === seatId) : null;
+      if (seatId && (!seat || seat.projectId !== projectId)) {
+        throw new DaemonClientError("NOT_FOUND", "Unknown seat in project");
+      }
+      const runtime = seat ? world.snapshot.runtimes.find((item) => item.seatId === seat.seatId) : null;
+      const basePath = (runtime?.workspace?.displayPath?.trim() || pod.repoPath?.trim() || "").replace(/[\\/]+$/, "");
+      if (!basePath) throw new DaemonClientError("NOT_FOUND", "Project has no workspace folder");
+      const cleanRel = relPath.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+|\/+$/g, "");
+      if (!cleanRel || cleanRel === ".") return basePath;
+      if (cleanRel.split("/").some((segment) => segment === "..")) {
+        throw new DaemonClientError("INVALID_INPUT", "Path escapes the workspace");
+      }
+      return `${basePath}/${cleanRel}`;
+    }),
     openWorkspacePath: () => unsupported("Demo Sandbox", "Workspace path actions"),
     removeWorktree: (request) => respond(() => {
       const runtime = world.snapshot.runtimes.find((item) => `wt-${item.seatId}` === request.worktreeId);
@@ -1333,8 +1350,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     createSeatPreset: (draft) => respond(() => management.savePreset(null, draft)),
     updateSeatPreset: (presetId, draft) => respond(() => management.savePreset(presetId, draft)),
     deleteSeatPreset: (presetId) => respond(() => management.deletePreset(presetId)),
-    interruptTurn: ({ seatId, expectedTurnId }) =>
+    interruptTurn: ({ seatId, expectedTurnId, threadScope }) =>
       respond(() => {
+        if (threadScope?.kind === "child") return { interrupted: false };
         requireSeat(ctx, seatId);
         const running = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.activeOperation ?? null;
         if (expectedTurnId && running?.harnessTurnId !== expectedTurnId) throw new DaemonClientError("CONFLICT", "The turn is no longer running");
@@ -1429,7 +1447,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         }
         return Promise.resolve({ mime: generated.mime, bytes: generated.bytes.slice() });
       }
-      return readDemoArtifact(artifactId);
+      return readDemoArtifact(artifactId, useLocaleStore.getState().locale);
     },
     readWorkspaceFile: (projectId, relPath, options) =>
       respond((): WorkspaceFileView => {
@@ -1885,6 +1903,23 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         world.settings = { ...settings, revision: nextRevision };
         world.activity = world.activity.slice(0, settings.activityRetention);
         return { ...world.settings };
+      }),
+    listWakePrompts: (locale) =>
+      respond(() => {
+        const zh = (locale ?? world.settings.locale).toLowerCase().startsWith("zh");
+        return zh
+          ? [
+              { key: "look_around", label: "四处看看", prompt: "看看小屋动态、白板和最近事件。只有需要你处理的事情时才行动，否则用简短的一句话回复即可。" },
+              { key: "board_triage", label: "整理白板任务", prompt: "查看白板和自己名下的未完成任务。认领一项适合你的待接取任务，或简短更新你当前任务的进度。" },
+              { key: "status_note", label: "同步进展", prompt: "在白板发一条简短的状态更新：说明上次巡检以来做了什么，以及下一步计划。" },
+              { key: "social", label: "打声招呼", prompt: "向同伴打个招呼，或回应一下伙伴刚才的动态。保持在一句话以内，并遵守你的自主度设置。" },
+            ]
+          : [
+              { key: "look_around", label: "Look around", prompt: "Look at the room, the board, and recent events. Act only if something needs you. Otherwise reply in one short line." },
+              { key: "board_triage", label: "Board triage", prompt: "Read the board and your open tasks. Claim one unowned task that fits you, or post a short status on yours." },
+              { key: "status_note", label: "Status note", prompt: "Post a one-line status to the board: what you did since your last check-in and what is next." },
+              { key: "social", label: "Social", prompt: "Say hello or react to something a guildmate did. Keep it to one line. Stay within your autonomy mode." },
+            ];
       }),
     listDevices: () => respond(() => world.devices),
     revokeDevice: (deviceId) =>

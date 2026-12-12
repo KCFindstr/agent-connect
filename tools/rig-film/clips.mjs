@@ -7,6 +7,10 @@ export const clips = [
   { n: "idle", frames: 36, step: 5 },
   { n: "turn", turn: true, frames: 32, step: 4 },
   { n: "idle_back", back: true, frames: 36, step: 5 },
+  ...["modern", "fantasy", "cyberpunk"].flatMap((theme) =>
+    ["morning", "afternoon", "lantern-evening"].map((light) =>
+      ({ n: "rim_" + theme + "_" + light, theme, light, frames: 1 }))),
+  { n: "gait_check", speedRamp: true, frames: 48, step: 4 },
   { n: "walk", moving: true, frames: 24, step: 4 },
   { n: "walk_left", moving: true, facing: -1, frames: 24, step: 4 },
   { n: "walk_back", moving: true, back: true, frames: 24, step: 4 },

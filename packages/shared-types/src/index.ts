@@ -1,4 +1,5 @@
 export * from "./activity";
+export * from "./autoWake";
 export * from "./chat";
 export * from "./ids";
 export * from "./domain";

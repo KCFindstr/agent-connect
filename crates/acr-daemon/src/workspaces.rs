@@ -87,9 +87,12 @@ pub(crate) async fn choose_workspace(
     if store.reserve_workspace(&seat.seat_id, &repo).await? {
         return Ok(Workspace::folder(WorkspaceKind::Repository, repo));
     }
-    let Some(split) = worktrees.split_repo(&repo).await else {
-        return shared_folder(WorkspaceKind::Repository, repo).await;
-    };
+    let split = worktrees.split_repo(&repo).await.ok_or_else(|| {
+        CoreError::rejected(
+            RejectionCode::Conflict,
+            "Cannot isolate this folder. Use a supported Git repository with a commit or turn off Use worktrees to share it.",
+        )
+    })?;
     let _project_guard = worktrees.lock_project(&project.id).await;
     if store.count_project_worktrees(&project.id).await? >= MAX_PROJECT_WORKTREES {
         return Err(CoreError::rejected(
@@ -97,7 +100,7 @@ pub(crate) async fn choose_workspace(
             "this project already has the most worktrees it can have; remove one first",
         ));
     }
-    let worktree = match worktrees
+    let worktree = worktrees
         .create(
             &split,
             &project.id,
@@ -105,20 +108,7 @@ pub(crate) async fn choose_workspace(
             project.worktree_base_branch.as_deref(),
             project.worktree_branch_prefix.as_deref(),
         )
-        .await
-    {
-        Ok(worktree) => worktree,
-        Err(err)
-            if project.worktree_base_branch.is_some()
-                || project.worktree_branch_prefix.is_some() =>
-        {
-            return Err(err)
-        }
-        Err(err) => {
-            tracing::warn!(seat_id = %seat.seat_id, error = %err, "no worktree; sharing the project folder directly");
-            return shared_folder(WorkspaceKind::Repository, repo).await;
-        }
-    };
+        .await?;
     store.record_managed_worktree(&worktree).await?;
     Ok(Workspace::worktree(worktree))
 }
@@ -246,7 +236,7 @@ pub(crate) async fn workspace_views(
                 let taken = rows.iter().any(|other| {
                     other.seat_id != row.seat_id && other.bound_path.as_ref() == Some(repo)
                 });
-                if taken && !own {
+                if row.use_worktrees && taken && !own {
                     continue;
                 }
                 (WorkspaceKind::Repository, repo.clone())

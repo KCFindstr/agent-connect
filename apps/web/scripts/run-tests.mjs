@@ -110,7 +110,9 @@ try {
   console.log(`PASS diffHunkModel.test.ts (${diffHunkMod.runDiffHunkModelTests().passed} groups)`);
 
   const exportConvMod = await server.ssrLoadModule("/src/features/shared/exportConversation.test.ts");
-  console.log(`PASS exportConversation.test.ts (${exportConvMod.runExportConversationTests()} groups)`);
+  const exportGroups =
+    exportConvMod.runExportConversationTests() + (await exportConvMod.runExportConversationAsyncTests());
+  console.log(`PASS exportConversation.test.ts (${exportGroups} groups)`);
 
   const workSummaryMod = await server.ssrLoadModule("/src/features/shared/workSummary.test.ts");
   console.log(`PASS workSummary.test.ts (${workSummaryMod.runWorkSummaryTests().passed} groups)`);
@@ -125,6 +127,7 @@ try {
   console.log(`PASS deliverComments.test.ts (${deliverCommentsMod.runDeliverCommentsTests().passed} groups)`);
 
   for (const [path, suite] of [
+    ["/src/features/shared/ChatTimeline.test.ts", "runChatTimelineTests"],
     ["/src/features/review/peerDiffReview.test.ts", "runPeerDiffReviewTests"],
     ["/src/stores/liveTaskList.test.ts", "runLiveTaskListTests"],
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
@@ -141,6 +144,9 @@ try {
 
   const undoMod = await server.ssrLoadModule("/src/features/inspector/undoModel.test.tsx");
   console.log(`PASS undoModel.test.tsx (${undoMod.runUndoModelTests().passed} groups)`);
+
+  const gitChangesMod = await server.ssrLoadModule("/src/features/inspector/gitChangesModel.test.tsx");
+  console.log(`PASS gitChangesModel.test.tsx (${gitChangesMod.runGitChangesModelTests().passed} groups)`);
 
   const splitMod = await server.ssrLoadModule("/src/features/inspector/splitLayout.test.tsx");
   console.log(`PASS splitLayout.test.tsx (${splitMod.runSplitLayoutTests().passed} groups)`);
@@ -247,6 +253,12 @@ try {
   console.log(`PASS richOutput.test.tsx (${richOutputRes.passed} groups)`);
 
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
+  const autoWakeMod = await server.ssrLoadModule("/src/features/auto-wake/autoWakeResolve.test.ts");
+  const autoWakeRes = autoWakeMod.runAutoWakeResolveTests();
+  console.log(`PASS autoWakeResolve.test.ts (${autoWakeRes.passed} groups)`);
+  const autoWakeBlockMod = await server.ssrLoadModule("/src/features/auto-wake/AutoWakeSettingsBlock.test.tsx");
+  const autoWakeBlockRes = autoWakeBlockMod.runAutoWakeSettingsBlockTests();
+  console.log(`PASS AutoWakeSettingsBlock.test.tsx (${autoWakeBlockRes.passed} groups)`);
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);
   if (enKeys.length !== zhKeys.length) {

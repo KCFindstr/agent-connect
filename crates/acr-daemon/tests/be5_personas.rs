@@ -300,11 +300,17 @@ async fn a_new_conversation_gets_its_persona_with_its_instructions() {
         project.collaboration_mode,
         acr_core::domain::AutonomyMode::Living,
     );
-    let style = launch
+    let after_guide = launch
         .instructions
         .strip_prefix(&guide)
         .expect("the guide comes first");
-    assert!(style.trim_start().starts_with('['));
+    let (folder_note, style) = after_guide
+        .trim_start()
+        .split_once("\n\n")
+        .expect("folder note precedes the persona block");
+    assert!(folder_note.starts_with("Working folder "));
+    assert!(folder_note.contains("Preserve their edits. When collaborating"));
+    assert!(style.starts_with('['));
     assert!(style.contains(&format!("> {VOICE}")));
     // It is told once. Later prompts stay as they are.
     let second = fixture.run("second").await;

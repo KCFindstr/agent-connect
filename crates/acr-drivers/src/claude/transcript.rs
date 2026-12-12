@@ -43,6 +43,41 @@ fn open_session(home: &Path, session_id: &str) -> Option<std::fs::File> {
     found
 }
 
+/// Match --resume-session-at to the last completed, main-chain conversation record.
+pub(super) fn fork_checkpoint(home: &Path, session: &str) -> Option<String> {
+    let file = open_session(home, session)?;
+    if file.metadata().ok()?.len() > MAX_SCAN_BYTES {
+        return None;
+    }
+    let mut input = BufReader::new(file);
+    let mut bytes = Vec::new();
+    let mut last = None;
+    loop {
+        bytes.clear();
+        let (read, oversize) = next_line(&mut input, &mut bytes).ok()?;
+        if read == 0 {
+            return last;
+        }
+        if oversize {
+            return None;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if value["sessionId"].as_str() == Some(session)
+            && value["isSidechain"].as_bool() != Some(true)
+            && matches!(value["type"].as_str(), Some("assistant" | "user"))
+        {
+            if let Some(id) = value["uuid"]
+                .as_str()
+                .filter(|id| is_native_session_uuid(id))
+            {
+                last = Some(id.to_owned());
+            }
+        }
+    }
+}
+
 pub(super) fn rewind_parent(
     home: &Path,
     session_id: &str,
@@ -393,6 +428,30 @@ mod tests {
         std::fs::create_dir(&duplicate).unwrap();
         std::fs::copy(&file, duplicate.join(file.file_name().unwrap())).unwrap();
         assert!(read(&home, session, "wanted").is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn fork_checkpoint_preserves_last_valid_uuid_past_synthetic_records() {
+        let home = std::env::temp_dir().join(format!("acr-checkpoint-{}", uuid::Uuid::new_v4()));
+        let project = home.join(".claude/projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let session = "12345678-0000-0000-0000-000000000000";
+        let valid_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let file = project.join(format!("{session}.jsonl"));
+        std::fs::write(
+            &file,
+            format!(
+                concat!(
+                    "{{\"sessionId\":\"{0}\",\"type\":\"assistant\",\"uuid\":\"{1}\"}}\n",
+                    "{{\"sessionId\":\"{0}\",\"type\":\"user\",\"uuid\":\"synthetic-meta\"}}\n",
+                    "{{\"sessionId\":\"{0}\",\"type\":\"assistant\"}}\n"
+                ),
+                session, valid_uuid
+            ),
+        )
+        .unwrap();
+        assert_eq!(fork_checkpoint(&home, session).as_deref(), Some(valid_uuid));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

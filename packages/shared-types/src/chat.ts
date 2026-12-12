@@ -1,3 +1,4 @@
+import type { BuiltinWakePrompt } from "./autoWake";
 import type { DaemonEpoch, IsoTimestamp, ProjectId, SeatId } from "./ids";
 
 import type { PromptAttachment } from "./policy";
@@ -31,6 +32,8 @@ export type ChatWireEntry = ChatWireEntryBase & (
   | { kind: "activity"; activity: ChatActivityKind; attempt?: number; maxAttempts?: number }
   /** The CLI's own live summary of the running turn; never shown as a row. */
   | { kind: "status"; text: string }
+  /** System marker for an automated scheduled check-in turn. */
+  | { kind: "scheduled_wake"; promptKey?: BuiltinWakePrompt | null }
 );
 
 /** Native turn phases: context compaction and API retries. */

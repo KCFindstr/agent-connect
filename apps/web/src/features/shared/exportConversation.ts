@@ -1,5 +1,125 @@
-/** Formats chat timeline entries as Markdown and triggers browser downloads. */
-import type { ChatEntry, ChatMessageEntry } from "../../services";
+/** Formats chat timeline entries as Markdown, loads full paginated threads, and downloads `.md` files. */
+import type { ChatEntry, ChatMessageEntry, ChatThreadKey, ChatThreads } from "../../services";
+import { chatEntryKey, compareChatEntries, reconcileChatEntry } from "../../services/chatHistory";
+
+export const DEFAULT_EXPORT_PAGE_LIMIT = 64;
+
+export type ConversationExportErrorCode = "scope_changed" | "invalid_cursor" | "history_unavailable";
+
+export class ConversationExportError extends Error {
+  readonly code: ConversationExportErrorCode;
+
+  constructor(code: ConversationExportErrorCode, message?: string) {
+    super(message ?? code);
+    this.name = "ConversationExportError";
+    this.code = code;
+  }
+}
+
+export interface ChatHistoryPageFetcher {
+  (query: {
+    threadKey?: string;
+    beforeSeq?: number;
+    limit?: number;
+  }): Promise<{ threads: ChatThreads; cursors: Record<string, number | null> }>;
+}
+
+export interface LoadFullConversationOptions {
+  threadKey: ChatThreadKey;
+  fetchPage: ChatHistoryPageFetcher;
+  getLiveEntries: () => readonly ChatEntry[];
+  isScopeActive?: () => boolean;
+  pageSize?: number;
+}
+
+export function resolveNextConversationCursor(
+  beforeSeq: number | undefined,
+  rawNextCursor: number | null | undefined,
+  seenCursors: ReadonlySet<number>,
+): number | null {
+  const nextCursor = rawNextCursor ?? null;
+  if (nextCursor === null) return null;
+  if (
+    typeof nextCursor !== "number" ||
+    !Number.isFinite(nextCursor) ||
+    nextCursor < 0 ||
+    (beforeSeq !== undefined && nextCursor >= beforeSeq) ||
+    seenCursors.has(nextCursor)
+  ) {
+    throw new ConversationExportError("invalid_cursor", `Invalid chat history pagination cursor: ${String(rawNextCursor)}`);
+  }
+  return nextCursor;
+}
+
+export function mergeConversationEntries(
+  fetchedPagesNewestFirst: readonly (readonly ChatEntry[])[],
+  liveEntries: readonly ChatEntry[],
+): ChatEntry[] {
+  const byKey = new Map<string, ChatEntry>();
+  const keyById = new Map<string, string>();
+
+  const insert = (entry: ChatEntry): void => {
+    const entryKey = chatEntryKey(entry);
+    const existingKey = byKey.has(entryKey) ? entryKey : keyById.get(entry.id);
+    if (existingKey === undefined) {
+      byKey.set(entryKey, entry);
+      keyById.set(entry.id, entryKey);
+      return;
+    }
+    const existing = byKey.get(existingKey)!;
+    const merged = reconcileChatEntry(existing, entry);
+    const nextKey = chatEntryKey(merged);
+    if (nextKey !== existingKey) {
+      byKey.delete(existingKey);
+    }
+    byKey.set(nextKey, merged);
+    keyById.set(existing.id, nextKey);
+    keyById.set(entry.id, nextKey);
+    keyById.set(merged.id, nextKey);
+  };
+
+  for (let i = fetchedPagesNewestFirst.length - 1; i >= 0; i -= 1) {
+    const page = fetchedPagesNewestFirst[i];
+    if (!page) continue;
+    for (const entry of page) insert(entry);
+  }
+  for (const entry of liveEntries) {
+    insert(entry);
+  }
+
+  return [...byKey.values()].sort(compareChatEntries);
+}
+
+export async function loadFullConversationEntries(options: LoadFullConversationOptions): Promise<ChatEntry[]> {
+  const { threadKey, fetchPage, getLiveEntries, isScopeActive, pageSize = DEFAULT_EXPORT_PAGE_LIMIT } = options;
+  const checkScope = (): void => {
+    if (isScopeActive && !isScopeActive()) {
+      throw new ConversationExportError("scope_changed", "Session scope changed while loading conversation history");
+    }
+  };
+
+  const fetchedPages: (readonly ChatEntry[])[] = [];
+  const seenCursors = new Set<number>();
+  let beforeSeq: number | undefined;
+
+  while (true) {
+    checkScope();
+    const page = await fetchPage({
+      threadKey,
+      limit: pageSize,
+      ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+    });
+    checkScope();
+    fetchedPages.push(page.threads[threadKey] ?? []);
+    const nextCursor = resolveNextConversationCursor(beforeSeq, page.cursors[threadKey], seenCursors);
+    if (nextCursor === null) break;
+    seenCursors.add(nextCursor);
+    beforeSeq = nextCursor;
+  }
+
+  checkScope();
+  return mergeConversationEntries(fetchedPages, getLiveEntries());
+}
 
 export interface FormatConversationMarkdownOptions {
   title: string;
@@ -33,6 +153,10 @@ function formatEntryMarkdown(entry: ChatEntry): string | null {
   switch (entry.kind) {
     case "status":
       return null;
+    case "scheduled_wake": {
+      const label = entry.promptKey ? entry.promptKey.replace(/_/g, " ") : "custom";
+      return `*Check-in · ${label} (${entry.createdAt})*`;
+    }
     case "message": {
       const header = `### ${messageAuthorLabel(entry)} (${entry.createdAt})`;
       const bodyParts: string[] = [];

@@ -113,7 +113,7 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
 
   return (
     <div className="flex flex-col gap-4">
-      <p className="text-[12.5px] leading-snug text-ink-muted">{t(TAB_META[tab].description)}</p>
+      {(!archived || tab !== "dangerZone") && <p className="text-[12.5px] leading-snug text-ink-muted">{t(TAB_META[tab].description)}</p>}
       {archived && tab !== "dangerZone" ? <ArchivedNotice canOpenStorage={navigator.canBuild} /> : null}
       {/* One identity draft spans Overview and Workspace & Git, so a tab switch never drops unsaved edits. */}
       <ProjectIdentityEditorProvider confirmedKey={keys.identity} pod={pod}>

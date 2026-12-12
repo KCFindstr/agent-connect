@@ -38,7 +38,7 @@ import {
   viewMatchesApproval,
 } from "../selectors";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
-import { captureScopeOrigin, getClient, isScopeOriginActive, mergeRewardEvents, reportError, upsertThreadEntry } from "./support";
+import { captureScopeOrigin, getClient, isScopeOriginActive, mergeThreads, mergeRewardEvents, reportError, upsertThreadEntry } from "./support";
 import type { ApprovalDecisionInput, GuildSeatActions } from "./types";
 import { playSound } from "../soundChoices";
 
@@ -67,6 +67,21 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
   const submitting = new Set<ApprovalId>();
   /** `clientRequestId`s kept for ambiguous retries, keyed by approval + chosen option. */
   const retryIds = new Map<string, ClientRequestId>();
+
+  const loadForkHistory = async (seatId: SeatId): Promise<void> => {
+    const origin = captureScopeOrigin(get);
+    if (!get().capabilities.chatHistory) return;
+    try {
+      const page = await origin.client.getChatHistoryPage({ threadKey: seatThreadKey(seatId), limit: 64 });
+      if (!isScopeOriginActive(get, origin)) return;
+      set((state) => ({
+        chatByThread: mergeThreads(page.threads, state.chatByThread),
+        chatCursorByThread: { ...state.chatCursorByThread, ...page.cursors },
+      }));
+    } catch (error) {
+      if (isScopeOriginActive(get, origin)) reportError(error);
+    }
+  };
 
   const capable = (key: Exclude<keyof TransportCapabilities, "runtimeDetail">, operation: string): boolean => {
     if (get().capabilities[key]) return true;
@@ -315,10 +330,10 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
     },
 
-    interruptSeat: async (seatId) => {
+    interruptSeat: async (seatId, child) => {
       if (!capable("interruptTurn", translateCurrent("inspector.interrupt"))) return;
-      const expectedTurnId = findRuntime(get().snapshot, seatId)?.activeOperation?.harnessTurnId ?? null;
-      const retryKey = `interrupt|${seatId}|${expectedTurnId ?? ""}`;
+      const expectedTurnId = child ? null : findRuntime(get().snapshot, seatId)?.activeOperation?.harnessTurnId ?? null;
+      const retryKey = `interrupt|${seatId}|${child?.childId ?? ""}|${expectedTurnId ?? ""}`;
       if (submitting.has(retryKey)) return;
       submitting.add(retryKey);
       const clientRequestId = retryIds.get(retryKey) ?? newClientRequestId();
@@ -326,12 +341,12 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       try {
         const { interrupted } = await getClient().interruptTurn({
           seatId,
-          threadScope: { kind: "lead" },
+          threadScope: child ? { kind: "child", childId: child.childId, nativeThreadId: child.nativeThreadId } : { kind: "lead" },
           expectedTurnId,
           clientRequestId,
         });
         retryIds.delete(retryKey);
-        set((state) => {
+        if (!child) set((state) => {
           const entries = Object.entries(state.pendingSubmitByThread).filter(([, rec]) => rec.seatId !== seatId);
           return entries.length === Object.keys(state.pendingSubmitByThread).length
             ? state
@@ -410,8 +425,9 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       const seat = relocated.seat;
       if (!ok || seat === null) return false;
       await refreshAuthoritative();
-      if (request.strategy !== "same_pod") {
-        const key = request.strategy === "summon_new" ? "dragGuard.note.summoned" : "dragGuard.note.forked";
+      if (request.strategy === "summary_fork") await loadForkHistory(seat.seatId);
+      if (request.strategy === "summon_new") {
+        const key = "dragGuard.note.summoned";
         const entry = systemMessage(translateCurrent(key, { pod: pod?.name ?? request.targetProjectId }));
         set((state) => ({ chatByThread: upsertThreadEntry(state.chatByThread, seatThreadKey(seat.seatId), entry) }));
       }
@@ -438,18 +454,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         }),
       );
       if (seat) {
-        try {
-          const page = await getClient().getChatHistoryPage({ threadKey: seat.seatId, limit: 64 });
-          const entries = page.threads[seat.seatId];
-          if (entries) {
-            set((state) => ({
-              chatByThread: { ...state.chatByThread, [seat.seatId]: entries },
-              chatCursorByThread: { ...state.chatCursorByThread, [seat.seatId]: page.cursors[seat.seatId] ?? null },
-            }));
-          }
-        } catch {
-          // Best-effort initial fetch of copied chat history; live hydration will reconcile.
-        }
+        await loadForkHistory(seat.seatId);
         void get().refreshCommandCatalog(seat.seatId, { silent: true });
         playSound("complete");
       }

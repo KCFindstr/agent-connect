@@ -87,6 +87,10 @@ function hasReviewContext(draft: Draft): boolean {
   return draft.lineComments.length > 0 || draft.imageAnnotations.length > 0;
 }
 
+function isNativeTurnCommandId(commandId: string): boolean {
+  return commandId === "plan" || /^(skill|plugin):/.test(commandId);
+}
+
 function resolveArtifactProjectId(
   artifactId: string,
   artifactMentions: readonly ArtifactDraftRef[],
@@ -180,6 +184,8 @@ export interface ComposerController {
   empty: boolean;
   canSend: boolean;
   reviewLimit: boolean;
+  /** Review context exceeds the per-turn cap for the current draft (including native-turn commands like `/plan`). */
+  blockedByReviewLimit: boolean;
   firstBatchCount: number;
   submitFirstBatch: () => void;
   /** Send would invoke a `/` command (the plain-text escape must stay visible). */
@@ -500,7 +506,10 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const empty = value.trim() === "" && attachments.files.length === 0 && !hasReviewContext(draftState);
   const reviewLimit = useMemo(() => !reviewContextFits(draftState), [draftState]);
   const firstBatchCount = useMemo(() => reviewLimit ? firstReviewBatch(draftState)?.count ?? 0 : 0, [draftState, reviewLimit]);
-  const canSend = ready && !empty && (!reviewLimit || invocation !== null);
+  const isNativeTurnInvocation = invocation?.kind === "match" && isNativeTurnCommandId(invocation.entry.commandId);
+  const nonNativeInvocation = invocation !== null && !isNativeTurnInvocation;
+  const blockedByReviewLimit = reviewLimit && !nonNativeInvocation;
+  const canSend = ready && !empty && !blockedByReviewLimit;
   const send = useCallback(
     async (asPlainText: boolean, firstBatch = false): Promise<void> => {
       const current = readDraft(draft);
@@ -516,8 +525,14 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         setActiveIndex(0);
         return;
       }
+      const nativeTurn = match !== null && isNativeTurnCommandId(match.entry.commandId);
+      if (match && !nativeTurn && (current.files.length || current.artifactMentions.length || hasReviewContext(current) || keptMentions(text, picked).length)) {
+        releaseDraftSendLock(draft);
+        pushToast({ tone: "warning", title: t("composer.commandContext") });
+        return;
+      }
       const batch = firstBatch ? firstReviewBatch(current) : null;
-      if ((!match && !reviewContextFits(batch ?? current)) || (firstBatch && !batch)) {
+      if (((!match || nativeTurn) && !reviewContextFits(batch ?? current)) || (firstBatch && !batch)) {
         releaseDraftSendLock(draft);
         pushToast({ tone: "warning", title: t("review.composer.limit") });
         return;
@@ -528,7 +543,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       setSelected(null);
       let ok = false;
       try {
-        if (match && commandSeatId) {
+        if (match && commandSeatId && !nativeTurn) {
           const response = await invokeSlashCommand(commandSeatId, match.entry, match.args, match.catalogRevision ?? undefined);
           ok = response !== null && response.kind !== "rejected";
         } else {
@@ -559,6 +574,11 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
             const allFiles = [...sentFiles, ...generated];
             const promptText = text || (hasReviewContext(current) ? t("review.composer.prompt") : "");
             const admission = await submitPrompt(target, promptText, {
+              ...(match && nativeTurn ? { command: {
+                commandId: match.entry.commandId,
+                args: match.args,
+                catalogRevision: match.catalogRevision ?? catalog?.catalogRevision ?? 0,
+              } } : {}),
               ...(allFiles.length === 0 ? {} : { attachmentIds: allFiles.map(({ attachmentId }) => attachmentId) }),
               ...(mentions.length === 0 ? {} : { mentions }),
               ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
@@ -595,7 +615,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         onSubmitted?.();
       }
     },
-    [ready, invocation, selected, applyValue, resetHistoryBrowse, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
+    [ready, invocation, catalog, selected, applyValue, resetHistoryBrowse, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -753,8 +773,9 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     empty,
     canSend,
     reviewLimit,
+    blockedByReviewLimit,
     firstBatchCount: ready ? firstBatchCount : 0,
-    submitFirstBatch: () => void send(true, true),
+    submitFirstBatch: () => void send(!isNativeTurnInvocation, true),
     wouldInvokeCommand: invocation !== null,
     acceptCommand,
     acceptMention,

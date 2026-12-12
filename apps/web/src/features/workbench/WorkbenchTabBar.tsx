@@ -9,7 +9,7 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { liveSeats, useGuildStore, useUiStore } from "../../stores";
-import { GuildPopover, cx } from "../../ui";
+import { GuildMenu, cx } from "../../ui";
 import { WorkbenchTabIcon, useWorkbenchTabMeta } from "./WorkbenchTabIcon";
 import { WORKBENCH_EXTRA_TAB_VIEWS, WORKBENCH_VIEW_META, isWorkbenchViewAvailable } from "./workbenchViews";
 import { openWorkbenchView } from "./workbenchOpeners";
@@ -288,49 +288,31 @@ export function WorkbenchTabBar({ group, groupActive, idBase, onContextMenu }: W
       >
         <Plus size={15} strokeWidth={2.4} aria-hidden="true" />
       </button>
-      <GuildPopover open={plusOpen} onClose={() => setPlusOpen(false)} anchorRef={plusRef} label={t("workbench.newTab")} className="min-w-[11rem]">
-        <div id={menuId} role="menu" aria-label={t("workbench.newTab")} className="flex flex-col gap-0.5 p-1">
-          {WORKBENCH_VIEW_META.map(({ view, labelKey, icon: Icon }) => {
-            const disabled = !isWorkbenchViewAvailable(view, availability);
-            return (
-              <button
-                key={view}
-                type="button"
-                role="menuitem"
-                disabled={disabled}
-                className="pcr-menu-item disabled:cursor-not-allowed disabled:opacity-45"
-                onClick={() => {
-                  setPlusOpen(false);
-                  openWorkbenchView(view, { groupId: group.id });
-                }}
-              >
-                <Icon size={15} aria-hidden="true" className="flex-none" />
-                <span className="min-w-0 truncate">{t(labelKey)}</span>
-              </button>
-            );
-          })}
-          <div role="separator" className="my-0.5 h-px bg-gold/40" />
-          {WORKBENCH_EXTRA_TAB_VIEWS.map(({ view, labelKey, icon: Icon }) => {
-            const disabled = !isWorkbenchViewAvailable(view, availability);
-            return (
-              <button
-                key={view}
-                type="button"
-                role="menuitem"
-                disabled={disabled}
-                className="pcr-menu-item disabled:cursor-not-allowed disabled:opacity-45"
-                onClick={() => {
-                  setPlusOpen(false);
-                  openWorkbenchView(view, { groupId: group.id });
-                }}
-              >
-                <Icon size={15} aria-hidden="true" className="flex-none" />
-                <span className="min-w-0 truncate">{t(labelKey)}</span>
-              </button>
-            );
-          })}
-        </div>
-      </GuildPopover>
+      <GuildMenu
+        id={menuId}
+        open={plusOpen}
+        onClose={() => setPlusOpen(false)}
+        anchorRef={plusRef}
+        align="end"
+        label={t("workbench.newTab")}
+        items={[
+          ...WORKBENCH_VIEW_META.map(({ view, labelKey, icon: Icon }) => ({
+            id: view,
+            label: t(labelKey),
+            icon: <Icon size={14} />,
+            disabled: !isWorkbenchViewAvailable(view, availability),
+            onSelect: () => openWorkbenchView(view, { groupId: group.id }),
+          })),
+          { kind: "separator" as const, id: "sep-extra" },
+          ...WORKBENCH_EXTRA_TAB_VIEWS.map(({ view, labelKey, icon: Icon }) => ({
+            id: view,
+            label: t(labelKey),
+            icon: <Icon size={14} />,
+            disabled: !isWorkbenchViewAvailable(view, availability),
+            onSelect: () => openWorkbenchView(view, { groupId: group.id }),
+          })),
+        ]}
+      />
     </div>
   );
 }

@@ -13,7 +13,6 @@ import {
   LinearFilter,
   LinearMipmapLinearFilter,
   RepeatWrapping,
-  SRGBColorSpace,
   Texture,
 } from "three";
 
@@ -30,6 +29,7 @@ import {
   createSunShaftCanvas,
   createZzzCanvas,
 } from "./ProceduralTextures";
+import { configureArtTexture, configureCharacterArtTexture } from "./world3d";
 import { computeArtScale } from "./spritePlanes";
 import type { FurnitureLayerSpec, FurnitureManifest, GuildTheme, RigManifest } from "./types";
 
@@ -54,6 +54,8 @@ interface TextureRequest {
   height: number;
   /** True for shared rig art, which always lives in `pack-default`. */
   defaultPackOnly?: boolean;
+  /** True for linear-premultiplied character rig/overlay WebPs rendered with `characterMaterials`. */
+  characterArt?: boolean;
 }
 
 /** Resolve ordered fetch URLs for a pack asset (shared rigs route straight to `pack-default`). */
@@ -354,7 +356,7 @@ export class AssetPackLoader {
   private collectRigRequests(rigs: RigManifest): Map<string, TextureRequest> {
     const map = new Map<string, TextureRequest>();
     const add = (file: string, width: number, height: number): void => {
-      if (!map.has(file)) map.set(file, { file, width, height, defaultPackOnly: true });
+      if (!map.has(file)) map.set(file, { file, width, height, defaultPackOnly: true, characterArt: true });
     };
     for (const character of Object.values(rigs.characters)) {
       for (const view of [character.front, character.back]) {
@@ -507,7 +509,7 @@ export class AssetPackLoader {
           releaseImage(url);
           throw new LoaderDestroyedError();
         }
-        return { request, texture: this.configure(new Texture(image), request.file), url, fallback: i > 0 };
+        return { request, texture: this.configure(new Texture(image), request.file, request.characterArt), url, fallback: i > 0 };
       } catch (error) {
         if (isLoaderDestroyedError(error)) throw error;
       }
@@ -516,22 +518,25 @@ export class AssetPackLoader {
     return { request, texture: this.buildFallbackTexture(request), url: null, fallback: true };
   }
 
-  private configure(texture: Texture, label: string): Texture {
+  private configure(texture: Texture, label: string, characterArt = false): Texture {
     texture.name = label;
-    texture.colorSpace = SRGBColorSpace;
+    if (characterArt) {
+      configureCharacterArtTexture(texture);
+    } else {
+      configureArtTexture(texture);
+    }
     texture.wrapS = ClampToEdgeWrapping;
     texture.wrapT = ClampToEdgeWrapping;
     texture.minFilter = LinearMipmapLinearFilter;
     texture.magFilter = LinearFilter;
     texture.generateMipmaps = true;
     texture.anisotropy = this.anisotropy;
-    texture.needsUpdate = true;
     return texture;
   }
 
   private buildFallbackTexture(request: TextureRequest): Texture {
     const canvas = createMissingTextureCanvas(request.width, request.height);
-    return this.configure(createCanvasTexture(canvas, `fallback:${request.file}`), `fallback:${request.file}`);
+    return this.configure(createCanvasTexture(canvas, `fallback:${request.file}`), `fallback:${request.file}`, request.characterArt);
   }
 
   private createFallback(request: TextureRequest): Texture {

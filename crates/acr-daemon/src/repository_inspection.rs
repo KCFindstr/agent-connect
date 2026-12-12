@@ -374,6 +374,18 @@ pub(crate) async fn inspect_worktree_status(input: &str) -> (Option<bool>, Optio
     }
 }
 
+/// Bounded fingerprint of a Git workspace combining HEAD OID and working-tree status/mtime token.
+/// Returns `None` for non-Git folders or if bounded inspection cannot complete.
+pub(crate) async fn workspace_tree_fingerprint(input: &str) -> Option<String> {
+    let status = inspect_bounded(input, WORKTREE_STATUS_TIMEOUT, true)
+        .await
+        .ok()?;
+    if !status.is_git {
+        return None;
+    }
+    status.contents_token
+}
+
 async fn inspect_bounded(
     input: &str,
     status_timeout: Duration,
@@ -462,11 +474,13 @@ async fn inspect_bounded(
             Ok(Ok(GitOutput::Finished(true, output))) => {
                 let dirty = !output.is_empty();
                 if include_token {
-                    result.contents_token =
-                        tokio::task::spawn_blocking(move || contents_token(&workspace, &output))
-                            .await
-                            .ok()
-                            .flatten();
+                    let head_marker = fs::read_to_string(scratch.0.join("HEAD")).ok();
+                    result.contents_token = tokio::task::spawn_blocking(move || {
+                        contents_token(&workspace, &output, head_marker.as_deref())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                 }
                 Some(dirty)
             }
@@ -480,8 +494,12 @@ async fn inspect_bounded(
     .map_err(|_| unavailable())?
 }
 
-fn contents_token(workspace: &Path, status: &[u8]) -> Option<String> {
+fn contents_token(workspace: &Path, status: &[u8], head_marker: Option<&str>) -> Option<String> {
     let mut digest = Sha256::new();
+    if let Some(head) = head_marker {
+        digest.update(head.as_bytes());
+        digest.update(b"\0");
+    }
     digest.update(status);
     if status.is_empty() {
         return Some(hex::encode(digest.finalize()));
@@ -813,9 +831,6 @@ impl ReviewGit {
             "--src-prefix=a/",
             "--dst-prefix=b/",
         ]);
-        if !self.git.has_head {
-            command.arg("--cached");
-        }
         Ok(command)
     }
 
@@ -831,19 +846,27 @@ impl ReviewGit {
             result.truncated = true;
             return Ok(result);
         }
-        let mut diff = self.diff_command()?;
-        diff.arg("--numstat").arg("-z");
-        if self.git.has_head {
-            diff.arg("HEAD");
-        }
-        let (status, stats) = tokio::try_join!(self.status(), self.output(diff, 1024 * 1024))?;
+        let mut staged_diff = self.diff_command()?;
+        staged_diff.args(["--cached", "--numstat", "-z"]);
+        let mut unstaged_diff = self.diff_command()?;
+        unstaged_diff.args(["--numstat", "-z"]);
+        let (status, staged_stats, unstaged_stats) = tokio::try_join!(
+            self.status(),
+            self.output(staged_diff, 1024 * 1024),
+            self.output(unstaged_diff, 1024 * 1024),
+        )?;
         let Some(status) = status else {
             result.truncated = true;
             return Ok(result);
         };
         result.files = parse_review_status(&status);
-        if let Some(stats) = stats {
-            apply_numstat(&mut result.files, &stats);
+        if let Some(stats) = staged_stats {
+            apply_numstat(&mut result.files, &stats, true);
+        } else {
+            result.truncated = true;
+        }
+        if let Some(stats) = unstaged_stats {
+            apply_numstat(&mut result.files, &stats, false);
         } else {
             result.truncated = true;
         }
@@ -855,7 +878,11 @@ impl ReviewGit {
         tokio::task::spawn_blocking(move || {
             let mut read_budget = acr_core::review::TURN_DIFF_LIMIT;
             for file in &mut result.files {
-                if file.status == WorkingTreeStatus::Untracked {
+                let is_untracked = file
+                    .unstaged_change
+                    .as_ref()
+                    .is_some_and(|change| change.status == WorkingTreeStatus::Untracked);
+                if is_untracked {
                     if read_budget < acr_core::review::FILE_DIFF_LIMIT {
                         result.truncated = true;
                         break;
@@ -865,11 +892,14 @@ impl ReviewGit {
                             crate::review::untracked_diff(&file.path, content.as_deref());
                         read_budget =
                             read_budget.saturating_sub(content.as_ref().map_or(0, Vec::len));
-                        file.additions = added;
-                        file.binary = binary;
+                        if let Some(change) = file.unstaged_change.as_mut() {
+                            change.additions = added;
+                            change.binary = binary;
+                        }
                         result.truncated |= diff.truncated;
                     }
                 }
+                sync_summary_stats(file);
             }
             result
         })
@@ -877,36 +907,93 @@ impl ReviewGit {
         .map_err(|_| unavailable())
     }
 
-    pub(crate) async fn file_diff(&self, path: &str) -> CoreResult<acr_core::review::FileDiff> {
-        use acr_core::review::{FileDiff, WorkingTreeStatus, FILE_DIFF_LIMIT};
+    pub(crate) async fn file_diff(
+        &self,
+        path: &str,
+        scope: acr_core::review::WorkingTreeDiffScope,
+    ) -> CoreResult<acr_core::review::FileDiff> {
+        use acr_core::review::{WorkingTreeDiffScope, WorkingTreeStatus, FILE_DIFF_LIMIT};
         let status = self.status().await?.ok_or_else(unavailable)?;
         let file = parse_review_status(&status)
             .into_iter()
             .find(|file| file.path == path)
             .ok_or_else(crate::review::file_not_found)?;
-        if file.status == WorkingTreeStatus::Untracked {
-            let root = self.git.workspace.clone();
-            return tokio::task::spawn_blocking(move || {
-                let content = crate::review::untracked_content(&root, &file.path)?;
-                Ok(crate::review::untracked_diff(&file.path, content.as_deref()).2)
-            })
-            .await
-            .map_err(|_| unavailable())?;
+        match scope {
+            WorkingTreeDiffScope::Staged => {
+                let Some(staged_change) = &file.staged_change else {
+                    return Err(crate::review::file_not_found());
+                };
+                let mut command = self.diff_command()?;
+                command.args(["--cached", "--unified=3", "--patch", "--"]);
+                command.arg(&file.path);
+                if let Some(old_path) = &staged_change.old_path {
+                    command.arg(old_path);
+                }
+                self.bounded_diff(command, FILE_DIFF_LIMIT).await
+            }
+            WorkingTreeDiffScope::Unstaged => {
+                let Some(unstaged_change) = &file.unstaged_change else {
+                    return Err(crate::review::file_not_found());
+                };
+                if unstaged_change.status == WorkingTreeStatus::Untracked {
+                    let root = self.git.workspace.clone();
+                    let rel_path = file.path.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        let content = crate::review::untracked_content(&root, &rel_path)?;
+                        Ok(crate::review::untracked_diff(&rel_path, content.as_deref()).2)
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
+                let mut command = self.diff_command()?;
+                command.args(["--unified=3", "--patch", "--"]);
+                command.arg(&file.path);
+                if let Some(old_path) = &unstaged_change.old_path {
+                    command.arg(old_path);
+                }
+                self.bounded_diff(command, FILE_DIFF_LIMIT).await
+            }
+            WorkingTreeDiffScope::Combined => {
+                if !file.staged
+                    && file
+                        .unstaged_change
+                        .as_ref()
+                        .is_some_and(|c| c.status == WorkingTreeStatus::Untracked)
+                {
+                    let root = self.git.workspace.clone();
+                    let rel_path = file.path.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        let content = crate::review::untracked_content(&root, &rel_path)?;
+                        Ok(crate::review::untracked_diff(&rel_path, content.as_deref()).2)
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
+                let mut command = self.diff_command()?;
+                if !self.git.has_head {
+                    command.arg("--cached");
+                }
+                command.args(["--unified=3", "--patch"]);
+                if self.git.has_head {
+                    command.arg("HEAD");
+                }
+                command.arg("--").arg(&file.path);
+                if let Some(old_path) = &file.old_path {
+                    command.arg(old_path);
+                }
+                self.bounded_diff(command, FILE_DIFF_LIMIT).await
+            }
         }
-        let mut command = self.diff_command()?;
-        command.args(["--unified=3", "--patch"]);
-        if self.git.has_head {
-            command.arg("HEAD");
-        }
-        command.arg("--").arg(&file.path);
-        if let Some(old_path) = &file.old_path {
-            command.arg(old_path);
-        }
-        Ok(match self.output(command, FILE_DIFF_LIMIT as u64).await? {
-            Some(bytes) => FileDiff::bound(
-                String::from_utf8_lossy(&bytes).into_owned(),
-                FILE_DIFF_LIMIT,
-            ),
+    }
+
+    async fn bounded_diff(
+        &self,
+        command: tokio::process::Command,
+        limit: usize,
+    ) -> CoreResult<acr_core::review::FileDiff> {
+        use acr_core::review::FileDiff;
+        Ok(match self.output(command, limit as u64).await? {
+            Some(bytes) => FileDiff::bound(String::from_utf8_lossy(&bytes).into_owned(), limit),
             None => FileDiff {
                 diff: String::new(),
                 truncated: true,
@@ -916,14 +1003,89 @@ impl ReviewGit {
     }
 }
 
-fn parse_review_status(bytes: &[u8]) -> Vec<acr_core::review::WorkingTreeFile> {
-    use acr_core::review::{WorkingTreeFile, WorkingTreeStatus::*};
-    let mut rows = Vec::new();
+fn side_status(code: u8) -> acr_core::review::WorkingTreeStatus {
+    use acr_core::review::WorkingTreeStatus::*;
+    match code {
+        b'A' => Added,
+        b'D' => Deleted,
+        b'R' | b'C' => Renamed,
+        b'?' => Untracked,
+        _ => Modified,
+    }
+}
+
+fn summary_status(
+    staged: Option<&acr_core::review::WorkingTreeSideChange>,
+    unstaged: Option<&acr_core::review::WorkingTreeSideChange>,
+) -> acr_core::review::WorkingTreeStatus {
+    use acr_core::review::WorkingTreeStatus::*;
+    match (staged.map(|c| c.status), unstaged.map(|c| c.status)) {
+        (_, Some(Conflicted)) | (Some(Conflicted), _) => Conflicted,
+        (Some(status), None) => status,
+        (None, Some(status)) => status,
+        (Some(s), Some(u)) => {
+            if s == Renamed || u == Renamed {
+                Renamed
+            } else if s == Deleted || u == Deleted {
+                Deleted
+            } else if s == Added || u == Added {
+                Added
+            } else {
+                Modified
+            }
+        }
+        (None, None) => Modified,
+    }
+}
+
+fn sync_summary_stats(file: &mut acr_core::review::WorkingTreeFile) {
+    let staged = file.staged_change.as_ref();
+    let unstaged = file.unstaged_change.as_ref();
+    file.additions = staged.map_or(0, |c| c.additions) + unstaged.map_or(0, |c| c.additions);
+    file.deletions = staged.map_or(0, |c| c.deletions) + unstaged.map_or(0, |c| c.deletions);
+    file.binary = staged.is_some_and(|c| c.binary) || unstaged.is_some_and(|c| c.binary);
+    file.status = summary_status(staged, unstaged);
+    file.old_path = staged
+        .and_then(|c| c.old_path.clone())
+        .or_else(|| unstaged.and_then(|c| c.old_path.clone()));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PorcelainStatusRecord<'a> {
+    pub path: &'a str,
+    pub old_path: Option<&'a str>,
+    pub code: [u8; 2],
+}
+
+impl PorcelainStatusRecord<'_> {
+    pub(crate) fn is_untracked(&self) -> bool {
+        self.code == *b"??"
+    }
+
+    pub(crate) fn is_conflicted(&self) -> bool {
+        matches!(
+            self.code,
+            [b'D', b'D']
+                | [b'A', b'A']
+                | [b'A', b'U']
+                | [b'U', b'D']
+                | [b'U', b'A']
+                | [b'D', b'U']
+                | [b'U', b'U']
+        )
+    }
+}
+
+pub(crate) fn parse_porcelain_v1_z(bytes: &[u8]) -> Vec<PorcelainStatusRecord<'_>> {
+    let mut records = Vec::new();
     let mut parts = bytes.split(|byte| *byte == 0);
     while let Some(record) = parts.next().filter(|part| part.len() >= 4) {
-        let code = &record[..2];
-        let rename = code.contains(&b'R') || code.contains(&b'C');
-        let old_path = if rename {
+        let code = [record[0], record[1]];
+        if code == *b"!!" {
+            continue;
+        }
+        let is_rename_or_copy = matches!(code[0], b'R' | b'C') || matches!(code[1], b'R' | b'C');
+        let old_path = if is_rename_or_copy {
             parts.next().and_then(|p| std::str::from_utf8(p).ok())
         } else {
             None
@@ -931,36 +1093,105 @@ fn parse_review_status(bytes: &[u8]) -> Vec<acr_core::review::WorkingTreeFile> {
         let Ok(path) = std::str::from_utf8(&record[3..]) else {
             continue;
         };
+        records.push(PorcelainStatusRecord {
+            path,
+            old_path,
+            code,
+        });
+    }
+    records
+}
+
+fn parse_review_status(bytes: &[u8]) -> Vec<acr_core::review::WorkingTreeFile> {
+    use acr_core::review::{WorkingTreeFile, WorkingTreeSideChange, WorkingTreeStatus::*};
+    let mut rows: Vec<WorkingTreeFile> = Vec::new();
+    let mut index_by_path: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for record in parse_porcelain_v1_z(bytes) {
+        let path = record.path;
+        let old_path = record.old_path;
         if crate::file_mentions::path_segments(path).is_err()
             || old_path.is_some_and(|old| crate::file_mentions::path_segments(old).is_err())
         {
             continue;
         }
-        let status = match code {
-            b"??" => Untracked,
-            b"DD" | b"AA" | b"AU" | b"UD" | b"UA" | b"DU" | b"UU" => Conflicted,
-            _ if rename => Renamed,
-            _ if code.contains(&b'D') => Deleted,
-            _ if code.contains(&b'A') => Added,
-            _ => Modified,
+        let (staged_change, unstaged_change) = if record.is_untracked() {
+            (
+                None,
+                Some(WorkingTreeSideChange {
+                    status: Untracked,
+                    old_path: None,
+                    additions: 0,
+                    deletions: 0,
+                    binary: false,
+                }),
+            )
+        } else if record.is_conflicted() {
+            (
+                None,
+                Some(WorkingTreeSideChange {
+                    status: Conflicted,
+                    old_path: None,
+                    additions: 0,
+                    deletions: 0,
+                    binary: false,
+                }),
+            )
+        } else {
+            let [x, y] = record.code;
+            let staged = (x != b' ' && x != b'?').then(|| WorkingTreeSideChange {
+                status: side_status(x),
+                old_path: matches!(x, b'R' | b'C')
+                    .then(|| old_path.map(str::to_owned))
+                    .flatten(),
+                additions: 0,
+                deletions: 0,
+                binary: false,
+            });
+            let unstaged = (y != b' ' && y != b'?').then(|| WorkingTreeSideChange {
+                status: side_status(y),
+                old_path: matches!(y, b'R' | b'C')
+                    .then(|| old_path.map(str::to_owned))
+                    .flatten(),
+                additions: 0,
+                deletions: 0,
+                binary: false,
+            });
+            (staged, unstaged)
         };
-        let staged = code[0] != b' ' && code[0] != b'?';
-        let unstaged = code[1] != b' ' || code == b"??";
-        rows.push(WorkingTreeFile {
-            path: path.into(),
-            old_path: old_path.map(str::to_owned),
-            status,
-            additions: 0,
-            deletions: 0,
-            binary: false,
-            staged,
-            unstaged,
-        });
+        if let Some(&idx) = index_by_path.get(path) {
+            let existing = &mut rows[idx];
+            if let Some(sc) = staged_change {
+                existing.staged = true;
+                existing.staged_change = Some(sc);
+            }
+            if let Some(uc) = unstaged_change {
+                existing.unstaged = true;
+                existing.unstaged_change = Some(uc);
+            }
+            sync_summary_stats(existing);
+        } else {
+            let mut file = WorkingTreeFile {
+                path: path.into(),
+                old_path: old_path.map(str::to_owned),
+                status: summary_status(staged_change.as_ref(), unstaged_change.as_ref()),
+                additions: 0,
+                deletions: 0,
+                binary: false,
+                staged: staged_change.is_some(),
+                unstaged: unstaged_change.is_some(),
+                staged_change,
+                unstaged_change,
+            };
+            sync_summary_stats(&mut file);
+            index_by_path.insert(path.to_owned(), rows.len());
+            rows.push(file);
+        }
     }
     rows
 }
 
-fn apply_numstat(files: &mut [acr_core::review::WorkingTreeFile], bytes: &[u8]) {
+fn apply_numstat(files: &mut [acr_core::review::WorkingTreeFile], bytes: &[u8], staged: bool) {
     let mut by_path = files
         .iter_mut()
         .map(|file| (file.path.clone(), file))
@@ -985,9 +1216,17 @@ fn apply_numstat(files: &mut [acr_core::review::WorkingTreeFile], bytes: &[u8]) 
             path
         };
         if let Some(file) = by_path.get_mut(path) {
-            file.binary = added == "-" || removed == "-";
-            file.additions = added.parse().unwrap_or_default();
-            file.deletions = removed.parse().unwrap_or_default();
+            let target = if staged {
+                file.staged_change.as_mut()
+            } else {
+                file.unstaged_change.as_mut()
+            };
+            if let Some(change) = target {
+                change.binary = added == "-" || removed == "-";
+                change.additions = added.parse().unwrap_or_default();
+                change.deletions = removed.parse().unwrap_or_default();
+            }
+            sync_summary_stats(file);
         }
     }
 }
@@ -1002,11 +1241,11 @@ mod tests {
         let path = root.path();
         let status = b"R  new name\0old name\0";
         std::fs::write(path.join("new name"), "file").unwrap();
-        let token = super::contents_token(path, status).unwrap();
+        let token = super::contents_token(path, status, None).unwrap();
         std::fs::write(path.join("old name"), "recreated source path").unwrap();
-        assert_ne!(super::contents_token(path, status).unwrap(), token);
+        assert_ne!(super::contents_token(path, status, None).unwrap(), token);
         let too_many = b"?? absent\0".repeat(super::STATUS_PATH_LIMIT + 1);
-        assert_eq!(super::contents_token(path, &too_many), None);
+        assert_eq!(super::contents_token(path, &too_many, None), None);
     }
     use super::*;
 
@@ -1035,12 +1274,28 @@ mod tests {
         assert!(!changes.files[0].staged);
         assert!(changes.files[0].unstaged);
         assert!(git
-            .file_diff("untracked.txt")
+            .file_diff(
+                "untracked.txt",
+                acr_core::review::WorkingTreeDiffScope::Unstaged
+            )
             .await
             .unwrap()
             .diff
             .contains("+beta"));
-        assert!(git.file_diff("../outside").await.is_err());
+        assert!(git
+            .file_diff(
+                "untracked.txt",
+                acr_core::review::WorkingTreeDiffScope::Staged
+            )
+            .await
+            .is_err());
+        assert!(git
+            .file_diff(
+                "../outside",
+                acr_core::review::WorkingTreeDiffScope::Unstaged
+            )
+            .await
+            .is_err());
         assert!(!workspace.join(".git/index").exists());
         assert!(std::fs::read(workspace.join(".git/config"))
             .unwrap()
@@ -1200,5 +1455,102 @@ mod tests {
         assert_eq!(files[5].old_path.as_deref(), Some("original.txt"));
         assert!(files[5].staged);
         assert!(!files[5].unstaged);
+        assert_eq!(
+            files[5].staged_change.as_ref().unwrap().status,
+            acr_core::review::WorkingTreeStatus::Renamed
+        );
+    }
+
+    #[test]
+    fn parse_review_status_merges_staged_delete_with_untracked_recreation_and_marks_conflicts_unstaged(
+    ) {
+        let raw = b"D  recreated.txt\0?? recreated.txt\0UU conflict.txt\0";
+        let files = parse_review_status(raw);
+        assert_eq!(files.len(), 2);
+
+        assert_eq!(files[0].path, "recreated.txt");
+        assert!(files[0].staged);
+        assert!(files[0].unstaged);
+        assert_eq!(
+            files[0].staged_change.as_ref().unwrap().status,
+            acr_core::review::WorkingTreeStatus::Deleted
+        );
+        assert_eq!(
+            files[0].unstaged_change.as_ref().unwrap().status,
+            acr_core::review::WorkingTreeStatus::Untracked
+        );
+
+        assert_eq!(files[1].path, "conflict.txt");
+        assert!(!files[1].staged);
+        assert!(files[1].unstaged);
+        assert_eq!(
+            files[1].unstaged_change.as_ref().unwrap().status,
+            acr_core::review::WorkingTreeStatus::Conflicted
+        );
+    }
+
+    #[tokio::test]
+    async fn review_git_separates_staged_and_unstaged_stats_and_diffs_for_same_file() {
+        use acr_core::review::{WorkingTreeDiffScope, WorkingTreeStatus};
+        let exe = git_binary()
+            .expect("verified Git installation required for repository inspection fixture");
+        let scratch = Scratch::new().unwrap();
+        let workspace = scratch.0.join("both-scopes");
+        fs::create_dir(&workspace).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = git_command(&exe, &scratch.0);
+            cmd.arg("-C")
+                .arg(&workspace)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.test"])
+                .args(args);
+            cmd
+        };
+        let mut init = git_command(&exe, &scratch.0);
+        init.args(["init", "--initial-branch=main"]).arg(&workspace);
+        assert!(run_git(init, 4096).await.unwrap().0);
+
+        fs::write(workspace.join("dual.txt"), "line1\n").unwrap();
+        assert!(run_git(run(&["add", "dual.txt"]), 4096).await.unwrap().0);
+        assert!(
+            run_git(run(&["commit", "--quiet", "-m", "init"]), 4096)
+                .await
+                .unwrap()
+                .0
+        );
+
+        // Stage one edit, then make a second unstaged edit on the same file.
+        fs::write(workspace.join("dual.txt"), "line1\nstaged-line\n").unwrap();
+        assert!(run_git(run(&["add", "dual.txt"]), 4096).await.unwrap().0);
+        fs::write(
+            workspace.join("dual.txt"),
+            "line1\nstaged-line\nunstaged-1\nunstaged-2\n",
+        )
+        .unwrap();
+
+        let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
+        let changes = git.changes().await.unwrap();
+        let dual = changes.files.iter().find(|f| f.path == "dual.txt").unwrap();
+        assert!(dual.staged && dual.unstaged);
+        let staged = dual.staged_change.as_ref().unwrap();
+        let unstaged = dual.unstaged_change.as_ref().unwrap();
+        assert_eq!(staged.status, WorkingTreeStatus::Modified);
+        assert_eq!((staged.additions, staged.deletions), (1, 0));
+        assert_eq!(unstaged.status, WorkingTreeStatus::Modified);
+        assert_eq!((unstaged.additions, unstaged.deletions), (2, 0));
+
+        let staged_diff = git
+            .file_diff("dual.txt", WorkingTreeDiffScope::Staged)
+            .await
+            .unwrap();
+        assert!(staged_diff.diff.contains("+staged-line"));
+        assert!(!staged_diff.diff.contains("+unstaged-1"));
+
+        let unstaged_diff = git
+            .file_diff("dual.txt", WorkingTreeDiffScope::Unstaged)
+            .await
+            .unwrap();
+        assert!(unstaged_diff.diff.contains("+unstaged-1"));
+        assert!(unstaged_diff.diff.contains("+unstaged-2"));
+        assert!(!unstaged_diff.diff.contains("+staged-line"));
     }
 }

@@ -119,6 +119,12 @@ pub struct UpdateSeatRequest {
     pub effort: Option<Option<String>>,
     pub approval_mode: Option<ApprovalMode>,
     pub autonomy_mode: Option<AutonomyMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub auto_wake: Option<Option<crate::auto_wake::AutoWakeOverride>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

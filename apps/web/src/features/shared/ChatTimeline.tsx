@@ -49,6 +49,27 @@ const AWAY_FROM_BOTTOM_PX = 120;
 const TOP_LOAD_THRESHOLD_PX = 80;
 const TOP_LOAD_MIN_OVERFLOW_PX = 40;
 
+export interface ResizeAutoFollowInput {
+  prevMaxScrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+  hasContent: boolean;
+  holdScroll: boolean;
+  loadingOlder: boolean;
+  nearBottom: boolean;
+  jumpingToBottom: boolean;
+}
+
+/** Decide whether a timeline/scroller resize should pin the viewport to the new bottom. */
+export function shouldAutoFollowOnResize(input: ResizeAutoFollowInput): boolean {
+  const nextMaxScrollTop = Math.max(0, input.scrollHeight - input.clientHeight);
+  if (nextMaxScrollTop <= input.prevMaxScrollTop) return false;
+  if (!input.hasContent || input.holdScroll || input.loadingOlder) return false;
+  if (!input.nearBottom && !input.jumpingToBottom) return false;
+  return nextMaxScrollTop - input.scrollTop > 0;
+}
+
 /**
  * Callback-ref hook tracking whether the nearest scroll container above the mounted thread node was
  * near the bottom BEFORE new messages or tall inline approval cards expand `scrollHeight`. Using a
@@ -132,9 +153,16 @@ export function ChatTimeline({
   onLoadOlderRef.current = onLoadOlder;
   const firstIdRef = useRef(firstId);
   firstIdRef.current = firstId;
+  const holdScrollRef = useRef(holdScroll);
+  holdScrollRef.current = holdScroll;
+  const hasContentRef = useRef(lastId !== null || pendingSince !== null);
+  hasContentRef.current = lastId !== null || pendingSince !== null;
+  const nearBottomStateRef = useRef(nearBottomRef);
+  nearBottomStateRef.current = nearBottomRef;
 
   const initialPinDoneRef = useRef(false);
   const prevScrollTopRef = useRef(0);
+  const lastMaxScrollTopRef = useRef(0);
   const autoLoadFirstIdRef = useRef<string | null>(null);
   const jumpingToBottomRef = useRef(false);
   const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -147,36 +175,101 @@ export function ChatTimeline({
     scrollTop: number;
   } | null>(null);
 
+  const clearJumpGuard = useCallback(() => {
+    jumpingToBottomRef.current = false;
+    if (jumpTimerRef.current !== null) {
+      clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = null;
+    }
+  }, []);
+
+  const startJumpGuard = useCallback(() => {
+    clearJumpGuard();
+    jumpingToBottomRef.current = true;
+    jumpTimerRef.current = setTimeout(() => {
+      jumpingToBottomRef.current = false;
+      jumpTimerRef.current = null;
+    }, 1000);
+  }, [clearJumpGuard]);
+
+  const scrollToBottom = useCallback(
+    (scroller: HTMLElement, instant: boolean): void => {
+      if (instant) clearJumpGuard();
+      else startJumpGuard();
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: instant ? "auto" : "smooth" });
+      lastMaxScrollTopRef.current = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (instant) {
+        const currentTop = scroller.scrollTop;
+        prevScrollTopRef.current = currentTop;
+        if (prevTimelineRef.current) {
+          prevTimelineRef.current.scrollTop = currentTop;
+          prevTimelineRef.current.scrollHeight = scroller.scrollHeight;
+        }
+      }
+    },
+    [clearJumpGuard, startJumpGuard],
+  );
+
   useEffect(() => {
     return () => {
-      if (jumpTimerRef.current !== null) {
-        clearTimeout(jumpTimerRef.current);
-      }
+      clearJumpGuard();
     };
-  }, []);
+  }, [clearJumpGuard]);
 
   useEffect(() => {
     const scroller = findScrollContainer(logNode);
     if (!scroller) return undefined;
     prevScrollTopRef.current = scroller.scrollTop;
+    lastMaxScrollTopRef.current = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
 
     const updateScrollState = (fromScrollEvent: boolean): void => {
-      const currentTop = scroller.scrollTop;
+      let currentTop = scroller.scrollTop;
+      const nextMaxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+
+      if (!fromScrollEvent) {
+        const follow = shouldAutoFollowOnResize({
+          prevMaxScrollTop: lastMaxScrollTopRef.current,
+          scrollHeight: scroller.scrollHeight,
+          clientHeight: scroller.clientHeight,
+          scrollTop: currentTop,
+          hasContent: hasContentRef.current,
+          holdScroll: holdScrollRef.current,
+          loadingOlder: loadingOlderRef.current,
+          nearBottom: nearBottomStateRef.current.current,
+          jumpingToBottom: jumpingToBottomRef.current,
+        });
+        lastMaxScrollTopRef.current = nextMaxScrollTop;
+        if (follow) {
+          scrollToBottom(scroller, true);
+          nearBottomStateRef.current.current = true;
+          setIsAwayFromBottom(false);
+          setUnreadWhileAway(0);
+          return;
+        }
+        if (prevTimelineRef.current) {
+          prevTimelineRef.current.scrollTop = currentTop;
+          prevTimelineRef.current.scrollHeight = scroller.scrollHeight;
+        }
+      } else {
+        lastMaxScrollTopRef.current = nextMaxScrollTop;
+      }
+
       const distanceFromBottom = scroller.scrollHeight - currentTop - scroller.clientHeight;
       const away = distanceFromBottom > AWAY_FROM_BOTTOM_PX;
+      const scrolledUp = fromScrollEvent && currentTop < prevScrollTopRef.current;
+
+      if (scrolledUp && jumpingToBottomRef.current) {
+        clearJumpGuard();
+      }
+
       if (!away) {
-        jumpingToBottomRef.current = false;
-        if (jumpTimerRef.current !== null) {
-          clearTimeout(jumpTimerRef.current);
-          jumpTimerRef.current = null;
+        if (distanceFromBottom <= NEAR_BOTTOM_PX) {
+          clearJumpGuard();
         }
         setIsAwayFromBottom(false);
         setUnreadWhileAway(0);
       } else if (jumpingToBottomRef.current) {
-        if (fromScrollEvent && currentTop < prevScrollTopRef.current) {
-          jumpingToBottomRef.current = false;
-          setIsAwayFromBottom(true);
-        }
+        // Smooth jump/follow is still moving down and the user has not scrolled up.
       } else {
         setIsAwayFromBottom(true);
       }
@@ -188,7 +281,6 @@ export function ChatTimeline({
         prevTimelineRef.current.scrollHeight = scroller.scrollHeight;
       }
 
-      const scrolledUp = currentTop < prevScrollTopRef.current;
       if (scrolledUp) {
         initialPinDoneRef.current = true;
       }
@@ -224,7 +316,7 @@ export function ChatTimeline({
       scroller.removeEventListener("scroll", handleScroll);
       observer?.disconnect();
     };
-  }, [logNode]);
+  }, [logNode, clearJumpGuard, scrollToBottom]);
 
   // Preserve viewport position when older entries are prepended above the current scroll offset.
   useLayoutEffect(() => {
@@ -246,6 +338,7 @@ export function ChatTimeline({
         scroller.scrollTop = nextTop;
         prevScrollTopRef.current = nextTop;
       }
+      lastMaxScrollTopRef.current = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     }
 
     prevTimelineRef.current = {
@@ -301,26 +394,26 @@ export function ChatTimeline({
     if (!isInitial && lastScrolledIdRef.current === lastId) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
-    if (!isInitial && !nearBottomRef.current) {
+    if (!isInitial && !nearBottomRef.current && !jumpingToBottomRef.current) {
       lastScrolledIdRef.current = lastId;
       return;
     }
     lastScrolledIdRef.current = lastId;
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: isInitial || reducedMotion ? "auto" : "smooth" });
+    scrollToBottom(scroller, isInitial || reducedMotion);
     if (isInitial) {
-      prevScrollTopRef.current = scroller.scrollTop;
       initialPinDoneRef.current = true;
+      nearBottomRef.current = true;
       setIsAwayFromBottom(false);
       setUnreadWhileAway(0);
     }
-  }, [lastId, holdScroll, reducedMotion, nearBottomRef]);
+  }, [lastId, holdScroll, reducedMotion, nearBottomRef, scrollToBottom]);
 
   useEffect(() => {
-    if (!pendingSince || holdScroll || !nearBottomRef.current) return;
+    if (!pendingSince || holdScroll || (!nearBottomRef.current && !jumpingToBottomRef.current)) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion ? "auto" : "smooth" });
-  }, [pendingSince, holdScroll, reducedMotion, nearBottomRef]);
+    scrollToBottom(scroller, reducedMotion);
+  }, [pendingSince, holdScroll, reducedMotion, nearBottomRef, scrollToBottom]);
 
   const handleJumpToBottom = useCallback(() => {
     const scroller = findScrollContainer(logRef.current);
@@ -328,19 +421,8 @@ export function ChatTimeline({
     setIsAwayFromBottom(false);
     nearBottomRef.current = true;
     if (!scroller) return;
-    jumpingToBottomRef.current = !reducedMotion;
-    if (jumpTimerRef.current !== null) {
-      clearTimeout(jumpTimerRef.current);
-      jumpTimerRef.current = null;
-    }
-    if (jumpingToBottomRef.current) {
-      jumpTimerRef.current = setTimeout(() => {
-        jumpingToBottomRef.current = false;
-        jumpTimerRef.current = null;
-      }, 1000);
-    }
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion ? "auto" : "smooth" });
-  }, [nearBottomRef, reducedMotion]);
+    scrollToBottom(scroller, reducedMotion);
+  }, [nearBottomRef, reducedMotion, scrollToBottom]);
 
   return (
     <div className="relative">

@@ -886,6 +886,10 @@ impl DriverSession for FakeSession {
 
 #[async_trait]
 impl AgentDriver for FakeDriver {
+    async fn fork_checkpoint(&self, _: &str) -> Option<String> {
+        Some("11111111-1111-4111-8111-111111111111".to_owned())
+    }
+
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         use acr_core::harness_health::{HarnessAuth, HarnessHealth, HarnessInstallState};
         let mut health = HarnessHealth::new(self.manifest.harness, HarnessInstallState::Ready);

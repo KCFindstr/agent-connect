@@ -83,6 +83,9 @@ pub struct GuildSettings {
     /// `None` = always awake unless manually put to sleep).
     #[serde(default = "default_stay_awake_minutes")]
     pub stay_awake_minutes: Option<u32>,
+    /// Guild-wide default schedule for agent auto wakes (off by default).
+    #[serde(default)]
+    pub auto_wake: crate::auto_wake::AutoWakeSettings,
     /// Monotonically incremented optimistic concurrency revision so stale clients cannot overwrite
     /// newer settings saved elsewhere.
     #[serde(default)]
@@ -108,6 +111,7 @@ impl Default for GuildSettings {
             default_models: Default::default(),
             preferred_user_name: String::new(),
             stay_awake_minutes: Some(DEFAULT_STAY_AWAKE_MINUTES),
+            auto_wake: crate::auto_wake::AutoWakeSettings::default(),
             revision: 0,
         }
     }
@@ -414,6 +418,7 @@ impl StarterCampusSeed {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
+            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: false,
@@ -623,6 +628,7 @@ impl StarterCampusSeed {
                 trust_profile: TrustProfile::Untrusted,
                 user_paused: false,
                 user_asleep: false,
+                auto_wake: None,
             },
             SeatInstance {
                 smart_approval: Default::default(),
@@ -643,6 +649,7 @@ impl StarterCampusSeed {
                 trust_profile: TrustProfile::Untrusted,
                 user_paused: false,
                 user_asleep: false,
+                auto_wake: None,
             },
             SeatInstance {
                 smart_approval: Default::default(),
@@ -663,6 +670,7 @@ impl StarterCampusSeed {
                 trust_profile: TrustProfile::Untrusted,
                 user_paused: false,
                 user_asleep: false,
+                auto_wake: None,
             },
         ];
 

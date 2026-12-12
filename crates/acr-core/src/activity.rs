@@ -10,6 +10,8 @@ pub enum ActivityKind {
     TurnCompleted,
     AgentWakeStarted,
     AgentWakeWaiting,
+    ScheduledWakeStarted,
+    ScheduledWakeSkipped,
     SeatNotice,
     ApprovalRequested,
     ApprovalResolved,

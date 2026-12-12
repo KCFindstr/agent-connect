@@ -32,6 +32,9 @@ export type {
 export { GuildBadgeMenu } from "./GuildBadgeMenu";
 export type { GuildBadgeMenuItem, GuildBadgeMenuProps } from "./GuildBadgeMenu";
 
+export { GuildMenu, GuildMenuList } from "./GuildMenu";
+export type { GuildMenuEntry, GuildMenuItem, GuildMenuListProps, GuildMenuProps } from "./GuildMenu";
+
 export { GuildButton } from "./GuildButton";
 export type { GuildButtonProps, GuildButtonSize, GuildButtonVariant } from "./GuildButton";
 

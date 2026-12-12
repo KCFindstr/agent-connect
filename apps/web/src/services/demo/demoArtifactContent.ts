@@ -1,4 +1,5 @@
 /** What the demo's pinned artifacts contain, served as bytes the way the daemon serves a pinned blob. */
+import type { Locale } from "../../i18n";
 import { DaemonClientError } from "../errors";
 import { DEMO_ARTIFACTS } from "./seedWhiteboard";
 
@@ -216,6 +217,19 @@ pub fn companion_router(daemon: DaemonHandle) -> Router {
         .with_state(daemon)
 }`;
 
+const DEMO_HUD_LAYOUT_MD_ZH = `## 公会小屋 HUD 与四角布局
+
+- **左上角**：公会徽章、当前连接状态与快捷光线切换。
+- **右上角**：动态日志、项目总览、共享白板、建造模式、金库统计与设置入口。
+- **底部居中**：伙伴队列条与快捷提示输入框，支持 \`@提及\` 与 \`/命令\` 路由。
+- **右下角**：交互式小屋小地图，支持点击平移与拖动视口。`;
+
+const DEMO_LIGHTING_MOODS_MD_ZH = `## 小屋光线氛围
+
+1. **晨光** - 清透天光主照搭配微凉白桦高光。
+2. **午后** - 柔和暖阳洒满主工作桌区域。
+3. **暖灯之夜** - 低环境天光搭配柔和台灯与纸灯笼暖光。`;
+
 const TEXT_BY_ID: ReadonlyMap<string, string> = new Map([
   [DEMO_ARTIFACTS.telemetryReport.artifactId, DEMO_SPRINT_TELEMETRY_HTML],
   [DEMO_ARTIFACTS.hudLayout.artifactId, DEMO_HUD_LAYOUT_MD],
@@ -223,10 +237,18 @@ const TEXT_BY_ID: ReadonlyMap<string, string> = new Map([
   [DEMO_ARTIFACTS.companion.artifactId, DEMO_COMPANION_RS],
 ]);
 
-export async function readDemoArtifact(artifactId: string): Promise<{ mime: string; bytes: Uint8Array }> {
+const TEXT_BY_ID_ZH: ReadonlyMap<string, string> = new Map([
+  [DEMO_ARTIFACTS.hudLayout.artifactId, DEMO_HUD_LAYOUT_MD_ZH],
+  [DEMO_ARTIFACTS.lightingMoods.artifactId, DEMO_LIGHTING_MOODS_MD_ZH],
+]);
+
+export async function readDemoArtifact(
+  artifactId: string,
+  locale: Locale = "en",
+): Promise<{ mime: string; bytes: Uint8Array }> {
   const entry = Object.values(DEMO_ARTIFACTS).find((artifact) => artifact.artifactId === artifactId);
   if (!entry) throw new DaemonClientError("NOT_FOUND", "Artifact not found");
-  const text = TEXT_BY_ID.get(artifactId);
+  const text = (locale === "zh-CN" ? TEXT_BY_ID_ZH.get(artifactId) : undefined) ?? TEXT_BY_ID.get(artifactId);
   if (text !== undefined) return { mime: entry.mimeType, bytes: new TextEncoder().encode(text) };
   const response = await fetch("/assets/pack-default/icons/icon_shield.webp");
   if (!response.ok) throw new DaemonClientError("NOT_FOUND", "Artifact not found");

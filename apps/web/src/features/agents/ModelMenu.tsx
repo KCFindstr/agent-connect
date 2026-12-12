@@ -23,7 +23,7 @@ export function ModelMenu({ modelId, effort, harness, usedModels, onChange }: Mo
   const { t } = useI18n();
   const modelTitle = useId();
   const effortTitle = useId();
-  const { models, efforts, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
+  const { known, models, isListed, efforts, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
   const [typed, setTyped] = useState<string | null>(null);
   useEffect(() => {
     if (useHarnessHealth.getState().health === null) void probeHarnesses(false);
@@ -43,7 +43,8 @@ export function ModelMenu({ modelId, effort, harness, usedModels, onChange }: Mo
       <div role="radiogroup" aria-labelledby={modelTitle} className="pcr-scroll flex max-h-[min(17rem,45dvh)] min-w-0 flex-col overflow-y-auto">
         {[{ id: "", label: cliDefault === null ? t("agents.field.model.default") : t("agents.field.model.defaultIs", { model: cliDefault }) }, ...models].map(({ id, label }) => (
           <button key={id} type="button" role="radio" aria-checked={id === modelId} onClick={() => onChange(patchFor(id))} className="pcr-menu-item min-h-8 flex-none text-[13px]">
-            <span className="min-w-0 flex-1 truncate">{label}</span>
+            <span className="min-w-0 flex-1 truncate" title={id || label}>{label}</span>
+            {known && !isListed(id) ? <span className="text-[11px] text-ink-muted">{t("agents.field.model.unverified")}</span> : null}
             <span className="pcr-menu-check" aria-hidden="true">
               {id === modelId ? <Check size={16} strokeWidth={2.6} /> : null}
             </span>

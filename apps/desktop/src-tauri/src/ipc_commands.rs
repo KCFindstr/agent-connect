@@ -462,6 +462,17 @@ pub async fn update_settings(
 }
 
 #[tauri::command]
+pub async fn list_wake_prompts(
+    daemon: State<'_, DaemonHandle>,
+    locale: Option<String>,
+) -> Result<Vec<acr_core::auto_wake::WakePromptTemplate>, CoreRejection> {
+    daemon
+        .list_wake_prompts(locale.as_deref())
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn set_companion_passphrase(
     daemon: State<'_, DaemonHandle>,
     passphrase: String,

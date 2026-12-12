@@ -22,8 +22,10 @@ import {
   LineCurve3,
   Mesh,
   MeshBasicMaterial,
+  NoColorSpace,
   RepeatWrapping,
   ReplaceStencilOp,
+  SRGBColorSpace,
   TubeGeometry,
   Vector2,
   Vector3,
@@ -281,14 +283,37 @@ export function floorMaterial(params: MeshBasicMaterialParameters = {}): MeshBas
 // ── Crisp 2D art on 3D planes ────────────────────────────────────────────────
 
 /**
- * Pack WebPs store transparent texels as black: filtering mixes that black into edge texels. Dividing
- * the sampled colour by its alpha restores the true art colour (and turns the blend premultiplied-
- * correct), so downscaled anime lineart keeps clean edges with no dark fringe.
+ * Scene/furniture pack images have straight sRGB color, including partially transparent outlines.
+ * Premultiply during upload so bilinear filtering and mip generation weight colors by coverage.
+ * The browser premultiplies encoded bytes, so undo it before converting sRGB to linear for lighting.
  */
+export function configureArtTexture(texture: Texture): void {
+  texture.colorSpace = NoColorSpace;
+  texture.premultiplyAlpha = true;
+  texture.needsUpdate = true;
+}
+
+/**
+ * Character rig and eye-overlay pack WebPs are already stored as sRGB-encoded linear-premultiplied
+ * color (`sRGB(linear * alpha)`). Upload as `SRGBColorSpace` without `premultiplyAlpha` so WebGL
+ * decodes and filters directly in premultiplied linear light, then `CHARACTER_MAP_FRAGMENT` divides
+ * by alpha once (avoiding double-premultiplication dark borders on feathered face overlays).
+ */
+export function configureCharacterArtTexture(texture: Texture): void {
+  texture.colorSpace = SRGBColorSpace;
+  texture.premultiplyAlpha = false;
+  texture.needsUpdate = true;
+}
+
+const DECODE_ART = /* glsl */ `
+  sampledDiffuseColor.rgb = min( sampledDiffuseColor.rgb / max( sampledDiffuseColor.a, 1e-4 ), vec3( 1.0 ) );
+  sampledDiffuseColor = sRGBTransferEOTF( sampledDiffuseColor );
+`;
+
 const UNMATTE_MAP_FRAGMENT = /* glsl */ `
 #ifdef USE_MAP
   vec4 sampledDiffuseColor = texture2D( map, vMapUv );
-  sampledDiffuseColor.rgb = min( sampledDiffuseColor.rgb / max( sampledDiffuseColor.a, 1e-3 ), vec3( 1.0 ) );
+${DECODE_ART}
   diffuseColor *= sampledDiffuseColor;
 #endif
 `;
@@ -297,6 +322,14 @@ const UNMATTE_EDGE_FRAGMENT = /* glsl */ `
 #ifdef USE_MAP
   vec4 sampledDiffuseColor = texture2D( map, vMapUv );
   if ( uEdgeOnly > 0.5 && sampledDiffuseColor.a >= 0.5 ) discard;
+${DECODE_ART}
+  diffuseColor *= sampledDiffuseColor;
+#endif
+`;
+
+const UNMATTE_LINEAR_MAP_FRAGMENT = /* glsl */ `
+#ifdef USE_MAP
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv );
   sampledDiffuseColor.rgb = min( sampledDiffuseColor.rgb / max( sampledDiffuseColor.a, 1e-3 ), vec3( 1.0 ) );
   diffuseColor *= sampledDiffuseColor;
 #endif
@@ -306,11 +339,23 @@ function unmatteArt(shader: { fragmentShader: string }): void {
   shader.fragmentShader = shader.fragmentShader.replace("#include <map_fragment>", UNMATTE_MAP_FRAGMENT);
 }
 
-/** Unlit material for pack art (fringe-free filtering); defaults to a straight alpha blend. */
+function unmatteLinearArt(shader: { fragmentShader: string }): void {
+  shader.fragmentShader = shader.fragmentShader.replace("#include <map_fragment>", UNMATTE_LINEAR_MAP_FRAGMENT);
+}
+
+/** Unlit material for straight-sRGB pack art (fringe-free filtering); defaults to a straight alpha blend. */
 export function artMaterial(params: MeshBasicMaterialParameters): MeshBasicMaterial {
   const material = new MeshBasicMaterial({ toneMapped: false, ...params });
   material.onBeforeCompile = unmatteArt;
   material.customProgramCacheKey = () => "acr-unmatte-cutout";
+  return material;
+}
+
+/** Unlit material for linear-premultiplied character pack art (`configureCharacterArtTexture`, e.g. `drag.webp`). */
+export function characterArtMaterial(params: MeshBasicMaterialParameters): MeshBasicMaterial {
+  const material = new MeshBasicMaterial({ toneMapped: false, ...params });
+  material.onBeforeCompile = unmatteLinearArt;
+  material.customProgramCacheKey = () => "acr-unmatte-linear";
   return material;
 }
 

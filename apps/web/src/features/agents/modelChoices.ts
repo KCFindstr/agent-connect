@@ -16,6 +16,7 @@ export function effortLabelKey(effort: string): TranslationKey | null {
 export interface ModelChoices {
   /** Whether the CLI has answered at all. */
   known: boolean;
+  isListed: (id: string) => boolean;
   models: readonly ModelHint[];
   efforts: readonly string[];
   /** The model the CLI picks on its own, when it names one. */
@@ -33,13 +34,19 @@ export function useModelChoices(harness: HarnessKind, modelId: string, effort: s
   const listed = useMemo(() => effortHints(health, modelId), [health, modelId]);
   return {
     known: health !== null,
+    isListed: (id) => id === "" || health === null || health.models.some((model) => model.id === id),
     models,
     efforts: effort === "" || listed.includes(effort) ? listed : [...listed, effort],
     cliDefault: defaultModelLabel(health),
     defaultEffort: defaultEffortOf(health, modelId),
     patchFor: (next) => {
+      if (next === modelId || effort === "" || health === null) return { modelId: next };
+      const matched = next === ""
+        ? health.models.some((model) => model.isDefault)
+        : health.models.some((model) => model.id === next);
+      if (!matched) return { modelId: next };
       const offered = effortHints(health, next);
-      return { modelId: next, ...(effort !== "" && offered.length > 0 && !offered.includes(effort) ? { effort: null } : {}) };
+      return { modelId: next, ...(!offered.includes(effort) ? { effort: null } : {}) };
     },
   };
 }

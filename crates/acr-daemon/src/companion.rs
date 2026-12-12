@@ -1922,6 +1922,7 @@ pub fn build_companion_router(
         .route("/api/v1/usage/query", get(get_usage_query_handler))
         .route("/api/v1/quota/history", get(get_quota_history_handler))
         .route("/api/v1/settings", get(get_settings_handler))
+        .route("/api/v1/wake-prompts", get(list_wake_prompts_handler))
         .route("/api/v1/harnesses", get(get_harness_health_handler))
         .route("/api/v1/devices", get(list_devices_handler))
         .route("/api/v1/ws", get(ws_readonly_handler))
@@ -2197,6 +2198,7 @@ pub fn build_dev_http_router_with_token(
         .route("/api/v1/rewards", post(dev_award_reward_handler))
         .route("/api/v1/ledgers", get(dev_get_ledgers_handler))
         .route("/api/v1/settings", get(dev_get_settings_handler))
+        .route("/api/v1/wake-prompts", get(dev_list_wake_prompts_handler))
         .route("/api/v1/harnesses", get(dev_get_harness_health_handler))
         .route("/api/v1/ws", get(dev_ws_handler));
 
@@ -4017,6 +4019,32 @@ async fn get_settings_handler(
         .map_err(map_error_response)
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WakePromptsQuery {
+    #[serde(default)]
+    locale: Option<String>,
+}
+
+async fn list_wake_prompts_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Query(query): Query<WakePromptsQuery>,
+) -> Result<Json<Vec<acr_core::auto_wake::WakePromptTemplate>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    state
+        .daemon
+        .list_wake_prompts(query.locale.as_deref())
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
 async fn list_devices_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -4602,6 +4630,22 @@ async fn dev_get_settings_handler(
     state
         .daemon
         .get_settings()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_list_wake_prompts_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Query(query): Query<WakePromptsQuery>,
+) -> Result<Json<Vec<acr_core::auto_wake::WakePromptTemplate>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .list_wake_prompts(query.locale.as_deref())
         .await
         .map(Json)
         .map_err(map_error_response)

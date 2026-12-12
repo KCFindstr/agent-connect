@@ -10,11 +10,16 @@ use acr_core::artifact_fs::{
     reject_symlink_or_reparse_ancestors_existing,
 };
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
-use acr_core::review::{GitAction, GitActionResult, GitBranchInfo};
+use acr_core::review::{GitAction, GitActionResult, GitBranchInfo, GitDiscardScope, GitPushTarget};
 use tokio::io::AsyncReadExt;
 
 use crate::file_mentions::path_segments;
-use crate::repository_inspection::git_binary;
+use crate::repository_inspection::{git_binary, parse_porcelain_v1_z};
+
+#[cfg(windows)]
+const DISABLED_HOOKS_PATH: &str = "NUL";
+#[cfg(not(windows))]
+const DISABLED_HOOKS_PATH: &str = "/dev/null";
 
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
@@ -107,17 +112,25 @@ async fn exec_git_bytes(
     normalized_root: &Path,
     args: &[&str],
     timeout: Duration,
+    restricted_readonly: bool,
 ) -> CoreResult<(Option<i32>, Vec<u8>, Vec<u8>)> {
     let exe = git_binary()?;
     let mut command = tokio::process::Command::new(&exe);
-    command
-        .current_dir(normalized_root)
-        .args([
+    command.current_dir(normalized_root).args([
+        "-c",
+        "safe.directory=*",
+        "--no-pager",
+        "--literal-pathspecs",
+    ]);
+    if restricted_readonly {
+        command.args([
             "-c",
-            "safe.directory=*",
-            "--no-pager",
-            "--literal-pathspecs",
-        ])
+            &format!("core.hooksPath={DISABLED_HOOKS_PATH}"),
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+    }
+    command
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
@@ -154,15 +167,34 @@ async fn exec_git_bytes(
     .map_err(|_| unavailable("Git command timed out"))?
 }
 
+async fn exec_git_text(
+    normalized_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    restricted_readonly: bool,
+) -> CoreResult<(Option<i32>, String, String)> {
+    let (code, stdout_bytes, stderr_bytes) =
+        exec_git_bytes(normalized_root, args, timeout, restricted_readonly).await?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    Ok((code, stdout, stderr))
+}
+
 async fn exec_git_with_code(
     normalized_root: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> CoreResult<(Option<i32>, String, String)> {
-    let (code, stdout_bytes, stderr_bytes) = exec_git_bytes(normalized_root, args, timeout).await?;
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    Ok((code, stdout, stderr))
+    exec_git_text(normalized_root, args, timeout, true).await
+}
+
+async fn exec_git_for_trust(
+    normalized_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    trusted: bool,
+) -> CoreResult<(Option<i32>, String, String)> {
+    exec_git_text(normalized_root, args, timeout, !trusted).await
 }
 
 async fn validate_git_repo_root(repo_root: &Path) -> CoreResult<(PathBuf, PathBuf)> {
@@ -322,30 +354,39 @@ fn safe_delete_contained_path(canonical_root: &Path, rel_path: &str) -> CoreResu
     }
 }
 
+#[derive(Default)]
 struct StatusEntry {
-    code: [u8; 2],
-    old_path: Option<String>,
+    staged: Option<u8>,
+    staged_old_path: Option<String>,
+    unstaged: Option<u8>,
+    unstaged_old_path: Option<String>,
+    untracked: bool,
+    conflicted: bool,
 }
 
 fn parse_porcelain_status_map(bytes: &[u8]) -> HashMap<String, StatusEntry> {
-    let mut map = HashMap::new();
-    let mut parts = bytes.split(|byte| *byte == 0);
-    while let Some(record) = parts.next().filter(|part| part.len() >= 4) {
-        let code = [record[0], record[1]];
-        let is_rename_or_copy =
-            code[0] == b'R' || code[0] == b'C' || code[1] == b'R' || code[1] == b'C';
-        let old_path = if is_rename_or_copy {
-            parts
-                .next()
-                .and_then(|p| std::str::from_utf8(p).ok())
-                .map(str::to_owned)
+    let mut map: HashMap<String, StatusEntry> = HashMap::new();
+    for record in parse_porcelain_v1_z(bytes) {
+        let entry = map.entry(record.path.to_owned()).or_default();
+        if record.is_untracked() {
+            entry.untracked = true;
+        } else if record.is_conflicted() {
+            entry.conflicted = true;
         } else {
-            None
-        };
-        let Ok(path) = std::str::from_utf8(&record[3..]) else {
-            continue;
-        };
-        map.insert(path.to_owned(), StatusEntry { code, old_path });
+            let [x, y] = record.code;
+            if x != b' ' && x != b'?' {
+                entry.staged = Some(x);
+                if matches!(x, b'R' | b'C') {
+                    entry.staged_old_path = record.old_path.map(str::to_owned);
+                }
+            }
+            if y != b' ' && y != b'?' {
+                entry.unstaged = Some(y);
+                if matches!(y, b'R' | b'C') {
+                    entry.unstaged_old_path = record.old_path.map(str::to_owned);
+                }
+            }
+        }
     }
     map
 }
@@ -385,9 +426,244 @@ pub async fn list_git_branches(repo_root: PathBuf) -> CoreResult<Vec<GitBranchIn
     Ok(branches)
 }
 
-pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult<GitActionResult> {
+mod push;
+
+async fn delete_contained_async(
+    canonical_root: &Path,
+    rel: &str,
+    err_msg: &'static str,
+) -> CoreResult<()> {
+    let root = canonical_root.to_path_buf();
+    let rel = rel.to_owned();
+    tokio::task::spawn_blocking(move || safe_delete_contained_path(&root, &rel))
+        .await
+        .map_err(|_| unavailable(err_msg))?
+}
+
+async fn git_rm_cached(normalized_root: &Path, path: &str, fallback_err: &str) -> CoreResult<()> {
+    let (code, stdout, stderr) = exec_git_with_code(
+        normalized_root,
+        &["rm", "--cached", "-f", "--ignore-unmatch", "--", path],
+        DEFAULT_GIT_TIMEOUT,
+    )
+    .await?;
+    if code != Some(0) {
+        return Err(conflict(summarize_git_error(&stderr, &stdout, fallback_err)));
+    }
+    Ok(())
+}
+
+async fn git_checkout_head(
+    normalized_root: &Path,
+    path: &str,
+    fallback_err: &str,
+) -> CoreResult<()> {
+    let (code, stdout, stderr) = exec_git_with_code(
+        normalized_root,
+        &["checkout", "HEAD", "--", path],
+        DEFAULT_GIT_TIMEOUT,
+    )
+    .await?;
+    if code != Some(0) {
+        return Err(conflict(summarize_git_error(&stderr, &stdout, fallback_err)));
+    }
+    Ok(())
+}
+
+async fn discard_unstaged(
+    canonical_root: &Path,
+    normalized_root: &Path,
+    validated: &[String],
+    status_map: &HashMap<String, StatusEntry>,
+) -> CoreResult<GitActionResult> {
+    enum Op<'a> {
+        DeleteUntracked(&'a str),
+        CheckoutIndex(&'a str),
+    }
+
+    let mut ops = Vec::with_capacity(validated.len());
+    for path in validated {
+        match status_map.get(path) {
+            Some(entry) if entry.conflicted => {
+                return Err(conflict(format!(
+                    "Cannot discard only unstaged changes on conflicted file {path}"
+                )));
+            }
+            Some(entry) if entry.untracked => ops.push(Op::DeleteUntracked(path)),
+            Some(entry) if entry.unstaged.is_some() => ops.push(Op::CheckoutIndex(path)),
+            _ => {
+                return Err(CoreError::rejected(
+                    RejectionCode::NotFound,
+                    format!("No unstaged changes found for {path}"),
+                ));
+            }
+        }
+    }
+
+    for op in ops {
+        match op {
+            Op::DeleteUntracked(path) => {
+                delete_contained_async(canonical_root, path, "Failed to delete untracked path")
+                    .await?;
+            }
+            Op::CheckoutIndex(path) => {
+                let (code, stdout, stderr) = exec_git_with_code(
+                    normalized_root,
+                    &["checkout", "--", path],
+                    DEFAULT_GIT_TIMEOUT,
+                )
+                .await?;
+                if code != Some(0) {
+                    return Err(conflict(summarize_git_error(
+                        &stderr,
+                        &stdout,
+                        "Failed to discard unstaged file changes",
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(GitActionResult {
+        push: None,
+        ok: true,
+        message: format!("Discarded unstaged changes in {} file(s)", validated.len()),
+        commit_sha: None,
+        branch: None,
+    })
+}
+
+async fn discard_all(
+    canonical_root: &Path,
+    normalized_root: &Path,
+    validated: &[String],
+    status_map: &HashMap<String, StatusEntry>,
+) -> CoreResult<GitActionResult> {
+    let head_exists = has_head(normalized_root).await?;
+
+    for path in validated {
+        match status_map.get(path) {
+            Some(entry) if entry.untracked && entry.staged.is_none() && !entry.conflicted => {
+                delete_contained_async(canonical_root, path, "Failed to delete untracked path")
+                    .await?;
+            }
+            Some(entry) if entry.untracked && entry.staged.is_some() => {
+                delete_contained_async(canonical_root, path, "Failed to delete untracked path")
+                    .await?;
+                if head_exists && path_exists_in_head(normalized_root, path).await? {
+                    git_checkout_head(normalized_root, path, "Failed to restore tracked file")
+                        .await?;
+                } else {
+                    git_rm_cached(normalized_root, path, "Failed to clear index entry").await?;
+                }
+            }
+            Some(entry) if !head_exists || entry.staged == Some(b'A') => {
+                git_rm_cached(normalized_root, path, "Failed to unstage new file").await?;
+                if !head_exists || !path_exists_in_head(normalized_root, path).await? {
+                    delete_contained_async(canonical_root, path, "Failed to delete new file")
+                        .await?;
+                } else {
+                    git_checkout_head(normalized_root, path, "Failed to restore tracked file")
+                        .await?;
+                }
+            }
+            Some(entry)
+                if (matches!(entry.staged, Some(b'R' | b'C'))
+                    || matches!(entry.unstaged, Some(b'R' | b'C')))
+                    && (entry.staged_old_path.is_some() || entry.unstaged_old_path.is_some()) =>
+            {
+                let raw_old = entry
+                    .staged_old_path
+                    .as_deref()
+                    .or(entry.unstaged_old_path.as_deref())
+                    .unwrap_or("")
+                    .to_owned();
+                let root = canonical_root.to_path_buf();
+                let validated_old = tokio::task::spawn_blocking(move || {
+                    validate_contained_relative_paths(&root, &[raw_old])
+                })
+                .await
+                .map_err(|_| unavailable("Failed to validate renamed source path"))??;
+                let old_path = &validated_old[0];
+                git_rm_cached(normalized_root, path, "Failed to unstage renamed file").await?;
+                git_checkout_head(
+                    normalized_root,
+                    old_path,
+                    "Failed to restore renamed source file",
+                )
+                .await?;
+                if path != old_path {
+                    if !path_exists_in_head(normalized_root, path).await? {
+                        delete_contained_async(
+                            canonical_root,
+                            path,
+                            "Failed to remove renamed target file",
+                        )
+                        .await?;
+                    } else {
+                        git_checkout_head(
+                            normalized_root,
+                            path,
+                            "Failed to restore overwritten target file",
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Some(entry) => {
+                if entry.conflicted && !path_exists_in_head(normalized_root, path).await? {
+                    git_rm_cached(
+                        normalized_root,
+                        path,
+                        "Failed to clear conflicted index entry",
+                    )
+                    .await?;
+                    delete_contained_async(
+                        canonical_root,
+                        path,
+                        "Failed to delete conflicted new file",
+                    )
+                    .await?;
+                } else {
+                    git_checkout_head(
+                        normalized_root,
+                        path,
+                        "Failed to discard tracked file changes",
+                    )
+                    .await?;
+                }
+            }
+            None => {
+                if head_exists {
+                    git_checkout_head(normalized_root, path, "Failed to discard file").await?;
+                } else {
+                    return Err(CoreError::rejected(
+                        RejectionCode::NotFound,
+                        format!("No changes found for {path}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(GitActionResult {
+        push: None,
+        ok: true,
+        message: format!("Discarded all changes in {} file(s)", validated.len()),
+        commit_sha: None,
+        branch: None,
+    })
+}
+
+pub async fn run_git_action_with_trust(
+    repo_root: PathBuf,
+    action: GitAction,
+    trusted: bool,
+) -> CoreResult<GitActionResult> {
     let (canonical_root, normalized_root) = validate_git_repo_root(&repo_root).await?;
     match action {
+        GitAction::PreviewPush => push::run(&normalized_root, None, trusted).await,
+        GitAction::Push { target } => push::run(&normalized_root, Some(target), trusted).await,
         GitAction::StageFiles { paths } => {
             let root = canonical_root.clone();
             let validated = tokio::task::spawn_blocking(move || {
@@ -402,7 +678,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 args.push(path.as_str());
             }
             let (code, stdout, stderr) =
-                exec_git_with_code(&normalized_root, &args, DEFAULT_GIT_TIMEOUT).await?;
+                exec_git_for_trust(&normalized_root, &args, DEFAULT_GIT_TIMEOUT, trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -411,6 +687,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 )));
             }
             Ok(GitActionResult {
+                push: None,
                 ok: true,
                 message: format!("Staged {} file(s)", validated.len()),
                 commit_sha: None,
@@ -435,7 +712,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 args.push(path.as_str());
             }
             let (code, stdout, stderr) =
-                exec_git_with_code(&normalized_root, &args, DEFAULT_GIT_TIMEOUT).await?;
+                exec_git_for_trust(&normalized_root, &args, DEFAULT_GIT_TIMEOUT, trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -444,6 +721,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 )));
             }
             Ok(GitActionResult {
+                push: None,
                 ok: true,
                 message: format!("Unstaged {} file(s)", validated.len()),
                 commit_sha: None,
@@ -451,8 +729,13 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
             })
         }
         GitAction::StageAll => {
-            let (code, stdout, stderr) =
-                exec_git_with_code(&normalized_root, &["add", "-A"], DEFAULT_GIT_TIMEOUT).await?;
+            let (code, stdout, stderr) = exec_git_for_trust(
+                &normalized_root,
+                &["add", "-A"],
+                DEFAULT_GIT_TIMEOUT,
+                trusted,
+            )
+            .await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -461,6 +744,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 )));
             }
             Ok(GitActionResult {
+                push: None,
                 ok: true,
                 message: "Staged all changes".to_owned(),
                 commit_sha: None,
@@ -475,7 +759,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 &["rm", "-r", "--cached", "--ignore-unmatch", "--", "."]
             };
             let (code, stdout, stderr) =
-                exec_git_with_code(&normalized_root, args, DEFAULT_GIT_TIMEOUT).await?;
+                exec_git_for_trust(&normalized_root, args, DEFAULT_GIT_TIMEOUT, trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -484,13 +768,14 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 )));
             }
             Ok(GitActionResult {
+                push: None,
                 ok: true,
                 message: "Unstaged all changes".to_owned(),
                 commit_sha: None,
                 branch: None,
             })
         }
-        GitAction::DiscardFiles { paths } => {
+        GitAction::DiscardFiles { paths, scope } => {
             let root = canonical_root.clone();
             let validated = tokio::task::spawn_blocking(move || {
                 validate_contained_relative_paths(&root, &paths)
@@ -507,6 +792,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                     "--ignore-submodules=all",
                 ],
                 DEFAULT_GIT_TIMEOUT,
+                true,
             )
             .await?;
             if status_code != Some(0) {
@@ -518,176 +804,16 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 )));
             }
             let status_map = parse_porcelain_status_map(&status_bytes);
-            let head_exists = has_head(&normalized_root).await?;
 
-            for path in &validated {
-                match status_map.get(path) {
-                    Some(entry) if entry.code == *b"??" => {
-                        let root = canonical_root.clone();
-                        let rel = path.clone();
-                        tokio::task::spawn_blocking(move || {
-                            safe_delete_contained_path(&root, &rel)
-                        })
+            match scope {
+                GitDiscardScope::Unstaged => {
+                    discard_unstaged(&canonical_root, &normalized_root, &validated, &status_map)
                         .await
-                        .map_err(|_| unavailable("Failed to delete untracked path"))??;
-                    }
-                    Some(entry) if !head_exists || entry.code[0] == b'A' => {
-                        let (code, stdout, stderr) = exec_git_with_code(
-                            &normalized_root,
-                            &[
-                                "rm",
-                                "--cached",
-                                "-f",
-                                "--ignore-unmatch",
-                                "--",
-                                path.as_str(),
-                            ],
-                            DEFAULT_GIT_TIMEOUT,
-                        )
-                        .await?;
-                        if code != Some(0) {
-                            return Err(conflict(summarize_git_error(
-                                &stderr,
-                                &stdout,
-                                "Failed to unstage new file",
-                            )));
-                        }
-                        if !head_exists || !path_exists_in_head(&normalized_root, path).await? {
-                            let root = canonical_root.clone();
-                            let rel = path.clone();
-                            tokio::task::spawn_blocking(move || {
-                                safe_delete_contained_path(&root, &rel)
-                            })
-                            .await
-                            .map_err(|_| unavailable("Failed to delete new file"))??;
-                        } else {
-                            let (code, stdout, stderr) = exec_git_with_code(
-                                &normalized_root,
-                                &["checkout", "HEAD", "--", path.as_str()],
-                                DEFAULT_GIT_TIMEOUT,
-                            )
-                            .await?;
-                            if code != Some(0) {
-                                return Err(conflict(summarize_git_error(
-                                    &stderr,
-                                    &stdout,
-                                    "Failed to restore tracked file",
-                                )));
-                            }
-                        }
-                    }
-                    Some(entry)
-                        if (entry.code[0] == b'R'
-                            || entry.code[0] == b'C'
-                            || entry.code[1] == b'R'
-                            || entry.code[1] == b'C')
-                            && entry.old_path.is_some() =>
-                    {
-                        let old_path = entry.old_path.as_deref().unwrap_or("");
-                        let (code, stdout, stderr) = exec_git_with_code(
-                            &normalized_root,
-                            &[
-                                "rm",
-                                "--cached",
-                                "-f",
-                                "--ignore-unmatch",
-                                "--",
-                                path.as_str(),
-                            ],
-                            DEFAULT_GIT_TIMEOUT,
-                        )
-                        .await?;
-                        if code != Some(0) {
-                            return Err(conflict(summarize_git_error(
-                                &stderr,
-                                &stdout,
-                                "Failed to unstage renamed file",
-                            )));
-                        }
-                        if head_exists {
-                            let (code, stdout, stderr) = exec_git_with_code(
-                                &normalized_root,
-                                &["checkout", "HEAD", "--", old_path],
-                                DEFAULT_GIT_TIMEOUT,
-                            )
-                            .await?;
-                            if code != Some(0) {
-                                return Err(conflict(summarize_git_error(
-                                    &stderr,
-                                    &stdout,
-                                    "Failed to restore renamed source file",
-                                )));
-                            }
-                        }
-                        if path != old_path
-                            && (!head_exists
-                                || !path_exists_in_head(&normalized_root, path).await?)
-                        {
-                            let root = canonical_root.clone();
-                            let rel = path.clone();
-                            tokio::task::spawn_blocking(move || {
-                                safe_delete_contained_path(&root, &rel)
-                            })
-                            .await
-                            .map_err(|_| unavailable("Failed to remove renamed target file"))??;
-                        }
-                    }
-                    Some(_) => {
-                        if head_exists {
-                            let (code, stdout, stderr) = exec_git_with_code(
-                                &normalized_root,
-                                &["checkout", "HEAD", "--", path.as_str()],
-                                DEFAULT_GIT_TIMEOUT,
-                            )
-                            .await?;
-                            if code != Some(0) {
-                                return Err(conflict(summarize_git_error(
-                                    &stderr,
-                                    &stdout,
-                                    "Failed to discard tracked file changes",
-                                )));
-                            }
-                        } else {
-                            let root = canonical_root.clone();
-                            let rel = path.clone();
-                            tokio::task::spawn_blocking(move || {
-                                safe_delete_contained_path(&root, &rel)
-                            })
-                            .await
-                            .map_err(|_| unavailable("Failed to delete file"))??;
-                        }
-                    }
-                    None => {
-                        if head_exists {
-                            let (code, stdout, stderr) = exec_git_with_code(
-                                &normalized_root,
-                                &["checkout", "HEAD", "--", path.as_str()],
-                                DEFAULT_GIT_TIMEOUT,
-                            )
-                            .await?;
-                            if code != Some(0) {
-                                return Err(conflict(summarize_git_error(
-                                    &stderr,
-                                    &stdout,
-                                    "Failed to discard file",
-                                )));
-                            }
-                        } else {
-                            return Err(CoreError::rejected(
-                                RejectionCode::NotFound,
-                                format!("No changes found for {path}"),
-                            ));
-                        }
-                    }
+                }
+                GitDiscardScope::All => {
+                    discard_all(&canonical_root, &normalized_root, &validated, &status_map).await
                 }
             }
-
-            Ok(GitActionResult {
-                ok: true,
-                message: format!("Discarded {} file(s)", validated.len()),
-                commit_sha: None,
-                branch: None,
-            })
         }
         GitAction::Commit { message } => {
             let trimmed = message.trim();
@@ -711,10 +837,11 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                     )));
                 }
             }
-            let (commit_code, commit_stdout, commit_stderr) = exec_git_with_code(
+            let (commit_code, commit_stdout, commit_stderr) = exec_git_for_trust(
                 &normalized_root,
                 &["commit", "-m", trimmed],
                 DEFAULT_GIT_TIMEOUT,
+                trusted,
             )
             .await?;
             if commit_code != Some(0) {
@@ -751,6 +878,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 None
             };
             Ok(GitActionResult {
+                push: None,
                 ok: true,
                 message: format!("Committed {sha}"),
                 commit_sha: Some(sha),
@@ -781,7 +909,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 &["checkout", trimmed]
             };
             let (code, stdout, stderr) =
-                exec_git_with_code(&normalized_root, args, DEFAULT_GIT_TIMEOUT).await?;
+                exec_git_for_trust(&normalized_root, args, DEFAULT_GIT_TIMEOUT, trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -790,6 +918,7 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
                 )));
             }
             Ok(GitActionResult {
+                push: None,
                 ok: true,
                 message: if create {
                     format!("Created and switched to branch {trimmed}")
@@ -807,6 +936,10 @@ pub async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult
 mod tests {
     use super::*;
     use crate::repository_inspection::{ReviewGit, Scratch};
+
+    async fn run_git_action(repo_root: PathBuf, action: GitAction) -> CoreResult<GitActionResult> {
+        run_git_action_with_trust(repo_root, action, true).await
+    }
 
     async fn init_temp_repo() -> (Scratch, PathBuf) {
         let scratch = Scratch::new().unwrap();
@@ -832,6 +965,66 @@ mod tests {
             assert_eq!(code, Some(0), "git config failed: {stderr}");
         }
         (scratch, repo)
+    }
+
+    #[tokio::test]
+    async fn push_publishes_only_the_reviewed_tip_and_rechecks_destination() {
+        let (scratch, repo) = init_temp_repo().await;
+        let remote = scratch.path().join("destination.git");
+        let git = async |args: &[&str]| {
+            let (status, out, err) = exec_git_with_code(&repo, args, DEFAULT_GIT_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(status, Some(0), "{args:?}: {err}");
+            out.trim().to_owned()
+        };
+        git(&["init", "--bare", remote.to_str().unwrap()]).await;
+        git(&["remote", "add", "origin", remote.to_str().unwrap()]).await;
+        git(&["commit", "--allow-empty", "-m", "first"]).await;
+        let preview = async || {
+            run_git_action(repo.clone(), GitAction::PreviewPush)
+                .await
+                .unwrap()
+                .push
+                .unwrap()
+        };
+        let initial = preview().await;
+        assert!(initial.publish);
+        git(&["commit", "--allow-empty", "-m", "second"]).await;
+        assert!(
+            run_git_action(repo.clone(), GitAction::Push { target: initial })
+                .await
+                .is_err()
+        );
+        let next = preview().await;
+        assert_eq!(next.destination, "main");
+        run_git_action(
+            repo.clone(),
+            GitAction::Push {
+                target: next.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(git(&["rev-parse", "@{upstream}"]).await, next.commit);
+        git(&["branch", "-m", "renamed"]).await;
+        let renamed = preview().await;
+        assert_eq!(renamed.destination, "main");
+        assert!(!renamed.publish);
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://user:secret@example.invalid/path?token=secret",
+        ])
+        .await;
+        assert_eq!(preview().await.repository, "example.invalid/path");
+        assert!(
+            run_git_action(repo.clone(), GitAction::Push { target: renamed })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1041,15 +1234,22 @@ mod tests {
             repo.clone(),
             GitAction::DiscardFiles {
                 paths: vec!["../outside".into()],
+                scope: GitDiscardScope::Unstaged,
             },
         )
         .await
         .unwrap_err();
         assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
 
-        let err_empty = run_git_action(repo.clone(), GitAction::DiscardFiles { paths: vec![] })
-            .await
-            .unwrap_err();
+        let err_empty = run_git_action(
+            repo.clone(),
+            GitAction::DiscardFiles {
+                paths: vec![],
+                scope: GitDiscardScope::Unstaged,
+            },
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             err_empty.to_wire_rejection().code,
             RejectionCode::InvalidInput
@@ -1063,6 +1263,7 @@ mod tests {
                     "untracked.txt".into(),
                     "staged_new.txt".into(),
                 ],
+                scope: GitDiscardScope::All,
             },
         )
         .await
@@ -1083,6 +1284,141 @@ mod tests {
             .await
             .unwrap();
         assert!(changes.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discard_unstaged_preserves_staged_index_for_dual_modified_added_and_deleted_files() {
+        let (_scratch, repo) = init_temp_repo().await;
+        fs::write(repo.join("dual.txt"), "base\n").unwrap();
+        fs::write(repo.join("recreated.txt"), "base\n").unwrap();
+        run_git_action(repo.clone(), GitAction::StageAll)
+            .await
+            .unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::Commit {
+                message: "init".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        fs::write(repo.join("dual.txt"), "staged\n").unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::StageFiles {
+                paths: vec!["dual.txt".into()],
+            },
+        )
+        .await
+        .unwrap();
+        fs::write(repo.join("dual.txt"), "staged\nunstaged\n").unwrap();
+
+        fs::write(repo.join("added.txt"), "staged-new\n").unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::StageFiles {
+                paths: vec!["added.txt".into()],
+            },
+        )
+        .await
+        .unwrap();
+        fs::write(repo.join("added.txt"), "staged-new\nunstaged-extra\n").unwrap();
+
+        fs::remove_file(repo.join("recreated.txt")).unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::StageFiles {
+                paths: vec!["recreated.txt".into()],
+            },
+        )
+        .await
+        .unwrap();
+        fs::write(repo.join("recreated.txt"), "untracked-replacement\n").unwrap();
+
+        run_git_action(
+            repo.clone(),
+            GitAction::DiscardFiles {
+                paths: vec![
+                    "dual.txt".into(),
+                    "added.txt".into(),
+                    "recreated.txt".into(),
+                ],
+                scope: GitDiscardScope::Unstaged,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repo.join("dual.txt")).unwrap(),
+            "staged\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("added.txt")).unwrap(),
+            "staged-new\n"
+        );
+        assert!(!repo.join("recreated.txt").exists());
+
+        let changes = ReviewGit::open(repo.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .changes()
+            .await
+            .unwrap();
+        assert_eq!(changes.files.len(), 3);
+        for file in &changes.files {
+            assert!(file.staged, "expected {} to remain staged", file.path);
+            assert!(
+                !file.unstaged,
+                "expected {} to have no unstaged changes",
+                file.path
+            );
+        }
+
+        let err = run_git_action(
+            repo.clone(),
+            GitAction::DiscardFiles {
+                paths: vec!["dual.txt".into()],
+                scope: GitDiscardScope::Unstaged,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::NotFound);
+        assert_eq!(
+            fs::read_to_string(repo.join("dual.txt")).unwrap(),
+            "staged\n"
+        );
+
+        run_git_action(
+            repo.clone(),
+            GitAction::DiscardFiles {
+                paths: vec![
+                    "dual.txt".into(),
+                    "added.txt".into(),
+                    "recreated.txt".into(),
+                ],
+                scope: GitDiscardScope::All,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(repo.join("dual.txt")).unwrap(), "base\n");
+        assert!(!repo.join("added.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.join("recreated.txt")).unwrap(),
+            "base\n"
+        );
+        let after_all = ReviewGit::open(repo.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .changes()
+            .await
+            .unwrap();
+        assert!(after_all.files.is_empty());
     }
 
     #[tokio::test]
@@ -1220,6 +1556,7 @@ mod tests {
             repo.clone(),
             GitAction::DiscardFiles {
                 paths: vec!["[ab].txt".into()],
+                scope: GitDiscardScope::Unstaged,
             },
         )
         .await
@@ -1233,6 +1570,178 @@ mod tests {
             fs::read_to_string(repo.join("a.txt")).unwrap(),
             "edited-a\n",
             "discarding [ab].txt must not glob-match and revert a.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_unstaged_validates_entire_batch_before_mutating() {
+        let (_scratch, repo) = init_temp_repo().await;
+        fs::write(repo.join("dirty.txt"), "base\n").unwrap();
+        fs::write(repo.join("staged_only.txt"), "base\n").unwrap();
+        run_git_action(repo.clone(), GitAction::StageAll)
+            .await
+            .unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::Commit {
+                message: "init".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        fs::write(repo.join("dirty.txt"), "modified\n").unwrap();
+        fs::write(repo.join("staged_only.txt"), "staged\n").unwrap();
+        run_git_action(
+            repo.clone(),
+            GitAction::StageFiles {
+                paths: vec!["staged_only.txt".into()],
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = run_git_action(
+            repo.clone(),
+            GitAction::DiscardFiles {
+                paths: vec!["dirty.txt".into(), "staged_only.txt".into()],
+                scope: GitDiscardScope::Unstaged,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::NotFound);
+        assert_eq!(
+            fs::read_to_string(repo.join("dirty.txt")).unwrap(),
+            "modified\n",
+            "earlier valid files must remain untouched when a later path fails validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn untrusted_repos_allow_mutations_without_hooks_while_trusted_repos_run_hooks() {
+        let (scratch, repo) = init_temp_repo().await;
+        let remote = scratch.path().join("remote.git");
+        for args in [
+            vec!["init", "--bare", remote.to_str().unwrap()],
+            vec!["remote", "add", "origin", remote.to_str().unwrap()],
+        ] {
+            let (code, _, stderr) = exec_git_with_code(&repo, &args, DEFAULT_GIT_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        }
+
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run_git_action_with_trust(repo.clone(), GitAction::StageAll, true)
+            .await
+            .unwrap();
+        run_git_action_with_trust(
+            repo.clone(),
+            GitAction::Commit {
+                message: "initial".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let hooks_dir = repo.join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let install_failing_hook = |name: &str| {
+            let path = hooks_dir.join(name);
+            fs::write(&path, "#!/bin/sh\necho blocked-by-hook >&2\nexit 1\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        install_failing_hook("pre-commit");
+        install_failing_hook("pre-push");
+
+        let post_commit_marker = scratch.path().join("post-commit-ran");
+        let post_commit_hook = hooks_dir.join("post-commit");
+        fs::write(
+            &post_commit_hook,
+            format!(
+                "#!/bin/sh\necho ran > \"{}\"\n",
+                post_commit_marker.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&post_commit_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Untrusted repos still allow mutations, with repo hooks disabled.
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        run_git_action_with_trust(repo.clone(), GitAction::StageAll, false)
+            .await
+            .unwrap();
+        run_git_action_with_trust(
+            repo.clone(),
+            GitAction::Commit {
+                message: "untrusted commit".into(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!post_commit_marker.exists());
+
+        let preview = run_git_action_with_trust(repo.clone(), GitAction::PreviewPush, false)
+            .await
+            .unwrap()
+            .push
+            .unwrap();
+        run_git_action_with_trust(
+            repo.clone(),
+            GitAction::Push {
+                target: preview.clone(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Trusted repos run normal Git including repo hooks.
+        fs::write(repo.join("a.txt"), "v3\n").unwrap();
+        run_git_action_with_trust(repo.clone(), GitAction::StageAll, true)
+            .await
+            .unwrap();
+        let commit_err = run_git_action_with_trust(
+            repo.clone(),
+            GitAction::Commit {
+                message: "trusted commit".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(commit_err.to_wire_rejection().code, RejectionCode::Conflict);
+        assert!(commit_err.to_string().contains("blocked-by-hook"));
+
+        let trusted_preview = run_git_action_with_trust(repo.clone(), GitAction::PreviewPush, true)
+            .await
+            .unwrap()
+            .push
+            .unwrap();
+        let push_err = run_git_action_with_trust(
+            repo.clone(),
+            GitAction::Push {
+                target: trusted_preview,
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(push_err.to_wire_rejection().code, RejectionCode::Conflict);
+        assert!(
+            push_err.to_string().contains("Push failed"),
+            "unexpected push error: {push_err}"
         );
     }
 }

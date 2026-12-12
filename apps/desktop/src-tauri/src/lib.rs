@@ -222,6 +222,7 @@ pub fn run() {
             logging::log_frontend_event,
             ipc_commands::get_settings,
             ipc_commands::update_settings,
+            ipc_commands::list_wake_prompts,
             companion_setup::get_companion_setup,
             companion_setup::save_companion_setup,
             companion_setup::restart_for_companion,

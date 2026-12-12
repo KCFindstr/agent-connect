@@ -133,6 +133,20 @@ pub trait DriverSession: Send + Sync {
     /// Returns the immutable connection fence owned by this session.
     fn fence(&self) -> &SessionFence;
 
+    /// Resolve only an independently interruptible child in this live session.
+    async fn child_turn_id(
+        &self,
+        _scope: &acr_core::runtime::ThreadScope,
+    ) -> DriverResult<Option<String>> {
+        Err(crate::protocol::DriverError::Unsupported(
+            "This harness cannot stop a subagent individually".into(),
+        ))
+    }
+
+    fn reported_effort(&self) -> Option<String> {
+        None
+    }
+
     async fn reported_model(&self) -> Option<String> {
         None
     }
@@ -237,6 +251,11 @@ pub trait DriverSession: Send + Sync {
 /// Core adapter trait implemented by every harness.
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
+    /// For CLI forks that branch at a message rather than returning a durable child ID.
+    async fn fork_checkpoint(&self, _session: &str) -> Option<String> {
+        None
+    }
+
     fn executable_override(&self) -> Option<&std::path::Path> {
         None
     }

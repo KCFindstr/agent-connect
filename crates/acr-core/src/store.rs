@@ -11,7 +11,6 @@ use crate::runtime::{
 /// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Embedded initial SQLite WAL schema DDL (v1).
 pub const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
 
 /// Complete serializable Desktop Guildhouse Campus snapshot.
@@ -88,6 +87,8 @@ pub struct CompanionProjectSummary {
     pub wake_debounce_seconds: Option<u32>,
     #[serde(default)]
     pub max_concurrent_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_wake: Option<crate::auto_wake::AutoWakeOverride>,
     pub coordinator_seat_id: Option<SeatId>,
     pub policy_revision: PolicyRevision,
     #[serde(default)]
@@ -115,6 +116,7 @@ impl CompanionProjectSummary {
             default_autonomy_mode: project.default_autonomy_mode,
             wake_debounce_seconds: project.wake_debounce_seconds,
             max_concurrent_turns: project.max_concurrent_turns,
+            auto_wake: project.auto_wake,
             coordinator_seat_id: project.coordinator_seat_id,
             policy_revision: project.policy_revision,
             rug_bounds,
@@ -143,6 +145,8 @@ pub struct CompanionSeatSummary {
     /// Which persona the seat wears, without any of its text.
     #[serde(default)]
     pub persona: Option<crate::persona::CompanionSeatPersona>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_scheduled_wake_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A seat's workspace without any path on this computer.

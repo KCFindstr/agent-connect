@@ -13,9 +13,7 @@ use acr_core::artifact_fs::{
     read_contained_workspace_artifact, read_contained_workspace_prefix, resolve_artifact_mime_type,
     sanitize_generated_artifact_filename, MAX_PINNED_ARTIFACT_BYTES,
 };
-use acr_core::command_registry::{
-    builtin_guild_commands, complete_entries_utf16, is_terminal_command,
-};
+use acr_core::command_registry::{complete_entries_utf16, is_terminal_command};
 use acr_core::commands::{
     CommandCatalog, CommandExecClass, CommandInvokeRequest, CommandInvokeResponse,
     CompletionCandidate,
@@ -60,10 +58,16 @@ use crate::ipc_transport::{spawn_local_ipc_listener, LocalIpcRouter};
 use crate::mcp_tools::WorldToolHandler;
 use crate::runtime_manager::RuntimeManager;
 use crate::scheduler::UnifiedScheduler;
+use crate::vault::{FileSecretVault, MemorySecretVault, SecretVault};
 #[cfg(not(test))]
 use crate::vault::{KeyringOrFileSecretVault, KeyringSecretVault};
-use crate::vault::{FileSecretVault, MemorySecretVault, SecretVault};
 use crate::worktree::WorktreeManager;
+
+mod workspace_launch;
+use workspace_launch::{
+    is_workspace_root_rel_path, open_workspace_root_in_editor, open_workspace_root_in_explorer,
+    open_workspace_root_in_terminal, validate_workspace_root_dir,
+};
 
 /// Maximum allowed size (10 MiB) for a user-uploaded whiteboard artifact.
 pub const MAX_UPLOADED_ARTIFACT_BYTES: u64 = 10 * 1024 * 1024;
@@ -258,6 +262,8 @@ async fn release_earlier_runs(store: &SqliteStore) -> CoreResult<()> {
 pub enum WorkspacePathMode {
     Editor,
     Reveal,
+    WorkspaceEditor,
+    Terminal,
 }
 
 fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
@@ -699,10 +705,22 @@ impl DaemonHandle {
                     "Plan mode requires a task",
                 ));
             }
-            if cmd_req.command_id == "codex:revert" {
+            if matches!(
+                cmd_req.command_id.as_str(),
+                "codex:revert"
+                    | "codex:stop"
+                    | "codex:fork"
+                    | "codex:model"
+                    | "claude:stop"
+                    | "claude:model"
+                    | "acp:stop"
+                    | "acp:model"
+                    | "acp:mode"
+            ) || entry.exec_class == CommandExecClass::GuildReimplemented
+            {
                 return Err(CoreError::rejected(
                     RejectionCode::PolicyDenied,
-                    "Use the desktop rewind command",
+                    "Use the command control endpoint",
                 ));
             }
             if entry.exec_class == CommandExecClass::Blocked {
@@ -755,15 +773,34 @@ impl DaemonHandle {
                         ),
                     ));
                 }
-                let acr_core::commands::PromptInputEnvelope::LiteralPrompt {
-                    ref mut attributed_context,
-                    ..
-                } = request.input
-                else {
-                    return Err(CoreError::rejected(
-                        RejectionCode::InvalidInput,
-                        "artifactMentions are only supported on literal prompts",
-                    ));
+                use acr_core::commands::{CommandArgs, PromptInputEnvelope};
+                let attributed_context = match &mut request.input {
+                    PromptInputEnvelope::LiteralPrompt {
+                        attributed_context, ..
+                    } => attributed_context,
+                    PromptInputEnvelope::RegistryCommand { request: cmd }
+                        if acr_core::command_registry::native_turn_spelling(&cmd.command_id)
+                            .is_some() =>
+                    {
+                        match cmd
+                            .structured_args
+                            .get_or_insert_with(|| CommandArgs::Context { blocks: Vec::new() })
+                        {
+                            CommandArgs::Context { blocks } => blocks,
+                            _ => {
+                                return Err(CoreError::rejected(
+                                    RejectionCode::InvalidInput,
+                                    "Expected review context",
+                                ))
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            "This command cannot receive artifacts",
+                        ))
+                    }
                 };
                 let mut seen = std::collections::HashSet::new();
                 for mention in &request.artifact_mentions {
@@ -815,6 +852,14 @@ impl DaemonHandle {
         } = request.input
         {
             validate_attributed_context_caps(attributed_context)?;
+        }
+        if let acr_core::commands::PromptInputEnvelope::RegistryCommand { request: cmd } =
+            &request.input
+        {
+            if let Some(acr_core::commands::CommandArgs::Context { blocks }) = &cmd.structured_args
+            {
+                validate_attributed_context_caps(blocks)?;
+            }
         }
         let admitted = if let Some(action) = action {
             self.store
@@ -924,6 +969,7 @@ impl DaemonHandle {
                 s.background_tasks = runtime.background_tasks;
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
+                s.next_scheduled_wake_at = runtime.next_scheduled_wake_at;
             }
             s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
@@ -1013,6 +1059,7 @@ impl DaemonHandle {
                 s.background_tasks = runtime.background_tasks;
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
+                s.next_scheduled_wake_at = runtime.next_scheduled_wake_at;
             }
             s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
@@ -1197,10 +1244,99 @@ impl DaemonHandle {
                     .to_string(),
             });
         }
-        if entry.exec_class == CommandExecClass::GuildReimplemented {
-            return Ok(CommandInvokeResponse::GuildResult {
-                message: format!("Executed Guild command {}", entry.display_name),
-            });
+        // Controls finish on acknowledgement. They never occupy a model turn slot.
+        let message = match request.command_id.as_str() {
+            "codex:stop" | "claude:stop" | "acp:stop" => {
+                let interrupted = self
+                    .interrupt_turn(
+                        principal,
+                        &request.target_seat_id,
+                        acr_core::runtime::ThreadScope::Lead,
+                        None,
+                        Some(request.client_request_id.clone()),
+                    )
+                    .await?;
+                Some(
+                    if interrupted {
+                        "Stop requested"
+                    } else {
+                        "Nothing running"
+                    }
+                    .to_owned(),
+                )
+            }
+            "codex:model" | "claude:model" | "acp:model" => {
+                let model = request.args.trim();
+                if model.is_empty() {
+                    return Ok(CommandInvokeResponse::Rejected {
+                        code: RejectionCode::InvalidInput,
+                        reason: "Specify a model ID".into(),
+                    });
+                }
+                self.set_seat_model(
+                    principal,
+                    &request.target_seat_id,
+                    acr_core::policy::SetSeatModelRequest {
+                        expected_daemon_epoch: self.daemon_epoch(),
+                        model_id: model.to_owned(),
+                        effort: None,
+                    },
+                )
+                .await?;
+                Some(format!("Model set to {model}"))
+            }
+            "acp:mode" => {
+                let raw = request.args.trim().to_ascii_lowercase();
+                let mode = match raw.as_str() {
+                    "manual" | "default" | "ask" => ApprovalMode::Manual,
+                    "auto_workspace" | "auto-workspace" | "workspace" | "auto" => {
+                        ApprovalMode::AutoWorkspace
+                    }
+                    "smart" => ApprovalMode::Smart,
+                    "full_control" | "full-control" | "full" => ApprovalMode::FullControl,
+                    _ => {
+                        return Ok(CommandInvokeResponse::Rejected {
+                            code: RejectionCode::InvalidInput,
+                            reason: "Specify a mode: manual, auto_workspace, smart, or full_control"
+                                .into(),
+                        });
+                    }
+                };
+                self.set_seat_approval_mode_authorized(principal, &request.target_seat_id, mode)
+                    .await?;
+                let label = match mode {
+                    ApprovalMode::Manual => "manual",
+                    ApprovalMode::AutoWorkspace => "auto_workspace",
+                    ApprovalMode::Smart => "smart",
+                    ApprovalMode::FullControl => "full_control",
+                };
+                Some(format!("Approval mode set to {label}"))
+            }
+            "codex:fork" => {
+                let seat = self
+                    .fork_seat(
+                        principal,
+                        acr_core::management::ForkSeatRequest {
+                            expected_daemon_epoch: self.daemon_epoch(),
+                            client_request_id: request.client_request_id.clone(),
+                            source_seat_id: request.target_seat_id.clone(),
+                            display_name: None,
+                            seat_object_id: None,
+                        },
+                    )
+                    .await?;
+                Some(format!("Created {}", seat.display_name))
+            }
+            _ if entry.exec_class == CommandExecClass::GuildReimplemented => {
+                return Ok(CommandInvokeResponse::Rejected {
+                    code: RejectionCode::PolicyDenied,
+                    reason: "Unavailable command".into(),
+                });
+            }
+            _ => None,
+        };
+        if let Some(message) = message {
+            return Ok(CommandInvokeResponse::GuildResult { message });
         }
 
         if request.command_id == "codex:revert" {
@@ -1564,6 +1700,7 @@ impl DaemonHandle {
                 .invalidate_project_resume_bindings(&project_id)
                 .await;
         }
+        self.runtime.recompute_project_scheduled_wakes(&project_id).await;
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "project_updated".to_string(),
@@ -1597,6 +1734,7 @@ impl DaemonHandle {
             .store
             .shelve_project_pod(project_id, expected_daemon_epoch)
             .await?;
+        self.runtime.recompute_project_scheduled_wakes(project_id).await;
         self.management_updated("project_shelved");
         self.runtime.notify_dispatch();
         project.project_settings =
@@ -1744,6 +1882,20 @@ impl DaemonHandle {
         }
     }
 
+    async fn resolve_validated_workspace_root(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+    ) -> CoreResult<PathBuf> {
+        let root = self
+            .resolve_workspace_root(principal, project_id, seat_id)
+            .await?;
+        tokio::task::spawn_blocking(move || validate_workspace_root_dir(&root))
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+    }
+
     pub async fn resolve_workspace_full_path(
         &self,
         principal: &Principal,
@@ -1752,6 +1904,14 @@ impl DaemonHandle {
         rel_path: &str,
     ) -> CoreResult<String> {
         self.require_desktop(principal, None)?;
+        if is_workspace_root_rel_path(rel_path) {
+            let root = self
+                .resolve_validated_workspace_root(principal, project_id, seat_id)
+                .await?;
+            return root.into_os_string().into_string().map_err(|_| {
+                CoreError::rejected(RejectionCode::InvalidInput, "workspace path is not Unicode")
+            });
+        }
         let (root, path) = self
             .resolve_desktop_file_target(principal, project_id, seat_id, rel_path)
             .await?;
@@ -1771,6 +1931,41 @@ impl DaemonHandle {
         mode: WorkspacePathMode,
     ) -> CoreResult<()> {
         self.require_local_host(principal, None)?;
+        match mode {
+            WorkspacePathMode::WorkspaceEditor | WorkspacePathMode::Terminal => {
+                if !is_workspace_root_rel_path(rel_path) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "workspace root actions must target the checkout root",
+                    ));
+                }
+                let root = self
+                    .resolve_validated_workspace_root(principal, project_id, seat_id)
+                    .await?;
+                return tokio::task::spawn_blocking(move || match mode {
+                    WorkspacePathMode::WorkspaceEditor => open_workspace_root_in_editor(&root),
+                    WorkspacePathMode::Terminal => open_workspace_root_in_terminal(&root),
+                    WorkspacePathMode::Editor | WorkspacePathMode::Reveal => unreachable!(),
+                })
+                .await
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            }
+            WorkspacePathMode::Reveal if is_workspace_root_rel_path(rel_path) => {
+                let root = self
+                    .resolve_validated_workspace_root(principal, project_id, seat_id)
+                    .await?;
+                return tokio::task::spawn_blocking(move || open_workspace_root_in_explorer(&root))
+                    .await
+                    .map_err(|err| CoreError::Storage(err.to_string()))?;
+            }
+            WorkspacePathMode::Editor if is_workspace_root_rel_path(rel_path) => {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "artifact relative path must reference a file",
+                ));
+            }
+            WorkspacePathMode::Editor | WorkspacePathMode::Reveal => {}
+        }
         let path = self
             .resolve_workspace_full_path(principal, project_id, seat_id, rel_path)
             .await?;
@@ -1845,6 +2040,7 @@ impl DaemonHandle {
                 };
                 command
             }
+            WorkspacePathMode::WorkspaceEditor | WorkspacePathMode::Terminal => unreachable!(),
         };
         if mode == WorkspacePathMode::Editor {
             command.arg(path);
@@ -2574,7 +2770,9 @@ impl DaemonHandle {
                     .await
                 {
                     Ok(posted) => posted.as_ref().is_some_and(|(_, items)| {
-                        items.iter().any(|item| item.target_seat_id == owner_seat_id)
+                        items
+                            .iter()
+                            .any(|item| item.target_seat_id == owner_seat_id)
                     }),
                     Err(err) => {
                         tracing::warn!(
@@ -2765,6 +2963,8 @@ impl DaemonHandle {
         let activity_summary = summarize_build_edit_safe(&edit);
         // Edit + durable `build_undo_log` insert commit atomically in ONE SQLite tx (P1-18).
         let entry = self.store.apply_build_edit(edit).await?;
+        self.runtime.recompute_all_scheduled_wakes(false).await;
+        self.runtime.notify_dispatch();
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "build_edit_applied".to_string(),
@@ -2787,6 +2987,8 @@ impl DaemonHandle {
         // Inverse edit + `build_undo_log` consumption commit atomically in ONE SQLite tx (P1-18).
         let entry = self.store.undo_last_build_edit().await?;
         if let Some(ref entry) = entry {
+            self.runtime.recompute_all_scheduled_wakes(false).await;
+            self.runtime.notify_dispatch();
             let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
                 daemon_epoch: self.daemon_epoch(),
                 reason: "build_edit_undone".to_string(),
@@ -2812,6 +3014,8 @@ impl DaemonHandle {
     ) -> CoreResult<BuildUndoEntry> {
         let _guard = self.undo_stack.lock().await;
         let entry = self.store.import_campus_layout(layout).await?;
+        self.runtime.recompute_all_scheduled_wakes(false).await;
+        self.runtime.notify_dispatch();
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "layout_imported".to_string(),
@@ -2831,6 +3035,17 @@ impl DaemonHandle {
 
     pub async fn get_settings(&self) -> CoreResult<GuildSettings> {
         self.store.load_guild_settings().await
+    }
+
+    pub async fn list_wake_prompts(
+        &self,
+        locale: Option<&str>,
+    ) -> CoreResult<Vec<acr_core::auto_wake::WakePromptTemplate>> {
+        let effective = match locale.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tag) => tag.to_string(),
+            None => self.store.load_guild_settings().await?.locale,
+        };
+        Ok(acr_core::prompt_templates::list_wake_prompts(&effective))
     }
 
     pub async fn update_settings(&self, settings: &GuildSettings) -> CoreResult<()> {
@@ -2853,6 +3068,9 @@ impl DaemonHandle {
         self.runtime
             .apply_stay_awake_setting(saved.stay_awake_minutes)
             .await;
+        if saved.auto_wake != previous.auto_wake {
+            self.runtime.recompute_all_scheduled_wakes(false).await;
+        }
         self.runtime.notify_dispatch();
         if saved.activity_retention < previous.activity_retention
             || (saved.usage_retention_days != 0
@@ -3193,7 +3411,7 @@ impl SeatCommandCatalog {
 /// `/compact`, `/plan`, `/review`, etc. are discoverable immediately; live discovery replaces
 /// this with the CLI's full runtime list of built-ins, skills, and plugins.
 pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) -> CommandCatalog {
-    let mut entries = builtin_guild_commands();
+    let mut entries = Vec::new();
     match seat.harness {
         acr_core::domain::HarnessKind::Codex => {
             entries.extend(acr_drivers::codex::default_codex_commands());
@@ -3447,6 +3665,30 @@ mod command_catalog_tests {
             "Codex baseline catalog must include /review"
         );
 
+        for (command, args) in [("codex:stop", ""), ("codex:model", "custom-model")] {
+            let result = daemon
+                .invoke_command(
+                    &Principal::Desktop,
+                    CommandInvokeRequest {
+                        target_seat_id: codex_seat_id.clone(),
+                        catalog_revision: codex.catalog_revision,
+                        command_id: command.into(),
+                        args: args.into(),
+                        structured_args: None,
+                        client_request_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, CommandInvokeResponse::GuildResult { .. }),
+                "{result:?}"
+            );
+        }
+        let changed = daemon.store().get_seat(&codex_seat_id).await.unwrap();
+        assert_eq!(changed.model_slug, "custom-model");
+        assert!(changed.effort.is_none());
+
         let project_id = daemon.store().list_projects().await.unwrap()[0].id.clone();
         let created = daemon
             .create_seat(
@@ -3533,10 +3775,12 @@ mod command_catalog_tests {
             .unwrap();
         assert_eq!(read_mime, "image/png");
         assert_eq!(read_bytes, png_bytes);
-        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
-            ev,
-            DaemonEvent::WhiteboardUpdated { project_id: pid } if pid == project_id
-        )));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+                ev,
+                DaemonEvent::WhiteboardUpdated { project_id: pid } if pid == project_id
+            ))
+        );
 
         // Exceeding 10 MiB is rejected with PolicyDenied.
         let oversized = vec![0u8; (MAX_UPLOADED_ARTIFACT_BYTES as usize) + 1];
@@ -3576,8 +3820,7 @@ mod command_catalog_tests {
         let task_refs: Vec<&WhiteboardTask> = tasks.iter().collect();
         // Tight limit forces splitting into multiple bounded messages without dropping any task.
         let limit = 4000;
-        let chunks =
-            build_whiteboard_handoff_chunks("Claude", "seat-1", &task_refs, false, limit);
+        let chunks = build_whiteboard_handoff_chunks("Claude", "seat-1", &task_refs, false, limit);
         assert!(
             chunks.len() >= 2,
             "3 long tasks should split into multiple chunks under 4000-char limit"
@@ -3769,4 +4012,202 @@ fn windows_explorer_select_raw_arg(path: &str) -> CoreResult<String> {
         .unwrap_or(trimmed)
         .replace('/', "\\");
     Ok(format!("/select,\"{normalized}\""))
+}
+
+#[cfg(test)]
+mod acp_control_command_tests {
+    use super::*;
+    use acr_core::commands::{
+        CommandArgSchema, CommandAvailability, CommandEntry, CommandSchedulingPolicy,
+        CommandSource, PromptInputEnvelope,
+    };
+    use acr_core::domain::{DispatchTarget, HarnessKind, SeatRole};
+
+    #[tokio::test]
+    async fn acp_stop_model_and_mode_are_intercepted_and_handled() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let epoch = daemon.daemon_epoch();
+        let seat = daemon
+            .create_seat(
+                &Principal::Desktop,
+                acr_core::management::CreateSeatRequest {
+                    expected_daemon_epoch: epoch,
+                    client_request_id: "create-acp-seat".into(),
+                    draft: acr_core::management::SeatDraft {
+                        project_id: "proj-starter-guild".into(),
+                        display_name: "Agy".into(),
+                        seat_object_id: None,
+                        seat_role: SeatRole::Worker,
+                        source: acr_core::management::SeatSource::Custom {
+                            settings: acr_core::management::SeatSettingsDraft {
+                                harness: HarnessKind::Acp,
+                                family: "gemini".into(),
+                                model_id: "gemini-2.5-pro".into(),
+                                effort: None,
+                                approval_mode: Some(ApprovalMode::Manual),
+                                autonomy_mode: Some(acr_core::domain::AutonomyMode::WorkFocused),
+                            },
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let make_entry = |id: &str, spelling: &str| CommandEntry {
+            command_id: id.into(),
+            display_name: spelling.into(),
+            native_spelling: spelling.into(),
+            description: None,
+            source: CommandSource::Acp,
+            exec_class: CommandExecClass::MappedRpc,
+            availability: CommandAvailability::Available,
+            arg_hint: None,
+            arg_schema: CommandArgSchema::None,
+            has_shell_pre_exec: false,
+            unverified: false,
+            scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
+        };
+        daemon
+            .set_seat_command_catalog(CommandCatalog {
+                seat_id: seat.seat_id.clone(),
+                catalog_revision: 2,
+                scope: None,
+                stale: false,
+                cached: false,
+                entries: vec![
+                    make_entry("acp:stop", "/stop"),
+                    make_entry("acp:model", "/model"),
+                    make_entry("acp:mode", "/mode"),
+                ],
+                updated_at: Utc::now(),
+            })
+            .await;
+
+        for (idx, (command_id, args)) in [
+            ("acp:stop", ""),
+            ("acp:model", "gemini-2.5-flash"),
+            ("acp:mode", "manual"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = daemon
+                .admit_operation(
+                    &Principal::Desktop,
+                    OperationAdmissionRequest {
+                        client_request_id: format!("cmd-{idx}"),
+                        target: DispatchTarget::Seat {
+                            seat_id: seat.seat_id.clone(),
+                        },
+                        input: PromptInputEnvelope::RegistryCommand {
+                            request: CommandInvokeRequest {
+                                client_request_id: format!("cmd-{idx}"),
+                                target_seat_id: seat.seat_id.clone(),
+                                command_id: command_id.into(),
+                                args: args.into(),
+                                structured_args: None,
+                                catalog_revision: 2,
+                            },
+                        },
+                        expected_turn_id: None,
+                        mentions: Vec::new(),
+                        artifact_mentions: Vec::new(),
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_wire_rejection().code,
+                RejectionCode::PolicyDenied,
+                "{command_id} must not be queued as a turn"
+            );
+        }
+
+        let stop_res = daemon
+            .invoke_command(
+                &Principal::Desktop,
+                CommandInvokeRequest {
+                    client_request_id: "invoke-stop".into(),
+                    target_seat_id: seat.seat_id.clone(),
+                    command_id: "acp:stop".into(),
+                    args: String::new(),
+                    structured_args: None,
+                    catalog_revision: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            stop_res,
+            CommandInvokeResponse::GuildResult { message } if message == "Nothing running"
+        ));
+
+        let model_res = daemon
+            .invoke_command(
+                &Principal::Desktop,
+                CommandInvokeRequest {
+                    client_request_id: "invoke-model".into(),
+                    target_seat_id: seat.seat_id.clone(),
+                    command_id: "acp:model".into(),
+                    args: "gemini-2.5-flash".into(),
+                    structured_args: None,
+                    catalog_revision: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            model_res,
+            CommandInvokeResponse::GuildResult { message } if message == "Model set to gemini-2.5-flash"
+        ));
+        assert_eq!(
+            daemon.store().get_seat(&seat.seat_id).await.unwrap().model_slug,
+            "gemini-2.5-flash"
+        );
+
+        let bad_mode = daemon
+            .invoke_command(
+                &Principal::Desktop,
+                CommandInvokeRequest {
+                    client_request_id: "invoke-bad-mode".into(),
+                    target_seat_id: seat.seat_id.clone(),
+                    command_id: "acp:mode".into(),
+                    args: "bogus".into(),
+                    structured_args: None,
+                    catalog_revision: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            bad_mode,
+            CommandInvokeResponse::Rejected {
+                code: RejectionCode::InvalidInput,
+                ..
+            }
+        ));
+
+        let mode_res = daemon
+            .invoke_command(
+                &Principal::Desktop,
+                CommandInvokeRequest {
+                    client_request_id: "invoke-mode".into(),
+                    target_seat_id: seat.seat_id.clone(),
+                    command_id: "acp:mode".into(),
+                    args: "manual".into(),
+                    structured_args: None,
+                    catalog_revision: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            mode_res,
+            CommandInvokeResponse::GuildResult { message } if message == "Approval mode set to manual"
+        ));
+    }
 }

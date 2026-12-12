@@ -1101,13 +1101,16 @@ async fn duplex_acp_dual_caps_worktree_containment_and_cancel() {
     let bound = ch.control.recv().await.unwrap();
     assert!(matches!(bound.event, DriverEvent::SessionBound { .. }));
 
-    // Permissions 11 and 12 MUST surface to the user!
-    let ev1 = ch.control.recv().await.unwrap();
-    let ev2 = ch.control.recv().await.unwrap();
+    // Permissions 11 and 12 MUST surface to the user (skipping optional bootstrap CommandCatalogDiscovered).
     let mut surfaced = HashSet::new();
-    for ev in [ev1, ev2] {
-        if let DriverEvent::ApprovalRequested { payload } = ev.event {
-            surfaced.insert(payload.native_request_id);
+    while surfaced.len() < 2 {
+        let ev = ch.control.recv().await.unwrap();
+        match ev.event {
+            DriverEvent::CommandCatalogDiscovered { .. } => continue,
+            DriverEvent::ApprovalRequested { payload } => {
+                surfaced.insert(payload.native_request_id);
+            }
+            other => panic!("unexpected control event before permissions: {other:?}"),
         }
     }
     assert!(surfaced.contains(&NativeRequestId::Int { value: 11 }));
@@ -3323,7 +3326,7 @@ fn driver_mode_bindings_match_the_documented_native_policy() {
     use acr_drivers::claude::wire::claude_permission_mode_flag;
     use acr_drivers::codex::wire::{build_turn_sandbox_policy, map_approval_mode};
 
-    let docs = include_str!("../../../docs/contracts.md");
+    let docs = include_str!("../../../docs/architecture.md");
     for mode in [
         ApprovalMode::Manual,
         ApprovalMode::AutoWorkspace,

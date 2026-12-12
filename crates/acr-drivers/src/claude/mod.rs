@@ -1417,6 +1417,15 @@ impl AgentDriver for ClaudeCodeDriver {
         }
     }
 
+    async fn fork_checkpoint(&self, session: &str) -> Option<String> {
+        let home = crate::home::os_home_dir()?;
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || transcript::fork_checkpoint(&home, &session))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn claude_rewind_parent(
         &self,
         session: &str,
@@ -1767,16 +1776,20 @@ impl DriverSession for ClaudeSession {
                         "unsupported Claude MappedRpc `{command_id}` (req {client_request_id})"
                     )));
                 }
-                let trimmed_args = args.trim();
                 let prompt_text = if plan {
-                    if trimmed_args.is_empty() {
+                    if args.trim().is_empty() {
                         return Err(DriverError::Protocol("Plan mode requires a task".into()));
                     }
                     args
-                } else if trimmed_args.is_empty() {
-                    entry.native_spelling
                 } else {
-                    format!("{} {trimmed_args}", entry.native_spelling)
+                    let trimmed_end = args.trim_end();
+                    if trimmed_end.trim().is_empty() {
+                        entry.native_spelling
+                    } else if let Some(rest) = trimmed_end.strip_prefix("\n\n") {
+                        format!("{}\n\n{}", entry.native_spelling, rest.trim_start())
+                    } else {
+                        format!("{} {}", entry.native_spelling, trimmed_end.trim_start())
+                    }
                 };
                 DriverRequest::StartTurn {
                     client_request_id,
@@ -2996,7 +3009,11 @@ mod attachment_frame_tests {
         let status = json!({ "loggedIn": true, "subscriptionType": "pro" });
         let details = claude_probe_details(&init, &usage, Some(&status));
         assert_eq!(details.quota.len(), 3);
-        let five = details.quota.iter().find(|w| w.label == "five_hour").unwrap();
+        let five = details
+            .quota
+            .iter()
+            .find(|w| w.label == "five_hour")
+            .unwrap();
         assert_eq!(five.used_percent, Some(12.5));
         assert_eq!(five.window_minutes, Some(300));
         assert!(five.resets_at.is_some());

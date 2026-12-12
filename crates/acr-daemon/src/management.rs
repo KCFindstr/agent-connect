@@ -13,7 +13,6 @@ use acr_core::policy::{
     ApprovalModeAppliesFrom, DeviceGrant, Principal, ProjectApprovalModeAppliesFrom,
     ProjectApprovalModeOutcome, ProjectSeatApprovalModeOutcome,
 };
-use acr_core::sqlite::seats::PendingSeatFork;
 
 use crate::events::DaemonEvent;
 use crate::state::DaemonHandle;
@@ -87,8 +86,11 @@ impl DaemonHandle {
                 effort: None,
                 approval_mode: None,
                 autonomy_mode: Some(autonomy_mode),
+                auto_wake: None,
             })
             .await?;
+        self.runtime().recompute_seat_scheduled_wake(seat_id).await;
+        self.runtime().notify_dispatch();
         self.management_updated("seat_autonomy_mode_changed");
         Ok(())
     }
@@ -109,6 +111,7 @@ impl DaemonHandle {
         self.runtime()
             .set_seat_awake_state(&seat.seat_id, awake, seat.user_paused)
             .await;
+        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
         self.runtime().refresh_prompt_queue(&seat.seat_id).await;
         self.runtime().notify_dispatch();
         self.management_updated("seat_awake_changed");
@@ -136,9 +139,10 @@ impl DaemonHandle {
         let smart = self.runtime().smart_approval_resolver().await;
         let seat = self
             .store()
-            .create_managed_seat_with_smart(&request, smart)
+            .create_managed_seat_with_smart(&request, None, None, smart)
             .await?;
         self.runtime().reflect_managed_seat(&seat).await;
+        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
         self.ensure_seat_command_catalog(&seat).await;
         self.management_updated("seat_created");
         self.project_actions_updated(&seat.project_id);
@@ -151,58 +155,90 @@ impl DaemonHandle {
         request: ForkSeatRequest,
     ) -> CoreResult<SeatInstance> {
         self.require_desktop(principal, Some(request.expected_daemon_epoch))?;
+        let (source, create_req, _source_lock) = {
+            let _guard = self.desktop_management_lock.lock().await;
+            let source = self.store().get_seat(&request.source_seat_id).await?;
+            if source.lifecycle_state == SeatLifecycleState::Retired {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "cannot fork a retired seat",
+                ));
+            }
+            let display_name = request
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} (Fork)", source.display_name));
+            let create_req = CreateSeatRequest {
+                expected_daemon_epoch: request.expected_daemon_epoch,
+                client_request_id: request.client_request_id,
+                draft: SeatDraft {
+                    project_id: source.project_id.clone(),
+                    display_name,
+                    seat_object_id: request.seat_object_id,
+                    seat_role: source.seat_role,
+                    source: SeatSource::Custom {
+                        settings: SeatSettingsDraft {
+                            harness: source.harness,
+                            family: source.canonical_model_family.clone(),
+                            model_id: source.model_slug.clone(),
+                            effort: source.effort.clone(),
+                            approval_mode: Some(source.approval_mode),
+                            autonomy_mode: Some(source.autonomy_mode),
+                        },
+                    },
+                },
+            };
+            if let Some(existing) = self
+                .store()
+                .existing_fork(&create_req, &source.seat_id)
+                .await?
+            {
+                return Ok(existing);
+            }
+            let source_lock = self
+                .runtime()
+                .try_seat_supervisor_lock(&source.seat_id)
+                .await
+                .ok_or_else(|| {
+                    CoreError::rejected(
+                        RejectionCode::Conflict,
+                        "Wait for the current turn to finish before forking.",
+                    )
+                })?;
+            (source, create_req, source_lock)
+        };
+        let origin = self
+            .runtime()
+            .prepare_fork(&source, &source.project_id)
+            .await?;
         let _guard = self.desktop_management_lock.lock().await;
-        let source = self.store().get_seat(&request.source_seat_id).await?;
-        if source.lifecycle_state == SeatLifecycleState::Retired {
+        if let Some(existing) = self
+            .store()
+            .existing_fork(&create_req, &source.seat_id)
+            .await?
+        {
+            return Ok(existing);
+        }
+        let current_source = self.store().get_seat(&source.seat_id).await?;
+        if current_source.lifecycle_state == SeatLifecycleState::Retired {
             return Err(CoreError::rejected(
                 RejectionCode::Conflict,
                 "cannot fork a retired seat",
             ));
         }
-        let display_name = request
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{} (Fork)", source.display_name));
-        let create_req = CreateSeatRequest {
-            expected_daemon_epoch: request.expected_daemon_epoch,
-            client_request_id: request.client_request_id,
-            draft: SeatDraft {
-                project_id: source.project_id.clone(),
-                display_name,
-                seat_object_id: request.seat_object_id,
-                seat_role: source.seat_role,
-                source: SeatSource::Custom {
-                    settings: SeatSettingsDraft {
-                        harness: source.harness,
-                        family: source.canonical_model_family.clone(),
-                        model_id: source.model_slug.clone(),
-                        effort: source.effort.clone(),
-                        approval_mode: Some(source.approval_mode),
-                        autonomy_mode: Some(source.autonomy_mode),
-                    },
-                },
-            },
-        };
         let smart = self.runtime().smart_approval_resolver().await;
         let new_seat = self
             .store()
-            .create_managed_seat_with_smart(&create_req, smart)
+            .create_managed_seat_with_smart(
+                &create_req,
+                Some(&source.seat_id),
+                origin.as_ref(),
+                smart,
+            )
             .await?;
-        if let Ok(Some(record)) = self.store().seat_persona(&source.seat_id).await {
-            if let Some(persona) = record.persona {
-                let _ = self
-                    .store()
-                    .set_seat_persona(&new_seat.seat_id, 0, Some(&persona))
-                    .await;
-            }
-        }
-        let _ = self
-            .store()
-            .copy_seat_chat_history(&source.seat_id, &new_seat.seat_id, &source.project_id)
-            .await;
         // The fork's own worktree starts from the source's current files, so what it remembers
         // doing is in its folder. If that fails the fork still works, from the latest commit.
         let project = self.store().get_project(&source.project_id).await?;
@@ -237,22 +273,10 @@ impl DaemonHandle {
                 )
                 .await;
         }
-        if let Ok(Some((source_session, canonical_cwd, trust_profile))) =
-            self.store().load_latest_resume_tuple(&source.seat_id).await
-        {
-            self.store()
-                .record_pending_seat_fork(
-                    &new_seat.seat_id,
-                    &PendingSeatFork {
-                        source_session,
-                        canonical_cwd,
-                        trust_profile,
-                        fork_id: uuid::Uuid::new_v4().to_string(),
-                    },
-                )
-                .await?;
-        }
         self.runtime().reflect_managed_seat(&new_seat).await;
+        self.runtime()
+            .recompute_seat_scheduled_wake(&new_seat.seat_id)
+            .await;
         self.ensure_seat_command_catalog(&new_seat).await;
         self.management_updated("seat_created");
         self.project_actions_updated(&new_seat.project_id);
@@ -277,6 +301,8 @@ impl DaemonHandle {
                 .apply_live_approval_mode(&seat.seat_id, previous_mode, mode)
                 .await;
         }
+        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
+        self.runtime().notify_dispatch();
         self.management_updated("seat_updated");
         Ok(seat)
     }
@@ -413,6 +439,7 @@ impl DaemonHandle {
             .runtime()
             .retire_managed_seat(&seat_id.to_owned())
             .await;
+        self.runtime().recompute_seat_scheduled_wake(seat_id).await;
         self.management_updated("seat_retirement_updated");
         if let Ok(seat) = &seat {
             if self
@@ -458,6 +485,7 @@ impl DaemonHandle {
         let _guard = self.desktop_management_lock.lock().await;
         let seat = self.store().restore_managed_seat(request).await?;
         self.runtime().reflect_managed_seat(&seat).await;
+        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
         self.ensure_seat_command_catalog(&seat).await;
         self.management_updated("seat_restored");
         self.project_actions_updated(&seat.project_id);
@@ -470,11 +498,37 @@ impl DaemonHandle {
         request: SeatRelocationRequest,
     ) -> CoreResult<SeatInstance> {
         self.require_desktop(principal, Some(request.expected_daemon_epoch))?;
+        let (_source_lock, fork) =
+            if request.strategy == acr_core::management::SeatRelocationStrategy::SummaryFork {
+                let (source, lock) = {
+                    let _guard = self.desktop_management_lock.lock().await;
+                    let source = self.store().validate_seat_relocation(&request).await?;
+                    let lock = self
+                        .runtime()
+                        .try_seat_supervisor_lock(&source.seat_id)
+                        .await
+                        .ok_or_else(|| {
+                            CoreError::rejected(
+                                RejectionCode::Conflict,
+                                "Wait for the current turn to finish before moving.",
+                            )
+                        })?;
+                    let source = self.store().validate_seat_relocation(&request).await?;
+                    (source, lock)
+                };
+                let fork = self
+                    .runtime()
+                    .prepare_fork(&source, &request.target_project_id)
+                    .await?;
+                (Some(lock), fork)
+            } else {
+                (None, None)
+            };
         let _guard = self.desktop_management_lock.lock().await;
         let smart = self.runtime().smart_approval_resolver().await;
         let (seat, summary, promoted) = self
             .store()
-            .relocate_managed_seat_with_smart(&request, smart)
+            .relocate_managed_seat_with_smart(&request, fork.as_ref(), smart)
             .await?;
         let origin = if seat.seat_id != request.seat_id {
             let original = self.store().get_seat(&request.seat_id).await?;
@@ -484,6 +538,9 @@ impl DaemonHandle {
             None
         };
         self.runtime().reflect_managed_seat(&seat).await;
+        self.runtime()
+            .recompute_seat_scheduled_wake(&seat.seat_id)
+            .await;
         self.ensure_seat_command_catalog(&seat).await;
         if let Some(promoted) = promoted {
             self.runtime().reflect_managed_seat(&promoted).await;
@@ -700,6 +757,8 @@ impl DaemonHandle {
         self.runtime()
             .invalidate_project_resume_bindings(project_id)
             .await;
+        self.runtime().recompute_project_scheduled_wakes(project_id).await;
+        self.runtime().notify_dispatch();
         self.management_updated("project_trust_changed");
         let mut updated = self.store().get_project(&project.id).await?;
         updated.project_settings =
@@ -809,11 +868,83 @@ mod fork_seat_tests {
     use chrono::Utc;
 
     #[tokio::test]
-    async fn fork_seat_copies_history_records_pending_fork_and_enforces_fences() {
+    async fn native_fork_has_an_independent_id_before_any_prompt() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let source = daemon
+            .store()
+            .list_seats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|seat| seat.harness == acr_core::domain::HarnessKind::Codex)
+            .unwrap();
+        daemon
+            .store()
+            .record_harness_session(
+                &"source".into(),
+                &source.seat_id,
+                source.harness,
+                "1",
+                "test",
+                Some("native-parent"),
+                "/original",
+                source.trust_profile,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+        daemon
+            .store()
+            .close_harness_session(&"source".into())
+            .await
+            .unwrap();
+        let request = ForkSeatRequest {
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            source_seat_id: source.seat_id.clone(),
+            client_request_id: "fork-now".into(),
+            display_name: None,
+            seat_object_id: None,
+        };
+        let before = daemon.store().list_seats().await.unwrap().len();
+        assert!(daemon
+            .fork_seat(&Principal::Desktop, request.clone())
+            .await
+            .is_err());
+        assert_eq!(daemon.store().list_seats().await.unwrap().len(), before);
+        daemon
+            .runtime()
+            .register_default_fake_drivers()
+            .await
+            .unwrap();
+        let created = daemon
+            .fork_seat(&Principal::Desktop, request)
+            .await
+            .unwrap();
+        let origin = daemon
+            .store()
+            .load_seat_fork_origin(&created.seat_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(origin.fork_id.starts_with("fake-sess-fork-"));
+        assert!(origin.resume_at.is_none());
+        assert_eq!(origin.source_session, "native-parent");
+    }
+
+    #[tokio::test]
+    async fn fork_seat_copies_history_pins_checkpoint_and_enforces_fences() {
         let mut config = crate::DaemonConfig::for_testing();
         config.seed_starter_campus = true;
         let daemon = DaemonHandle::bootstrap(config).await.unwrap();
         let epoch = daemon.daemon_epoch();
+        daemon
+            .runtime()
+            .register_default_fake_drivers()
+            .await
+            .unwrap();
         let source_seat_id = "seat-claude-lead".to_owned();
         let source = daemon.store().get_seat(&source_seat_id).await.unwrap();
 
@@ -979,10 +1110,11 @@ mod fork_seat_tests {
 
         let pending = daemon
             .store()
-            .load_pending_seat_fork(&forked.seat_id)
+            .load_seat_fork_origin(&forked.seat_id)
             .await
             .unwrap()
             .expect("pending seat fork recorded");
+        assert!(pending.resume_at.is_some());
         assert_eq!(pending.source_session, "native-sess-source-1");
         assert_eq!(pending.canonical_cwd, "/tmp/project");
         assert_eq!(pending.trust_profile, TrustProfile::Untrusted);
@@ -1021,12 +1153,12 @@ mod fork_seat_tests {
 
         daemon
             .store()
-            .clear_pending_seat_fork(&forked.seat_id)
+            .clear_seat_fork_origin(&forked.seat_id)
             .await
             .unwrap();
         assert!(daemon
             .store()
-            .load_pending_seat_fork(&forked.seat_id)
+            .load_seat_fork_origin(&forked.seat_id)
             .await
             .unwrap()
             .is_none());

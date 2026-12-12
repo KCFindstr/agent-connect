@@ -140,60 +140,6 @@ pub fn classify_command(
     }
 }
 
-/// Built-in `/guild:*` host commands available on every seat (§4.4).
-pub fn builtin_guild_commands() -> Vec<CommandEntry> {
-    vec![
-        CommandEntry {
-            command_id: "guild:reward".to_string(),
-            display_name: "/guild:reward".to_string(),
-            native_spelling: "/guild:reward".to_string(),
-            description: Some(
-                "Award Guild Coins or Mana Snacks to this seat's model family".to_string(),
-            ),
-            source: CommandSource::Guild,
-            exec_class: CommandExecClass::GuildReimplemented,
-            availability: CommandAvailability::Available,
-            arg_hint: Some("<amount> [note]".to_string()),
-            arg_schema: CommandArgSchema::Freeform {
-                hint: "<amount> [note]".to_string(),
-            },
-            has_shell_pre_exec: false,
-            unverified: false,
-            scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
-        },
-        CommandEntry {
-            command_id: "guild:whiteboard".to_string(),
-            display_name: "/guild:whiteboard".to_string(),
-            native_spelling: "/guild:whiteboard".to_string(),
-            description: Some("Open the Project Pod's full-screen Guild Whiteboard".to_string()),
-            source: CommandSource::Guild,
-            exec_class: CommandExecClass::GuildReimplemented,
-            availability: CommandAvailability::Available,
-            arg_hint: None,
-            arg_schema: CommandArgSchema::None,
-            has_shell_pre_exec: false,
-            unverified: false,
-            scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
-        },
-        CommandEntry {
-            command_id: "guild:clear".to_string(),
-            display_name: "/guild:clear".to_string(),
-            native_spelling: "/clear".to_string(),
-            description: Some(
-                "Archive current session history in SQLite and start a fresh session".to_string(),
-            ),
-            source: CommandSource::Guild,
-            exec_class: CommandExecClass::GuildReimplemented,
-            availability: CommandAvailability::Available,
-            arg_hint: None,
-            arg_schema: CommandArgSchema::None,
-            has_shell_pre_exec: false,
-            unverified: false,
-            scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
-        },
-    ]
-}
-
 /// Computes UTF-16 code unit completion candidates matching a prefix (P1-5).
 pub fn complete_entries_utf16(
     entries: &[CommandEntry],

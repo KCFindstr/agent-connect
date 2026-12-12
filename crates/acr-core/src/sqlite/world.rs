@@ -330,6 +330,9 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
             .transpose()?,
         wake_debounce_seconds: row.get("wake_debounce_seconds"),
         max_concurrent_turns: row.get("max_concurrent_turns"),
+        auto_wake: crate::auto_wake::decode_auto_wake_override(
+            row.get::<Option<&str>, _>("auto_wake_json"),
+        )?,
         accent_color: row.get("accent_color"),
         shape_glyph: row.get("shape_glyph"),
         collaboration_mode: parse_enum(&mode_str)?,
@@ -903,7 +906,7 @@ pub(super) async fn get_project_tx(
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns, auto_wake_json
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -917,7 +920,7 @@ pub(super) async fn get_project_tx(
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns, auto_wake_json
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -1418,6 +1421,7 @@ impl SqliteStore {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
+            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: false,
@@ -1497,8 +1501,8 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let created_at = project.created_at.to_rfc3339();
     let created_at_ms = project.created_at.timestamp_millis();
     sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns, auto_wake_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
@@ -1522,6 +1526,7 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
         .bind(project.default_autonomy_mode.as_ref().map(enum_str).transpose()?)
         .bind(project.wake_debounce_seconds)
         .bind(project.max_concurrent_turns)
+        .bind(crate::auto_wake::encode_auto_wake_override(project.auto_wake.as_ref())?)
         .execute(conn)
         .await
         .map_err(storage_error)?;
@@ -1552,7 +1557,8 @@ impl SqliteStore {
             || req.custom_instructions_md.is_some()
             || req.worktree_base_branch.is_some()
             || req.worktree_branch_prefix.is_some()
-            || req.auto_cleanup_worktrees_on_retire.is_some();
+            || req.auto_cleanup_worktrees_on_retire.is_some()
+            || req.auto_wake.is_some();
         if !principal.has_desktop_authority() && has_desktop_fields {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
@@ -1703,6 +1709,12 @@ impl SqliteStore {
         let next_max_concurrent_turns = req
             .max_concurrent_turns
             .unwrap_or(existing.max_concurrent_turns);
+        let next_auto_wake = match &req.auto_wake {
+            Some(override_cfg) => {
+                crate::auto_wake::normalize_auto_wake_override(override_cfg.clone())?
+            }
+            None => existing.auto_wake.clone(),
+        };
         if next_wake_debounce_seconds.is_some_and(|seconds| seconds > 300) {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
@@ -1732,11 +1744,27 @@ impl SqliteStore {
             || next_auto_cleanup_worktrees_on_retire != existing.auto_cleanup_worktrees_on_retire
             || next_default_autonomy_mode != existing.default_autonomy_mode
             || next_wake_debounce_seconds != existing.wake_debounce_seconds
-            || next_max_concurrent_turns != existing.max_concurrent_turns;
+            || next_max_concurrent_turns != existing.max_concurrent_turns
+            || next_auto_wake != existing.auto_wake;
 
         // Safe repoPath rebind: reject while any seat has an open session, live operation, or held
         // worktree lease; otherwise clear trust hash & drop stale idle worktree bindings (#6).
         let next_repo_trust_hash = if repo_path_changed {
+            // Check before the active-session conflict that triggers desktop shutdown.
+            let queued: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM operations o JOIN seat_instances s ON s.seat_id = o.seat_id
+                 WHERE s.project_id = ? AND o.state = 'queued')",
+            )
+            .bind(&req.project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if queued {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "Finish or cancel queued prompts before changing the project folder.",
+                ));
+            }
             let active_sessions: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM harness_sessions hs
                  JOIN seat_instances s ON s.seat_id = hs.seat_id
@@ -1845,6 +1873,7 @@ impl SqliteStore {
                  default_autonomy_mode = ?,
                  wake_debounce_seconds = ?,
                  max_concurrent_turns = ?,
+                 auto_wake_json = ?,
                  policy_revision = policy_revision + 1
              WHERE id = ?",
         )
@@ -1871,6 +1900,9 @@ impl SqliteStore {
         )
         .bind(next_wake_debounce_seconds)
         .bind(next_max_concurrent_turns)
+        .bind(crate::auto_wake::encode_auto_wake_override(
+            next_auto_wake.as_ref(),
+        )?)
         .bind(&req.project_id)
         .execute(&mut *tx)
         .await
@@ -3467,6 +3499,7 @@ impl SqliteStore {
                 background_tasks: Vec::new(),
                 prompt_options: None,
                 model_change: Default::default(),
+                next_scheduled_wake_at: None,
             })
             .collect();
 

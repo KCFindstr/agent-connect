@@ -1,4 +1,4 @@
-//! Automated Release Gates `G1`–`G11` Verification Suite (§11, `docs/contracts.md`).
+//! Automated Release Gates `G1`-`G11` Verification Suite.
 //!
 //! Covers every production safety, durability, isolation, anti-wake-storm, and
 //! Remote Companion v1.0 invariant end to end against real SQLite WAL, real OS Named Pipes,
@@ -4544,6 +4544,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         default_autonomy_mode: None,
         wake_debounce_seconds: None,
         max_concurrent_turns: None,
+        auto_wake: None,
         agent_wakes: true,
         agent_turns_per_minute: Some(10),
         use_worktrees: true,
@@ -5189,6 +5190,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                     default_autonomy_mode: None,
                     wake_debounce_seconds: None,
                     max_concurrent_turns: None,
+                    auto_wake: None,
                     agent_wakes: true,
                     agent_turns_per_minute: Some(10),
                     use_worktrees: true,
@@ -9229,7 +9231,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             .unwrap();
         daemon.start_dispatch_worker().await;
 
-        let mut entries = acr_core::command_registry::builtin_guild_commands();
+        let mut entries = Vec::new();
         entries.push(CommandEntry {
             command_id: "codex:compact".into(),
             display_name: "/compact".into(),
@@ -11953,6 +11955,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
+            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: true,
@@ -12005,6 +12008,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
+            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: true,

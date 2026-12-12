@@ -3,7 +3,7 @@ import type { GuildSettings, ProjectId, RewardEvent } from "@acr/shared-types";
 import type { StoreApi } from "zustand";
 
 import type { WhiteboardSnapshot } from "../../services/types";
-import { chatEntryKey } from "../../services/chatHistory";
+import { chatEntryKey, compareChatEntries, reconcileChatEntry } from "../../services/chatHistory";
 import { rejectionMessage } from "../../services/errors";
 import { translateCurrent } from "../../i18n";
 import type { ChatEntry, ChatThreadKey, ChatThreads, DaemonClient, DaemonClientListener } from "../../services";
@@ -110,47 +110,12 @@ export function settle<T>(promise: Promise<T>, fallback: T): Promise<T> {
   return promise.catch(() => fallback);
 }
 
-function reconcileEntry(old: ChatEntry, next: ChatEntry): ChatEntry {
-  if (old.turnId !== undefined && next.turnId === undefined) return old;
-  const needsAttachments = next.attachments === undefined && old.attachments !== undefined;
-  const needsSeq = next.seq === undefined && old.seq !== undefined;
-  if (!needsAttachments && !needsSeq) return next;
-  return {
-    ...next,
-    ...(needsSeq ? { seq: old.seq } : {}),
-    ...(needsAttachments ? { attachments: old.attachments } : {}),
-  };
-}
-
-function comparableChatTimestamp(time: string): string {
-  const [second = "", fraction = ""] = time.replace(/Z$/, "").split(".");
-  return `${second}.${fraction.padEnd(9, "0")}`;
-}
-
-function compareChatEntries(a: ChatEntry, b: ChatEntry): number {
-  const aSeq = typeof a.seq === "number" && Number.isFinite(a.seq) && a.seq > 0 ? a.seq : null;
-  const bSeq = typeof b.seq === "number" && Number.isFinite(b.seq) && b.seq > 0 ? b.seq : null;
-  if (aSeq !== null && bSeq !== null && aSeq !== bSeq) {
-    return aSeq - bSeq;
-  }
-  const aMs = Date.parse(a.createdAt);
-  const bMs = Date.parse(b.createdAt);
-  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
-    return aMs - bMs;
-  }
-  const timeCmp = comparableChatTimestamp(a.createdAt).localeCompare(comparableChatTimestamp(b.createdAt));
-  if (timeCmp !== 0) return timeCmp;
-  if (aSeq !== null && bSeq === null) return -1;
-  if (aSeq === null && bSeq !== null) return 1;
-  return 0;
-}
-
 /** Insert or replace a chat entry, including daemon copies of local prompts. */
 export function upsertThreadEntry(threads: ChatThreads, threadKey: ChatThreadKey, entry: ChatEntry): ChatThreads {
   const thread = threads[threadKey] ?? [];
   const key = chatEntryKey(entry);
   const index = thread.findIndex((existing) => existing.id === entry.id || chatEntryKey(existing) === key);
-  const next = index >= 0 ? thread.map((existing, i) => (i === index ? reconcileEntry(existing, entry) : existing)) : [...thread, entry];
+  const next = index >= 0 ? thread.map((existing, i) => (i === index ? reconcileChatEntry(existing, entry) : existing)) : [...thread, entry];
   return { ...threads, [threadKey]: next };
 }
 
@@ -177,11 +142,16 @@ export function markSendingAsUnknown(threads: ChatThreads): ChatThreads {
 export function mergeThreads(base: ChatThreads, extra: ChatThreads): ChatThreads {
   const merged: ChatThreads = { ...base };
   for (const [key, entries] of Object.entries(extra)) {
+    // A page for one character must not re-sort or invalidate every other open chat.
+    if (!Object.hasOwn(base, key)) {
+      merged[key] = entries;
+      continue;
+    }
     const combined = new Map((merged[key] ?? []).map((entry) => [chatEntryKey(entry), entry]));
     for (const entry of entries) {
       const entryKey = chatEntryKey(entry);
       const current = combined.get(entryKey);
-      combined.set(entryKey, current === undefined ? entry : reconcileEntry(entry, current));
+      combined.set(entryKey, current === undefined ? entry : reconcileChatEntry(entry, current));
     }
     merged[key] = [...combined.values()].sort(compareChatEntries);
   }

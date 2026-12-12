@@ -224,7 +224,7 @@ impl RuntimeManager {
         Ok(())
     }
 
-    async fn inbox_cli_wait(
+    pub(super) async fn inbox_cli_wait(
         self: &Arc<Self>,
         seat: &SeatInstance,
         driver: Option<Arc<dyn AgentDriver>>,
@@ -300,8 +300,18 @@ impl RuntimeManager {
         ))
     }
 
+    pub(super) async fn is_inbox_probe_pending(&self, harness: HarnessKind) -> bool {
+        let states = self.inbox_readiness.lock().await;
+        states
+            .get(&harness)
+            .is_some_and(|probe| probe.checking && probe.ready.is_none())
+    }
+
     pub(super) async fn back_off_wake_launch(&self, op: &OperationRecord) {
-        if op.kind != OperationKind::AgentWake {
+        if !matches!(
+            op.kind,
+            OperationKind::AgentWake | OperationKind::ScheduledWake
+        ) {
             return;
         }
         let now = Utc::now();
@@ -317,7 +327,7 @@ impl RuntimeManager {
             now + Duration::seconds((5_i64 << retry.consecutive_failures.min(6)).min(240));
     }
 
-    pub(super) async fn update_inbox_readiness(&self, health: &HarnessHealth) {
+    pub async fn update_inbox_readiness(&self, health: &HarnessHealth) {
         self.provider_smart_health
             .write()
             .await

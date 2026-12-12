@@ -3,7 +3,7 @@
 import type { ProjectPod, ProjectWorktree } from "@acr/shared-types";
 import { BrushCleaning, ClipboardCopy, GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
@@ -19,15 +19,32 @@ function holdsWork(tree: ProjectWorktree): boolean {
   return tree.dirty !== false || tree.unmergedCommits !== 0;
 }
 
+/** Matches daemon `prune_clean_worktrees`: idle, clean, and fully merged. */
+function isPruneEligible(tree: ProjectWorktree): boolean {
+  return !tree.inUse && tree.dirty === false && tree.unmergedCommits === 0;
+}
+
 function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: () => void }): ReactElement {
   const { t } = useI18n();
+  const titleId = useId();
   const pathActions = useGuildStore((state) => state.capabilities.workspacePathActions);
   const { relative } = useFormatters();
   const [asking, setAsking] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [busy, setBusy] = useState(false);
-  const risky = !tree.missing && holdsWork(tree);
+  const risky = holdsWork(tree);
+  const dirty = !tree.missing && tree.dirty !== false;
+  const mayDeleteBranch = tree.branch.startsWith("acr/") && (tree.unmergedCommits === 0 || tree.unmergedCommits === null);
+  const askKey = dirty
+    ? (mayDeleteBranch ? "showcase.worktrees.askDirtyManaged" : "showcase.worktrees.askRisky")
+    : risky
+      ? "showcase.worktrees.askUnmerged"
+      : mayDeleteBranch
+        ? "showcase.worktrees.askManaged"
+        : "showcase.worktrees.ask";
 
   const remove = async (): Promise<void> => {
+    if (dirty && !confirmDiscard) return;
     setBusy(true);
     try {
       const outcome = await getClient().removeWorktree({
@@ -39,6 +56,7 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
         expectedUnmergedCommits: tree.unmergedCommits,
       });
       pushToast({ tone: "success", title: t(outcome.branchKept ? "showcase.worktrees.removedKeptBranch" : "showcase.worktrees.removed", { branch: outcome.branch }) });
+      setConfirmDiscard(false);
       setAsking(false);
     } catch (error) {
       reportError(error);
@@ -82,13 +100,49 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
         ) : null}
       </div>
       {asking ? (
-        <div role="alert" className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border-2 border-rose/50 bg-rose/8 px-2 py-1.5">
-          <p className="min-w-0 flex-1 basis-48 text-[12.5px] leading-snug text-ink">{t(risky ? "showcase.worktrees.askRisky" : "showcase.worktrees.ask")}</p>
-          <GuildButton size="xs" variant="ghost" disabled={busy} onClick={() => setAsking(false)}>{t("common.cancel")}</GuildButton>
-          <GuildButton size="xs" variant="rose" loading={busy} onClick={() => void remove()}>{t(risky ? "showcase.worktrees.removeRisky" : "showcase.worktrees.remove")}</GuildButton>
+        <div role="alertdialog" aria-labelledby={titleId} className="flex min-w-0 flex-col gap-2 rounded-lg border-2 border-rose/50 bg-rose/8 px-2.5 py-2">
+          <p id={titleId} className="text-[12.5px] leading-snug text-ink">{t(askKey)}</p>
+          {dirty ? (
+            <label className="flex cursor-pointer items-center gap-2 text-[12px] font-bold text-ink">
+              <input
+                type="checkbox"
+                checked={confirmDiscard}
+                disabled={busy}
+                onChange={(event) => setConfirmDiscard(event.target.checked)}
+                className="size-3.5 accent-rose-deep"
+              />
+              <span>{t("showcase.worktrees.confirmDiscard")}</span>
+            </label>
+          ) : null}
+          <div className="flex flex-wrap justify-end gap-2">
+            <GuildButton
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => {
+                setConfirmDiscard(false);
+                setAsking(false);
+              }}
+            >
+              {t("common.cancel")}
+            </GuildButton>
+            <GuildButton size="xs" variant="rose" loading={busy} disabled={dirty && !confirmDiscard} onClick={() => void remove()}>
+              {t(dirty ? "showcase.worktrees.discardAndRemove" : risky ? "showcase.worktrees.removeRisky" : "showcase.worktrees.remove")}
+            </GuildButton>
+          </div>
         </div>
       ) : (
-        <GuildButton size="xs" variant="ghost" leadingIcon={<Trash2 />} disabled={tree.inUse} className="self-start" onClick={() => setAsking(true)}>
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          leadingIcon={<Trash2 />}
+          disabled={tree.inUse}
+          className="self-start"
+          onClick={() => {
+            setConfirmDiscard(false);
+            setAsking(true);
+          }}
+        >
           {t("showcase.worktrees.remove")}
         </GuildButton>
       )}
@@ -109,7 +163,7 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
   // Only a project with its own folder can be split.
   const switchable = pod.repoPath !== null;
   if (!supported || (!switchable && trees.length === 0 && query.error === null)) return null;
-  const canPrune = desktop && editable && pod.orphanedAt === null && trees.some((tree) => !tree.inUse);
+  const canPrune = desktop && editable && pod.orphanedAt === null && trees.some(isPruneEligible);
 
   const prune = async (): Promise<void> => {
     if (pruning) return;

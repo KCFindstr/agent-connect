@@ -1941,6 +1941,204 @@ function testPerfSpatialHashAndOffscreenSkip(manifest: RigManifest): void {
   layer.destroy();
 }
 
+function testGaitMeasuredMotionAndStops(manifest: RigManifest): void {
+  // 1. Cadence and stride cover real screen-space movement across slow, normal and fast speeds without sliding.
+  const dt = 1 / 60;
+  for (const speed of [60, 165, 320]) {
+    const rig = createRig(manifest, "gemini", makeStubLoader(), undefined, { idleGestures: false });
+    for (let i = 0; i < 15; i += 1) {
+      rig.update(baseFrame({ dt, moving: true, screenVx: speed, screenSpeed: speed }));
+    }
+    let prevPhase = rig.probe().walkPhase;
+    let totalCycles = 0;
+    let coveredPx = 0;
+    for (let i = 0; i < 60; i += 1) {
+      rig.update(baseFrame({ dt, moving: true, screenVx: speed, screenSpeed: speed }));
+      const curPhase = rig.probe().walkPhase;
+      let dp = curPhase - prevPhase;
+      if (dp < -0.5) dp += 1;
+      totalCycles += dp;
+      coveredPx += dp * rig.gaitStridePx;
+      prevPhase = curPhase;
+    }
+    assert(
+      Math.abs(coveredPx - speed) < 1.5,
+      `gait stride*cadence must cover real movement at ${speed} px/s (covered ${coveredPx.toFixed(2)} px)`,
+    );
+    if (speed === 60) assert(totalCycles < 1.15, `slow walk must not treadmill-spin (got ${totalCycles.toFixed(2)} Hz)`);
+    if (speed === 165) assert(totalCycles > 2.5, `normal walk must exceed old 2 Hz cap (got ${totalCycles.toFixed(2)} Hz)`);
+    if (speed === 320) assert(rig.probe().strideScale > 1.25, `fast walk must widen stride (got ${rig.probe().strideScale.toFixed(2)})`);
+    rig.destroy();
+  }
+
+  // 2. Walk stops: s < 0.5 finishes only the remaining half-step to neutral (0.25) and holds phase;
+  //    s >= 0.5 relaxes immediately with zero phantom step; brief 1-frame dips resume cleanly.
+  {
+    const rig = createRig(manifest, "gemini", makeStubLoader(), undefined, { idleGestures: false });
+    for (let i = 0; i < 12; i += 1) rig.update(baseFrame({ dt, moving: true, screenVx: 165, screenSpeed: 165 }));
+    rig.setWalkPhaseForCalibration(0.05); // s = 0.10 < 0.5
+    let prev = rig.probe().walkPhase;
+    let stopCycles = 0;
+    for (let i = 0; i < 45; i += 1) {
+      rig.update(baseFrame({ dt, moving: false, screenVx: 0, screenSpeed: 0 }));
+      const cur = rig.probe().walkPhase;
+      let dp = cur - prev;
+      if (dp < -0.5) dp += 1;
+      stopCycles += dp;
+      prev = cur;
+    }
+    assert(
+      Math.abs(rig.probe().walkPhase - 0.25) < 1e-4 && stopCycles <= 0.205,
+      `stop at s<0.5 must settle at neutral 0.25 without extra steps (phase=${rig.probe().walkPhase.toFixed(4)}, delta=${stopCycles.toFixed(4)})`,
+    );
+    assert(rig.probe().walkWeight < 0.02, `walkWeight must decay to idle after stop (got ${rig.probe().walkWeight.toFixed(4)})`);
+
+    for (let i = 0; i < 12; i += 1) rig.update(baseFrame({ dt, moving: true, screenVx: 165, screenSpeed: 165 }));
+    rig.setWalkPhaseForCalibration(0.3); // s = 0.60 >= 0.5
+    for (let i = 0; i < 45; i += 1) rig.update(baseFrame({ dt, moving: false, screenVx: 0, screenSpeed: 0 }));
+    assert(
+      Math.abs(rig.probe().walkPhase - 0.3) < 1e-6 && rig.probe().walkWeight < 0.02,
+      `stop at s>=0.5 must not take a phantom step in place (phase=${rig.probe().walkPhase.toFixed(4)}, weight=${rig.probe().walkWeight.toFixed(4)})`,
+    );
+
+    for (let i = 0; i < 15; i += 1) rig.update(baseFrame({ dt, moving: true, screenVx: 165, screenSpeed: 165 }));
+    rig.setWalkPhaseForCalibration(0.1);
+    rig.update(baseFrame({ dt, moving: false, screenVx: 0, screenSpeed: 0 }));
+    for (let i = 0; i < 30; i += 1) rig.update(baseFrame({ dt, moving: true, screenVx: 165, screenSpeed: 165 }));
+    assert(rig.probe().walkWeight > 0.9, `brief 1-frame moving dip must resume walking seamlessly (weight=${rig.probe().walkWeight.toFixed(3)})`);
+    rig.destroy();
+  }
+
+  // 3. CharacterLayer projects actual frame displacement through the fixed camera (zoom-independent, 2:1 iso ratio)
+  //    and skips teleport jumps.
+  const palette = resolveCampusPalette();
+  const furniture = getFurnitureManifest("fantasy");
+  const baseProj = seedProjects("en")[0]!;
+  const baseSeat = seedSeats("en").find((s) => s.canonicalModelFamily === "gemini")!;
+  const seatId = "seat-gait-test";
+  const makeSnap = (): CampusSnapshot => ({
+    daemonEpoch: 1,
+    schemaVersion: 1,
+    tiles: [],
+    objects: [],
+    projects: [baseProj],
+    seats: [{ ...baseSeat, seatId, projectId: baseProj.id, seatObjectId: null, autonomyMode: "work_focused" }],
+    runtimes: [
+      {
+        seatId,
+        transport: "connected",
+        binding: "bound",
+        fence: { daemonEpoch: 1, connGen: 1, harnessSessionId: null },
+        userPaused: false,
+        activeOperation: null,
+        pendingApprovals: [],
+        writerLease: null,
+        authState: { kind: "ok" },
+        subagents: [],
+        derivedAnimation: "ready_hot",
+        updatedAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+    generatedAt: "2026-12-01T00:00:00Z",
+  });
+
+  const measureWalk = (
+    start: { gx: number; gz: number },
+    end: { gx: number; gz: number },
+    projectScale: number,
+  ): { cycles: number; coveredPx: number; endPhase: number } => {
+    const layer = new CharacterLayer({
+      loader: makeStubLoader(new Set()) as unknown as AssetPackLoader,
+      rigs: manifest,
+      proj: DEFAULT_ISO,
+      palette,
+      shadow: { color: 0x000000, alpha: 0.2 },
+    });
+    const snap = makeSnap();
+    const homes = new Map<string, SeatHome>([[seatId, { objectId: null, point: start, placement: null }]]);
+    layer.sync(indexScene(snap, furniture), homes);
+    homes.set(seatId, { objectId: null, point: end, placement: null });
+    layer.sync(indexScene(snap, furniture), homes);
+    const rig = layer.getLeadRig(seatId);
+    assert(rig !== null, "gait test lead rig must exist");
+    const ctx = {
+      dt,
+      reduceMotion: false,
+      project: (x: number, _y: number, z: number) => ({
+        x: 400 + (x - start.gx) * projectScale,
+        y: 300 + (z - start.gz) * projectScale,
+        depth: 0,
+        inFront: true,
+      }),
+      viewport: { width: 800, height: 600 },
+    };
+    let prevPhase = rig.probe().walkPhase;
+    let cycles = 0;
+    let coveredPx = 0;
+    for (let i = 0; i < 40; i += 1) {
+      layer.update(ctx);
+      const curPhase = rig.probe().walkPhase;
+      let dp = curPhase - prevPhase;
+      if (dp < -0.5) dp += 1;
+      if (i >= 10) {
+        cycles += dp;
+        coveredPx += dp * rig.gaitStridePx;
+      }
+      prevPhase = curPhase;
+    }
+    const endPhase = rig.probe().walkPhase;
+    layer.destroy();
+    return { cycles, coveredPx, endPhase };
+  };
+
+  const diag = 4 * Math.SQRT1_2;
+  const horizZoomOut = measureWalk({ gx: 5, gz: 5 }, { gx: 5 + diag, gz: 5 - diag }, 20);
+  const horizZoomIn = measureWalk({ gx: 5, gz: 5 }, { gx: 5 + diag, gz: 5 - diag }, 200);
+  assert(
+    Math.abs(horizZoomOut.cycles - horizZoomIn.cycles) < 1e-9 &&
+      Math.abs(horizZoomOut.endPhase - horizZoomIn.endPhase) < 1e-9,
+    "measured gait movement must be independent of camera zoom",
+  );
+  const vert = measureWalk({ gx: 5, gz: 5 }, { gx: 5 + diag, gz: 5 + diag }, 80);
+  const ratio = horizZoomOut.coveredPx / Math.max(1e-6, vert.coveredPx);
+  assert(
+    Math.abs(ratio - 2) < 0.08,
+    `fixed 2:1 iso camera must project horizontal walk at ~2x vertical walk (got ${ratio.toFixed(3)})`,
+  );
+
+  // Teleport jump (> TELEPORT_TILES) must not inject gait velocity or walk weight.
+  {
+    const layer = new CharacterLayer({
+      loader: makeStubLoader(new Set()) as unknown as AssetPackLoader,
+      rigs: manifest,
+      proj: DEFAULT_ISO,
+      palette,
+      shadow: { color: 0x000000, alpha: 0.2 },
+    });
+    const snap = makeSnap();
+    const homes = new Map<string, SeatHome>([[seatId, { objectId: null, point: { gx: 5, gz: 5 }, placement: null }]]);
+    layer.sync(indexScene(snap, furniture), homes);
+    const rig = layer.getLeadRig(seatId);
+    assert(rig !== null, "teleport test lead rig must exist");
+    const phaseBefore = rig.probe().walkPhase;
+    homes.set(seatId, { objectId: null, point: { gx: 35, gz: 5 }, placement: null });
+    layer.sync(indexScene(snap, furniture), homes);
+    layer.update({
+      dt,
+      reduceMotion: false,
+      project: () => ({ x: 400, y: 300, depth: 0, inFront: true }),
+      viewport: { width: 800, height: 600 },
+    });
+    const posAfter = layer.getSeatGridPoint(seatId);
+    assert(posAfter !== null && Math.hypot(posAfter.gx - 35, posAfter.gz - 5) < 1e-4, "teleport must move seat to destination");
+    assert(
+      rig.probe().walkWeight === 0 && Math.abs(rig.probe().walkPhase - phaseBefore) < 1e-9,
+      `teleport jump must skip gait advance (weight=${rig.probe().walkWeight}, phase=${rig.probe().walkPhase})`,
+    );
+    layer.destroy();
+  }
+}
+
 export function runRigAnimatorTests(): { passed: number } {
   const manifest = BUNDLED_RIGS;
   testManifestCalibrationAndPersonalities(manifest);
@@ -1965,5 +2163,6 @@ export function runRigAnimatorTests(): { passed: number } {
   testWorkAndMiniArms(manifest);
   testWorkingHandsClearTheChin(manifest);
   testPerfSpatialHashAndOffscreenSkip(manifest);
-  return { passed: 21 };
+  testGaitMeasuredMotionAndStops(manifest);
+  return { passed: 23 };
 }

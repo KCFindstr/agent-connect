@@ -524,10 +524,7 @@ impl RuntimeManager {
         cleanup_temp_world_skill_dir(res.world_skill_dir.as_deref());
         self.clear_background_tasks(&seat_id).await;
         self.clear_seat_subagents(&seat_id).await;
-        self.last_awake_at
-            .write()
-            .await
-            .insert(seat_id.clone(), Utc::now());
+        self.on_seat_turn_finished(&seat_id, Utc::now()).await;
         self.update_seat_axes_with_fence(
             &seat_id,
             TransportState::Stopped,
@@ -987,10 +984,7 @@ impl RuntimeManager {
                                 .await;
                             }
                             *live_turn_id.write().await = None;
-                            self.last_awake_at
-                                .write()
-                                .await
-                                .insert(seat_id.clone(), Utc::now());
+                            self.on_seat_turn_finished(&seat_id, Utc::now()).await;
                             self.update_seat_axes_with_fence(
                                 &seat_id,
                                 TransportState::Connected,

@@ -1,6 +1,6 @@
 import { MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
 import type { ActionRun, HistoryPage, ProjectAction } from "@acr/shared-types";
-import { detectExternalHtmlUrls, isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains } from "./wireGuards";
+import { detectExternalHtmlUrls, isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains, isWakePromptTemplateList } from "./wireGuards";
 /**
  * Remote Companion `DaemonClient`: every call goes through the typed `CompanionHttpContract` (path
  * parameters and body presence are enforced at compile time, every response is validated at run time);
@@ -1607,6 +1607,12 @@ export function createCompanionClient(): DaemonClient {
       desktopAccessAvailable
         ? send("POST /api/v1/settings/desktop", { body: settings }, isGuildSettings)
         : unsupported(TRANSPORT, "Settings changes"),
+    listWakePrompts: (locale) =>
+      send(
+        "GET /api/v1/wake-prompts",
+        { query: locale ? new URLSearchParams({ locale }) : undefined },
+        isWakePromptTemplateList,
+      ),
     listDevices: () => send("GET /api/v1/devices", {}, isDeviceGrantList),
     revokeDevice: () => unsupported(TRANSPORT, "Device revocation"),
     setCompanionPassphrase: () => unsupported(TRANSPORT, "Companion passphrase administration"),

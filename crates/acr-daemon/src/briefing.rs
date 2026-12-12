@@ -29,8 +29,36 @@ pub(crate) fn world_prompt(
     collaboration: CollaborationMode,
     autonomy: AutonomyMode,
     persona: Option<&str>,
+    folder: Option<&str>,
+    worktree: Option<(&str, &str)>,
 ) -> String {
     let mut text = render_world_skill_prompt(locale, collaboration, autonomy);
+    let zh = locale.starts_with("zh");
+    if let Some(path) = folder {
+        let label = if zh { "当前目录" } else { "Working folder" };
+        text.push_str(&format!("\n\n{label} \"{path}\". "));
+        if let Some((branch, base)) = worktree {
+            let label = if zh {
+                "独立工作树（创建时的分支和基点）"
+            } else {
+                "Isolated worktree (initial branch and base)"
+            };
+            text.push_str(&format!("{label} \"{branch}\" @ \"{base}\". "));
+        } else {
+            text.push_str(if zh {
+                "此目录可能由多个代理共享，请保留他人的改动。"
+            } else {
+                "Other agents may share this folder. Preserve their edits. "
+            });
+        }
+        if autonomy != AutonomyMode::Silent {
+            text.push_str(if zh {
+                "协作时，共享目录中的编辑先在白板上分工。跨工作树交接时附上补丁或提交号，并说明改动文件、验收条件、测试和未解决的问题。"
+            } else {
+                "When collaborating in a shared folder, agree on files on the board before editing. Across checkouts, share a patch or commit. Include files, acceptance criteria, tests and open questions in handoffs."
+            });
+        }
+    }
     if let Some(persona) = persona {
         text.push_str("\n\n");
         text.push_str(persona);
@@ -170,6 +198,7 @@ pub(crate) fn snapshot(
         requested_model: (!request.model_slug.is_empty()).then(|| request.model_slug.clone()),
         effort: request.effort.clone(),
         actual_model: None,
+        actual_effort: None,
         native_session_id: request
             .resume_binding
             .as_ref()

@@ -412,6 +412,19 @@ async fn a_waiting_prompt_can_be_cancelled_and_ends_with_its_seat() {
     let c = fx.prompt(GPT, "c").await.unwrap();
     fx.reach(&b, OperationState::Queued).await;
 
+    let other = fx.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let request = serde_json::from_value::<UpdateProjectRequest>(serde_json::json!({
+        "projectId": PROJECT, "repoPath": other.to_str().unwrap(),
+    }))
+    .unwrap();
+    let error = fx
+        .daemon
+        .store()
+        .update_project(&LOCAL, &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("queued prompts"), "{error}");
     assert!(!fx.stop(GPT).await);
     assert_eq!(
         fx.daemon
@@ -597,10 +610,10 @@ async fn a_repository_that_names_programs_is_not_split() {
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
     let b = fx.prompt(GPT, "b").await.unwrap();
-    fx.reach(&b, OperationState::Accepted).await;
+    // Explicit isolation may not silently share an unsupported checkout.
+    fx.reach(&b, OperationState::Failed).await;
     assert!(fx.worktrees().await.is_empty());
     assert!(!marker.exists(), "a repository filter ran");
-    fx.stop(GPT).await;
     fx.stop(CLAUDE).await;
     fx.daemon.graceful_shutdown().await.unwrap();
 }

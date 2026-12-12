@@ -263,14 +263,24 @@ export function createDemoHistory(world: DemoWorld) {
       personaSection: persona && persona.strength !== "off"
         ? { text: persona.voice[language] || persona.voice[fallback], truncated: false } : null,
       worldPrompt: { text: worldPromptText, truncated: false },
-      tools: [
-        { name: "world_get_self", description: "Return this agent's identity, Project Pod, coordinates, and autonomy mode.", needsApproval: false },
-        { name: "world_look", description: "Return a structured summary of this agent's Project Pod, stations, and shared furniture.", needsApproval: false },
-        { name: "world_list_agents", description: "List active agents in this Project Pod or across the Guildhouse.", needsApproval: false },
-        { name: "world_message_agent", description: "Send a peer message (ask, answer, handoff, notify) to another agent.", needsApproval: seat.approvalMode === "manual" },
-        { name: "world_speak", description: "Display a concise speech bubble above this character on the Guild Campus.", needsApproval: false },
-        { name: "board_read", description: "Read recent posts and tasks on this project's shared Whiteboard.", needsApproval: false },
-      ],
+      tools:
+        language === "zh"
+          ? [
+              { name: "world_get_self", description: "返回当前代理的身份、所属项目、坐标与自主模式。", needsApproval: false },
+              { name: "world_look", description: "返回当前项目、工位与共享家具的结构化摘要。", needsApproval: false },
+              { name: "world_list_agents", description: "列出当前项目或整个公会小屋中的活跃代理。", needsApproval: false },
+              { name: "world_message_agent", description: "向另一位代理发送同侪消息（提问、回复、交接或通知）。", needsApproval: seat.approvalMode === "manual" },
+              { name: "world_speak", description: "在公会小屋中该角色上方展示简短气泡文案。", needsApproval: false },
+              { name: "board_read", description: "读取当前项目共享白板上的近期动态与任务。", needsApproval: false },
+            ]
+          : [
+              { name: "world_get_self", description: "Return this agent's identity, Project Pod, coordinates, and autonomy mode.", needsApproval: false },
+              { name: "world_look", description: "Return a structured summary of this agent's Project Pod, stations, and shared furniture.", needsApproval: false },
+              { name: "world_list_agents", description: "List active agents in this Project Pod or across the Guildhouse.", needsApproval: false },
+              { name: "world_message_agent", description: "Send a peer message (ask, answer, handoff, notify) to another agent.", needsApproval: seat.approvalMode === "manual" },
+              { name: "world_speak", description: "Display a concise speech bubble above this character on the Guild Campus.", needsApproval: false },
+              { name: "board_read", description: "Read recent posts and tasks on this project's shared Whiteboard.", needsApproval: false },
+            ],
       workingFolder: pod?.repoPath ?? null, executableDisplayPath: executable,
       arguments: seat.harness === "codex" ? ["app-server"] : seat.harness === "claude_code"
         ? ["--input-format", "stream-json", "--output-format", "stream-json"] : seat.harness === "acp" ? ["acp"] : [],

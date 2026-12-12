@@ -1,3 +1,5 @@
+import type { BuiltinWakePrompt, WakePromptTemplate } from "@acr/shared-types";
+export type { AutoWakeActiveHours, AutoWakeAudience, AutoWakeLayer, AutoWakeOverride, AutoWakePrompt, AutoWakeSettings, BuiltinWakePrompt, ResolvedAutoWake, WakePromptTemplate } from "@acr/shared-types";
 import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, StoppedChains } from "@acr/shared-types";
 import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, SeatBriefing, TranscriptQuery, TurnQuery, TurnRow, TurnStats, TurnTranscript, UsageQuery, UsageRow } from "@acr/shared-types";
@@ -356,6 +358,13 @@ export interface ChatStatusEntry extends ChatEntryBase {
   text: string;
 }
 
+/** System marker for a scheduled check-in turn (never shown as a user message). */
+export interface ChatScheduledWakeEntry extends ChatEntryBase {
+  kind: "scheduled_wake";
+  seatId: SeatId;
+  promptKey: BuiltinWakePrompt | null;
+}
+
 export type ChatEntry =
   | ChatMessageEntry
   | ChatToolCallEntry
@@ -363,6 +372,7 @@ export type ChatEntry =
   | ChatThinkingEntry
   | ChatActivityEntry
   | ChatStatusEntry
+  | ChatScheduledWakeEntry
   | (ChatEntryBase & { kind: "plan"; seatId: SeatId; turnId: string; text: string })
   | ChatAgentExchangeEntry
   | ChatCommandResultEntry;
@@ -581,6 +591,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   getSettings(): Promise<GuildSettings>;
   updateSettings(settings: GuildSettings): Promise<GuildSettings>;
+  listWakePrompts(locale?: string): Promise<WakePromptTemplate[]>;
   listDevices(): Promise<DeviceGrant[]>;
   revokeDevice(deviceId: DeviceId): Promise<void>;
   /** Desktop-only: hand the passphrase to the daemon (Argon2id there); plaintext never persists here. */

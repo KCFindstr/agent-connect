@@ -4,7 +4,7 @@
 
 This guide covers setting up a local development environment, repository layout, running and testing the Rust + Tauri + React workspace, building desktop bundles, the GitHub Actions release workflow, i18n rules, and security invariants for **Agent Connect! Re: Code**.
 
-See also: [Architecture & Driver Protocols](./architecture.md) | [Wire Contracts Reference](./contracts.md)
+See also: [Architecture & Driver Protocols](./architecture.md) | [User Guide](./user-guide.md)
 
 ---
 
@@ -36,13 +36,13 @@ agent-connect/
 │   ├── acr-core/            # Pure domain types, 5-axis runtime contracts, SQLite WAL store
 │   ├── acr-drivers/         # AgentDriver trait + Codex, Claude Code, ACP, BYOK, and Fake drivers
 │   ├── acr-daemon/          # Single-writer runtime daemon, scheduler, worktrees, IPC, Companion HTTP/WS
-│   └── acr-cli/             # `acr` binary: `acr mcp serve`, `doctor`, `layout`, `world`, `board`, `stats`, `daemon`
-├── docs/                    # User guide, developer guide, architecture, wire contracts, screenshots
+│   └── acr-cli/             # `acr` binary: `acr mcp serve`, `companion`, `doctor`, `layout`, `world`, `board`, `stats`, `daemon`
+├── docs/                    # User guide, developer guide, architecture & policy bindings, screenshots
 ├── packages/
 │   └── shared-types/        # Strict 1:1 TypeScript DTOs mirroring Rust wire contracts
 └── tools/
     ├── asset-pipeline/      # Asset generation and verification helpers
-    ├── desktop/             # `dev.mjs` (full dev launcher) and `prepare-sidecar.mjs` (bundle sidecar)
+    ├── desktop/             # `dev.mjs`, `prepare-sidecar.mjs`, `verify-updater-manifest.mjs`
     ├── docs/                # `capture-screenshots.mjs` (headless Chrome doc screenshot tool)
     └── rig-film/            # Character animation sheet renderer (headless Chrome + Python Pillow)
 ```
@@ -81,6 +81,8 @@ cargo run -p acr-cli -- doctor
 cargo run -p acr-cli -- doctor --json
 cargo run -p acr-cli -- layout export --out layout.json
 cargo run -p acr-cli -- daemon run
+cargo run -p acr-cli -- companion status
+cargo run -p acr-cli -- companion pair --desktop --ttl 300
 ```
 
 ---
@@ -108,7 +110,7 @@ cargo test -p acr-cli
 cargo test -p acr-desktop       # Includes `command_permissions` Tauri ACL parity test
 ```
 
-> **Note:** `crates/acr-drivers/tests/m0_contract_lab.rs` validates that the native approval-mode bindings in code match the documented table in `docs/contracts.md`. Update both together if a native CLI policy flag changes.
+> **Note:** `crates/acr-drivers/tests/m0_contract_lab.rs` validates that the native approval-mode bindings in code match the documented table in `docs/architecture.md`. Update both together if a native CLI policy flag changes.
 
 ---
 
@@ -124,13 +126,13 @@ pnpm package:desktop
 
 ### Automated Release Pipeline (`.github/workflows/release.yml`)
 
-Releases are automated via GitHub Actions with `permissions: contents: write`:
+Releases are automated via GitHub Actions with workflow-level `permissions: contents: read` (only the `publish` job elevates to `contents: write`):
 
 - **Version Bump & Tag Integrity Checks:** Before tagging a release, bump the version in `Cargo.toml` (`[workspace.package].version`), `apps/desktop/src-tauri/tauri.conf.json`, `apps/web/package.json`, and root `package.json`. The `prepare` job fails fast if any manifest disagrees with the release tag or if an existing remote tag points to a different commit.
 - **Triggers:** Pushing a SemVer tag matching `v*` (for example `v0.2.0` or `v0.2.0-rc.1`) or triggering the workflow manually via **`workflow_dispatch`** (supporting optional `tag`, `prerelease`, `draft`, and `build_only` inputs).
-- **Build rehearsal:** In GitHub Actions, run **Release** on the default branch with `build_only` selected. The workflow uploads installers as run artifacts and warms the pnpm and Rust dependency caches for later tag builds. It skips publishing to GitHub Releases.
-- **Build & Publish Matrix:** Builds `@acr/web`, runs `node tools/desktop/prepare-sidecar.mjs <target>`, builds Tauri bundles across **Windows x64** (multi-language NSIS `.exe` supporting English and Simplified Chinese), **macOS arm64 + x64** (`.dmg`), and **Linux x64** (`.AppImage`, `.deb`, `.rpm`) with filesystem-safe `productName: "Agent Connect ReCode"` in `apps/desktop/src-tauri/tauri.conf.json`, normalizes installer filenames, generates `SHA256SUMS.txt`, and publishes via `gh release`. Unsigned builds work out of the box; optional Apple notarization and Windows signing secrets are documented in `.github/workflows/release.yml`.
-- **In-App Update Checks:** Desktop builds expose main-window-only `check_for_updates` (`apps/desktop/src-tauri/src/updater.rs`), which fetches `https://api.github.com/repos/KCFindstr/agent-connect/releases/latest` on stable builds (and `/releases?per_page=10` on prerelease builds so newer RCs and the final stable release are discoverable), enforces HTTPS-only with a 512 KiB read cap, compares SemVer, strictly validates `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` URLs, and wires into the clickable HUD `Update vX.Y.Z` pill and **Settings -> About -> Updates** (`AppUpdateSection.tsx`).
+- **Build Rehearsal:** Run **Release** on the default branch with `build_only` selected to upload installers as workflow artifacts and warm pnpm/Rust caches without publishing to GitHub Releases.
+- **Build, Signing & Publish Matrix:** Builds `@acr/web`, runs `node tools/desktop/prepare-sidecar.mjs <target>`, builds Tauri bundles across **Windows x64** (multi-language NSIS `.exe`), **macOS arm64 + x64** (`.dmg` installers plus `.app.tar.gz` updater bundles), and **Linux x64** (`.AppImage`, `.deb`, `.rpm`) with `productName: "Agent Connect ReCode"`, signs updater artifacts with `TAURI_SIGNING_PRIVATE_KEY` (minisign), generates `latest.json`, verifies every platform signature and signed version against the embedded public key via `node tools/desktop/verify-updater-manifest.mjs release-assets apps/desktop/src-tauri/tauri.conf.json`, generates `SHA256SUMS.txt`, and publishes via `gh release`. Unsigned OS code-signing builds work out of the box; optional Apple notarization and Windows signing secrets are documented in `.github/workflows/release.yml`.
+- **Native In-App Auto-Updater:** Desktop builds wrap `tauri-plugin-updater` behind main-window-only `check_for_updates`, `download_update`, and `install_update` commands (`apps/desktop/src-tauri/src/updater.rs`). The updater checks `releases/latest/download/latest.json`, verifies minisign signatures (`requireSignedVersion: true`) while streaming `acr://update-progress`, drains `daemon.graceful_shutdown()` before installing, and wires into the HUD `Update vX.Y.Z` pill and **Settings -> About -> Updates** (`AppUpdateSection.tsx`, with auto-download toggle and configurable check interval).
 
 ---
 
@@ -138,7 +140,7 @@ Releases are automated via GitHub Actions with `permissions: contents: write`:
 
 ### TypeScript & Wire Contracts
 
-- **Single Source of Truth:** Define all IPC, HTTP, and WebSocket payload types in `packages/shared-types` in lockstep with `crates/acr-core` and `docs/contracts.md`.
+- **Single Source of Truth:** Define all IPC, HTTP, and WebSocket payload types in `packages/shared-types` in lockstep with `crates/acr-core` and the conventions in `docs/architecture.md`.
 - **Zero Unsafe Type Casts:** Do **not** use `as` or `as unknown as` casts to coerce daemon responses, JSON payloads, or wire frames. Use generic IPC helpers and explicit runtime type guards (`apps/web/src/services/wireGuards.ts`).
 - **No Em-Dashes (`U+2014`):** Do not use Unicode em-dash (`U+2014`) across code comments, i18n strings, YAML workflows, or Markdown docs; use ASCII hyphens `-`, colons, or parentheses instead.
 
@@ -170,9 +172,10 @@ Every PR touching IPC, drivers, previews, updates, or Remote Companion must pres
 
 1. **Tauri Command ACL Parity:** Every `#[tauri::command]` registered in `apps/desktop/src-tauri/src/lib.rs` must be listed in `build.rs` (`AppManifest::commands`), explicitly granted to `main` in `capabilities/default.json`, and pass `cargo test -p acr-desktop`.
 2. **HTML Artifact & Preview Isolation:**
-   - Inline/fullscreen HTML artifact previews (`apps/web/src/features/shared/artifactPreview.tsx`, rendered via unified `ArtifactCard` / `ArtifactList`) must use `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={...} />` with injected defense-in-depth `<meta http-equiv="Content-Security-Policy">` and must **never** include `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms`, blocking all access to Tauri IPC and parent DOM.
+   - Desktop HTML artifact and inline chat previews run over the dedicated read-only `acr-artifact://` custom protocol (`apps/desktop/src-tauri/src/artifact_protocol.rs`), serving only `GET` requests from the `main` webview with authoritative HTTP CSP (`connect-src 'none'`, `form-action 'none'`, `frame-src 'none'`, `object-src 'none'`), `X-Content-Type-Options: nosniff`, and containment-verified `_ws` subresources. Opt-in external `https:` assets (`allow_artifact_external_assets` / `register_inline_html_preview`) must only be granted via privileged Tauri IPC (or project trust), never via URL query parameters.
+   - Non-desktop/Companion HTML artifact previews (`apps/web/src/features/shared/artifactPreview.tsx`) must use `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={...} />` with injected defense-in-depth `<meta http-equiv="Content-Security-Policy">` and must **never** include `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms`.
    - Secondary `preview-*` WebViews carry zero Tauri capabilities, lock navigation to a daemon-registered origin, deny popups, and run incognito.
-3. **External Link & Update URL Validation:** External links (`open_external_url`) and update URLs (`updater.rs` + `services/updater.ts`) must pass strict credential-free `https://` validation (and exact `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` validation for update actions).
+3. **External Link & Update Verification:** External links (`open_external_url`) and fallback update release links (`updater.rs` + `services/updater.ts`) must pass strict credential-free `https://` validation (`https://github.com/KCFindstr/agent-connect/releases/...` for update links); in-app updater packages must pass minisign signature and signed-version verification (`requireSignedVersion: true`).
 4. **Fail-Closed Defaults & Approval Integrity:** New repositories start untrusted (`manual` approval mode); Remote Companion starts `disabled`; approval commands reveal bidi controls (`bidiSafe.tsx`).
 5. **Process & Path Containment:** Spawn native binaries directly without shell wrappers (reject Windows `.cmd`/`.bat`/`.ps1` shims), isolate child process trees with Win32 Job Objects / POSIX process groups, keep Git hooks/fsmonitor disabled during workspace inspection, and reject symlink/reparse traversal when reading artifacts or serving asset packs.
 6. **Secret Hygiene:** Wrap tokens/passphrases in `RedactedSecret`, hash Companion passphrases with Argon2id, and never leak host paths, persona text, or secret user answers into logs or Remote Companion payloads.

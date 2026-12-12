@@ -4,8 +4,8 @@
  * content (`children`), so compact chip menus (task status, seat model, etc.) share one trigger
  * and popover pattern.
  */
-import { Check, ChevronDown } from "lucide-react";
-import type { KeyboardEvent, ReactElement, ReactNode } from "react";
+import { ChevronDown } from "lucide-react";
+import type { ReactElement, ReactNode } from "react";
 import { useRef, useState } from "react";
 
 import { cx } from "../lib/cx";
@@ -13,6 +13,7 @@ import type { ShapeKind } from "../lib/shapes";
 import type { ToneName } from "../lib/tones";
 import { toneClass } from "../lib/tones";
 import type { BadgeSize, BadgeVariant } from "./GuildBadge";
+import { GuildMenuList } from "./GuildMenu";
 import { GuildPopover } from "./GuildPopover";
 import { ShapeGlyph } from "./ShapeGlyph";
 
@@ -78,20 +79,6 @@ export function GuildBadgeMenu<T extends string = string>({
   const isOpen = open && !disabled;
   const close = (): void => setOpen(false);
 
-  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    if (!items || items.length === 0) return;
-    const enabled = items.filter((item) => !item.disabled);
-    if (enabled.length === 0) return;
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    event.preventDefault();
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]:not(:disabled)'));
-    if (buttons.length === 0) return;
-    const currentIdx = buttons.findIndex((button) => button === document.activeElement);
-    const delta = event.key === "ArrowDown" ? 1 : -1;
-    const nextIdx = currentIdx < 0 ? (delta > 0 ? 0 : buttons.length - 1) : (currentIdx + delta + buttons.length) % buttons.length;
-    buttons[nextIdx]?.focus();
-  };
-
   return (
     <>
       <button
@@ -132,48 +119,24 @@ export function GuildBadgeMenu<T extends string = string>({
         className={popoverClassName}
       >
         {items ? (
-          <div role="menu" aria-label={popoverLabel} onKeyDown={handleMenuKeyDown} className="flex flex-col gap-0.5 p-1">
-            {items.map((item) => {
-              const selected = item.value === value;
-              return (
-                <button
-                  key={item.value}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  disabled={item.disabled}
-                  onClick={() => {
-                    close();
-                    if (!item.disabled && item.value !== value) {
-                      onSelect?.(item.value);
-                    }
-                  }}
-                  className={cx(
-                    "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start text-[12px] font-bold transition-colors",
-                    selected ? "bg-gold/20 text-ink" : "text-ink-soft hover:bg-vellum hover:text-ink",
-                    item.disabled && "cursor-not-allowed opacity-50",
-                  )}
-                >
-                  {item.shape ? (
-                    <span className={cx("inline-flex flex-none items-center", item.tone && toneClass(item.tone))} style={item.tone ? { color: "var(--tone-deep)" } : undefined}>
-                      <ShapeGlyph shape={item.shape} size={12} />
-                    </span>
-                  ) : item.icon ? (
-                    <span className="inline-flex flex-none items-center" aria-hidden="true">
-                      {item.icon}
-                    </span>
-                  ) : null}
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{item.label}</span>
-                    {item.description ? (
-                      <span className="block truncate text-[10.5px] font-normal text-ink-muted">{item.description}</span>
-                    ) : null}
-                  </span>
-                  {selected ? <Check size={13} strokeWidth={2.8} aria-hidden="true" className="flex-none text-oak" /> : null}
-                </button>
-              );
-            })}
-          </div>
+          <GuildMenuList
+            label={popoverLabel}
+            onAfterSelect={close}
+            items={items.map((item) => ({
+              kind: "radio",
+              id: item.value,
+              label: item.label,
+              description: item.description,
+              shape: item.shape,
+              tone: item.tone,
+              icon: item.icon,
+              selected: item.value === value,
+              disabled: item.disabled,
+              onSelect: () => {
+                if (item.value !== value) onSelect?.(item.value);
+              },
+            }))}
+          />
         ) : typeof children === "function" ? (
           children(close)
         ) : (

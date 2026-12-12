@@ -19,6 +19,7 @@ import type { CompanionSeatPersona, HealthProblem, SeatPersona, SeatPersonaRecor
 import type { ModelChange, PromptOptions } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
+import type { AutoWakeOverride, AutoWakeSettings, WakePromptTemplate } from "./autoWake";
 import type { ChatHistoryPage, ChatHistoryRequest, ChatWireEntry } from "./chat";
 import type { CausalChain, ChainQuery, InboxKind, InboxState, StoppedChains, DebouncePolicy } from "./causal";
 import type {
@@ -161,6 +162,7 @@ export interface CompanionProjectSummary {
   defaultAutonomyMode?: AutonomyMode | null;
   wakeDebounceSeconds?: number | null;
   maxConcurrentTurns?: number | null;
+  autoWake?: AutoWakeOverride | null;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
   rugBounds?: ProjectRugBounds | null;
@@ -175,6 +177,7 @@ export interface CompanionSeatSummary extends SeatInstance {
   modelChange?: ModelChange;
   workspace?: { kind: WorkspaceKind; branch: string | null } | null;
   persona?: CompanionSeatPersona | null;
+  nextScheduledWakeAt?: IsoTimestamp | null;
 }
 
 /** Scope-filtered Remote Companion snapshot mirroring `CompanionCampusSnapshot` (P1-13). */
@@ -383,6 +386,8 @@ export interface GuildSettings {
   preferredUserName?: string;
   /** Minutes a character stays visually awake after finishing work (0 = right away, null = always). */
   stayAwakeMinutes?: number | null;
+  /** Guild-wide default schedule for agent auto wakes (off by default). */
+  autoWake?: AutoWakeSettings;
   /** Server-managed optimistic concurrency revision incremented on every settings write. */
   revision?: number;
 }
@@ -775,6 +780,10 @@ export interface TauriIpcContract {
     args: { settings: GuildSettings };
     result: GuildSettings;
   };
+  list_wake_prompts: {
+    args: { locale?: string | null };
+    result: WakePromptTemplate[];
+  };
   open_preview_webview: {
     args: OpenPreviewWebviewPayload;
     result: void;
@@ -1066,4 +1075,5 @@ export interface CompanionHttpContract {
   "GET /api/v1/setup-state": { response: SetupState };
   "POST /api/v1/setup-state": { request: { patch: SetupStatePatch; expectedDaemonEpoch: DaemonEpoch }; response: SetupState };
   "POST /api/v1/settings/desktop": { request: GuildSettings; response: GuildSettings };
+  "GET /api/v1/wake-prompts": { response: WakePromptTemplate[] };
 }

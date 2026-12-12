@@ -96,7 +96,7 @@ function questionsText(t: TranslateFn, briefing: SeatBriefingSnapshot): string {
   return t(viaApp ? "briefing.questions.app" : "briefing.questions.unsupported");
 }
 
-function Snapshot({ briefing }: { briefing: SeatBriefingSnapshot }): ReactElement {
+function Snapshot({ briefing, harness }: { briefing: SeatBriefingSnapshot; harness: SeatInstance["harness"] }): ReactElement {
   const { t, locale } = useI18n();
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -131,6 +131,9 @@ function Snapshot({ briefing }: { briefing: SeatBriefingSnapshot }): ReactElemen
           <Fact label={t("autonomyMode.label")} value={t(`autonomyMode.${briefing.autonomyMode}`)} />
           <Pairs label={t("briefing.autonomySettings")} values={briefing.autonomySettings} />
           <Fact label={t("briefing.sandbox")} value={briefing.sandbox} mono />
+          {harness === "codex" && briefing.approvalMode !== "full_control" ? (
+            <Fact label={t("briefing.shellNetwork")} value={t("briefing.shellNetwork.off")} />
+          ) : null}
           <Fact label={t("briefing.trust")} value={t(`briefing.trust.${briefing.trustProfile}`)} />
           <Fact label={t("briefing.questions")} value={questionsText(t, briefing)} />
           <Fact label={t("briefing.codexMcp")} value={briefing.userCodexMcpServers.join(", ")} mono />
@@ -140,6 +143,9 @@ function Snapshot({ briefing }: { briefing: SeatBriefingSnapshot }): ReactElemen
           <Fact label={t("briefing.model")} value={briefing.requestedModel || t("agents.field.model.default")} mono />
           <Fact label={t("briefing.actualModel")} value={briefing.actualModel} mono />
           <Fact label={t("briefing.effort")} value={briefing.effort} />
+          {briefing.actualEffort || briefing.effort ? (
+            <Fact label={t("briefing.actualEffort")} value={briefing.actualEffort ?? t("briefing.unreported")} />
+          ) : null}
           <Fact label={t("briefing.session")} value={briefing.nativeSessionId} mono />
         </dl>
         <p className="text-[12px] leading-snug text-ink-muted">{t("briefing.redacted")}</p>
@@ -185,10 +191,10 @@ function Body({ seat }: { seat: SeatInstance }): ReactElement {
       {query.error !== null ? <p role="alert" className="text-[12.5px] text-rose-deep">{query.error}</p> : null}
       {data === null && query.loading ? <p role="status" className="text-[12.5px] text-ink-muted">{t("data.reading")}</p> : null}
       <GuildTabPanel idBase={idBase} tabId="current" active={tab === "current"}>
-        {data === null ? null : data.current === null ? <p className="text-[12.5px] text-ink-muted">{t("briefing.notRunning")}</p> : <Snapshot briefing={data.current} />}
+        {data === null ? null : data.current === null ? <p className="text-[12.5px] text-ink-muted">{t("briefing.notRunning")}</p> : <Snapshot harness={seat.harness} briefing={data.current} />}
       </GuildTabPanel>
       <GuildTabPanel idBase={idBase} tabId="next" active={tab === "next"}>
-        {data === null ? null : <Snapshot briefing={data.nextLaunch} />}
+        {data === null ? null : <Snapshot harness={seat.harness} briefing={data.nextLaunch} />}
       </GuildTabPanel>
     </div>
   );

@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use acr_core::domain::{ApprovalMode, ChildAddressHandle, SubagentAction, SubagentInteractionTier};
 use acr_core::ids::NativeRequestId;
@@ -1181,6 +1182,14 @@ pub(crate) fn acp_config_model(options: &[Value]) -> Option<String> {
     crate::health::model_field(option.get("currentValue"), 160)
 }
 
+pub(crate) fn acp_config_effort(options: &[Value]) -> Option<String> {
+    let option = options.iter().find(|option| {
+        option.get("category").and_then(Value::as_str) == Some("thought_level")
+            || option.get("id").and_then(Value::as_str) == Some("thought_level")
+    })?;
+    crate::health::model_field(option.get("currentValue"), 160)
+}
+
 pub(crate) fn acp_reported_model(result: &Value) -> Option<String> {
     crate::health::model_field(
         result
@@ -1262,6 +1271,9 @@ pub struct AcpNormalizerState {
     pub approval_mode: ApprovalMode,
     pub review_plan_supported: bool,
     pub review_plan_active: bool,
+    pub supports_stop_control: bool,
+    pub supports_model_control: bool,
+    pub supports_mode_control: bool,
     pub pending_file_diffs: HashMap<String, Value>,
     pub pending_file_edits: HashMap<String, PendingAcpFileEdit>,
     pub pending_bg_tools: HashMap<String, PendingAcpBgTool>,
@@ -1299,6 +1311,7 @@ pub struct AcpNormalizerState {
     pub vendor_uses_usage_for_wake_completion: bool,
     pub bound_session_id: Option<String>,
     pub actual_model: Option<String>,
+    pub actual_effort: Arc<std::sync::Mutex<Option<String>>>,
     pub requested_model: String,
     pub bound_worktree_root: Option<PathBuf>,
     pub active_turn_id: Option<String>,
@@ -2083,10 +2096,9 @@ pub fn normalize_acp_frame(
                         && (state.active_subagents.len() < 64
                             || state.active_subagents.contains_key(&tool_call_id))
                     {
-                        state.active_subagents.insert(
-                            tool_call_id.clone(),
-                            ActiveAcpSubagent { is_async_launch },
-                        );
+                        state
+                            .active_subagents
+                            .insert(tool_call_id.clone(), ActiveAcpSubagent { is_async_launch });
                     }
                     out.events.push((
                         true,
@@ -2111,7 +2123,6 @@ pub fn normalize_acp_frame(
                                     interaction_tier: SubagentInteractionTier::SteerViaLead,
                                     supported_actions: vec![
                                         SubagentAction::ApproveOrAnswer,
-                                        SubagentAction::Cancel,
                                         SubagentAction::SteerViaLead,
                                     ],
                                     depth: 1,
@@ -2593,11 +2604,12 @@ pub fn normalize_acp_frame(
             }
             AcpSessionUpdate::AvailableCommandsUpdate { available_commands } => {
                 let mut entries = Vec::new();
+                let mut seen_ids = std::collections::HashSet::new();
                 state.native_commands.clear();
                 if state.review_plan_supported {
-                    entries.push(acr_core::command_registry::native_plan_command(
-                        !state.is_antigravity,
-                    ));
+                    let plan = acr_core::command_registry::native_plan_command(!state.is_antigravity);
+                    seen_ids.insert(plan.command_id.clone());
+                    entries.push(plan);
                 }
                 for command in available_commands.into_iter().take(500) {
                     if command.user_invocable == Some(false)
@@ -2605,21 +2617,38 @@ pub fn normalize_acp_frame(
                     {
                         continue;
                     }
+                    let hint = command
+                        .input
+                        .as_ref()
+                        .and_then(|input| input["hint"].as_str());
+                    if let Some(control) =
+                        acp_native_control_command(&command.name, Some(&command.description), hint)
+                    {
+                        if seen_ids.insert(control.command_id.clone()) {
+                            entries.push(control);
+                        }
+                        continue;
+                    }
                     if let Some(entry) = acr_core::command_registry::skill_command(
                         &command.name,
                         Some(&command.description),
-                        command
-                            .input
-                            .as_ref()
-                            .and_then(|input| input["hint"].as_str()),
+                        hint,
                         command.name.contains(':') || command.source.as_deref() == Some("plugin"),
                         false,
                     ) {
-                        if state.native_commands.insert(entry.command_id.clone()) {
+                        if state.native_commands.insert(entry.command_id.clone())
+                            && seen_ids.insert(entry.command_id.clone())
+                        {
                             entries.push(entry);
                         }
                     }
                 }
+                append_supported_acp_controls(
+                    &mut entries,
+                    state.supports_stop_control,
+                    state.supports_model_control,
+                    state.supports_mode_control,
+                );
                 out.events.push((
                     true,
                     FencedDriverEvent {
@@ -2720,6 +2749,11 @@ pub fn normalize_acp_frame(
             AcpSessionUpdate::ConfigOptionUpdate { config_options } => {
                 if let Some(model) = acp_config_model(&config_options) {
                     state.actual_model = Some(model);
+                }
+                if let Some(effort) = acp_config_effort(&config_options) {
+                    if let Ok(mut guard) = state.actual_effort.lock() {
+                        *guard = Some(effort);
+                    }
                 }
             }
             AcpSessionUpdate::Plan { entries } if origin == EventOrigin::LiveTurn => {
@@ -3084,6 +3118,39 @@ mod usage_tests {
         assert_eq!(second.estimated_cost_usd, None);
         assert_ne!(first.source_frame_id, second.source_frame_id);
         assert!(run(&json!({"stopReason":"end_turn"}), 3).is_none());
+    }
+
+    #[test]
+    fn config_option_update_refreshes_reported_effort_and_model() {
+        let fence = SessionFence {
+            connection_id: "acp-connection".into(),
+            seat_id: "seat-1".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("session".into()),
+        };
+        let mut state = AcpNormalizerState {
+            bound_session_id: Some("session".into()),
+            ..Default::default()
+        };
+        let frame: AcpInboundFrame = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "session",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        { "id": "model", "category": "model", "currentValue": "gemini-2.5-pro" },
+                        { "id": "thought_level", "category": "thought_level", "currentValue": "high" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        normalize_acp_frame(&fence, &mut state, &frame);
+        assert_eq!(state.actual_model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(state.actual_effort.lock().unwrap().as_deref(), Some("high"));
     }
 }
 
@@ -4664,4 +4731,194 @@ fn acp_has_diff(content: &Value) -> bool {
         .as_array()
         .is_some_and(|items| items.iter().any(|item| item["type"] == "diff"))
         && content.to_string().len() <= acr_core::review::FILE_DIFF_LIMIT * 2
+}
+
+pub(crate) fn acp_native_control_command(
+    name: &str,
+    description: Option<&str>,
+    hint: Option<&str>,
+) -> Option<acr_core::commands::CommandEntry> {
+    let normalized = name.trim().trim_start_matches('/');
+    let (default_desc, default_hint) = match normalized {
+        "stop" => ("Interrupt the active turn", None),
+        "model" => ("Switch the active model", Some("model")),
+        "mode" => (
+            "Switch the approval mode",
+            Some("manual | auto_workspace | smart | full"),
+        ),
+        _ => return None,
+    };
+    let clean = |text: &str| {
+        redact_sensitive_text(&acr_core::redaction::strip_bidi_overrides(text))
+            .chars()
+            .take(300)
+            .collect::<String>()
+    };
+    let description = description
+        .map(clean)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default_desc.to_owned());
+    let arg_hint = if normalized == "stop" {
+        None
+    } else {
+        hint.map(clean)
+            .filter(|value| !value.is_empty())
+            .or_else(|| default_hint.map(str::to_owned))
+    };
+    let arg_schema = arg_hint.clone().map_or(
+        acr_core::commands::CommandArgSchema::None,
+        |hint| acr_core::commands::CommandArgSchema::Freeform { hint },
+    );
+    Some(acr_core::commands::CommandEntry {
+        command_id: format!("acp:{normalized}"),
+        display_name: format!("/{normalized}"),
+        native_spelling: format!("/{normalized}"),
+        description: Some(description),
+        source: acr_core::commands::CommandSource::Acp,
+        exec_class: acr_core::commands::CommandExecClass::MappedRpc,
+        availability: acr_core::commands::CommandAvailability::Available,
+        arg_hint,
+        arg_schema,
+        has_shell_pre_exec: false,
+        unverified: false,
+        scheduling_policy: acr_core::commands::CommandSchedulingPolicy::ImmediateControl,
+    })
+}
+
+pub(crate) fn append_supported_acp_controls(
+    entries: &mut Vec<acr_core::commands::CommandEntry>,
+    stop: bool,
+    model: bool,
+    mode: bool,
+) {
+    for (enabled, name) in [(stop, "stop"), (model, "model"), (mode, "mode")] {
+        if !enabled {
+            continue;
+        }
+        let command_id = format!("acp:{name}");
+        if entries.iter().any(|entry| entry.command_id == command_id) {
+            continue;
+        }
+        if let Some(entry) = acp_native_control_command(name, None, None) {
+            entries.push(entry);
+        }
+    }
+}
+
+#[cfg(test)]
+mod acp_command_discovery_tests {
+    use super::*;
+    use acr_core::commands::{CommandExecClass, CommandSchedulingPolicy, CommandSource};
+
+    fn test_fence() -> SessionFence {
+        SessionFence {
+            connection_id: "acp-connection".into(),
+            daemon_epoch: 1,
+            seat_id: "seat-agy".into(),
+            harness_session_id: Some("session".into()),
+            conn_gen: 1,
+        }
+    }
+
+    #[test]
+    fn available_commands_distinguishes_acp_controls_from_skills() {
+        let mut state = AcpNormalizerState {
+            bound_session_id: Some("session".into()),
+            is_antigravity: true,
+            review_plan_supported: true,
+            ..Default::default()
+        };
+        let frame: AcpInboundFrame = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "session",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "stop", "description": "Stop active work"},
+                        {"name": "model", "description": "Choose model", "input": {"hint": "model-id"}},
+                        {"name": "mode", "description": "Change approval mode"},
+                        {"name": "goal", "description": "Run until goal is done"},
+                        {"name": "compact", "description": "Compact conversation"}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let out = normalize_acp_frame(&test_fence(), &mut state, &frame);
+        let entries = out
+            .events
+            .iter()
+            .find_map(|(_, ev)| match &ev.event {
+                DriverEvent::CommandCatalogDiscovered { entries } => Some(entries),
+                _ => None,
+            })
+            .expect("should emit CommandCatalogDiscovered");
+
+        for id in ["acp:stop", "acp:model", "acp:mode"] {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.command_id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(entry.source, CommandSource::Acp);
+            assert_eq!(entry.exec_class, CommandExecClass::MappedRpc);
+            assert_eq!(
+                entry.scheduling_policy,
+                CommandSchedulingPolicy::ImmediateControl
+            );
+        }
+        assert!(!entries.iter().any(|e| matches!(
+            e.command_id.as_str(),
+            "skill:stop" | "skill:model" | "skill:mode"
+        )));
+        assert!(entries.iter().any(|e| e.command_id == "skill:goal"));
+        assert!(entries.iter().any(|e| e.command_id == "skill:compact"));
+    }
+
+    #[test]
+    fn agy_skill_only_catalog_includes_handshake_supported_controls() {
+        let mut state = AcpNormalizerState {
+            bound_session_id: Some("session".into()),
+            is_antigravity: true,
+            review_plan_supported: true,
+            supports_stop_control: true,
+            supports_model_control: true,
+            supports_mode_control: true,
+            ..Default::default()
+        };
+        let frame: AcpInboundFrame = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "session",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "goal", "description": "Run until goal is done"},
+                        {"name": "compact", "description": "Compact conversation"},
+                        {"name": "schedule", "description": "Schedule work"}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let out = normalize_acp_frame(&test_fence(), &mut state, &frame);
+        let entries = out
+            .events
+            .iter()
+            .find_map(|(_, ev)| match &ev.event {
+                DriverEvent::CommandCatalogDiscovered { entries } => Some(entries),
+                _ => None,
+            })
+            .expect("should emit CommandCatalogDiscovered");
+
+        assert!(entries.iter().any(|e| e.command_id == "plan"));
+        assert!(entries.iter().any(|e| e.command_id == "acp:stop"));
+        assert!(entries.iter().any(|e| e.command_id == "acp:model"));
+        assert!(entries.iter().any(|e| e.command_id == "acp:mode"));
+        assert!(entries.iter().any(|e| e.command_id == "skill:goal"));
+        assert!(entries.iter().any(|e| e.command_id == "skill:compact"));
+        assert!(entries.iter().any(|e| e.command_id == "skill:schedule"));
+    }
 }

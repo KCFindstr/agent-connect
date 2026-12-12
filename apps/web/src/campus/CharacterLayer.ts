@@ -41,7 +41,7 @@ import {
   type IdleSeatInput,
   type IdleWorldContext,
 } from "./idleLife";
-import { cellKey, type IsoProjection } from "./IsoMath";
+import { cellKey, gridDeltaToScreen, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { RigAnimator } from "./RigAnimator";
 import { visitKindForAsset, type RigEmote } from "./RigChoreography";
@@ -190,6 +190,8 @@ const DROP_GRAVITY = 22;
 const LANDING_SETTLE_S = 0.45;
 /** Beyond this distance a re-homed character teleports instead of walking (tiles). */
 const TELEPORT_TILES = 24;
+/** Single-frame floor displacement above this is treated as a teleport jump and skipped for gait (tiles). */
+const TELEPORT_JUMP_TILES = 2.5;
 const PUFF_LIFE_S = 0.45;
 /** The fixed iso camera's azimuth: walking directions resolve their 4-dir views against it. */
 const CAMERA_YAW = ISO_AZIMUTH;
@@ -1178,7 +1180,10 @@ export class CharacterLayer {
       return;
     }
 
+    const prevGx = entity.pos.gx;
+    const prevGz = entity.pos.gz;
     let moving = false;
+    let teleported = false;
     let screenVx = 0;
     let screenSpeed = 0;
     let height = 0;
@@ -1216,7 +1221,10 @@ export class CharacterLayer {
       const finalTarget = entity.waypoints.length > 0 ? entity.waypoints[entity.waypoints.length - 1]! : entity.target;
       entity.waypoints = [];
       entity.target = { ...finalTarget };
-      if (Math.hypot(finalTarget.gx - entity.pos.gx, finalTarget.gz - entity.pos.gz) > 1e-4) this.anyMoved = true;
+      if (Math.hypot(finalTarget.gx - entity.pos.gx, finalTarget.gz - entity.pos.gz) > 1e-4) {
+        this.anyMoved = true;
+        teleported = true;
+      }
       entity.pos = { ...finalTarget };
     } else if (entity.waypoints.length > 0) {
       rig.setFallStretch(0);
@@ -1225,9 +1233,6 @@ export class CharacterLayer {
       if (stepped.target) entity.target = stepped.target;
       if (stepped.moving && stepped.lastDir) {
         moving = true;
-        const screenX = stepped.lastDir.gx * Math.cos(CAMERA_YAW) - stepped.lastDir.gz * Math.sin(CAMERA_YAW);
-        screenVx = screenX * entity.speed * this.ppu;
-        screenSpeed = entity.speed * this.ppu * 0.85;
         this.faceAlong(rig, stepped.lastDir.gx, stepped.lastDir.gz, CAMERA_YAW, { x: 0.15, z: 0.3 });
       }
     } else if (dist > 0.06) {
@@ -1238,13 +1243,29 @@ export class CharacterLayer {
       const nx = dgx / dist;
       const nz = dgz / dist;
       entity.pos = { gx: entity.pos.gx + nx * step, gz: entity.pos.gz + nz * step };
-      const screenX = nx * Math.cos(CAMERA_YAW) - nz * Math.sin(CAMERA_YAW);
-      screenVx = screenX * speed * this.ppu;
-      screenSpeed = speed * this.ppu * 0.85;
       this.faceAlong(rig, nx, nz, CAMERA_YAW, { x: 0.15, z: 0.3 });
       moving = true;
     } else {
       entity.pos = { ...entity.target };
+    }
+
+    if (teleported) {
+      rig.resetTransientMotion();
+    } else if (moving && Number.isFinite(dt) && dt > 1e-6) {
+      const movedGx = entity.pos.gx - prevGx;
+      const movedGz = entity.pos.gz - prevGz;
+      const movedTiles = Math.hypot(movedGx, movedGz);
+      // Project actual frame floor displacement through the fixed 2:1 iso camera (independent of zoom),
+      // skipping single-frame teleport jumps so gait phase never spikes.
+      if (movedTiles > 1e-5 && movedTiles <= TELEPORT_JUMP_TILES) {
+        const delta = gridDeltaToScreen(movedGx, movedGz, this.deps.proj);
+        const effDt = Math.min(dt, 0.25);
+        screenVx = delta.x / effDt;
+        screenSpeed = Math.hypot(delta.x, delta.y) / effDt;
+      } else {
+        moving = false;
+        if (movedTiles > TELEPORT_JUMP_TILES) rig.resetTransientMotion();
+      }
     }
 
     if (moving) this.anyMoved = true;

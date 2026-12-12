@@ -13,9 +13,8 @@ import { findRuntime, seatsInPod, useGuildStore, useUiStore } from "../../stores
 import { getClient } from "../../stores/guild/support";
 import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx } from "../../ui";
 import type { GuildTabItem } from "../../ui";
-import { FileRow, TurnGroup, useWorkingTree } from "../inspector/ChangesSection";
-import { GitCommitBox, GitFileActionButtons, GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
-import { diffReviewKey, projectDiffReviewKey } from "../review/reviewDraftStore";
+import { TurnGroup, WorkingTreeScopedSections, useWorkingTree } from "../inspector/ChangesSection";
+import { GitCommitBox, GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
 interface ProjectTurnItem {
@@ -100,7 +99,6 @@ function WorkingTreeCard({
 }): ReactElement {
   const { t } = useI18n();
   const { tree, loading, revision, refresh } = useWorkingTree(projectId, seat?.seatId, active);
-  const calls = getClient();
   const target = useMemo(() => (seat ? { projectId, seatId: seat.seatId } : { projectId }), [projectId, seat]);
   const { busy, run } = useGitActionRunner(target, refresh);
 
@@ -138,36 +136,21 @@ function WorkingTreeCard({
         <p className="py-4 text-center text-[12.5px] text-ink-muted">{loading ? t("common.loading") : t("changes.failed")}</p>
       ) : !tree.git ? (
         <p className="py-4 text-center text-[12.5px] text-ink-muted">{t("changes.noGit")}</p>
-      ) : tree.files.length === 0 ? (
+      ) : tree.files.length === 0 && !tree.truncated ? (
         <p className="py-4 text-center text-[12.5px] text-ink-muted">{t("changes.clean")}</p>
       ) : (
         <>
-          <ul className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated px-1 py-1 shadow-xs">
-            {tree.files.map((file) => (
-              <FileRow
-                key={file.path}
-                path={file.path}
-                oldPath={file.oldPath}
-                kind={file.status}
-                additions={file.additions}
-                deletions={file.deletions}
-                binary={file.binary}
-                refreshKey={revision}
-                load={() =>
-                  calls.getWorkingTreeFileDiff(
-                    seat ? { projectId, seatId: seat.seatId, path: file.path } : { projectId, path: file.path },
-                  )
-                }
-                reviewKey={seat ? diffReviewKey(seat.seatId, "uncommitted", file.path) : projectDiffReviewKey(projectId, file.path)}
-                projectId={projectId}
-                actions={<GitFileActionButtons file={file} busy={busy} onRunAction={run} />}
-              />
-            ))}
-          </ul>
+          <WorkingTreeScopedSections
+            projectId={projectId}
+            seatId={seat?.seatId}
+            tree={tree}
+            revision={revision}
+            busy={busy}
+            onRunAction={run}
+          />
           <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
         </>
       )}
-      {tree?.truncated ? <p className="text-[11.5px] text-ink-muted">{t("changes.listTruncated")}</p> : null}
     </section>
   );
 }

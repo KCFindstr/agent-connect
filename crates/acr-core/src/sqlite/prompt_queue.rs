@@ -163,7 +163,12 @@ impl SqliteStore {
                     ));
                 }
                 command.args = args;
-                command.structured_args = None;
+                if !matches!(
+                    command.structured_args,
+                    Some(crate::commands::CommandArgs::Context { .. })
+                ) {
+                    command.structured_args = None;
+                }
             }
         }
         reject_claude_usage(&mut tx, &seat, &intent.prompt_text()).await?;
@@ -362,6 +367,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn authorize_child_stop(&self, principal: &Principal, seat: &str) -> CoreResult<()> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        queue_access(&mut tx, principal, seat, "companion:write").await?;
+        tx.commit().await.map_err(storage)
+    }
+
     pub async fn request_user_stop(
         &self,
         principal: &Principal,
@@ -516,6 +527,7 @@ fn decode(raw: &str) -> CoreResult<PersistedDispatchIntent> {
                 relay_child_id: None,
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                wake_prompt_key: None,
             })
         })
         .map_err(CoreError::from)

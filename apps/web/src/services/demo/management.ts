@@ -202,7 +202,8 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
       if (patch.effort != null) validateId(patch.effort, 80);
       const updated = { ...seat, displayName: patch.displayName === undefined ? seat.displayName : nameOf(patch.displayName),
         modelSlug: patch.modelId ?? seat.modelSlug, effort: patch.effort === undefined ? seat.effort ?? null : patch.effort,
-        approvalMode: patch.approvalMode ?? seat.approvalMode, autonomyMode: patch.autonomyMode ?? seat.autonomyMode };
+        approvalMode: patch.approvalMode ?? seat.approvalMode, autonomyMode: patch.autonomyMode ?? seat.autonomyMode,
+        autoWake: patch.autoWake === undefined ? seat.autoWake ?? null : patch.autoWake };
       world.snapshot = patchSeat(world.snapshot, seatId, updated);
       return updated;
     },

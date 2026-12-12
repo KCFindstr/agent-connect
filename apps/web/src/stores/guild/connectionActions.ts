@@ -82,10 +82,47 @@ function adoptDaemonLocale(
   localeStore.setLocale(settings.locale);
 }
 
-async function settleEach<K extends string, V>(keys: readonly K[], load: (key: K) => Promise<V>): Promise<Record<K, V>> {
-  const results = await Promise.all(keys.map(async (key) => [key, await settle<V | null>(load(key), null)] as const));
+const SECONDARY_HYDRATION_CONCURRENCY = 4;
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  shouldContinue?: () => boolean,
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (nextIndex < items.length) {
+        if (shouldContinue && !shouldContinue()) return;
+        const item = items[nextIndex];
+        nextIndex += 1;
+        if (item !== undefined) {
+          await worker(item);
+        }
+      }
+    }),
+  );
+}
+
+async function settleEach<K extends string, V>(
+  keys: readonly K[],
+  load: (key: K) => Promise<V>,
+  concurrency = SECONDARY_HYDRATION_CONCURRENCY,
+  shouldContinue?: () => boolean,
+): Promise<Record<K, V>> {
   const record = {} as Record<K, V>;
-  for (const [key, value] of results) if (value !== null) record[key] = value;
+  await runBounded(
+    keys,
+    concurrency,
+    async (key) => {
+      const value = await settle<V | null>(load(key), null);
+      if (value !== null) record[key] = value;
+    },
+    shouldContinue,
+  );
   return record;
 }
 
@@ -684,8 +721,8 @@ export function createConnectionActions(
           delete next[event.threadKey];
           return { chatByThread, pendingSubmitByThread: next };
         });
-        if (event.threadKey.startsWith("seat:") && event.entry.kind === "tool_call" && event.entry.turnStatus === "streaming") {
-          const seatId = event.threadKey.slice(5);
+        if (event.entry.kind === "tool_call" && event.entry.status === "running" && event.threadKey === seatThreadKey(event.entry.seatId)) {
+          const seatId = event.entry.seatId;
           const workTarget = classifyWorkToolTarget(event.entry.toolName);
           if (workTarget) {
             maybeTriggerWorkErrand(seatId, workTarget);
@@ -861,17 +898,57 @@ export function createConnectionActions(
       get().confirmedEpoch === originEpoch;
     startedSecondaryKey = key;
     const ledgerDispatchGen = nextResourceGen();
-    const [chatPage, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
+    const chatPromise = (
       typeof client.getChatHistoryPage === "function"
         ? settle(client.getChatHistoryPage(), { threads: {}, cursors: {} })
-        : settle(client.getChatThreads(), {}).then((threads) => ({ threads, cursors: {} as Record<string, number | null> })),
+        : settle(client.getChatThreads(), {}).then((threads) => ({ threads, cursors: {} as Record<string, number | null> }))
+    ).then((chatPage) => {
+      // Publish chat history as soon as it arrives for the current epoch before per-seat catalogs and project boards finish.
+      if (!isCurrent()) return chatPage;
+      set((state) => ({
+        chatByThread: mergeThreads(chatPage.threads, state.chatByThread),
+        chatCursorByThread: { ...state.chatCursorByThread, ...chatPage.cursors },
+      }));
+      return chatPage;
+    });
+    const [, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
+      chatPromise,
       settle(client.getSettings(), null),
       settle(client.getFourLedgers(), null),
       settle(client.listRewardEvents(), []),
       settle(client.listDevices(), []),
     ]);
     if (!isCurrent()) return;
-    // Reconcile Stage 2 against the latest same-epoch roster so removed IDs are discarded and added IDs are fetched (R12 P2 #2).
+    set((state) => {
+      const staleSettings =
+        settings !== null &&
+        state.confirmedSettings !== null &&
+        settings.revision !== undefined &&
+        state.confirmedSettings.revision !== undefined &&
+        settings.revision < state.confirmedSettings.revision;
+      const shouldApplySettings = settings !== null && !staleSettings;
+      const mergedRewards = mergeRewardEvents(rewardEvents, state.localRewardEvents);
+      const nextLedgers =
+        ledgers && tryClaimLedgerApply(ledgerDispatchGen)
+          ? { ...ledgers, rewardEvents: mergedRewards }
+          : state.ledgers
+            ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, mergedRewards) }
+            : null;
+      return {
+        ...(shouldApplySettings
+          ? {
+              settings: settingsOverlay.fold(key, settings),
+              confirmedSettings: settings,
+              // On Companion, authoritative remote policy comes ONLY from accepted snapshots; never overwritten by `/settings` (P1 #2).
+              remoteApprovalPolicy:
+                client.mode === "companion" ? state.remoteApprovalPolicy : settings.remoteApprovalPolicy,
+            }
+          : {}),
+        ledgers: nextLedgers,
+        companionDevices,
+      };
+    });
+    // Reconcile Stage 2 against the latest same-epoch roster with bounded concurrency so removed IDs are discarded and added IDs are fetched.
     const fetchedCatalogs: Record<SeatId, CommandCatalog> = {};
     const fetchedBoards: Record<ProjectId, WhiteboardSnapshot> = {};
     const boardDispatchGen = new Map<ProjectId, number>();
@@ -888,16 +965,26 @@ export function createConnectionActions(
       if (missingSeats.length === 0 && missingProjects.length === 0) break;
       for (const seatId of missingSeats) fetchedSeatIds.add(seatId);
       for (const projectId of missingProjects) fetchedProjectIds.add(projectId);
-      const [passCatalogs, passBoards] = await Promise.all([
-        settleEach(missingSeats, (seatId) => client.listCommands(seatId)),
-        settleEach(missingProjects, (projectId) => {
-          boardDispatchGen.set(projectId, nextResourceGen());
-          return client.getWhiteboardSnapshot(projectId);
-        }),
-      ]);
+      const tasks: Array<{ kind: "catalog"; seatId: SeatId } | { kind: "board"; projectId: ProjectId }> = [
+        ...missingSeats.map((seatId) => ({ kind: "catalog" as const, seatId })),
+        ...missingProjects.map((projectId) => ({ kind: "board" as const, projectId })),
+      ];
+      await runBounded(
+        tasks,
+        SECONDARY_HYDRATION_CONCURRENCY,
+        async (task) => {
+          if (task.kind === "catalog") {
+            const catalog = await settle<CommandCatalog | null>(client.listCommands(task.seatId), null);
+            if (catalog !== null) fetchedCatalogs[task.seatId] = catalog;
+            return;
+          }
+          boardDispatchGen.set(task.projectId, nextResourceGen());
+          const board = await settle<WhiteboardSnapshot | null>(client.getWhiteboardSnapshot(task.projectId), null);
+          if (board !== null) fetchedBoards[task.projectId] = board;
+        },
+        isCurrent,
+      );
       if (!isCurrent()) return;
-      Object.assign(fetchedCatalogs, passCatalogs);
-      Object.assign(fetchedBoards, passBoards);
     }
     if (!isCurrent()) return;
     needsSecondaryHydration = false;
@@ -927,23 +1014,7 @@ export function createConnectionActions(
           mergedWhiteboards[projectId] = retainWhiteboardDelivery(fetchedBoard, mergedWhiteboards[projectId]);
         }
       }
-      const mergedRewards = mergeRewardEvents(rewardEvents, state.localRewardEvents);
-      const nextLedgers =
-        ledgers && tryClaimLedgerApply(ledgerDispatchGen)
-          ? { ...ledgers, rewardEvents: mergedRewards }
-          : state.ledgers
-            ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, mergedRewards) }
-            : null;
       return {
-        chatByThread: mergeThreads(chatPage.threads, state.chatByThread),
-        chatCursorByThread: { ...state.chatCursorByThread, ...chatPage.cursors },
-        settings: settingsOverlay.fold(key, settings),
-        confirmedSettings: settings,
-        // On Companion, authoritative remote policy comes ONLY from accepted snapshots; never overwritten by `/settings` (P1 #2).
-        remoteApprovalPolicy:
-          client.mode === "companion" ? state.remoteApprovalPolicy : (settings?.remoteApprovalPolicy ?? null),
-        ledgers: nextLedgers,
-        companionDevices,
         commandCatalogsBySeat: mergedCatalogs,
         whiteboardsByProject: mergedWhiteboards,
         hydration: "ready",

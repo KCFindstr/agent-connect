@@ -8,12 +8,22 @@ import type { FormEvent, ReactElement } from "react";
 import { useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { childThreadKey, seatThreadKey } from "../../services";
-import { findPod, useChatThread, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
+import { childThreadKey, seatThreadKey, type ChatEntry } from "../../services";
+import { findPod, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
+import { captureScopeOrigin, isScopeOriginActive, reportError, type ScopeOrigin } from "../../stores/guild/support";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildPopover, cx, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildMenu, GuildModal, cx, pushToast } from "../../ui";
+import type { GuildMenuEntry } from "../../ui";
 import { SeatModelButton } from "../agents";
-import { buildExportFilename, downloadMarkdownFile, formatConversationMarkdown } from "../shared/exportConversation";
+import {
+  ConversationExportError,
+  buildExportFilename,
+  downloadMarkdownFile,
+  formatConversationMarkdown,
+  loadFullConversationEntries,
+  mergeConversationEntries,
+} from "../shared/exportConversation";
+import { showManualCopy, writeClipboardText } from "../shared/clipboard";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import type { WorkbenchTabKind } from "../workbench/workbenchTypes";
 import { INSPECTOR_NAVIGATION } from "./inspectorNavigation";
@@ -147,14 +157,15 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   const { t } = useI18n();
   const selectChild = useUiStore((state) => state.selectChild);
   const openInspector = useUiStore((state) => state.openInspector);
-  const controls = useSeatControls(seat, runtime);
+  const controls = useSeatControls(seat, runtime, child);
   const canFork = useGuildStore((state) => state.capabilities.seatLifecycle) && !child;
   const forkSeat = useGuildStore((state) => state.forkSeat);
   const pod = useGuildStore((state) => findPod(state.snapshot, seat.projectId));
   const threadKey = child ? childThreadKey(seat.seatId, child.childId) : seatThreadKey(seat.seatId);
-  const entries = useChatThread(threadKey);
   const moreAnchorRef = useRef<HTMLButtonElement>(null);
+  const exportInFlightRef = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
   const [forkName, setForkName] = useState("");
   const [forking, setForking] = useState(false);
@@ -164,35 +175,95 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   const exportTitle = child ? `${seat.displayName} / ${child.nickname}` : seat.displayName;
   const exportSubtitle = pod ? `${pod.name} · ${t(`harness.${seat.harness}`)}` : t(`harness.${seat.harness}`);
 
-  const buildMarkdown = (): string | null => {
-    const visible = entries.filter((entry) => entry.kind !== "status");
+  const buildFullMarkdown = async (
+    action: "copy" | "export",
+    targetThreadKey: string,
+    title: string,
+    subtitle: string,
+  ): Promise<string | null> => {
+    const state = useGuildStore.getState();
+    let origin: ScopeOrigin | null = null;
+    let fullEntries: ChatEntry[];
+    try {
+      if (state.capabilities.chatHistory) {
+        origin = captureScopeOrigin(useGuildStore.getState);
+        const scopedOrigin = origin;
+        fullEntries = await loadFullConversationEntries({
+          threadKey: targetThreadKey,
+          fetchPage: (query) => scopedOrigin.client.getChatHistoryPage(query),
+          getLiveEntries: () => useGuildStore.getState().chatByThread[targetThreadKey] ?? [],
+          isScopeActive: () => isScopeOriginActive(useGuildStore.getState, scopedOrigin),
+        });
+      } else {
+        if (state.chatCursorByThread[targetThreadKey] != null) {
+          throw new ConversationExportError("history_unavailable");
+        }
+        fullEntries = mergeConversationEntries([], state.chatByThread[targetThreadKey] ?? []);
+      }
+    } catch (error) {
+      const failTitle = t(action === "copy" ? "chat.menu.copyFailed" : "chat.menu.exportFailed");
+      if (error instanceof ConversationExportError) {
+        if (error.code === "scope_changed") {
+          pushToast({ tone: "warning", title: failTitle, message: t("chat.menu.exportScopeChanged") });
+          return null;
+        }
+        pushToast({ tone: "danger", title: failTitle, message: t("chat.menu.exportIncomplete") });
+        return null;
+      }
+      if (origin && !isScopeOriginActive(useGuildStore.getState, origin)) {
+        pushToast({ tone: "warning", title: failTitle, message: t("chat.menu.exportScopeChanged") });
+        return null;
+      }
+      reportError(error);
+      return null;
+    }
+    const visible = fullEntries.filter((entry) => entry.kind !== "status");
     if (visible.length === 0) {
       pushToast({ tone: "info", title: t("chat.menu.emptyExport") });
       return null;
     }
-    return formatConversationMarkdown({
-      title: exportTitle,
-      subtitle: exportSubtitle,
-      entries: visible,
-    });
+    return formatConversationMarkdown({ title, subtitle, entries: visible });
   };
 
-  const handleExportMarkdown = (): void => {
+  const handleExportMarkdown = async (): Promise<void> => {
     setMenuOpen(false);
-    const md = buildMarkdown();
-    if (!md) return;
-    downloadMarkdownFile(buildExportFilename(exportTitle), md);
-    pushToast({ tone: "success", title: t("chat.menu.exported") });
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+    setExporting(true);
+    const targetThreadKey = threadKey;
+    const title = exportTitle;
+    const subtitle = exportSubtitle;
+    try {
+      const md = await buildFullMarkdown("export", targetThreadKey, title, subtitle);
+      if (!md) return;
+      downloadMarkdownFile(buildExportFilename(title), md);
+      pushToast({ tone: "success", title: t("chat.menu.exported") });
+    } finally {
+      exportInFlightRef.current = false;
+      setExporting(false);
+    }
   };
 
-  const handleCopyMarkdown = (): void => {
+  const handleCopyMarkdown = async (): Promise<void> => {
     setMenuOpen(false);
-    const md = buildMarkdown();
-    if (!md) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(md).then(() => {
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+    setExporting(true);
+    const targetThreadKey = threadKey;
+    const title = exportTitle;
+    const subtitle = exportSubtitle;
+    try {
+      const md = await buildFullMarkdown("copy", targetThreadKey, title, subtitle);
+      if (!md) return;
+      try {
+        await writeClipboardText(md);
         pushToast({ tone: "success", title: t("chat.menu.copied") });
-      });
+      } catch {
+        showManualCopy(md);
+      }
+    } finally {
+      exportInFlightRef.current = false;
+      setExporting(false);
     }
   };
 
@@ -237,7 +308,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
       >
         <MoreHorizontal />
       </GuildButton>
-      <GuildButton
+      {(!child || controls.interruptible) && <GuildButton
         size="xs"
         variant="rose"
         iconOnly
@@ -247,49 +318,41 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
         onClick={controls.interrupt}
       >
         <OctagonX />
-      </GuildButton>
-      <GuildPopover
+      </GuildButton>}
+      <GuildMenu
         open={menuOpen}
         onClose={() => setMenuOpen(false)}
         anchorRef={moreAnchorRef}
+        align="end"
         label={t("chat.menu.more")}
-        className="w-56"
-      >
-        <div role="menu" className="flex flex-col gap-0.5 p-1.5">
-          <button
-            type="button"
-            role="menuitem"
-            onClick={handleExportMarkdown}
-            className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-vellum focus-visible:bg-vellum focus-visible:outline-none"
-          >
-            <Download size={14} aria-hidden="true" className="flex-none text-oak" />
-            <span>{t("chat.menu.exportMarkdown")}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={handleCopyMarkdown}
-            className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-vellum focus-visible:bg-vellum focus-visible:outline-none"
-          >
-            <Copy size={14} aria-hidden="true" className="flex-none text-oak" />
-            <span>{t("chat.menu.copyMarkdown")}</span>
-          </button>
-          {canFork ? (
-            <>
-              <div className="my-1 border-t border-gold/40" />
-              <button
-                type="button"
-                role="menuitem"
-                onClick={openForkModal}
-                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-vellum focus-visible:bg-vellum focus-visible:outline-none"
-              >
-                <GitFork size={14} aria-hidden="true" className="flex-none text-sky-deep" />
-                <span>{t("chat.menu.forkAgent")}</span>
-              </button>
-            </>
-          ) : null}
-        </div>
-      </GuildPopover>
+        items={[
+          {
+            id: "export-md",
+            label: t("chat.menu.exportMarkdown"),
+            icon: <Download size={13} className="text-oak" />,
+            disabled: exporting,
+            onSelect: () => void handleExportMarkdown(),
+          },
+          {
+            id: "copy-md",
+            label: t("chat.menu.copyMarkdown"),
+            icon: <Copy size={13} className="text-oak" />,
+            disabled: exporting,
+            onSelect: () => void handleCopyMarkdown(),
+          },
+          ...(canFork
+            ? ([
+                { kind: "separator", id: "sep-fork" },
+                {
+                  id: "fork-agent",
+                  label: t("chat.menu.forkAgent"),
+                  icon: <GitFork size={13} className="text-sky-deep" />,
+                  onSelect: openForkModal,
+                },
+              ] satisfies GuildMenuEntry[])
+            : []),
+        ]}
+      />
       <GuildModal
         open={forkOpen}
         onClose={() => { if (!forking) setForkOpen(false); }}

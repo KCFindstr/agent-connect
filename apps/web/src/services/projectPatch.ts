@@ -1,5 +1,6 @@
 /** Shared validation of Project Pod metadata at the transport boundary. */
-import type { UpdateProjectRequest } from "@acr/shared-types";
+import type { AutoWakeOverride, UpdateProjectRequest } from "@acr/shared-types";
+import { AUTO_WAKE_MAX_INTERVAL_MINUTES, AUTO_WAKE_MAX_PROMPT_CHARS, AUTO_WAKE_MIN_INTERVAL_MINUTES } from "@acr/shared-types";
 
 import { DaemonClientError } from "./errors";
 
@@ -12,7 +13,7 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
     request.useWorktrees !== undefined || request.defaultModels !== undefined ||
     request.coordinatorSeatId !== undefined || hasDesktopProjectChanges(request) ||
     request.defaultAutonomyMode !== undefined || request.wakeDebounceSeconds !== undefined ||
-    request.maxConcurrentTurns !== undefined;
+    request.maxConcurrentTurns !== undefined || request.autoWake !== undefined;
 }
 
 // ── Project names ────────────────────────────────────────────────────────────
@@ -20,7 +21,7 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
 export function hasDesktopProjectChanges(request: UpdateProjectRequest): boolean {
   return request.repoPath !== undefined || request.customInstructionsMd !== undefined ||
     request.worktreeBaseBranch !== undefined || request.worktreeBranchPrefix !== undefined ||
-    request.autoCleanupWorktreesOnRetire !== undefined;
+    request.autoCleanupWorktreesOnRetire !== undefined || request.autoWake !== undefined;
 }
 
 export const PROJECT_NAME_MAX_CHARS = 120;
@@ -74,8 +75,32 @@ function isNullableInteger(value: number | null, min: number, max: number): bool
   return value === null || (Number.isInteger(value) && value >= min && value <= max);
 }
 
+function assertValidAutoWakeOverride(cfg: AutoWakeOverride | null): void {
+  if (cfg === null) return;
+  if (cfg.intervalMinutes !== undefined && cfg.intervalMinutes !== null) {
+    if (!Number.isInteger(cfg.intervalMinutes) || cfg.intervalMinutes < AUTO_WAKE_MIN_INTERVAL_MINUTES || cfg.intervalMinutes > AUTO_WAKE_MAX_INTERVAL_MINUTES) {
+      throw new DaemonClientError("INVALID_INPUT", `autoWake.intervalMinutes must be between ${AUTO_WAKE_MIN_INTERVAL_MINUTES} and ${AUTO_WAKE_MAX_INTERVAL_MINUTES}`);
+    }
+  }
+  if (cfg.prompt?.kind === "custom") {
+    if (cfg.prompt.text.trim().length === 0 || Array.from(cfg.prompt.text).length > AUTO_WAKE_MAX_PROMPT_CHARS) {
+      throw new DaemonClientError("INVALID_INPUT", `autoWake custom prompt must be 1..=${AUTO_WAKE_MAX_PROMPT_CHARS} characters`);
+    }
+  }
+  if (cfg.activeHours !== undefined && cfg.activeHours !== null) {
+    const { startMinute, endMinute, weekdays } = cfg.activeHours;
+    if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || startMinute < 0 || startMinute >= 1440 || endMinute < 0 || endMinute >= 1440 || startMinute === endMinute) {
+      throw new DaemonClientError("INVALID_INPUT", "Invalid autoWake.activeHours range");
+    }
+    if (!Array.isArray(weekdays) || weekdays.length === 0 || weekdays.some((day) => !Number.isInteger(day) || day < 1 || day > 7)) {
+      throw new DaemonClientError("INVALID_INPUT", "Invalid autoWake.activeHours weekdays");
+    }
+  }
+}
+
 export function assertValidProjectPatch(request: UpdateProjectRequest): void {
   if (request.name !== undefined) assertValidProjectName(request.name);
+  if (request.autoWake !== undefined) assertValidAutoWakeOverride(request.autoWake);
   if (request.customInstructionsMd !== undefined) normalizeCustomInstructions(request.customInstructionsMd);
   if ((request.worktreeBaseBranch != null && !validWorktreeRef(request.worktreeBaseBranch, false)) ||
       (request.worktreeBranchPrefix != null && !validWorktreeRef(request.worktreeBranchPrefix, true))) {

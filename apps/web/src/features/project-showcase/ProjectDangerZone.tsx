@@ -52,10 +52,15 @@ export function ProjectDangerZone({ pod, canBuild, onOpenStorage }: ProjectDange
 
   return (
     <ShowcaseSection title={t("projectSettings.tab.dangerZone")} icon={<TriangleAlert size={16} />}>
-      <div className={cx("flex flex-col gap-2 rounded-2xl border-2 border-rose/70 bg-rose/8 p-3", toneClass("rose"))}>
-        <h4 className="pcr-display flex items-center gap-1.5 text-[14px] text-rose-deep">
-          <Archive size={15} aria-hidden="true" />
-          {t("projectSettings.dangerZone.shelve.title")}
+      <div
+        className={cx(
+          "flex flex-col gap-2 rounded-2xl border-2 p-3",
+          shelved ? "border-oak/50 bg-vellum/60" : cx("border-rose/70 bg-rose/8", toneClass("rose")),
+        )}
+      >
+        <h4 className={cx("pcr-display flex items-center gap-1.5 text-[14px]", shelved ? "text-ink" : "text-rose-deep")}>
+          <Archive size={15} aria-hidden="true" className={shelved ? "text-oak" : undefined} />
+          {t(shelved ? "projectSettings.dangerZone.shelved.title" : "projectSettings.dangerZone.shelve.title")}
         </h4>
         {shelved ? (
           <>

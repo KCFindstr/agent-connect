@@ -869,6 +869,7 @@ export function createTauriClient(): DaemonClient {
       }
       return tauriInvoke("update_settings", { settings });
     },
+    listWakePrompts: (locale) => invokeFenced("list_wake_prompts", { locale: locale ?? null }),
     listDevices: () => invokeFenced("list_devices", NO_ARGS),
     revokeDevice: async (deviceId) => {
       const expectedDaemonEpoch = await epoch();

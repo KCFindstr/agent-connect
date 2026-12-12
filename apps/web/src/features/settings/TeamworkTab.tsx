@@ -1,6 +1,7 @@
 /** What new agents and projects start with, and how quickly agents answer each other. */
+import { DEFAULT_AUTO_WAKE_SETTINGS } from "@acr/shared-types";
 import type { ApprovalMode, AutonomyMode, CollaborationMode } from "@acr/shared-types";
-import { Cpu, UserPlus, Waves } from "lucide-react";
+import { Clock, Cpu, UserPlus, Waves } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
@@ -10,6 +11,7 @@ import { useGuildStore, useHarnessHealth } from "../../stores";
 import { GuildSelect, GuildSlider, GuildTextField, GuildToggle, useLatestRef } from "../../ui";
 import { AUTONOMY_CHOICES } from "../agents/agentDraft";
 import { ModelDefaultsFields } from "../agents/ModelDefaultsFields";
+import { GuildAutoWakeFields } from "../auto-wake";
 import { approvalChoices, approvalEffectText, smartApprovalOf } from "../shared/approvalModes";
 import { ChainList } from "../chains";
 import { COLLABORATION_MODES } from "../shared/podIdentityPalette";
@@ -37,6 +39,7 @@ function useDebouncedSetting(value: number, commit: (next: number) => void): [nu
 export function TeamworkTab(): ReactElement {
   const { t, locale } = useI18n();
   const settings = useGuildStore((state) => state.settings);
+  const canEditSettings = useGuildStore((state) => state.capabilities.settingsEdit);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const [debounce, setDebounce] = useDebouncedSetting(settings?.wakeDebounceSeconds ?? DEBOUNCE_DEFAULT_S, (next) => void updateSettings({ wakeDebounceSeconds: next }));
   const savedUserName = settings?.preferredUserName ?? "";
@@ -49,7 +52,7 @@ export function TeamworkTab(): ReactElement {
   };
   const health = useHarnessHealth((state) => state.health);
   const smart = health?.map(smartApprovalOf).find((offer) => offer?.available === true) ?? null;
-  const disabled = settings === null;
+  const disabled = settings === null || !canEditSettings;
   const approval = settings?.defaultApprovalMode ?? "manual";
   const effects = (health ?? []).flatMap((cli) => {
     const text = approvalEffectText(cli, approval, t, locale);
@@ -126,6 +129,13 @@ export function TeamworkTab(): ReactElement {
           description={t("settings.swarm.scope.description")}
         />
         <ChainList projectId={null} />
+      </SettingsSection>
+      <SettingsSection title={t("autoWake.section.title")} description={t("autoWake.section.guildDescription")} icon={<Clock size={16} />}>
+        <GuildAutoWakeFields
+          value={settings?.autoWake ?? DEFAULT_AUTO_WAKE_SETTINGS}
+          disabled={disabled}
+          onChange={(autoWake) => void updateSettings({ autoWake })}
+        />
       </SettingsSection>
     </div>
   );

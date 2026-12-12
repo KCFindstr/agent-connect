@@ -40,6 +40,7 @@ export function mergeCompanionProject(cached: ProjectPod, summary: CompanionProj
     defaultAutonomyMode: summary.defaultAutonomyMode ?? null,
     wakeDebounceSeconds: summary.wakeDebounceSeconds ?? null,
     maxConcurrentTurns: summary.maxConcurrentTurns ?? null,
+    autoWake: summary.autoWake ?? null,
     coordinatorSeatId: summary.coordinatorSeatId,
     policyRevision: summary.policyRevision,
   };
@@ -60,6 +61,7 @@ export function toCompanionPod(summary: CompanionProjectSummary, createdAt: stri
     defaultAutonomyMode: summary.defaultAutonomyMode ?? null,
     wakeDebounceSeconds: summary.wakeDebounceSeconds ?? null,
     maxConcurrentTurns: summary.maxConcurrentTurns ?? null,
+    autoWake: summary.autoWake ?? null,
     defaultModels: {},
     accentColor: summary.accentColor,
     shapeGlyph: summary.shapeGlyph,
@@ -215,6 +217,7 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
       displayPath: null,
       branch: seat.workspace.branch,
     } : null,
+    nextScheduledWakeAt: seat.nextScheduledWakeAt ?? null,
   };
 }
 

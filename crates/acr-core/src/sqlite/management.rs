@@ -373,29 +373,31 @@ impl SqliteStore {
         &self,
         request: &CreateSeatRequest,
     ) -> CoreResult<SeatInstance> {
-        self.create_managed_seat_with_smart(request, |_| Default::default())
+        self.create_managed_seat_with_smart(request, None, None, |_| Default::default())
             .await
     }
 
-    pub async fn create_managed_seat_with_smart(
+    /// Check before contacting a provider so a retried IPC request cannot fork twice.
+    pub async fn existing_fork(
         &self,
         request: &CreateSeatRequest,
-        smart: impl Fn(&SeatInstance) -> crate::approval_modes::SmartApproval,
-    ) -> CoreResult<SeatInstance> {
-        validate_identifier(&request.client_request_id, 128, "clientRequestId")?;
-        let draft = &request.draft;
-        let name = validate_name(&draft.display_name)?;
-        let draft_json = serde_json::to_string(draft)?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
+        source_id: &str,
+    ) -> CoreResult<Option<SeatInstance>> {
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        let draft = serde_json::to_string(&(&request.draft, Some(source_id)))?;
+        Self::prior_seat_request(&mut conn, request, &draft).await
+    }
+
+    async fn prior_seat_request(
+        conn: &mut SqliteConnection,
+        request: &CreateSeatRequest,
+        draft_json: &str,
+    ) -> CoreResult<Option<SeatInstance>> {
         let existing: Option<(String, String)> = sqlx::query_as(
             "SELECT draft_json, seat_id FROM seat_creation_requests WHERE client_request_id = ?",
         )
         .bind(&request.client_request_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage)?;
         if let Some((saved, id)) = existing {
@@ -405,7 +407,29 @@ impl SqliteStore {
                     "clientRequestId was used for a different seat draft",
                 ));
             }
-            return get_seat_tx(&mut tx, &id).await;
+            return get_seat_tx(conn, &id).await.map(Some);
+        }
+        Ok(None)
+    }
+
+    pub async fn create_managed_seat_with_smart(
+        &self,
+        request: &CreateSeatRequest,
+        fork_from: Option<&str>,
+        origin: Option<&super::seats::SeatForkOrigin>,
+        smart: impl Fn(&SeatInstance) -> crate::approval_modes::SmartApproval,
+    ) -> CoreResult<SeatInstance> {
+        validate_identifier(&request.client_request_id, 128, "clientRequestId")?;
+        let draft = &request.draft;
+        let name = validate_name(&draft.display_name)?;
+        let draft_json = serde_json::to_string(&(draft, fork_from))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        if let Some(seat) = Self::prior_seat_request(&mut tx, request, &draft_json).await? {
+            return Ok(seat);
         }
         require_project(&mut tx, &draft.project_id).await?;
         require_station(
@@ -459,6 +483,7 @@ impl SqliteStore {
             trust_profile: TrustProfile::Untrusted,
             user_paused: false,
             user_asleep: false,
+            auto_wake: None,
         };
         use_project_approval_default(&mut tx, &mut seat, omitted, smart).await?;
         if seat.trust_profile == TrustProfile::Untrusted
@@ -468,6 +493,18 @@ impl SqliteStore {
         }
         super::seats::require_mode_trust(seat.trust_profile, seat.approval_mode)?;
         insert_seat_tx(&mut tx, &mut seat).await?;
+        if let Some(source_id) = fork_from {
+            let source = get_seat_tx(&mut tx, source_id).await?;
+            if source.project_id != seat.project_id
+                || source.harness != seat.harness
+                || source.lifecycle_state == SeatLifecycleState::Retired
+            {
+                return Err(conflict("Fork source changed. Refresh and retry."));
+            }
+            let persona = super::personas::persona_json_tx(&mut tx, source_id).await?;
+            super::personas::copy_persona_tx(&mut tx, persona, &seat.seat_id).await?;
+            fork_history(&mut tx, &seat, source_id, self.daemon_epoch(), origin).await?;
+        }
         sqlx::query("INSERT INTO seat_creation_requests (client_request_id, draft_json, seat_id) VALUES (?, ?, ?)")
             .bind(&request.client_request_id).bind(draft_json).bind(&seat.seat_id)
             .execute(&mut *tx).await.map_err(storage)?;
@@ -534,6 +571,12 @@ impl SqliteStore {
         if let Some(Some(effort)) = &request.effort {
             validate_identifier(effort, 80, "effort")?;
         }
+        let normalized_auto_wake = match &request.auto_wake {
+            Some(override_cfg) => Some(crate::auto_wake::normalize_auto_wake_override(
+                override_cfg.clone(),
+            )?),
+            None => None,
+        };
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -548,9 +591,14 @@ impl SqliteStore {
         let trust_profile = project_trust_profile(&mut tx, &seat.project_id).await?;
         super::seats::require_mode_trust(trust_profile, seat.approval_mode)?;
         seat.autonomy_mode = request.autonomy_mode.unwrap_or(seat.autonomy_mode);
-        sqlx::query("UPDATE seat_instances SET display_name = ?, model_slug = ?, effort = ?, approval_mode = ?, autonomy_mode = ? WHERE seat_id = ?")
+        if let Some(auto_wake) = normalized_auto_wake {
+            seat.auto_wake = auto_wake;
+        }
+        sqlx::query("UPDATE seat_instances SET display_name = ?, model_slug = ?, effort = ?, approval_mode = ?, autonomy_mode = ?, auto_wake_json = ? WHERE seat_id = ?")
             .bind(&seat.display_name).bind(&seat.model_slug).bind(&seat.effort)
-            .bind(enum_str(&seat.approval_mode)?).bind(enum_str(&seat.autonomy_mode)?).bind(&seat.seat_id)
+            .bind(enum_str(&seat.approval_mode)?).bind(enum_str(&seat.autonomy_mode)?)
+            .bind(crate::auto_wake::encode_auto_wake_override(seat.auto_wake.as_ref())?)
+            .bind(&seat.seat_id)
             .execute(&mut *tx).await.map_err(storage)?;
         tx.commit().await.map_err(storage)?;
         Ok(seat)
@@ -577,19 +625,72 @@ async fn retire_tx(
     promote_worker_after_departure(conn, seat).await
 }
 
-async fn record_fork_summary(
+// Native preparation must finish before we create a character or retire its source.
+async fn fork_history(
     conn: &mut SqliteConnection,
     seat: &SeatInstance,
     source_id: &str,
     epoch: i64,
+    origin: Option<&super::seats::SeatForkOrigin>,
+) -> CoreResult<()> {
+    if let Some(fork) = origin {
+        if fork.trust_profile != seat.trust_profile {
+            return Err(conflict(
+                "Project trust differs. Use Copy as new to start fresh.",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO seat_fork_origins
+             (seat_id, source_session, canonical_cwd, trust_profile, fork_id, resume_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&seat.seat_id)
+        .bind(&fork.source_session)
+        .bind(&fork.canonical_cwd)
+        .bind(enum_str(&fork.trust_profile)?)
+        .bind(&fork.fork_id)
+        .bind(&fork.resume_at)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
+    } else {
+        let has_chat: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM chat_entries c
+                 LEFT JOIN operations o ON o.op_id = c.operation_id
+                 WHERE c.seat_id = ?
+                   AND c.thread_key = ?
+                   AND c.id NOT LIKE 'seat-fork-%'
+                   AND o.rewound_at IS NULL
+             )",
+        )
+        .bind(source_id)
+        .bind(source_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(storage)?;
+        if has_chat {
+            return Err(conflict(
+                "No native session to fork. Use Copy as new to start fresh.",
+            ));
+        }
+    }
+    SqliteStore::copy_seat_chat_history_tx(conn, epoch, source_id, &seat.seat_id, &seat.project_id)
+        .await?;
+    Ok(())
+}
+
+async fn move_history(
+    conn: &mut SqliteConnection,
+    seat: &SeatInstance,
+    source_id: &str,
+    epoch: i64,
+    origin: Option<&super::seats::SeatForkOrigin>,
 ) -> CoreResult<ChatEntry> {
-    let completed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM operations WHERE seat_id = ? AND state = 'completed'",
-    )
-    .bind(source_id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(storage)?;
+    fork_history(conn, seat, source_id, epoch, origin).await?;
+    let locale = super::devices::load_guild_settings_from(conn).await?.locale;
     let now = Utc::now();
     let id = format!("seat-fork-{}", Uuid::new_v4().simple());
     let mut entry = ChatEntry {
@@ -606,7 +707,12 @@ async fn record_fork_summary(
         turn_status: ChatTurnStatus::Completed,
         truncated: false,
         content: ChatContent::Assistant {
-            text: format!("This seat was moved from another project. The previous seat completed {completed} turns. Its chat history is available in the original project."),
+            text: if locale.starts_with("zh") {
+                "已从其他项目移入。文件保留在原文件夹。"
+            } else {
+                "Moved from another project. Files stay in the original folder."
+            }
+            .into(),
             author_label: "Guildhouse".into(),
         },
     };
@@ -718,17 +824,27 @@ impl SqliteStore {
         Ok(seat)
     }
 
+    pub async fn validate_seat_relocation(
+        &self,
+        request: &SeatRelocationRequest,
+    ) -> CoreResult<SeatInstance> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let (seat, _) = validate_relocation_tx(&mut tx, request).await?;
+        Ok(seat)
+    }
+
     pub async fn relocate_managed_seat(
         &self,
         request: &SeatRelocationRequest,
     ) -> CoreResult<(SeatInstance, Option<ChatEntry>, Option<SeatInstance>)> {
-        self.relocate_managed_seat_with_smart(request, |_| Default::default())
+        self.relocate_managed_seat_with_smart(request, None, |_| Default::default())
             .await
     }
 
     pub async fn relocate_managed_seat_with_smart(
         &self,
         request: &SeatRelocationRequest,
+        origin: Option<&super::seats::SeatForkOrigin>,
         smart: impl Fn(&SeatInstance) -> crate::approval_modes::SmartApproval,
     ) -> CoreResult<(SeatInstance, Option<ChatEntry>, Option<SeatInstance>)> {
         let mut tx = self
@@ -736,32 +852,8 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let mut seat = require_active(&mut tx, &request.seat_id).await?;
-        let crossing = seat.project_id != request.target_project_id;
-        match (request.strategy, crossing) {
-            (SeatRelocationStrategy::SamePod, true) => {
-                return Err(CoreError::rejected(
-                    RejectionCode::CrossProjectDenied,
-                    "cross-project relocation requires an explicit fork or summon",
-                ));
-            }
-            (SeatRelocationStrategy::SummaryFork, false) => {
-                return Err(invalid("summary_fork requires a different target project"));
-            }
-            _ => {}
-        }
+        let (mut seat, crossing) = validate_relocation_tx(&mut tx, request).await?;
         let summon = request.strategy == SeatRelocationStrategy::SummonNew;
-        require_project(&mut tx, &request.target_project_id).await?;
-        require_station(
-            &mut tx,
-            &request.target_project_id,
-            request.target_object_id.as_deref(),
-            (!summon).then_some(seat.seat_id.as_str()),
-        )
-        .await?;
-        if crossing && !summon {
-            require_idle(&mut tx, &seat.seat_id, false).await?;
-        }
         let mut summary = None;
         let mut promoted = None;
         seat.seat_object_id = request.target_object_id.clone();
@@ -781,7 +873,7 @@ impl SqliteStore {
             super::personas::copy_persona_tx(&mut tx, persona, &seat.seat_id).await?;
             if !summon {
                 summary = Some(
-                    record_fork_summary(&mut tx, &seat, &source_id, self.daemon_epoch()).await?,
+                    move_history(&mut tx, &seat, &source_id, self.daemon_epoch(), origin).await?,
                 );
             }
         } else {
@@ -1014,6 +1106,39 @@ impl SqliteStore {
     }
 }
 
+async fn validate_relocation_tx(
+    tx: &mut SqliteConnection,
+    request: &SeatRelocationRequest,
+) -> CoreResult<(SeatInstance, bool)> {
+    let seat = require_active(&mut *tx, &request.seat_id).await?;
+    let crossing = seat.project_id != request.target_project_id;
+    match (request.strategy, crossing) {
+        (SeatRelocationStrategy::SamePod, true) => {
+            return Err(CoreError::rejected(
+                RejectionCode::CrossProjectDenied,
+                "cross-project relocation requires an explicit fork or summon",
+            ));
+        }
+        (SeatRelocationStrategy::SummaryFork, false) => {
+            return Err(invalid("summary_fork requires a different target project"));
+        }
+        _ => {}
+    }
+    let summon = request.strategy == SeatRelocationStrategy::SummonNew;
+    require_project(&mut *tx, &request.target_project_id).await?;
+    require_station(
+        &mut *tx,
+        &request.target_project_id,
+        request.target_object_id.as_deref(),
+        (!summon).then_some(seat.seat_id.as_str()),
+    )
+    .await?;
+    if crossing && !summon {
+        require_idle(&mut *tx, &seat.seat_id, false).await?;
+    }
+    Ok((seat, crossing))
+}
+
 async fn clear_project_settings_notices(
     tx: &mut SqliteConnection,
     project: &str,
@@ -1021,4 +1146,141 @@ async fn clear_project_settings_notices(
     sqlx::query("DELETE FROM seat_notice_receipts WHERE json_extract(receipt_key, '$[0]') = 'project_settings_changed' AND json_extract(receipt_key, '$[1]') = ?")
         .bind(project).execute(tx).await.map_err(storage)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fork_history_ignores_rewound_turns_and_copied_move_notices() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let now = Utc::now();
+        for id in ["proj-b", "proj-c"] {
+            sqlx::query(
+                "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+                 VALUES (?, ?, '#4477aa', 'circle', 'guild_swarm', 1, ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(now.to_rfc3339())
+            .bind(now.timestamp_millis())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms) VALUES ('root-1', '', 0);
+             INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest,
+                root_causal_id, kind, state, daemon_epoch, created_at, created_at_ms, rewound_at)
+             VALUES ('op-rewound', 'seat-claude-lead', 'desktop', 'req-1', 'digest', 'root-1',
+                'user_prompt', 'completed', 1, '', 0, '2026-01-01T00:00:00Z');",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        write_chat_entry(
+            &mut tx,
+            "op-rewound",
+            store.daemon_epoch(),
+            &ChatEntry {
+                id: "entry-rewound".into(),
+                seq: 0,
+                seat_id: "seat-claude-lead".into(),
+                project_id: "proj-starter-guild".into(),
+                thread_key: "seat-claude-lead".into(),
+                turn_id: "turn-1".into(),
+                created_at: now,
+                updated_at: now,
+                turn_status: ChatTurnStatus::Completed,
+                truncated: false,
+                rewound_at: None,
+                attachments: Vec::new(),
+                content: ChatContent::Assistant {
+                    text: "rewound reply".into(),
+                    author_label: "Claude".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (moved_once, _, _) = store
+            .relocate_managed_seat(&SeatRelocationRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                seat_id: "seat-claude-lead".into(),
+                target_project_id: "proj-b".into(),
+                target_object_id: None,
+                strategy: SeatRelocationStrategy::SummaryFork,
+            })
+            .await
+            .expect("rewound-only history should not require a native session");
+
+        let (moved_twice, _, _) = store
+            .relocate_managed_seat(&SeatRelocationRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                seat_id: moved_once.seat_id.clone(),
+                target_project_id: "proj-c".into(),
+                target_object_id: None,
+                strategy: SeatRelocationStrategy::SummaryFork,
+            })
+            .await
+            .expect("a second move with only a moved-from notice should succeed");
+
+        let (moved_thrice, _, _) = store
+            .relocate_managed_seat(&SeatRelocationRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                seat_id: moved_twice.seat_id.clone(),
+                target_project_id: "proj-b".into(),
+                target_object_id: None,
+                strategy: SeatRelocationStrategy::SummaryFork,
+            })
+            .await
+            .expect("copied move notices keep their seat-fork prefix across multiple moves");
+
+        let mut tx = store.pool().begin().await.unwrap();
+        write_chat_entry(
+            &mut tx,
+            "op-live",
+            store.daemon_epoch(),
+            &ChatEntry {
+                id: "entry-live".into(),
+                seq: 0,
+                seat_id: moved_thrice.seat_id.clone(),
+                project_id: "proj-b".into(),
+                thread_key: moved_thrice.seat_id.clone(),
+                turn_id: "turn-live".into(),
+                created_at: now,
+                updated_at: now,
+                turn_status: ChatTurnStatus::Completed,
+                truncated: false,
+                rewound_at: None,
+                attachments: Vec::new(),
+                content: ChatContent::Assistant {
+                    text: "real reply".into(),
+                    author_label: "Claude".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let err = store
+            .relocate_managed_seat(&SeatRelocationRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                seat_id: moved_thrice.seat_id,
+                target_project_id: "proj-c".into(),
+                target_object_id: None,
+                strategy: SeatRelocationStrategy::SummaryFork,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::Conflict);
+    }
 }

@@ -52,6 +52,7 @@ export type OperationKind =
   | "user_prompt"
   | "slash_command"
   | "agent_wake"
+  | "scheduled_wake"
   | "project_talk"
   | "subagent_direct_turn"
   | "subagent_relay_steer";
@@ -252,7 +253,7 @@ export interface PruneWorktreesResult {
   errors: string[];
 }
 
-export type WorkspacePathMode = "editor" | "reveal";
+export type WorkspacePathMode = "editor" | "reveal" | "workspace_editor" | "terminal";
 
 export interface SeatRuntimeSnapshot {
   rewind?: RewindSupport | null;
@@ -274,6 +275,7 @@ export interface SeatRuntimeSnapshot {
   updatedAt: IsoTimestamp;
   /** Filled in when a snapshot is read. Null until the seat's first turn decides. */
   workspace?: SeatWorkspaceView | null;
+  nextScheduledWakeAt?: IsoTimestamp | null;
 }
 
 export type WorkspaceKind = "repository" | "worktree" | "app_folder";

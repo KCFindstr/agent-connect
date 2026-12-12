@@ -7,6 +7,7 @@ pub mod activity;
 pub mod approval_modes;
 pub mod artifact_fs;
 pub mod attachments;
+pub mod auto_wake;
 pub mod briefing;
 pub mod causal;
 pub mod command_registry;

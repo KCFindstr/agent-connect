@@ -1881,6 +1881,17 @@ impl DriverSession for CodexSession {
         self.send_prompt_fenced(expected_fence, request, &[]).await
     }
 
+    async fn child_turn_id(&self, scope: &ThreadScope) -> DriverResult<Option<String>> {
+        let tid = self.resolve_authoritative_thread_id(scope, &None).await?;
+        Ok(self
+            .normalizer
+            .lock()
+            .await
+            .active_turn_by_thread
+            .get(&tid)
+            .cloned())
+    }
+
     async fn rewind_conversation(&self, fence: &SessionFence, turn_id: &str) -> DriverResult<()> {
         if fence != &self.fence {
             return Err(DriverError::FenceMismatch(
@@ -2334,6 +2345,11 @@ impl DriverSession for CodexSession {
                     TurnOutcome::Interrupted
                 };
 
+                if matches!(target_thread, ThreadScope::Child { .. }) {
+                    if let TurnOutcome::Failed { error_message } = &settle_outcome {
+                        return Err(DriverError::VerificationFailed(error_message.clone()));
+                    }
+                }
                 if let Some(corr) = correlation_id {
                     emit_fenced_event(
                         &self.control_tx,

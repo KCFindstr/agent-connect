@@ -41,6 +41,7 @@ export type CommandArgSchema =
   | { kind: "structured"; jsonSchema: Record<string, unknown> };
 
 export type CommandArgs =
+  | { kind: "context"; blocks: AttributedContextBlock[] }
   | { kind: "raw"; text: string }
   | { kind: "structured"; values: Record<string, unknown> };
 

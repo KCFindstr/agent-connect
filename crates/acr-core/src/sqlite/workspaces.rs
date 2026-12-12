@@ -52,6 +52,7 @@ pub struct SeatWorkspaceRow {
     pub seat_id: SeatId,
     pub project_id: String,
     pub repo_path: Option<String>,
+    pub use_worktrees: bool,
     /// The folder of this seat's worktree, when it has one.
     pub worktree_path: Option<String>,
     /// The folder this seat used last.
@@ -151,7 +152,7 @@ impl SqliteStore {
 
     pub async fn seat_workspace_rows(&self) -> CoreResult<Vec<SeatWorkspaceRow>> {
         let rows = sqlx::query(
-            "SELECT s.seat_id, s.project_id, p.repo_path,
+            "SELECT s.seat_id, s.project_id, p.repo_path, p.use_worktrees,
                     m.worktree_path AS worktree_path, b.worktree_path AS bound_path
              FROM seat_instances s
              JOIN projects p ON p.id = s.project_id
@@ -170,6 +171,7 @@ impl SqliteStore {
                 seat_id: row.get("seat_id"),
                 project_id: row.get("project_id"),
                 repo_path: row.get("repo_path"),
+                use_worktrees: row.get("use_worktrees"),
                 worktree_path: row.get("worktree_path"),
                 bound_path: row.get("bound_path"),
             })

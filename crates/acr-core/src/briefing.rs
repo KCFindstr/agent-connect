@@ -72,6 +72,7 @@ pub struct SeatBriefingSnapshot {
     pub requested_model: Option<String>,
     pub effort: Option<String>,
     pub actual_model: Option<String>,
+    pub actual_effort: Option<String>,
     pub native_session_id: Option<String>,
     pub project_instruction_files: Vec<BriefingInstructionFile>,
     pub trust_profile: TrustProfile,

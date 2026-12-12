@@ -56,7 +56,7 @@ use crate::transport::{
 };
 
 use self::wire::{
-    acp_prompt_usage, acp_reported_model, build_acp_permission_cancelled_reply,
+    acp_config_effort, acp_prompt_usage, acp_reported_model, build_acp_permission_cancelled_reply,
     build_acp_permission_selected_reply, normalize_acp_frame, resolve_acp_permission_option,
     AcpInboundFrame, AcpInitializeResult, AcpNormalizerState, AcpNotification, AcpRequest,
     AcpRequestId,
@@ -1363,6 +1363,12 @@ impl GenericAcpDriver {
                 Ok(result) => {
                     if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
                         config_options.clone_from(options);
+                        if let Some(effort) = acp_config_effort(options) {
+                            let norm = normalizer.lock().await;
+                            if let Ok(mut guard) = norm.actual_effort.lock() {
+                                *guard = Some(effort);
+                            };
+                        }
                     }
                     if category == "model" {
                         actual_model = acp_reported_model(&result);
@@ -1396,6 +1402,17 @@ impl GenericAcpDriver {
         let plan_supported = mode_state["availableModes"]
             .as_array()
             .is_some_and(|modes| modes.iter().any(|mode| mode["id"] == "plan"));
+        let stop_control_supported = true;
+        let model_control_supported = config_options
+            .iter()
+            .any(|opt| opt["id"] == "model" || opt["category"] == "model")
+            || actual_model.is_some();
+        let mode_control_supported = config_options
+            .iter()
+            .any(|opt| opt["id"] == "mode" || opt["category"] == "mode")
+            || mode_state["availableModes"]
+                .as_array()
+                .is_some_and(|modes| !modes.is_empty());
         let mut smart_approval = acp_smart_approval(&mode_state);
         let native_mode = mode_state.get("currentModeId").and_then(Value::as_str);
         let desired = if request.approval_mode == ApprovalMode::Smart && smart_approval.available {
@@ -1440,6 +1457,9 @@ impl GenericAcpDriver {
             let mut norm = normalizer.lock().await;
             norm.bound_session_id = Some(session_id.clone());
             norm.review_plan_supported = plan_supported;
+            norm.supports_stop_control = stop_control_supported;
+            norm.supports_model_control = model_control_supported;
+            norm.supports_mode_control = mode_control_supported;
             norm.trusted_commands = true;
             norm.actual_model = actual_model;
             *fence_shared.lock().await = bound_fence.clone();
@@ -1480,7 +1500,19 @@ impl GenericAcpDriver {
                     .map_err(|_| DriverError::Closed)?;
                 // agy's plan mode is verified live; other ACP agents keep the badge.
                 let plan_unverified = self.vendor != AcpVendor::Antigravity;
+                let mut bootstrap_commands = Vec::new();
                 if plan_supported {
+                    bootstrap_commands.push(acr_core::command_registry::native_plan_command(
+                        plan_unverified,
+                    ));
+                }
+                wire::append_supported_acp_controls(
+                    &mut bootstrap_commands,
+                    stop_control_supported,
+                    model_control_supported,
+                    mode_control_supported,
+                );
+                if !bootstrap_commands.is_empty() {
                     control_tx
                         .try_send(FencedDriverEvent {
                             fence: bound_fence.clone(),
@@ -1488,9 +1520,7 @@ impl GenericAcpDriver {
                             origin: EventOrigin::LiveTurn,
                             emitted_at: Utc::now(),
                             event: DriverEvent::CommandCatalogDiscovered {
-                                entries: vec![acr_core::command_registry::native_plan_command(
-                                    plan_unverified,
-                                )],
+                                entries: bootstrap_commands,
                             },
                         })
                         .map_err(|_| DriverError::Closed)?;
@@ -1507,6 +1537,12 @@ impl GenericAcpDriver {
                                     plan_unverified,
                                 ));
                             }
+                            wire::append_supported_acp_controls(
+                                entries,
+                                stop_control_supported,
+                                model_control_supported,
+                                mode_control_supported,
+                            );
                         }
                         (is_ctrl, ev)
                     })
@@ -1540,7 +1576,20 @@ impl GenericAcpDriver {
 
         let launched_with_sandbox = self.vendor != AcpVendor::Antigravity
             || request.approval_mode != ApprovalMode::FullControl;
+        // Seed live effort from initial config options unless a live update already arrived.
+        let reported_effort = {
+            let norm = normalizer.lock().await;
+            if let Some(effort) = acp_config_effort(&config_options) {
+                if let Ok(mut guard) = norm.actual_effort.lock() {
+                    if guard.is_none() {
+                        *guard = Some(effort);
+                    }
+                }
+            }
+            Arc::clone(&norm.actual_effort)
+        };
         let session = AcpSession {
+            reported_effort,
             vendor: self.vendor,
             launched_with_sandbox,
             fork_fell_back,
@@ -1796,6 +1845,7 @@ impl AgentDriver for GenericAcpDriver {
 }
 
 struct AcpSession {
+    reported_effort: Arc<std::sync::Mutex<Option<String>>>,
     vendor: AcpVendor,
     /// True if launched with native sandbox enforcement (`--sandbox` for Antigravity, `P0.6`).
     launched_with_sandbox: bool,
@@ -2485,6 +2535,10 @@ impl AcpSession {
 
 #[async_trait]
 impl DriverSession for AcpSession {
+    fn reported_effort(&self) -> Option<String> {
+        self.reported_effort.lock().ok().and_then(|g| g.clone())
+    }
+
     fn fork_fell_back(&self) -> bool {
         self.fork_fell_back
     }
@@ -2686,11 +2740,13 @@ impl DriverSession for AcpSession {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     let name = acr_core::command_registry::skill_name(key).unwrap_or_default();
-                    let clean_args = acr_core::redaction::strip_bidi_overrides(args.trim());
-                    let prompt_text = if clean_args.is_empty() {
+                    let clean_args = acr_core::redaction::strip_bidi_overrides(args.trim_end());
+                    let prompt_text = if clean_args.trim().is_empty() {
                         format!("/{name}")
+                    } else if let Some(rest) = clean_args.strip_prefix("\n\n") {
+                        format!("/{name}\n\n{}", rest.trim_start())
                     } else {
-                        format!("/{name} {clean_args}")
+                        format!("/{name} {}", clean_args.trim_start())
                     };
                     self.dispatch_lead_prompt(
                         client_request_id,
@@ -2725,6 +2781,15 @@ impl DriverSession for AcpSession {
                     let mut norm = self.normalizer.lock().await;
                     norm.requested_model = args.trim().to_owned();
                     norm.actual_model = acp_reported_model(&result);
+                    if let Some(effort) = result
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .and_then(|options| acp_config_effort(options))
+                    {
+                        if let Ok(mut guard) = norm.actual_effort.lock() {
+                            *guard = Some(effort);
+                        }
+                    }
                 }
                 "acp:stop" | "/stop" => {
                     self.cancel_active_turn(Some(client_request_id), None, ThreadScope::Lead)

@@ -22,6 +22,19 @@ export const demoRewindSupport = (harness: string): RewindSupport => ({
   together: false,
 });
 
+function sideChange(
+  file: Pick<WorkingTreeFile, "oldPath" | "additions" | "deletions" | "binary">,
+  status: WorkingTreeFile["status"],
+): NonNullable<WorkingTreeFile["stagedChange"]> {
+  return {
+    status,
+    oldPath: file.oldPath,
+    additions: file.additions,
+    deletions: file.deletions,
+    binary: file.binary,
+  };
+}
+
 export function createDemoReview(world: ReturnType<typeof createDemoWorld>, history: ReturnType<typeof createDemoHistory>, events: Pick<ClientEventEmitter, "emit">, busy: (seatId: SeatId) => boolean) {
   const rewound = new Map<string, string>();
   const gitStateByRepo = new Map<string, { branch: string; branches: string[]; files: WorkingTreeFile[] }>();
@@ -36,16 +49,21 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       state = {
         branch: "main",
         branches: ["main", "feat/review-polish"],
-        files: patches.map(({ file }, index) => ({
-          path: file.path,
-          oldPath: file.oldPath,
-          status: file.kind === "added" ? "untracked" : file.kind,
-          additions: file.additions,
-          deletions: file.deletions,
-          binary: file.binary,
-          staged: index === 0,
-          unstaged: index !== 0,
-        })),
+        files: patches.map(({ file }, index) => {
+          const status = file.kind === "added" ? "untracked" : file.kind;
+          return {
+            path: file.path,
+            oldPath: file.oldPath,
+            status,
+            additions: file.additions,
+            deletions: file.deletions,
+            binary: file.binary,
+            staged: index === 0,
+            unstaged: index !== 0,
+            stagedChange: index === 0 ? sideChange(file, status) : null,
+            unstagedChange: index !== 0 ? sideChange(file, status) : null,
+          };
+        }),
       };
       gitStateByRepo.set(projectId, state);
     }
@@ -85,7 +103,11 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       git: true,
       branch: state.branch,
       truncated: false,
-      files: state.files.map((file) => ({ ...file })),
+      files: state.files.map((file) => ({
+        ...file,
+        ...(file.stagedChange ? { stagedChange: { ...file.stagedChange } } : {}),
+        ...(file.unstagedChange ? { unstagedChange: { ...file.unstagedChange } } : {}),
+      })),
     };
   };
   const fileDiff = (path: string): FileDiff => {
@@ -130,7 +152,12 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
     },
     getWorkingTreeChanges: workingTree,
     getWorkingTreeFileDiff(query: WorkingTreeFileQuery): FileDiff {
-      if (!workingTree(query).files.some((file) => file.path === query.path)) {
+      const target = workingTree(query).files.find((file) => file.path === query.path);
+      if (
+        !target ||
+        (query.scope === "staged" && !target.staged) ||
+        (query.scope === "unstaged" && !target.unstaged)
+      ) {
         throw new DaemonClientError("NOT_FOUND", "No change for that workspace file");
       }
       return fileDiff(query.path);
@@ -148,27 +175,77 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       const { action } = request;
       switch (action.kind) {
         case "stage_files":
-          for (const file of state.files) if (action.paths.includes(file.path)) { file.staged = true; file.unstaged = false; if (file.status === "untracked") file.status = "added"; }
+          for (const file of state.files) {
+            if (!action.paths.includes(file.path)) continue;
+            const nextStatus = file.status === "untracked" ? "added" : file.status;
+            file.status = nextStatus;
+            file.staged = true;
+            file.unstaged = false;
+            file.stagedChange = sideChange(file, nextStatus);
+            file.unstagedChange = null;
+          }
           return { ok: true, message: "Staged files", commitSha: null, branch: state.branch };
         case "unstage_files":
-          for (const file of state.files) if (action.paths.includes(file.path)) { file.staged = false; file.unstaged = true; }
+          for (const file of state.files) {
+            if (!action.paths.includes(file.path)) continue;
+            file.staged = false;
+            file.unstaged = true;
+            file.stagedChange = null;
+            file.unstagedChange = sideChange(file, file.status);
+          }
           return { ok: true, message: "Unstaged files", commitSha: null, branch: state.branch };
         case "stage_all":
-          for (const file of state.files) { file.staged = true; file.unstaged = false; if (file.status === "untracked") file.status = "added"; }
+          for (const file of state.files) {
+            const nextStatus = file.status === "untracked" ? "added" : file.status;
+            file.status = nextStatus;
+            file.staged = true;
+            file.unstaged = false;
+            file.stagedChange = sideChange(file, nextStatus);
+            file.unstagedChange = null;
+          }
           return { ok: true, message: "Staged all changes", commitSha: null, branch: state.branch };
         case "unstage_all":
-          for (const file of state.files) { file.staged = false; file.unstaged = true; }
+          for (const file of state.files) {
+            file.staged = false;
+            file.unstaged = true;
+            file.stagedChange = null;
+            file.unstagedChange = sideChange(file, file.status);
+          }
           return { ok: true, message: "Unstaged all changes", commitSha: null, branch: state.branch };
-        case "discard_files":
-          state.files = state.files.filter((file) => !action.paths.includes(file.path));
+        case "discard_files": {
+          const scope = action.scope ?? "unstaged";
+          if (scope === "unstaged") {
+            state.files = state.files.flatMap((file) => {
+              if (!action.paths.includes(file.path)) return [file];
+              if (file.staged) {
+                return [{ ...file, unstaged: false, unstagedChange: null }];
+              }
+              return [];
+            });
+          } else {
+            state.files = state.files.filter((file) => !action.paths.includes(file.path));
+          }
           return { ok: true, message: "Discarded changes", commitSha: null, branch: state.branch };
+        }
         case "commit": {
           const msg = action.message.trim();
           if (!msg) throw new DaemonClientError("INVALID_INPUT", "Commit message cannot be empty");
           if (!state.files.some((file) => file.staged)) throw new DaemonClientError("INVALID_INPUT", "No staged changes to commit");
-          state.files = state.files.filter((file) => !file.staged);
+          state.files = state.files.flatMap((file) => {
+            if (!file.staged) return [file];
+            if (file.unstaged) return [{ ...file, staged: false, stagedChange: null }];
+            return [];
+          });
           return { ok: true, message: "Committed changes", commitSha: "a1b2c3d", branch: state.branch };
         }
+        case "preview_push": {
+          const branch = state.branch ?? "main";
+          return { ok: true, message: "", commitSha: "a1b2c3d", branch,
+            push: { branch, commit: "a1b2c3d", remote: "origin", destination: branch,
+              repository: "example.test/guild/campus.git", fingerprint: "demo", publish: false } };
+        }
+        case "push":
+          return { ok: true, message: "Demo push", branch: state.branch, commitSha: action.target.commit };
         case "checkout_branch": {
           const name = action.name.trim();
           if (!name) throw new DaemonClientError("INVALID_INPUT", "Invalid branch name");

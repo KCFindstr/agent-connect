@@ -138,12 +138,23 @@ pub struct WorkingTreeQuery {
     pub seat_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingTreeDiffScope {
+    #[default]
+    Combined,
+    Staged,
+    Unstaged,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingTreeFileQuery {
     #[serde(flatten)]
     pub tree: WorkingTreeQuery,
     pub path: String,
+    #[serde(default)]
+    pub scope: WorkingTreeDiffScope,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +166,16 @@ pub enum WorkingTreeStatus {
     Renamed,
     Untracked,
     Conflicted,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingTreeSideChange {
+    pub status: WorkingTreeStatus,
+    pub old_path: Option<String>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -170,6 +191,10 @@ pub struct WorkingTreeFile {
     pub staged: bool,
     #[serde(default)]
     pub unstaged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_change: Option<WorkingTreeSideChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstaged_change: Option<WorkingTreeSideChange>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -187,6 +212,14 @@ pub struct GitBranchInfo {
     pub is_current: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiscardScope {
+    #[default]
+    Unstaged,
+    All,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GitAction {
@@ -200,9 +233,15 @@ pub enum GitAction {
     UnstageAll,
     DiscardFiles {
         paths: Vec<String>,
+        #[serde(default)]
+        scope: GitDiscardScope,
     },
     Commit {
         message: String,
+    },
+    PreviewPush,
+    Push {
+        target: GitPushTarget,
     },
     CheckoutBranch {
         name: String,
@@ -222,7 +261,21 @@ pub struct GitActionRequest {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitPushTarget {
+    pub branch: String,
+    pub commit: String,
+    pub remote: String,
+    pub destination: String,
+    pub repository: String,
+    pub fingerprint: String,
+    pub publish: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitActionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<GitPushTarget>,
     pub ok: bool,
     pub message: String,
     pub commit_sha: Option<String>,

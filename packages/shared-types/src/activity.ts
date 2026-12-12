@@ -5,6 +5,8 @@ export type ActivityKind =
   | "turn_completed"
   | "agent_wake_started"
   | "agent_wake_waiting"
+  | "scheduled_wake_started"
+  | "scheduled_wake_skipped"
   | "approval_requested"
   | "approval_resolved"
   | "subagent_spawned"

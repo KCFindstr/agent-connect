@@ -14,15 +14,16 @@ import {
   type Texture,
 } from "three";
 import type { DerivedAnimationState } from "@acr/shared-types";
-import rigsJson from "../../assets/pack-default/rigs.json";
 import type { UtilityTextureKey } from "../../apps/web/src/campus/AssetPackLoader";
 import type { WorkStyle } from "../../apps/web/src/campus/furnitureGeometry";
+import { LightingRig } from "../../apps/web/src/campus/LightingRig";
+import { createNeutralLightSample, type GuildTheme, type LightingMood } from "../../apps/web/src/campus/types";
 import { DEFAULT_ISO } from "../../apps/web/src/campus/IsoMath";
-import { parseRigManifest } from "../../apps/web/src/campus/manifestParsers";
+import { BUNDLED_RIGS } from "../../apps/web/src/campus/assetPacks";
 import { resolveCampusPalette } from "../../apps/web/src/campus/palette";
 import { RigAnimator, type RigFrameInput, type RigTextureSource } from "../../apps/web/src/campus/RigAnimator";
 import type { IdleGestureId, RigEmote, RigVisitKind } from "../../apps/web/src/campus/RigChoreography";
-import { pxPerUnit } from "../../apps/web/src/campus/world3d";
+import { configureCharacterArtTexture, pxPerUnit } from "../../apps/web/src/campus/world3d";
 
 /** One clip, as listed in clips.mjs. */
 export interface FilmClip {
@@ -35,6 +36,9 @@ export interface FilmClip {
   back?: boolean;
   facing?: 1 | -1;
   moving?: boolean;
+  speedRamp?: boolean;
+  theme?: GuildTheme;
+  light?: LightingMood;
   /** Turn around every 16 frames. */
   turn?: boolean;
   station?: { seatedPose: boolean; workStyle: WorkStyle } | null;
@@ -61,7 +65,7 @@ const TICK = 1 / 60;
 const CELL_W = 360;
 const CELL_H = 420;
 const ZOOM = 2.15;
-const manifest = parseRigManifest(rigsJson);
+const manifest = BUNDLED_RIGS;
 const ppu = pxPerUnit(DEFAULT_ISO);
 const palette = resolveCampusPalette();
 const ids = (location.hash.slice(1) || "gemini,claude,gpt").split(",");
@@ -112,7 +116,7 @@ async function loadArt(): Promise<void> {
   const textureLoader = new TextureLoader();
   for (const [file, url] of Object.entries(ART)) {
     const texture = await textureLoader.loadAsync(url);
-    texture.colorSpace = SRGBColorSpace;
+    configureCharacterArtTexture(texture);
     texture.minFilter = LinearMipmapLinearFilter;
     texture.magFilter = LinearFilter;
     texture.generateMipmaps = true;
@@ -154,6 +158,17 @@ async function start(): Promise<boolean> {
       if (clip.gesture) rig.playGestureForCalibration(null);
       return rig;
     });
+    if (clip.theme && clip.light) {
+      // Use the app's real near-lamp shader inputs against a dark background to catch pale fringes.
+      scene.background = new Color(0x242537);
+      const lighting = new LightingRig(utilityTexture("glow"), clip.theme);
+      lighting.setMood(clip.light, true);
+      lighting.update(0, true);
+      lighting.setGlowPoints([{ position: { x: 2, y: 1.2, z: 0 }, radius: 1.2, hue: "primary" }]);
+      const sample = lighting.sampleCharacterLight({ x: 1.6, y: 0, z: 0.2 }, createNeutralLightSample());
+      for (const rig of rigs) rig.applyLighting(sample);
+      lighting.destroy();
+    }
     const input: RigFrameInput = {
       dt: TICK,
       moving: !!clip.moving,
@@ -175,8 +190,21 @@ async function start(): Promise<boolean> {
     }
     const step = clip.step ?? 4;
     const frames: string[] = [];
+    // A moving ruler makes foot sliding visible while the camera follows the rigs.
+    const strip = document.createElement("canvas");
+    strip.width = renderer.domElement.width;
+    strip.height = renderer.domElement.height;
+    const ctx = clip.speedRamp ? strip.getContext("2d") : null;
+    let distance = 0;
     for (let f = 0; f < clip.frames; f += 1) {
       for (let s = 0; s < step; s += 1) {
+        if (clip.speedRamp) {
+          const time = (f * step + s) * TICK;
+          input.screenSpeed = Math.min(1, time / 1.6, Math.max(0, (2.6 - time) / 0.45)) * 145;
+          input.screenVx = input.screenSpeed * facing;
+          input.moving = input.screenSpeed > 0;
+          distance += input.screenVx * TICK;
+        }
         for (const rig of rigs) {
           if (clip.drag && s === 0 && f % 14 === 0) rig.nudgeDrag(f % 28 === 0 ? 700 : -700);
           if (clip.turn && s === 0 && f % 16 === 8) rig.setFacing(f % 32 === 8 ? -1 : 1);
@@ -186,7 +214,15 @@ async function start(): Promise<boolean> {
       }
       scene.updateMatrixWorld(true);
       renderer.render(scene, camera);
-      frames.push(renderer.domElement.toDataURL("image/webp", 0.92));
+      if (ctx) {
+        ctx.drawImage(renderer.domElement, 0, 0);
+        ctx.fillStyle = "#967b64";
+        const spacing = 20 * ZOOM;
+        for (let x = -(distance * ZOOM % spacing); x < strip.width; x += spacing) {
+          ctx.fillRect(x, strip.height * 0.94, 2, 9);
+        }
+      }
+      frames.push((ctx ? strip : renderer.domElement).toDataURL("image/webp", 0.92));
     }
     for (const rig of rigs) rig.destroy();
     return frames;

@@ -1,13 +1,15 @@
 /** First-run setup: CLIs, project, agents, personas, safety and a test prompt, one step at a time. Reopens from Settings. */
-import { ArrowLeft, ArrowRight, Check, DoorOpen, Hammer } from "lucide-react";
+import type { ProjectId } from "@acr/shared-types";
+import { AlertTriangle, ArrowLeft, ArrowRight, Check, DoorOpen, Hammer } from "lucide-react";
 import type { ReactElement } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import type { SetupStep } from "../../stores/setupWizardStore";
 import { SETUP_STEPS, useSetupWizard } from "../../stores/setupWizardStore";
-import { GuildButton, GuildModal, cx } from "../../ui";
+import { GuildButton, GuildModal, cx, toneClass } from "../../ui";
+import { beginProjectCarpetPlacement } from "../build-mode";
 import { ProjectStep } from "./ProjectStep";
 import { StepNote } from "./StepFrame";
 import { AgentsStep, PersonasStep, SafetyStep } from "./agentSteps";
@@ -57,8 +59,15 @@ function StepRail({ step, onStep }: { step: SetupStep; onStep: (step: SetupStep)
   );
 }
 
+type PendingLeave =
+  | { kind: "step"; step: SetupStep }
+  | { kind: "close" }
+  | { kind: "project"; projectId: ProjectId }
+  | { kind: "newProject" };
+
 export function SetupWizardModal(): ReactElement {
   const { t } = useI18n();
+  const unsavedTitleId = useId();
   const open = useSetupWizard((state) => state.open);
   const step = useSetupWizard((state) => state.step);
   const projectId = useSetupWizard((state) => state.projectId);
@@ -66,13 +75,16 @@ export function SetupWizardModal(): ReactElement {
   const close = useSetupWizard((state) => state.close);
   const finish = useSetupWizard((state) => state.finish);
   const chooseProject = useSetupWizard((state) => state.chooseProject);
+  const leaveForProject = useSetupWizard((state) => state.leaveForProject);
   const snapshot = useGuildStore((state) => state.snapshot);
   const canBuild = useGuildStore((state) => state.capabilities.buildEdit);
   const [dirty, setDirty] = useState(false);
+  const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
   const top = useRef<HTMLDivElement>(null);
   const pods = activePods(snapshot);
   const pod = pods.find(({ id }) => id === projectId) ?? null;
   const onDirty = useCallback((value: boolean) => setDirty(value), []);
+  const guardDirty = step === "project" && dirty;
 
   // The chosen project can disappear while setup is open (put in storage, another session).
   useEffect(() => {
@@ -83,6 +95,67 @@ export function SetupWizardModal(): ReactElement {
   useEffect(() => {
     top.current?.scrollIntoView({ block: "start" });
   }, [step]);
+
+  useEffect(() => {
+    if (!guardDirty || !open) setPendingLeave(null);
+  }, [guardDirty, open]);
+
+  const requestStep = (target: SetupStep): void => {
+    if (target === step) return;
+    if (guardDirty) {
+      setPendingLeave({ kind: "step", step: target });
+      return;
+    }
+    goTo(target);
+  };
+
+  const requestClose = (): void => {
+    if (guardDirty) {
+      setPendingLeave({ kind: "close" });
+      return;
+    }
+    close();
+  };
+
+  const requestProject = (targetId: ProjectId): void => {
+    if (targetId === projectId) return;
+    if (guardDirty) {
+      setPendingLeave({ kind: "project", projectId: targetId });
+      return;
+    }
+    chooseProject(targetId);
+  };
+
+  const requestNewProject = (): void => {
+    if (guardDirty) {
+      setPendingLeave({ kind: "newProject" });
+      return;
+    }
+    leaveForProject();
+    beginProjectCarpetPlacement();
+  };
+
+  const confirmDiscard = (): void => {
+    const action = pendingLeave;
+    setPendingLeave(null);
+    setDirty(false);
+    if (!action) return;
+    switch (action.kind) {
+      case "step":
+        goTo(action.step);
+        return;
+      case "close":
+        close();
+        return;
+      case "project":
+        chooseProject(action.projectId);
+        return;
+      case "newProject":
+        leaveForProject();
+        beginProjectCarpetPlacement();
+        return;
+    }
+  };
 
   const back = neighbourStep(step, -1);
   const next = neighbourStep(step, 1);
@@ -95,7 +168,7 @@ export function SetupWizardModal(): ReactElement {
       case "clis":
         return <ClisStep />;
       case "project":
-        return <ProjectStep onDirty={onDirty} />;
+        return <ProjectStep onDirty={onDirty} onChooseProject={requestProject} onNewProject={requestNewProject} />;
       case "agents":
         return pod ? <AgentsStep pod={pod} /> : needsPod;
       case "personas":
@@ -112,60 +185,78 @@ export function SetupWizardModal(): ReactElement {
   return (
     <GuildModal
       open={open}
-      onClose={close}
+      onClose={requestClose}
       size="xl"
       fixedHeight
       closeOnBackdrop={false}
       tone="gold"
       title={t("setup.title")}
       footer={
-        <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
-          {back ? (
-            <GuildButton size="sm" variant="ghost" leadingIcon={<ArrowLeft />} onClick={() => goTo(back)}>
-              {t("common.back")}
-            </GuildButton>
-          ) : (
-            <GuildButton size="sm" variant="ghost" onClick={() => void finish()}>
-              {t("setup.skip")}
-            </GuildButton>
-          )}
-          <span className="ms-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-            {dirty ? <span className="text-[12.5px] font-bold text-ink-soft">{t("setup.project.unsaved")}</span> : null}
-            {next ? (
-              <>
-                <GuildButton size="sm" variant="ghost" onClick={close}>
-                  {t("setup.later")}
+        <div className="flex w-full min-w-0 flex-col gap-1.5">
+          {pendingLeave ? (
+            <div role="alertdialog" aria-labelledby={unsavedTitleId} className={cx("flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-rose/80 bg-rose/10 px-2.5 py-1.5", toneClass("rose"))}>
+              <AlertTriangle size={14} strokeWidth={2.4} aria-hidden="true" className="flex-none text-rose-deep" />
+              <p id={unsavedTitleId} className="min-w-0 flex-1 basis-48 text-[12px] font-bold leading-snug text-rose-deep">
+                {t("setup.project.unsavedConfirm")}
+              </p>
+              <div className="flex flex-none items-center gap-1.5">
+                <GuildButton size="xs" variant="ghost" onClick={() => setPendingLeave(null)}>
+                  {t("setup.project.keepEditing")}
                 </GuildButton>
-                <GuildButton size="sm" variant="gold" trailingIcon={<ArrowRight />} disabled={dirty} onClick={() => goTo(next)}>
-                  {t("setup.next")}
+                <GuildButton size="xs" variant="rose" onClick={confirmDiscard}>
+                  {t("setup.project.discardChanges")}
                 </GuildButton>
-              </>
+              </div>
+            </div>
+          ) : null}
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
+            {back ? (
+              <GuildButton size="sm" variant="ghost" leadingIcon={<ArrowLeft />} onClick={() => requestStep(back)}>
+                {t("common.back")}
+              </GuildButton>
             ) : (
-              <>
-                {canBuild ? (
-                  <GuildButton
-                    size="sm"
-                    variant="wood"
-                    leadingIcon={<Hammer />}
-                    onClick={() => {
-                      void finish();
-                      useUiStore.getState().setBuildMode(true);
-                    }}
-                  >
-                    {t("setup.finish.build")}
-                  </GuildButton>
-                ) : null}
-                <GuildButton size="sm" variant="gold" leadingIcon={<DoorOpen />} onClick={() => void finish()}>
-                  {t("setup.finish.enter")}
-                </GuildButton>
-              </>
+              <GuildButton size="sm" variant="ghost" onClick={() => void finish()}>
+                {t("setup.skip")}
+              </GuildButton>
             )}
-          </span>
+            <span className="ms-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+              {guardDirty && !pendingLeave ? <span className="text-[12.5px] font-bold text-ink-soft">{t("setup.project.unsaved")}</span> : null}
+              {next ? (
+                <>
+                  <GuildButton size="sm" variant="ghost" onClick={close}>
+                    {t("setup.later")}
+                  </GuildButton>
+                  <GuildButton size="sm" variant="gold" trailingIcon={<ArrowRight />} onClick={() => requestStep(next)}>
+                    {t("setup.next")}
+                  </GuildButton>
+                </>
+              ) : (
+                <>
+                  {canBuild ? (
+                    <GuildButton
+                      size="sm"
+                      variant="wood"
+                      leadingIcon={<Hammer />}
+                      onClick={() => {
+                        void finish();
+                        useUiStore.getState().setBuildMode(true);
+                      }}
+                    >
+                      {t("setup.finish.build")}
+                    </GuildButton>
+                  ) : null}
+                  <GuildButton size="sm" variant="gold" leadingIcon={<DoorOpen />} onClick={() => void finish()}>
+                    {t("setup.finish.enter")}
+                  </GuildButton>
+                </>
+              )}
+            </span>
+          </div>
         </div>
       }
     >
       <div ref={top} className="grid min-w-0 scroll-mt-4 gap-5 md:grid-cols-[12.5rem_minmax(0,1fr)]">
-        <StepRail step={step} onStep={(target) => (dirty ? undefined : goTo(target))} />
+        <StepRail step={step} onStep={requestStep} />
         {body()}
       </div>
     </GuildModal>

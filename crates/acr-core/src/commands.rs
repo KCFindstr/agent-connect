@@ -69,6 +69,7 @@ pub enum CommandArgSchema {
     rename_all_fields = "camelCase"
 )]
 pub enum CommandArgs {
+    Context { blocks: Vec<AttributedContextBlock> },
     Raw { text: String },
     Structured { values: Map<String, Value> },
 }

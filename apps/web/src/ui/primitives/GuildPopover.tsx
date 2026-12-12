@@ -21,7 +21,13 @@ export interface PopoverPlacement {
 }
 
 /** Next to the trigger on the preferred side, on the other one when it does not fit, always inside the window. */
-export function placePopover(anchor: { top: number; bottom: number; left: number; right: number }, box: Box, view: Box, prefer: "above" | "below"): PopoverPlacement {
+export function placePopover(
+  anchor: { top: number; bottom: number; left: number; right: number },
+  box: Box,
+  view: Box,
+  prefer: "above" | "below",
+  align: "start" | "end" = "start",
+): PopoverPlacement {
   const above = anchor.top - GAP_PX - MARGIN_PX;
   const below = view.height - anchor.bottom - GAP_PX - MARGIN_PX;
   const first = prefer === "above" ? above : below;
@@ -29,9 +35,10 @@ export function placePopover(anchor: { top: number; bottom: number; left: number
   const up = (prefer === "above") === (box.height <= first || first >= second);
   const room = Math.max(0, up ? above : below);
   const height = Math.min(box.height, room);
+  const rawLeft = align === "end" ? anchor.right - box.width : anchor.left;
   return {
     top: up ? anchor.top - GAP_PX - height : anchor.bottom + GAP_PX,
-    left: Math.max(MARGIN_PX, Math.min(anchor.left, view.width - box.width - MARGIN_PX)),
+    left: Math.max(MARGIN_PX, Math.min(rawLeft, view.width - box.width - MARGIN_PX)),
     maxHeight: room,
   };
 }
@@ -44,12 +51,13 @@ export interface GuildPopoverProps {
   initialFocusRef?: RefObject<HTMLElement | null>;
   label: string;
   prefer?: "above" | "below";
+  align?: "start" | "end";
   className?: string;
   children: ReactNode;
 }
 
 /** Small parchment panel next to its trigger. Closes on Escape, on a press outside, and when focus leaves it. */
-export function GuildPopover({ open, onClose, anchorRef, initialFocusRef, label, prefer = "below", className, children }: GuildPopoverProps): ReactElement | null {
+export function GuildPopover({ open, onClose, anchorRef, initialFocusRef, label, prefer = "below", align = "start", className, children }: GuildPopoverProps): ReactElement | null {
   const panelRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const closeRef = useLatestRef(onClose);
@@ -67,7 +75,7 @@ export function GuildPopover({ open, onClose, anchorRef, initialFocusRef, label,
       const body = bodyRef.current;
       if (!anchor || !panel || !body) return;
       const view = { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight };
-      setPlace(placePopover(anchor.getBoundingClientRect(), { width: panel.offsetWidth, height: panel.offsetHeight - body.clientHeight + body.scrollHeight }, view, prefer));
+      setPlace(placePopover(anchor.getBoundingClientRect(), { width: panel.offsetWidth, height: panel.offsetHeight - body.clientHeight + body.scrollHeight }, view, prefer, align));
     };
     position();
     const observer = new ResizeObserver(position);
@@ -79,7 +87,7 @@ export function GuildPopover({ open, onClose, anchorRef, initialFocusRef, label,
       window.removeEventListener("resize", position);
       window.removeEventListener("scroll", position, true);
     };
-  }, [open, anchorRef, prefer]);
+  }, [open, anchorRef, prefer, align]);
 
   useEffect(() => {
     if (!open) return undefined;

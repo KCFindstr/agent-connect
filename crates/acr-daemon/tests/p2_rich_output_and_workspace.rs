@@ -67,6 +67,7 @@ async fn seed_project_and_seat(
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
+            auto_wake: None,
             trusted: false,
             default_approval_mode: None,
             agent_wakes: true,
@@ -106,6 +107,7 @@ async fn seed_project_and_seat(
             trust_profile: TrustProfile::Untrusted,
             user_paused: false,
             user_asleep: false,
+            auto_wake: None,
         })
         .await
         .unwrap();

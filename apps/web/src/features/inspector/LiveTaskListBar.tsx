@@ -17,6 +17,11 @@ const STATUS_META: Readonly<Record<TaskListItemStatus, { icon: LucideIcon; label
   pending: { icon: Circle, label: "chat.taskList.pending", iconClass: "text-ink-muted/70", textClass: "text-ink-soft" },
 };
 
+const KNOWN_SOURCE_LABELS: Readonly<Record<string, TranslationKey>> = {
+  "agent plan": "chat.taskList.source.agentPlan",
+  "codex plan": "chat.taskList.source.codexPlan",
+};
+
 export interface LiveTaskListBarProps {
   taskList: LiveTaskList;
   className?: string;
@@ -28,6 +33,9 @@ export function LiveTaskListBar({ taskList, className }: LiveTaskListBarProps): 
   const listId = useId();
   const { items, sourceLabel } = taskList;
   if (items.length === 0) return null;
+
+  const knownSourceKey = sourceLabel ? KNOWN_SOURCE_LABELS[sourceLabel.trim().toLowerCase()] : undefined;
+  const localizedSource = knownSourceKey ? t(knownSourceKey) : sourceLabel;
 
   const total = items.length;
   const completed = items.filter((item) => item.status === "completed").length;
@@ -65,9 +73,9 @@ export function LiveTaskListBar({ taskList, className }: LiveTaskListBarProps): 
         <span className={cx("min-w-0 flex-1 truncate", current ? "font-bold text-ink" : "text-ink-soft")}>
           {current ? current.content : t("chat.taskList.title")}
         </span>
-        {sourceLabel ? (
-          <GuildBadge size="sm" tone="lavender" title={t("chat.taskList.source", { source: sourceLabel })} className="min-w-0 max-w-[8rem] shrink">
-            <span className="min-w-0 truncate">{sourceLabel}</span>
+        {localizedSource ? (
+          <GuildBadge size="sm" tone="lavender" title={t("chat.taskList.source", { source: localizedSource })} className="min-w-0 max-w-[8rem] shrink">
+            <span className="min-w-0 truncate">{localizedSource}</span>
           </GuildBadge>
         ) : null}
         {expanded ? (

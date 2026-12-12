@@ -56,6 +56,8 @@ CREATE TABLE projects (
     default_autonomy_mode TEXT,
     wake_debounce_seconds INTEGER,
     max_concurrent_turns INTEGER,
+    auto_wake_json TEXT
+        CHECK (auto_wake_json IS NULL OR (json_valid(auto_wake_json) AND json_type(auto_wake_json) = 'object')),
     coordinator_seat_id TEXT,
     policy_revision INTEGER NOT NULL DEFAULT 1
         CHECK (policy_revision >= 1 AND policy_revision <= 9007199254740991),
@@ -137,7 +139,9 @@ CREATE TABLE seat_instances (
     trust_profile TEXT NOT NULL DEFAULT 'untrusted'
         CHECK (length(trim(trust_profile)) > 0),
     user_paused INTEGER NOT NULL DEFAULT 0 CHECK (user_paused IN (0, 1)),
-    user_asleep INTEGER NOT NULL DEFAULT 0 CHECK (user_asleep IN (0, 1))
+    user_asleep INTEGER NOT NULL DEFAULT 0 CHECK (user_asleep IN (0, 1)),
+    auto_wake_json TEXT
+        CHECK (auto_wake_json IS NULL OR (json_valid(auto_wake_json) AND json_type(auto_wake_json) = 'object'))
 );
 
 CREATE TABLE seat_creation_requests (
@@ -239,6 +243,16 @@ CREATE TABLE claude_rewind_resume (
     source_session TEXT NOT NULL,
     resume_at TEXT,
     fork_id TEXT NOT NULL
+);
+
+CREATE TABLE seat_fork_origins (
+    resume_at TEXT,
+    seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    source_session TEXT NOT NULL,
+    canonical_cwd TEXT NOT NULL,
+    trust_profile TEXT NOT NULL,
+    fork_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 -- =============================================================================
@@ -535,7 +549,11 @@ CREATE TABLE agent_inbox (
 CREATE TABLE agent_delivery_seats (
     seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     last_wake_ms INTEGER,
-    last_steer_ms INTEGER
+    last_steer_ms INTEGER,
+    next_scheduled_wake_ms INTEGER,
+    last_scheduled_wake_ms INTEGER,
+    last_turn_tree_token TEXT,
+    last_skip_reason TEXT
 );
 
 CREATE TABLE project_wake_buckets (
@@ -607,6 +625,7 @@ CREATE TABLE whiteboard_tasks (
     claimed_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     assignee_seen_version INTEGER NOT NULL DEFAULT 0
         CHECK (assignee_seen_version >= 0 AND assignee_seen_version <= 9007199254740991),
+    last_root_causal_id TEXT REFERENCES causal_roots(root_id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     updated_at TEXT NOT NULL,
@@ -1228,13 +1247,3 @@ BEGIN
     UPDATE usage_samples SET project_id = (SELECT project_id FROM seat_instances WHERE seat_id = NEW.seat_id)
     WHERE id = NEW.id;
 END;
-
--- One-shot native fork instruction, consumed on the forked seat's first launch.
-CREATE TABLE pending_seat_forks (
-    seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    source_session TEXT NOT NULL,
-    canonical_cwd TEXT NOT NULL,
-    trust_profile TEXT NOT NULL,
-    fork_id TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);

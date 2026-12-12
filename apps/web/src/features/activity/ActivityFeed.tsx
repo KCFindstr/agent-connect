@@ -8,6 +8,7 @@ import {
   ArrowUp,
   CheckCircle2,
   ClipboardList,
+  Clock,
   Crosshair,
   Gift,
   GitBranch,
@@ -91,6 +92,10 @@ function renderKindIcon(kind: ActivityWireKind): ReactElement {
       return <MessagesSquare {...props} />;
     case "agent_wake_waiting":
       return <Hourglass {...props} />;
+    case "scheduled_wake_started":
+      return <Clock {...props} />;
+    case "scheduled_wake_skipped":
+      return <Hourglass {...props} />;
     case "seat_notice":
     case "approval_requested":
       return <ShieldAlert {...props} />;
@@ -132,6 +137,34 @@ const WAKE_WAIT_DETAILS: Readonly<Record<string, TranslationKey>> = {
   project_orphaned: "activity.wakeDetail.project_orphaned",
 };
 
+const SCHEDULED_WAKE_SKIP_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  quiet: "activity.scheduledSkipDetail.quiet",
+  outside_active_hours: "activity.scheduledSkipDetail.outside_active_hours",
+  busy: "activity.scheduledSkipDetail.busy",
+  rate: "activity.scheduledSkipDetail.rate",
+  cli_not_ready: "activity.scheduledSkipDetail.cli_not_ready",
+  cli_limit: "activity.scheduledSkipDetail.cli_limit",
+  cli_unavailable: "activity.scheduledSkipDetail.cli_unavailable",
+  auth: "activity.scheduledSkipDetail.auth",
+  quota: "activity.scheduledSkipDetail.quota",
+  asleep: "activity.scheduledSkipDetail.asleep",
+  stopped: "activity.scheduledSkipDetail.stopped",
+  wakes_off: "activity.scheduledSkipDetail.wakes_off",
+  project_untrusted: "activity.scheduledSkipDetail.project_untrusted",
+  silent: "activity.scheduledSkipDetail.silent",
+  work_focused_excluded: "activity.scheduledSkipDetail.work_focused_excluded",
+  retired: "activity.scheduledSkipDetail.retired",
+  project_orphaned: "activity.scheduledSkipDetail.project_orphaned",
+};
+
+const WAKE_PROMPT_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  look_around: "autoWake.prompt.builtin.look_around",
+  board_triage: "autoWake.prompt.builtin.board_triage",
+  status_note: "autoWake.prompt.builtin.status_note",
+  social: "autoWake.prompt.builtin.social",
+  custom: "autoWake.prompt.custom",
+};
+
 const TURN_OUTCOME_DETAILS: Readonly<Record<string, TranslationKey>> = {
   completed: "activity.turnOutcome.completed",
   interrupted: "activity.turnOutcome.interrupted",
@@ -152,6 +185,14 @@ function formatActivityDetail(
       return t("activity.wakeDetail.project_untrusted_resolved");
     }
     const key = WAKE_WAIT_DETAILS[raw];
+    if (key) return t(key);
+  }
+  if (entry.kind === "scheduled_wake_skipped") {
+    const key = SCHEDULED_WAKE_SKIP_DETAILS[raw];
+    if (key) return t(key);
+  }
+  if (entry.kind === "scheduled_wake_started") {
+    const key = WAKE_PROMPT_DETAILS[raw];
     if (key) return t(key);
   }
   if (entry.kind === "turn_completed") {

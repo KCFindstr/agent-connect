@@ -927,6 +927,13 @@ impl SqliteStore {
             (Principal::SeatMcp { seat_id, .. }, Some(assignee)) if seat_id == assignee => 1,
             _ => 0,
         };
+        let actor_root = task_actor_root_causal_id(
+            &mut tx,
+            principal,
+            project_id,
+            self.daemon_epoch,
+        )
+        .await?;
         let now = Utc::now();
         let task = WhiteboardTask {
             task_id: Uuid::new_v4().to_string(),
@@ -941,8 +948,8 @@ impl SqliteStore {
             updated_at: now,
         };
         sqlx::query(
-            "INSERT INTO whiteboard_tasks (task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, created_at_ms, updated_at, updated_at_ms)
-             VALUES (?, ?, ?, ?, 'todo', 1, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO whiteboard_tasks (task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, last_root_causal_id, created_at, created_at_ms, updated_at, updated_at_ms)
+             VALUES (?, ?, ?, ?, 'todo', 1, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.project_id)
@@ -950,6 +957,7 @@ impl SqliteStore {
         .bind(&task.description_md)
         .bind(&task.claimed_by_seat_id)
         .bind(task.assignee_seen_version)
+        .bind(&actor_root)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(now.to_rfc3339())
@@ -1115,6 +1123,13 @@ impl SqliteStore {
             _ => existing_seen,
         };
 
+        let actor_root = task_actor_root_causal_id(
+            &mut tx,
+            principal,
+            &task_project_id,
+            self.daemon_epoch,
+        )
+        .await?;
         let now = Utc::now();
         let res = sqlx::query(
             "UPDATE whiteboard_tasks
@@ -1122,6 +1137,7 @@ impl SqliteStore {
                  version = version + 1,
                  claimed_by_seat_id = COALESCE(?, claimed_by_seat_id),
                  assignee_seen_version = ?,
+                 last_root_causal_id = ?,
                  updated_at = ?,
                  updated_at_ms = ?
              WHERE task_id = ? AND project_id = ? AND version = ?",
@@ -1129,6 +1145,7 @@ impl SqliteStore {
         .bind(enum_str(&effective_status)?)
         .bind(claim_seat_id)
         .bind(next_seen_version)
+        .bind(&actor_root)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(task_id)
@@ -1246,6 +1263,13 @@ impl SqliteStore {
         } else {
             existing.assignee_seen_version
         };
+        let actor_root = task_actor_root_causal_id(
+            &mut tx,
+            principal,
+            &existing.project_id,
+            self.daemon_epoch,
+        )
+        .await?;
         let now = Utc::now();
 
         let res = sqlx::query(
@@ -1255,6 +1279,7 @@ impl SqliteStore {
                  status = ?,
                  claimed_by_seat_id = ?,
                  assignee_seen_version = ?,
+                 last_root_causal_id = ?,
                  version = version + 1,
                  updated_at = ?,
                  updated_at_ms = ?
@@ -1265,6 +1290,7 @@ impl SqliteStore {
         .bind(enum_str(&status)?)
         .bind(&next_assignee)
         .bind(next_seen_version)
+        .bind(&actor_root)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(&request.task_id)
@@ -1405,6 +1431,13 @@ impl SqliteStore {
         } else {
             existing.assignee_seen_version
         };
+        let actor_root = seat_active_root_causal_id(
+            &mut tx,
+            caller_seat_id,
+            &existing.project_id,
+            self.daemon_epoch,
+        )
+        .await?;
         let now = Utc::now();
 
         let res = sqlx::query(
@@ -1414,6 +1447,7 @@ impl SqliteStore {
                  status = ?,
                  claimed_by_seat_id = ?,
                  assignee_seen_version = ?,
+                 last_root_causal_id = ?,
                  version = version + 1,
                  updated_at = ?,
                  updated_at_ms = ?
@@ -1424,6 +1458,7 @@ impl SqliteStore {
         .bind(enum_str(&status)?)
         .bind(&next_assignee)
         .bind(next_seen_version)
+        .bind(&actor_root)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(&request.task_id)
@@ -1805,6 +1840,46 @@ fn validate_task_description(raw: &str) -> CoreResult<String> {
         ));
     }
     Ok(stripped)
+}
+
+async fn task_actor_root_causal_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    principal: &Principal,
+    project_id: &ProjectId,
+    daemon_epoch: crate::ids::DaemonEpoch,
+) -> CoreResult<Option<String>> {
+    let Principal::SeatMcp {
+        seat_id,
+        connection_id,
+    } = principal
+    else {
+        return Ok(None);
+    };
+    Ok(
+        super::inbox::sender_lineage(tx, seat_id, project_id, connection_id, daemon_epoch)
+            .await?
+            .map(|(root_id, _)| root_id),
+    )
+}
+
+async fn seat_active_root_causal_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    seat_id: &SeatId,
+    project_id: &ProjectId,
+    daemon_epoch: crate::ids::DaemonEpoch,
+) -> CoreResult<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT root_causal_id FROM operations
+         WHERE seat_id = ? AND project_id = ? AND daemon_epoch = ?
+           AND state IN ('dispatching', 'accepted', 'cancelling')
+         ORDER BY created_at_ms DESC LIMIT 1",
+    )
+    .bind(seat_id)
+    .bind(project_id)
+    .bind(daemon_epoch)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))
 }
 
 async fn validate_task_assignee_tx(

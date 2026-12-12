@@ -1759,7 +1759,6 @@ pub fn normalize_claude_frame(
                                     interaction_tier: SubagentInteractionTier::SteerViaLead,
                                     supported_actions: vec![
                                         SubagentAction::ApproveOrAnswer,
-                                        SubagentAction::Cancel,
                                         SubagentAction::SteerViaLead,
                                     ],
                                     depth: spawn_depth.unwrap_or(1).min(u8::MAX as u32) as u8,
@@ -2263,51 +2262,52 @@ pub fn normalize_claude_frame(
                 let mut text_buf = String::new();
                 let mut text_truncated = false;
                 let mut text_segments_emitted = 0usize;
-                let flush_text = |text_buf: &mut String,
-                                  text_truncated: &mut bool,
-                                  text_segments_emitted: &mut usize,
-                                  state: &mut ClaudeNormalizerState,
-                                  out: &mut Vec<(bool, FencedDriverEvent)>| {
-                    if text_buf.is_empty() {
-                        return;
-                    }
-                    if child_id.is_none() {
-                        state.lead_assistant_text_seen = true;
-                    }
-                    let text = std::mem::take(text_buf);
-                    let truncated = std::mem::take(text_truncated);
-                    let item_id = base_id
-                        .as_ref()
-                        .map(|id| {
-                            if *text_segments_emitted == 0 {
-                                id.clone()
-                            } else {
-                                format!("{id}:part-{}", *text_segments_emitted)
-                            }
-                        })
-                        .or_else(|| {
-                            Some(format!(
-                                "claude-assistant-{}",
-                                now.timestamp_nanos_opt().unwrap_or_default()
-                            ))
-                        });
-                    *text_segments_emitted += 1;
-                    out.push((
-                        true,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: thread_scope.clone(),
-                            origin,
-                            emitted_at: now,
-                            event: DriverEvent::AssistantSnapshot {
-                                turn_id: turn_id.clone(),
-                                item_id,
-                                text,
-                                truncated,
+                let flush_text =
+                    |text_buf: &mut String,
+                     text_truncated: &mut bool,
+                     text_segments_emitted: &mut usize,
+                     state: &mut ClaudeNormalizerState,
+                     out: &mut Vec<(bool, FencedDriverEvent)>| {
+                        if text_buf.is_empty() {
+                            return;
+                        }
+                        if child_id.is_none() {
+                            state.lead_assistant_text_seen = true;
+                        }
+                        let text = std::mem::take(text_buf);
+                        let truncated = std::mem::take(text_truncated);
+                        let item_id = base_id
+                            .as_ref()
+                            .map(|id| {
+                                if *text_segments_emitted == 0 {
+                                    id.clone()
+                                } else {
+                                    format!("{id}:part-{}", *text_segments_emitted)
+                                }
+                            })
+                            .or_else(|| {
+                                Some(format!(
+                                    "claude-assistant-{}",
+                                    now.timestamp_nanos_opt().unwrap_or_default()
+                                ))
+                            });
+                        *text_segments_emitted += 1;
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: thread_scope.clone(),
+                                origin,
+                                emitted_at: now,
+                                event: DriverEvent::AssistantSnapshot {
+                                    turn_id: turn_id.clone(),
+                                    item_id,
+                                    text,
+                                    truncated,
+                                },
                             },
-                        },
-                    ));
-                };
+                        ));
+                    };
 
                 for block in blocks {
                     match block.get("type").and_then(Value::as_str) {
@@ -2336,7 +2336,11 @@ pub fn normalize_claude_frame(
                                 .filter(|text| !text.is_empty())
                             {
                                 let mut bounded = String::new();
-                                append_bounded_text(&mut bounded, thought, MAX_ASSISTANT_TEXT_BYTES);
+                                append_bounded_text(
+                                    &mut bounded,
+                                    thought,
+                                    MAX_ASSISTANT_TEXT_BYTES,
+                                );
                                 out.push((
                                     false,
                                     FencedDriverEvent {
@@ -2420,8 +2424,7 @@ pub fn normalize_claude_frame(
                                 "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
                             ) {
                                 if let Some(input) = block.get("input").filter(|input| {
-                                    input.to_string().len()
-                                        <= acr_core::review::FILE_DIFF_LIMIT * 2
+                                    input.to_string().len() <= acr_core::review::FILE_DIFF_LIMIT * 2
                                 }) {
                                     if state.pending_edits.len() < 16 {
                                         state.pending_edits.insert(
@@ -3299,12 +3302,11 @@ pub fn build_claude_command_catalog(
 }
 
 fn clean_claude_command_text(text: &str) -> Option<String> {
-    let cleaned: String = redact_sensitive_text(
-        &acr_core::redaction::strip_bidi_overrides(text.trim()),
-    )
-    .chars()
-    .take(300)
-    .collect();
+    let cleaned: String =
+        redact_sensitive_text(&acr_core::redaction::strip_bidi_overrides(text.trim()))
+            .chars()
+            .take(300)
+            .collect();
     (!cleaned.is_empty()).then_some(cleaned)
 }
 

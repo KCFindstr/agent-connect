@@ -89,7 +89,7 @@ import {
   type RigView,
 } from "./types";
 import {
-  artMaterial,
+  characterArtMaterial,
   characterMaterials,
   createCharacterShadeUniforms,
   disposeObject3D,
@@ -157,6 +157,9 @@ export interface RigPoseProbe {
   emote: string | null;
   expression: Readonly<Record<RigExpressionKey, number>>;
   expressionTarget: EmotionKey | null;
+  walkPhase: number;
+  walkWeight: number;
+  strideScale: number;
 }
 
 /**
@@ -302,6 +305,17 @@ export const CHEER_ANTICIPATION_S = 0.16;
 /** Bounds on external pointer/locomotion screen velocity & acceleration so extreme finite inputs never poison springs. */
 const MAX_SCREEN_VELOCITY = 4000;
 const MAX_SCREEN_ACCEL = 40_000;
+/** Full-cycle foot sweep divided by `(effectiveLegLen * scale)` for `LEG_CURVE` (`+24°` to `-21°`). */
+const GAIT_STRIDE_LEG_RATIO = 1.42;
+/** Cadence (cycles/s) above which stride amplitude widens smoothly before climbing to `GAIT_MAX_CADENCE_HZ`. */
+const GAIT_STRIDE_WIDEN_HZ = 3.2;
+/** Max leg-swing multiplier when hurrying or at small subagent scale. */
+const GAIT_MAX_STRIDE_SCALE = 1.35;
+/** Upper safety cap on gait cadence (cycles/s). */
+const GAIT_MAX_CADENCE_HZ = 5.5;
+/** Cadence bounds (cycles/s) while finishing the last half-step into a neutral stop. */
+const GAIT_SETTLE_MIN_HZ = 1.4;
+const GAIT_SETTLE_MAX_HZ = 3.0;
 
 /** Pick-up / put-down crossfade between the rig and the held drag sprite (s). */
 export const DRAG_FADE_S = 0.16;
@@ -434,6 +448,9 @@ export class RigAnimator {
   private walkPhase = 0.8;
   private walkWeight = 0;
   private prevWalkWeight = 0;
+  private readonly baseStridePx: number;
+  private strideScale = 1;
+  private lastWalkSpeed = 0;
   private seatWeight = 0;
   private workWeight = 0;
   private visitWeight = 0;
@@ -543,6 +560,10 @@ export class RigAnimator {
     this.tail = new SecondOrderSpring(kin.springs.tail.freqHz / Math.sqrt(this.personality.tailMass), kin.springs.tail.zeta);
     this.wing = new SecondOrderSpring(kin.springs.wing.freqHz, kin.springs.wing.zeta);
     this.zStep = RIG_LAYER_STEP_UNITS * pxPerUnit;
+    const legPart = spec.front.parts.legNear;
+    const pivotHeight = legPart ? -(spec.hipY + legPart.offset.y) : spec.legLen;
+    const effectiveLegLen = pivotHeight > 10 ? Math.min(spec.legLen, pivotHeight) : spec.legLen;
+    this.baseStridePx = Math.max(10, GAIT_STRIDE_LEG_RATIO * effectiveLegLen * scale);
     this.shade = createCharacterShadeUniforms();
     const farHex = parseHex(kin.farLimbTint.hex, 0x5a3e78);
     this.farSrgb = { r: ((farHex >> 16) & 0xff) / 255, g: ((farHex >> 8) & 0xff) / 255, b: (farHex & 0xff) / 255 };
@@ -562,7 +583,7 @@ export class RigAnimator {
     // The lifted `drag.webp` pose draws cleanly in the dedicated held-drag band above all world sprites.
     this.dragMesh = new Mesh(
       this.geometry,
-      artMaterial({ map: loader.getTexture(drag.file), transparent: true, depthTest: false, depthWrite: false, side: DoubleSide }),
+      characterArtMaterial({ map: loader.getTexture(drag.file), transparent: true, depthTest: false, depthWrite: false, side: DoubleSide }),
     );
     setTransparentSortKey(this.dragMesh, TRANSPARENT_BAND.heldDrag, 0, 0);
     const dragW = drag.width * drag.scale;
@@ -693,11 +714,23 @@ export class RigAnimator {
     this.fallStretch = clamp(amount, 0, 1);
   }
 
-  /** Clear transient airborne stretch, landing squash, and drag swing (used on rollback/cancel). */
+  /** Live full-cycle stride distance in fixed-camera iso world px (tests / diagnostics). */
+  get gaitStridePx(): number {
+    return this.baseStridePx * this.strideScale;
+  }
+
+  /** Clear transient airborne stretch, landing squash, gait momentum, and drag swing (used on rollback/teleport). */
   resetTransientMotion(): void {
     this.fallStretch = 0;
     this.landT = 0;
     this.landImpact = 0;
+    this.isWalking = false;
+    this.finishingStep = false;
+    this.walkWeight = 0;
+    this.prevWalkWeight = 0;
+    this.strideScale = 1;
+    this.lastWalkSpeed = 0;
+    this.prevScreenVx = 0;
     this.impact.reset();
     this.pendulum.reset();
   }
@@ -823,6 +856,9 @@ export class RigAnimator {
       emote: this.emotes.active,
       expression: this.expressions.weights,
       expressionTarget: this.expressions.target,
+      walkPhase: this.walkPhase,
+      walkWeight: this.walkWeight,
+      strideScale: this.strideScale,
     };
   }
 
@@ -1232,26 +1268,49 @@ export class RigAnimator {
 
   private advanceGait(input: RigFrameInput): void {
     const { dt } = input;
-    const moving = input.moving && !input.dragging;
-    if (moving && !this.isWalking) {
-      this.isWalking = true;
+    const moving = input.moving && !input.dragging && input.screenSpeed > 1e-3;
+    if (input.dragging) {
+      this.isWalking = false;
       this.finishingStep = false;
-      if (this.walkWeight < 0.15) this.walkPhase = 0.8;
-    } else if (!moving && this.isWalking) {
+    } else if (moving) {
+      if (!this.isWalking) {
+        this.isWalking = true;
+        if (this.walkWeight < 0.15) this.walkPhase = 0.8;
+      }
+      this.finishingStep = false;
+    } else if (this.isWalking) {
       this.finishingStep = true;
     }
 
-    const stride = 1.6 * this.spec.legLen * this.scale;
-    const effSpeed = clamp(input.screenSpeed || stride / 0.64, stride / 0.78, stride / 0.5);
-    const dPhase = dt * (effSpeed / Math.max(10, stride));
-    if (this.isWalking || this.walkWeight > 0.01) {
+    const baseStride = this.baseStridePx;
+    if (moving) {
+      this.lastWalkSpeed = input.screenSpeed;
+      const rawHz = input.screenSpeed / baseStride;
+      const targetStrideScale = clamp(rawHz / GAIT_STRIDE_WIDEN_HZ, 1, GAIT_MAX_STRIDE_SCALE);
+      this.strideScale = input.reduceMotion ? targetStrideScale : expSmooth(this.strideScale, targetStrideScale, 14, dt);
+      const effStride = baseStride * this.strideScale;
+      const cadenceHz = clamp(input.screenSpeed / effStride, 0, GAIT_MAX_CADENCE_HZ);
+      this.walkPhase = frac(this.walkPhase + dt * cadenceHz);
+    } else if (this.finishingStep && this.isWalking) {
       const prevS = frac(2 * this.walkPhase);
-      this.walkPhase = frac(this.walkPhase + dPhase);
-      const nextS = frac(2 * this.walkPhase);
-      if (this.finishingStep && prevS < 0.5 && nextS >= 0.5) {
+      if (prevS >= 0.5 || input.reduceMotion) {
         this.isWalking = false;
         this.finishingStep = false;
+      } else {
+        const effStride = baseStride * this.strideScale;
+        const settleHz = clamp(this.lastWalkSpeed / effStride, GAIT_SETTLE_MIN_HZ, GAIT_SETTLE_MAX_HZ);
+        const dPhase = dt * settleHz;
+        const remainPhase = (0.5 - prevS) * 0.5;
+        if (dPhase >= remainPhase) {
+          this.walkPhase = frac(this.walkPhase + remainPhase);
+          this.isWalking = false;
+          this.finishingStep = false;
+        } else {
+          this.walkPhase = frac(this.walkPhase + dPhase);
+        }
       }
+    } else if (!this.isWalking) {
+      this.strideScale = input.reduceMotion ? 1 : expSmooth(this.strideScale, 1, 10, dt);
     }
 
     const blend = 1 - Math.exp(-dt / 0.07);
@@ -1677,8 +1736,14 @@ export class RigAnimator {
       const drive = resetDeformDrive(part.drive);
       if (name === "legFar" || name === "legNear") {
         const leg = name === "legFar" ? farLeg : nearLeg;
-        own = leg.rot + sitRot;
-        m.translate(p.offset.x + sitShift, p.offset.y + leg.liftY).rotate(own).scale(1, leg.sy * sitSy);
+        const stance = frac(name === "legFar" ? t + 0.5 : t) <= 0.6;
+        const walkRot = leg.rot * this.strideScale;
+        const walkSy =
+          stance && this.strideScale > 1.001
+            ? clamp(leg.sy * (Math.cos(leg.rot) / Math.max(0.5, Math.cos(walkRot))), 0.89, 1.16)
+            : leg.sy;
+        own = walkRot + sitRot;
+        m.translate(p.offset.x + sitShift, p.offset.y + leg.liftY).rotate(own).scale(1, walkSy * sitSy);
         drive.bend = kneeSeat + kneeCrouch + 16 * DEG * (name === "legFar" ? swingFar : swingNear) * walkW;
       } else if (name === "armFar" || name === "armNear") {
         const far = name === "armFar";

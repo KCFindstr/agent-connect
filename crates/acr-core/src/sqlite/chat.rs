@@ -127,6 +127,11 @@ pub enum ChatContent {
     Status {
         text: String,
     },
+    /// System marker for an automated scheduled check-in turn (never shown as a user message).
+    ScheduledWake {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +248,10 @@ pub(super) async fn write_chat_entry(
         ChatContent::Activity { .. } => {
             let body = serde_json::to_string(&entry.content)?;
             write_message(conn, epoch, seq, entry, "activity", &body).await?;
+        }
+        ChatContent::ScheduledWake { .. } => {
+            let body = serde_json::to_string(&entry.content)?;
+            write_message(conn, epoch, seq, entry, "scheduled_wake", &body).await?;
         }
         ChatContent::ToolCall {
             tool_name,
@@ -370,6 +379,12 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .filter(|content| matches!(content, ChatContent::Activity { .. }))
                 .ok_or_else(|| CoreError::Storage("invalid chat activity".into()))?
         }
+        Some("scheduled_wake") => {
+            serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
+                .ok()
+                .filter(|content| matches!(content, ChatContent::ScheduledWake { .. }))
+                .ok_or_else(|| CoreError::Storage("invalid scheduled wake chat entry".into()))?
+        }
         None => ChatContent::ToolCall {
             tool_name: row.try_get("tool_name").map_err(storage)?,
             input: serde_json::from_str(row.try_get("input_json").map_err(storage)?)?,
@@ -446,8 +461,9 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn copy_seat_chat_history(
-        &self,
+    pub(super) async fn copy_seat_chat_history_tx(
+        conn: &mut SqliteConnection,
+        epoch: DaemonEpoch,
         source_seat_id: &str,
         target_seat_id: &str,
         project_id: &str,
@@ -458,18 +474,13 @@ impl SqliteStore {
         let chat_select = &*CHAT_SELECT;
         let query = format!(
             "{chat_select}
-             WHERE c.seat_id = ? AND c.thread_key = ?
+             WHERE c.seat_id = ? AND c.thread_key = ? AND o.rewound_at IS NULL
              ORDER BY c.seq ASC"
         );
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
         let rows = sqlx::query(&query)
             .bind(source_seat_id)
             .bind(source_seat_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await
             .map_err(storage)?;
         let mut copied = 0usize;
@@ -478,7 +489,11 @@ impl SqliteStore {
             if matches!(entry.content, ChatContent::Status { .. }) {
                 continue;
             }
-            let new_id = uuid::Uuid::new_v4().to_string();
+            let new_id = if entry.id.starts_with("seat-fork-") {
+                format!("seat-fork-{}", uuid::Uuid::new_v4().simple())
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            };
             entry.id = new_id.clone();
             entry.seq = 0;
             entry.seat_id = target_seat_id.to_owned();
@@ -497,10 +512,9 @@ impl SqliteStore {
                 *client_request_id = None;
                 *delivery = None;
             }
-            write_chat_entry(&mut tx, &new_id, self.daemon_epoch, &entry).await?;
+            write_chat_entry(conn, &new_id, epoch, &entry).await?;
             copied += 1;
         }
-        tx.commit().await.map_err(storage)?;
         Ok(copied)
     }
 
@@ -581,17 +595,26 @@ impl SqliteStore {
             }
         };
         let chat_select = &*CHAT_SELECT;
-        let query = format!(
-            "WITH visible AS (
-                SELECT c.seq, ROW_NUMBER() OVER (PARTITION BY c.thread_key ORDER BY c.seq DESC) AS pos
-                FROM chat_entries c JOIN seat_instances s ON s.seat_id = c.seat_id
-                WHERE (?1 IS NULL OR c.thread_key = ?1) AND c.seq < ?2
-                  AND (?3 = 0 OR s.project_id = c.project_id)
-                  AND (json_array_length(?4) = 0 OR c.project_id IN (SELECT value FROM json_each(?4)))
-                  AND (json_array_length(?5) = 0 OR c.seat_id IN (SELECT value FROM json_each(?5)))
+        let visibility = "c.seq < ?2
+            AND (?3 = 0 OR s.project_id = c.project_id)
+            AND (json_array_length(?4) = 0 OR c.project_id IN (SELECT value FROM json_each(?4)))
+            AND (json_array_length(?5) = 0 OR c.seat_id IN (SELECT value FROM json_each(?5)))";
+        let query = if request.thread_key.is_some() {
+            // Direct index seek for pagination and export. Filter before counting the page.
+            format!(
+                "{chat_select} JOIN seat_instances s ON s.seat_id = c.seat_id
+                WHERE c.thread_key = ?1 AND {visibility} ORDER BY c.seq DESC LIMIT ?6"
             )
-            {chat_select} JOIN visible v ON v.seq = c.seq WHERE v.pos <= ?6 ORDER BY c.seq DESC"
-        );
+        } else {
+            format!(
+                "WITH visible AS (
+                    SELECT c.seq, ROW_NUMBER() OVER (PARTITION BY c.thread_key ORDER BY c.seq DESC) AS pos
+                    FROM chat_entries c JOIN seat_instances s ON s.seat_id = c.seat_id
+                    WHERE ?1 IS NULL AND {visibility}
+                )
+                {chat_select} JOIN visible v ON v.seq = c.seq WHERE v.pos <= ?6 ORDER BY c.seq DESC"
+            )
+        };
         let rows = sqlx::query(&query)
             .bind(request.thread_key)
             .bind(request.before_seq.unwrap_or(i64::MAX))
@@ -689,7 +712,9 @@ impl SqliteStore {
                 },
                 ChatContent::Plan { text } => TranscriptItem::AgentMessage { text },
                 ChatContent::Thinking { text } => TranscriptItem::ReasoningSummary { text },
-                ChatContent::Activity { .. } | ChatContent::Status { .. } => continue,
+                ChatContent::Activity { .. }
+                | ChatContent::Status { .. }
+                | ChatContent::ScheduledWake { .. } => continue,
                 ChatContent::Diff { summary } => TranscriptItem::FileChange {
                     path: None,
                     summary: None,

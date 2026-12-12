@@ -109,6 +109,7 @@ fn main() {
             "log_frontend_event",
             "get_settings",
             "update_settings",
+            "list_wake_prompts",
             "get_companion_setup",
             "save_companion_setup",
             "restart_for_companion",

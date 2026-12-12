@@ -1,15 +1,19 @@
 import type { CampusSnapshot, PinGeneratedArtifactRequest, WhiteboardArtifact } from "@acr/shared-types";
 import { buildMentionDirectory, mentionHandle, parseMentions } from "../../services/mentions";
 import { seedProjects, seedSeats } from "../../services/demo/seedCampus";
+import { useGuildStore } from "../../stores/guildStore";
 import { useUiStore } from "../../stores/uiStore";
 import { draftKey, readDraft, writeDraft } from "../inspector/composer/drafts";
 import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
 import {
+  MAX_PINNED_ROUND_CACHE_ENTRIES,
   buildPeerDiffArtifactContent,
   buildPeerDiffReviewPrompt,
   buildPeerReviewArtifactPrompt,
   buildPeerReviewRecipients,
+  clearPeerDiffReviewCache,
   deliverPeerDiffReview,
+  peerDiffReviewCacheStats,
 } from "./peerDiffReview";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -48,7 +52,6 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
     "Artifact-backed round prompt uses real @mention handle while full combined diff lives in the artifact",
   );
 
-  // Incomplete / daemon-truncated inputs are explicitly surfaced and UTF-8 multi-byte diffs respect the byte cap (including footer).
   const partialRound = {
     ...multiRound,
     failedFiles: 1,
@@ -89,8 +92,10 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
   assert(recipients.length === 1 && peer?.seatId === "home-peer", "Only live peers in the author’s project are offered");
 
   const state = useUiStore.getState();
+  const guildState = useGuildStore.getState();
   const key = draftKey("panel", peer.target);
   const pinnedCalls: PinGeneratedArtifactRequest[] = [];
+  const pinCount = (): number => pinnedCalls.length;
   const fakePin = async (req: PinGeneratedArtifactRequest): Promise<WhiteboardArtifact> => {
     pinnedCalls.push(req);
     return {
@@ -110,17 +115,18 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
   };
 
   try {
+    clearPeerDiffReviewCache();
+    useGuildStore.setState({ transportMode: "tauri", sessionGen: 1, confirmedEpoch: 1, connectionState: "connected" });
     useUiStore.setState({ workbenchHosted: true, workbench: createInitialWorkbenchState() });
     writeDraft(key, { text: "Existing draft", mentions: [], artifactMentions: [] });
 
-    // Happy path: pins diff artifact, attaches as artifact chip, writes concise prompt without raw diff dump.
     const authorHandle = mentionHandle(author, home);
     const { attachedArtifact } = await deliverPeerDiffReview(
       peer,
       { ...multiRound, authorHandle, authorSeatId: author.seatId },
       { pinArtifact: fakePin },
     );
-    assert(attachedArtifact !== null && pinnedCalls.length === 1, "Pins one generated diff artifact");
+    assert(attachedArtifact !== null && pinCount() === 1, "Pins one generated diff artifact");
     assert(pinnedCalls[0]?.filename.endsWith(".diff") && pinnedCalls[0]?.content.includes("attempts: 3"), "Artifact carries full combined diff");
     const draft = readDraft(key);
     const mentioned = parseMentions(draft.text, buildMentionDirectory(snapshot.seats, snapshot.projects));
@@ -136,11 +142,108 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
       "Delivery attaches the diff as an artifact chip and references the author via canonical @mention",
     );
 
-    // Asking again for the same round reuses the cached artifact instead of pinning twice.
     await deliverPeerDiffReview(peer, { ...multiRound, authorHandle, authorSeatId: author.seatId }, { pinArtifact: fakePin });
-    assert(pinnedCalls.length === 1, "Same round reuses its pinned diff artifact");
+    assert(pinCount() === 1, "Same round reuses its pinned diff artifact");
 
-    // Fallback when pinning fails: falls back to inline excerpt without linking to the recipient's checkout.
+    await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, authorHandle, authorSeatId: author.seatId, omittedFiles: 2 },
+      { pinArtifact: fakePin },
+    );
+    assert(pinCount() === 2, "Changed diff content for the same turn re-pins a fresh artifact");
+
+    useGuildStore.setState({ transportMode: "companion", sessionGen: 2, confirmedEpoch: 1 });
+    assert(peerDiffReviewCacheStats().size === 0, "Host switch clears cached peer diff artifacts immediately");
+    await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, authorHandle, authorSeatId: author.seatId, omittedFiles: 2 },
+      { pinArtifact: fakePin },
+    );
+    assert(pinCount() === 3, "Same round pins anew after switching hosts");
+
+    let releaseStalePin: ((artifact: WhiteboardArtifact) => void) | null = null;
+    let markPinStarted!: () => void;
+    const pinStarted = new Promise<void>((resolve) => {
+      markPinStarted = resolve;
+    });
+    const stalePinPromise = deliverPeerDiffReview(
+      peer,
+      { ...multiRound, turnId: "turn-inflight", authorHandle, authorSeatId: author.seatId },
+      {
+        pinArtifact: (req) =>
+          new Promise<WhiteboardArtifact>((resolve) => {
+            releaseStalePin = resolve;
+            pinnedCalls.push(req);
+            markPinStarted();
+          }),
+      },
+    );
+    await pinStarted;
+    useGuildStore.setState({ sessionGen: 3, confirmedEpoch: 2 });
+    const resolveStale = releaseStalePin as ((artifact: WhiteboardArtifact) => void) | null;
+    assert(resolveStale !== null, "In-flight pin started before host switch");
+    resolveStale({
+      artifactId: "art-stale-host",
+      projectId: home.id,
+      title: "stale",
+      sha256: "stale",
+      byteSize: 10,
+      mimeType: "text/plain",
+      provenance: { kind: "generated", producer: "guild", relPath: "stale.diff" },
+      sourceRelPath: "stale.diff",
+      sourceBranch: "",
+      sourceCommitSha: "",
+      pinnedBySeatId: author.seatId,
+      createdAt: home.createdAt,
+    });
+    await stalePinPromise;
+    assert(peerDiffReviewCacheStats().size === 0, "Stale host pin does not poison the new host's cache");
+
+    clearPeerDiffReviewCache();
+    const callsBeforeBound = pinnedCalls.length;
+    for (let i = 0; i < MAX_PINNED_ROUND_CACHE_ENTRIES; i += 1) {
+      writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
+      await deliverPeerDiffReview(
+        peer,
+        { ...multiRound, turnId: `turn-bound-${i}`, authorHandle, authorSeatId: author.seatId },
+        { pinArtifact: fakePin },
+      );
+    }
+    assert(
+      peerDiffReviewCacheStats().size === MAX_PINNED_ROUND_CACHE_ENTRIES &&
+        pinCount() === callsBeforeBound + MAX_PINNED_ROUND_CACHE_ENTRIES,
+      "Cache holds up to MAX_PINNED_ROUND_CACHE_ENTRIES distinct rounds",
+    );
+    writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
+    await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, turnId: "turn-bound-0", authorHandle, authorSeatId: author.seatId },
+      { pinArtifact: fakePin },
+    );
+    assert(pinCount() === callsBeforeBound + MAX_PINNED_ROUND_CACHE_ENTRIES, "Touching turn-bound-0 hits cache and refreshes LRU");
+    writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
+    await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, turnId: "turn-bound-overflow", authorHandle, authorSeatId: author.seatId },
+      { pinArtifact: fakePin },
+    );
+    assert(peerDiffReviewCacheStats().size === MAX_PINNED_ROUND_CACHE_ENTRIES, "Cache size stays bounded at MAX_PINNED_ROUND_CACHE_ENTRIES");
+    const callsAfterOverflow = pinnedCalls.length;
+    writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
+    await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, turnId: "turn-bound-0", authorHandle, authorSeatId: author.seatId },
+      { pinArtifact: fakePin },
+    );
+    assert(pinCount() === callsAfterOverflow, "Recently used turn-bound-0 stayed cached");
+    writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
+    await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, turnId: "turn-bound-1", authorHandle, authorSeatId: author.seatId },
+      { pinArtifact: fakePin },
+    );
+    assert(pinCount() === callsAfterOverflow + 1, "Least-recently-used turn-bound-1 was evicted");
+
     writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
     const fallback = await deliverPeerDiffReview(
       peer,
@@ -153,8 +256,10 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
     const active = useUiStore.getState().getActiveConversationTarget();
     assert(active?.kind === "seat" && active.seatId === peer.seatId, "Delivery activates the peer's conversation");
   } finally {
+    clearPeerDiffReviewCache();
+    useGuildStore.setState(guildState);
     useUiStore.setState(state);
     writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
   }
-  return { passed: 4 };
+  return { passed: 6 };
 }

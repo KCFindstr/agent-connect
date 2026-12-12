@@ -1,3 +1,4 @@
+import type { AutoWakeOverride } from "./autoWake";
 import type {
   DaemonEpoch,
   IsoTimestamp,
@@ -149,6 +150,7 @@ export interface ProjectPod {
   defaultAutonomyMode?: AutonomyMode | null;
   wakeDebounceSeconds?: number | null;
   maxConcurrentTurns?: number | null;
+  autoWake?: AutoWakeOverride | null;
   coordinatorSeatId: SeatId | null;
   whiteboardObjectId: ObjectId | null;
   policyRevision: PolicyRevision;
@@ -207,6 +209,7 @@ export interface UpdateProjectRequest {
   defaultAutonomyMode?: AutonomyMode | null;
   wakeDebounceSeconds?: number | null;
   maxConcurrentTurns?: number | null;
+  autoWake?: AutoWakeOverride | null;
   coordinatorSeatId?: SeatId | null;
   /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
   expectedDaemonEpoch?: DaemonEpoch;
@@ -216,7 +219,7 @@ export interface UpdateProjectRequest {
 export type CompanionUpdateProjectRequest = Omit<
   UpdateProjectRequest,
   "projectId" | "repoPath" | "defaultModels" | "customInstructionsMd"
-  | "worktreeBaseBranch" | "worktreeBranchPrefix" | "autoCleanupWorktreesOnRetire"
+  | "worktreeBaseBranch" | "worktreeBranchPrefix" | "autoCleanupWorktreesOnRetire" | "autoWake"
 >;
 
 /** Localized quick-prompt starter template rendered for the user's selected locale. */
@@ -262,6 +265,7 @@ export interface SeatInstance {
   autonomyMode: AutonomyMode;
   trustProfile: TrustProfile;
   userPaused: boolean;
+  autoWake?: AutoWakeOverride | null;
 }
 
 export interface SubagentSummary {

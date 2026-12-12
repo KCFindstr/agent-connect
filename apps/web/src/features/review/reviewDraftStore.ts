@@ -24,8 +24,8 @@ export function diffReviewKey(seatId: SeatId, turnId: string, relPath: string): 
   return `diff:${seatId}:${turnId}:${relPath}`;
 }
 
-export function projectDiffReviewKey(projectId: ProjectId, relPath: string): string {
-  return `diff:project:${projectId}:uncommitted:${relPath}`;
+export function projectDiffReviewKey(projectId: ProjectId, relPath: string, scope?: "staged" | "unstaged"): string {
+  return scope ? `diff:project:${projectId}:uncommitted:${scope}:${relPath}` : `diff:project:${projectId}:uncommitted:${relPath}`;
 }
 
 export function readViewerReview(key: string): ViewerReviewDraft {

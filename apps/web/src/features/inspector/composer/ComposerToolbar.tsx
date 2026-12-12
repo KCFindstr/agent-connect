@@ -10,6 +10,7 @@ import { APPROVAL_MODE_VISUALS, GuildButton, GuildPopover, ShapeGlyph, cx, toneC
 import { SeatModelButton } from "../../agents";
 import { approvalEffectText } from "../../shared/approvalModes";
 import { useFormatters } from "../../shared/format";
+import { WorkspaceCheckoutActionsMenu } from "../WorkspaceCheckoutActionsMenu";
 import { ApprovalModeSwitcher } from "../SeatModeControls";
 
 function ModeButton({ seat }: { seat: SeatInstance }): ReactElement {
@@ -121,6 +122,17 @@ function ContextFillPill({ seat, onPrefillCompact }: { seat: SeatInstance; onPre
   );
 }
 
+function CheckoutPill({ seat }: { seat: SeatInstance }): ReactElement | null {
+  const { t } = useI18n();
+  const workspace = useRuntime(seat.seatId)?.workspace;
+  const split = useGuildStore((s) => s.snapshot?.projects.find((pod) => pod.id === seat.projectId)?.useWorktrees);
+  if (!workspace) return null;
+  const kind = t(workspace.kind === "worktree" ? "composer.isolated" :
+    workspace.kind === "repository" && split ? "composer.main" : "composer.shared");
+  const label = [kind, workspace.branch].filter(Boolean).join(" · ");
+  return <WorkspaceCheckoutActionsMenu projectId={seat.projectId} seatId={seat.seatId} label={label} path={workspace.displayPath} branch={workspace.branch} />;
+}
+
 export interface ComposerToolbarProps {
   seat: SeatInstance | null;
   onPickFiles: (() => void) | null;
@@ -141,6 +153,7 @@ export function ComposerToolbar({ seat, onPickFiles, onPrefillCompact = null }: 
         <>
           <SeatModelButton seat={seat} prefer="above" className="shrink" />
           <ModeButton seat={seat} />
+          <CheckoutPill seat={seat} />
           <ContextFillPill seat={seat} onPrefillCompact={onPrefillCompact} />
         </>
       ) : null}

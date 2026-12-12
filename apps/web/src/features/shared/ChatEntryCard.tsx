@@ -1,5 +1,5 @@
 /** One chat timeline entry: messages, thinking, collapsible tool calls & diffs, inter-agent cards, command results. */
-import { ArrowDownLeft, ArrowUpRight, Check, Copy, ListChecks, Pencil, RotateCcw, Terminal, Wrench } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -11,6 +11,7 @@ import type {
   ChatDiffEntry,
   ChatEntry,
   ChatMessageEntry,
+  ChatScheduledWakeEntry,
   ChatTone,
   ChatToolCallEntry,
   ToolCallStatus,
@@ -491,6 +492,19 @@ export function WorkGroupCard({ entries, endedAt, live, summary = null, richCont
   );
 }
 
+function ScheduledWakeView({ entry }: { entry: ChatScheduledWakeEntry }): ReactElement {
+  const { t } = useI18n();
+  const promptLabel = entry.promptKey
+    ? t(`autoWake.prompt.builtin.${entry.promptKey}`)
+    : t("autoWake.prompt.custom");
+  return (
+    <div className="mx-auto inline-flex max-w-[92%] items-center gap-1.5 rounded-full bg-vellum px-2.5 py-0.5 text-center text-[11.5px] text-ink-soft">
+      <Clock size={12} strokeWidth={2.2} aria-hidden="true" className="flex-none text-ink-muted" />
+      <span>{t("chat.scheduledWake", { prompt: promptLabel })}</span>
+    </div>
+  );
+}
+
 export interface ChatEntryCardProps {
   entry: ChatEntry;
   actions?: ReactNode;
@@ -523,6 +537,8 @@ export function ChatEntryCard({
       return <ActivityView entry={entry} live={live} />;
     case "status":
       return <></>;
+    case "scheduled_wake":
+      return <ScheduledWakeView entry={entry} />;
     case "message":
       return (
         <MessageView

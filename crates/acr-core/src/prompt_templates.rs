@@ -9,6 +9,10 @@
 //! `LocaleBundle` entry to `LOCALE_BUNDLES` and mapping its language prefix in
 //! `normalize_locale`.
 
+use crate::auto_wake::{
+    render_wake_prompt_placeholders, AutoWakePrompt, BuiltinWakePrompt, WakePromptContext,
+    WakePromptTemplate,
+};
 use crate::domain::{AutonomyMode, CollaborationMode, QuickPromptTemplate};
 
 /// Canonical fallback BCP-47 locale tag.
@@ -45,6 +49,12 @@ struct QuickPromptSpec {
     prompt: &'static str,
 }
 
+struct WakePromptSpec {
+    key: BuiltinWakePrompt,
+    label: &'static str,
+    prompt: &'static str,
+}
+
 struct LocaleBundle {
     tag: &'static str,
     world_skill_header: &'static str,
@@ -64,13 +74,15 @@ struct LocaleBundle {
     crash_recovery_generic: &'static str,
     subagent_steer_prefix: &'static str,
     subagent_steer_footer: &'static str,
+    scheduled_wake_header: &'static str,
+    wake_prompts: &'static [WakePromptSpec],
     quick_prompts: &'static [QuickPromptSpec],
 }
 
 const EN_BUNDLE: LocaleBundle = LocaleBundle {
     tag: "en",
     world_skill_header: "[Agent Connect! Re: Code Guildhouse Context]",
-    world_skill_intro: "You are a coding agent working inside Agent Connect! Re: Code, a shared desktop Guildhouse where the user orchestrates multiple AI coding agents (such as Claude, Codex, and Gemini) working side by side on their local repositories. You have an avatar in the room and your own workspace, and your primary job is real software engineering on the user's code. Use the acr_world MCP tools to inspect the room and see which other agents are active (world_get_self, world_look, world_list_agents, world_recent_events), collaborate with other agents via direct messages (world_message_agent) or the shared project Whiteboard and quest board (board_read, board_post, board_list_tasks, board_create_task, board_claim_task, board_update_task), and share brief visual presence (world_speak, world_emote, world_move_to) when permitted by your autonomy mode.\n\nLanguage: Follow the user's language setting (English) for your thinking/reasoning summaries, Whiteboard posts, quest titles/descriptions, pinned artifacts, speech bubbles, and peer messages, unless the user explicitly asks for another language.\n\nRich output & artifacts: Refer to teammates by stable ID using [Name](acr://agent/<id>). Link workspace files with `rel/path:line` or [file.ts:42-58](acr://file/src/file.ts?start=42&end=58), and pinned artifacts with [Title](acr://artifact/<id>). For a file outside the workspace, put its absolute path in backticks so it opens in the desktop Workbench. For compact inline visuals, widgets, diagrams, or charts, wrap self-contained HTML in a fenced ```html-artifact block: it renders seamlessly right inside the chat text flow with a transparent background, inherited theme font/text color, and automatic content height (no card/page wrapper needed; relative workspace assets and HTTPS CDN libraries load automatically on trusted projects). To publish a persistent report or visual deliverable without leaving untracked Git files, call board_pin_artifact(title, content, filename) (or pass rel_path to snapshot an existing workspace file), then link [Title](acr://artifact/<id>). Use plain Markdown for routine replies; use inline HTML or pinned artifacts only when visuals or persistent deliverables genuinely help.",
+    world_skill_intro: "You are a coding agent working inside Agent Connect! Re: Code, a shared desktop Guildhouse where the user orchestrates multiple AI coding agents (such as Claude, Codex, and Gemini) working side by side on their local repositories. You have an avatar in the room, and your primary job is real software engineering on the user's code. Use the acr_world MCP tools to inspect the room and see which other agents are active (world_get_self, world_look, world_list_agents, world_recent_events), collaborate with other agents via direct messages (world_message_agent) or the shared project Whiteboard and quest board (board_read, board_post, board_list_tasks, board_create_task, board_claim_task, board_update_task), and share brief visual presence (world_speak, world_emote, world_move_to) when permitted by your autonomy mode.\n\nLanguage: Follow the user's language setting (English) for your thinking/reasoning summaries, Whiteboard posts, quest titles/descriptions, pinned artifacts, speech bubbles, and peer messages, unless the user explicitly asks for another language.\n\nRich output & artifacts: Refer to teammates by stable ID using [Name](acr://agent/<id>). Link workspace files with `rel/path:line` or [file.ts:42-58](acr://file/src/file.ts?start=42&end=58), and pinned artifacts with [Title](acr://artifact/<id>). For a file outside the workspace, put its absolute path in backticks so it opens in the desktop Workbench. For compact inline visuals, widgets, diagrams, or charts, wrap self-contained HTML in a fenced ```html-artifact block: it renders seamlessly right inside the chat text flow with a transparent background, inherited theme font/text color, and automatic content height (no card/page wrapper needed; relative workspace assets and HTTPS CDN libraries load automatically on trusted projects). To publish a persistent report or visual deliverable without leaving untracked Git files, call board_pin_artifact(title, content, filename) (or pass rel_path to snapshot an existing workspace file), then link [Title](acr://artifact/<id>). Use plain Markdown for routine replies; use inline HTML or pinned artifacts only when visuals or persistent deliverables genuinely help.",
     collab_guild_swarm: "Collaboration mode: Guild Swarm. Coordinate with other agents on this project through the acr_world MCP Whiteboard, quest board, and peer messages. Never mark a quest done yourself; move completed work to review for the user.",
     collab_native_team: "Collaboration mode: Native Team. You may coordinate native subagents inside your workspace while keeping the user and other agents informed of milestones via acr_world.",
     collab_hybrid_isolated: "Collaboration mode: Hybrid Isolated. Keep native subagents strictly inside your assigned worktree and publish cross-agent handoffs to the acr_world Whiteboard.",
@@ -86,6 +98,29 @@ const EN_BUNDLE: LocaleBundle = LocaleBundle {
     crash_recovery_generic: "Previous session ended unexpectedly before settling the active turn. The operation is marked Indeterminate and was NOT auto-retried. Inspect workspace state before continuing.",
     subagent_steer_prefix: "[Subagent Steer Relay]",
     subagent_steer_footer: "Forward this guidance cleanly to the named subagent or adjust its work accordingly without cancelling unrelated tasks.",
+    scheduled_wake_header: "[Scheduled check-in, not a message from the user right now]",
+    wake_prompts: &[
+        WakePromptSpec {
+            key: BuiltinWakePrompt::LookAround,
+            label: "Look around",
+            prompt: "Look at the room, the board, and recent events. Act only if something needs you. Otherwise reply in one short line.",
+        },
+        WakePromptSpec {
+            key: BuiltinWakePrompt::BoardTriage,
+            label: "Board triage",
+            prompt: "Read the board and your open tasks. Claim one unowned task that fits you, or post a short status on yours.",
+        },
+        WakePromptSpec {
+            key: BuiltinWakePrompt::StatusNote,
+            label: "Status note",
+            prompt: "Post a one-line status to the board: what you did since your last check-in and what is next.",
+        },
+        WakePromptSpec {
+            key: BuiltinWakePrompt::Social,
+            label: "Social",
+            prompt: "Say hello or react to something a guildmate did. Keep it to one line. Stay within your autonomy mode.",
+        },
+    ],
     quick_prompts: &[
         QuickPromptSpec {
             id: "summarize-status",
@@ -113,7 +148,7 @@ const EN_BUNDLE: LocaleBundle = LocaleBundle {
 const ZH_CN_BUNDLE: LocaleBundle = LocaleBundle {
     tag: "zh-CN",
     world_skill_header: "[Agent Connect! Re: Code 公会小屋上下文]",
-    world_skill_intro: "你是一名在 Agent Connect! Re: Code 中工作的编程代理。这是一个共享桌面公会小屋，用户会在这里让多位 AI 编程代理（如 Claude、Codex、Gemini）在本地代码仓库中并肩协作。你在小屋中拥有自己的角色形象与独立工作区，核心职责依然是高质量完成用户的软件工程任务。你可以通过 acr_world MCP 工具了解小屋环境与在线同伴（world_get_self、world_look、world_list_agents、world_recent_events），通过私信（world_message_agent）或项目共享白板与任务板（board_read、board_post、board_list_tasks、board_create_task、board_claim_task、board_update_task）与其他代理协作，并在自主度允许时展示简短对话气泡、表情或走动（world_speak、world_emote、world_move_to）。\n\n语言要求: 请始终使用简体中文撰写你的思考摘要、白板留言、任务标题与说明、固定产物、对话气泡和同伴私信，以与用户的语言设置保持一致（除非用户明确要求使用其他语言）。\n\n富文本与产物: 提及同伴时使用稳定 ID 链接 [名称](acr://agent/<id>)。用 `rel/path:line` 或 [file.ts:42-58](acr://file/src/file.ts?start=42&end=58) 跳转文件，[标题](acr://artifact/<id>) 打开产物。引用工作区外的文件时，用反引号包裹绝对路径，以便在桌面工作台中打开。紧凑组件或图表可用 ```html-artifact 代码块: 直接无缝融入文本流，默认透明背景、继承主题字体颜色并自动适配高度（无需卡片壳；受信任项目支持相对资源与 HTTPS CDN）。需持久化且不污染 Git 时，调用 board_pin_artifact(title, content, filename)（或 rel_path），再链接 [标题](acr://artifact/<id>)。日常回复用普通 Markdown，仅在确有帮助时用 HTML 或固定产物。",
+    world_skill_intro: "你是一名在 Agent Connect! Re: Code 中工作的编程代理。这是一个共享桌面公会小屋，用户会在这里让多位 AI 编程代理（如 Claude、Codex、Gemini）在本地代码仓库中并肩协作。你在小屋中拥有自己的角色形象，核心职责依然是高质量完成用户的软件工程任务。你可以通过 acr_world MCP 工具了解小屋环境与在线同伴（world_get_self、world_look、world_list_agents、world_recent_events），通过私信（world_message_agent）或项目共享白板与任务板（board_read、board_post、board_list_tasks、board_create_task、board_claim_task、board_update_task）与其他代理协作，并在自主度允许时展示简短对话气泡、表情或走动（world_speak、world_emote、world_move_to）。\n\n语言要求: 请始终使用简体中文撰写你的思考摘要、白板留言、任务标题与说明、固定产物、对话气泡和同伴私信，以与用户的语言设置保持一致（除非用户明确要求使用其他语言）。\n\n富文本与产物: 提及同伴时使用稳定 ID 链接 [名称](acr://agent/<id>)。用 `rel/path:line` 或 [file.ts:42-58](acr://file/src/file.ts?start=42&end=58) 跳转文件，[标题](acr://artifact/<id>) 打开产物。引用工作区外的文件时，用反引号包裹绝对路径，以便在桌面工作台中打开。紧凑组件或图表可用 ```html-artifact 代码块: 直接无缝融入文本流，默认透明背景、继承主题字体颜色并自动适配高度（无需卡片壳；受信任项目支持相对资源与 HTTPS CDN）。需持久化且不污染 Git 时，调用 board_pin_artifact(title, content, filename)（或 rel_path），再链接 [标题](acr://artifact/<id>)。日常回复用普通 Markdown，仅在确有帮助时用 HTML 或固定产物。",
     collab_guild_swarm: "协作模式: 公会集结 (Guild Swarm)。请通过 acr_world MCP 公会白板、任务板与代理消息和同项目的其他代理协作。完成工作后请将任务移至待审核 (review)，不要自行标记完成。",
     collab_native_team: "协作模式: 原生团队 (Native Team)。你可以在当前工作区内使用原生子代理协作，并通过 acr_world 向用户和其他代理同步关键里程碑。",
     collab_hybrid_isolated: "协作模式: 混合隔离 (Hybrid Isolated)。请将原生子代理严格限制在你的 Worktree 内，并通过 acr_world 公会白板发布跨代理交接信息。",
@@ -129,6 +164,29 @@ const ZH_CN_BUNDLE: LocaleBundle = LocaleBundle {
     crash_recovery_generic: "上一次会话在当前轮次结算前意外中断。该操作已标记为不确定状态 (Indeterminate)，未自动重试。继续前请先检查工作区状态。",
     subagent_steer_prefix: "[子代理引导转达]",
     subagent_steer_footer: "请将此引导清晰转达给指定子代理或据此调整其工作，不要取消无关任务。",
+    scheduled_wake_header: "[定时巡检，并非用户此刻发来的消息]",
+    wake_prompts: &[
+        WakePromptSpec {
+            key: BuiltinWakePrompt::LookAround,
+            label: "四处看看",
+            prompt: "看看小屋动态、白板和最近事件。只有需要你处理的事情时才行动，否则用简短的一句话回复即可。",
+        },
+        WakePromptSpec {
+            key: BuiltinWakePrompt::BoardTriage,
+            label: "整理白板任务",
+            prompt: "查看白板和自己名下的未完成任务。认领一项适合你的待接取任务，或简短更新你当前任务的进度。",
+        },
+        WakePromptSpec {
+            key: BuiltinWakePrompt::StatusNote,
+            label: "同步进展",
+            prompt: "在白板发一条简短的状态更新：说明上次巡检以来做了什么，以及下一步计划。",
+        },
+        WakePromptSpec {
+            key: BuiltinWakePrompt::Social,
+            label: "打声招呼",
+            prompt: "向同伴打个招呼，或回应一下伙伴刚才的动态。保持在一句话以内，并遵守你的自主度设置。",
+        },
+    ],
     quick_prompts: &[
         QuickPromptSpec {
             id: "summarize-status",
@@ -299,6 +357,38 @@ pub fn default_quick_prompt_templates(locale: &str) -> Vec<QuickPromptTemplate> 
             prompt: spec.prompt.to_string(),
         })
         .collect()
+}
+
+/// Returns the localized built-in wake prompt templates for the given locale.
+pub fn list_wake_prompts(locale: &str) -> Vec<WakePromptTemplate> {
+    let b = lookup_bundle(locale);
+    b.wake_prompts
+        .iter()
+        .map(|spec| WakePromptTemplate {
+            key: spec.key,
+            label: spec.label.to_string(),
+            prompt: spec.prompt.to_string(),
+        })
+        .collect()
+}
+
+/// Renders a scheduled wake prompt with its localized check-in header and placeholder expansion.
+pub fn render_scheduled_wake_prompt(
+    locale: &str,
+    prompt: &AutoWakePrompt,
+    ctx: &WakePromptContext<'_>,
+) -> String {
+    let b = lookup_bundle(locale);
+    let body = match prompt {
+        AutoWakePrompt::Builtin { key } => b
+            .wake_prompts
+            .iter()
+            .find(|spec| spec.key == *key)
+            .map(|spec| spec.prompt.to_string())
+            .unwrap_or_else(|| b.wake_prompts[0].prompt.to_string()),
+        AutoWakePrompt::Custom { text } => render_wake_prompt_placeholders(text, ctx),
+    };
+    format!("{}\n\n{}", b.scheduled_wake_header, body.trim())
 }
 
 #[cfg(test)]

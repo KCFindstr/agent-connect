@@ -43,6 +43,8 @@ use crate::chat::{broadcast_entry, ChatCapture};
 use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
 
+mod auto_wake;
+mod forks;
 mod inbox;
 mod pinned;
 
@@ -81,10 +83,16 @@ fn activity_turn_detail(summary: Option<&str>) -> Option<String> {
 }
 
 struct InterruptResult {
+    target: ThreadScope,
     seat_id: SeatId,
     expected_turn_id: Option<String>,
     attempted_turn_id: Option<String>,
     result: Result<bool, CoreRejection>,
+}
+
+struct InterruptCacheEntry {
+    gate: Arc<Mutex<()>>,
+    last: Option<InterruptResult>,
 }
 
 /// Coordinates live 5-axis runtime snapshots, account-level auth/rate-limit throttling,
@@ -116,7 +124,7 @@ pub struct RuntimeManager {
     /// Shared seat command catalogs guarded against reserved `guild:` / `acr:` spoofing (#18).
     command_catalogs: RwLock<Option<Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>>>,
     /// Bounded in-memory idempotency cache for `interrupt_seat_turn` `clientRequestId` retries (FE-P0-07).
-    recent_interrupts: Mutex<HashMap<(String, String), InterruptResult>>,
+    recent_interrupts: Mutex<HashMap<(String, String), InterruptCacheEntry>>,
     queue_publication: Mutex<()>,
     startup_drain_limit: std::sync::Mutex<std::time::Duration>,
     worktrees: Arc<crate::worktree::WorktreeManager>,
@@ -130,6 +138,8 @@ pub struct RuntimeManager {
     pinned_sessions: Mutex<HashMap<SeatId, pinned::PinnedSessionHandle>>,
     /// Single-flight + cooldown gate preventing burst `agy usage --json` requests.
     agy_quota_refresh: Arc<std::sync::Mutex<AgyQuotaRefreshState>>,
+    /// In-memory fast-path gate avoiding DB work in `sweep_scheduled_wakes` when idle or off.
+    scheduled_wake_gate: RwLock<auto_wake::ScheduledWakeGate>,
 }
 
 #[derive(Default)]
@@ -219,6 +229,7 @@ impl RuntimeManager {
             seat_user_asleep: RwLock::new(HashMap::new()),
             pinned_sessions: Mutex::new(HashMap::new()),
             agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
+            scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
         }
     }
 
@@ -514,6 +525,7 @@ impl RuntimeManager {
                 ),
                 updated_at: now,
                 workspace: None,
+                next_scheduled_wake_at: None,
             });
         snapshot.user_paused = seat.user_paused;
         snapshot.derived_animation = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
@@ -645,9 +657,24 @@ impl RuntimeManager {
 
     async fn record_fork_fallback_notice(&self, seat: &SeatInstance, op_id: &str, locale: &str) {
         let text = if locale.starts_with("zh") {
-            "CLI 无法 Fork 这段对话，已开启新会话：这位伙伴不记得上方复制的消息。"
+            "无法继承会话，消息未发送。请重试或新建伙伴。"
         } else {
-            "The CLI could not fork this conversation, so this agent started a fresh session and does not remember the copied messages above."
+            "History unavailable. Message not sent. Retry or add a new agent."
+        };
+        self.record_fork_notice(seat, op_id, locale, text.to_owned())
+            .await;
+    }
+
+    async fn record_fork_trust_changed_notice(
+        &self,
+        seat: &SeatInstance,
+        op_id: &str,
+        locale: &str,
+    ) {
+        let text = if locale.starts_with("zh") {
+            "Fork 后项目信任状态已变更，消息未发送。请恢复先前的信任设置，或新建伙伴。"
+        } else {
+            "Project trust changed since the fork. Message not sent. Restore the previous trust setting or add a new agent."
         };
         self.record_fork_notice(seat, op_id, locale, text.to_owned())
             .await;
@@ -849,42 +876,70 @@ impl RuntimeManager {
                 )
                 .await;
         };
-        let mut cache = self.recent_interrupts.lock().await;
         let cache_key = (principal.canonical_id(), key.clone());
+        let gate = {
+            let mut cache = self.recent_interrupts.lock().await;
+            if cache.len() >= 2048 {
+                cache.retain(|_, entry| Arc::strong_count(&entry.gate) > 1);
+            }
+            Arc::clone(
+                &cache
+                    .entry(cache_key.clone())
+                    .or_insert_with(|| InterruptCacheEntry {
+                        gate: Arc::new(Mutex::new(())),
+                        last: None,
+                    })
+                    .gate,
+            )
+        };
+        let _req_guard = gate.lock().await;
         let mut attempted_turn_id = None;
         let mut target_turn_id = expected_turn_id.clone();
-        if let Some(previous) = cache.get(&cache_key) {
-            if &previous.seat_id != seat_id || previous.expected_turn_id != expected_turn_id {
-                return Err(CoreError::rejected(
-                    RejectionCode::IdempotencyConflict,
-                    "interrupt clientRequestId already used for a different seat or expectedTurnId",
-                ));
+        {
+            let cache = self.recent_interrupts.lock().await;
+            if let Some(previous) = cache.get(&cache_key).and_then(|entry| entry.last.as_ref()) {
+                if &previous.seat_id != seat_id
+                    || previous.target != target_thread
+                    || previous.expected_turn_id != expected_turn_id
+                {
+                    return Err(CoreError::rejected(
+                        RejectionCode::IdempotencyConflict,
+                        "interrupt clientRequestId already used for a different seat or expectedTurnId",
+                    ));
+                }
+                if previous.attempted_turn_id.is_none() || previous.result.is_ok() {
+                    return previous
+                        .result
+                        .clone()
+                        .map_err(|err| CoreError::rejected(err.code, err.message));
+                }
+                attempted_turn_id.clone_from(&previous.attempted_turn_id);
+                target_turn_id.clone_from(&attempted_turn_id);
             }
-            if previous.attempted_turn_id.is_none() || previous.result.is_ok() {
-                return previous
-                    .result
-                    .clone()
-                    .map_err(|err| CoreError::rejected(err.code, err.message));
-            }
-            attempted_turn_id.clone_from(&previous.attempted_turn_id);
-            target_turn_id.clone_from(&attempted_turn_id);
         }
         let result = self
             .interrupt_once(
                 principal,
                 seat_id,
-                target_thread,
+                target_thread.clone(),
                 target_turn_id,
                 Some(key.clone()),
                 &mut attempted_turn_id,
             )
             .await;
-        if cache.len() >= 2048 {
-            cache.clear();
-        }
-        cache.insert(
-            cache_key,
-            InterruptResult {
+        {
+            let mut cache = self.recent_interrupts.lock().await;
+            if cache.len() >= 2048 {
+                cache.retain(|_, entry| Arc::strong_count(&entry.gate) > 1);
+            }
+            let entry = cache
+                .entry(cache_key)
+                .or_insert_with(|| InterruptCacheEntry {
+                    gate: Arc::clone(&gate),
+                    last: None,
+                });
+            entry.last = Some(InterruptResult {
+                target: target_thread,
                 seat_id: seat_id.clone(),
                 expected_turn_id,
                 attempted_turn_id,
@@ -892,8 +947,8 @@ impl RuntimeManager {
                     .as_ref()
                     .copied()
                     .map_err(CoreError::to_wire_rejection),
-            },
-        );
+            });
+        }
         result
     }
 
@@ -925,6 +980,51 @@ impl RuntimeManager {
             }
             return Ok(false);
         };
+
+        // Child work may outlive the lead. Never read or mark the lead operation for it.
+        if matches!(target_thread, ThreadScope::Child { .. }) {
+            self.store.authorize_child_stop(principal, seat_id).await?;
+            let Some(turn_id) = session
+                .child_turn_id(&target_thread)
+                .await
+                .map_err(|err| CoreError::rejected(RejectionCode::Conflict, err.to_string()))?
+            else {
+                return Ok(false);
+            };
+            if expected_turn_id
+                .as_ref()
+                .is_some_and(|expected| expected != &turn_id)
+            {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "Subagent turn changed",
+                ));
+            }
+            *attempted_turn_id = Some(turn_id.clone());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.send_fenced(
+                    &fence,
+                    DriverRequest::InterruptTurn {
+                        correlation_id: client_request_id,
+                        turn_id: Some(turn_id),
+                        target_thread,
+                        child_thread_lineage: Vec::new(),
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| {
+                CoreError::rejected(
+                    RejectionCode::ServiceUnavailable,
+                    "timed out sending fenced interrupt to live driver session",
+                )
+            })?
+            .map_err(|err| {
+                CoreError::rejected(RejectionCode::ServiceUnavailable, err.to_string())
+            })?;
+            return Ok(true);
+        }
 
         let live_turn = active_turn_lock.read().await;
         let live_turn_id = live_turn.clone();
@@ -1365,8 +1465,23 @@ impl RuntimeManager {
                         None
                     }
                 };
-                let sleep_ms = next_inbox
-                    .map(|at| at.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64)
+                let next_scheduled = match manager.sweep_scheduled_wakes().await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        tracing::warn!(%error, "scheduled wake sweep failed");
+                        None
+                    }
+                };
+                let next_due = match (next_inbox, next_scheduled) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                let sleep_ms = next_due
+                    .map(|at| {
+                        at.saturating_sub(Utc::now().timestamp_millis())
+                            .clamp(1, 2_000) as u64
+                    })
                     .unwrap_or(2_000);
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
@@ -1566,30 +1681,6 @@ impl RuntimeManager {
                     self.refuse_launch(&op, err).await;
                     return;
                 }
-            }
-        }
-
-        if !seat.model_slug.is_empty() {
-            let health = self.provider_smart_health.read().await;
-            let unavailable = health.get(&seat.harness).is_some_and(|health| {
-                health.auth == acr_core::harness_health::HarnessAuth::SignedIn
-                    && !health.models.is_empty()
-                    && !health.models.iter().any(|model| {
-                        model.id == seat.model_slug
-                            || model.quota_model_slug.as_deref() == Some(&seat.model_slug)
-                    })
-            });
-            if unavailable {
-                let reason = format!("The CLI did not list model {}.", seat.model_slug);
-                let code = RejectionCode::UnsupportedModel;
-                let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                    daemon_epoch: self.store.daemon_epoch(),
-                    seat_id: seat.seat_id.clone(),
-                    rejection: CoreError::rejected(code, &reason).to_wire_rejection(),
-                });
-                self.settle_pre_send_rejection(&op.op_id, &reason, code)
-                    .await;
-                return;
             }
         }
 
@@ -1830,36 +1921,27 @@ impl RuntimeManager {
             };
 
             if prior_resume.is_none() {
-                match self.store.load_pending_seat_fork(&seat.seat_id).await {
+                match self.store.load_seat_fork_origin(&seat.seat_id).await {
                     Ok(Some(fork)) => {
-                        // All three CLIs fork into a different folder (verified live: Claude Code
-                        // 2.1.340, Codex, agy 1.5.27), so only a trust change blocks the native fork.
                         if fork.trust_profile == trust_profile {
-                            prior_resume = Some(ResumeBinding {
-                                claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
-                                    acr_drivers::protocol::ClaudeFork {
-                                        resume_at: None,
-                                        session_id: fork.fork_id,
-                                    }
-                                }),
-                                harness_session_id: fork.source_session,
-                                canonical_cwd: fork.canonical_cwd,
-                                trust_profile: fork.trust_profile,
-                                fork_session: true,
-                            });
+                            prior_resume = Some(forks::binding(fork, &cwd));
                         } else {
-                            // The trust profile changed since the fork, so the native session is not
-                            // reused: say so instead of silently launching an empty session.
-                            self.record_fork_fallback_notice(&seat, &op.op_id, &locale)
+                            self.record_fork_trust_changed_notice(&seat, &op.op_id, &locale)
                                 .await;
-                            let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                            self.settle_pre_send_rejection(
+                                &op.op_id,
+                                "Project trust changed since the fork. Restore the previous trust setting or add a new agent.",
+                                RejectionCode::WorkspaceUntrusted,
+                            )
+                            .await;
+                            return;
                         }
                     }
                     Ok(None) => {}
                     Err(error) => {
                         self.settle_pre_send_failure(
                             &op.op_id,
-                            &format!("Could not read pending seat fork: {error}"),
+                            &format!("Could not read native fork: {error}"),
                         )
                         .await;
                         return;
@@ -1907,6 +1989,9 @@ impl RuntimeManager {
                 project.collaboration_mode,
                 seat.autonomy_mode,
                 persona_section.as_deref(),
+                Some(&cwd),
+                (workspace.kind == acr_core::runtime::WorkspaceKind::Worktree)
+                    .then_some((&workspace.branch_ref, &workspace.base_oid)),
             );
             let world_skill_dir = self
                 .provision_world_skill_dir(&connection_id, &launch_prompt)
@@ -2242,7 +2327,21 @@ impl RuntimeManager {
             if session.fork_fell_back() {
                 self.record_fork_fallback_notice(&seat, &op.op_id, &locale)
                     .await;
-                let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                // Do not send the prompt to an empty fallback. Preserve the fork for retry.
+                self.teardown_and_finalize(
+                    &seat.seat_id,
+                    &op.op_id,
+                    OperationState::Dispatching,
+                    Some(OperationState::Failed),
+                    None,
+                    &session,
+                    session.fence(),
+                    leased_worktree,
+                    mcp_config_path.as_deref(),
+                    world_skill_dir.as_deref(),
+                )
+                .await;
+                return;
             }
             let fence = session.fence().clone();
             if let Some(snapshot) = self.seats.write().await.get_mut(&seat.seat_id) {
@@ -2255,7 +2354,7 @@ impl RuntimeManager {
                     .await
                     .is_ok()
                 {
-                    let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                    let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
                 }
             }
 
@@ -2271,6 +2370,7 @@ impl RuntimeManager {
             .await;
             current_briefing.native_session_id = fence.harness_session_id.clone();
             current_briefing.actual_model = session.reported_model().await;
+            current_briefing.actual_effort = session.reported_effort();
             if channels.world_tools_available {
                 current_briefing.tools = launch_tools;
             }
@@ -2335,26 +2435,48 @@ impl RuntimeManager {
         // Build typed DriverRequest preserving child_handle, attributed context, expected_turn_id,
         // RegistryCommand dispatch semantics, and localized Project-Talk / subagent relay framing (P1-03, P1-04, #11).
         let wake = op.kind == OperationKind::AgentWake;
+        let scheduled_wake = op.kind == OperationKind::ScheduledWake;
         let mut peer_items = Vec::new();
-        if !matches!(intent.input, PromptInputEnvelope::RegistryCommand { .. })
+        let starts_turn = op.kind != OperationKind::SlashCommand
             && intent.expected_turn_id.is_none()
-            && op.target_thread == ThreadScope::Lead
-        {
-            let result = self
-                .store
-                .claim_inbox_turn(&seat.seat_id, &op.op_id, wake, Utc::now())
-                .await;
-            match result {
-                Ok(items) if !wake || !items.is_empty() => peer_items = items,
-                result => {
-                    if let Err(error) = result {
+            && op.target_thread == ThreadScope::Lead;
+        if starts_turn {
+            let claimed = if scheduled_wake {
+                match self
+                    .store
+                    .claim_scheduled_wake_turn(&seat.seat_id, &op.op_id, Utc::now())
+                    .await
+                {
+                    Ok(Some(items)) => Ok(items),
+                    Ok(None) => Err(None),
+                    Err(error) => Err(Some(error)),
+                }
+            } else {
+                match self
+                    .store
+                    .claim_inbox_turn(&seat.seat_id, &op.op_id, wake, Utc::now())
+                    .await
+                {
+                    Ok(items) if !wake || !items.is_empty() => Ok(items),
+                    Ok(_) => Err(None),
+                    Err(error) => Err(Some(error)),
+                }
+            };
+            match claimed {
+                Ok(items) => peer_items = items,
+                Err(maybe_err) => {
+                    if let Some(error) = maybe_err {
                         tracing::warn!(%error, "could not prepare the inbox for dispatch");
                     }
                     self.teardown_and_finalize(
                         &seat.seat_id,
                         &op.op_id,
                         OperationState::Dispatching,
-                        Some(OperationState::Failed),
+                        Some(if scheduled_wake {
+                            OperationState::Interrupted
+                        } else {
+                            OperationState::Failed
+                        }),
                         None,
                         &session,
                         &fence,
@@ -2367,7 +2489,25 @@ impl RuntimeManager {
                 }
             }
         }
-        let raw_prompt = intent.prompt_text();
+        let raw_prompt = match &intent.input {
+            PromptInputEnvelope::RegistryCommand { request } if starts_turn => {
+                // The driver supplies the native spelling. Keep review data distinct from the task.
+                match &request.structured_args {
+                    Some(acr_core::commands::CommandArgs::Context { blocks })
+                        if !blocks.is_empty() =>
+                    {
+                        let data = serde_json::to_string(blocks).unwrap_or_default();
+                        format!(
+                            "{}\n\n{}",
+                            request.args,
+                            acr_drivers::ndjson::format_attributed_context("context", &data)
+                        )
+                    }
+                    _ => request.args.clone(),
+                }
+            }
+            _ => intent.prompt_text(),
+        };
         let localized_prompt = match op.kind {
             OperationKind::ProjectTalk => {
                 render_project_talk_prompt(&locale, &project.name, &raw_prompt)
@@ -2385,9 +2525,6 @@ impl RuntimeManager {
             }
             _ => raw_prompt,
         };
-        let starts_turn = !matches!(intent.input, PromptInputEnvelope::RegistryCommand { .. })
-            && intent.expected_turn_id.is_none()
-            && op.target_thread == ThreadScope::Lead;
         // A conversation learns its persona from the instructions of its first launch. Later
         // changes reach it once, in front of the next prompt, because a CLI may keep the
         // instructions it started with. The stored prompt stays what the user typed.
@@ -2426,28 +2563,29 @@ impl RuntimeManager {
                 None => {}
             }
         }
-        let localized_prompt = match persona_note {
-            Some(note) => format!("{note}\n\n{localized_prompt}"),
-            None => localized_prompt,
-        };
-        let localized_prompt = format!(
-            "{}{localized_prompt}",
-            acr_core::inbox::quote_inbox(&peer_items, &locale)
+        let is_registry_command = matches!(
+            &intent.input,
+            PromptInputEnvelope::RegistryCommand { .. }
         );
-        let localized_prompt = if starts_turn && op.kind != OperationKind::SlashCommand {
-            acr_core::prompt_templates::with_project_instructions(
-                &localized_prompt,
-                project.custom_instructions_md.as_deref(),
-            )
-        } else {
-            localized_prompt
-        };
+        let localized_prompt = assemble_turn_prompt(
+            localized_prompt,
+            is_registry_command,
+            starts_turn,
+            persona_note.as_deref(),
+            &peer_items,
+            project.custom_instructions_md.as_deref(),
+            &locale,
+        );
         let mut conversation = fence.harness_session_id.clone();
         let driver_req = match (&intent.input, &intent.expected_turn_id) {
             (PromptInputEnvelope::RegistryCommand { request }, _) => {
                 DriverRequest::InvokeMappedRpc {
                     command_id: request.command_id.clone(),
-                    args: request.args.clone(),
+                    args: if starts_turn {
+                        localized_prompt
+                    } else {
+                        request.args.clone()
+                    },
                     client_request_id: op.client_request_id.clone(),
                 }
             }
@@ -2641,7 +2779,7 @@ impl RuntimeManager {
                             .await
                             .is_ok()
                         {
-                            let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                            let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
                         }
                         conversation = Some(harness_session_id.clone());
                         if let Some(handle) =
@@ -2933,6 +3071,13 @@ impl RuntimeManager {
                                 }
                                 if wake {
                                     self.note_agent_wake_started(&seat, &op).await;
+                                } else if scheduled_wake {
+                                    self.note_scheduled_wake_started(
+                                        &seat,
+                                        &updated,
+                                        intent.wake_prompt_key,
+                                    )
+                                    .await;
                                 }
                                 record_and_broadcast_activity(
                                     &self.store,
@@ -3364,15 +3509,12 @@ impl RuntimeManager {
                 }
             }
             if conversation.is_some() {
-                let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
             }
             if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
                 broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
             }
-            self.last_awake_at
-                .write()
-                .await
-                .insert(seat.seat_id.clone(), Utc::now());
+            self.on_seat_turn_finished(&seat.seat_id, Utc::now()).await;
             self.park_pinned_session(
                 pinned::PinnedSessionResources {
                     seat,
@@ -3419,7 +3561,7 @@ impl RuntimeManager {
             }
         }
         if conversation.is_some() {
-            let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+            let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
         }
         if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
             broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
@@ -3567,8 +3709,6 @@ impl RuntimeManager {
         let Some(catalogs) = self.command_catalogs.read().await.clone() else {
             return;
         };
-        let mut merged = acr_core::command_registry::builtin_guild_commands();
-        merged.extend(entries);
         let revision = {
             let mut guard = catalogs.write().await;
             let revision = guard.get(seat_id).map_or(1, |current| {
@@ -3582,7 +3722,7 @@ impl RuntimeManager {
                     scope: None,
                     stale: false,
                     cached: false,
-                    entries: merged,
+                    entries,
                     updated_at: Utc::now(),
                 },
             );
@@ -3649,7 +3789,7 @@ impl RuntimeManager {
                     .await
                     .is_ok()
                 {
-                    let _ = self.store.clear_pending_seat_fork(&seat_id).await;
+                    let _ = self.store.clear_seat_fork_origin(&seat_id).await;
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return;
@@ -4072,11 +4212,14 @@ impl RuntimeManager {
         cleanup_temp_mcp_config(mcp_config_path);
         cleanup_temp_world_skill_dir(world_skill_dir);
 
-        // Record turn completion time so the character stays visually awake for `stay_awake_minutes`.
-        self.last_awake_at
-            .write()
-            .await
-            .insert(seat_id.clone(), Utc::now());
+        // Only count as work ("Stay awake after work") and reset auto-wake timers when a turn
+        // actually started (`Accepted`). Claim-time rejections / pre-send failures must not trigger
+        // stay-awake or reset the wake schedule.
+        if current_state == OperationState::Accepted {
+            self.on_seat_turn_finished(seat_id, Utc::now()).await;
+        } else {
+            self.mark_scheduled_wake_dirty().await;
+        }
 
         self.update_seat_axes_with_fence(
             seat_id,
@@ -4373,27 +4516,26 @@ impl RuntimeManager {
             if snapshot.actual_model.is_none() {
                 snapshot.actual_model = session.reported_model().await;
             }
+            snapshot.actual_effort = session.reported_effort();
             Some(snapshot)
         } else {
             None
         };
         let mut blocked_code = None;
-        let managed_path = match self.store.lookup_seat_workspace(seat_id).await? {
+        let worktree = match self.store.lookup_seat_workspace(seat_id).await? {
             SeatWorkspaceLookup::ActiveWorktree(path) => self
                 .store
                 .seat_managed_worktree(seat_id, &path)
                 .await?
-                .filter(|worktree| Some(&worktree.repo_path) == project.repo_path.as_ref())
-                .map(|_| path),
+                .filter(|worktree| Some(&worktree.repo_path) == project.repo_path.as_ref()),
             SeatWorkspaceLookup::InactiveWorktree { .. } => {
                 blocked_code = Some(RejectionCode::Conflict);
                 None
             }
             SeatWorkspaceLookup::NoBinding => None,
         };
-        let managed = managed_path.is_some();
-        let cwd = if managed || blocked_code.is_some() {
-            managed_path
+        let cwd = if worktree.is_some() || blocked_code.is_some() {
+            worktree.as_ref().map(|tree| tree.worktree_path.clone())
         } else {
             match project.repo_path.as_ref() {
                 Some(path) => Some(path.clone()),
@@ -4421,20 +4563,9 @@ impl RuntimeManager {
                         fork_session: false,
                     });
                 }
-            } else if let Some(fork) = self.store.load_pending_seat_fork(&seat.seat_id).await? {
+            } else if let Some(fork) = self.store.load_seat_fork_origin(&seat.seat_id).await? {
                 if fork.trust_profile == trust_profile {
-                    resume = Some(ResumeBinding {
-                        claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
-                            acr_drivers::protocol::ClaudeFork {
-                                resume_at: None,
-                                session_id: fork.fork_id,
-                            }
-                        }),
-                        harness_session_id: fork.source_session,
-                        canonical_cwd: fork.canonical_cwd,
-                        trust_profile: fork.trust_profile,
-                        fork_session: true,
-                    });
+                    resume = Some(forks::binding(fork, cwd.as_deref().unwrap_or_default()));
                 }
             }
         }
@@ -4451,6 +4582,10 @@ impl RuntimeManager {
             project.collaboration_mode,
             seat.autonomy_mode,
             section.as_deref(),
+            cwd.as_deref(),
+            worktree
+                .as_ref()
+                .map(|tree| (tree.branch_ref.as_str(), tree.base_oid.as_str())),
         );
         let can_provision = self.ipc_bootstrap.read().await.is_some();
         let with_tools = can_provision
@@ -4698,9 +4833,7 @@ impl RuntimeManager {
             .read()
             .await
             .get(&HarnessKind::Acp)
-            .is_some_and(|health| {
-                health.auth == acr_core::harness_health::HarnessAuth::SignedOut
-            })
+            .is_some_and(|health| health.auth == acr_core::harness_health::HarnessAuth::SignedOut)
         {
             return;
         }
@@ -4713,7 +4846,8 @@ impl RuntimeManager {
                 return;
             }
             if let Some(last) = gate.last_attempt {
-                if now.saturating_duration_since(last) < agy_quota_cooldown(gate.consecutive_failures)
+                if now.saturating_duration_since(last)
+                    < agy_quota_cooldown(gate.consecutive_failures)
                 {
                     return;
                 }
@@ -4882,9 +5016,13 @@ impl RuntimeManager {
                     derived_animation: derived,
                     updated_at: now,
                     workspace: None,
+                    next_scheduled_wake_at: None,
                 },
             );
         }
+        drop(map);
+        drop(asleep_map);
+        self.recompute_all_scheduled_wakes(true).await;
         Ok(())
     }
 
@@ -5168,6 +5306,7 @@ impl RuntimeManager {
                 derived_animation: derived,
                 updated_at: Utc::now(),
                 workspace: None,
+                next_scheduled_wake_at: None,
             });
         entry.transport = transport;
         entry.binding = binding;
@@ -5696,6 +5835,7 @@ mod health_tests {
                         requested_model: None,
                         effort: None,
                         actual_model: None,
+                        actual_effort: None,
                         native_session_id: None,
                         project_instruction_files: Vec::new(),
                         trust_profile: seat.trust_profile,
@@ -5873,6 +6013,7 @@ mod health_tests {
                         requested_model: None,
                         effort: None,
                         actual_model: None,
+                        actual_effort: None,
                         native_session_id: None,
                         project_instruction_files: Vec::new(),
                         trust_profile: seat.trust_profile,
@@ -5919,7 +6060,12 @@ mod health_tests {
             )
             .await;
         assert_eq!(
-            runtime.get_snapshot(&seat.seat_id).await.unwrap().subagents.len(),
+            runtime
+                .get_snapshot(&seat.seat_id)
+                .await
+                .unwrap()
+                .subagents
+                .len(),
             2
         );
         let _ = std::iter::from_fn(|| events.try_recv().ok()).count();
@@ -6080,12 +6226,30 @@ mod health_tests {
             &self.fence
         }
 
+        async fn child_turn_id(
+            &self,
+            scope: &ThreadScope,
+        ) -> acr_drivers::protocol::DriverResult<Option<String>> {
+            assert!(matches!(scope, ThreadScope::Child { child_id, .. } if child_id == "worker"));
+            Ok(Some("worker-turn".into()))
+        }
+
         async fn send_fenced(
             &self,
             fence: &SessionFence,
             request: DriverRequest,
         ) -> acr_drivers::protocol::DriverResult<()> {
             assert_eq!(&self.fence, fence);
+            if let DriverRequest::InterruptTurn {
+                target_thread: ThreadScope::Child { child_id, .. },
+                turn_id,
+                ..
+            } = &request
+            {
+                assert_eq!(child_id, "worker");
+                assert_eq!(turn_id.as_deref(), Some("worker-turn"));
+                return Ok(());
+            }
             assert!(
                 matches!(request, DriverRequest::InterruptTurn { turn_id: Some(turn), .. } if turn == "acknowledged")
             );
@@ -6153,6 +6317,27 @@ mod health_tests {
                 policy_stop: Arc::new(Notify::new()),
             },
         );
+        assert!(runtime
+            .interrupt_seat_turn(
+                &Principal::Desktop,
+                &op.seat_id,
+                ThreadScope::Child {
+                    child_id: "worker".into(),
+                    native_thread_id: Some("worker".into())
+                },
+                None,
+                Some("stop-child".into()),
+            )
+            .await
+            .unwrap());
+        assert_eq!(active.read().await.as_deref(), Some("acknowledged"));
+        let lead_stop: Option<String> =
+            sqlx::query_scalar("SELECT stop_request_id FROM operations WHERE op_id = ?")
+                .bind(&op.op_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(lead_stop, None);
         let stop = || {
             runtime.interrupt_seat_turn(
                 &Principal::Desktop,
@@ -6514,13 +6699,9 @@ impl RuntimeManager {
             return empty(RewindOutcome::Unsupported);
         }
         if checkpoint.is_some() || seat.harness == HarnessKind::Codex {
-            let workspace = crate::workspaces::choose_workspace(
-                &self.store,
-                &self.worktrees,
-                &seat,
-                &project,
-            )
-            .await?;
+            let workspace =
+                crate::workspaces::choose_workspace(&self.store, &self.worktrees, &seat, &project)
+                    .await?;
             if workspace.path != prior_cwd {
                 return empty(RewindOutcome::Stale);
             }
@@ -6706,5 +6887,118 @@ impl RuntimeManager {
             files_restored,
             skipped,
         })
+    }
+}
+
+fn assemble_turn_prompt(
+    base_prompt: String,
+    is_registry_command: bool,
+    starts_turn: bool,
+    persona_note: Option<&str>,
+    peer_items: &[acr_core::inbox::InboxItem],
+    project_instructions: Option<&str>,
+    locale: &str,
+) -> String {
+    if is_registry_command && starts_turn {
+        let mut notes = Vec::new();
+        let project_note =
+            acr_core::prompt_templates::with_project_instructions("", project_instructions);
+        let project_note = project_note.trim();
+        if !project_note.is_empty() {
+            notes.push(project_note.to_owned());
+        }
+        let inbox_note = acr_core::inbox::quote_inbox(peer_items, locale);
+        let inbox_note = inbox_note.trim();
+        if !inbox_note.is_empty() {
+            notes.push(inbox_note.to_owned());
+        }
+        if let Some(note) = persona_note.map(str::trim).filter(|s| !s.is_empty()) {
+            notes.push(note.to_owned());
+        }
+        if notes.is_empty() {
+            return base_prompt;
+        }
+        let context = notes.join("\n\n");
+        if base_prompt.trim().is_empty() {
+            return format!("\n\n{context}");
+        }
+        return format!("{}\n\n{context}", base_prompt.trim_end());
+    }
+    let prompt = match persona_note {
+        Some(note) => format!("{note}\n\n{base_prompt}"),
+        None => base_prompt,
+    };
+    let prompt = format!("{}{prompt}", acr_core::inbox::quote_inbox(peer_items, locale));
+    if starts_turn {
+        acr_core::prompt_templates::with_project_instructions(&prompt, project_instructions)
+    } else {
+        prompt
+    }
+}
+
+#[cfg(test)]
+mod prompt_assembly_tests {
+    use super::assemble_turn_prompt;
+    use acr_core::inbox::{InboxItem, InboxKind, InboxState};
+
+    #[test]
+    fn registry_command_keeps_user_args_first_and_appends_context_after_blank_line() {
+        let peer = InboxItem {
+            id: "msg-1".into(),
+            target_seat_id: "seat-1".into(),
+            from_seat_id: Some("seat-2".into()),
+            sender_name: "Codex".into(),
+            kind: InboxKind::Notify,
+            text: "Tests pass".into(),
+            post_id: "post-1".into(),
+            root_id: "root-1".into(),
+            depth: 0,
+            created_at: chrono::Utc::now(),
+            state: InboxState::Pending,
+            delivered_at: None,
+            delivered_op_id: None,
+            drop_reason: None,
+        };
+        let prompt = assemble_turn_prompt(
+            "src/lib.rs --strict".into(),
+            true,
+            true,
+            Some("[Style update]"),
+            &[peer],
+            Some("Follow workspace conventions"),
+            "en",
+        );
+        assert!(prompt.starts_with("src/lib.rs --strict\n\n"));
+        let rest = prompt.strip_prefix("src/lib.rs --strict\n\n").unwrap();
+        assert!(rest.contains("Project instructions"));
+        assert!(rest.contains("Follow workspace conventions"));
+        assert!(rest.contains("Tests pass"));
+        assert!(rest.ends_with("[Style update]"));
+
+        let empty_args = assemble_turn_prompt(
+            String::new(),
+            true,
+            true,
+            None,
+            &[],
+            Some("Follow workspace conventions"),
+            "en",
+        );
+        assert!(empty_args.starts_with("\n\nProject instructions"));
+    }
+
+    #[test]
+    fn regular_turn_prepends_project_instructions_and_persona_note() {
+        let prompt = assemble_turn_prompt(
+            "fix the bug".into(),
+            false,
+            true,
+            Some("[Style update]"),
+            &[],
+            Some("Follow workspace conventions"),
+            "en",
+        );
+        assert!(prompt.starts_with("Project instructions"));
+        assert!(prompt.ends_with("[Style update]\n\nfix the bug"));
     }
 }

@@ -1,5 +1,5 @@
 /** Setup step: which project, what it is called, and the folder its agents work in. */
-import type { ProjectPod, RepositoryInspection } from "@acr/shared-types";
+import type { ProjectId, ProjectPod, RepositoryInspection } from "@acr/shared-types";
 import { Check, Plus } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
@@ -81,7 +81,7 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
   const [busy, setBusy] = useState(false);
   const nextPath = path.trim() === "" ? null : path.trim();
   const nameOk = name.trim() !== "" && isValidProjectName(name);
-  const dirty = name.trim() !== pod.name || nextPath !== pod.repoPath;
+  const dirty = name.trim() !== pod.name || (canEditPath && nextPath !== pod.repoPath);
   const canSave = dirty && nameOk && !pathUnreadable && !busy;
 
   useEffect(() => {
@@ -114,7 +114,13 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
   );
 }
 
-export function ProjectStep({ onDirty }: { onDirty: (dirty: boolean) => void }): ReactElement {
+export interface ProjectStepProps {
+  onDirty: (dirty: boolean) => void;
+  onChooseProject?: (projectId: ProjectId) => void;
+  onNewProject?: () => void;
+}
+
+export function ProjectStep({ onDirty, onChooseProject, onNewProject }: ProjectStepProps): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
   const canFound = useGuildStore((state) => state.capabilities.podCreation && state.capabilities.buildEdit);
@@ -138,7 +144,11 @@ export function ProjectStep({ onDirty }: { onDirty: (dirty: boolean) => void }):
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    onClick={() => chooseProject(candidate.id)}
+                    onClick={() => {
+                      if (candidate.id === projectId) return;
+                      if (onChooseProject) onChooseProject(candidate.id);
+                      else chooseProject(candidate.id);
+                    }}
                     className={cx(
                       "flex w-full min-w-0 items-center gap-2.5 rounded-xl px-3 py-2 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40",
                       selected ? "bg-parchment-elevated shadow-md" : "bg-vellum/50 hover:bg-vellum",
@@ -164,8 +174,12 @@ export function ProjectStep({ onDirty }: { onDirty: (dirty: boolean) => void }):
                 leadingIcon={<Plus />}
                 className="self-start"
                 onClick={() => {
-                  leaveForProject();
-                  beginProjectCarpetPlacement();
+                  if (onNewProject) {
+                    onNewProject();
+                  } else {
+                    leaveForProject();
+                    beginProjectCarpetPlacement();
+                  }
                 }}
               >
                 {t("setup.project.new")}

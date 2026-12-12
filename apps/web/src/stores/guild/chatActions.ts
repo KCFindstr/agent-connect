@@ -75,6 +75,19 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         pushToast({ tone: "warning", title: translateCurrent("review.composer.limit") });
         return null;
       }
+      if (extras.command) {
+        if (target.kind !== "seat" || request.input.kind !== "literal_prompt") return null;
+        const blocks = request.input.attributedContext ?? [];
+        request.input = {
+          kind: "registry_command",
+          request: {
+            ...extras.command,
+            targetSeatId: target.seatId,
+            clientRequestId,
+            structuredArgs: blocks.length ? { kind: "context", blocks } : null,
+          },
+        };
+      }
       const optimistic = { ...humanMessage(trimmed, "sending"), clientRequestId, ...(attachments.length > 0 ? { attachments } : {}) };
       upsert(threadKey, optimistic);
       const targetProjectId =

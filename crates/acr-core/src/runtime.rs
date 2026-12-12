@@ -123,6 +123,7 @@ pub enum OperationKind {
     UserPrompt,
     SlashCommand,
     AgentWake,
+    ScheduledWake,
     ProjectTalk,
     SubagentDirectTurn,
     SubagentRelaySteer,
@@ -575,6 +576,8 @@ pub struct SeatRuntimeSnapshot {
     /// Filled in when a snapshot is read.
     #[serde(default)]
     pub workspace: Option<SeatWorkspaceView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_scheduled_wake_at: Option<DateTime<Utc>>,
 }
 
 impl SeatRuntimeSnapshot {

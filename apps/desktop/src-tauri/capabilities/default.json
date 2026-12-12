@@ -114,6 +114,7 @@
     "allow-log-frontend-event",
     "allow-get-settings",
     "allow-update-settings",
+    "allow-list-wake-prompts",
     "allow-get-companion-setup",
     "allow-save-companion-setup",
     "allow-restart-for-companion",

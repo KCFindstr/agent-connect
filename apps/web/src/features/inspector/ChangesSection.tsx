@@ -15,8 +15,16 @@ import type { JewelTone } from "../../ui";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx, pushToast } from "../../ui";
 import { buildPeerReviewRecipients, type PeerDiffReviewFile, type PeerDiffReviewInput } from "../review/peerDiffReview";
 import { PeerReviewPickerModal } from "../review/PeerReviewPickerModal";
-import { diffReviewKey } from "../review/reviewDraftStore";
-import { GitCommitBox, GitFileActionButtons, GitWorkingTreeHeader, useGitActionRunner } from "./GitActionsBar";
+import { diffReviewKey, projectDiffReviewKey } from "../review/reviewDraftStore";
+import {
+  GitCommitBox,
+  GitFileActionButtons,
+  GitWorkingTreeHeader,
+  splitWorkingTreeFiles,
+  useGitActionRunner,
+  type WorkingTreeScopedFile,
+} from "./GitActionsBar";
+import { WorkspaceCheckoutActionsMenu } from "./WorkspaceCheckoutActionsMenu";
 import type { DiffReviewTarget } from "../shared/DiffBlock";
 import { DiffBlock } from "../shared/DiffBlock";
 import { useFormatters } from "../shared/format";
@@ -422,10 +430,129 @@ function ByTurn({ seat }: { seat: SeatInstance }): ReactElement {
   );
 }
 
+function ScopedFileList({
+  scope,
+  entries,
+  truncated,
+  projectId,
+  seatId,
+  revision,
+  busy,
+  onRunAction,
+}: {
+  scope: "staged" | "unstaged";
+  entries: readonly WorkingTreeScopedFile[];
+  truncated: boolean;
+  projectId: ProjectId;
+  seatId?: SeatId;
+  revision: number;
+  busy: boolean;
+  onRunAction: ReturnType<typeof useGitActionRunner>["run"];
+}): ReactElement | null {
+  const { t } = useI18n();
+  if (entries.length === 0) return null;
+  const label = scope === "staged" ? t("git.section.staged") : t("git.section.unstaged");
+  const tone: JewelTone = scope === "staged" ? "mint" : "gold";
+  return (
+    <div className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated shadow-xs" data-git-scope={scope}>
+      <div className="flex items-center gap-1.5 border-b border-gold/30 px-2.5 py-1">
+        <GuildBadge size="sm" tone={tone} className="text-[10.5px]">
+          {label}
+        </GuildBadge>
+        <span className="text-[11px] font-bold text-ink-muted tabular-nums">
+          {truncated
+            ? t("git.filesTruncated", { count: entries.length })
+            : t(entries.length === 1 ? "changes.files.one" : "changes.files", { count: entries.length })}
+        </span>
+      </div>
+      <ul className="flex flex-col px-1 py-1">
+        {entries.map((entry) => (
+          <FileRow
+            key={`${scope}:${entry.file.path}`}
+            path={entry.file.path}
+            oldPath={entry.oldPath}
+            kind={entry.status}
+            additions={entry.additions}
+            deletions={entry.deletions}
+            binary={entry.binary}
+            refreshKey={revision}
+            load={() =>
+              getClient().getWorkingTreeFileDiff(
+                seatId
+                  ? { projectId, seatId, path: entry.file.path, scope }
+                  : { projectId, path: entry.file.path, scope },
+              )
+            }
+            reviewKey={
+              seatId
+                ? diffReviewKey(seatId, `uncommitted:${scope}`, entry.file.path)
+                : projectDiffReviewKey(projectId, entry.file.path, scope)
+            }
+            projectId={projectId}
+            actions={
+              <GitFileActionButtons
+                file={entry.file}
+                scope={scope}
+                status={entry.status}
+                oldPath={entry.oldPath}
+                hasBothScopes={entry.hasBothScopes}
+                busy={busy}
+                onRunAction={onRunAction}
+              />
+            }
+          />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function WorkingTreeScopedSections({
+  projectId,
+  seatId,
+  tree,
+  revision,
+  busy,
+  onRunAction,
+}: {
+  projectId: ProjectId;
+  seatId?: SeatId;
+  tree: WorkingTreeChanges;
+  revision: number;
+  busy: boolean;
+  onRunAction: ReturnType<typeof useGitActionRunner>["run"];
+}): ReactElement | null {
+  const { staged, unstaged } = useMemo(() => splitWorkingTreeFiles(tree.files), [tree.files]);
+  if (staged.length === 0 && unstaged.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <ScopedFileList
+        scope="staged"
+        entries={staged}
+        truncated={tree.truncated}
+        projectId={projectId}
+        seatId={seatId}
+        revision={revision}
+        busy={busy}
+        onRunAction={onRunAction}
+      />
+      <ScopedFileList
+        scope="unstaged"
+        entries={unstaged}
+        truncated={tree.truncated}
+        projectId={projectId}
+        seatId={seatId}
+        revision={revision}
+        busy={busy}
+        onRunAction={onRunAction}
+      />
+    </div>
+  );
+}
+
 function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }): ReactElement {
   const { t } = useI18n();
   const { tree, loading, revision, refresh } = useWorkingTree(seat.projectId, seat.seatId, active);
-  const calls = getClient();
   const target = useMemo(() => ({ projectId: seat.projectId, seatId: seat.seatId }), [seat.projectId, seat.seatId]);
   const { busy, run } = useGitActionRunner(target, refresh);
   return (
@@ -435,32 +562,21 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{loading ? t("common.loading") : t("changes.failed")}</p>
       ) : !tree.git ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{t("changes.noGit")}</p>
-      ) : tree.files.length === 0 ? (
+      ) : tree.files.length === 0 && !tree.truncated ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{t("changes.clean")}</p>
       ) : (
         <>
-          <ul className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated px-1 py-1 shadow-xs">
-            {tree.files.map((file) => (
-              <FileRow
-                key={file.path}
-                path={file.path}
-                oldPath={file.oldPath}
-                kind={file.status}
-                additions={file.additions}
-                deletions={file.deletions}
-                binary={file.binary}
-                refreshKey={revision}
-                load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
-                reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
-                projectId={seat.projectId}
-                actions={<GitFileActionButtons file={file} busy={busy} onRunAction={run} />}
-              />
-            ))}
-          </ul>
+          <WorkingTreeScopedSections
+            projectId={seat.projectId}
+            seatId={seat.seatId}
+            tree={tree}
+            revision={revision}
+            busy={busy}
+            onRunAction={run}
+          />
           <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
         </>
       )}
-      {tree?.truncated ? <p className="text-[11.5px] text-ink-muted">{t("changes.listTruncated")}</p> : null}
     </div>
   );
 }
@@ -473,17 +589,20 @@ export function ChangesSection({ seat }: { seat: SeatInstance }): ReactElement {
   const [view, setView] = useState<ChangesView>("turns");
   return (
     <section className="flex flex-col gap-2" aria-label={t("changes.title")}>
-      <GuildTabs
-        idBase={idBase}
-        items={[
-          { id: "turns", label: t("changes.view.turns") },
-          { id: "tree", label: t("changes.view.tree") },
-        ]}
-        value={view}
-        onChange={setView}
-        dense
-        aria-label={t("changes.title")}
-      />
+      <div className="flex items-center justify-between gap-2">
+        <GuildTabs
+          idBase={idBase}
+          items={[
+            { id: "turns", label: t("changes.view.turns") },
+            { id: "tree", label: t("changes.view.tree") },
+          ]}
+          value={view}
+          onChange={setView}
+          dense
+          aria-label={t("changes.title")}
+        />
+        <WorkspaceCheckoutActionsMenu projectId={seat.projectId} seatId={seat.seatId} />
+      </div>
       <GuildTabPanel idBase={idBase} tabId="turns" active={view === "turns"}>
         {view === "turns" ? <ByTurn seat={seat} /> : null}
       </GuildTabPanel>

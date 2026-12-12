@@ -13,7 +13,7 @@ import type {
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
-  WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
+  WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
 
 import { isRejectionCode } from "./errors";
@@ -50,7 +50,8 @@ const isDecisionState = oneOf<ApprovalDecisionState>(["pending", "decided", "exp
 const isCollaborationMode = oneOf<CollaborationMode>(["guild_swarm", "native_team", "hybrid_isolated"]);
 const isRemotePolicy = oneOf<RemoteApprovalPolicy>(["low_and_medium_only", "allow_all", "read_and_stop_only"]);
 const isActivityKind = oneOf<ActivityWireKind>([
-  "turn_started", "turn_completed", "agent_wake_started", "agent_wake_waiting", "seat_notice",
+  "turn_started", "turn_completed", "agent_wake_started", "agent_wake_waiting",
+  "scheduled_wake_started", "scheduled_wake_skipped", "seat_notice",
   "approval_requested", "approval_resolved", "subagent_spawned", "subagent_finished",
   "whiteboard_updated", "reward_granted", "build_edited",
 ]);
@@ -316,8 +317,13 @@ export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
     (v.kind === "status" && isStr(v.text)) ||
     (v.kind === "activity" && (v.activity === "compacting" || v.activity === "compacted" || v.activity === "retrying") &&
       (v.attempt === undefined || isCount(v.attempt)) && (v.maxAttempts === undefined || isCount(v.maxAttempts))) ||
+    (v.kind === "scheduled_wake" && (v.promptKey === undefined || v.promptKey === null || isStr(v.promptKey))) ||
     (v.kind === "diff" && isStr(v.summary))
   );
+
+export const isWakePromptTemplateList: Guard<WakePromptTemplate[]> = arrayOf(
+  (v): v is WakePromptTemplate => isRecord(v) && isNeStr(v.key) && isStr(v.label) && isStr(v.prompt),
+);
 
 export const isChatHistory: Guard<ChatHistoryPage> = (v): v is ChatHistoryPage =>
   isRecord(v) && isPos(v.daemonEpoch) && Array.isArray(v.threads) &&

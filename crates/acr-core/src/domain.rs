@@ -272,6 +272,8 @@ pub struct ProjectPod {
     pub wake_debounce_seconds: Option<u32>,
     #[serde(default)]
     pub max_concurrent_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_wake: Option<crate::auto_wake::AutoWakeOverride>,
     pub accent_color: String,
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
@@ -430,6 +432,12 @@ pub struct UpdateProjectRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub max_concurrent_turns: Option<Option<u32>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub auto_wake: Option<Option<crate::auto_wake::AutoWakeOverride>>,
     /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,
@@ -494,6 +502,8 @@ pub struct SeatInstance {
     pub user_paused: bool,
     #[serde(default)]
     pub user_asleep: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_wake: Option<crate::auto_wake::AutoWakeOverride>,
 }
 
 /// Live summary of an active native subagent or teammate attached to a Seat.

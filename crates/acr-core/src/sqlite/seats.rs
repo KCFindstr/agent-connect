@@ -86,9 +86,11 @@ pub enum SeatWorkspaceLookup {
     NoBinding,
 }
 
-/// Durable one-shot native fork instruction consumed on the target seat's first launch.
+/// A confirmed native child, or a Claude CLI branch anchored at a specific message.
+/// Superseded once the first live harness connection records its own resume tuple.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingSeatFork {
+pub struct SeatForkOrigin {
+    pub resume_at: Option<String>,
     pub source_session: String,
     pub canonical_cwd: String,
     pub trust_profile: TrustProfile,
@@ -99,7 +101,7 @@ pub(crate) async fn list_seats_tx(
     conn: &mut sqlx::SqliteConnection,
 ) -> CoreResult<Vec<SeatInstance>> {
     let rows = sqlx::query(
-        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
+        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
          FROM seat_instances ORDER BY rowid",
     )
     .fetch_all(&mut *conn)
@@ -118,7 +120,7 @@ pub(super) async fn get_seat_tx(
     seat_id: &str,
 ) -> CoreResult<SeatInstance> {
     let r = sqlx::query(
-            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
+            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
              FROM seat_instances WHERE seat_id = ?",
         )
         .bind(seat_id)
@@ -157,6 +159,9 @@ fn row_to_seat(r: &sqlx::sqlite::SqliteRow) -> CoreResult<SeatInstance> {
         trust_profile: parse_enum(&trust_raw)?,
         user_paused: user_paused != 0,
         user_asleep: r.get::<i64, _>("user_asleep") != 0,
+        auto_wake: crate::auto_wake::decode_auto_wake_override(
+            r.get::<Option<&str>, _>("auto_wake_json"),
+        )?,
     })
 }
 
@@ -368,8 +373,8 @@ pub(super) async fn insert_seat_tx(
         .await?;
     }
     sqlx::query(
-            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&seat.seat_id)
         .bind(&seat.project_id)
@@ -388,6 +393,7 @@ pub(super) async fn insert_seat_tx(
         .bind(enum_str(&seat.trust_profile)?)
         .bind(i64::from(seat.user_paused))
         .bind(i64::from(seat.user_asleep))
+        .bind(crate::auto_wake::encode_auto_wake_override(seat.auto_wake.as_ref())?)
         .execute(conn)
         .await
         .map_err(seat_limit_error)?;
@@ -614,7 +620,7 @@ impl SqliteStore {
         let mut seats = Vec::new();
         if let Some(mode) = mode {
             let rows = sqlx::query(
-                "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
+                "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
                  FROM seat_instances WHERE project_id = ? AND lifecycle_state = 'active' ORDER BY seat_id",
             )
             .bind(project_id)
@@ -1142,40 +1148,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn record_pending_seat_fork(
-        &self,
-        seat_id: &str,
-        fork: &PendingSeatFork,
-    ) -> CoreResult<()> {
-        sqlx::query(
-            "INSERT INTO pending_seat_forks (seat_id, source_session, canonical_cwd, trust_profile, fork_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(seat_id) DO UPDATE SET
-                source_session = excluded.source_session,
-                canonical_cwd = excluded.canonical_cwd,
-                trust_profile = excluded.trust_profile,
-                fork_id = excluded.fork_id,
-                created_at = excluded.created_at",
-        )
-        .bind(seat_id)
-        .bind(&fork.source_session)
-        .bind(&fork.canonical_cwd)
-        .bind(enum_str(&fork.trust_profile)?)
-        .bind(&fork.fork_id)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await
-        .map_err(seat_storage_error)?;
-        Ok(())
-    }
-
-    pub async fn load_pending_seat_fork(
-        &self,
-        seat_id: &str,
-    ) -> CoreResult<Option<PendingSeatFork>> {
+    pub async fn load_seat_fork_origin(&self, seat_id: &str) -> CoreResult<Option<SeatForkOrigin>> {
         let row = sqlx::query(
-            "SELECT source_session, canonical_cwd, trust_profile, fork_id
-             FROM pending_seat_forks
+            "SELECT source_session, canonical_cwd, trust_profile, fork_id, resume_at
+             FROM seat_fork_origins
              WHERE seat_id = ?",
         )
         .bind(seat_id)
@@ -1186,7 +1162,8 @@ impl SqliteStore {
             return Ok(None);
         };
         let profile_raw: String = row.try_get("trust_profile").map_err(seat_storage_error)?;
-        Ok(Some(PendingSeatFork {
+        Ok(Some(SeatForkOrigin {
+            resume_at: row.try_get("resume_at").map_err(seat_storage_error)?,
             source_session: row.try_get("source_session").map_err(seat_storage_error)?,
             canonical_cwd: row.try_get("canonical_cwd").map_err(seat_storage_error)?,
             trust_profile: parse_enum(&profile_raw)?,
@@ -1194,8 +1171,8 @@ impl SqliteStore {
         }))
     }
 
-    pub async fn clear_pending_seat_fork(&self, seat_id: &str) -> CoreResult<()> {
-        sqlx::query("DELETE FROM pending_seat_forks WHERE seat_id = ?")
+    pub async fn clear_seat_fork_origin(&self, seat_id: &str) -> CoreResult<()> {
+        sqlx::query("DELETE FROM seat_fork_origins WHERE seat_id = ?")
             .bind(seat_id)
             .execute(&self.pool)
             .await

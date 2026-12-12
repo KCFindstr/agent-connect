@@ -17,9 +17,9 @@
 
 ---
 
-## Per-Asset Provenance Manifest (`assets/pack-default/` - 145 WebPs)
+## Per-Asset Provenance Manifest (`assets/pack-default/` - 157 WebPs)
 
-> Every visual asset shipped in `assets/pack-default/` (mirrored into `apps/web/public/assets/pack-default/` for Vite serving) is recorded below with dimensions, generator, reference inputs, 16-character SHA-256 digest prefix, and clearance status.
+> All 157 visual assets shipped in `assets/pack-default/` (89 character rig parts, 52 furniture sprites, 6 tiles, 3 portraits, and 7 UI icons, mirrored into `apps/web/public/assets/pack-default/` for Vite serving) are tracked with dimensions and 16-character SHA-256 digest prefixes in `assets/pack-default/manifest.json`; the primary per-asset provenance table is recorded below.
 
 | Asset Path | Category | Dimensions | Generator / Author | Reference Inputs | SHA-256 (16-hex) | License | Clearance Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -173,12 +173,12 @@
 
 ## Bundled Theme Scene Packs (`assets/pack-modern/` & `assets/pack-cyberpunk/`)
 
-> Each theme scene pack provides 53 WebPs (6 tiles, 46 furniture sprites, and 1 Guild Crest icon). The pack manifests record dimensions and SHA-256 prefixes for every file. Both packs are mirrored into `apps/web/public/assets/` for Vite serving. Characters, portraits, and other icons resolve from `assets/pack-default/`.
+> Each theme scene pack provides 59 WebPs (6 tiles, 52 furniture sprites, and 1 Guild Crest icon). The pack manifests record dimensions and SHA-256 prefixes for every file. Both packs are mirrored into `apps/web/public/assets/` for Vite serving. Characters, portraits, and other icons resolve from `assets/pack-default/`.
 
 | Pack Path | Theme | Asset Count | Manifest | License | Clearance Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `assets/pack-modern/` | Modern Studio (`modern`, default) | 53 WebPs (6 tiles, 46 furniture, 1 icon) | `assets/pack-modern/manifest.json` | `CC BY-NC-SA 4.0` | Original generated studio pack |
-| `assets/pack-cyberpunk/` | Cyberpunk Loft (`cyberpunk`) | 53 WebPs (6 tiles, 46 furniture, 1 icon) | `assets/pack-cyberpunk/manifest.json` | `CC BY-NC-SA 4.0` | Original generated cyberpunk pack |
+| `assets/pack-modern/` | Modern Studio (`modern`, default) | 59 WebPs (6 tiles, 52 furniture, 1 icon) | `assets/pack-modern/manifest.json` | `CC BY-NC-SA 4.0` | Original generated studio pack |
+| `assets/pack-cyberpunk/` | Cyberpunk Loft (`cyberpunk`) | 59 WebPs (6 tiles, 52 furniture, 1 icon) | `assets/pack-cyberpunk/manifest.json` | `CC BY-NC-SA 4.0` | Original generated cyberpunk pack |
 
 ### Updated Theme Assets
 
@@ -254,5 +254,5 @@
 ## Pre-Release Verification Checklist
 
 - [ ] Confirm upstream written/explicit license compatibility for all derived character references.
-- [x] Verify every generated/imported asset file (126/126 in `pack-default`, 53/53 in `pack-modern`, 53/53 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
+- [x] Verify every generated/imported asset file (157/157 in `pack-default`, 59/59 in `pack-modern`, 59/59 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.

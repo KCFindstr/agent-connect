@@ -475,6 +475,7 @@ impl SqliteStore {
             ));
         }
         super::management::validate_model_defaults(&settings.default_models)?;
+        crate::auto_wake::validate_auto_wake_settings(&settings.auto_wake)?;
         let cleaned_name: String =
             crate::redaction::strip_bidi_overrides(&settings.preferred_user_name)
                 .chars()
@@ -515,6 +516,9 @@ impl SqliteStore {
         }
         let mut normalized = settings.clone();
         normalized.preferred_user_name = cleaned_name;
+        if let Some(window) = normalized.auto_wake.active_hours.take() {
+            normalized.auto_wake.active_hours = Some(window.normalized());
+        }
         normalized.revision = existing.revision.saturating_add(1);
         let now = Utc::now();
         let raw = serde_json::to_string(&normalized)?;

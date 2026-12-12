@@ -27,6 +27,36 @@ pub enum WakeAdmission {
     Unavailable,
 }
 
+/// Shared eligibility predicate for both inbox-triggered wakes (`enqueue_inbox_wake`) and
+/// scheduled auto wakes (`enqueue_scheduled_wake`), so the two never drift apart.
+macro_rules! wake_eligible_seat_sql {
+    () => {
+        "s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
+         AND s.autonomy_mode != 'silent'
+         AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
+         AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
+         AND NOT EXISTS (SELECT 1 FROM operations pending_wake WHERE pending_wake.project_id = p.id
+           AND pending_wake.kind IN ('agent_wake', 'scheduled_wake') AND pending_wake.state = 'dispatching')
+         AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
+           AND (o.state IN ('queued', 'dispatching', 'accepted', 'cancelling')
+             OR (o.state = 'indeterminate' AND o.process_ended = 0)))"
+    };
+}
+
+/// Persisted auto-wake schedule state joined with live seat/project metadata.
+#[derive(Debug, Clone)]
+pub struct ScheduledWakeRecord {
+    pub seat_id: String,
+    pub project_id: String,
+    pub next_scheduled_wake_ms: Option<i64>,
+    pub last_scheduled_wake_ms: Option<i64>,
+    pub last_turn_tree_token: Option<String>,
+    pub last_skip_reason: Option<String>,
+    pub last_turn_end_ms: Option<i64>,
+    pub project_created_at_ms: i64,
+    pub busy: bool,
+}
+
 fn storage(error: sqlx::Error) -> CoreError {
     CoreError::Storage(error.to_string())
 }
@@ -350,7 +380,7 @@ impl SqliteStore {
             .await
             .map_err(storage)?;
         let now = window.now.timestamp_millis();
-        let Some(row) = sqlx::query(
+        let Some(row) = sqlx::query(concat!(
             "SELECT i.root_id, i.depth, i.from_seat_id, s.project_id, p.agent_turns_per_minute,
                     s.model_slug, s.effort
              FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
@@ -358,17 +388,16 @@ impl SqliteStore {
              JOIN projects p ON p.id = s.project_id AND p.id = c.project_id
              WHERE s.seat_id = ? AND i.state = 'pending' AND i.wait_reason != 'next_turn'
                AND c.stopped_at_ms IS NULL AND i.created_at_ms <= ?
-               AND s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
-               AND s.autonomy_mode != 'silent'
-               AND p.agent_wakes = 1 AND p.orphaned_at IS NULL AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
-               AND NOT EXISTS (SELECT 1 FROM operations pending_wake WHERE pending_wake.project_id = p.id
-                 AND pending_wake.kind = 'agent_wake' AND pending_wake.state = 'dispatching')
-               AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
-                 AND (o.state IN ('queued', 'dispatching', 'accepted', 'cancelling')
-                   OR (o.state = 'indeterminate' AND o.process_ended = 0)))
-             ORDER BY i.created_at_ms, i.rowid LIMIT 1",
-        ).bind(seat).bind(now - i64::from(window.debounce_seconds.min(120)) * 1000)
-          .fetch_optional(&mut *tx).await.map_err(storage)? else {
+               AND ",
+            wake_eligible_seat_sql!(),
+            " ORDER BY i.created_at_ms, i.rowid LIMIT 1",
+        ))
+        .bind(seat)
+        .bind(now - i64::from(window.debounce_seconds.min(120)) * 1000)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
             return Ok(WakeAdmission::Unavailable);
         };
         let project: &str = row.get("project_id");
@@ -472,6 +501,442 @@ impl SqliteStore {
         .await?;
         tx.commit().await.map_err(storage)?;
         Ok(items)
+    }
+
+    /// Admits a durable `scheduled_wake` using the same eligibility SQL and rate-limit bucket
+    /// as `enqueue_inbox_wake`, with a fresh causal root per wake.
+    pub async fn enqueue_scheduled_wake(
+        &self,
+        seat: &str,
+        prompt: String,
+        prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
+        summary: String,
+        now: DateTime<Utc>,
+        next_after_wake_ms: i64,
+    ) -> CoreResult<WakeAdmission> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let now_ms = now.timestamp_millis();
+        let Some(row) = sqlx::query(concat!(
+            "SELECT s.project_id, p.agent_turns_per_minute, s.model_slug, s.effort
+             FROM seat_instances s
+             JOIN projects p ON p.id = s.project_id
+             WHERE s.seat_id = ? AND ",
+            wake_eligible_seat_sql!(),
+            " LIMIT 1",
+        ))
+        .bind(seat)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            return Ok(WakeAdmission::Unavailable);
+        };
+        let project: String = row.get("project_id");
+        if let Some(rate) = row.get::<Option<i64>, _>("agent_turns_per_minute") {
+            let (_, _, next) = check_rate(&mut tx, &project, rate, now_ms).await?;
+            if let Some(next) = next {
+                return Ok(WakeAdmission::Rate(next));
+            }
+        }
+        let root_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms, project_id, starter_kind, starter_seat_id, preview)
+             VALUES (?, ?, ?, ?, 'system', ?, ?)",
+        )
+        .bind(&root_id)
+        .bind(now.to_rfc3339())
+        .bind(now_ms)
+        .bind(&project)
+        .bind(seat)
+        .bind(&summary)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+
+        let intent = super::operations::PersistedDispatchIntent {
+            input: crate::commands::PromptInputEnvelope::LiteralPrompt {
+                text: prompt,
+                attributed_context: Vec::new(),
+            },
+            child_handle: None,
+            relay_child_id: None,
+            expected_turn_id: None,
+            mentions: Vec::new(),
+            wake_prompt_key: prompt_key,
+        };
+        let input_ref = serde_json::to_string(&intent)?;
+        let op_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest, root_causal_id,
+                 target_thread_key, kind, state, daemon_epoch, input_ref, created_at, created_at_ms, project_id, requested_model, effort, causal_depth)
+             VALUES (?, ?, 'system:scheduled_wake', ?, 'scheduled_wake', ?, 'lead', 'scheduled_wake', 'queued', ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 0)",
+        )
+        .bind(&op_id)
+        .bind(seat)
+        .bind(&op_id)
+        .bind(&root_id)
+        .bind(self.daemon_epoch)
+        .bind(&input_ref)
+        .bind(now.to_rfc3339())
+        .bind(now_ms)
+        .bind(&project)
+        .bind(row.get::<&str, _>("model_slug"))
+        .bind(row.get::<Option<&str>, _>("effort"))
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+
+        sqlx::query(
+            "INSERT INTO agent_delivery_seats (seat_id, last_wake_ms, next_scheduled_wake_ms)
+             VALUES (?, ?, ?)
+             ON CONFLICT (seat_id) DO UPDATE SET
+               last_wake_ms = excluded.last_wake_ms,
+               next_scheduled_wake_ms = excluded.next_scheduled_wake_ms",
+        )
+        .bind(seat)
+        .bind(now_ms)
+        .bind(next_after_wake_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+
+        tx.commit().await.map_err(storage)?;
+        Ok(WakeAdmission::Queued)
+    }
+
+    /// Atomically validates eligibility, spends one rate-limit token if applicable, and claims any
+    /// pending inbox items for a `scheduled_wake` operation. Returns `Ok(None)` if the wake is no
+    /// longer eligible or rate-limited; returns `Ok(Some(items))` (possibly empty) when ready.
+    pub async fn claim_scheduled_wake_turn(
+        &self,
+        seat: &str,
+        operation: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Option<Vec<InboxItem>>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let Some((project, rate)) = sqlx::query_as::<_, (String, Option<i64>)>(
+            "SELECT p.id, p.agent_turns_per_minute
+             FROM operations o
+             JOIN causal_roots c ON c.root_id = o.root_causal_id
+             JOIN seat_instances s ON s.seat_id = o.seat_id
+             JOIN projects p ON p.id = s.project_id
+             WHERE o.op_id = ? AND o.seat_id = ? AND o.kind = 'scheduled_wake'
+               AND o.state = 'dispatching' AND o.daemon_epoch = ?
+               AND c.stopped_at_ms IS NULL
+               AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
+               AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
+               AND s.autonomy_mode != 'silent' AND s.lifecycle_state = 'active'
+               AND s.user_paused = 0 AND s.user_asleep = 0",
+        )
+        .bind(operation)
+        .bind(seat)
+        .bind(self.daemon_epoch)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            return Ok(None);
+        };
+        if let Some(rate) = rate {
+            let (credit, saved_ms, next) =
+                check_rate(&mut tx, &project, rate, now.timestamp_millis()).await?;
+            if next.is_some() {
+                return Ok(None);
+            }
+            sqlx::query(
+                "INSERT INTO project_wake_buckets (project_id, credit, updated_ms) VALUES (?, ?, ?)
+                 ON CONFLICT (project_id) DO UPDATE SET credit = excluded.credit, updated_ms = excluded.updated_ms",
+            )
+            .bind(&project)
+            .bind(credit - CREDIT_PER_TURN)
+            .bind(saved_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        }
+        let items = deliver(&mut tx, seat, operation, now, InboxState::InNextTurn, None).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(items))
+    }
+
+    /// Fast check to skip full sweep queries when no guild, project, or seat configures auto wake.
+    pub async fn has_any_auto_wake_configured(
+        &self,
+        guild: &crate::auto_wake::AutoWakeSettings,
+    ) -> CoreResult<bool> {
+        if guild.interval_minutes.is_some() {
+            return Ok(true);
+        }
+        let has_override: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE auto_wake_json IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM seat_instances WHERE auto_wake_json IS NOT NULL)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(has_override)
+    }
+
+    pub async fn list_scheduled_wake_records(&self) -> CoreResult<Vec<ScheduledWakeRecord>> {
+        let rows = sqlx::query(
+            "SELECT s.seat_id, s.project_id,
+                    d.next_scheduled_wake_ms, d.last_scheduled_wake_ms, d.last_turn_tree_token,
+                    d.last_skip_reason,
+                    (SELECT MAX(o.terminal_at_ms) FROM operations o
+                     WHERE o.seat_id = s.seat_id AND o.terminal_at_ms IS NOT NULL
+                       AND (o.state = 'completed' OR o.started_at_ms IS NOT NULL OR o.harness_turn_id IS NOT NULL)) AS last_turn_end_ms,
+                    p.created_at_ms AS project_created_at_ms,
+                    EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
+                      AND (o.state IN ('queued', 'dispatching', 'accepted', 'cancelling')
+                        OR (o.state = 'indeterminate' AND o.process_ended = 0))) AS busy
+             FROM seat_instances s
+             JOIN projects p ON p.id = s.project_id
+             LEFT JOIN agent_delivery_seats d ON d.seat_id = s.seat_id
+             ORDER BY s.rowid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ScheduledWakeRecord {
+                seat_id: row.get("seat_id"),
+                project_id: row.get("project_id"),
+                next_scheduled_wake_ms: row.get("next_scheduled_wake_ms"),
+                last_scheduled_wake_ms: row.get("last_scheduled_wake_ms"),
+                last_turn_tree_token: row.get("last_turn_tree_token"),
+                last_skip_reason: row.get("last_skip_reason"),
+                last_turn_end_ms: row.get("last_turn_end_ms"),
+                project_created_at_ms: row.get("project_created_at_ms"),
+                busy: row.get::<i64, _>("busy") != 0,
+            })
+            .collect())
+    }
+
+    pub async fn get_scheduled_wake_record(
+        &self,
+        seat_id: &str,
+    ) -> CoreResult<Option<ScheduledWakeRecord>> {
+        let row = sqlx::query(
+            "SELECT s.seat_id, s.project_id,
+                    d.next_scheduled_wake_ms, d.last_scheduled_wake_ms, d.last_turn_tree_token,
+                    d.last_skip_reason,
+                    (SELECT MAX(o.terminal_at_ms) FROM operations o
+                     WHERE o.seat_id = s.seat_id AND o.terminal_at_ms IS NOT NULL
+                       AND (o.state = 'completed' OR o.started_at_ms IS NOT NULL OR o.harness_turn_id IS NOT NULL)) AS last_turn_end_ms,
+                    p.created_at_ms AS project_created_at_ms,
+                    EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
+                      AND (o.state IN ('queued', 'dispatching', 'accepted', 'cancelling')
+                        OR (o.state = 'indeterminate' AND o.process_ended = 0))) AS busy
+             FROM seat_instances s
+             JOIN projects p ON p.id = s.project_id
+             LEFT JOIN agent_delivery_seats d ON d.seat_id = s.seat_id
+             WHERE s.seat_id = ?",
+        )
+        .bind(seat_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(row.map(|row| ScheduledWakeRecord {
+            seat_id: row.get("seat_id"),
+            project_id: row.get("project_id"),
+            next_scheduled_wake_ms: row.get("next_scheduled_wake_ms"),
+            last_scheduled_wake_ms: row.get("last_scheduled_wake_ms"),
+            last_turn_tree_token: row.get("last_turn_tree_token"),
+            last_skip_reason: row.get("last_skip_reason"),
+            last_turn_end_ms: row.get("last_turn_end_ms"),
+            project_created_at_ms: row.get("project_created_at_ms"),
+            busy: row.get::<i64, _>("busy") != 0,
+        }))
+    }
+
+    pub async fn set_seat_scheduled_wake(
+        &self,
+        seat_id: &str,
+        next_ms: Option<i64>,
+        last_ms: Option<i64>,
+        update_last: bool,
+    ) -> CoreResult<()> {
+        if update_last {
+            sqlx::query(
+                "INSERT INTO agent_delivery_seats (seat_id, next_scheduled_wake_ms, last_scheduled_wake_ms)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT (seat_id) DO UPDATE SET
+                   next_scheduled_wake_ms = excluded.next_scheduled_wake_ms,
+                   last_scheduled_wake_ms = excluded.last_scheduled_wake_ms",
+            )
+            .bind(seat_id)
+            .bind(next_ms)
+            .bind(last_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO agent_delivery_seats (seat_id, next_scheduled_wake_ms)
+                 VALUES (?, ?)
+                 ON CONFLICT (seat_id) DO UPDATE SET
+                   next_scheduled_wake_ms = excluded.next_scheduled_wake_ms",
+            )
+            .bind(seat_id)
+            .bind(next_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_seat_scheduled_wake_skip_reason(
+        &self,
+        seat_id: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO agent_delivery_seats (seat_id, last_skip_reason)
+             VALUES (?, ?)
+             ON CONFLICT (seat_id) DO UPDATE SET last_skip_reason = excluded.last_skip_reason",
+        )
+        .bind(seat_id)
+        .bind(reason)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub async fn note_seat_scheduled_wake_started(
+        &self,
+        seat_id: &str,
+        started_ms: i64,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO agent_delivery_seats (seat_id, last_scheduled_wake_ms, last_skip_reason)
+             VALUES (?, ?, NULL)
+             ON CONFLICT (seat_id) DO UPDATE SET
+               last_scheduled_wake_ms = excluded.last_scheduled_wake_ms,
+               last_skip_reason = NULL",
+        )
+        .bind(seat_id)
+        .bind(started_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub async fn set_seat_last_turn_tree_token(
+        &self,
+        seat_id: &str,
+        token: Option<&str>,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO agent_delivery_seats (seat_id, last_turn_tree_token)
+             VALUES (?, ?)
+             ON CONFLICT (seat_id) DO UPDATE SET last_turn_tree_token = excluded.last_turn_tree_token",
+        )
+        .bind(seat_id)
+        .bind(token)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Daemon-only quietness check (no model call): returns `true` only when real non-scheduled-wake
+    /// activity arrived after `since_ms` (user messages, board posts/tasks from non-scheduled turns,
+    /// other agents' non-scheduled turns, or non-scheduled pending inbox items).
+    pub async fn project_has_activity_since(
+        &self,
+        project_id: &str,
+        seat_id: &str,
+        since_ms: i64,
+    ) -> CoreResult<bool> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT
+                EXISTS (
+                    SELECT 1 FROM whiteboard_posts wp
+                    LEFT JOIN causal_roots c ON c.root_id = wp.root_causal_id
+                    WHERE wp.project_id = ?1 AND wp.created_at_ms > ?3
+                      AND (wp.author_seat_id IS NULL OR wp.author_seat_id != ?2)
+                      AND (c.root_id IS NULL OR c.starter_kind != 'system')
+                )
+             OR EXISTS (
+                    SELECT 1 FROM whiteboard_tasks wt
+                    LEFT JOIN causal_roots c ON c.root_id = wt.last_root_causal_id
+                    WHERE wt.project_id = ?1 AND wt.updated_at_ms > ?3
+                      AND (c.root_id IS NULL OR c.starter_kind != 'system')
+                )
+             OR EXISTS (
+                    SELECT 1 FROM operations o
+                    LEFT JOIN causal_roots c ON c.root_id = o.root_causal_id
+                    WHERE o.project_id = ?1 AND o.seat_id != ?2
+                      AND o.kind != 'scheduled_wake'
+                      AND (c.root_id IS NULL OR c.starter_kind != 'system')
+                      AND o.state IN ('accepted', 'completed')
+                      AND COALESCE(o.terminal_at_ms, o.started_at_ms, o.created_at_ms) > ?3
+                )
+             OR EXISTS (
+                    SELECT 1 FROM messages m
+                    JOIN seat_instances s ON s.seat_id = m.seat_id
+                    WHERE s.project_id = ?1 AND m.role = 'user' AND m.created_at_ms > ?3
+                )
+             OR EXISTS (
+                    SELECT 1 FROM agent_inbox i
+                    JOIN causal_roots c ON c.root_id = i.root_id
+                    WHERE i.target_seat_id = ?2 AND i.state = 'pending'
+                      AND c.starter_kind != 'system'
+                )",
+        )
+        .bind(project_id)
+        .bind(seat_id)
+        .bind(since_ms)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(active)
+    }
+
+    /// Drops queued `scheduled_wake` operations (e.g. on daemon start or OS sleep resume so
+    /// missed wakes never replay as a backlog).
+    pub async fn cancel_queued_scheduled_wakes(
+        &self,
+        seat_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<u64> {
+        let now_str = now.to_rfc3339();
+        let now_ms = now.timestamp_millis();
+        let res = if let Some(seat_id) = seat_id {
+            sqlx::query(
+                "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+                 WHERE state = 'queued' AND kind = 'scheduled_wake' AND seat_id = ?",
+            )
+            .bind(&now_str)
+            .bind(now_ms)
+            .bind(seat_id)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?
+        } else {
+            sqlx::query(
+                "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+                 WHERE state = 'queued' AND kind = 'scheduled_wake'",
+            )
+            .bind(&now_str)
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?
+        };
+        Ok(res.rows_affected())
     }
 
     pub async fn claim_inbox_steer(

@@ -32,6 +32,20 @@ macro_rules! deliverable_agent_wake {
     };
 }
 
+macro_rules! deliverable_scheduled_wake {
+    () => {
+        "EXISTS (SELECT 1 FROM causal_roots c
+                  JOIN seat_instances s ON s.seat_id = operations.seat_id AND s.project_id = c.project_id
+                  JOIN projects p ON p.id = s.project_id
+                  WHERE c.root_id = operations.root_causal_id
+                    AND c.stopped_at_ms IS NULL
+                    AND s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
+                    AND s.autonomy_mode != 'silent'
+                    AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
+                    AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL))"
+    };
+}
+
 // Model the claim's preliminary cleanup for the read-only caller. The claim still performs
 // the cleanup in its write transaction before selecting the next operation.
 macro_rules! ready_queued_operations {
@@ -45,6 +59,9 @@ macro_rules! ready_queued_operations {
                   AND (kind != 'agent_wake' OR ",
             deliverable_agent_wake!(),
             ")
+                  AND (kind != 'scheduled_wake' OR (daemon_epoch = ?2 AND ",
+            deliverable_scheduled_wake!(),
+            "))
              ), ready_queued_operations AS (
                 SELECT o.op_id, o.queue_priority, o.kind, o.created_at_ms, o.queue_rowid
                 FROM queued_after_cleanup o
@@ -61,7 +78,7 @@ macro_rules! ready_queued_operations {
                   AND (o.kind != 'user_prompt' OR o.seat_id NOT IN (SELECT value FROM json_each(?1)))
                   AND NOT EXISTS (SELECT 1 FROM queued_after_cleanup steer
                                   WHERE steer.seat_id = o.seat_id AND steer.queue_claimed_epoch IS NOT NULL)
-                  AND (o.kind != 'agent_wake' OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id AND p.agent_wakes = 1))
+                  AND (o.kind NOT IN ('agent_wake', 'scheduled_wake') OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id AND p.agent_wakes = 1))
                   AND s.lifecycle_state = 'active'
                   AND s.user_paused = 0
                   AND s.user_asleep = 0
@@ -92,6 +109,8 @@ pub struct PersistedDispatchIntent {
     pub expected_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<crate::policy::FileMention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
 }
 
 impl PersistedDispatchIntent {
@@ -292,11 +311,12 @@ impl SqliteStore {
         }
 
         if !request.attachment_ids.is_empty()
-            && !matches!(request.input, PromptInputEnvelope::LiteralPrompt { .. })
+            && matches!(&request.input, PromptInputEnvelope::RegistryCommand { request }
+                if crate::command_registry::native_turn_spelling(&request.command_id).is_none())
         {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
-                "Attachments require a literal prompt",
+                "Attachments require a prompt, plan or skill",
             ));
         }
         let files =
@@ -478,6 +498,7 @@ impl SqliteStore {
             relay_child_id,
             expected_turn_id: request.expected_turn_id.clone(),
             mentions: request.mentions.clone(),
+            wake_prompt_key: None,
         };
         let input_ref = serde_json::to_string(&intent)?;
         sqlx::query(
@@ -677,6 +698,20 @@ impl SqliteStore {
         .await
         .map_err(|error| CoreError::Storage(error.to_string()))?;
 
+        sqlx::query(concat!(
+            "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+             WHERE state = 'queued' AND kind = 'scheduled_wake'
+               AND (daemon_epoch != ? OR NOT ",
+            deliverable_scheduled_wake!(),
+            ")",
+        ))
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .bind(self.daemon_epoch)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| CoreError::Storage(error.to_string()))?;
+
         let candidate = sqlx::query_scalar::<_, String>(ready_queued_operations!(
             "SELECT op_id FROM ready_queued_operations
              ORDER BY
@@ -741,6 +776,7 @@ impl SqliteStore {
                             relay_child_id: None,
                             expected_turn_id: None,
                             mentions: Vec::new(),
+                            wake_prompt_key: None,
                         }
                     })
                 })
@@ -756,6 +792,7 @@ impl SqliteStore {
                 relay_child_id: None,
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                wake_prompt_key: None,
             },
         };
         let op_record = row_to_operation(op_row)?;

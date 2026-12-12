@@ -405,7 +405,10 @@ async fn live_approvals_block_relocation_and_retire_reaps_before_releasing_stati
     let desk = daemon.store().get_seat(SEAT).await.unwrap().seat_object_id;
     // Same-project / shared-furniture seating is allowed while working or awaiting approval.
     let moved_same_pod = daemon
-        .relocate_seat(&LOCAL, relocation(epoch, Some("obj-research-nook-1".into())))
+        .relocate_seat(
+            &LOCAL,
+            relocation(epoch, Some("obj-research-nook-1".into())),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -712,6 +715,60 @@ async fn shared_stations_work_and_a_summary_fork_keeps_the_original_thread() {
     let target = found(&daemon, repo.to_str().unwrap(), "fork-target")
         .await
         .unwrap();
+    let source = daemon.store().get_seat(&SEAT.to_owned()).await.unwrap();
+    daemon
+        .runtime()
+        .register_default_fake_drivers()
+        .await
+        .unwrap();
+    let conn = "history-source".to_owned();
+    daemon
+        .store()
+        .record_harness_session(
+            &conn,
+            &source.seat_id,
+            source.harness,
+            "1",
+            "fixture",
+            None,
+            "/original",
+            acr_core::domain::TrustProfile::Untrusted,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    daemon
+        .store()
+        .bind_harness_session_id(&conn, "native-history")
+        .await
+        .unwrap();
+    daemon.store().close_harness_session(&conn).await.unwrap();
+    let now = chrono::Utc::now();
+    use acr_core::sqlite::chat::{ChatContent, ChatEntry, ChatTurnStatus};
+    let mut chat = [ChatEntry {
+        id: "original-entry".into(),
+        seq: 0,
+        seat_id: SEAT.into(),
+        project_id: PROJECT.into(),
+        thread_key: SEAT.into(),
+        turn_id: "original-turn".into(),
+        created_at: now,
+        updated_at: now,
+        rewound_at: None,
+        turn_status: ChatTurnStatus::Completed,
+        truncated: false,
+        attachments: vec![],
+        content: ChatContent::Assistant {
+            text: "Keep this decision".into(),
+            author_label: "Lead".into(),
+        },
+    }];
+    daemon
+        .store()
+        .write_chat_batch("original-op", &mut chat)
+        .await
+        .unwrap();
     let mut fork = relocation(epoch, Some("shared-desk".into()));
     fork.target_project_id = target.id.clone();
     fork.strategy = SeatRelocationStrategy::SummaryFork;
@@ -735,7 +792,39 @@ async fn shared_stations_work_and_a_summary_fork_keeps_the_original_thread() {
         )
         .await
         .unwrap();
-    assert_eq!(page.threads[0].entries.len(), 1);
+    let pending = daemon
+        .store()
+        .load_seat_fork_origin(&created.seat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.source_session, "native-history");
+    let clone = daemon
+        .fork_seat(
+            &LOCAL,
+            acr_core::management::ForkSeatRequest {
+                expected_daemon_epoch: epoch,
+                client_request_id: "fork-again".into(),
+                source_seat_id: created.seat_id.clone(),
+                display_name: None,
+                seat_object_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let nested = daemon
+        .store()
+        .load_seat_fork_origin(&clone.seat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(nested.source_session, pending.source_session);
+    assert_ne!(nested.fork_id, pending.fork_id);
+    assert_eq!(nested.resume_at, pending.resume_at);
+    assert_eq!(page.threads[0].entries.len(), 2);
+    assert!(
+        matches!(&page.threads[0].entries[0].content, ChatContent::Assistant { text, .. } if text == "Keep this decision")
+    );
     assert!(matches!(
         events.try_recv(),
         Ok(acr_daemon::DaemonEvent::SeatRuntimeUpdated { .. })
@@ -1037,8 +1126,14 @@ async fn setup_patch_is_epoch_fenced_and_health_is_cached() {
             _ => {}
         }
     }
-    assert!(saw_setup, "expected SetupStateUpdated event after setup patches");
-    assert!(saw_health, "expected HarnessHealthUpdated event after initial probe");
+    assert!(
+        saw_setup,
+        "expected SetupStateUpdated event after setup patches"
+    );
+    assert!(
+        saw_health,
+        "expected HarnessHealthUpdated event after initial probe"
+    );
     assert_eq!(
         daemon.probe_harnesses(&LOCAL, true, epoch).await.unwrap(),
         health

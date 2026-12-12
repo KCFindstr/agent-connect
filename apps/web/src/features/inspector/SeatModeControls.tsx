@@ -9,13 +9,14 @@
 import type { ApprovalMode, AutonomyMode, SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { Check, Moon, OctagonX, Sun } from "lucide-react";
 import type { ReactElement } from "react";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { remoteApprovalModeBlock } from "../../services";
 import { healthFor, useGuildStore, useHarnessHealth } from "../../stores";
 import { APPROVAL_MODE_VISUALS, GuildButton, GuildSelect, ShapeGlyph, cx, toneClass } from "../../ui";
+import { SeatAutoWakeRow } from "../auto-wake";
 import { ApprovalModeChips } from "../shared/ApprovalModeChips";
 import { SMART_MODE, approvalChoices, approvalEffectText, smartApprovalOf, smartBlockText } from "../shared/approvalModes";
 import { modeNeedsTrust } from "../shared/projectTrust";
@@ -156,13 +157,53 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
   );
 }
 
+/** Count of active CLI-native background tasks that sending the seat to nap would stop. */
+export function activeBackgroundTaskCount(runtime: SeatRuntimeSnapshot | null): number {
+  const tasks = runtime?.backgroundTasks;
+  if (!tasks || tasks.length === 0) return 0;
+  let count = 0;
+  for (const task of tasks) {
+    if (task.status === "running" || task.status === "waiting") count += 1;
+  }
+  return count;
+}
+
+/** True only when sending an awake seat to nap would stop active background tasks. */
+export function shouldWarnOnSeatNap(awake: boolean, runtime: SeatRuntimeSnapshot | null): boolean {
+  return awake && activeBackgroundTaskCount(runtime) > 0;
+}
+
 export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): ReactElement {
   const { t } = useI18n();
   const setSeatAutonomyMode = useGuildStore((state) => state.setSeatAutonomyMode);
   const controls = useSeatControls(seat, runtime);
   const { lifecycle, awake } = controls;
+  const [confirmingSleep, setConfirmingSleep] = useState(false);
+  const sleepTitleId = useId();
+  const activeBgTasks = activeBackgroundTaskCount(runtime);
+  const warnBeforeNap = shouldWarnOnSeatNap(awake, runtime);
+  const showSleepConfirm = confirmingSleep && lifecycle && warnBeforeNap;
   const autonomyOptions = AUTONOMY_MODES.map((mode) => ({ value: mode, label: t(`autonomyMode.${mode}`) }));
   const unsupported = t("inspector.controls.unsupported");
+
+  useEffect(() => {
+    setConfirmingSleep(false);
+  }, [seat.seatId]);
+
+  useEffect(() => {
+    if (confirmingSleep && (!lifecycle || !warnBeforeNap)) {
+      setConfirmingSleep(false);
+    }
+  }, [confirmingSleep, lifecycle, warnBeforeNap]);
+
+  const handleSleepToggle = (): void => {
+    if (warnBeforeNap) {
+      setConfirmingSleep(true);
+      return;
+    }
+    setConfirmingSleep(false);
+    controls.setAwake(!awake);
+  };
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -176,6 +217,7 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
         disabled={!lifecycle}
         onChange={(mode) => void setSeatAutonomyMode(seat.seatId, mode)}
       />
+      <SeatAutoWakeRow seat={seat} runtime={runtime} disabled={!lifecycle} />
       <div role="group" aria-label={t("inspector.controls")} className="flex flex-wrap gap-1.5">
         <GuildButton
           size="xs"
@@ -183,7 +225,7 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
           leadingIcon={awake ? <Moon /> : <Sun />}
           disabled={!lifecycle}
           title={lifecycle ? undefined : unsupported}
-          onClick={() => controls.setAwake(!awake)}
+          onClick={handleSleepToggle}
         >
           {awake ? t("inspector.sleep") : t("inspector.wake")}
         </GuildButton>
@@ -198,6 +240,36 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
           {t("inspector.interrupt")}
         </GuildButton>
       </div>
+      {showSleepConfirm ? (
+        <div role="alertdialog" aria-labelledby={sleepTitleId} className={cx("rounded-2xl border-2 border-gold/80 bg-gold/10 p-2.5", toneClass("gold"))}>
+          <p id={sleepTitleId} className="pcr-display text-[13px] text-gold-deep">
+            {t("inspector.sleep.backgroundTasks.title")}
+          </p>
+          <p className="mt-1 text-[12px] leading-snug text-ink-soft">
+            {t(
+              activeBgTasks === 1
+                ? "inspector.sleep.backgroundTasks.bodyOne"
+                : "inspector.sleep.backgroundTasks.body",
+              { name: seat.displayName, count: activeBgTasks },
+            )}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <GuildButton
+              size="xs"
+              variant="wood"
+              onClick={() => {
+                setConfirmingSleep(false);
+                controls.setAwake(false);
+              }}
+            >
+              {t("inspector.sleep.backgroundTasks.confirm")}
+            </GuildButton>
+            <GuildButton size="xs" variant="ghost" onClick={() => setConfirmingSleep(false)}>
+              {t("common.cancel")}
+            </GuildButton>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

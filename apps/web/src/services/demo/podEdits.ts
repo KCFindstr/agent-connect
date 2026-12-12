@@ -37,6 +37,7 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     defaultAutonomyMode: null,
     wakeDebounceSeconds: null,
     maxConcurrentTurns: null,
+    autoWake: null,
     accentColor: draft.accentColor,
     shapeGlyph: draft.shapeGlyph,
     collaborationMode: draft.collaborationMode ?? world.settings.defaultCollaborationMode,
@@ -82,11 +83,16 @@ const UPDATABLE_FIELDS = [
   "defaultAutonomyMode",
   "wakeDebounceSeconds",
   "maxConcurrentTurns",
+  "autoWake",
 ] as const satisfies readonly (keyof ProjectPod)[];
 
 function sortedJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value ?? null);
-  return JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))));
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(",")}]`;
+  return `{${Object.entries(value)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${JSON.stringify(k)}:${sortedJson(v)}`)
+    .join(",")}}`;
 }
 
 function invalid(message: string): DaemonClientError {
@@ -167,6 +173,7 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     defaultAutonomyMode: request.defaultAutonomyMode === undefined ? existing.defaultAutonomyMode : request.defaultAutonomyMode,
     wakeDebounceSeconds: request.wakeDebounceSeconds === undefined ? existing.wakeDebounceSeconds : request.wakeDebounceSeconds,
     maxConcurrentTurns: request.maxConcurrentTurns === undefined ? existing.maxConcurrentTurns : request.maxConcurrentTurns,
+    autoWake: request.autoWake === undefined ? existing.autoWake ?? null : request.autoWake,
     coordinatorSeatId,
   };
   // By value, key order aside: `defaultModels` arrives as a fresh object even when nothing in it changed.
@@ -386,7 +393,12 @@ export function relocateDemoSeat(world: DemoWorld, request: SeatRelocationReques
       userAsleep: false,
     };
     const nextRuntime = freshRuntime(runtime, created.seatId);
-    if (!summon) retireDemoSeat(world, seat.seatId);
+    if (!summon) {
+      world.chat[created.seatId] = (world.chat[seat.seatId] ?? [])
+        .filter((entry) => entry.kind !== "status")
+        .map((entry, index) => ({ ...entry, id: `${created.seatId}:fork:${index}:${entry.id}` }));
+      retireDemoSeat(world, seat.seatId);
+    }
     world.snapshot = { ...world.snapshot, seats: [...world.snapshot.seats, created],
       runtimes: nextRuntime ? [...world.snapshot.runtimes, nextRuntime] : world.snapshot.runtimes };
     syncProjectWorkspaces(world);

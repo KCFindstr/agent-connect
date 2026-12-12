@@ -70,6 +70,7 @@ export interface SeatBriefingSnapshot {
   requestedModel: string | null;
   effort: string | null;
   actualModel: string | null;
+  actualEffort?: string | null;
   nativeSessionId: string | null;
   projectInstructionFiles: BriefingInstructionFile[];
   trustProfile: TrustProfile;

@@ -71,7 +71,8 @@ export function evalLeg(tl: number, legLen: number, py: number, walkW: number, l
   const swing = f > 0.6 ? Math.sin((Math.PI * (f - 0.6)) / 0.4) : 0;
   let sy = 1 - 0.16 * swing * walkW;
   if (f <= 0.6) {
-    const targetSy = (legLen + py) / Math.max(1, legLen * Math.cos(phi));
+    // In rig space, positive y moves the hip down and shortens the stance leg.
+    const targetSy = (legLen - py) / Math.max(1, legLen * Math.cos(phi));
     sy = 1 + (clamp(targetSy, 0.89, 1.08) - 1) * walkW;
   }
   return { rot: -phi, sy, liftY: -swing * 5.5 * walkW };
