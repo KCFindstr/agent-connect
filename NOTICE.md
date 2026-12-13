@@ -113,11 +113,11 @@
 | `assets/pack-default/tiles/tile_wood.webp` | Campus Tile | 416x222 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `d82abcd34582cab2` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/tiles/wall_window.webp` | Guildhouse Wall | 408x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `6b050dbb804f63e5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/tiles/wall_wood.webp` | Guildhouse Wall | 408x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `3e997605a120c2bd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/browser_bay.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `6c19cfa1521dfcde` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/browser_bay_ne.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `71d12c0260a92a36` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/browser_bay_nw.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `681ffef88b216324` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/browser_bay_se.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `6c19cfa1521dfcde` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/browser_bay_sw.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `f7c21375a73a5bd9` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/browser_bay.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d3f5cb227554f4a0` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/browser_bay_ne.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d8def50d9a3e82c1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/browser_bay_nw.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d44e947bb5e1d404` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/browser_bay_se.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d3f5cb227554f4a0` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/browser_bay_sw.webp` | Furniture (4 views) | 490x519 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `48041edbdaae8126` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/chair_back.webp` | Furniture Station (4-Dir 2:1 Iso) | 248x296 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `7cc480472ca97b14` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/chair_back_se.webp` | Furniture Station (4-Dir 2:1 Iso) | 248x296 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `7cc480472ca97b14` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/chair_back_se_backrest.webp` | Chair Slice | 248x296 | Derived chair slice | `furniture/chair_back_se.webp` | `00d5d081668d7567` | `CC BY-NC-SA 4.0` | Pending public-release audit |
@@ -125,47 +125,47 @@
 | `assets/pack-default/furniture/chair_front_nw.webp` | Furniture Station (4-Dir 2:1 Iso) | 226x331 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `bc1c9a0677b579ed` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/chair_front_nw_backrest.webp` | Chair Slice | 226x331 | Derived chair slice | `furniture/chair_front_nw.webp` | `39f3058da0c96188` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/chair_front_nw_seat_base.webp` | Chair Slice | 226x331 | Derived chair slice | `furniture/chair_front_nw.webp` | `f2044e99b07a558d` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/desk_front.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `fbb93c865e077db4` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/desk_front_ne.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `6cb49650ab740ccc` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/desk_front_nw.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `217e3e4c67f2fc82` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/desk_front_se.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `fbb93c865e077db4` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/desk_front_sw.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `746b70b0a8152422` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/desk_front.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `2c749a8314f15fcf` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/desk_front_ne.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `1191f10a3368f62e` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/desk_front_nw.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `b60e402facf85689` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/desk_front_se.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `2c749a8314f15fcf` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/desk_front_sw.webp` | Furniture (4 views) | 476x514 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `108c53e300315820` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/drawing_corner.webp` | Furniture Station (4-Dir 2:1 Iso) | 267x523 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `0345635d884f5468` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/drawing_corner_nw.webp` | Furniture Station (4-Dir 2:1 Iso) | 278x525 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `79a515e90b725587` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/drawing_corner_se.webp` | Furniture Station (4-Dir 2:1 Iso) | 267x523 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `0345635d884f5468` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_aquarium.webp` | Guildhouse Prop | 296x440 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso)` | `prop_arcade_se.webp`, `prop_cat_tree.webp`, `prop_trophy_case_se.webp` | `801933ccf3f9e0de` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_arcade_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 208x583 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `b49162216d053311` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_arcade_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 209x498 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `5e29b779677ee5bd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_bulletin_kiosk_ne.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `ce345afce1d518dd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_bulletin_kiosk_nw.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `f8457ee4556853df` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_bulletin_kiosk_se.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `28b405fb9347ae36` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_bulletin_kiosk_sw.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `6ad165f80d36a609` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cafe.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d8694e6e892b2705` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cafe_ne.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `0a26e010c80cd345` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cafe_nw.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `08fd8ea448413300` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cafe_sw.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `726829c4573f651f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cat_tree.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d9d35846a5521b72` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cat_tree_ne.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `c1d619c54fcf8ba5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cat_tree_nw.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `62db1a982c932ecd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_cat_tree_sw.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `8f1fff34995cf15f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_bulletin_kiosk_ne.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `78e22150ce6fb0de` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_bulletin_kiosk_nw.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `2d220f89349bfe08` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_bulletin_kiosk_se.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `2d810e876f55fee3` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_bulletin_kiosk_sw.webp` | Furniture (4 views) | 316x497 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d3fb893a04c5d88a` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cafe.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `04c717a82e82f0f8` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cafe_ne.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `0ffc1c67f1d53d39` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cafe_nw.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `bd1357f874cbf9bd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cafe_sw.webp` | Furniture (4 views) | 468x440 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `9a1980596e3b3fb3` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cat_tree.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `ed56463004900272` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cat_tree_ne.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `bcaf9b6888978be5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cat_tree_nw.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `af47998a509690de` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cat_tree_sw.webp` | Furniture (4 views) | 324x479 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `82ae4368ec9e1829` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_coffee_bar_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 468x581 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `b8050ffe17b7320d` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_coffee_bar_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 449x577 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `61df151ad2a7a48b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_divider_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 400x508 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `a85859c7f0e99e89` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_divider_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 406x509 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `c79c45ab559bcb3f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_lantern.webp` | Guildhouse Prop | 147x512 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `5790963d907c7a3c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_plant.webp` | Guildhouse Prop | 398x512 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `d8cbf050ba0cb71b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_snack_bar_ne.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `3b84f128672c1f6d` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_snack_bar_nw.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `dda1582de7613915` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_snack_bar_se.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `47a0b88f5855e0c9` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_snack_bar_sw.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `1850a349ecd74dd0` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_snack_bar_ne.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `6030bb181e76efe7` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_snack_bar_nw.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `e55d88d27379cee2` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_snack_bar_se.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `130ffb13924192a8` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_snack_bar_sw.webp` | Furniture (4 views) | 346x482 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `e7cd5845111fa893` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_sofa_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 459x500 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `2eefc78f5839f514` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_sofa_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 467x521 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `4191271f5897b8c1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_trophy_case_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 245x512 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `320cbf0ed8c64e3f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_trophy_case_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 245x511 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `4c8199ebd33fe024` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_vinyl_deck_ne.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `e28bde0beed3a3c1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_vinyl_deck_nw.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `ad5f9145541cac52` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_vinyl_deck_se.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `e38bbda29e8c4132` | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/prop_vinyl_deck_sw.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `4949153b4471ec58` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_vinyl_deck_ne.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `4359f451d7dd07f2` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_vinyl_deck_nw.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `d37452fad005f2c6` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_vinyl_deck_se.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `9c9beb6cc7eba8b5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_vinyl_deck_sw.webp` | Furniture (4 views) | 264x528 | Built-in image generation | Isometric rotation guides and original Guildhouse art | `afc352ff96bed8c9` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/quest_bell.webp` | Furniture Station (4-Dir 2:1 Iso) | 338x489 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `a414a5e123a69397` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/quest_bell_nw.webp` | Furniture Station (4-Dir 2:1 Iso) | 342x491 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `ec3fddb2d193a28f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/quest_bell_se.webp` | Furniture Station (4-Dir 2:1 Iso) | 338x489 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `a414a5e123a69397` | `CC BY-NC-SA 4.0` | Pending public-release audit |
@@ -199,114 +199,114 @@
 
 ### Updated Theme Assets
 
-The new four-view illustrations use built-in image generation with isometric rotation guides and the existing theme sprites as style references. Original and updated pack art share the same license.
+The new four-view illustrations use built-in image generation with isometric rotation guides and the existing theme sprites as style references. After scaling, we cleared alpha values below 16/255 and removed isolated faint specks while preserving the compressed color data. Original and updated pack art share the same license.
 
 | Asset Path | Dimensions | SHA-256 (16-hex) |
 | :--- | :--- | :--- |
-| `assets/pack-modern/furniture/browser_bay.webp` | 462x436 | `427a75f63c0a65da` |
-| `assets/pack-modern/furniture/browser_bay_ne.webp` | 462x436 | `7ccb37ce1b9fa4f1` |
-| `assets/pack-modern/furniture/browser_bay_nw.webp` | 462x436 | `d3406978047c06bb` |
-| `assets/pack-modern/furniture/browser_bay_se.webp` | 462x436 | `427a75f63c0a65da` |
-| `assets/pack-modern/furniture/browser_bay_sw.webp` | 462x436 | `f89b1cd28303189b` |
+| `assets/pack-modern/furniture/browser_bay.webp` | 462x436 | `c7dac0f6c5d6b0f1` |
+| `assets/pack-modern/furniture/browser_bay_ne.webp` | 462x436 | `7aeb0356ccefaea0` |
+| `assets/pack-modern/furniture/browser_bay_nw.webp` | 462x436 | `4d4d97303fca14db` |
+| `assets/pack-modern/furniture/browser_bay_se.webp` | 462x436 | `c7dac0f6c5d6b0f1` |
+| `assets/pack-modern/furniture/browser_bay_sw.webp` | 462x436 | `4ae839b12cf596c1` |
 | `assets/pack-modern/furniture/chair_back_se_backrest.webp` | 208x310 | `b0da4debe347ab27` |
 | `assets/pack-modern/furniture/chair_back_se_seat_base.webp` | 208x310 | `c7b0bed3d1921e74` |
 | `assets/pack-modern/furniture/chair_front_nw_backrest.webp` | 208x320 | `eb1ce4f86393e85f` |
 | `assets/pack-modern/furniture/chair_front_nw_seat_base.webp` | 208x320 | `79365ab796434e7c` |
-| `assets/pack-modern/furniture/desk_front.webp` | 444x456 | `d2f65f89c707fc0b` |
-| `assets/pack-modern/furniture/desk_front_ne.webp` | 444x456 | `a17f8fb6ca4eb2c8` |
-| `assets/pack-modern/furniture/desk_front_nw.webp` | 444x456 | `76319729746c002f` |
-| `assets/pack-modern/furniture/desk_front_se.webp` | 444x456 | `d2f65f89c707fc0b` |
-| `assets/pack-modern/furniture/desk_front_sw.webp` | 444x456 | `3d7845af06a69eb3` |
+| `assets/pack-modern/furniture/desk_front.webp` | 444x456 | `636da9ab289e7b0c` |
+| `assets/pack-modern/furniture/desk_front_ne.webp` | 444x456 | `f7a96978b0086cdf` |
+| `assets/pack-modern/furniture/desk_front_nw.webp` | 444x456 | `05d947fc68363b79` |
+| `assets/pack-modern/furniture/desk_front_se.webp` | 444x456 | `636da9ab289e7b0c` |
+| `assets/pack-modern/furniture/desk_front_sw.webp` | 444x456 | `ccacfec427c8df9d` |
 | `assets/pack-modern/furniture/prop_aquarium.webp` | 248x590 | `72d4ec39a21bf87c` |
-| `assets/pack-modern/furniture/prop_arcade_ne.webp` | 344x524 | `7ca79552b04beffa` |
-| `assets/pack-modern/furniture/prop_arcade_nw.webp` | 344x524 | `cc56affcafe8cdf0` |
-| `assets/pack-modern/furniture/prop_arcade_se.webp` | 344x524 | `9f6c37aa36dca08b` |
-| `assets/pack-modern/furniture/prop_arcade_sw.webp` | 344x524 | `848b5424f12ec14c` |
+| `assets/pack-modern/furniture/prop_arcade_ne.webp` | 344x524 | `c1efbb67897be487` |
+| `assets/pack-modern/furniture/prop_arcade_nw.webp` | 344x524 | `b0bce2b1cea926df` |
+| `assets/pack-modern/furniture/prop_arcade_se.webp` | 344x524 | `e0c66752bc0b2d33` |
+| `assets/pack-modern/furniture/prop_arcade_sw.webp` | 344x524 | `8fe139ed8ba72d9b` |
 | `assets/pack-modern/furniture/prop_bulletin_kiosk_nw.webp` | 250x512 | `51a554ec5d31a744` |
 | `assets/pack-modern/furniture/prop_bulletin_kiosk_se.webp` | 266x512 | `484465d19b1d068c` |
-| `assets/pack-modern/furniture/prop_cafe.webp` | 466x466 | `7b4505d69a3f2d25` |
-| `assets/pack-modern/furniture/prop_cafe_ne.webp` | 466x466 | `e8d7918583a7893e` |
-| `assets/pack-modern/furniture/prop_cafe_nw.webp` | 466x466 | `770a55e84e852b69` |
-| `assets/pack-modern/furniture/prop_cafe_sw.webp` | 466x466 | `651722c7d3d2b6bc` |
-| `assets/pack-modern/furniture/prop_cat_tree.webp` | 284x484 | `b8b791cc4692b649` |
-| `assets/pack-modern/furniture/prop_cat_tree_ne.webp` | 284x484 | `d385fac860ba676b` |
-| `assets/pack-modern/furniture/prop_cat_tree_nw.webp` | 284x484 | `432c6f7c21160f59` |
-| `assets/pack-modern/furniture/prop_cat_tree_sw.webp` | 284x484 | `2afe26823763cb1f` |
-| `assets/pack-modern/furniture/prop_coffee_bar_ne.webp` | 470x502 | `798ec84f32f4d425` |
-| `assets/pack-modern/furniture/prop_coffee_bar_nw.webp` | 470x502 | `09ecee3d5eb20539` |
-| `assets/pack-modern/furniture/prop_coffee_bar_se.webp` | 470x502 | `4df175e9dc2c339d` |
-| `assets/pack-modern/furniture/prop_coffee_bar_sw.webp` | 470x502 | `b6358cba4493ee5f` |
-| `assets/pack-modern/furniture/prop_plant.webp` | 390x505 | `107cc5ee3cd6e6f5` |
-| `assets/pack-modern/furniture/prop_plant_ne.webp` | 390x505 | `a4796dffd59980a9` |
-| `assets/pack-modern/furniture/prop_plant_nw.webp` | 390x505 | `7c4e9a070f3ee921` |
-| `assets/pack-modern/furniture/prop_plant_sw.webp` | 390x505 | `d98df581c0cd406d` |
+| `assets/pack-modern/furniture/prop_cafe.webp` | 466x466 | `18b0ec3e3cf5dfc4` |
+| `assets/pack-modern/furniture/prop_cafe_ne.webp` | 466x466 | `460cda33f20d04eb` |
+| `assets/pack-modern/furniture/prop_cafe_nw.webp` | 466x466 | `e426dd90fded3515` |
+| `assets/pack-modern/furniture/prop_cafe_sw.webp` | 466x466 | `9fc3d13ced283bb2` |
+| `assets/pack-modern/furniture/prop_cat_tree.webp` | 284x484 | `d585923f602e9ab8` |
+| `assets/pack-modern/furniture/prop_cat_tree_ne.webp` | 284x484 | `a4991e58284b8ea7` |
+| `assets/pack-modern/furniture/prop_cat_tree_nw.webp` | 284x484 | `9a7ab7dadc999244` |
+| `assets/pack-modern/furniture/prop_cat_tree_sw.webp` | 284x484 | `44fd7604ebde8a4a` |
+| `assets/pack-modern/furniture/prop_coffee_bar_ne.webp` | 470x502 | `9a3f902a399d98b3` |
+| `assets/pack-modern/furniture/prop_coffee_bar_nw.webp` | 470x502 | `647bf02af6465d66` |
+| `assets/pack-modern/furniture/prop_coffee_bar_se.webp` | 470x502 | `0b2f41475492c5f9` |
+| `assets/pack-modern/furniture/prop_coffee_bar_sw.webp` | 470x502 | `038a7eab32645b57` |
+| `assets/pack-modern/furniture/prop_plant.webp` | 390x505 | `1b66633ec0dfb1a4` |
+| `assets/pack-modern/furniture/prop_plant_ne.webp` | 390x505 | `ad23c40384ca6696` |
+| `assets/pack-modern/furniture/prop_plant_nw.webp` | 390x505 | `5f62d5c56c5eaf64` |
+| `assets/pack-modern/furniture/prop_plant_sw.webp` | 390x505 | `ac1aadf9ff347274` |
 | `assets/pack-modern/furniture/prop_snack_bar_nw.webp` | 375x483 | `48e98e910ce835d6` |
 | `assets/pack-modern/furniture/prop_snack_bar_se.webp` | 373x478 | `ef924e88f4a5db2c` |
-| `assets/pack-modern/furniture/prop_sofa_ne.webp` | 476x415 | `f488b382c2ee58c9` |
-| `assets/pack-modern/furniture/prop_sofa_nw.webp` | 476x415 | `ac805726fe106683` |
-| `assets/pack-modern/furniture/prop_sofa_se.webp` | 476x415 | `5185103b7f6d00b0` |
-| `assets/pack-modern/furniture/prop_sofa_sw.webp` | 476x415 | `3deeafa02f7d3258` |
-| `assets/pack-modern/furniture/prop_trophy_case_ne.webp` | 272x556 | `fa5e55191cccf971` |
-| `assets/pack-modern/furniture/prop_trophy_case_nw.webp` | 272x556 | `59df360b06cdeab2` |
-| `assets/pack-modern/furniture/prop_trophy_case_se.webp` | 272x556 | `3d927dab6c01bd3f` |
-| `assets/pack-modern/furniture/prop_trophy_case_sw.webp` | 272x556 | `78d56397352262e2` |
-| `assets/pack-modern/furniture/prop_vinyl_deck_ne.webp` | 402x420 | `ff965fd4b1e1f6eb` |
-| `assets/pack-modern/furniture/prop_vinyl_deck_nw.webp` | 402x420 | `4ce7db06ae2d938e` |
-| `assets/pack-modern/furniture/prop_vinyl_deck_se.webp` | 402x420 | `1edd779fdd2c2979` |
-| `assets/pack-modern/furniture/prop_vinyl_deck_sw.webp` | 402x420 | `bd72f66a8b6de196` |
+| `assets/pack-modern/furniture/prop_sofa_ne.webp` | 476x415 | `b2aa4290c61d0fc3` |
+| `assets/pack-modern/furniture/prop_sofa_nw.webp` | 476x415 | `9e70f9b7893d406f` |
+| `assets/pack-modern/furniture/prop_sofa_se.webp` | 476x415 | `40170f5fcb5a7cad` |
+| `assets/pack-modern/furniture/prop_sofa_sw.webp` | 476x415 | `00dac87cf75ab583` |
+| `assets/pack-modern/furniture/prop_trophy_case_ne.webp` | 272x556 | `76ae14553a7d0db7` |
+| `assets/pack-modern/furniture/prop_trophy_case_nw.webp` | 272x556 | `4659738719912125` |
+| `assets/pack-modern/furniture/prop_trophy_case_se.webp` | 272x556 | `321d49b6187cef8d` |
+| `assets/pack-modern/furniture/prop_trophy_case_sw.webp` | 272x556 | `4da30d10960f5ec5` |
+| `assets/pack-modern/furniture/prop_vinyl_deck_ne.webp` | 402x420 | `f3bb9b3c75cc495d` |
+| `assets/pack-modern/furniture/prop_vinyl_deck_nw.webp` | 402x420 | `96c98a5621f6a4e3` |
+| `assets/pack-modern/furniture/prop_vinyl_deck_se.webp` | 402x420 | `f999858725bb0678` |
+| `assets/pack-modern/furniture/prop_vinyl_deck_sw.webp` | 402x420 | `e51c9e1fd2bf866a` |
 | `assets/pack-modern/furniture/quest_bell.webp` | 238x489 | `41a5ce43f89efdfe` |
 | `assets/pack-modern/furniture/quest_bell_nw.webp` | 238x489 | `c3a08879adf255e5` |
 | `assets/pack-modern/furniture/quest_bell_se.webp` | 238x489 | `41a5ce43f89efdfe` |
-| `assets/pack-modern/furniture/research_nook.webp` | 286x526 | `90e974d75e3d9578` |
-| `assets/pack-modern/furniture/research_nook_ne.webp` | 286x526 | `e23198870f9de1cc` |
-| `assets/pack-modern/furniture/research_nook_nw.webp` | 286x526 | `c5df885b46b9d667` |
-| `assets/pack-modern/furniture/research_nook_se.webp` | 286x526 | `90e974d75e3d9578` |
-| `assets/pack-modern/furniture/research_nook_sw.webp` | 286x526 | `4715632fcbc21acd` |
+| `assets/pack-modern/furniture/research_nook.webp` | 286x526 | `e8870395d6b9229b` |
+| `assets/pack-modern/furniture/research_nook_ne.webp` | 286x526 | `02a94ca752fd0b21` |
+| `assets/pack-modern/furniture/research_nook_nw.webp` | 286x526 | `baf5fa3adf3486ce` |
+| `assets/pack-modern/furniture/research_nook_se.webp` | 286x526 | `e8870395d6b9229b` |
+| `assets/pack-modern/furniture/research_nook_sw.webp` | 286x526 | `9cbf85c1aa56e138` |
 | `assets/pack-modern/furniture/whiteboard.webp` | 424x486 | `510317f639e564b8` |
 | `assets/pack-modern/furniture/whiteboard_nw.webp` | 424x493 | `96fb929e10660ce1` |
 | `assets/pack-modern/furniture/whiteboard_se.webp` | 424x486 | `510317f639e564b8` |
-| `assets/pack-cyberpunk/furniture/browser_bay.webp` | 478x471 | `c051852f57c228f7` |
-| `assets/pack-cyberpunk/furniture/browser_bay_ne.webp` | 478x471 | `5d7c9cc1d9591a1b` |
-| `assets/pack-cyberpunk/furniture/browser_bay_nw.webp` | 478x471 | `256e5a7eec3e833e` |
-| `assets/pack-cyberpunk/furniture/browser_bay_se.webp` | 478x471 | `c051852f57c228f7` |
-| `assets/pack-cyberpunk/furniture/browser_bay_sw.webp` | 478x471 | `cf22f1a779742380` |
+| `assets/pack-cyberpunk/furniture/browser_bay.webp` | 478x471 | `5925999d3ce77e25` |
+| `assets/pack-cyberpunk/furniture/browser_bay_ne.webp` | 478x471 | `fded174f47e5b68a` |
+| `assets/pack-cyberpunk/furniture/browser_bay_nw.webp` | 478x471 | `1b555df10eb1bfc8` |
+| `assets/pack-cyberpunk/furniture/browser_bay_se.webp` | 478x471 | `5925999d3ce77e25` |
+| `assets/pack-cyberpunk/furniture/browser_bay_sw.webp` | 478x471 | `627efc3a0ab208fd` |
 | `assets/pack-cyberpunk/furniture/chair_back_se_backrest.webp` | 210x320 | `8ceff6f2090dd12f` |
 | `assets/pack-cyberpunk/furniture/chair_back_se_seat_base.webp` | 210x320 | `3a3e4db77309ce84` |
 | `assets/pack-cyberpunk/furniture/chair_front_nw_backrest.webp` | 211x336 | `47306c1b05c33cb3` |
 | `assets/pack-cyberpunk/furniture/chair_front_nw_seat_base.webp` | 211x336 | `81889b1dfcc2ab92` |
-| `assets/pack-cyberpunk/furniture/desk_front.webp` | 470x472 | `2aad4ae0fb711986` |
-| `assets/pack-cyberpunk/furniture/desk_front_ne.webp` | 470x472 | `7a003ee049fda2fd` |
-| `assets/pack-cyberpunk/furniture/desk_front_nw.webp` | 470x472 | `2fc9b62c9f373aa5` |
-| `assets/pack-cyberpunk/furniture/desk_front_se.webp` | 470x472 | `2aad4ae0fb711986` |
-| `assets/pack-cyberpunk/furniture/desk_front_sw.webp` | 470x472 | `82ddb4aed723f1e0` |
+| `assets/pack-cyberpunk/furniture/desk_front.webp` | 470x472 | `8d705b756b2893fe` |
+| `assets/pack-cyberpunk/furniture/desk_front_ne.webp` | 470x472 | `3f148f3de92b3f39` |
+| `assets/pack-cyberpunk/furniture/desk_front_nw.webp` | 470x472 | `ff5f2f023911b253` |
+| `assets/pack-cyberpunk/furniture/desk_front_se.webp` | 470x472 | `8d705b756b2893fe` |
+| `assets/pack-cyberpunk/furniture/desk_front_sw.webp` | 470x472 | `1583cfe49d05eb9a` |
 | `assets/pack-cyberpunk/furniture/drawing_corner.webp` | 394x506 | `e54ca15d387c3ff0` |
 | `assets/pack-cyberpunk/furniture/drawing_corner_nw.webp` | 394x534 | `e029217f2f69bab3` |
 | `assets/pack-cyberpunk/furniture/drawing_corner_se.webp` | 394x506 | `e54ca15d387c3ff0` |
 | `assets/pack-cyberpunk/furniture/prop_aquarium.webp` | 251x500 | `8c47c43378ff6191` |
 | `assets/pack-cyberpunk/furniture/prop_bulletin_kiosk_nw.webp` | 211x508 | `e4204abc50af3c1e` |
 | `assets/pack-cyberpunk/furniture/prop_bulletin_kiosk_se.webp` | 211x508 | `dffa7e0ccb66bd27` |
-| `assets/pack-cyberpunk/furniture/prop_cafe.webp` | 464x475 | `6dee7f7534cbf17d` |
-| `assets/pack-cyberpunk/furniture/prop_cafe_ne.webp` | 464x475 | `1d770eb6be066ab6` |
-| `assets/pack-cyberpunk/furniture/prop_cafe_nw.webp` | 464x475 | `a626a4b52c6cef8b` |
-| `assets/pack-cyberpunk/furniture/prop_cafe_sw.webp` | 464x475 | `a17d456f95dbec36` |
-| `assets/pack-cyberpunk/furniture/prop_cat_tree.webp` | 296x528 | `ab76c0125cac0016` |
-| `assets/pack-cyberpunk/furniture/prop_cat_tree_ne.webp` | 296x528 | `7014f3590c0d6d33` |
-| `assets/pack-cyberpunk/furniture/prop_cat_tree_nw.webp` | 296x528 | `b283499215af7f15` |
-| `assets/pack-cyberpunk/furniture/prop_cat_tree_sw.webp` | 296x528 | `d26c48f0a08ccbf0` |
+| `assets/pack-cyberpunk/furniture/prop_cafe.webp` | 464x475 | `3ea81782661f342d` |
+| `assets/pack-cyberpunk/furniture/prop_cafe_ne.webp` | 464x475 | `ac50e2fd1bc5dc59` |
+| `assets/pack-cyberpunk/furniture/prop_cafe_nw.webp` | 464x475 | `125ea834b1d8b92a` |
+| `assets/pack-cyberpunk/furniture/prop_cafe_sw.webp` | 464x475 | `dc502f96ee6cd237` |
+| `assets/pack-cyberpunk/furniture/prop_cat_tree.webp` | 296x528 | `59a763fee54e8dbc` |
+| `assets/pack-cyberpunk/furniture/prop_cat_tree_ne.webp` | 296x528 | `bd07065274286745` |
+| `assets/pack-cyberpunk/furniture/prop_cat_tree_nw.webp` | 296x528 | `52f1237f9a219aad` |
+| `assets/pack-cyberpunk/furniture/prop_cat_tree_sw.webp` | 296x528 | `46868f411cba9b69` |
 | `assets/pack-cyberpunk/furniture/prop_coffee_bar_nw.webp` | 445x579 | `f571099730a256f8` |
 | `assets/pack-cyberpunk/furniture/prop_coffee_bar_se.webp` | 445x567 | `f9ef780baec86219` |
 | `assets/pack-cyberpunk/furniture/prop_snack_bar_nw.webp` | 242x504 | `2878922f0ba3b16d` |
 | `assets/pack-cyberpunk/furniture/prop_snack_bar_se.webp` | 248x504 | `ffc5a0921f679624` |
-| `assets/pack-cyberpunk/furniture/prop_sofa_ne.webp` | 476x419 | `86bba9f7dcc92924` |
-| `assets/pack-cyberpunk/furniture/prop_sofa_nw.webp` | 476x419 | `756795ed22caa9e2` |
-| `assets/pack-cyberpunk/furniture/prop_sofa_se.webp` | 476x419 | `b4b344ceb2ab46df` |
-| `assets/pack-cyberpunk/furniture/prop_sofa_sw.webp` | 476x419 | `2256d73eff4a0ffa` |
+| `assets/pack-cyberpunk/furniture/prop_sofa_ne.webp` | 476x419 | `a3f20bf41b9e14f7` |
+| `assets/pack-cyberpunk/furniture/prop_sofa_nw.webp` | 476x419 | `f32c91fe08abba78` |
+| `assets/pack-cyberpunk/furniture/prop_sofa_se.webp` | 476x419 | `13915eaf5d0928fa` |
+| `assets/pack-cyberpunk/furniture/prop_sofa_sw.webp` | 476x419 | `0be4b1da5e8a7ec3` |
 | `assets/pack-cyberpunk/furniture/prop_trophy_case_nw.webp` | 279x594 | `e0e822947364b9e8` |
 | `assets/pack-cyberpunk/furniture/prop_trophy_case_se.webp` | 278x593 | `d53f00e94835a17c` |
-| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_ne.webp` | 310x453 | `9e32d69a8d3390a3` |
-| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_nw.webp` | 310x453 | `e73f77c6a1326710` |
-| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_se.webp` | 310x453 | `717fde8d5829ce1f` |
-| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_sw.webp` | 310x453 | `4c223483372595b5` |
+| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_ne.webp` | 310x453 | `70ce8d053550a184` |
+| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_nw.webp` | 310x453 | `16ae4470ea27a769` |
+| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_se.webp` | 310x453 | `4827f182bae22efa` |
+| `assets/pack-cyberpunk/furniture/prop_vinyl_deck_sw.webp` | 310x453 | `347b243a6259af06` |
 | `assets/pack-cyberpunk/furniture/quest_bell.webp` | 364x450 | `f0767592f1095608` |
 | `assets/pack-cyberpunk/furniture/quest_bell_nw.webp` | 364x456 | `2c654e11d7274261` |
 | `assets/pack-cyberpunk/furniture/quest_bell_se.webp` | 364x450 | `f0767592f1095608` |

@@ -374,13 +374,13 @@ export function characterArtMaterial(params: MeshBasicMaterialParameters): MeshB
 export const CUTOUT_ALPHA_TEST = 0.5;
 
 /**
- * Stencil value of the frontmost art on each pixel: characters and things you can click write
- * `FOCUS_STENCIL`, every other art plane writes 0, so the mood wash (`LightingRig`) can darken them less.
+ * Characters and clickable objects get a lighter mood wash. Only depth-writing cutouts own the
+ * stencil. A blended edge can cover less than 1% of a pixel but would change lighting for all of it.
  */
 export const FOCUS_STENCIL = 1;
 
-/** Write `ref` into the stencil wherever this art plane wins the depth test. */
-export function setArtStencil(material: Material, ref: number): void {
+/** Write `ref` wherever the cutout wins the depth test, clearing focus for non-interactive art. */
+function setCutoutStencil(material: Material, ref: number): void {
   material.stencilWrite = true;
   material.stencilRef = ref;
   material.stencilZPass = ReplaceStencilOp;
@@ -439,8 +439,7 @@ export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteQuadMa
     shader.fragmentShader = `uniform vec3 uHighlightColor;\nuniform float uHighlightAmount;\n${shader.fragmentShader.replace("#include <map_fragment>", SPRITE_CUTOUT_MAP_FRAGMENT)}`;
   };
   cutout.customProgramCacheKey = () => "acr-unmatte-cutout-hi";
-  setArtStencil(cutout, 0);
-  setArtStencil(edge, 0);
+  setCutoutStencil(cutout, 0);
   return { cutout, edge, edgeOnlyUniform, highlightColorUniform, highlightAmountUniform };
 }
 
@@ -593,8 +592,7 @@ export function characterMaterials(
   });
   edge.onBeforeCompile = install(edgeOnlyUniform);
   edge.customProgramCacheKey = () => "acr-character-edge";
-  setArtStencil(cutout, FOCUS_STENCIL);
-  setArtStencil(edge, FOCUS_STENCIL);
+  setCutoutStencil(cutout, FOCUS_STENCIL);
   return { cutout, edge, edgeOnlyUniform, shade, rimScale };
 }
 
@@ -663,15 +661,11 @@ export class SpriteQuad {
     this.cutout.visible = !translucent;
     this.edgeOnlyUniform.value = translucent ? 0 : 1;
     this.edge.material.opacity = opacity;
-    // A see-through plane leaves the stencil to whatever shows through it.
-    this.edge.material.stencilWrite = !translucent;
   }
 
   /** Mark this plane as a character or a thing you can click (lighter mood wash), or clear the mark. */
   setFocus(focus: boolean): void {
-    const ref = focus ? FOCUS_STENCIL : 0;
-    this.cutout.material.stencilRef = ref;
-    this.edge.material.stencilRef = ref;
+    this.cutout.material.stencilRef = focus ? FOCUS_STENCIL : 0;
   }
 
   setColor(color: number): void {

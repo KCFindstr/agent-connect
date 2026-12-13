@@ -9,7 +9,7 @@
   },
   "stats": {
     "totalWebpCount": 80,
-    "totalBytes": 4473376,
+    "totalBytes": 4259936,
     "countsByCategory": {
       "tiles": 6,
       "furniture": 73,
@@ -73,40 +73,40 @@
         "file": "furniture/browser_bay.webp",
         "width": 462,
         "height": 436,
-        "bytes": 69952,
-        "sha256": "427a75f63c0a65da"
+        "bytes": 63180,
+        "sha256": "c7dac0f6c5d6b0f1"
       },
       {
         "id": "browser_bay_ne",
         "file": "furniture/browser_bay_ne.webp",
         "width": 462,
         "height": 436,
-        "bytes": 53056,
-        "sha256": "7ccb37ce1b9fa4f1"
+        "bytes": 46832,
+        "sha256": "7aeb0356ccefaea0"
       },
       {
         "id": "browser_bay_nw",
         "file": "furniture/browser_bay_nw.webp",
         "width": 462,
         "height": 436,
-        "bytes": 54560,
-        "sha256": "d3406978047c06bb"
+        "bytes": 49694,
+        "sha256": "4d4d97303fca14db"
       },
       {
         "id": "browser_bay_se",
         "file": "furniture/browser_bay_se.webp",
         "width": 462,
         "height": 436,
-        "bytes": 69952,
-        "sha256": "427a75f63c0a65da"
+        "bytes": 63180,
+        "sha256": "c7dac0f6c5d6b0f1"
       },
       {
         "id": "browser_bay_sw",
         "file": "furniture/browser_bay_sw.webp",
         "width": 462,
         "height": 436,
-        "bytes": 67360,
-        "sha256": "f89b1cd28303189b"
+        "bytes": 60572,
+        "sha256": "4ae839b12cf596c1"
       },
       {
         "id": "chair_back",
@@ -169,40 +169,40 @@
         "file": "furniture/desk_front.webp",
         "width": 444,
         "height": 456,
-        "bytes": 72152,
-        "sha256": "d2f65f89c707fc0b"
+        "bytes": 65144,
+        "sha256": "636da9ab289e7b0c"
       },
       {
         "id": "desk_front_ne",
         "file": "furniture/desk_front_ne.webp",
         "width": 444,
         "height": 456,
-        "bytes": 57194,
-        "sha256": "a17f8fb6ca4eb2c8"
+        "bytes": 50130,
+        "sha256": "f7a96978b0086cdf"
       },
       {
         "id": "desk_front_nw",
         "file": "furniture/desk_front_nw.webp",
         "width": 444,
         "height": 456,
-        "bytes": 61884,
-        "sha256": "76319729746c002f"
+        "bytes": 54046,
+        "sha256": "05d947fc68363b79"
       },
       {
         "id": "desk_front_se",
         "file": "furniture/desk_front_se.webp",
         "width": 444,
         "height": 456,
-        "bytes": 72152,
-        "sha256": "d2f65f89c707fc0b"
+        "bytes": 65144,
+        "sha256": "636da9ab289e7b0c"
       },
       {
         "id": "desk_front_sw",
         "file": "furniture/desk_front_sw.webp",
         "width": 444,
         "height": 456,
-        "bytes": 67424,
-        "sha256": "3d7845af06a69eb3"
+        "bytes": 60096,
+        "sha256": "ccacfec427c8df9d"
       },
       {
         "id": "drawing_corner",
@@ -249,32 +249,32 @@
         "file": "furniture/prop_arcade_ne.webp",
         "width": 344,
         "height": 524,
-        "bytes": 62010,
-        "sha256": "7ca79552b04beffa"
+        "bytes": 60284,
+        "sha256": "c1efbb67897be487"
       },
       {
         "id": "prop_arcade_nw",
         "file": "furniture/prop_arcade_nw.webp",
         "width": 344,
         "height": 524,
-        "bytes": 63450,
-        "sha256": "cc56affcafe8cdf0"
+        "bytes": 61656,
+        "sha256": "b0bce2b1cea926df"
       },
       {
         "id": "prop_arcade_se",
         "file": "furniture/prop_arcade_se.webp",
         "width": 344,
         "height": 524,
-        "bytes": 66738,
-        "sha256": "9f6c37aa36dca08b"
+        "bytes": 64584,
+        "sha256": "e0c66752bc0b2d33"
       },
       {
         "id": "prop_arcade_sw",
         "file": "furniture/prop_arcade_sw.webp",
         "width": 344,
         "height": 524,
-        "bytes": 65878,
-        "sha256": "848b5424f12ec14c"
+        "bytes": 64134,
+        "sha256": "8fe139ed8ba72d9b"
       },
       {
         "id": "prop_bulletin_kiosk_nw",
@@ -297,96 +297,96 @@
         "file": "furniture/prop_cafe.webp",
         "width": 466,
         "height": 466,
-        "bytes": 82392,
-        "sha256": "7b4505d69a3f2d25"
+        "bytes": 76200,
+        "sha256": "18b0ec3e3cf5dfc4"
       },
       {
         "id": "prop_cafe_ne",
         "file": "furniture/prop_cafe_ne.webp",
         "width": 466,
         "height": 466,
-        "bytes": 80384,
-        "sha256": "e8d7918583a7893e"
+        "bytes": 73812,
+        "sha256": "460cda33f20d04eb"
       },
       {
         "id": "prop_cafe_nw",
         "file": "furniture/prop_cafe_nw.webp",
         "width": 466,
         "height": 466,
-        "bytes": 82956,
-        "sha256": "770a55e84e852b69"
+        "bytes": 76250,
+        "sha256": "e426dd90fded3515"
       },
       {
         "id": "prop_cafe_sw",
         "file": "furniture/prop_cafe_sw.webp",
         "width": 466,
         "height": 466,
-        "bytes": 92190,
-        "sha256": "651722c7d3d2b6bc"
+        "bytes": 82870,
+        "sha256": "9fc3d13ced283bb2"
       },
       {
         "id": "prop_cat_tree",
         "file": "furniture/prop_cat_tree.webp",
         "width": 284,
         "height": 484,
-        "bytes": 58632,
-        "sha256": "b8b791cc4692b649"
+        "bytes": 55130,
+        "sha256": "d585923f602e9ab8"
       },
       {
         "id": "prop_cat_tree_ne",
         "file": "furniture/prop_cat_tree_ne.webp",
         "width": 284,
         "height": 484,
-        "bytes": 55766,
-        "sha256": "d385fac860ba676b"
+        "bytes": 52410,
+        "sha256": "a4991e58284b8ea7"
       },
       {
         "id": "prop_cat_tree_nw",
         "file": "furniture/prop_cat_tree_nw.webp",
         "width": 284,
         "height": 484,
-        "bytes": 55636,
-        "sha256": "432c6f7c21160f59"
+        "bytes": 51948,
+        "sha256": "9a7ab7dadc999244"
       },
       {
         "id": "prop_cat_tree_sw",
         "file": "furniture/prop_cat_tree_sw.webp",
         "width": 284,
         "height": 484,
-        "bytes": 57296,
-        "sha256": "2afe26823763cb1f"
+        "bytes": 53856,
+        "sha256": "44fd7604ebde8a4a"
       },
       {
         "id": "prop_coffee_bar_ne",
         "file": "furniture/prop_coffee_bar_ne.webp",
         "width": 470,
         "height": 502,
-        "bytes": 73028,
-        "sha256": "798ec84f32f4d425"
+        "bytes": 68218,
+        "sha256": "9a3f902a399d98b3"
       },
       {
         "id": "prop_coffee_bar_nw",
         "file": "furniture/prop_coffee_bar_nw.webp",
         "width": 470,
         "height": 502,
-        "bytes": 76854,
-        "sha256": "09ecee3d5eb20539"
+        "bytes": 70294,
+        "sha256": "647bf02af6465d66"
       },
       {
         "id": "prop_coffee_bar_se",
         "file": "furniture/prop_coffee_bar_se.webp",
         "width": 470,
         "height": 502,
-        "bytes": 66042,
-        "sha256": "4df175e9dc2c339d"
+        "bytes": 60662,
+        "sha256": "0b2f41475492c5f9"
       },
       {
         "id": "prop_coffee_bar_sw",
         "file": "furniture/prop_coffee_bar_sw.webp",
         "width": 470,
         "height": 502,
-        "bytes": 67252,
-        "sha256": "b6358cba4493ee5f"
+        "bytes": 60744,
+        "sha256": "038a7eab32645b57"
       },
       {
         "id": "prop_divider_nw",
@@ -425,32 +425,32 @@
         "file": "furniture/prop_plant.webp",
         "width": 390,
         "height": 505,
-        "bytes": 88432,
-        "sha256": "107cc5ee3cd6e6f5"
+        "bytes": 83602,
+        "sha256": "1b66633ec0dfb1a4"
       },
       {
         "id": "prop_plant_ne",
         "file": "furniture/prop_plant_ne.webp",
         "width": 390,
         "height": 505,
-        "bytes": 82518,
-        "sha256": "a4796dffd59980a9"
+        "bytes": 78224,
+        "sha256": "ad23c40384ca6696"
       },
       {
         "id": "prop_plant_nw",
         "file": "furniture/prop_plant_nw.webp",
         "width": 390,
         "height": 505,
-        "bytes": 94576,
-        "sha256": "7c4e9a070f3ee921"
+        "bytes": 89344,
+        "sha256": "5f62d5c56c5eaf64"
       },
       {
         "id": "prop_plant_sw",
         "file": "furniture/prop_plant_sw.webp",
         "width": 390,
         "height": 505,
-        "bytes": 83280,
-        "sha256": "d98df581c0cd406d"
+        "bytes": 79020,
+        "sha256": "ac1aadf9ff347274"
       },
       {
         "id": "prop_snack_bar_nw",
@@ -473,96 +473,96 @@
         "file": "furniture/prop_sofa_ne.webp",
         "width": 476,
         "height": 415,
-        "bytes": 56238,
-        "sha256": "f488b382c2ee58c9"
+        "bytes": 50692,
+        "sha256": "b2aa4290c61d0fc3"
       },
       {
         "id": "prop_sofa_nw",
         "file": "furniture/prop_sofa_nw.webp",
         "width": 476,
         "height": 415,
-        "bytes": 57982,
-        "sha256": "ac805726fe106683"
+        "bytes": 52124,
+        "sha256": "9e70f9b7893d406f"
       },
       {
         "id": "prop_sofa_se",
         "file": "furniture/prop_sofa_se.webp",
         "width": 476,
         "height": 415,
-        "bytes": 65712,
-        "sha256": "5185103b7f6d00b0"
+        "bytes": 61080,
+        "sha256": "40170f5fcb5a7cad"
       },
       {
         "id": "prop_sofa_sw",
         "file": "furniture/prop_sofa_sw.webp",
         "width": 476,
         "height": 415,
-        "bytes": 65098,
-        "sha256": "3deeafa02f7d3258"
+        "bytes": 60848,
+        "sha256": "00dac87cf75ab583"
       },
       {
         "id": "prop_trophy_case_ne",
         "file": "furniture/prop_trophy_case_ne.webp",
         "width": 272,
         "height": 556,
-        "bytes": 57146,
-        "sha256": "fa5e55191cccf971"
+        "bytes": 55386,
+        "sha256": "76ae14553a7d0db7"
       },
       {
         "id": "prop_trophy_case_nw",
         "file": "furniture/prop_trophy_case_nw.webp",
         "width": 272,
         "height": 556,
-        "bytes": 59784,
-        "sha256": "59df360b06cdeab2"
+        "bytes": 57770,
+        "sha256": "4659738719912125"
       },
       {
         "id": "prop_trophy_case_se",
         "file": "furniture/prop_trophy_case_se.webp",
         "width": 272,
         "height": 556,
-        "bytes": 69772,
-        "sha256": "3d927dab6c01bd3f"
+        "bytes": 67278,
+        "sha256": "321d49b6187cef8d"
       },
       {
         "id": "prop_trophy_case_sw",
         "file": "furniture/prop_trophy_case_sw.webp",
         "width": 272,
         "height": 556,
-        "bytes": 67568,
-        "sha256": "78d56397352262e2"
+        "bytes": 66170,
+        "sha256": "4da30d10960f5ec5"
       },
       {
         "id": "prop_vinyl_deck_ne",
         "file": "furniture/prop_vinyl_deck_ne.webp",
         "width": 402,
         "height": 420,
-        "bytes": 59714,
-        "sha256": "ff965fd4b1e1f6eb"
+        "bytes": 55856,
+        "sha256": "f3bb9b3c75cc495d"
       },
       {
         "id": "prop_vinyl_deck_nw",
         "file": "furniture/prop_vinyl_deck_nw.webp",
         "width": 402,
         "height": 420,
-        "bytes": 60796,
-        "sha256": "4ce7db06ae2d938e"
+        "bytes": 56986,
+        "sha256": "96c98a5621f6a4e3"
       },
       {
         "id": "prop_vinyl_deck_se",
         "file": "furniture/prop_vinyl_deck_se.webp",
         "width": 402,
         "height": 420,
-        "bytes": 65116,
-        "sha256": "1edd779fdd2c2979"
+        "bytes": 62850,
+        "sha256": "f999858725bb0678"
       },
       {
         "id": "prop_vinyl_deck_sw",
         "file": "furniture/prop_vinyl_deck_sw.webp",
         "width": 402,
         "height": 420,
-        "bytes": 62422,
-        "sha256": "bd72f66a8b6de196"
+        "bytes": 59962,
+        "sha256": "e51c9e1fd2bf866a"
       },
       {
         "id": "quest_bell",
@@ -593,40 +593,40 @@
         "file": "furniture/research_nook.webp",
         "width": 286,
         "height": 526,
-        "bytes": 64316,
-        "sha256": "90e974d75e3d9578"
+        "bytes": 61516,
+        "sha256": "e8870395d6b9229b"
       },
       {
         "id": "research_nook_ne",
         "file": "furniture/research_nook_ne.webp",
         "width": 286,
         "height": 526,
-        "bytes": 60166,
-        "sha256": "e23198870f9de1cc"
+        "bytes": 57194,
+        "sha256": "02a94ca752fd0b21"
       },
       {
         "id": "research_nook_nw",
         "file": "furniture/research_nook_nw.webp",
         "width": 286,
         "height": 526,
-        "bytes": 57648,
-        "sha256": "c5df885b46b9d667"
+        "bytes": 55128,
+        "sha256": "baf5fa3adf3486ce"
       },
       {
         "id": "research_nook_se",
         "file": "furniture/research_nook_se.webp",
         "width": 286,
         "height": 526,
-        "bytes": 64316,
-        "sha256": "90e974d75e3d9578"
+        "bytes": 61516,
+        "sha256": "e8870395d6b9229b"
       },
       {
         "id": "research_nook_sw",
         "file": "furniture/research_nook_sw.webp",
         "width": 286,
         "height": 526,
-        "bytes": 60960,
-        "sha256": "4715632fcbc21acd"
+        "bytes": 58694,
+        "sha256": "9cbf85c1aa56e138"
       },
       {
         "id": "whiteboard",

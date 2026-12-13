@@ -1415,27 +1415,28 @@ function testOpenPalmRaiseInFront(manifest: RigManifest): void {
 const ALL_THEMES: readonly GuildTheme[] = ["modern", "cyberpunk", "fantasy"];
 const ALL_MOODS: readonly LightingMood[] = ["morning", "afternoon", "lantern-evening"];
 
-/** Characters and things you can click mark the stencil, and dark looks wash those pixels less. */
+/** Only cutouts mark the stencil. A faint blended edge must leave the underlying lighting intact. */
 function testFocusWash(): void {
   const tex = makeStubTexture();
   const art = spriteArtMaterials(tex);
   assert(art.cutout.stencilWrite && art.cutout.stencilRef === 0 && art.cutout.stencilZPass === ReplaceStencilOp, "art planes write 0 into the stencil");
-  assert(art.edge.stencilWrite && art.edge.stencilRef === 0 && art.edge.stencilZPass === ReplaceStencilOp, "art edges write 0 into the stencil");
+  assert(!art.edge.stencilWrite, "a furniture edge cannot clear the focus of a character behind it");
   const character = characterMaterials(tex, 0xffffff, createCharacterShadeUniforms());
   assert(
-    character.cutout.stencilWrite && character.cutout.stencilRef === FOCUS_STENCIL && character.edge.stencilRef === FOCUS_STENCIL,
-    "every character part marks the focus stencil",
+    character.cutout.stencilWrite && character.cutout.stencilRef === FOCUS_STENCIL && character.cutout.stencilZPass === ReplaceStencilOp,
+    "the character cutout marks the focus stencil",
   );
+  assert(!character.edge.stencilWrite, "a character edge cannot brighten the background");
   const quad = new SpriteQuad(new BufferGeometry(), "desk.webp", tex);
   quad.setFocus(true);
-  assert(quad.cutout.material.stencilRef === FOCUS_STENCIL && quad.edge.material.stencilRef === FOCUS_STENCIL, "a clickable plane marks the focus stencil");
+  assert(quad.cutout.material.stencilRef === FOCUS_STENCIL && !quad.edge.material.stencilWrite, "only the clickable cutout marks focus");
   quad.setOpacity(0.3);
-  assert(!quad.edge.material.stencilWrite, "a see-through plane leaves the stencil to what shows through it");
+  assert(!quad.cutout.visible && !quad.edge.material.stencilWrite, "a see-through plane leaves the stencil untouched");
   quad.setOpacity(1);
-  assert(quad.edge.material.stencilWrite, "an opaque plane writes the stencil again");
+  assert(quad.cutout.visible && quad.cutout.material.stencilWrite && !quad.edge.material.stencilWrite, "restoring opacity keeps edges out of the stencil");
   quad.setFocus(false);
   const refOf = (material: MeshBasicMaterial): number => material.stencilRef;
-  assert(refOf(quad.cutout.material) === 0 && refOf(quad.edge.material) === 0, "the focus mark clears");
+  assert(refOf(quad.cutout.material) === 0 && !quad.edge.material.stencilWrite, "the focus mark clears");
   quad.dispose();
 
   const washes = (rig: LightingRig): Array<Mesh<BufferGeometry, ShaderMaterial>> =>
