@@ -10,6 +10,12 @@
   :root {
     /* High-contrast sapphire focus ring for Sunlit Fantasy (>= 4.2:1 on every parchment/vellum mood). */
     --pcr-focus-ring: #125eb0;
+    /* Campus hover/selection accent: rich amber-gold that pops cleanly over sunlit cream & oak floors. */
+    --pcr-campus-highlight: #d98218;
+  }
+  :root[data-guild-theme="fantasy"][data-lighting-mood="lantern-evening"] {
+    /* Bright lantern gold for dark evening dusk in Sunlit Fantasy. */
+    --pcr-campus-highlight: #ffd166;
   }
 }
 

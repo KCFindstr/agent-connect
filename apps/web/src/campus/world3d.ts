@@ -15,6 +15,7 @@
 import {
   BufferGeometry,
   CatmullRomCurve3,
+  Color,
   CurvePath,
   DoubleSide,
   Float32BufferAttribute,
@@ -263,9 +264,9 @@ export const FLOOR_ORDER = Object.freeze({
   cableCore: 10,
   cable: 11,
   grid: 12,
-  highlight: 20,
-  furnitureShadow: 21,
-  characterShadow: 22,
+  furnitureShadow: 20,
+  characterShadow: 21,
+  highlight: 22,
   ring: 23,
   ghostCarpet: 24,
   ghostCells: 25,
@@ -318,12 +319,22 @@ ${DECODE_ART}
 #endif
 `;
 
+const SPRITE_CUTOUT_MAP_FRAGMENT = /* glsl */ `
+#ifdef USE_MAP
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+${DECODE_ART}
+  diffuseColor *= sampledDiffuseColor;
+  diffuseColor.rgb = mix( diffuseColor.rgb, uHighlightColor, uHighlightAmount );
+#endif
+`;
+
 const UNMATTE_EDGE_FRAGMENT = /* glsl */ `
 #ifdef USE_MAP
   vec4 sampledDiffuseColor = texture2D( map, vMapUv );
   if ( uEdgeOnly > 0.5 && sampledDiffuseColor.a >= 0.5 ) discard;
 ${DECODE_ART}
   diffuseColor *= sampledDiffuseColor;
+  diffuseColor.rgb = mix( diffuseColor.rgb, uHighlightColor, uHighlightAmount );
 #endif
 `;
 
@@ -384,9 +395,17 @@ export interface SpriteArtMaterials {
   edgeOnlyUniform: { value: number };
 }
 
+export interface SpriteQuadMaterials extends SpriteArtMaterials {
+  /** Subtle hover/selection tint blended over the sprite in linear space (`0` = untouched). */
+  highlightColorUniform: { value: Color };
+  highlightAmountUniform: { value: number };
+}
+
 /** The disjoint 2-pass alpha pair used by every furniture, chair, wall and character sprite plane. */
-export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteArtMaterials {
+export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteQuadMaterials {
   const edgeOnlyUniform = { value: 1 };
+  const highlightColorUniform = { value: new Color(0xffffff) };
+  const highlightAmountUniform = { value: 0 };
   const edge = new MeshBasicMaterial({
     map,
     color,
@@ -399,10 +418,12 @@ export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteArtMat
   });
   edge.onBeforeCompile = (shader) => {
     shader.uniforms.uEdgeOnly = edgeOnlyUniform;
-    shader.fragmentShader = `uniform float uEdgeOnly;\n${shader.fragmentShader.replace("#include <map_fragment>", UNMATTE_EDGE_FRAGMENT)}`;
+    shader.uniforms.uHighlightColor = highlightColorUniform;
+    shader.uniforms.uHighlightAmount = highlightAmountUniform;
+    shader.fragmentShader = `uniform float uEdgeOnly;\nuniform vec3 uHighlightColor;\nuniform float uHighlightAmount;\n${shader.fragmentShader.replace("#include <map_fragment>", UNMATTE_EDGE_FRAGMENT)}`;
   };
-  edge.customProgramCacheKey = () => "acr-unmatte-edge";
-  const cutout = artMaterial({
+  edge.customProgramCacheKey = () => "acr-unmatte-edge-hi";
+  const cutout = new MeshBasicMaterial({
     map,
     color,
     alphaTest: CUTOUT_ALPHA_TEST,
@@ -410,10 +431,17 @@ export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteArtMat
     depthWrite: true,
     depthTest: true,
     side: DoubleSide,
+    toneMapped: false,
   });
+  cutout.onBeforeCompile = (shader) => {
+    shader.uniforms.uHighlightColor = highlightColorUniform;
+    shader.uniforms.uHighlightAmount = highlightAmountUniform;
+    shader.fragmentShader = `uniform vec3 uHighlightColor;\nuniform float uHighlightAmount;\n${shader.fragmentShader.replace("#include <map_fragment>", SPRITE_CUTOUT_MAP_FRAGMENT)}`;
+  };
+  cutout.customProgramCacheKey = () => "acr-unmatte-cutout-hi";
   setArtStencil(cutout, 0);
   setArtStencil(edge, 0);
-  return { cutout, edge, edgeOnlyUniform };
+  return { cutout, edge, edgeOnlyUniform, highlightColorUniform, highlightAmountUniform };
 }
 
 // ── Character grading + 2D rim light ─────────────────────────────────────────
@@ -600,6 +628,8 @@ export class SpriteQuad {
   readonly cutout: Mesh<BufferGeometry, MeshBasicMaterial>;
   readonly edge: Mesh<BufferGeometry, MeshBasicMaterial>;
   private readonly edgeOnlyUniform: { value: number };
+  private readonly highlightColorUniform: { value: Color };
+  private readonly highlightAmountUniform: { value: number };
   private opacity = 1;
 
   constructor(
@@ -610,6 +640,8 @@ export class SpriteQuad {
   ) {
     const materials = spriteArtMaterials(map, options.color ?? 0xffffff);
     this.edgeOnlyUniform = materials.edgeOnlyUniform;
+    this.highlightColorUniform = materials.highlightColorUniform;
+    this.highlightAmountUniform = materials.highlightAmountUniform;
     this.cutout = new Mesh(geometry, materials.cutout);
     this.edge = new Mesh(geometry, materials.edge);
     this.edge.raycast = () => undefined;
@@ -645,6 +677,13 @@ export class SpriteQuad {
   setColor(color: number): void {
     this.cutout.material.color.setHex(color);
     this.edge.material.color.setHex(color);
+  }
+
+  /** Subtle linear-light sheen on hovered/selected furniture (`null` or `0` clears). */
+  setHighlight(color: number | null, amount = 0): void {
+    const clamped = color === null ? 0 : Math.max(0, Math.min(0.4, amount));
+    if (color !== null && clamped > 0) this.highlightColorUniform.value.setHex(color);
+    this.highlightAmountUniform.value = clamped;
   }
 
   dispose(): void {

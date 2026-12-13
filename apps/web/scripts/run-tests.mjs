@@ -204,6 +204,10 @@ try {
   const tileMapRes = tileMapMod.runTileMapLayerTests();
   console.log(`PASS tileMapLayer.test.ts (${tileMapRes.passed} groups)`);
 
+  const rugResizeMod = await server.ssrLoadModule("/src/campus/rugResize.test.ts");
+  const rugResizeRes = rugResizeMod.runRugResizeTests();
+  console.log(`PASS rugResize.test.ts (${rugResizeRes.passed} groups)`);
+
   const personaMod = await server.ssrLoadModule("/src/persona/persona.test.ts");
   const personaRes = personaMod.runPersonaTests();
   console.log(`PASS persona.test.ts (${personaRes.passed} groups)`);

@@ -26,6 +26,7 @@ export interface CampusPalette {
   amberHi: number;
   lavender: number;
   dusk: number;
+  highlight: number;
 }
 
 type PaletteKey = keyof CampusPalette;
@@ -52,6 +53,7 @@ const TOKENS: Readonly<Record<PaletteKey, readonly [cssVar: string, fallback: nu
   amberHi: ["--color-amber-hi", 0xffd066],
   lavender: ["--color-lavender", 0x8b74f5],
   dusk: ["--color-dusk", 0x3a2a32],
+  highlight: ["--pcr-campus-highlight", 0xd98218],
 };
 
 const HEX_PATTERN = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;

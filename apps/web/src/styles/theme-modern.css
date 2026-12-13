@@ -154,6 +154,7 @@
     --pcr-wood-texture: linear-gradient(var(--color-oak), var(--color-oak));
 
     --pcr-focus-ring: #2352cf;
+    --pcr-campus-highlight: #2352cf;
   }
 
   /* Afternoon: warm editorial alabaster-sand */
@@ -228,6 +229,7 @@
     --pcr-on-backdrop: var(--color-ink);
 
     --pcr-focus-ring: #3650b8;
+    --pcr-campus-highlight: #3650b8;
   }
 
   /* Lantern-evening: M3 dark tonal slate */
@@ -334,6 +336,7 @@
     --pcr-on-backdrop: #e3e6ee;
 
     --pcr-focus-ring: #adc6ff;
+    --pcr-campus-highlight: #8fb3ff;
   }
 
   :root[data-guild-theme="modern"] {

@@ -627,6 +627,11 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
           <span className="pcr-tabular">{coins}</span>
         </span>
       </div>
+      {draft ? (
+        <p className="truncate px-0.5 text-[11px] text-ink-muted xl:hidden">
+          {hintText}
+        </p>
+      ) : null}
       {editable ? null : (
         <p role="note" className="flex items-center gap-1.5 rounded-xl border-2 border-dashed border-rose/75 bg-rose/12 px-2.5 py-1 text-[12px] font-bold text-ink">
           <span className="inline-flex size-4.5 flex-none items-center justify-center rounded-full bg-rose/25 text-ink" aria-hidden="true">

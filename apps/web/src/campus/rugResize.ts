@@ -1,0 +1,186 @@
+/**
+ * Pure geometry, hit-testing, and project-station containment guards for Build Mode Project Carpet
+ * drag-to-resize.
+ */
+import type { GridCoord, StationKind, TownObject } from "@acr/shared-types";
+
+import { placementCells, RUG_MAX_SPAN } from "./furnitureGeometry";
+import { boundsContainTile } from "./IsoMath";
+import type { FurnitureManifest, GridBounds, GridPoint } from "./types";
+
+export interface RugResizeEdge {
+  readonly minX?: true;
+  readonly maxX?: true;
+  readonly minZ?: true;
+  readonly maxZ?: true;
+}
+
+export type RugResizeHandleId =
+  | "minX"
+  | "maxX"
+  | "minZ"
+  | "maxZ"
+  | "minX_minZ"
+  | "maxX_minZ"
+  | "maxX_maxZ"
+  | "minX_maxZ";
+
+export interface RugResizeHandlePoint {
+  readonly id: RugResizeHandleId;
+  readonly edge: RugResizeEdge;
+  readonly gx: number;
+  readonly gz: number;
+  readonly corner: boolean;
+}
+
+/** Outward grab tolerance (grid tiles) past a carpet edge so handles are forgiving to grab. */
+export const RUG_HANDLE_MARGIN_OUT = 0.32;
+/** Max inward grab tolerance (grid tiles) from a carpet edge; clamped on small carpets to leave a clickable center. */
+const RUG_HANDLE_MARGIN_IN = 0.36;
+/** Grab radius (grid tiles) around each corner grip. */
+const RUG_CORNER_RADIUS = 0.42;
+
+/** Four corner grips and four edge-midpoint grips around a Project Carpet footprint. */
+export function rugResizeHandles(bounds: GridBounds): RugResizeHandlePoint[] {
+  const midX = (bounds.minGx + bounds.maxGx) / 2;
+  const midZ = (bounds.minGz + bounds.maxGz) / 2;
+  return [
+    { id: "minX_minZ", edge: { minX: true, minZ: true }, gx: bounds.minGx, gz: bounds.minGz, corner: true },
+    { id: "maxX_minZ", edge: { maxX: true, minZ: true }, gx: bounds.maxGx, gz: bounds.minGz, corner: true },
+    { id: "maxX_maxZ", edge: { maxX: true, maxZ: true }, gx: bounds.maxGx, gz: bounds.maxGz, corner: true },
+    { id: "minX_maxZ", edge: { minX: true, maxZ: true }, gx: bounds.minGx, gz: bounds.maxGz, corner: true },
+    { id: "minX", edge: { minX: true }, gx: bounds.minGx, gz: midZ, corner: false },
+    { id: "maxX", edge: { maxX: true }, gx: bounds.maxGx, gz: midZ, corner: false },
+    { id: "minZ", edge: { minZ: true }, gx: midX, gz: bounds.minGz, corner: false },
+    { id: "maxZ", edge: { maxZ: true }, gx: midX, gz: bounds.maxGz, corner: false },
+  ];
+}
+
+/**
+ * Tests whether a floor point falls on a carpet's corner or edge resize zone.
+ * Corners win over edges when both are in range. On 1x1 or 2x2 carpets, the inward zone shrinks
+ * proportionally so the center remains clickable for pick-up/move.
+ */
+export function hitTestRugResizeHandle(bounds: GridBounds, point: GridPoint): RugResizeHandlePoint | null {
+  const spanX = bounds.maxGx - bounds.minGx;
+  const spanZ = bounds.maxGz - bounds.minGz;
+  if (spanX <= 0 || spanZ <= 0) return null;
+
+  if (
+    point.gx < bounds.minGx - RUG_HANDLE_MARGIN_OUT ||
+    point.gx > bounds.maxGx + RUG_HANDLE_MARGIN_OUT ||
+    point.gz < bounds.minGz - RUG_HANDLE_MARGIN_OUT ||
+    point.gz > bounds.maxGz + RUG_HANDLE_MARGIN_OUT
+  ) {
+    return null;
+  }
+
+  const handles = rugResizeHandles(bounds);
+  const cornerRadius = Math.min(RUG_CORNER_RADIUS, Math.min(spanX, spanZ) * 0.38 + 0.08);
+  let bestCorner: RugResizeHandlePoint | null = null;
+  let bestCornerDist = cornerRadius;
+  for (const h of handles) {
+    if (!h.corner) continue;
+    const d = Math.hypot(point.gx - h.gx, point.gz - h.gz);
+    if (d <= bestCornerDist) {
+      bestCornerDist = d;
+      bestCorner = h;
+    }
+  }
+  if (bestCorner) return bestCorner;
+
+  const inX = Math.min(RUG_HANDLE_MARGIN_IN, spanX * 0.28);
+  const inZ = Math.min(RUG_HANDLE_MARGIN_IN, spanZ * 0.28);
+  const nearMinX = point.gx >= bounds.minGx - RUG_HANDLE_MARGIN_OUT && point.gx <= bounds.minGx + inX;
+  const nearMaxX = point.gx >= bounds.maxGx - inX && point.gx <= bounds.maxGx + RUG_HANDLE_MARGIN_OUT;
+  const nearMinZ = point.gz >= bounds.minGz - RUG_HANDLE_MARGIN_OUT && point.gz <= bounds.minGz + inZ;
+  const nearMaxZ = point.gz >= bounds.maxGz - inZ && point.gz <= bounds.maxGz + RUG_HANDLE_MARGIN_OUT;
+
+  const dMinX = nearMinX ? Math.abs(point.gx - bounds.minGx) : Infinity;
+  const dMaxX = nearMaxX ? Math.abs(point.gx - bounds.maxGx) : Infinity;
+  const dMinZ = nearMinZ ? Math.abs(point.gz - bounds.minGz) : Infinity;
+  const dMaxZ = nearMaxZ ? Math.abs(point.gz - bounds.maxGz) : Infinity;
+  const best = Math.min(dMinX, dMaxX, dMinZ, dMaxZ);
+  if (!Number.isFinite(best)) return null;
+
+  const id: RugResizeHandleId =
+    best === dMinX ? "minX" : best === dMaxX ? "maxX" : best === dMinZ ? "minZ" : "maxZ";
+  return handles.find((h) => h.id === id) ?? null;
+}
+
+/** CSS resize cursor aligned with our fixed isometric projection (+gx down-right, +gz down-left). */
+export function cursorForRugResize(edge: RugResizeEdge): string {
+  const hasX = Boolean(edge.minX || edge.maxX);
+  const hasZ = Boolean(edge.minZ || edge.maxZ);
+  if (hasX && hasZ) {
+    // Top (minX, minZ) and bottom (maxX, maxZ) vertices resize vertically; left/right corners resize horizontally.
+    return (edge.minX && edge.minZ) || (edge.maxX && edge.maxZ) ? "ns-resize" : "ew-resize";
+  }
+  return hasX ? "nwse-resize" : "nesw-resize";
+}
+
+function clampInt(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+/** Computes the snapped integer carpet bounds while dragging one edge or corner. */
+export function computeResizedRugBounds(
+  start: GridBounds,
+  edge: RugResizeEdge,
+  pointer: GridPoint,
+  maxSpan: number = RUG_MAX_SPAN,
+): GridBounds {
+  const minGx = edge.minX ? clampInt(pointer.gx, start.maxGx - maxSpan, start.maxGx - 1) : start.minGx;
+  const maxGx = edge.maxX ? clampInt(pointer.gx, start.minGx + 1, start.minGx + maxSpan) : start.maxGx;
+  const minGz = edge.minZ ? clampInt(pointer.gz, start.maxGz - maxSpan, start.maxGz - 1) : start.minGz;
+  const maxGz = edge.maxZ ? clampInt(pointer.gz, start.minGz + 1, start.minGz + maxSpan) : start.maxGz;
+  return { minGx, minGz, maxGx, maxGz };
+}
+
+export function rugBoundsEqual(a: GridBounds, b: GridBounds): boolean {
+  return a.minGx === b.minGx && a.minGz === b.minGz && a.maxGx === b.maxGx && a.maxGz === b.maxGz;
+}
+
+/**
+ * Workstations, whiteboards, and quest bells are project-functional furniture that must not drop
+ * off their carpet during a resize; purely decorative props (`decor`) may freely sit off-carpet.
+ */
+export function isImportantProjectFurniture(kind: StationKind): boolean {
+  return kind !== "decor" && kind !== "rug_pod";
+}
+
+/**
+ * Collects every footprint cell of important project-related furniture currently resting inside
+ * `currentBounds` of `carpet` (stations owned by this carpet's project, or unbound stations such as
+ * a Quest Bell sitting on it). Resizing the carpet must keep all of these cells inside the new bounds.
+ */
+export function protectedCarpetStationCells(
+  carpet: Pick<TownObject, "id" | "projectId">,
+  currentBounds: GridBounds,
+  objects: readonly TownObject[],
+  furniture: FurnitureManifest,
+): GridCoord[] {
+  const cells: GridCoord[] = [];
+  for (const obj of objects) {
+    if (obj.id === carpet.id || !isImportantProjectFurniture(obj.kind)) continue;
+    const belongsToCarpet =
+      carpet.projectId !== null
+        ? obj.projectId === carpet.projectId || obj.projectId === null
+        : obj.projectId === null;
+    if (!belongsToCarpet) continue;
+    for (const cell of placementCells(furniture, obj)) {
+      if (boundsContainTile(currentBounds, cell.gx + 0.5, cell.gz + 0.5)) {
+        cells.push(cell);
+      }
+    }
+  }
+  return cells;
+}
+
+/** True when every currently-covered important project station cell remains inside `nextBounds`. */
+export function rugResizeKeepsProtectedStations(
+  nextBounds: GridBounds,
+  protectedCells: readonly GridCoord[],
+): boolean {
+  return protectedCells.every((cell) => boundsContainTile(nextBounds, cell.gx + 0.5, cell.gz + 0.5));
+}

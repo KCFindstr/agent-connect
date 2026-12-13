@@ -111,7 +111,13 @@ export function runSetupTests(): { passed: number } {
   assert(modelHints(offered, ["", "b", "z"]).map(({ id }) => id).join() === "a,b,z", "the CLI's models come first, used ones follow, nothing repeats");
   assert(modelHints(health({ models: [{ id: "default", label: "Default", isDefault: true, efforts: ["low"], defaultEffort: null, description: null, inputs: null }] }), []).length === 0, "the CLI's own default entry is the empty choice");
   assert(defaultModelLabel(offered) === "Model A" && defaultModelLabel(null) === null, "the default model's name");
-  assert(effortHints(offered, "").join() === "low,max" && effortHints(offered, "b").length === 0 && effortHints(null, "a").length === 0, "levels come from the chosen or the default model and are never made up");
+  assert(
+    effortHints(offered, "").join() === "low,max"
+      && effortHints(offered, "b").length === 0
+      && effortHints(offered, "gpt-6.3-astra").join() === "low,max"
+      && effortHints(null, "a").length === 0,
+    "levels come from the chosen or default model, unlisted models inherit CLI catalog levels, and empty/unknown CLIs stay empty",
+  );
   passed += 1;
 
   // Repository note

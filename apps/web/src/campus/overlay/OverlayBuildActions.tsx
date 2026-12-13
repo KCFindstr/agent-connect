@@ -15,7 +15,7 @@ export interface OverlayBuildActionsProps {
   onHoverChange: (hovered: boolean) => void;
 }
 
-/** Build Mode quick actions standing above the hovered piece of furniture. */
+/** Build Mode quick actions standing above the hovered piece of furniture or Project Carpet. */
 export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverChange }: OverlayBuildActionsProps): ReactElement {
   const { t } = useI18n();
   const removeLabel = item.sendsToStorage ? t("build.sendToStorage") : t("build.remove");
@@ -50,12 +50,23 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
         aria-label={t("build.quickActions")}
         className="pcr-build-actions flex items-center"
       >
-        {turnButton(1, `${t("build.rotate")} (R)`, <RotateCw />)}
-        {turnButton(2, t("build.flip"), <RefreshCw />)}
-        <span role="status" className="sr-only">
-          {blocked !== null ? t("build.turnBlocked") : ""}
-        </span>
-        <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("build.move")} title={t("build.move")} onClick={() => onMove(item.objectId)}>
+        {item.isCarpet ? null : (
+          <>
+            {turnButton(1, `${t("build.rotate")} (R)`, <RotateCw />)}
+            {turnButton(2, t("build.flip"), <RefreshCw />)}
+            <span role="status" className="sr-only">
+              {blocked !== null ? t("build.turnBlocked") : ""}
+            </span>
+          </>
+        )}
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          aria-label={item.isCarpet ? t("build.carpet.moveRedraw") : t("build.move")}
+          title={item.isCarpet ? t("build.carpet.moveRedraw") : t("build.move")}
+          onClick={() => onMove(item.objectId)}
+        >
           <Move />
         </GuildButton>
         <GuildButton size="xs" variant="ghost" iconOnly aria-label={removeLabel} title={removeLabel} onClick={() => onRemove(item.objectId)} className="text-rose-deep">

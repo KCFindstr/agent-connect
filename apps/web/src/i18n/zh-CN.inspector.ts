@@ -103,6 +103,7 @@ export const zhCNInspector = {
   "agents.effort.high": "高",
   "agents.effort.xhigh": "很高",
   "agents.effort.max": "最高",
+  "agents.effort.ultra": "极致",
   "agents.model.title": "{name} 的模型",
   "agents.model.newSession": "将开启新会话",
   "agents.model.change": "模型：{model}",

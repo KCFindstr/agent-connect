@@ -33,6 +33,7 @@ import {
 import { parseShapeGlyph } from "../ui";
 import type { AssetPackLoader } from "./AssetPackLoader";
 import { draftRugFootprint, rugTileSpec } from "./furnitureGeometry";
+import { rugResizeHandles, type RugResizeHandleId } from "./rugResize";
 import { rugSliceGeometry } from "./rugSlices";
 import { shapeGlyphPolygon } from "./graphicsUtils";
 import { boundsContainTile, cellKey, gridToWorld, type IsoProjection } from "./IsoMath";
@@ -111,9 +112,24 @@ interface PodVisual {
   projectId: ProjectId;
   bounds: GridBounds;
   group: Group;
+  rugMat: MeshBasicMaterial;
   glow: MeshBasicMaterial;
   glowMesh: Mesh;
   trimMesh: Mesh;
+}
+
+export interface BuildRugHandleTarget {
+  projectId: ProjectId;
+  bounds: GridBounds;
+  activeHandle: RugResizeHandleId | null;
+}
+
+interface RugHandleVisual {
+  id: RugResizeHandleId;
+  outer: Mesh;
+  inner: Mesh;
+  outerMat: MeshBasicMaterial;
+  innerMat: MeshBasicMaterial;
 }
 
 interface SpatialChunk {
@@ -192,6 +208,7 @@ export class TileMapLayer {
   private readonly podRoot = new Group();
   private readonly cableRoot = new Group();
   private readonly gridRoot = new Group();
+  private readonly rugHandleRoot = new Group();
 
   private readonly tilesByChunk = new Map<string, TownTile[]>();
   private previewTiles: ReadonlyMap<string, TownTile> | null = null;
@@ -210,6 +227,10 @@ export class TileMapLayer {
   private lastCullBounds: GridBounds | null = null;
   private shafts: Array<{ mesh: Mesh; bounds: GridBounds; material: MeshBasicMaterial; phase: number }> = [];
   private hoveredPodId: ProjectId | null = null;
+  private movingPodId: ProjectId | null = null;
+  private buildRugTarget: BuildRugHandleTarget | null = null;
+  private rugHandleSignature = "";
+  private rugHandles: RugHandleVisual[] = [];
   private mood: LightingMood = "morning";
   private reduceMotion = false;
   private time = 0;
@@ -219,8 +240,9 @@ export class TileMapLayer {
     this.wallRoot.name = "campus:walls";
     this.tilesRoot.name = "campus:floor-chunks";
     this.gridRoot.name = "campus:grid-chunks";
-    this.floorRoot.add(this.groundRoot, this.tilesRoot, this.podRoot, this.shaftRoot, this.cableRoot, this.gridRoot);
+    this.floorRoot.add(this.groundRoot, this.tilesRoot, this.podRoot, this.shaftRoot, this.cableRoot, this.gridRoot, this.rugHandleRoot);
     this.gridRoot.visible = false;
+    this.rugHandleRoot.visible = false;
   }
 
   setTiles(tiles: readonly TownTile[], bounds: GridBounds): boolean {
@@ -303,6 +325,35 @@ export class TileMapLayer {
     if (projectId === this.hoveredPodId) return false;
     this.hoveredPodId = projectId;
     return this.applyPodHover();
+  }
+
+  /** Dim the carpet currently being moved or resized (matches furniture moving opacity). */
+  setMovingPod(projectId: ProjectId | null): boolean {
+    if (projectId === this.movingPodId) return false;
+    this.movingPodId = projectId;
+    this.syncRugHandles();
+    return this.applyPodHover();
+  }
+
+  /** Build Mode: show corner/edge resize grips and highlight trim on the targeted Project Carpet. */
+  setBuildRugHandleTarget(target: BuildRugHandleTarget | null): boolean {
+    const prev = this.buildRugTarget;
+    const sameTarget =
+      prev === null && target === null
+        ? true
+        : prev !== null &&
+            target !== null &&
+            prev.projectId === target.projectId &&
+            prev.activeHandle === target.activeHandle &&
+            prev.bounds.minGx === target.bounds.minGx &&
+            prev.bounds.minGz === target.bounds.minGz &&
+            prev.bounds.maxGx === target.bounds.maxGx &&
+            prev.bounds.maxGz === target.bounds.maxGz;
+    if (sameTarget) return false;
+    this.buildRugTarget = target;
+    this.syncRugHandles();
+    this.applyPodHover();
+    return true;
   }
 
   /**
@@ -665,24 +716,22 @@ export class TileMapLayer {
       const quad = rugSliceGeometry(pod.rug, RUG_Y, rugNatural);
       rugGeometry.setAttribute("position", new Float32BufferAttribute(quad.positions, 3));
       rugGeometry.setAttribute("uv", new Float32BufferAttribute(quad.uvs, 2));
-      const rug = new Mesh(
-        rugGeometry,
-        artMaterial({
-          color: mixColor(0xffffff, pod.accentColor, 0.28),
-          map: rugTexture,
-          transparent: true,
-          depthTest: false,
-          depthWrite: false,
-        }),
-      );
+      const rugMat = artMaterial({
+        color: mixColor(0xffffff, pod.accentColor, 0.28),
+        map: rugTexture,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const rug = new Mesh(rugGeometry, rugMat);
       rug.renderOrder = order(FLOOR_ORDER.rug);
       group.add(rug);
-      // Hover glow + antique-gold trim.
-      const glow = floorMaterial({ color: palette.amberHi, opacity: 0 });
+      // Hover glow + high-contrast theme highlight trim.
+      const glow = floorMaterial({ color: palette.highlight, opacity: 0 });
       const glowMesh = new Mesh(floorRectGeometry(pod.rug, RUG_Y), glow);
       glowMesh.visible = false;
       glowMesh.renderOrder = order(FLOOR_ORDER.rugGlow);
-      const trimMesh = new Mesh(floorRectOutlineGeometry(pod.rug, 0.07, RUG_Y), floorMaterial({ color: palette.gold, opacity: 0.95 }));
+      const trimMesh = new Mesh(floorRectOutlineGeometry(pod.rug, 0.08, RUG_Y), floorMaterial({ color: palette.highlight, opacity: 0.95 }));
       trimMesh.visible = false;
       trimMesh.renderOrder = order(FLOOR_ORDER.rugTrim);
       group.add(glowMesh, trimMesh);
@@ -691,7 +740,7 @@ export class TileMapLayer {
         node.raycast = () => undefined;
       });
       this.podRoot.add(group);
-      this.podVisuals.push({ projectId: pod.projectId, bounds: pod.rug, group, glow, glowMesh, trimMesh });
+      this.podVisuals.push({ projectId: pod.projectId, bounds: pod.rug, group, rugMat, glow, glowMesh, trimMesh });
     });
     for (const path of cablePaths) {
       const cable = new DashedTube({
@@ -756,17 +805,74 @@ export class TileMapLayer {
     return group;
   }
 
+  private syncRugHandles(): void {
+    const target = this.buildRugTarget;
+    if (!target || target.projectId === this.movingPodId) {
+      this.rugHandleRoot.visible = false;
+      return;
+    }
+    const { palette } = this.deps;
+    const sig = `${target.projectId}:${target.bounds.minGx},${target.bounds.minGz},${target.bounds.maxGx},${target.bounds.maxGz}`;
+    if (sig !== this.rugHandleSignature) {
+      this.rugHandleSignature = sig;
+      this.clearGroup(this.rugHandleRoot);
+      this.rugHandles = [];
+      const handleY = RUG_Y + 0.015;
+      for (const h of rugResizeHandles(target.bounds)) {
+        const outerHalf = h.corner ? 0.16 : 0.12;
+        const innerHalf = h.corner ? 0.1 : 0.07;
+        const outerMat = floorMaterial({ color: palette.highlight, opacity: 0.95 });
+        const innerMat = floorMaterial({ color: palette.parchmentElevated, opacity: 0.98 });
+        const outer = new Mesh(
+          floorRectGeometry({ minGx: -outerHalf, minGz: -outerHalf, maxGx: outerHalf, maxGz: outerHalf }, handleY),
+          outerMat,
+        );
+        const inner = new Mesh(
+          floorRectGeometry({ minGx: -innerHalf, minGz: -innerHalf, maxGx: innerHalf, maxGz: innerHalf }, handleY + 0.002),
+          innerMat,
+        );
+        outer.position.set(h.gx, 0, h.gz);
+        inner.position.set(h.gx, 0, h.gz);
+        outer.renderOrder = FLOOR_ORDER.grid + 1;
+        inner.renderOrder = FLOOR_ORDER.grid + 1.5;
+        outer.raycast = () => undefined;
+        inner.raycast = () => undefined;
+        this.rugHandleRoot.add(outer, inner);
+        this.rugHandles.push({ id: h.id, outer, inner, outerMat, innerMat });
+      }
+    }
+    for (const visual of this.rugHandles) {
+      const active = visual.id === target.activeHandle;
+      const scale = active ? 1.32 : 1;
+      visual.outer.scale.set(scale, 1, scale);
+      visual.inner.scale.set(scale, 1, scale);
+      visual.innerMat.color.setHex(active ? palette.highlight : palette.parchmentElevated);
+      visual.outerMat.color.setHex(active ? palette.parchmentElevated : palette.highlight);
+    }
+    this.rugHandleRoot.visible = true;
+  }
+
   private applyPodHover(): boolean {
     let changed = false;
+    const buildHighlightPodId =
+      this.buildRugTarget && this.buildRugTarget.projectId !== this.movingPodId
+        ? this.buildRugTarget.projectId
+        : null;
     for (const visual of this.podVisuals) {
-      const hovered = visual.projectId === this.hoveredPodId;
+      const moving = visual.projectId === this.movingPodId;
+      const nextOpacity = moving ? 0.35 : 1;
+      if (visual.rugMat.opacity !== nextOpacity) {
+        visual.rugMat.opacity = nextOpacity;
+        changed = true;
+      }
+      const hovered = !moving && (visual.projectId === this.hoveredPodId || visual.projectId === buildHighlightPodId);
       const nextY = hovered ? 0.012 : 0;
       if (visual.group.position.y !== nextY || visual.trimMesh.visible !== hovered) {
         changed = true;
       }
       visual.trimMesh.visible = hovered;
       visual.glowMesh.visible = hovered;
-      visual.glow.opacity = hovered ? 0.16 : 0;
+      visual.glow.opacity = hovered ? 0.14 : 0;
       visual.group.position.y = nextY;
     }
     return changed;

@@ -20,6 +20,7 @@ import type {
 
 import type { FourLedgersSnapshot } from "../services";
 import type { SeatCampusAction } from "./agentActions";
+import type { RugResizeEdge, RugResizeHandleId } from "./rugResize";
 
 export type { GuildTheme, LightingMood } from "../ui";
 
@@ -577,7 +578,7 @@ export interface BuildModeState {
   draft: BuildPlacementDraft | null;
 }
 
-export type BuildBlockedReason = "occupied" | "out_of_bounds";
+export type BuildBlockedReason = "occupied" | "out_of_bounds" | "drops_station";
 
 export interface BuildPlacementPreview {
   assetId: string;
@@ -691,7 +692,12 @@ export type CampusHitResult =
   | { kind: "seat"; seatId: SeatId }
   | { kind: "subagent"; parentSeatId: SeatId; childId: string }
   | { kind: "object"; objectId: ObjectId }
-  | { kind: "pod_rug"; projectId: ProjectId }
+  | {
+      kind: "pod_rug";
+      projectId: ProjectId;
+      /** Build Mode only: set when the pointer hits a corner/edge resize handle of the carpet. */
+      rugResize?: { objectId: ObjectId; handleId: RugResizeHandleId; edge: RugResizeEdge };
+    }
   | { kind: "tile"; gx: number; gz: number };
 
 /** Payload dragged in from the bottom CrossPet dock. */
@@ -857,6 +863,8 @@ export interface BuildActionsOverlayItem extends OverlayItemBase {
   objectId: ObjectId;
   /** Project anchors go to storage instead of being removed. */
   sendsToStorage: boolean;
+  /** True when targeting a Project Carpet (`rug_pod`): omits Rotate/Flip actions (drag edges to resize). */
+  isCarpet?: boolean;
 }
 
 export type ProjectedOverlayItem =

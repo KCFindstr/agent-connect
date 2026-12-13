@@ -113,9 +113,31 @@ export function defaultEffortOf(health: HarnessHealth | null, modelId: string): 
   return modelOf(health, modelId)?.defaultEffort ?? null;
 }
 
-/** The levels the CLI lists for a model. Empty when it lists none; never made up here. */
+const CANONICAL_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+
+/**
+ * The levels the CLI lists for a model. Listed models keep their exact advertised list (including
+ * empty when the model has no thinking levels). Custom/preview models not yet in the CLI catalog
+ * inherit the union of efforts advertised by the CLI's other models, never made up from scratch.
+ */
 export function effortHints(health: HarnessHealth | null, modelId: string): string[] {
-  return modelOf(health, modelId)?.efforts ?? [];
+  const matched = modelOf(health, modelId);
+  if (matched) return matched.efforts;
+  if (modelId === "" || !health) return [];
+  const seen = new Set<string>();
+  const union: string[] = [];
+  for (const model of health.models) {
+    for (const effort of model.efforts) {
+      if (seen.has(effort)) continue;
+      seen.add(effort);
+      union.push(effort);
+    }
+  }
+  const rank = (level: string): number => {
+    const idx = CANONICAL_EFFORT_ORDER.indexOf(level.toLowerCase() as (typeof CANONICAL_EFFORT_ORDER)[number]);
+    return idx === -1 ? CANONICAL_EFFORT_ORDER.length : idx;
+  };
+  return union.sort((a, b) => rank(a) - rank(b));
 }
 
 function modelOf(health: HarnessHealth | null, modelId: string): HarnessModelOption | undefined {

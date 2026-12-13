@@ -158,11 +158,16 @@ export class FurnitureLayer {
   }
 
   setHover(hit: CampusHitResult | null): void {
-    this.hoverKey = hit?.kind === "object" ? hit.objectId : null;
+    const next = hit?.kind === "object" ? hit.objectId : null;
+    if (next === this.hoverKey) return;
+    this.hoverKey = next;
+    this.applyFocus();
   }
 
   setSelectedObject(objectId: ObjectId | null): void {
+    if (objectId === this.selectedObjectId) return;
     this.selectedObjectId = objectId;
+    this.applyFocus();
   }
 
   setMovingObject(objectId: ObjectId | null): void {
@@ -507,7 +512,10 @@ export class FurnitureLayer {
 
   private applyFocus(): void {
     for (const entry of this.placed.values()) {
-      const focus = this.focusIds.has(entry.source.objectId);
+      const focus =
+        this.focusIds.has(entry.source.objectId) ||
+        entry.key === this.hoverKey ||
+        entry.source.objectId === this.selectedObjectId;
       for (const sprite of entry.sprites) sprite.quad.setFocus(focus);
     }
   }
@@ -519,7 +527,7 @@ export class FurnitureLayer {
     const fill = floorMaterial();
     const edge = floorMaterial();
     const fillMesh = new Mesh(floorRectGeometry(bounds, HIGHLIGHT_Y), fill);
-    const edgeMesh = new Mesh(floorRectOutlineGeometry(bounds, 0.05, HIGHLIGHT_Y), edge);
+    const edgeMesh = new Mesh(floorRectOutlineGeometry(bounds, 0.068, HIGHLIGHT_Y), edge);
     fillMesh.renderOrder = FLOOR_ORDER.highlight;
     edgeMesh.renderOrder = FLOOR_ORDER.highlight + 0.5;
     group.add(fillMesh, edgeMesh);
@@ -538,6 +546,7 @@ export class FurnitureLayer {
       if (!this.hasActiveHighlights) return;
       for (const entry of this.placed.values()) {
         if (entry.highlight) entry.highlight.group.visible = false;
+        for (const sprite of entry.sprites) sprite.quad.setHighlight(null, 0);
       }
       this.hasActiveHighlights = false;
       return;
@@ -552,6 +561,7 @@ export class FurnitureLayer {
       const hovered = entry.key === this.hoverKey && !selected;
       if (!compatible && !selected && !hovered) {
         if (entry.highlight) entry.highlight.group.visible = false;
+        for (const sprite of entry.sprites) sprite.quad.setHighlight(null, 0);
         continue;
       }
       const h = this.ensureHighlight(entry);
@@ -562,16 +572,19 @@ export class FurnitureLayer {
         h.fill.opacity = 0.18 + 0.12 * pulse;
         h.edge.color.setHex(palette.mint);
         h.edge.opacity = 0.9;
+        for (const sprite of entry.sprites) sprite.quad.setHighlight(palette.mint, 0.08 + 0.04 * pulse);
       } else if (selected) {
-        h.fill.color.setHex(palette.goldHi);
-        h.fill.opacity = 0.12 + 0.1 * pulse;
-        h.edge.color.setHex(palette.goldHi);
-        h.edge.opacity = 0.75 + 0.25 * pulse;
+        h.fill.color.setHex(palette.highlight);
+        h.fill.opacity = 0.16 + 0.08 * pulse;
+        h.edge.color.setHex(palette.highlight);
+        h.edge.opacity = 0.8 + 0.2 * pulse;
+        for (const sprite of entry.sprites) sprite.quad.setHighlight(palette.highlight, 0.06 + 0.03 * pulse);
       } else {
-        h.fill.color.setHex(palette.gold);
-        h.fill.opacity = 0.08;
-        h.edge.color.setHex(palette.gold);
-        h.edge.opacity = 0.85;
+        h.fill.color.setHex(palette.highlight);
+        h.fill.opacity = 0.18;
+        h.edge.color.setHex(palette.highlight);
+        h.edge.opacity = 0.94;
+        for (const sprite of entry.sprites) sprite.quad.setHighlight(palette.highlight, 0.09);
       }
     }
     this.hasActiveHighlights = anyVisible;

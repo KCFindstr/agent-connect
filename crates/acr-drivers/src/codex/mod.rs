@@ -3783,7 +3783,7 @@ fn codex_probe_details(
                 models[idx].default_effort = Some(effort);
             }
         } else {
-            let efforts = configured_effort.clone().into_iter().collect();
+            let efforts = codex_catalog_efforts(&models, configured_effort.as_deref());
             models.insert(
                 0,
                 acr_core::harness_health::HarnessModelOption {
@@ -3818,6 +3818,45 @@ fn codex_probe_details(
         provider_usage: None,
         ..Default::default()
     }
+}
+
+/// Union of reasoning efforts advertised across the live Codex `model/list` catalog, ordered from
+/// lightest to deepest, so a configured preview/custom model absent from `model/list` (e.g.
+/// `gpt-6.3-astra` in `~/.codex/config.toml`) still offers every effort level Codex supports.
+fn codex_catalog_efforts(
+    models: &[acr_core::harness_health::HarnessModelOption],
+    configured_effort: Option<&str>,
+) -> Vec<String> {
+    const CANONICAL_ORDER: &[&str] = &[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ];
+    let mut efforts = Vec::new();
+    for model in models {
+        for effort in &model.efforts {
+            if !efforts.iter().any(|existing| existing == effort) {
+                efforts.push(effort.clone());
+            }
+        }
+    }
+    if efforts.is_empty() {
+        efforts.extend(
+            ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(str::to_string),
+        );
+    }
+    if let Some(effort) = configured_effort {
+        if !efforts.iter().any(|existing| existing == effort) {
+            efforts.push(effort.to_string());
+        }
+    }
+    efforts.sort_by_key(|effort| {
+        CANONICAL_ORDER
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(effort))
+            .unwrap_or(CANONICAL_ORDER.len())
+    });
+    efforts
 }
 
 fn codex_usage_windows(
@@ -4121,15 +4160,19 @@ mod probe_regressions {
             Some(&catalog),
             Some(&json!({
                 "config": {
-                    "model": "custom-private-model",
-                    "model_reasoning_effort": "high"
+                    "model": "gpt-6.3-astra",
+                    "model_reasoning_effort": "xhigh"
                 }
             })),
         );
         let custom_defaults: Vec<_> = custom.models.iter().filter(|m| m.is_default).collect();
         assert_eq!(custom_defaults.len(), 1);
-        assert_eq!(custom_defaults[0].id, "custom-private-model");
-        assert_eq!(custom_defaults[0].default_effort.as_deref(), Some("high"));
+        assert_eq!(custom_defaults[0].id, "gpt-6.3-astra");
+        assert_eq!(custom_defaults[0].default_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            custom_defaults[0].efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
 
         let fallback = codex_probe_details(None, &empty_limits, Some(&catalog), None);
         let fallback_defaults: Vec<_> = fallback.models.iter().filter(|m| m.is_default).collect();

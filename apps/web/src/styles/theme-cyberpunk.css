@@ -133,6 +133,7 @@
     --pcr-on-backdrop: #e8f4ff;
 
     --pcr-focus-ring: #38f6ff;
+    --pcr-campus-highlight: #38f6ff;
 
     /* Fill paints (scanline, blueprint grid, mood tint, obsidian base) */
     --cy-fill-sheet:
