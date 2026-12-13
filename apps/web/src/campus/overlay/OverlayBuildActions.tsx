@@ -10,7 +10,7 @@ import type { BuildActionsOverlayItem } from "../types";
 export interface OverlayBuildActionsProps {
   item: BuildActionsOverlayItem;
   onTurn: (objectId: ObjectId, quarterTurns: 1 | 2) => boolean;
-  onMove: (objectId: ObjectId) => void;
+  onMove: (objectId: ObjectId, clientX?: number, clientY?: number) => void;
   onRemove: (objectId: ObjectId) => void;
   onHoverChange: (hovered: boolean) => void;
 }
@@ -65,7 +65,13 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
           iconOnly
           aria-label={item.isCarpet ? t("build.carpet.moveRedraw") : t("build.move")}
           title={item.isCarpet ? t("build.carpet.moveRedraw") : t("build.move")}
-          onClick={() => onMove(item.objectId)}
+          onClick={(event) =>
+            onMove(
+              item.objectId,
+              event.detail > 0 ? event.clientX : undefined,
+              event.detail > 0 ? event.clientY : undefined,
+            )
+          }
         >
           <Move />
         </GuildButton>

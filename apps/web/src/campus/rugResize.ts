@@ -108,6 +108,93 @@ export function hitTestRugResizeHandle(bounds: GridBounds, point: GridPoint): Ru
   return handles.find((h) => h.id === id) ?? null;
 }
 
+export interface RugResizeCandidate<T = unknown> {
+  readonly bounds: GridBounds;
+  readonly data: T;
+}
+
+export interface RugResizeHit<T = unknown> {
+  readonly data: T;
+  readonly handle: RugResizeHandlePoint;
+}
+
+function clampAxis(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function distanceToHandle(bounds: GridBounds, handle: RugResizeHandlePoint, point: GridPoint): number {
+  if (handle.corner) {
+    return Math.hypot(point.gx - handle.gx, point.gz - handle.gz);
+  }
+  if (handle.edge.minX) {
+    const cz = clampAxis(point.gz, bounds.minGz, bounds.maxGz);
+    return Math.hypot(point.gx - bounds.minGx, point.gz - cz);
+  }
+  if (handle.edge.maxX) {
+    const cz = clampAxis(point.gz, bounds.minGz, bounds.maxGz);
+    return Math.hypot(point.gx - bounds.maxGx, point.gz - cz);
+  }
+  if (handle.edge.minZ) {
+    const cx = clampAxis(point.gx, bounds.minGx, bounds.maxGx);
+    return Math.hypot(point.gx - cx, point.gz - bounds.minGz);
+  }
+  const cx = clampAxis(point.gx, bounds.minGx, bounds.maxGx);
+  return Math.hypot(point.gx - cx, point.gz - bounds.maxGz);
+}
+
+function distanceToBounds(bounds: GridBounds, point: GridPoint): number {
+  const cx = clampAxis(point.gx, bounds.minGx, bounds.maxGx);
+  const cz = clampAxis(point.gz, bounds.minGz, bounds.maxGz);
+  return Math.hypot(point.gx - cx, point.gz - cz);
+}
+
+/**
+ * Resolves overlapping resize handle zones across multiple carpets (e.g. two adjacent carpets whose
+ * outward grab margins overlap). Prefers the carpet containing `point`, then the closest handle or
+ * edge distance, then the closest carpet interior, and finally later draw order.
+ */
+export function pickBestRugResizeHit<T>(
+  candidates: readonly RugResizeCandidate<T>[],
+  point: GridPoint,
+): RugResizeHit<T> | null {
+  const EPS = 1e-6;
+  let best: {
+    data: T;
+    handle: RugResizeHandlePoint;
+    inside: boolean;
+    handleDist: number;
+    boundsDist: number;
+    index: number;
+  } | null = null;
+
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    if (!candidate) continue;
+    const handle = hitTestRugResizeHandle(candidate.bounds, point);
+    if (!handle) continue;
+    const inside = boundsContainTile(candidate.bounds, point.gx, point.gz);
+    const handleDist = distanceToHandle(candidate.bounds, handle, point);
+    const boundsDist = distanceToBounds(candidate.bounds, point);
+
+    const wins =
+      !best ||
+      (inside !== best.inside
+        ? inside
+        : Math.abs(handleDist - best.handleDist) > EPS
+          ? handleDist < best.handleDist
+          : Math.abs(boundsDist - best.boundsDist) > EPS
+            ? boundsDist < best.boundsDist
+            : handle.corner !== best.handle.corner
+              ? handle.corner
+              : index > best.index);
+
+    if (wins) {
+      best = { data: candidate.data, handle, inside, handleDist, boundsDist, index };
+    }
+  }
+  return best ? { data: best.data, handle: best.handle } : null;
+}
+
 /** CSS resize cursor aligned with our fixed isometric projection (+gx down-right, +gz down-left). */
 export function cursorForRugResize(edge: RugResizeEdge): string {
   const hasX = Boolean(edge.minX || edge.maxX);
@@ -183,4 +270,23 @@ export function rugResizeKeepsProtectedStations(
   protectedCells: readonly GridCoord[],
 ): boolean {
   return protectedCells.every((cell) => boundsContainTile(nextBounds, cell.gx + 0.5, cell.gz + 0.5));
+}
+
+/**
+ * Consistent carpet station-protection rule shared by edge-handle resize, click-to-move, and
+ * drag-to-redraw: pure translation (identical width and height) is always allowed, while any resize
+ * must keep all currently-covered important project stations inside `nextBounds`.
+ */
+export function rugChangeDropsProtectedStations(
+  prevBounds: GridBounds,
+  nextBounds: GridBounds,
+  protectedCells: readonly GridCoord[],
+): boolean {
+  if (protectedCells.length === 0) return false;
+  const prevW = prevBounds.maxGx - prevBounds.minGx;
+  const prevH = prevBounds.maxGz - prevBounds.minGz;
+  const nextW = nextBounds.maxGx - nextBounds.minGx;
+  const nextH = nextBounds.maxGz - nextBounds.minGz;
+  if (prevW === nextW && prevH === nextH) return false;
+  return !rugResizeKeepsProtectedStations(nextBounds, protectedCells);
 }

@@ -27,8 +27,8 @@ export interface InputRouterHandlers {
   onCameraGestureMove?(): void;
   onHover(sx: number, sy: number, hit: CampusHitResult | null): void;
   onClick(hit: CampusHitResult | null, sx: number, sy: number): void;
-  /** Return true to take over the gesture as an entity drag. */
-  onDragStart(hit: CampusHitResult, sx: number, sy: number): boolean;
+  /** Return true to take over the gesture as an entity drag (`start` is the original pointer-down position). */
+  onDragStart(hit: CampusHitResult, sx: number, sy: number, start?: Vec2): boolean;
   onDragMove(sx: number, sy: number, vx: number): void;
   onDragEnd(sx: number, sy: number, cancelled: boolean): void;
   /** Return true to take over the gesture as an exclusive floor-brush stroke. */
@@ -240,7 +240,7 @@ export class InputRouter {
       case "pressing": {
         if (e.pointerId !== g.pointerId) break;
         if (Math.hypot(p.x - g.start.x, p.y - g.start.y) < DRAG_THRESHOLD_PX) break;
-        if (g.hit && g.hit.kind !== "tile" && this.handlers.onDragStart(g.hit, p.x, p.y)) {
+        if (g.hit && g.hit.kind !== "tile" && this.handlers.onDragStart(g.hit, p.x, p.y, g.start)) {
           this.gesture = { kind: "entity", pointerId: g.pointerId };
           this.handlers.onDragMove(p.x, p.y, 0);
         } else if (this.handlers.isBuildPlacing()) {

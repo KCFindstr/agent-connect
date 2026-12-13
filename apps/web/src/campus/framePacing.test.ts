@@ -330,6 +330,36 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
     contextmenu(50, 60);
     assert(Number(menuRequests.length) === 2, "a context menu event after release opens only for a seat hit");
     router.destroy();
+
+    // Entity drags pass the original pointer-down coordinates as `start`, not the post-threshold point.
+    const dragStarts: Array<{ sx: number; sy: number; start?: { x: number; y: number } }> = [];
+    const dragRouter = new InputRouter(element as unknown as HTMLElement, camera, {
+      hitTest: () => ({ kind: "object", objectId: "desk-1" }),
+      isBuildPlacing: () => false,
+      reduceMotion: () => true,
+      onHover: () => undefined,
+      onClick: () => undefined,
+      onDragStart: (_hit, sx, sy, start) => {
+        dragStarts.push({ sx, sy, start });
+        return true;
+      },
+      onDragMove: () => undefined,
+      onDragEnd: () => undefined,
+      onBuildMove: () => undefined,
+      onBuildCommit: () => undefined,
+    });
+    pointer("pointerdown", 1, "mouse", 110, 120, 0); // local (100, 100)
+    pointer("pointermove", 1, "mouse", 119, 120, 0); // local (109, 100), crosses 6px drag threshold
+    pointer("pointerup", 1, "mouse", 150, 120, 0);
+    assert(
+      dragStarts.length === 1
+        && dragStarts[0]?.sx === 109
+        && dragStarts[0]?.sy === 100
+        && dragStarts[0]?.start?.x === 100
+        && dragStarts[0]?.start?.y === 100,
+      "onDragStart receives the original pointer-down coordinates as start",
+    );
+    dragRouter.destroy();
     passed += 1;
   }
 

@@ -24,7 +24,7 @@ import { NoToneMapping, SRGBColorSpace, Scene, WebGLRenderer } from "three";
 
 import { isCanvasHotkeyAllowed } from "../hooks";
 import { translateCurrent } from "../i18n";
-import { isProjectAnchorKind } from "../services";
+import { isLastProjectAnchor } from "../services";
 import { DEFAULT_GUILD_THEME, DEFAULT_GRAPHICS_QUALITY, pushToast, type GraphicsQuality } from "../ui";
 import { AssetPackLoader, isLoaderDestroyedError, type LoadedAssetPack } from "./AssetPackLoader";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
@@ -38,9 +38,12 @@ import {
   baseFootprint,
   buildOccupancy,
   carpetAt,
+  centerGrabOffsetForObject,
   draftRugFootprint,
+  grabOffsetForObject,
   placementCells,
   resolveItemSpec,
+  rotateBuildDraft,
   RUG_MAX_SPAN,
   rugBounds,
   seatPlacementFor,
@@ -54,12 +57,12 @@ import {
   DEFAULT_ISO,
   anchorTurnedInPlace,
   boundsContainTile,
+  boundsOfCells,
   cellKey,
   cellsOfBounds,
   computeOffscreenEdgeArrow,
   createIsoProjection,
   isPointInViewport,
-  nextRot,
   normalizeRot,
   type IsoProjection,
 } from "./IsoMath";
@@ -82,10 +85,10 @@ import { fitProjectTagBetweenHud } from "./projectTagPlacement";
 import {
   computeResizedRugBounds,
   cursorForRugResize,
-  hitTestRugResizeHandle,
+  pickBestRugResizeHit,
   protectedCarpetStationCells,
   rugBoundsEqual,
-  rugResizeKeepsProtectedStations,
+  rugChangeDropsProtectedStations,
   type RugResizeEdge,
 } from "./rugResize";
 import { clamp } from "./SpringPhysics";
@@ -1547,13 +1550,16 @@ export class CampusEngine {
     const items = buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId);
     const bellTag = this.bellTagItem();
     if (bellTag) items.push(bellTag);
-    const actionsFor = this.build.enabled && !this.activeDraft() ? this.index.objectsById.get(this.buildActionsObjectId ?? "") : undefined;
+    const actionsFor =
+      this.build.enabled && !this.activeDraft() && !this.rugResizeDrag
+        ? this.index.objectsById.get(this.buildActionsObjectId ?? "")
+        : undefined;
     if (actionsFor) {
       items.push({
         key: `build-actions:${actionsFor.id}`,
         kind: "build_actions",
         objectId: actionsFor.id,
-        sendsToStorage: isProjectAnchorKind(actionsFor.kind) && actionsFor.projectId !== null,
+        sendsToStorage: isLastProjectAnchor(this.index.objects, actionsFor),
         ...(actionsFor.kind === "rug_pod" ? { isCarpet: true } : {}),
       });
     }
@@ -2483,7 +2489,7 @@ export class CampusEngine {
       onCameraGestureMove: () => this.markRenderDirty(true),
       onHover: (sx, sy, hit) => this.handleHover(sx, sy, hit),
       onClick: (hit, sx, sy) => this.handleClick(hit, sx, sy),
-      onDragStart: (hit, sx, sy) => this.handleDragStart(hit, sx, sy),
+      onDragStart: (hit, sx, sy, start) => this.handleDragStart(hit, sx, sy, start),
       onDragMove: (sx, sy, vx) => this.handleDragMove(sx, sy, vx),
       onDragEnd: (sx, sy, cancelled) => this.handleDragEnd(sx, sy, cancelled),
       // A carpet draft draws its rectangle with the same press-drag-release stroke as the floor brush.
@@ -2765,7 +2771,15 @@ export class CampusEngine {
           : hit?.kind === "pod_rug"
             ? (hit.rugResize?.objectId ?? this.carpetObjectAt(hit.projectId, sx, sy))
             : null;
-      if (pickUp) cb.onBuildPickUp?.(pickUp);
+      if (pickUp) {
+        this.lastPointer = { x: sx, y: sy };
+        const obj = this.index.objectsById.get(pickUp);
+        const grabOffset =
+          obj && this.pack
+            ? grabOffsetForObject(this.pack.furniture, obj, this.camera.screenToGround(sx, sy))
+            : undefined;
+        cb.onBuildPickUp?.(pickUp, grabOffset);
+      }
       return;
     }
     switch (hit?.kind) {
@@ -2805,7 +2819,7 @@ export class CampusEngine {
     return carpet?.id ?? null;
   }
 
-  private handleDragStart(hit: CampusHitResult, sx: number, sy: number): boolean {
+  private handleDragStart(hit: CampusHitResult, sx: number, sy: number, start: Vec2 = { x: sx, y: sy }): boolean {
     const layers = this.layers;
     if (!layers || this.status !== "ready" || this.hasActiveDrag()) return false;
     if (this.build.enabled) {
@@ -2828,17 +2842,20 @@ export class CampusEngine {
         this.syncMovingPodVisual();
         const canvas = this.renderer?.domElement;
         if (canvas) canvas.style.cursor = cursorForRugResize(hit.rugResize.edge);
+        this.lastPointer = { x: sx, y: sy };
         this.updateRugResizePreview(sx, sy);
         return true;
       }
       if (hit.kind !== "object") return false;
       const obj = this.index.objectsById.get(hit.objectId);
-      if (!obj) return false;
+      if (!obj || !this.pack) return false;
       this.clearHoverState();
       this.objectDragId = obj.id;
-      this.localDraft = { assetId: obj.assetId, stationKind: obj.kind, rot: normalizeRot(obj.rot), movingObjectId: obj.id };
+      const grabOffset = grabOffsetForObject(this.pack.furniture, obj, this.camera.screenToGround(start.x, start.y));
+      this.localDraft = { assetId: obj.assetId, stationKind: obj.kind, rot: normalizeRot(obj.rot), movingObjectId: obj.id, grabOffset };
       layers.furniture.setMovingObject(obj.id);
-      this.callbacks.onBuildPickUp?.(obj.id);
+      this.callbacks.onBuildPickUp?.(obj.id, grabOffset);
+      this.lastPointer = { x: sx, y: sy };
       this.updateBuildPreview(sx, sy);
       return true;
     }
@@ -2864,6 +2881,7 @@ export class CampusEngine {
       return;
     }
     if (this.objectDragId) {
+      this.lastPointer = { x: sx, y: sy };
       this.updateBuildPreview(sx, sy);
       return;
     }
@@ -2948,7 +2966,7 @@ export class CampusEngine {
       if ((event.key === "r" || event.key === "R") && this.build.enabled && !event.ctrlKey && !event.metaKey && !event.altKey) {
         if (this.isTileBrushDraft()) return;
         if (this.localDraft) {
-          this.localDraft = { ...this.localDraft, rot: nextRot(this.localDraft.rot) };
+          this.localDraft = rotateBuildDraft(this.localDraft);
           this.refreshBuildPreview();
         } else if (this.build.draft) {
           this.callbacks.onBuildRotate?.();
@@ -3325,7 +3343,29 @@ export class CampusEngine {
     }
   }
 
+  /** Computes the pick-up grab offset for an external button (e.g. Build Actions Move). */
+  pickUpGrabOffset(objectId: ObjectId, clientX?: number, clientY?: number): GridCoord | undefined {
+    const pack = this.pack;
+    const obj = this.index.objectsById.get(objectId);
+    if (!pack || !obj) return undefined;
+    if (clientX !== undefined && clientY !== undefined) {
+      const local = this.clientToLocal(clientX, clientY);
+      this.lastPointer = local;
+      return grabOffsetForObject(pack.furniture, obj, this.camera.screenToGround(local.x, local.y));
+    }
+    return centerGrabOffsetForObject(pack.furniture, obj);
+  }
+
   private refreshBuildPreview(): void {
+    if (this.rugResizeDrag) {
+      if (!this.index.objectsById.has(this.rugResizeDrag.objectId)) {
+        this.clearRugResizeDrag();
+        this.setBuildPreview(null);
+        return;
+      }
+      if (this.lastPointer) this.updateRugResizePreview(this.lastPointer.x, this.lastPointer.y);
+      return;
+    }
     if (this.lastPointer && this.activeDraft()) this.updateBuildPreview(this.lastPointer.x, this.lastPointer.y);
     else this.setBuildPreview(null);
   }
@@ -3362,7 +3402,9 @@ export class CampusEngine {
     const item = resolveItemSpec(pack.furniture, draft.stationKind, draft.assetId);
     const moving = draft.movingObjectId ? this.index.objectsById.get(draft.movingObjectId) : undefined;
     const drawn = draft.stationKind === "rug_pod" ? this.drawnRug(tile, draft.rot) : null;
-    const corner = drawn ?? tile;
+    const grab = draft.grabOffset;
+    const anchorTile = grab ? { gx: tile.gx - grab.gx, gz: tile.gz - grab.gz } : tile;
+    const corner = drawn ?? anchorTile;
     const draftMetadata: Record<string, unknown> = drawn
       ? { w: drawn.w, h: drawn.h }
       : (moving?.metadata ?? (draft.stationKind === "rug_pod" ? { ...draftRugFootprint(pack.furniture) } : {}));
@@ -3390,16 +3432,12 @@ export class CampusEngine {
     const conflictsForeignProject =
       Boolean(draft.projectId) && overlappingPod !== null && overlappingPod.projectId !== draft.projectId;
     const dropsCarpetStation = (() => {
-      if (draft.stationKind !== "rug_pod" || !moving || !drawn) return false;
-      const quarterTurn = normalizeRot(draft.rot) % 2 === 1;
-      const nextBounds: GridBounds = {
-        minGx: drawn.gx,
-        minGz: drawn.gz,
-        maxGx: drawn.gx + (quarterTurn ? drawn.h : drawn.w),
-        maxGz: drawn.gz + (quarterTurn ? drawn.w : drawn.h),
-      };
-      const protectedCells = protectedCarpetStationCells(moving, rugBounds(moving), this.index.objects, pack.furniture);
-      return !rugResizeKeepsProtectedStations(nextBounds, protectedCells);
+      if (draft.stationKind !== "rug_pod" || !moving) return false;
+      const prevBounds = rugBounds(moving);
+      const nextBounds = boundsOfCells(cells);
+      if (!nextBounds) return false;
+      const protectedCells = protectedCarpetStationCells(moving, prevBounds, this.index.objects, pack.furniture);
+      return rugChangeDropsProtectedStations(prevBounds, nextBounds, protectedCells);
     })();
     const valid = basePlacement.valid && !conflictsForeignProject && !dropsCarpetStation;
     const blockedReason = conflictsForeignProject
@@ -3510,21 +3548,22 @@ export class CampusEngine {
   }
 
   private rugResizeHitAt(ground: GridPoint): CampusHitResult | null {
-    for (let i = this.podLayouts.length - 1; i >= 0; i -= 1) {
-      const pod = this.podLayouts[i];
-      if (!pod) continue;
+    const candidates: Array<{ bounds: GridBounds; data: { projectId: ProjectId; objectId: ObjectId } }> = [];
+    for (const pod of this.podLayouts) {
       const carpet = this.primaryCarpetForProject(pod.projectId);
       if (!carpet) continue;
-      const handle = hitTestRugResizeHandle(rugBounds(carpet), ground);
-      if (handle) {
-        return {
-          kind: "pod_rug",
-          projectId: pod.projectId,
-          rugResize: { objectId: carpet.id, handleId: handle.id, edge: handle.edge },
-        };
-      }
+      candidates.push({
+        bounds: rugBounds(carpet),
+        data: { projectId: pod.projectId, objectId: carpet.id },
+      });
     }
-    return null;
+    const best = pickBestRugResizeHit(candidates, ground);
+    if (!best) return null;
+    return {
+      kind: "pod_rug",
+      projectId: best.data.projectId,
+      rugResize: { objectId: best.data.objectId, handleId: best.handle.id, edge: best.handle.edge },
+    };
   }
 
   private activeMovingPodId(): ProjectId | null {
@@ -3601,9 +3640,9 @@ export class CampusEngine {
       this.carpetOccupancy(pack.furniture, drag.objectId),
       this.index.walkable,
     );
-    const keepsStations = rugResizeKeepsProtectedStations(bounds, drag.protectedCells);
-    const valid = basePlacement.valid && keepsStations;
-    const blockedReason = !keepsStations ? "drops_station" : basePlacement.blockedReason;
+    const dropsStations = rugChangeDropsProtectedStations(drag.startBounds, bounds, drag.protectedCells);
+    const valid = basePlacement.valid && !dropsStations;
+    const blockedReason = dropsStations ? "drops_station" : basePlacement.blockedReason;
     const preview: BuildPlacementPreview = {
       assetId: obj.assetId,
       stationKind: "rug_pod",

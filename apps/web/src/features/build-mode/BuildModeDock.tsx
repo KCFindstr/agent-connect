@@ -38,9 +38,9 @@ import type { LucideIcon } from "lucide-react";
 import type { ChangeEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { nextRot } from "../../campus/IsoMath";
+import { rotateBuildDraft } from "../../campus/furnitureGeometry";
 import { useI18n } from "../../i18n";
-import { isProjectAnchorKind } from "../../services";
+import { isLastProjectAnchor } from "../../services";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
 import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, packIdForTheme, pushToast, useImageFallback } from "../../ui";
@@ -371,7 +371,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   const movingLabel = moving
     ? t(movingItem ? catalogLabelKey(movingItem, packIdForTheme(guildTheme)) : `campus.station.${moving.kind}`)
     : null;
-  const sendsToStorage = moving !== null && isProjectAnchorKind(moving.kind) && moving.projectId !== null;
+  const sendsToStorage = moving !== null && snapshot !== null && isLastProjectAnchor(snapshot.objects, moving);
   const isTileBrush = draft?.mode === "tile";
   const isCarpet = !isTileBrush && draft?.stationKind === "rug_pod";
 
@@ -393,7 +393,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
 
   const rotate = (): void => {
     if (!canMutate || !draft || isTileBrush) return;
-    ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });
+    ui().setBuildDraft(rotateBuildDraft(draft));
   };
 
   const undo = (): void => {

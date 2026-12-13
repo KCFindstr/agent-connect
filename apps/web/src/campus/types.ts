@@ -567,6 +567,11 @@ export interface BuildPlacementDraft {
   rot: AxialRotation;
   /** Set when relocating an existing object instead of placing a new one. */
   movingObjectId: ObjectId | null;
+  /**
+   * Tile offset from the object's `(gx, gz)` anchor to the grabbed tile when picking up an existing
+   * multi-grid piece or carpet, so the piece stays under the pointer instead of jumping to its anchor.
+   */
+  grabOffset?: GridCoord;
   /** Optional target project to bind when placing (e.g. "Place a whiteboard" from a project's tab). */
   projectId?: ProjectId | null;
   /** `"object"` (default) places/moves furniture or carpets; `"tile"` paints walkable floor tiles. */
@@ -915,7 +920,7 @@ export interface CampusActionCallbacks {
   onBuildPreviewChange?: (preview: BuildPlacementPreview | null) => void;
   onBuildPlace?: (preview: BuildPlacementPreview) => void;
   /** Build Mode: an existing object was clicked to be picked up / moved. */
-  onBuildPickUp?: (objectId: ObjectId) => void;
+  onBuildPickUp?: (objectId: ObjectId, grabOffset?: GridCoord) => void;
   /** Remove a placed object (project anchors go to storage). */
   onBuildRemove?: (objectId: ObjectId) => void;
   onBuildRotate?: () => void;

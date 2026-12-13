@@ -13,9 +13,10 @@
 import type { GridCoord, ObjectId, StationKind, TownObject } from "@acr/shared-types";
 
 import { STATION_ITEM_BY_KIND } from "./constants";
-import { boundsContainTile, cellKey, cellsOfBounds, footprintCells, normalizeRot, rotOffset } from "./IsoMath";
+import { boundsContainTile, boundsOfCells, cellKey, cellsOfBounds, footprintCells, nextRot, normalizeRot, rotOffset } from "./IsoMath";
 import type {
   BuildBlockedReason,
+  BuildPlacementDraft,
   ChairDrawOrder,
   FootprintSpec,
   FurnitureItemSpec,
@@ -294,6 +295,57 @@ export function placementCells(furniture: FurnitureManifest, shape: PlacedShape)
   if (shape.kind === "rug_pod") return cellsOfBounds(rugBounds(shape));
   const item = resolveItemSpec(furniture, shape.kind, shape.assetId);
   return item ? itemCells(item, shape.gx, shape.gz, shape.rot) : [{ gx: shape.gx, gz: shape.gz }];
+}
+
+/**
+ * Tile offset from an object's anchor `(obj.gx, obj.gz)` to the footprint cell closest to `ground`.
+ * Clamping to the object's own cells keeps `1×1` pieces at `(0, 0)` even when clicking high on a
+ * tall sprite, while letting multi-grid furniture and carpets pick up from the grabbed tile.
+ */
+export function grabOffsetForObject(
+  furniture: FurnitureManifest,
+  shape: PlacedShape,
+  ground: GridPoint,
+): GridCoord {
+  const cells = placementCells(furniture, shape);
+  let best: GridCoord | null = null;
+  let bestDist = Infinity;
+  for (const cell of cells) {
+    if (ground.gx >= cell.gx && ground.gx < cell.gx + 1 && ground.gz >= cell.gz && ground.gz < cell.gz + 1) {
+      return { gx: cell.gx - shape.gx, gz: cell.gz - shape.gz };
+    }
+    const d = Math.hypot(ground.gx - (cell.gx + 0.5), ground.gz - (cell.gz + 0.5));
+    if (d < bestDist) {
+      bestDist = d;
+      best = cell;
+    }
+  }
+  return best ? { gx: best.gx - shape.gx, gz: best.gz - shape.gz } : { gx: 0, gz: 0 };
+}
+
+/** Center-cell grab offset for keyboard/fallback Move activations without pointer coordinates. */
+export function centerGrabOffsetForObject(furniture: FurnitureManifest, shape: PlacedShape): GridCoord {
+  const bounds = boundsOfCells(placementCells(furniture, shape));
+  if (!bounds) return { gx: 0, gz: 0 };
+  return grabOffsetForObject(furniture, shape, {
+    gx: (bounds.minGx + bounds.maxGx) / 2,
+    gz: (bounds.minGz + bounds.maxGz) / 2,
+  });
+}
+
+/**
+ * Rotates a Build Mode placement draft one clockwise quarter turn while keeping `grabOffset` on the
+ * same tile of the piece (furniture footprints rotate via `rotOffset`; carpets swap axis spans).
+ */
+export function rotateBuildDraft(draft: BuildPlacementDraft): BuildPlacementDraft {
+  const rot = nextRot(draft.rot);
+  const grab = draft.grabOffset;
+  if (!grab) return { ...draft, rot };
+  if (draft.stationKind === "rug_pod") {
+    return { ...draft, rot, grabOffset: { gx: grab.gz, gz: grab.gx } };
+  }
+  const turned = rotOffset(grab.gx, grab.gz, 1);
+  return { ...draft, rot, grabOffset: { gx: Math.round(turned.x) || 0, gz: Math.round(turned.z) || 0 } };
 }
 
 // ── Occupancy & placement validation ───────────────────────────────────────

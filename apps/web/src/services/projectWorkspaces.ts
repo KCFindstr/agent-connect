@@ -41,6 +41,20 @@ export function isProjectAnchorKind(kind: StationKind): boolean {
   return PROJECT_ANCHOR_KINDS.has(kind);
 }
 
+/** True when removing `target` leaves its project with zero campus anchors (sending it to Project Storage). */
+export function isLastProjectAnchor(
+  objects: readonly Pick<TownObject, "id" | "kind" | "projectId">[],
+  target: Pick<TownObject, "id" | "kind" | "projectId">,
+): boolean {
+  if (!isProjectAnchorKind(target.kind) || target.projectId === null) return false;
+  return !objects.some(
+    (object) =>
+      object.id !== target.id &&
+      object.projectId === target.projectId &&
+      isProjectAnchorKind(object.kind),
+  );
+}
+
 const RUG_DEFAULT_SPAN = 4;
 const RUG_MAX_SPAN = 32;
 

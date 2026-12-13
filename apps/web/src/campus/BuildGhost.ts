@@ -52,6 +52,15 @@ const TILE_GHOST_OPACITY = 0.78;
 const INVALID_TINT = 0xffb3c8;
 const CELL_Y = ROOM_HEIGHTS.decal * 3;
 
+/** Cache key for BuildGhost geometry; captures footprint bounds and carpet dimensions (e.g. 2x3 vs 3x2). */
+export function buildGhostSignature(preview: BuildPlacementPreview): string {
+  const mode = preview.mode ?? "object";
+  const bounds = boundsOfCells(preview.cells);
+  const dims = bounds ? `${bounds.minGx},${bounds.minGz},${bounds.maxGx},${bounds.maxGz}` : "empty";
+  const rug = preview.rugSize ? `${preview.rugSize.w}x${preview.rugSize.h}` : "";
+  return `${mode}:${preview.assetId}:${preview.gx}:${preview.gz}:${preview.rot}:${preview.valid}:${preview.cells.length}:${dims}:${rug}`;
+}
+
 export class BuildGhost {
   /** Translucent art sprites (world pass overlay). */
   readonly root = new Group();
@@ -81,8 +90,7 @@ export class BuildGhost {
     this.preview = preview;
     this.root.visible = true;
     this.groundRoot.visible = true;
-    const mode = preview.mode ?? "object";
-    const signature = `${mode}:${preview.assetId}:${preview.gx}:${preview.gz}:${preview.rot}:${preview.valid}:${preview.cells.length}`;
+    const signature = buildGhostSignature(preview);
     if (signature !== this.signature) {
       this.signature = signature;
       this.rebuildArt(preview, item);

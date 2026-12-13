@@ -140,7 +140,7 @@ export function CampusCanvas({
       onCharacterDrop: (drop) => callbacksRef.current?.onCharacterDrop?.(drop),
       onBuildPreviewChange: (preview) => callbacksRef.current?.onBuildPreviewChange?.(preview),
       onBuildPlace: (preview) => callbacksRef.current?.onBuildPlace?.(preview),
-      onBuildPickUp: (objectId) => callbacksRef.current?.onBuildPickUp?.(objectId),
+      onBuildPickUp: (objectId, grabOffset) => callbacksRef.current?.onBuildPickUp?.(objectId, grabOffset),
       onBuildRotate: () => callbacksRef.current?.onBuildRotate?.(),
       onBuildCancel: () => callbacksRef.current?.onBuildCancel?.(),
       onHoverChange: (hit) => callbacksRef.current?.onHoverChange?.(hit),
@@ -278,9 +278,10 @@ export function CampusCanvas({
       onPointerDownNameplate: () => engine?.clearHoverState(),
       onMeasureNameplate: (seatId, width, height) => engine?.setHoveredNameplateSize(seatId, width, height),
       onBuildTurn: (objectId, quarterTurns) => engine?.turnObject(objectId, quarterTurns) ?? false,
-      onBuildMove: (objectId) => {
+      onBuildMove: (objectId, clientX, clientY) => {
+        const grabOffset = engine?.pickUpGrabOffset(objectId, clientX, clientY);
         engine?.dismissBuildActions();
-        callbacksRef.current?.onBuildPickUp?.(objectId);
+        callbacksRef.current?.onBuildPickUp?.(objectId, grabOffset);
       },
       onBuildRemove: (objectId) => {
         engine?.dismissBuildActions();

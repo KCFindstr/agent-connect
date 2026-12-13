@@ -45,7 +45,7 @@ export interface DomOverlayActions {
   /** Build Mode quick actions over a piece of furniture. */
   /** A quarter turn or a flip; `false` when the turned piece does not fit. */
   onBuildTurn: (objectId: ObjectId, quarterTurns: 1 | 2) => boolean;
-  onBuildMove: (objectId: ObjectId) => void;
+  onBuildMove: (objectId: ObjectId, clientX?: number, clientY?: number) => void;
   onBuildRemove: (objectId: ObjectId) => void;
   onHoverBuildActions: (hovered: boolean) => void;
 }

@@ -7,7 +7,8 @@
 import { useMemo } from "react";
 
 import type { BuildPlacementPreview, CampusActionCallbacks } from "../campus";
-import { nextRot, normalizeRot } from "../campus/IsoMath";
+import { rotateBuildDraft } from "../campus/furnitureGeometry";
+import { normalizeRot } from "../campus/IsoMath";
 import { ringQuestBell } from "../features/actions";
 import { handleCharacterDrop } from "../features/drag-guard";
 import { isProjectAnchorKind } from "../services";
@@ -58,14 +59,22 @@ export function useCampusCallbacks(): CampusActionCallbacks {
       onCharacterDrop: handleCharacterDrop,
       onSeatErrandArrived: (seatId) => useAgentPresence.getState().flushDeferredSpeech(seatId),
       onBuildPlace: placeFromBuildMode,
-      onBuildPickUp: (objectId) => {
+      onBuildPickUp: (objectId, grabOffset) => {
         const object = guild().snapshot?.objects.find((candidate) => candidate.id === objectId);
-        if (object) ui().setBuildDraft({ assetId: object.assetId, stationKind: object.kind, rot: normalizeRot(object.rot), movingObjectId: object.id });
+        if (object) {
+          ui().setBuildDraft({
+            assetId: object.assetId,
+            stationKind: object.kind,
+            rot: normalizeRot(object.rot),
+            movingObjectId: object.id,
+            ...(grabOffset ? { grabOffset } : {}),
+          });
+        }
       },
       onBuildRemove: (objectId) => void guild().orphanDesk(objectId),
       onBuildRotate: () => {
         const draft = ui().buildDraft;
-        if (draft) ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });
+        if (draft) ui().setBuildDraft(rotateBuildDraft(draft));
       },
       onBuildCancel: () => ui().setBuildDraft(null),
     };

@@ -68,7 +68,7 @@ export {
 export { findApproval, patchPod, patchRuntime, patchSeat, removeApproval, restoreApproval } from "./snapshotPatch";
 export { dedupeUsage, podUsageWindow, usageTotals } from "./usageLedger";
 export type { PodUsageWindow, UsageTotals } from "./usageLedger";
-export { deriveProjectWorkspace, isProjectAnchorKind, latestArtifactBranch } from "./projectWorkspaces";
+export { deriveProjectWorkspace, isLastProjectAnchor, isProjectAnchorKind, latestArtifactBranch } from "./projectWorkspaces";
 export { projectBuildEdit } from "./buildProjection";
 export {
   PROJECT_NAME_MAX_CHARS,
