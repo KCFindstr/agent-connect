@@ -58,11 +58,11 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm dev` 会执行 `tools/desktop/dev.mjs`，依次完成：
+`pnpm dev` 通过 `tools/desktop/dev.mjs` 依次执行以下步骤。
 
 1. 在 `http://localhost:1420` 严格启动 Vite 前端开发服务器（`apps/web`）。
-2. 编译本地 `acr` CLI 侧车程序（`cargo build -p acr-cli`）。
-3. 启动内嵌 Rust 守护进程的 Tauri 桌面应用（`cargo run -p acr-desktop`）。
+2. 运行 `cargo build -p acr-cli -p acr-desktop --bins`，一起构建 `acr` CLI 侧车程序和桌面应用，共用守护进程的编译产物。
+3. 直接从 Cargo 返回的路径启动 `acr-desktop` 桌面应用。
 
 ### 仅前端演示沙盒
 

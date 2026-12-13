@@ -58,11 +58,11 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm dev` executes `tools/desktop/dev.mjs`, which:
+`pnpm dev` runs the following steps through `tools/desktop/dev.mjs`.
 
 1. Starts the Vite dev server (`apps/web`) strictly on `http://localhost:1420`.
-2. Compiles the `acr` CLI sidecar (`cargo build -p acr-cli`).
-3. Launches the Tauri desktop app (`cargo run -p acr-desktop`) with the embedded Rust daemon.
+2. Builds the `acr` CLI sidecar and desktop app together with `cargo build -p acr-cli -p acr-desktop --bins` so they share the daemon build.
+3. Launches the `acr-desktop` executable directly from the path Cargo reports.
 
 ### Frontend-Only Demo Sandbox
 

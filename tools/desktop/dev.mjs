@@ -2,8 +2,10 @@
 //   pnpm dev   (or: npm run dev)
 import { existsSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -43,19 +45,42 @@ function killTree(child) {
   }
 }
 
-function runCargo(args) {
-  return new Promise((resolveExit, reject) => {
-    const child = spawn("cargo", args, { cwd: root, stdio: "inherit" });
-    activeChildren.add(child);
-    child.on("error", (err) => {
-      activeChildren.delete(child);
-      reject(err);
-    });
-    child.on("exit", (code, signal) => {
-      activeChildren.delete(child);
-      resolveExit({ code: code ?? (signal ? 1 : 0), signal });
-    });
+async function run(command, args, onLine) {
+  const child = spawn(command, args, {
+    cwd: root,
+    stdio: onLine ? ["inherit", "pipe", "inherit"] : "inherit",
   });
+  activeChildren.add(child);
+  try {
+    if (onLine) createInterface({ input: child.stdout }).on("line", onLine);
+    const [code] = await once(child, "close");
+    return code ?? 1;
+  } finally {
+    activeChildren.delete(child);
+  }
+}
+
+async function buildDesktop() {
+  // Share the daemon build and let Cargo locate the binaries even with a custom target directory.
+  const args = ["build", "-p", "acr-cli", "-p", "acr-desktop", "--bins", "--message-format=json-render-diagnostics"];
+  const binaries = new Map();
+  const code = await run("cargo", args, (line) => {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      console.log(line);
+      return;
+    }
+    if (message.reason === "compiler-artifact" && message.executable && message.target.kind.includes("bin")) {
+      binaries.set(message.target.name, message.executable);
+    }
+  });
+  if (code !== 0) throw new Error(`cargo build failed with code ${code}`);
+  if (!binaries.has("acr") || !binaries.has("acr-desktop")) {
+    throw new Error("Cargo did not report both acr and acr-desktop executables.");
+  }
+  return binaries.get("acr-desktop");
 }
 
 async function waitForDevServer(viteChild, timeoutMs = 45_000) {
@@ -119,16 +144,13 @@ try {
     process.exit(0);
   }
 
-  console.log("[dev] Building `acr` CLI sidecar...");
-  const cliResult = await runCargo(["build", "-p", "acr-cli"]);
-  if (cliResult.code !== 0) {
-    throw new Error(`cargo build -p acr-cli failed with code ${cliResult.code}`);
-  }
+  console.log("[dev] Building the desktop app and acr CLI sidecar...");
+  const desktop = await buildDesktop();
 
   console.log("[dev] Launching Agent Connect: Re:Code desktop app...");
-  const desktopResult = await runCargo(["run", "-p", "acr-desktop"]);
+  const code = await run(desktop, []);
   cleanup();
-  process.exit(desktopResult.code);
+  process.exit(code);
 } catch (err) {
   console.error(`[dev] ${err instanceof Error ? err.message : String(err)}`);
   cleanup();

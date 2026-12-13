@@ -9,7 +9,7 @@ description = "Agent Connect: Re:Code desktop shell embedding the pure-Rust core
 
 [lib]
 name = "acr_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 # Enabled by `cargo tauri build` (or `--features custom-protocol`) to embed `apps/web/dist` instead of using `devUrl`.
