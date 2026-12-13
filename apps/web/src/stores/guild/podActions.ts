@@ -589,10 +589,11 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       if (!guildBoardWritable(task.projectId)) return false;
       const origin = captureScopeOrigin(get);
       try {
+        const { expectedVersion, ...rest } = patch;
         const next = await origin.client.updateWhiteboardTask({
           taskId: task.taskId,
-          expectedVersion: task.version,
-          ...patch,
+          expectedVersion: expectedVersion ?? task.version,
+          ...rest,
         });
         if (!isScopeOriginActive(get, origin)) return false;
         updateBoard(task.projectId, (board) => withTask(board, next));

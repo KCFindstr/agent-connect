@@ -42,7 +42,7 @@ export { NO_TRANSPORT_CAPABILITIES } from "./capabilities";
 export { configureChimes, getChimeConfig, playChime } from "./audioChimes";
 export type { ChimeConfig, ChimeKind } from "./audioChimes";
 
-export { DaemonClientError, isCoreRejection, isRejectionCode, toDaemonClientError } from "./errors";
+export { DaemonClientError, isCoreRejection, isRejectionCode, rejectionMessage, toDaemonClientError } from "./errors";
 export { newClientRequestId, randomId } from "./requestId";
 export { childThreadKey, podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
 export {

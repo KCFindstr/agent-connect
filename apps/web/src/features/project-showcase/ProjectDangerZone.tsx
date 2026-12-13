@@ -10,7 +10,7 @@ import { useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { isProjectAnchorKind } from "../../services";
 import { useGuildStore } from "../../stores";
-import { GuildButton, cx, pushToast, toneClass } from "../../ui";
+import { GuildButton, cx, toneClass } from "../../ui";
 import { ShowcaseSection } from "./ShowcaseSection";
 
 export interface ProjectDangerZoneProps {
@@ -40,7 +40,7 @@ export function ProjectDangerZone({ pod, canBuild, onOpenStorage }: ProjectDange
     setBusy(true);
     try {
       if (shelveDirect) {
-        if (await shelveProjectPod(pod.id)) pushToast({ tone: "success", title: t("projectSettings.shelve.done") });
+        await shelveProjectPod(pod.id);
       } else {
         for (const anchor of anchors) await orphanDesk(anchor.id);
       }

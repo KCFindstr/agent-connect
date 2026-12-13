@@ -3,9 +3,10 @@
  * ring-buffer capping (200 entries), unread tracking, filter-group matching, tone mapping,
  * relative timestamp formatting, and localized message lookup.
  */
-import type { ActivityWireEntry, ActivityWireKind, ProjectId } from "@acr/shared-types";
+import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod } from "@acr/shared-types";
 
-import { translate, type Locale, type TranslationKey, type TranslationParams } from "../../i18n";
+import { translate, type Locale, type TranslateFn, type TranslationKey, type TranslationParams } from "../../i18n";
+import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
 import type { ToneName } from "../../ui/lib/tones";
 
 export type ActivityTranslationKey = Extract<TranslationKey, `activity.${string}`>;
@@ -254,4 +255,233 @@ export function formatRelativeTimestamp(
   }
   const days = Math.max(1, Math.floor(deltaMs / DAY_MS));
   return formatActivityMessage(locale, "activity.time.daysAgo", { count: days });
+}
+
+const CANONICAL_ACTIVITY_TITLES: Readonly<Record<string, TranslationKey>> = {
+  "turn started": "activity.event.turnStarted",
+  "turn finished": "activity.event.turnFinished",
+  "turn interrupted": "activity.event.turnInterrupted",
+  "turn failed": "activity.event.turnFailed",
+  "turn stopped unexpectedly": "activity.event.turnStoppedUnexpectedly",
+  "agent wake started": "activity.event.agentWakeStarted",
+  "agent wake waiting": "activity.event.agentWakeWaiting",
+  "scheduled check-in started": "activity.event.scheduledWakeStarted",
+  "scheduled check-in skipped": "activity.event.scheduledWakeSkipped",
+  "subagent spawned": "activity.event.subagentSpawned",
+  "subagent finished": "activity.event.subagentFinished",
+  "approval requested": "activity.event.approvalRequested",
+  "approval resolved by harness": "activity.event.approvalResolvedByHarness",
+  "approval decision recorded": "activity.event.approvalDecisionRecorded",
+  "codex approval review": "activity.event.codexApprovalReview",
+  "whiteboard artifact pinned": "activity.event.whiteboardArtifactPinned",
+  "whiteboard artifact uploaded": "activity.event.whiteboardArtifactUploaded",
+  "whiteboard message posted": "activity.event.whiteboardMessagePosted",
+  "created whiteboard task": "activity.event.whiteboardTaskCreated",
+  "whiteboard task created": "activity.event.whiteboardTaskCreated",
+  "whiteboard task updated": "activity.event.whiteboardTaskUpdated",
+  "whiteboard task deleted": "activity.event.whiteboardTaskDeleted",
+  "whiteboard tasks sent to owners": "activity.event.whiteboardTasksSentToOwners",
+  "reward granted": "activity.event.rewardGranted",
+  "build edit applied": "activity.event.buildEditApplied",
+  "applied campus layout edit": "activity.event.buildEditApplied",
+  "build edit undone": "activity.event.buildEditUndone",
+  "campus layout imported": "activity.event.campusLayoutImported",
+};
+
+const WAKE_WAIT_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  project_untrusted: "activity.wakeDetail.project_untrusted",
+  stopped: "activity.wakeDetail.stopped",
+  asleep: "activity.wakeDetail.asleep",
+  wakes_off: "activity.wakeDetail.wakes_off",
+  busy: "activity.wakeDetail.busy",
+  debounce: "activity.wakeDetail.debounce",
+  rate: "activity.wakeDetail.rate",
+  silent: "activity.wakeDetail.silent",
+  retired: "activity.wakeDetail.retired",
+  project_orphaned: "activity.wakeDetail.project_orphaned",
+};
+
+const SCHEDULED_WAKE_SKIP_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  quiet: "activity.scheduledSkipDetail.quiet",
+  outside_active_hours: "activity.scheduledSkipDetail.outside_active_hours",
+  busy: "activity.scheduledSkipDetail.busy",
+  rate: "activity.scheduledSkipDetail.rate",
+  cli_not_ready: "activity.scheduledSkipDetail.cli_not_ready",
+  cli_limit: "activity.scheduledSkipDetail.cli_limit",
+  cli_unavailable: "activity.scheduledSkipDetail.cli_unavailable",
+  auth: "activity.scheduledSkipDetail.auth",
+  quota: "activity.scheduledSkipDetail.quota",
+  asleep: "activity.scheduledSkipDetail.asleep",
+  stopped: "activity.scheduledSkipDetail.stopped",
+  wakes_off: "activity.scheduledSkipDetail.wakes_off",
+  project_untrusted: "activity.scheduledSkipDetail.project_untrusted",
+  silent: "activity.scheduledSkipDetail.silent",
+  work_focused_excluded: "activity.scheduledSkipDetail.work_focused_excluded",
+  retired: "activity.scheduledSkipDetail.retired",
+  project_orphaned: "activity.scheduledSkipDetail.project_orphaned",
+};
+
+const WAKE_PROMPT_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  look_around: "autoWake.prompt.builtin.look_around",
+  board_triage: "autoWake.prompt.builtin.board_triage",
+  status_note: "autoWake.prompt.builtin.status_note",
+  social: "autoWake.prompt.builtin.social",
+  custom: "autoWake.prompt.custom",
+};
+
+const TURN_OUTCOME_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  completed: "activity.turnOutcome.completed",
+  interrupted: "activity.turnOutcome.interrupted",
+  failed: "activity.turnOutcome.failed",
+  rejected: "activity.turnOutcome.rejected",
+  indeterminate: "activity.turnOutcome.indeterminate",
+};
+
+const TASK_STATUS_KEYS: Readonly<Record<string, TranslationKey>> = {
+  todo: "whiteboard.task.todo",
+  in_progress: "whiteboard.task.in_progress",
+  review: "whiteboard.task.review",
+  blocked: "whiteboard.task.blocked",
+  done: "whiteboard.task.done",
+  archived: "whiteboard.task.archived",
+};
+
+const SNACK_KEYS: Readonly<Record<string, TranslationKey>> = {
+  guild_coin: "reward.snack.guild_coin",
+  mana_parfait: "reward.snack.mana_parfait",
+  honey_scone: "reward.snack.honey_scone",
+  mvp_crown: "reward.snack.mvp_crown",
+};
+
+const STATION_KEYS: Readonly<Record<string, TranslationKey>> = {
+  coding_desk: "campus.station.coding_desk",
+  browser_bay: "campus.station.browser_bay",
+  drawing_corner: "campus.station.drawing_corner",
+  research_nook: "campus.station.research_nook",
+  guild_whiteboard: "campus.station.guild_whiteboard",
+  quest_bell: "campus.station.quest_bell",
+  decor: "campus.station.decor",
+  rug_pod: "campus.station.rug_pod",
+};
+
+const WB_STATUS_PAREN_RE = /^Updated whiteboard task \(([a-z_]+)\)$/i;
+const WB_STATUS_COLON_RE = /^Updated whiteboard task status:\s*([a-z_]+)$/i;
+const WB_SENT_RE = /^Sent (\d+) task\(s\) to (\d+) owner\(s\)$/i;
+const REWARD_DETAIL_RE = /^Granted reward:\s*([a-z_]+)\s*\(\+(\d+)\)$/i;
+const BUILD_BATCH_APPLIED_RE = /^Applied batch layout update \((\d+) edits\)$/i;
+const BUILD_BATCH_REVERTED_RE = /^Reverted batch layout update \((\d+) edits\)$/i;
+const BUILD_PLACED_RE = /^Placed ([a-z_]+) object$/i;
+const BUILD_PAINTED_TILE_RE = /^Painted floor tile \((-?\d+),\s*(-?\d+)\)$/i;
+const BUILD_REMOVED_TILE_RE = /^Removed floor tile \((-?\d+),\s*(-?\d+)\)$/i;
+
+/** Localize daemon-emitted activity titles (including `seat_notice` codes) while keeping custom text intact. */
+export function localizeActivityTitle(entry: ActivityWireEntry, t: TranslateFn): string {
+  if (entry.kind === "seat_notice") {
+    const notice = seatNoticeCode(entry.title);
+    if (notice) return seatNoticeText(t, notice);
+  }
+  const normalized = entry.title.trim().toLowerCase();
+  const key = CANONICAL_ACTIVITY_TITLES[normalized];
+  return key ? t(key) : entry.title;
+}
+
+/** Localize structured or canonical daemon activity details into the active UI locale. */
+export function localizeActivityDetail(
+  entry: ActivityWireEntry,
+  pod: Pick<ProjectPod, "trusted"> | null,
+  t: TranslateFn,
+): string | null {
+  if (entry.kind === "seat_notice" && seatNoticeCode(entry.title) !== null) return null;
+  const raw = entry.detail?.trim() ?? "";
+  if (!raw) return null;
+
+  if (entry.kind === "agent_wake_waiting") {
+    if (raw === "project_untrusted" && pod?.trusted) {
+      return t("activity.wakeDetail.project_untrusted_resolved");
+    }
+    const key = WAKE_WAIT_DETAILS[raw];
+    if (key) return t(key);
+  }
+  if (entry.kind === "scheduled_wake_skipped") {
+    const key = SCHEDULED_WAKE_SKIP_DETAILS[raw];
+    if (key) return t(key);
+  }
+  if (entry.kind === "scheduled_wake_started") {
+    const key = WAKE_PROMPT_DETAILS[raw];
+    if (key) return t(key);
+  }
+  if (entry.kind === "turn_completed") {
+    const directOutcome = TURN_OUTCOME_DETAILS[raw.toLowerCase()];
+    if (directOutcome) return t(directOutcome);
+  }
+  if (entry.kind === "approval_resolved" && raw === "cli_reviewer") {
+    return t("activity.detail.cliReviewer");
+  }
+  if (entry.kind === "whiteboard_updated") {
+    const bareStatus = TASK_STATUS_KEYS[raw.toLowerCase()];
+    if (bareStatus) return t(bareStatus);
+    const statusMatch = WB_STATUS_PAREN_RE.exec(raw) ?? WB_STATUS_COLON_RE.exec(raw);
+    if (statusMatch) {
+      const code = statusMatch[1]!.toLowerCase();
+      const statusKey = TASK_STATUS_KEYS[code];
+      return t("activity.detail.whiteboardTaskStatus", { status: statusKey ? t(statusKey) : code });
+    }
+    const sentMatch = WB_SENT_RE.exec(raw);
+    if (sentMatch) {
+      return t("activity.detail.whiteboardTasksSent", {
+        tasks: Number(sentMatch[1]),
+        owners: Number(sentMatch[2]),
+      });
+    }
+  }
+  if (entry.kind === "reward_granted") {
+    const rewardMatch = REWARD_DETAIL_RE.exec(raw);
+    if (rewardMatch) {
+      const snackCode = rewardMatch[1]!.toLowerCase();
+      const snackKey = SNACK_KEYS[snackCode];
+      return t("activity.detail.rewardGranted", {
+        snack: snackKey ? t(snackKey) : snackCode,
+        amount: Number(rewardMatch[2]),
+      });
+    }
+  }
+  if (entry.kind === "build_edited") {
+    const batchApplied = BUILD_BATCH_APPLIED_RE.exec(raw);
+    if (batchApplied) {
+      return t("activity.detail.buildBatchApplied", { count: Number(batchApplied[1]) });
+    }
+    const batchReverted = BUILD_BATCH_REVERTED_RE.exec(raw);
+    if (batchReverted) {
+      return t("activity.detail.buildBatchReverted", { count: Number(batchReverted[1]) });
+    }
+    const placed = BUILD_PLACED_RE.exec(raw);
+    if (placed) {
+      const kindCode = placed[1]!.toLowerCase();
+      const stationKey = STATION_KEYS[kindCode];
+      return t("activity.detail.buildPlacedObject", { kind: stationKey ? t(stationKey) : kindCode });
+    }
+    const painted = BUILD_PAINTED_TILE_RE.exec(raw);
+    if (painted) {
+      return t("activity.detail.buildPaintedTile", { gx: Number(painted[1]), gz: Number(painted[2]) });
+    }
+    const removedTile = BUILD_REMOVED_TILE_RE.exec(raw);
+    if (removedTile) {
+      return t("activity.detail.buildRemovedTile", { gx: Number(removedTile[1]), gz: Number(removedTile[2]) });
+    }
+    switch (raw.toLowerCase()) {
+      case "moved campus object":
+        return t("activity.detail.buildMovedObject");
+      case "removed campus object":
+        return t("activity.detail.buildRemovedObject");
+      case "restored orphaned project anchor":
+        return t("activity.detail.buildRestoredProject");
+      case "unassigned desk project anchor":
+        return t("activity.detail.buildUnassignedDesk");
+      case "reverted campus build edit":
+        return t("activity.detail.buildReverted");
+      default:
+        break;
+    }
+  }
+  return raw;
 }

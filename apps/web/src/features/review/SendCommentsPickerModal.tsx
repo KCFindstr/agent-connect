@@ -11,7 +11,6 @@ import { useMemo } from "react";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores/guildStore";
 import { useUiStore } from "../../stores/uiStore";
-import { pushToast } from "../../ui";
 import type { ArtifactDraftRef } from "../inspector/composer/drafts";
 import { rankMatches } from "../shared/fuzzy";
 import type { SearchPickerItem } from "../shared/SearchPicker";
@@ -50,7 +49,6 @@ export function SendCommentsPickerModal({ open, onClose, onDelivered, reviewKey,
     if (!deliverReviewToRecipient(reviewKey, item, { artifactRef, sourceProjectId, focusComposer: true })) return;
     onClose();
     onDelivered?.();
-    pushToast({ tone: "success", title: t("review.bar.delivered", { name: item.title }) });
   };
 
   return (

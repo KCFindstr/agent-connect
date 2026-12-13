@@ -477,7 +477,11 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
       case "list": {
         const List = block.ordered ? "ol" : "ul";
         return (
-          <List key={key} className={cx("flex flex-col gap-0.5 ps-5", block.ordered ? "list-decimal" : "list-disc")}>
+          <List
+            key={key}
+            {...(block.ordered && block.start !== undefined && block.start !== 1 ? { start: block.start } : {})}
+            className={cx("flex flex-col gap-0.5 ps-5", block.ordered ? "list-decimal" : "list-disc")}
+          >
             {block.items.map((item, itemIndex) => {
               const itemKey = `${key}.${itemIndex}`;
               const task = item.checked !== null;

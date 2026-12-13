@@ -33,6 +33,7 @@ import type { DragLanding } from "./dragLanding";
 import { crewSlotPoint, type SeatPlacement, type WorkStyle } from "./furnitureGeometry";
 import {
   IdleLifePlanner,
+  findIdleGridPath,
   findNearestSafeWalkableCell,
   isSeatIdleEligible,
   stepIdleWaypointsFrame,
@@ -135,6 +136,10 @@ interface CharacterEntity {
   idleVisitAssetId: string | null;
   /** Remaining BFS grid waypoints to follow cell-by-cell (empty for direct/non-routed targets). */
   waypoints: GridPoint[];
+  /** Independent reaction delay before a subagent starts walking to a new target (seconds). */
+  subagentDelayS: number;
+  /** Deferred subagent destination waiting for `subagentDelayS` to elapse. */
+  pendingSubagentTarget: GridPoint | null;
   /** Per-character light sample buffer so rim direction history stays isolated per character (zero alloc). */
   lightSample: CharacterLightSample;
 }
@@ -181,8 +186,10 @@ interface Puff {
 }
 
 const DOCK_GHOST_KEY = "dock-ghost";
-const ORBIT_RADIUS = 0.85;
-const ORBIT_SPEED = 0.35;
+const SUBAGENT_RETARGET_THRESHOLD = 0.65;
+const SUBAGENT_LEASH_TILES = 1.75;
+const SUBAGENT_REACTION_BASE_S = 0.14;
+const SUBAGENT_REACTION_SLOT_S = 0.12;
 const STATION_PENDING_TIMEOUT_S = 8;
 /** Gravity for the post-drop fall (scene units/s²). */
 const DROP_GRAVITY = 22;
@@ -210,6 +217,85 @@ export function hasStationChairForHome(home: SeatHome): boolean {
 /** Decide how entering Build Mode handles an actively strolling seat (`reduceMotion` snaps safely; normal motion delegates to BFS fallback). */
 export function resolveBuildPauseTransition(reduceMotion: boolean): "snap_safe" | "preempt_bfs" {
   return reduceMotion ? "snap_safe" : "preempt_bfs";
+}
+
+export interface SubagentTargetInput {
+  parentGoal: GridPoint;
+  parentDragging: boolean;
+  slot: number;
+  currentPos: GridPoint;
+  currentTarget: GridPoint;
+  pendingTarget: GridPoint | null;
+  delayS: number;
+  dt: number;
+  reduceMotion: boolean;
+}
+
+export interface SubagentTargetPlan {
+  target: GridPoint;
+  pendingTarget: GridPoint | null;
+  delayS: number;
+  changed: boolean;
+}
+
+/**
+ * Independent locomotion planner for a subagent mini-chibi:
+ * - Never orbits the lead while idle.
+ * - Never micro-shifts `target` frame-by-frame in lockstep with the lead (which skipped walk animation).
+ * - Holds ground while the lead is dragged, then walks independently after a short per-slot reaction delay
+ *   once the lead's destination shifts beyond hysteresis or the leash is stretched.
+ */
+export function planSubagentTarget(input: SubagentTargetInput): SubagentTargetPlan {
+  const {
+    parentGoal,
+    parentDragging,
+    slot,
+    currentPos,
+    currentTarget,
+    pendingTarget,
+    delayS,
+    dt,
+    reduceMotion,
+  } = input;
+  const desired = crewSlotPoint(parentGoal, slot);
+
+  if (reduceMotion) {
+    const changed = Math.hypot(desired.gx - currentTarget.gx, desired.gz - currentTarget.gz) > 1e-4;
+    return { target: desired, pendingTarget: null, delayS: 0, changed };
+  }
+
+  if (parentDragging) {
+    return { target: currentTarget, pendingTarget: null, delayS: 0, changed: false };
+  }
+
+  const refTarget = pendingTarget ?? currentTarget;
+  const shiftFromRef = Math.hypot(desired.gx - refTarget.gx, desired.gz - refTarget.gz);
+  const leashDist = Math.hypot(desired.gx - currentPos.gx, desired.gz - currentPos.gz);
+  const currentTargetError = Math.hypot(desired.gx - currentTarget.gx, desired.gz - currentTarget.gz);
+
+  let nextPending = pendingTarget;
+  let nextDelay = delayS;
+
+  if (shiftFromRef >= SUBAGENT_RETARGET_THRESHOLD) {
+    nextPending = desired;
+    if (pendingTarget === null) {
+      nextDelay = SUBAGENT_REACTION_BASE_S + (slot % MAX_VISIBLE_SUBAGENTS) * SUBAGENT_REACTION_SLOT_S;
+    }
+  } else if (nextPending === null && leashDist >= SUBAGENT_LEASH_TILES && currentTargetError > 0.12) {
+    nextPending = desired;
+    nextDelay = SUBAGENT_REACTION_BASE_S + (slot % MAX_VISIBLE_SUBAGENTS) * SUBAGENT_REACTION_SLOT_S;
+  }
+
+  if (nextPending !== null) {
+    nextDelay = Math.max(0, nextDelay - Math.max(0, dt));
+    if (nextDelay <= 0) {
+      const changed = Math.hypot(nextPending.gx - currentTarget.gx, nextPending.gz - currentTarget.gz) > 1e-4;
+      return { target: nextPending, pendingTarget: null, delayS: 0, changed };
+    }
+    return { target: currentTarget, pendingTarget: nextPending, delayS: nextDelay, changed: false };
+  }
+
+  return { target: currentTarget, pendingTarget: null, delayS: 0, changed: false };
 }
 
 /** Decide whether `CharacterLayer.sync()` should target `home.point`, hand off a parked fallback to BFS return, hold a safe fallback cell, or relocate to a safe cell. */
@@ -259,7 +345,6 @@ export class CharacterLayer {
   private anyMoved = false;
   /** Sticky dirty flag set by direct teleports / rollbacks between frames so `movedLastFrame` never drops them. */
   private pendingMoved = false;
-  private orbitClock = 0;
   private readonly scratch = new Vector3();
   private readonly idlePlanner = new IdleLifePlanner();
   private sceneIndex: SceneIndex | null = null;
@@ -814,7 +899,6 @@ export class CharacterLayer {
     this.anyMoved = this.pendingMoved;
     this.pendingMoved = false;
     this.clock += dt;
-    if (!ctx.reduceMotion) this.orbitClock += dt;
     for (const [seatId, pending] of this.pending) {
       if (pending.expiresAtS !== null && this.clock > pending.expiresAtS) {
         this.restoreSeatHome(seatId, pending.mode === "walk");
@@ -822,7 +906,7 @@ export class CharacterLayer {
     }
     this.tickIdleLife(dt, ctx.reduceMotion, ctx.idleWanderingEnabled ?? true);
     for (const entity of this.entities.values()) {
-      if (entity.kind === "subagent") this.updateMiniTarget(entity, ctx.reduceMotion);
+      if (entity.kind === "subagent") this.updateMiniTarget(entity, dt, ctx.reduceMotion);
       this.updateEntity(entity, ctx);
     }
     this.matricesDirty = true;
@@ -903,6 +987,8 @@ export class CharacterLayer {
       idleFaceDir: null,
       idleVisitAssetId: null,
       waypoints: [],
+      subagentDelayS: 0,
+      pendingSubagentTarget: null,
       lightSample: createNeutralLightSample(),
     };
     this.entities.set(key, entity);
@@ -966,18 +1052,45 @@ export class CharacterLayer {
     return { x0: x0 + inset, y0, x1: x1 - inset, y1 };
   }
 
-  private updateMiniTarget(entity: CharacterEntity, reduceMotion: boolean): void {
+  private updateMiniTarget(entity: CharacterEntity, dt: number, reduceMotion: boolean): void {
     const parent = this.entities.get(entity.seatId);
     if (!parent) return;
-    const parentSeated = parent.placement !== null && !parent.dragging;
-    if (parentSeated || reduceMotion) {
-      entity.target = crewSlotPoint(parent.placement?.crewOrigin ?? parent.target, entity.slot);
-    } else {
-      const angle = this.orbitClock * ORBIT_SPEED + (entity.slot * Math.PI * 2) / MAX_VISIBLE_SUBAGENTS;
-      entity.target = {
-        gx: parent.pos.gx + Math.cos(angle) * ORBIT_RADIUS,
-        gz: parent.pos.gz + Math.sin(angle) * ORBIT_RADIUS,
-      };
+    const parentGoal =
+      parent.placement !== null && !parent.dragging
+        ? parent.placement.crewOrigin
+        : parent.waypoints.length > 0
+          ? parent.waypoints[parent.waypoints.length - 1]!
+          : parent.target;
+    const plan = planSubagentTarget({
+      parentGoal,
+      parentDragging: parent.dragging,
+      slot: entity.slot,
+      currentPos: entity.pos,
+      currentTarget: entity.target,
+      pendingTarget: entity.pendingSubagentTarget,
+      delayS: entity.subagentDelayS,
+      dt,
+      reduceMotion,
+    });
+    entity.pendingSubagentTarget = plan.pendingTarget;
+    entity.subagentDelayS = plan.delayS;
+    if (!plan.changed) return;
+
+    entity.waypoints = [];
+    entity.target = plan.target;
+    if (reduceMotion) return;
+
+    const travelDist = Math.hypot(plan.target.gx - entity.pos.gx, plan.target.gz - entity.pos.gz);
+    if (travelDist > 1.2 && this.idleWorld.walkable.size > 0) {
+      const startTile = tileOfPoint(entity.pos);
+      const goalTile = tileOfPoint(plan.target);
+      const path = findIdleGridPath(startTile, goalTile, this.idleWorld.walkable, this.idleWorld.blocked);
+      if (path && path.length > 1) {
+        const routed: GridPoint[] = path.slice(1).map((tile) => ({ gx: tile.gx + 0.5, gz: tile.gz + 0.5 }));
+        routed[routed.length - 1] = plan.target;
+        entity.waypoints = routed;
+        entity.target = routed[0]!;
+      }
     }
   }
 

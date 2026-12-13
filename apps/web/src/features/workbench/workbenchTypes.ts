@@ -33,6 +33,7 @@ export const WORKBENCH_TAB_KINDS = [
   "project_talk",
   "whiteboard",
   "artifact",
+  "attachment",
   "file",
   "changes",
   "project_changes",
@@ -53,6 +54,9 @@ export interface WorkbenchTab {
   childId?: string;
   projectId?: ProjectId;
   artifactId?: string;
+  attachmentId?: string;
+  attachmentMime?: string;
+  attachmentSizeBytes?: number;
   relPath?: string;
   focusLine?: number;
   focusEndLine?: number;

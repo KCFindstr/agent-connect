@@ -287,7 +287,13 @@ export interface GuildPodActions {
   createWhiteboardTask: (projectId: ProjectId, title: string, descriptionMd?: string, claimedBySeatId?: SeatId | null) => Promise<boolean>;
   updateWhiteboardTask: (
     task: WhiteboardTask,
-    patch: { title?: string; descriptionMd?: string; status?: WhiteboardTaskStatus; claimedBySeatId?: SeatId | null },
+    patch: {
+      title?: string;
+      descriptionMd?: string;
+      status?: WhiteboardTaskStatus;
+      claimedBySeatId?: SeatId | null;
+      expectedVersion?: number;
+    },
   ) => Promise<boolean>;
   deleteWhiteboardTask: (task: WhiteboardTask) => Promise<boolean>;
   sendWhiteboardTasksToOwners: (projectId: ProjectId, taskIds: readonly string[]) => Promise<SendWhiteboardTasksResult | null>;

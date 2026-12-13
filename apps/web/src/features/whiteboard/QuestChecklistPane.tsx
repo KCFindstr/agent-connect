@@ -17,10 +17,16 @@ import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { NewQuestForm } from "./NewQuestForm";
 import { QuestTaskCard } from "./QuestTaskCard";
+import {
+  DEFAULT_CHECKLIST_UI,
+  type QuestAssigneeFilter,
+  type QuestStatusFilter,
+  useWhiteboardDraftStore,
+} from "./whiteboardDrafts";
 import { ALL_TASK_STATUSES, TASK_STATUSES, TASK_STATUS_VISUALS } from "./whiteboardMeta";
 
-type StatusFilter = "all" | WhiteboardTaskStatus;
-type AssigneeFilter = "all" | "unassigned" | string;
+type StatusFilter = QuestStatusFilter;
+type AssigneeFilter = QuestAssigneeFilter;
 
 export interface QuestChecklistPaneProps {
   pod: ProjectPod;
@@ -33,37 +39,33 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
   const updateWhiteboardTask = useGuildStore((state) => state.updateWhiteboardTask);
   const sendWhiteboardTasksToOwners = useGuildStore((state) => state.sendWhiteboardTasksToOwners);
   const canEdit = useGuildStore((state) => state.capabilities.whiteboardTaskTransition);
-  const [filter, setFilter] = useState<StatusFilter>("all");
-  const [assigneeFilter, setAssigneeFilter] = useState<AssigneeFilter>("all");
-  const [query, setQuery] = useState("");
-  const [composing, setComposing] = useState(false);
+  const checklist = useWhiteboardDraftStore((state) => state.checklistByPod[pod.id] ?? DEFAULT_CHECKLIST_UI);
+  const patchChecklist = useWhiteboardDraftStore((state) => state.patchChecklist);
+  const setStoredSelectedIds = useWhiteboardDraftStore((state) => state.setSelectedIds);
+  const { filter, assigneeFilter, query, composing } = checklist;
+  const setFilter = useCallback((next: StatusFilter) => patchChecklist(pod.id, { filter: next }), [patchChecklist, pod.id]);
+  const setAssigneeFilter = useCallback(
+    (next: AssigneeFilter) => patchChecklist(pod.id, { assigneeFilter: next }),
+    [patchChecklist, pod.id],
+  );
+  const setQuery = useCallback((next: string) => patchChecklist(pod.id, { query: next }), [patchChecklist, pod.id]);
+  const setComposing = useCallback((next: boolean) => patchChecklist(pod.id, { composing: next }), [patchChecklist, pod.id]);
+  const selectedIds = useMemo(() => new Set(checklist.selectedIds), [checklist.selectedIds]);
   const [archivingDone, setArchivingDone] = useState(false);
   const [sendingToOwners, setSendingToOwners] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [bulkUpdating, setBulkUpdating] = useState(false);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const nativeTeam = pod.collaborationMode === "native_team";
   const podSeats = useMemo(() => seatsInPod(snapshot, pod.id), [snapshot, pod.id]);
   const seatsById = useMemo(() => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat])), [snapshot?.seats]);
   const tasks = board?.tasks ?? [];
 
-  // Reset selection when switching projects and prune deleted or archived tasks.
+  // Prune deleted or archived tasks from persisted selection once board tasks are loaded.
   useEffect(() => {
-    setSelectedIds(new Set());
-  }, [pod.id]);
-
-  useEffect(() => {
+    if (!board) return;
     const validIds = new Set(tasks.filter((task) => task.status !== "archived").map((task) => task.taskId));
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (validIds.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [tasks]);
+    setStoredSelectedIds(pod.id, (prev) => prev.filter((id) => validIds.has(id)));
+  }, [board, pod.id, setStoredSelectedIds, tasks]);
 
   const filteredTasks = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -107,26 +109,47 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
     }
   }, [someVisibleSelected]);
 
-  const toggleSelectTask = useCallback((taskId: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(taskId)) next.delete(taskId);
-      else next.add(taskId);
-      return next;
-    });
-  }, []);
+  const toggleSelectTask = useCallback(
+    (taskId: string) => {
+      setStoredSelectedIds(pod.id, (prev) =>
+        prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId],
+      );
+    },
+    [pod.id, setStoredSelectedIds],
+  );
 
   const toggleSelectAllVisible = useCallback(() => {
-    setSelectedIds((prev) => {
+    setStoredSelectedIds(pod.id, (prev) => {
       const next = new Set(prev);
       if (allVisibleSelected) {
         for (const task of visibleSelectableTasks) next.delete(task.taskId);
       } else {
         for (const task of visibleSelectableTasks) next.add(task.taskId);
       }
-      return next;
+      return [...next];
     });
-  }, [allVisibleSelected, visibleSelectableTasks]);
+  }, [allVisibleSelected, pod.id, setStoredSelectedIds, visibleSelectableTasks]);
+
+  const handleBulkUpdate = useCallback(
+    async (patch: { status?: WhiteboardTaskStatus; claimedBySeatId?: string | null }): Promise<void> => {
+      if (bulkUpdating || selectedInView.length === 0) return;
+      const targets = selectedInView.filter((task) => {
+        if (patch.status !== undefined && task.status !== patch.status) return true;
+        if (patch.claimedBySeatId !== undefined && task.claimedBySeatId !== patch.claimedBySeatId) return true;
+        return false;
+      });
+      if (targets.length === 0) return;
+      setBulkUpdating(true);
+      try {
+        for (const target of targets) {
+          await updateWhiteboardTask(target, patch);
+        }
+      } finally {
+        setBulkUpdating(false);
+      }
+    },
+    [bulkUpdating, selectedInView, updateWhiteboardTask],
+  );
 
   const handleSendToOwners = async (): Promise<void> => {
     const ids = selectedInView.map((task) => task.taskId);
@@ -137,36 +160,35 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
     if (!result) return;
 
     if (result.sentTaskCount > 0) {
-      pushToast({
-        tone: result.undeliveredSeatIds.length > 0 || result.skippedUnassigned > 0 ? "info" : "success",
-        title: t(
-          result.skippedUnassigned > 0 ? "whiteboard.quests.sentSummarySkipped" : "whiteboard.quests.sentSummary",
-          {
-            tasks: result.sentTaskCount,
-            owners: result.sentSeatIds.length,
-            skipped: result.skippedUnassigned,
-          },
-        ),
-        ...(result.undeliveredSeatIds.length > 0
-          ? {
-              message: t("whiteboard.quests.sentUndelivered", {
-                agents: new Intl.ListFormat(locale).format(
-                  result.undeliveredSeatIds.map((id) => seatsById.get(id)?.displayName ?? id),
-                ),
-              }),
-            }
-          : {}),
-      });
+      if (result.undeliveredSeatIds.length > 0 || result.skippedUnassigned > 0) {
+        pushToast({
+          tone: "warning",
+          title: t(
+            result.skippedUnassigned > 0 ? "whiteboard.quests.sentSummarySkipped" : "whiteboard.quests.sentSummary",
+            {
+              tasks: result.sentTaskCount,
+              owners: result.sentSeatIds.length,
+              skipped: result.skippedUnassigned,
+            },
+          ),
+          ...(result.undeliveredSeatIds.length > 0
+            ? {
+                message: t("whiteboard.quests.sentUndelivered", {
+                  agents: new Intl.ListFormat(locale).format(
+                    result.undeliveredSeatIds.map((id) => seatsById.get(id)?.displayName ?? id),
+                  ),
+                }),
+              }
+            : {}),
+        });
+      }
       const undeliveredSet = new Set(result.undeliveredSeatIds);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const task of selectedInView) {
-          if (!task.claimedBySeatId || !undeliveredSet.has(task.claimedBySeatId)) {
-            next.delete(task.taskId);
-          }
-        }
-        return next;
-      });
+      const sentIds = new Set(
+        selectedInView
+          .filter((task) => !task.claimedBySeatId || !undeliveredSet.has(task.claimedBySeatId))
+          .map((task) => task.taskId),
+      );
+      setStoredSelectedIds(pod.id, (prev) => prev.filter((id) => !sentIds.has(id)));
     } else if (result.undeliveredSeatIds.length > 0) {
       pushToast({
         tone: "warning",
@@ -317,7 +339,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
           {selectedInView.length > 0 ? (
             <button
               type="button"
-              onClick={() => setSelectedIds(new Set())}
+              onClick={() => setStoredSelectedIds(pod.id, () => [])}
               className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold text-ink-muted transition-colors hover:bg-vellum hover:text-ink"
             >
               {t("whiteboard.quests.clearSelection")}
@@ -364,17 +386,23 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
                     <p className="ps-5 text-[12px] text-ink-muted">{t("whiteboard.quests.laneEmpty")}</p>
                   ) : (
                     <ul className="flex flex-col gap-2">
-                      {lane.map((task) => (
-                        <QuestTaskCard
-                          key={task.taskId}
-                          task={task}
-                          pod={pod}
-                          podSeats={podSeats}
-                          readOnly={nativeTeam}
-                          selected={selectedIds.has(task.taskId)}
-                          onToggleSelect={toggleSelectTask}
-                        />
-                      ))}
+                      {lane.map((task) => {
+                        const isSelected = selectedIds.has(task.taskId);
+                        return (
+                          <QuestTaskCard
+                            key={task.taskId}
+                            task={task}
+                            pod={pod}
+                            podSeats={podSeats}
+                            readOnly={nativeTeam}
+                            selected={isSelected}
+                            onToggleSelect={toggleSelectTask}
+                            bulkCount={isSelected ? selectedInView.length : 0}
+                            bulkBusy={bulkUpdating}
+                            onBulkUpdate={isSelected && selectedInView.length > 1 ? handleBulkUpdate : undefined}
+                          />
+                        );
+                      })}
                     </ul>
                   )}
                 </section>

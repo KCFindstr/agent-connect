@@ -190,7 +190,8 @@ export const isPromptAttachment: Guard<PromptAttachment> = (v): v is PromptAttac
 
 const isQueuedPrompt: Guard<QueuedPrompt> = (v): v is QueuedPrompt =>
   isRecord(v) && isNeStr(v.operationId) && isNeStr(v.seatId) && isStr(v.text) &&
-  isPos(v.position) && isPos(v.revision) && Array.isArray(v.mentions) && Array.isArray(v.attachments);
+  isPos(v.position) && isPos(v.revision) && Array.isArray(v.mentions) && Array.isArray(v.attachments) &&
+  (v.isCommand === undefined || isBool(v.isCommand));
 
 export const isQueuedPromptList = arrayOf(isQueuedPrompt);
 export const isUpdateQueuedPromptResult: Guard<UpdateQueuedPromptResult> = (v): v is UpdateQueuedPromptResult =>

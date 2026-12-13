@@ -32,6 +32,7 @@ const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {
   attachment_unreadable: true,
   attachment_store_full: true,
   files_not_steerable: true,
+  command_not_steerable: true,
   INVALID_STATE_TRANSITION: true,
   INVALID_INPUT: true,
   IDEMPOTENCY_CONFLICT: true,
@@ -95,7 +96,7 @@ export function unsupported(transport: string, operation: string): Promise<never
 }
 
 /** Codes whose own sentence beats the daemon's detail in every language. */
-const EXPLAINED_CODES: ReadonlySet<RejectionCode> = new Set(["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "model_not_available", "UNSUPPORTED_MODEL"]);
+const EXPLAINED_CODES: ReadonlySet<RejectionCode> = new Set(["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "model_not_available", "UNSUPPORTED_MODEL", "files_not_steerable", "command_not_steerable"]);
 
 /**
  * A message the app wrote is shown as is. The daemon's is English: shown as is in English, and as the

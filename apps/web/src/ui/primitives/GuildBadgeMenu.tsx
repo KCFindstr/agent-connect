@@ -49,6 +49,8 @@ export interface GuildBadgeMenuProps<T extends string = string> {
   /** Declarative option list rendered as a selectable menu inside the popover. */
   items?: readonly GuildBadgeMenuItem<T>[];
   value?: T;
+  /** When true, clicking the already-selected value still invokes `onSelect` (used for bulk multi-select updates). */
+  allowReselect?: boolean;
   onSelect?: (value: T) => void;
   /** Custom popover content (used when `items` is omitted, e.g. multi-section menus like `ModelMenu`). */
   children?: ReactNode | ((close: () => void) => ReactNode);
@@ -71,6 +73,7 @@ export function GuildBadgeMenu<T extends string = string>({
   popoverClassName,
   items,
   value,
+  allowReselect = false,
   onSelect,
   children,
 }: GuildBadgeMenuProps<T>): ReactElement {
@@ -133,7 +136,7 @@ export function GuildBadgeMenu<T extends string = string>({
               selected: item.value === value,
               disabled: item.disabled,
               onSelect: () => {
-                if (item.value !== value) onSelect?.(item.value);
+                if (allowReselect || item.value !== value) onSelect?.(item.value);
               },
             }))}
           />

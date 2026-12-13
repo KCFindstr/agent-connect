@@ -6,7 +6,13 @@ import type { DaemonClient } from "../../services";
 import { DaemonClientError } from "../../services";
 import { useLocaleStore } from "../../i18n";
 import { useToastStore } from "../../ui";
-import { flushPendingLocale, selectLocale } from "../localeActions";
+import {
+  confirmRemoteLocaleSync,
+  dismissRemoteLocaleSync,
+  flushPendingLocale,
+  selectLocale,
+  useRemoteLocalePromptStore,
+} from "../localeActions";
 import { useGuildStore } from "../guildStore";
 import { installClient } from "./support";
 
@@ -218,7 +224,23 @@ export async function runSettingsSyncTests(): Promise<{ passed: number }> {
       selectLocale("zh-CN");
       await Promise.resolve();
       assert(useLocaleStore.getState().locale === "zh-CN", "remote device updates its own UI locale");
-      assert(savedLocales.length === 0, "remote PC language switch must not write GuildSettings.locale");
+      assert(savedLocales.length === 0, "remote PC language switch must not silently write GuildSettings.locale");
+      assert(
+        useRemoteLocalePromptStore.getState().pending?.next === "zh-CN",
+        "remote PC language switch with settingsEdit prompts before changing host locale",
+      );
+      dismissRemoteLocaleSync();
+      assert(useRemoteLocalePromptStore.getState().pending === null, "dismissing keeps host locale untouched");
+      assert(savedLocales.length === 0, "dismissing remote sync prompt must not write GuildSettings.locale");
+
+      // Confirming the prompt explicitly updates the host daemon's GuildSettings.locale.
+      selectLocale("zh-CN");
+      confirmRemoteLocaleSync();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert(savedLocales.length === 1 && savedLocales[0] === "zh-CN", "confirming remote sync prompt updates host GuildSettings.locale");
+      savedLocales = [];
+      serverSettings = { ...serverSettings, locale: "en" };
+      useGuildStore.setState({ settings: { ...serverSettings }, confirmedSettings: { ...serverSettings } });
 
       // Pre-hydration locale switch on unlock gate followed by companion hydration must also stay local.
       useGuildStore.setState({ settings: null, confirmedSettings: null });
@@ -249,6 +271,7 @@ export async function runSettingsSyncTests(): Promise<{ passed: number }> {
       passed += 1;
     }
   } finally {
+    dismissRemoteLocaleSync();
     useLocaleStore.setState({ locale: previousLocale, userChosen: previousUserChosen });
     useToastStore.setState({ toasts: previousToasts });
     installClient(createDemoSandboxClient(), () => undefined);

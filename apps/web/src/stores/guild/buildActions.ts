@@ -739,11 +739,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
     orphanDesk: async (objectId) => {
       const object = findObject(objectId);
       if (!object) return;
-      if (!(await applyShown({ kind: "remove_object", objectId }))) return;
-      const pod = get().orphanedProjects.find((candidate) => candidate.id === object.projectId);
-      if (pod) {
-        pushToast({ tone: "info", title: translateCurrent("build.storage.title"), message: translateCurrent("build.storage.moved", { name: pod.name }) });
-      }
+      await applyShown({ kind: "remove_object", objectId });
     },
 
     restoreProjectFromStorage: async (projectId, deskObjectId) => {

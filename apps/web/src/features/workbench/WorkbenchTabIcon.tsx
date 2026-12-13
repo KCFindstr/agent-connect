@@ -9,6 +9,7 @@ import {
   GitCompareArrows,
   MessageSquare,
   MessagesSquare,
+  Paperclip,
   User,
   Users,
 } from "lucide-react";
@@ -33,6 +34,7 @@ export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>>
   project_talk: MessagesSquare,
   whiteboard: ClipboardList,
   artifact: FileCode2,
+  attachment: Paperclip,
   file: FileText,
   activity: Activity,
   roster: Users,
@@ -90,6 +92,9 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       break;
     case "artifact":
       label = tab.artifactId === undefined ? `${t("workbench.rail.artifacts")} · ${podName}` : tab.title;
+      break;
+    case "attachment":
+      label = tab.title;
       break;
     case "file":
       label = tab.relPath === undefined ? tab.title : baseName(tab.relPath);

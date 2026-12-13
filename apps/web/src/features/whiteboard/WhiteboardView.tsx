@@ -6,7 +6,7 @@
 import type { ProjectId, ProjectPod } from "@acr/shared-types";
 import { Hammer, MessagesSquare, Pin, ScrollText, TriangleAlert, Users } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
@@ -16,8 +16,9 @@ import { CollaborationModeChip, GuildBadge, GuildButton, GuildPanel, GuildTabs, 
 import { CommsFeedPane } from "./CommsFeedPane";
 import { PinnedArtifactsPane } from "./PinnedArtifactsPane";
 import { QuestChecklistPane } from "./QuestChecklistPane";
+import { type WhiteboardPaneTab, useWhiteboardDraftStore } from "./whiteboardDrafts";
 
-type Pane = "comms" | "quests" | "artifacts";
+type Pane = WhiteboardPaneTab;
 
 const PANE_ICON: Readonly<Record<Pane, ReactNode>> = {
   comms: <MessagesSquare size={14} />,
@@ -72,7 +73,11 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
   const boards = useGuildStore((state) => state.whiteboardsByProject);
   const refreshWhiteboard = useGuildStore((state) => state.refreshWhiteboard);
   const canBuild = useGuildStore((state) => state.capabilities.buildEdit);
-  const [pane, setPane] = useState<Pane>("comms");
+  const pane = useWhiteboardDraftStore((state) => (podId ? (state.paneByPod[podId] ?? "comms") : "comms"));
+  const setStoredPane = useWhiteboardDraftStore((state) => state.setPane);
+  const setPane = (next: Pane): void => {
+    if (podId) setStoredPane(podId, next);
+  };
   const pods = useMemo(() => (snapshot?.projects ?? []).filter((candidate) => candidate.orphanedAt === null), [snapshot]);
   const pod = pods.find((candidate) => candidate.id === podId) ?? null;
   const board = podId ? boards[podId] : undefined;

@@ -535,6 +535,13 @@ mod tests {
             let out = render_change(persona, AutonomyMode::Living, "en");
             assert!(out.contains("turned off the persona"));
         }
+        let zh_change = render_change(Some(&persona(PersonaStrength::Normal)), AutonomyMode::Living, "zh-CN");
+        assert!(zh_change.contains("米卡"));
+        assert!(zh_change.contains("咱"));
+        assert!(zh_change.contains("会长"));
+        let en_change = render_change(Some(&persona(PersonaStrength::Normal)), AutonomyMode::Living, "en");
+        assert!(en_change.contains("Refer to yourself as Mika"));
+        assert!(en_change.contains("address the user as chief"));
     }
 
     #[test]

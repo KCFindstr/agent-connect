@@ -1360,6 +1360,12 @@
     background: #0b1326;
     color: var(--color-ink);
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-select option:disabled {
+    background: #0b1326;
+    color: var(--color-ink-muted);
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
   :root[data-guild-theme="cyberpunk"] .pcr-select-chevron {
     border: 0;
     border-radius: 0;
@@ -1380,6 +1386,15 @@
   :root[data-guild-theme="cyberpunk"] .pcr-tooltip-arrow {
     border-color: rgb(0 240 255 / 0.6);
     background: #0b1428;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-quota-row-value[data-tone="cool"] {
+    color: var(--color-mint-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-quota-row-value[data-tone="warm"] {
+    color: var(--color-amber-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-quota-row-value[data-tone="alert"] {
+    color: var(--color-rose-hi);
   }
 
   :root[data-guild-theme="cyberpunk"] .pcr-gauge-track {
@@ -1556,11 +1571,18 @@
     border-radius: 0;
     color: var(--color-ink-soft);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:hover,
-  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible {
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:hover:not(:disabled),
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible:not(:disabled) {
     background: linear-gradient(90deg, rgb(0 240 255 / 0.18), rgb(0 240 255 / 0.04));
     color: #ffffff;
     box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:disabled {
+    color: var(--color-ink-muted);
+    background: transparent;
+    box-shadow: none;
+    opacity: 0.42;
+    cursor: not-allowed;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible,
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible:hover {
@@ -1590,8 +1612,8 @@
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:focus-visible {
     color: var(--color-rose-hi);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:hover,
-  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:focus-visible {
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:hover:not(:disabled),
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:focus-visible:not(:disabled) {
     background: linear-gradient(90deg, rgb(255 60 140 / 0.2), rgb(255 60 140 / 0.04));
     box-shadow: inset 2px 0 0 var(--color-rose-hi);
   }
@@ -1976,9 +1998,15 @@
       border-radius: 0;
       color: var(--color-ink);
     }
-    :root[data-guild-theme="cyberpunk"] .pcr-select option:hover,
-    :root[data-guild-theme="cyberpunk"] .pcr-select option:focus-visible {
+    :root[data-guild-theme="cyberpunk"] .pcr-select option:hover:not(:disabled),
+    :root[data-guild-theme="cyberpunk"] .pcr-select option:focus-visible:not(:disabled) {
       background: rgb(0 240 255 / 0.14);
+    }
+    :root[data-guild-theme="cyberpunk"] .pcr-select option:disabled {
+      color: var(--color-ink-muted);
+      background: transparent;
+      opacity: 0.4;
+      cursor: not-allowed;
     }
     :root[data-guild-theme="cyberpunk"] .pcr-select option:checked {
       background: rgb(0 240 255 / 0.22);

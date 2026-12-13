@@ -339,7 +339,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       const clientRequestId = retryIds.get(retryKey) ?? newClientRequestId();
       retryIds.set(retryKey, clientRequestId);
       try {
-        const { interrupted } = await getClient().interruptTurn({
+        await getClient().interruptTurn({
           seatId,
           threadScope: child ? { kind: "child", childId: child.childId, nativeThreadId: child.nativeThreadId } : { kind: "lead" },
           expectedTurnId,
@@ -352,7 +352,6 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
             ? state
             : { pendingSubmitByThread: Object.fromEntries(entries) };
         });
-        if (!interrupted) pushToast({ tone: "info", title: translateCurrent("inspector.interrupt.nothing") });
         void refreshAuthoritative();
       } catch (error) {
         const typed = toDaemonClientError(error);

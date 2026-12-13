@@ -101,6 +101,7 @@ export interface QueuedPrompt {
   revision: number;
   createdAt: IsoTimestamp;
   held: PromptHold | null;
+  isCommand?: boolean;
 }
 
 export interface UpdateQueuedPrompt {

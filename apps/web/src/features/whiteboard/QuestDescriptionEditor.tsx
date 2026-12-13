@@ -20,6 +20,15 @@ import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
 import type { ProjectFile } from "../inspector/composer/projectFileSearch";
 import { useAutosizeTextarea } from "../inspector/composer/useAutosizeTextarea";
 import { useProjectFiles } from "../inspector/composer/useProjectFiles";
+import type { PendingQuestUpload } from "./QuestAttachmentsStrip";
+import { QuestAttachmentsStrip } from "./QuestAttachmentsStrip";
+import type { QuestAttachmentRef } from "./questAttachments";
+import {
+  composeQuestDescription,
+  escapeQuestAttachmentLabel,
+  inferAttachmentKind,
+  splitQuestAttachments,
+} from "./questAttachments";
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const NO_ARTIFACTS: readonly WhiteboardArtifact[] = Object.freeze([]);
@@ -98,27 +107,51 @@ export function QuestDescriptionEditor({
   const pinUploadedArtifact = useGuildStore((state) => state.pinUploadedArtifact);
   const canAttach = useGuildStore((state) => state.capabilities.desktopAuthority);
 
-  const [caret, setCaret] = useState(value.length);
+  const [caret, setCaret] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [explicitArtifactOpen, setExplicitArtifactOpen] = useState(false);
   const [focused, setFocused] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [pendingUploads, setPendingUploads] = useState<PendingQuestUpload[]>([]);
   const [dragOver, setDragOver] = useState(false);
 
-  const valueRef = useRef(value);
-  valueRef.current = value;
+  const [editorState, setEditorState] = useState(() => {
+    const parsed = splitQuestAttachments(value);
+    return {
+      syncedValue: value,
+      bodyText: parsed.bodyText,
+      attachments: parsed.attachments,
+    };
+  });
+  if (editorState.syncedValue !== value) {
+    const parsed = splitQuestAttachments(value);
+    setEditorState({
+      syncedValue: value,
+      bodyText: parsed.bodyText,
+      attachments: parsed.attachments,
+    });
+  }
+  const { bodyText, attachments } = editorState;
+  const bodyRef = useRef(bodyText);
+  bodyRef.current = bodyText;
+  const attachmentsRef = useRef<readonly QuestAttachmentRef[]>(attachments);
+  attachmentsRef.current = attachments;
   const caretRef = useRef(caret);
   caretRef.current = caret;
   const mountedRef = useRef(true);
+  const pendingUrlsRef = useRef<Set<string>>(new Set());
   const onUploadingChangeRef = useRef(onUploadingChange);
   onUploadingChangeRef.current = onUploadingChange;
 
   useEffect(() => {
     mountedRef.current = true;
+    const urls = pendingUrlsRef.current;
     return () => {
       mountedRef.current = false;
       onUploadingChangeRef.current?.(false);
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.clear();
     };
   }, []);
 
@@ -128,14 +161,14 @@ export function QuestDescriptionEditor({
   }, [isUploading]);
 
   useRegisterFocusScope("composer", focused);
-  useAutosizeTextarea(textareaRef, value);
+  useAutosizeTextarea(textareaRef, bodyText);
 
   const podDirectory = useMemo(
     () => directory.filter((entry) => entry.seat.projectId === projectId),
     [directory, projectId],
   );
 
-  const token = useMemo(() => detectToken(value, caret), [value, caret]);
+  const token = useMemo(() => detectToken(bodyText, caret), [bodyText, caret]);
   const mentionActive = token.kind === "mention" && !dismissed && !disabled;
   const artifactActive = token.kind === "artifact" && !dismissed && !disabled;
 
@@ -181,27 +214,47 @@ export function QuestDescriptionEditor({
     });
   }, []);
 
-  const applyEdit = useCallback(
-    (nextValue: string, nextCaret: number, keepDismissed = false): void => {
-      const bounded = nextValue.length > maxLength ? nextValue.slice(0, maxLength) : nextValue;
-      const boundedCaret = Math.min(nextCaret, bounded.length);
-      valueRef.current = bounded;
+  const emitCombined = useCallback(
+    (nextBody: string, nextAttachments: readonly QuestAttachmentRef[], nextCaret: number, keepDismissed = false): boolean => {
+      const composed = composeQuestDescription(nextBody, nextAttachments);
+      if (composed.length > maxLength) return false;
+      const boundedCaret = Math.min(nextCaret, nextBody.length);
+      const nextAttachmentList = [...nextAttachments];
+      bodyRef.current = nextBody;
+      attachmentsRef.current = nextAttachmentList;
       caretRef.current = boundedCaret;
-      onChange(bounded);
+      setEditorState({
+        syncedValue: composed,
+        bodyText: nextBody,
+        attachments: nextAttachmentList,
+      });
+      onChange(composed);
       setCaret(boundedCaret);
       setDismissed(keepDismissed);
       setActiveIndex(0);
+      return true;
     },
     [maxLength, onChange],
   );
 
+  const applyEdit = useCallback(
+    (nextBody: string, nextCaret: number, keepDismissed = false): void => {
+      const currentAttachments = attachmentsRef.current;
+      const serializedAttachmentsLen = composeQuestDescription("", currentAttachments).length;
+      const budget = Math.max(0, maxLength - (serializedAttachmentsLen > 0 ? serializedAttachmentsLen + 2 : 0));
+      const boundedBody = nextBody.length > budget ? nextBody.slice(0, budget) : nextBody;
+      emitCombined(boundedBody, currentAttachments, nextCaret, keepDismissed);
+    },
+    [emitCombined, maxLength],
+  );
+
   const insertTokenText = useCallback(
     (insert: string, range?: { start: number; end: number }): void => {
-      const current = valueRef.current;
+      const current = bodyRef.current;
       const start = range ? range.start : caretRef.current;
       const end = range ? range.end : caretRef.current;
       const next = replaceRange(current, start, end, insert);
-      if (next.value.length > maxLength) return;
+      if (composeQuestDescription(next.value, attachmentsRef.current).length > maxLength) return;
       applyEdit(next.value, next.caret);
       placeCaret(next.caret);
     },
@@ -225,25 +278,57 @@ export function QuestDescriptionEditor({
     [insertTokenText, token],
   );
 
+  const appendAttachment = useCallback(
+    (ref: QuestAttachmentRef, nextBody = bodyRef.current, nextCaret = caretRef.current): boolean => {
+      const current = attachmentsRef.current;
+      const alreadyAttached = current.some((item) => item.artifactId === ref.artifactId);
+      const nextAttachments = alreadyAttached ? current : [...current, ref];
+      return emitCombined(nextBody, nextAttachments, nextCaret, true);
+    },
+    [emitCombined],
+  );
+
+  const removeAttachment = useCallback(
+    (artifactId: string): void => {
+      const nextAttachments = attachmentsRef.current.filter((item) => item.artifactId !== artifactId);
+      emitCombined(bodyRef.current, nextAttachments, caretRef.current, true);
+    },
+    [emitCombined],
+  );
+
   const acceptArtifact = useCallback(
     (artifact: WhiteboardArtifact): void => {
       if (token.kind !== "artifact") return;
-      const link = `[${escapeMarkdownLabel(artifact.title)}](acr://artifact/${encodeURIComponent(artifact.artifactId)}) `;
-      insertTokenText(link, { start: token.start, end: token.end });
+      const stripped = replaceRange(bodyRef.current, token.start, token.end, "");
+      const ok = appendAttachment(
+        { artifactId: artifact.artifactId, label: artifact.title },
+        stripped.value,
+        stripped.caret,
+      );
+      if (!ok) {
+        reportError(
+          new DaemonClientError(
+            "INVALID_INPUT",
+            t("whiteboard.quests.editor.descriptionFull", { name: artifact.title }),
+          ),
+        );
+        return;
+      }
       setExplicitArtifactOpen(false);
+      placeCaret(stripped.caret);
     },
-    [insertTokenText, token],
+    [appendAttachment, placeCaret, t, token],
   );
 
   const insertTrigger = useCallback(
     (trigger: "@" | "#"): void => {
       if (disabled) return;
-      const current = valueRef.current;
+      const current = bodyRef.current;
       const at = Math.min(Math.max(0, caretRef.current), current.length);
       const before = current.slice(0, at);
       const insert = before === "" || /\s$/u.test(before) ? trigger : ` ${trigger}`;
       const next = replaceRange(current, at, at, insert);
-      if (next.value.length > maxLength) return;
+      if (composeQuestDescription(next.value, attachmentsRef.current).length > maxLength) return;
       if (trigger === "#") {
         setExplicitArtifactOpen(true);
         if (pinned === undefined) void refreshWhiteboard(projectId);
@@ -275,14 +360,10 @@ export function QuestDescriptionEditor({
             continue;
           }
           // Pre-check remaining space before pinning so we don't leave an unlinked orphan artifact.
-          const escapedLabel = escapeMarkdownLabel(fileName);
-          const preCurrent = valueRef.current;
-          const preAt = Math.min(Math.max(0, caretRef.current), preCurrent.length);
-          const preBefore = preCurrent.slice(0, preAt);
-          const preLeadingSpace = preBefore !== "" && !/\s$/u.test(preBefore) ? " " : "";
-          const estimatedLinkLen =
-            preLeadingSpace.length + `[${escapedLabel}](acr://artifact/) `.length + 40;
-          if (preCurrent.length + estimatedLinkLen > maxLength) {
+          const escapedLabel = escapeQuestAttachmentLabel(fileName);
+          const preSerialized = composeQuestDescription(bodyRef.current, attachmentsRef.current);
+          const estimatedLinkLen = `[${escapedLabel}](acr://artifact/)`.length + 44;
+          if (preSerialized.length + estimatedLinkLen > maxLength) {
             reportError(
               new DaemonClientError(
                 "INVALID_INPUT",
@@ -291,37 +372,46 @@ export function QuestDescriptionEditor({
             );
             continue;
           }
-          let bytesBase64: string;
+          const kind = inferAttachmentKind(file.type, fileName);
+          const previewUrl = kind === "image" ? URL.createObjectURL(file) : null;
+          if (previewUrl) pendingUrlsRef.current.add(previewUrl);
+          const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          if (mountedRef.current) {
+            setPendingUploads((prev) => [...prev, { id: pendingId, name: fileName, kind, previewUrl }]);
+          }
           try {
-            bytesBase64 = await fileToBase64(file);
-          } catch (error) {
-            reportError(error);
-            continue;
-          }
-          const artifact = await pinUploadedArtifact({
-            projectId,
-            fileName,
-            ...(file.type ? { mimeType: file.type } : {}),
-            bytesBase64,
-            title: fileName,
-          });
-          if (!artifact || !mountedRef.current) continue;
-          const current = valueRef.current;
-          const at = Math.min(Math.max(0, caretRef.current), current.length);
-          const before = current.slice(0, at);
-          const leadingSpace = before !== "" && !/\s$/u.test(before) ? " " : "";
-          const link = `${leadingSpace}[${escapedLabel}](acr://artifact/${encodeURIComponent(artifact.artifactId)}) `;
-          const next = replaceRange(current, at, at, link);
-          if (next.value.length <= maxLength) {
-            applyEdit(next.value, next.caret, true);
-            placeCaret(next.caret);
-          } else {
-            reportError(
-              new DaemonClientError(
-                "INVALID_INPUT",
-                t("whiteboard.quests.editor.descriptionFull", { name: fileName }),
-              ),
-            );
+            let bytesBase64: string;
+            try {
+              bytesBase64 = await fileToBase64(file);
+            } catch (error) {
+              reportError(error);
+              continue;
+            }
+            const artifact = await pinUploadedArtifact({
+              projectId,
+              fileName,
+              ...(file.type ? { mimeType: file.type } : {}),
+              bytesBase64,
+              title: fileName,
+            });
+            if (!artifact || !mountedRef.current) continue;
+            const added = appendAttachment({ artifactId: artifact.artifactId, label: fileName });
+            if (!added) {
+              reportError(
+                new DaemonClientError(
+                  "INVALID_INPUT",
+                  t("whiteboard.quests.editor.descriptionFull", { name: fileName }),
+                ),
+              );
+            }
+          } finally {
+            if (previewUrl) {
+              URL.revokeObjectURL(previewUrl);
+              pendingUrlsRef.current.delete(previewUrl);
+            }
+            if (mountedRef.current) {
+              setPendingUploads((prev) => prev.filter((item) => item.id !== pendingId));
+            }
           }
         }
       } finally {
@@ -330,7 +420,7 @@ export function QuestDescriptionEditor({
         }
       }
     },
-    [applyEdit, canAttach, disabled, maxLength, pinUploadedArtifact, placeCaret, projectId, t],
+    [appendAttachment, canAttach, disabled, maxLength, pinUploadedArtifact, projectId, t],
   );
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>): void => {
@@ -457,7 +547,7 @@ export function QuestDescriptionEditor({
         ref={textareaRef}
         id={id}
         rows={2}
-        value={value}
+        value={bodyText}
         maxLength={maxLength}
         disabled={disabled}
         aria-label={ariaLabel}
@@ -478,6 +568,15 @@ export function QuestDescriptionEditor({
         onBlur={() => setFocused(false)}
         {...ime.compositionHandlers}
         className="pcr-scroll max-h-[16rem] min-h-[3.75rem] w-full resize-none overflow-y-auto rounded-t-[10px] bg-transparent px-2.5 py-1.5 text-[12.5px] leading-relaxed text-ink outline-none placeholder:text-ink-muted disabled:opacity-60"
+      />
+      <QuestAttachmentsStrip
+        projectId={projectId}
+        attachments={attachments}
+        pendingUploads={pendingUploads}
+        editable
+        disabled={disabled}
+        onRemove={removeAttachment}
+        className="border-t border-gold/25 px-2 py-1.5"
       />
       <div className="flex items-center gap-1 border-t border-gold/30 px-1.5 py-1">
         <button

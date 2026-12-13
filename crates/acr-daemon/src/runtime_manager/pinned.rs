@@ -33,6 +33,7 @@ pub(super) struct PinnedSessionResources {
     pub pre_spawn_marker: String,
     pub active_worktree: Option<String>,
     pub conversation: Option<String>,
+    pub locale: String,
 }
 
 pub(super) enum PinnedCommand {

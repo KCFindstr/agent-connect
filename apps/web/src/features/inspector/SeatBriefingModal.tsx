@@ -9,6 +9,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
 import { GuildBadge, GuildButton, GuildModal, GuildTabPanel, GuildTabs, pushToast } from "../../ui";
+import { writeClipboardText } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { useClientQuery } from "../shared/useClientQuery";
 
@@ -31,7 +32,7 @@ function TextBlock({ title, value, empty }: { title: string; value: BriefingText
   const { t } = useI18n();
   const copy = async (text: string): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
       pushToast({ tone: "success", title: t("data.copied") });
     } catch {
       pushToast({ tone: "danger", title: t("data.copyFailed") });

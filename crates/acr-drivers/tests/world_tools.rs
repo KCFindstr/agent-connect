@@ -338,6 +338,24 @@ fn acp_allows_the_verified_tools_in_each_working_approval_mode() {
         ONCE,
     );
     assert!(acp(acp_state(), spoken).is_some());
+    let board_with_limit = acp_frame(
+        "MCP Tool board_read",
+        json!({ "ServerName": "acr_world", "ToolName": "board_read", "Arguments": { "limit": 20, "cursor": null } }),
+        ONCE,
+    );
+    assert_eq!(acp(acp_state(), board_with_limit).as_deref(), Some("o1"));
+    let look_with_radius = acp_frame(
+        "MCP Tool world_look?",
+        json!({ "ServerName": "acr_world", "ToolName": "world_look", "Arguments": { "radius": 12, "scope": "project" } }),
+        ONCE,
+    );
+    assert_eq!(acp(acp_state(), look_with_radius).as_deref(), Some("o1"));
+    let double_underscore = acp_frame(
+        "mcp__acr_world__world_get_my_stats",
+        json!({}),
+        ONCE,
+    );
+    assert_eq!(acp(acp_state(), double_underscore).as_deref(), Some("o1"));
     let not_offered = AcpNormalizerState {
         world_server_offered: false,
         approval_mode: ApprovalMode::AutoWorkspace,

@@ -76,6 +76,7 @@ impl SqliteStore {
                     revision: row.get("queue_revision"),
                     created_at: parse_rfc3339(&row.get::<String, _>("created_at"))?,
                     held,
+                    is_command: matches!(&intent.input, PromptInputEnvelope::RegistryCommand { .. }),
                 })
             })
             .collect()
@@ -257,6 +258,12 @@ impl SqliteStore {
         }
         let intent = decode(&raw)?;
         let separate_turn = matches!(&intent.input, PromptInputEnvelope::RegistryCommand { .. });
+        if separate_turn && live.is_some() {
+            return Err(CoreError::rejected(
+                RejectionCode::CommandNotSteerable,
+                "Slash commands cannot be steered into a running turn and will run on the next turn",
+            ));
+        }
         if !separate_turn
             && !files_steerable
             && sqlx::query_scalar::<_, bool>(

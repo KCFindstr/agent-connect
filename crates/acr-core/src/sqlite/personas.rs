@@ -187,4 +187,83 @@ impl SqliteStore {
         .map_err(storage)?;
         Ok(())
     }
+
+    pub async fn session_locale(
+        &self,
+        seat_id: &str,
+        harness_session_id: &str,
+    ) -> CoreResult<Option<String>> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'session_locales'")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let entries: Vec<SessionLocaleEntry> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(entries
+            .into_iter()
+            .find(|entry| {
+                entry.seat_id == seat_id && entry.harness_session_id == harness_session_id
+            })
+            .map(|entry| entry.locale))
+    }
+
+    pub async fn record_session_locale(
+        &self,
+        seat_id: &str,
+        harness_session_id: &str,
+        locale: &str,
+    ) -> CoreResult<()> {
+        const MAX_SESSION_LOCALE_ENTRIES: usize = 256;
+        let canonical = crate::prompt_templates::normalize_locale(locale).to_owned();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'session_locales'")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
+        let mut entries: Vec<SessionLocaleEntry> = raw
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        entries.retain(|entry| {
+            !(entry.seat_id == seat_id && entry.harness_session_id == harness_session_id)
+        });
+        entries.push(SessionLocaleEntry {
+            seat_id: seat_id.to_owned(),
+            harness_session_id: harness_session_id.to_owned(),
+            locale: canonical,
+        });
+        if entries.len() > MAX_SESSION_LOCALE_ENTRIES {
+            let drop_count = entries.len() - MAX_SESSION_LOCALE_ENTRIES;
+            entries.drain(0..drop_count);
+        }
+        let encoded = serde_json::to_string(&entries)?;
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('session_locales', ?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(encoded)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SessionLocaleEntry {
+    seat_id: String,
+    harness_session_id: String,
+    locale: String,
 }

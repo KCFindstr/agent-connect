@@ -36,7 +36,7 @@ export interface CharacterPortraitFrameProps {
   framed?: boolean;
   /** Tiny crown on lead seats (default on). */
   showCrown?: boolean;
-  /** Live utilization for a circular frame. A null ratio shows the dim track. */
+  /** Live remaining quota ratio (1 = 100% remaining, 0 = exhausted) for a circular frame. A null ratio shows the dim track. */
   utilization?: { ratio: number | null; label: string };
   className?: string;
 }
@@ -70,7 +70,8 @@ export function CharacterPortraitFrame({
     : name;
   const usage = framed && shape === "circle" ? utilization : undefined;
   const reported = usage?.ratio;
-  const ratio = reported != null && Number.isFinite(reported) ? Math.max(0, Math.min(1, reported)) : 0;
+  const hasRatio = reported != null && Number.isFinite(reported);
+  const ratio = hasRatio ? Math.max(0, Math.min(1, reported)) : 0;
 
   return (
     <Element
@@ -97,7 +98,7 @@ export function CharacterPortraitFrame({
           <span className="pcr-portrait-layer pcr-portrait-edge" />
           <span
             className="pcr-portrait-layer pcr-portrait-ring"
-            data-usage={usage ? (ratio >= 0.9 ? "alert" : ratio >= 0.7 ? "warm" : "cool") : undefined}
+            data-usage={usage ? (!hasRatio ? "cool" : ratio <= 0.1 ? "alert" : ratio <= 0.3 ? "warm" : "cool") : undefined}
           />
           <span className="pcr-portrait-layer pcr-portrait-bevel" />
         </>

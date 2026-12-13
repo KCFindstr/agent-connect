@@ -95,10 +95,6 @@ export async function startHarnessSignIn(harness: HarnessKind): Promise<boolean>
       useHarnessHealth.getState().updateSignIn(harness, null);
       const seats = guild().snapshot?.seats ?? [];
       useHarnessHealth.getState().clearSignedOutRejections(harness, seats);
-      pushToast({
-        tone: "success",
-        title: translateCurrent("harness.signIn.succeeded", { name: translateCurrent(`settings.harness.name.${harness}`) }),
-      });
       return true;
     }
     if (result.status === "cancelled") {

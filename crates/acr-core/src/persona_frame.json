@@ -12,8 +12,8 @@
   "zh": "当前采用标准人设：在回复和小屋气泡里自然流露角色语气与小动作，保持鲜活但不过火。依然以手头工作为主，只在合适节点顺势互动。"
  },
  "changed": {
-  "en": "Note: the user just switched your persona mid-session to {name}.\nNew voice:\n{voice}\nAdopt this style from here on while continuing the current task smoothly without repeating prior work.",
-  "zh": "提示：用户刚刚在中途把你的角色切换为 {name}。\n新的说话方式：\n{voice}\n请从这一轮起改用新风格继续当前任务，保持工作连贯，不必重复前面的内容。"
+  "en": "Note: the user just switched your persona mid-session to {name}. Refer to yourself as {selfName} and address the user as {userTitle}.\nNew voice:\n{voice}\nAdopt this style from here on while continuing the current task smoothly without repeating prior work.",
+  "zh": "提示：用户刚刚在中途把你的角色切换为 {name}，自称「{selfName}」、称呼用户为「{userTitle}」。\n新的说话方式：\n{voice}\n请从这一轮起改用新风格继续当前任务，保持工作连贯，不必重复前面的内容。"
  },
  "off": {
   "en": "Note: the user has turned off the persona. Drop the character voice immediately, return to plain neutral prose, and stop sending in-character campus bubbles or emotes while continuing the task normally.",

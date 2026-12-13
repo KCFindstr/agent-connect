@@ -50,6 +50,8 @@ pub const PREAPPROVED_WORLD_TOOL_NAMES: &[&str] = &[
     "world_emote",
     "world_move_to",
     "world_recent_events",
+    "world_get_my_stats",
+    "world_get_leaderboard",
     "board_read",
     "board_list_tasks",
     "board_post",

@@ -310,12 +310,6 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       }
       if (result.stopped) {
         pushToast({ tone: "warning", title: t("build.shrink.stopped") });
-      } else {
-        pushToast({
-          tone: "success",
-          title: t("build.shrink.done", { width: plan.nextWidth, height: plan.nextHeight }),
-          message: t("build.shrink.removed", { count: plan.removedCount }),
-        });
       }
     } finally {
       setBusyLayout(false);
@@ -350,12 +344,6 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
           tone: "warning",
           title: t("build.expand.stopped"),
           message: t("build.expand.committed", { tiles: committedTiles, chunks: result.committedChunks }),
-        });
-      } else {
-        pushToast({
-          tone: "success",
-          title: t("build.expand.done", { width: plan.nextWidth, height: plan.nextHeight }),
-          message: t("build.expand.added", { count: committedTiles }),
         });
       }
     } finally {
@@ -451,19 +439,24 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         return;
       }
       if (plan.edits.length === 0) {
-        pushToast({ tone: "info", title: t("build.layout.noChanges") });
+        if (plan.skippedDecorCount > 0) {
+          pushToast({
+            tone: "warning",
+            title: t("build.layout.presetApplied", { name: title }),
+            message: t("build.layout.skippedCollision", { count: plan.skippedDecorCount }),
+          });
+        }
         return;
       }
       if (result.stopped === null && result.committedChunks === result.totalChunks && result.committedChunks > 0) {
         ui().setBuildDraft(null);
-        pushToast({
-          tone: "success",
-          title: t("build.layout.presetApplied", { name: title }),
-          message:
-            plan.skippedDecorCount > 0
-              ? t("build.layout.skippedCollision", { count: plan.skippedDecorCount })
-              : t("build.layout.undoHint"),
-        });
+        if (plan.skippedDecorCount > 0) {
+          pushToast({
+            tone: "warning",
+            title: t("build.layout.presetApplied", { name: title }),
+            message: t("build.layout.skippedCollision", { count: plan.skippedDecorCount }),
+          });
+        }
       }
     } finally {
       setBusyLayout(false);
@@ -542,7 +535,13 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         return;
       }
       if (result.totalChunks === 0 && result.stopped === null) {
-        pushToast({ tone: "info", title: t("build.layout.noChanges") });
+        if (skippedDecorCount > 0) {
+          pushToast({
+            tone: "warning",
+            title: t("build.layout.imported"),
+            message: t("build.layout.skippedCollision", { count: skippedDecorCount }),
+          });
+        }
         return;
       }
       if (result.stopped) {
@@ -553,14 +552,13 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         });
       } else {
         ui().setBuildDraft(null);
-        pushToast({
-          tone: "success",
-          title: t("build.layout.imported"),
-          message:
-            skippedDecorCount > 0
-              ? t("build.layout.skippedCollision", { count: skippedDecorCount })
-              : t("build.layout.undoHint"),
-        });
+        if (skippedDecorCount > 0) {
+          pushToast({
+            tone: "warning",
+            title: t("build.layout.imported"),
+            message: t("build.layout.skippedCollision", { count: skippedDecorCount }),
+          });
+        }
       }
     } catch {
       if (mountedRef.current) {

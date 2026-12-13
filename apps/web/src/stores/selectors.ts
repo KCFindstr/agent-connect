@@ -178,13 +178,37 @@ function seatScopedOwner(accountId: string): string | null {
 }
 
 function isFiveHourBucket(bucket: string): boolean {
+  const lower = bucket.toLowerCase();
   return (
-    bucket === "5h" ||
-    bucket === "five_hour" ||
-    bucket.endsWith(":five_hour") ||
-    bucket.endsWith(":5h") ||
-    bucket.endsWith("-5h") ||
-    bucket.endsWith("-five_hour")
+    lower === "5h" ||
+    lower === "five_hour" ||
+    lower === "300m" ||
+    lower.endsWith(":five_hour") ||
+    lower.endsWith(":5h") ||
+    lower.endsWith(":300m") ||
+    lower.endsWith("-5h") ||
+    lower.endsWith("-five_hour") ||
+    lower.endsWith("-300m") ||
+    lower === "primary"
+  );
+}
+
+function isSevenDayBucket(bucket: string): boolean {
+  const lower = bucket.toLowerCase();
+  return (
+    lower === "7d" ||
+    lower === "weekly" ||
+    lower === "seven_day" ||
+    lower === "10080m" ||
+    lower === "secondary" ||
+    lower.endsWith(":weekly") ||
+    lower.endsWith(":seven_day") ||
+    lower.endsWith(":7d") ||
+    lower.endsWith(":10080m") ||
+    lower.endsWith("-weekly") ||
+    lower.endsWith("-7d") ||
+    lower.endsWith("-seven_day") ||
+    lower.endsWith("-10080m")
   );
 }
 
@@ -202,6 +226,20 @@ function agyGroupPreference(bucket: string, seat: SeatInstance): number {
   return isGeminiBucket ? 2 : 1;
 }
 
+function bucketScopePreference(bucket: string, seat: SeatInstance): number {
+  if (seat.harness === "acp") return agyGroupPreference(bucket, seat);
+  if (seat.harness === "codex") {
+    const raw = bucket.toLowerCase().replace(/^by_id:/, "");
+    const colonCut = raw.lastIndexOf(":");
+    const scope = colonCut >= 0 ? raw.slice(0, colonCut) : "";
+    const isGeneral = scope === "" || scope === "codex";
+    const wantsSpark = seat.modelSlug.toLowerCase().includes("spark");
+    if (wantsSpark) return scope.includes("spark") ? 3 : isGeneral ? 2 : 1;
+    return isGeneral ? 2 : scope.includes("spark") ? 0 : 1;
+  }
+  return 0;
+}
+
 /**
  * Ledger-1 quota match for a seat.
  *   1. Matches driver canonical provider names (including `"openai-codex"` + `"openai"` for Codex).
@@ -216,38 +254,36 @@ export type SeatQuotaMatch =
   | { kind: "ambiguous"; accountIds: string[] }
   | { kind: "unmatched" };
 
-export function quotaForSeat(
+export interface SeatQuotaWindows {
+  fiveHour: AccountQuotaRecord | null;
+  sevenDay: AccountQuotaRecord | null;
+  primary: AccountQuotaRecord | null;
+}
+
+export type SeatQuotaWindowsMatch =
+  | { kind: "matched"; windows: SeatQuotaWindows }
+  | { kind: "ambiguous"; accountIds: string[] }
+  | { kind: "unmatched" };
+
+function resolveSeatQuotaPool(
   ledgers: FourLedgersSnapshot | null,
   seat: SeatInstance,
   allSeats?: readonly SeatInstance[],
-): SeatQuotaMatch {
+):
+  | { kind: "pool"; records: AccountQuotaRecord[]; providers: readonly string[] }
+  | { kind: "ambiguous"; accountIds: string[] }
+  | { kind: "unmatched" } {
   const providers = PROVIDERS_BY_HARNESS[seat.harness];
   const records = (ledgers?.accountQuotas ?? []).filter((record) => providers.includes(record.provider));
   if (records.length === 0) return { kind: "unmatched" };
 
-  const pickWindow = (pool: readonly AccountQuotaRecord[]): SeatQuotaMatch => {
-    const sorted = [...pool].sort((a, b) => {
-      const groupDiff = agyGroupPreference(b.limitBucket, seat) - agyGroupPreference(a.limitBucket, seat);
-      if (groupDiff !== 0) return groupDiff;
-      const fiveHourDiff = Number(isFiveHourBucket(b.limitBucket)) - Number(isFiveHourBucket(a.limitBucket));
-      if (fiveHourDiff !== 0) return fiveHourDiff;
-      const aTime = Date.parse(a.observedAt);
-      const bTime = Date.parse(b.observedAt);
-      const timeDiff = (Number.isNaN(bTime) ? -Infinity : bTime) - (Number.isNaN(aTime) ? -Infinity : aTime);
-      if (timeDiff !== 0) return timeDiff;
-      return providers.indexOf(a.provider) - providers.indexOf(b.provider);
-    });
-    const record = sorted[0];
-    return record ? { kind: "matched", record } : { kind: "unmatched" };
-  };
-
   // 1. Exact seat-scoped quota records take priority.
   const ownSeatRecords = records.filter((record) => seatScopedOwner(record.accountId) === seat.seatId);
-  if (ownSeatRecords.length > 0) return pickWindow(ownSeatRecords);
+  if (ownSeatRecords.length > 0) return { kind: "pool", records: ownSeatRecords, providers };
 
   // 2. The account this computer is signed in to: one per CLI, shared by every agent that runs it.
   const local = records.filter((record) => record.accountId === "local");
-  if (local.length > 0) return pickWindow(local);
+  if (local.length > 0) return { kind: "pool", records: local, providers };
 
   // 3. Count ALL distinct account IDs across the provider before considering unscoped fallback.
   const allAccountIds = [...new Set(records.map((record) => record.accountId))].sort();
@@ -265,7 +301,53 @@ export function quotaForSeat(
     ).length;
     if (sameProviderSeatCount > 1) return { kind: "unmatched" };
   }
-  return pickWindow(records);
+  return { kind: "pool", records, providers };
+}
+
+function compareQuotaRecency(a: AccountQuotaRecord, b: AccountQuotaRecord, providers: readonly string[]): number {
+  const aTime = Date.parse(a.observedAt);
+  const bTime = Date.parse(b.observedAt);
+  const timeDiff = (Number.isNaN(bTime) ? -Infinity : bTime) - (Number.isNaN(aTime) ? -Infinity : aTime);
+  if (timeDiff !== 0) return timeDiff;
+  return providers.indexOf(a.provider) - providers.indexOf(b.provider);
+}
+
+export function seatQuotaWindows(
+  ledgers: FourLedgersSnapshot | null,
+  seat: SeatInstance,
+  allSeats?: readonly SeatInstance[],
+): SeatQuotaWindowsMatch {
+  const resolved = resolveSeatQuotaPool(ledgers, seat, allSeats);
+  if (resolved.kind !== "pool") return resolved;
+  const { records, providers } = resolved;
+  const bestGroup = Math.max(...records.map((record) => bucketScopePreference(record.limitBucket, seat)));
+  const groupPool = bestGroup > 0
+    ? records.filter((record) => bucketScopePreference(record.limitBucket, seat) === bestGroup)
+    : records;
+  const sorted = [...groupPool].sort((a, b) => compareQuotaRecency(a, b, providers));
+  const fiveHour = sorted.find((record) => isFiveHourBucket(record.limitBucket)) ?? null;
+  const sevenDay = sorted.find((record) => isSevenDayBucket(record.limitBucket)) ?? null;
+  const primary = fiveHour ?? sevenDay ?? sorted[0] ?? null;
+  if (!primary) return { kind: "unmatched" };
+  return { kind: "matched", windows: { fiveHour, sevenDay, primary } };
+}
+
+export function quotaForSeat(
+  ledgers: FourLedgersSnapshot | null,
+  seat: SeatInstance,
+  allSeats?: readonly SeatInstance[],
+): SeatQuotaMatch {
+  const resolved = resolveSeatQuotaPool(ledgers, seat, allSeats);
+  if (resolved.kind !== "pool") return resolved;
+  const sorted = [...resolved.records].sort((a, b) => {
+    const groupDiff = bucketScopePreference(b.limitBucket, seat) - bucketScopePreference(a.limitBucket, seat);
+    if (groupDiff !== 0) return groupDiff;
+    const fiveHourDiff = Number(isFiveHourBucket(b.limitBucket)) - Number(isFiveHourBucket(a.limitBucket));
+    if (fiveHourDiff !== 0) return fiveHourDiff;
+    return compareQuotaRecency(a, b, resolved.providers);
+  });
+  const record = sorted[0];
+  return record ? { kind: "matched", record } : { kind: "unmatched" };
 }
 
 /** Baseline system-prompt + tool schema cost of a cold session. */

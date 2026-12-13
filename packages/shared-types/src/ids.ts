@@ -72,6 +72,7 @@ export type RejectionCode =
   | "attachment_unreadable"
   | "attachment_store_full"
   | "files_not_steerable"
+  | "command_not_steerable"
   | "INVALID_STATE_TRANSITION"
   | "INVALID_INPUT"
   | "IDEMPOTENCY_CONFLICT"

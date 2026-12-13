@@ -7,7 +7,7 @@ import type { ProjectPod, SeatInstance, WhiteboardTask, WhiteboardTaskStatus } f
 import { Check, CheckCheck, Mail, MailOpen, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
@@ -18,7 +18,10 @@ import { AgentPicker } from "../shared/AgentPicker";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { useFormatters } from "../shared/format";
 import { MarkdownLite } from "../shared/MarkdownLite";
+import { QuestAttachmentsStrip } from "./QuestAttachmentsStrip";
+import { splitQuestAttachments } from "./questAttachments";
 import { QuestDescriptionEditor } from "./QuestDescriptionEditor";
+import { buildTaskEditSavePlan, useWhiteboardDraftStore } from "./whiteboardDrafts";
 import type { TaskAction, TaskTransition } from "./whiteboardMeta";
 import { ALL_TASK_STATUSES, TASK_STATUS_VISUALS, transitionsFor } from "./whiteboardMeta";
 
@@ -38,6 +41,12 @@ export interface QuestTaskCardProps {
   readOnly?: boolean;
   selected?: boolean;
   onToggleSelect?: (taskId: string) => void;
+  /** Count of currently selected tasks when this card participates in a multi-selection (`> 1`). */
+  bulkCount?: number;
+  /** True while a multi-select bulk update is running on the parent checklist. */
+  bulkBusy?: boolean;
+  /** Applies status or assignee changes to all selected tasks at once. */
+  onBulkUpdate?: (patch: { status?: WhiteboardTaskStatus; claimedBySeatId?: string | null }) => Promise<void>;
 }
 
 export function QuestTaskCard({
@@ -47,6 +56,9 @@ export function QuestTaskCard({
   readOnly = false,
   selected = false,
   onToggleSelect,
+  bulkCount = 0,
+  bulkBusy = false,
+  onBulkUpdate,
 }: QuestTaskCardProps): ReactElement {
   const { t } = useI18n();
   const ime = useImeGuard();
@@ -55,19 +67,26 @@ export function QuestTaskCard({
   const deleteWhiteboardTask = useGuildStore((state) => state.deleteWhiteboardTask);
   const allSeats = useGuildStore((state) => state.snapshot?.seats ?? null);
   const canEdit = useGuildStore((state) => state.capabilities.whiteboardTaskTransition) && !readOnly;
+  const editDraft = useWhiteboardDraftStore((state) => state.taskEditById[task.taskId] ?? null);
+  const startTaskEdit = useWhiteboardDraftStore((state) => state.startTaskEdit);
+  const patchTaskEdit = useWhiteboardDraftStore((state) => state.patchTaskEdit);
+  const rebaseTaskEdit = useWhiteboardDraftStore((state) => state.rebaseTaskEdit);
+  const beginTaskEditSave = useWhiteboardDraftStore((state) => state.beginTaskEditSave);
+  const finishTaskEditSave = useWhiteboardDraftStore((state) => state.finishTaskEditSave);
+  const clearTaskEdit = useWhiteboardDraftStore((state) => state.clearTaskEdit);
   const [busy, setBusy] = useState<string | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [titleDraft, setTitleDraft] = useState(task.title);
-  const [descDraft, setDescDraft] = useState(task.descriptionMd);
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  useEffect(() => {
-    if (!editing) {
-      setTitleDraft(task.title);
-      setDescDraft(task.descriptionMd);
-    }
-  }, [editing, task.title, task.descriptionMd]);
+  const editing = editDraft !== null;
+  const editSaving = Boolean(editDraft?.saving);
+  const titleDraft = editDraft?.title ?? task.title;
+  const descDraft = editDraft?.description ?? task.descriptionMd;
+  const savePlan = useMemo(() => (editDraft ? buildTaskEditSavePlan(task, editDraft) : null), [editDraft, task]);
+  const hasConflict = savePlan?.kind === "conflict";
+  const hasRemoteTextChange =
+    editDraft !== null && (task.title !== editDraft.baseTitle || task.descriptionMd !== editDraft.baseDescription);
+  const { bodyText, attachments } = useMemo(() => splitQuestAttachments(task.descriptionMd), [task.descriptionMd]);
 
   const visual = TASK_STATUS_VISUALS[task.status];
   const claimer = podSeats.find((seat) => seat.seatId === task.claimedBySeatId) ?? null;
@@ -77,7 +96,8 @@ export function QuestTaskCard({
       : null;
   const archived = task.status === "archived";
   const actions = canEdit ? transitionsFor(task.status) : [];
-  const disabled = busy !== null;
+  const disabled = busy !== null || bulkBusy || editSaving;
+  const isBulkTarget = Boolean(onBulkUpdate && bulkCount > 1);
 
   const ownerName = claimer?.displayName ?? retiredClaimer?.displayName ?? task.claimedBySeatId;
   const hasOwner = task.claimedBySeatId !== null;
@@ -105,24 +125,46 @@ export function QuestTaskCard({
   };
 
   const runTransition = async (transition: TaskTransition): Promise<void> => {
+    if (isBulkTarget && onBulkUpdate) {
+      await onBulkUpdate({ status: transition.to });
+      return;
+    }
     await patchTask(transition.action, { status: transition.to });
   };
 
   const saveEdit = async (): Promise<void> => {
+    if (!editDraft || disabled || uploading) return;
     const nextTitle = titleDraft.trim();
-    if (!nextTitle || disabled || uploading) return;
-    const nextDesc = descDraft.trim();
-    if (nextTitle === task.title && nextDesc === task.descriptionMd) {
-      setEditing(false);
+    if (!nextTitle) return;
+    const plan = buildTaskEditSavePlan(task, editDraft);
+    if (plan.kind === "noop") {
+      clearTaskEdit(task.taskId);
       return;
     }
-    const ok = await patchTask("edit", { title: nextTitle, descriptionMd: nextDesc });
-    if (ok) setEditing(false);
+    if (plan.kind === "conflict") return;
+    const submittedRevision = beginTaskEditSave(task.taskId);
+    if (submittedRevision === null) return;
+    const ok = await updateWhiteboardTask(task, {
+      ...plan.patch,
+      expectedVersion: plan.expectedVersion,
+    });
+    finishTaskEditSave(
+      task.taskId,
+      submittedRevision,
+      ok,
+      ok
+        ? {
+            title: plan.patch.title ?? task.title,
+            description: plan.patch.descriptionMd ?? task.descriptionMd,
+            version: task.version + 1,
+          }
+        : undefined,
+    );
   };
 
   const cancelEdit = (): void => {
     if (disabled || uploading) return;
-    setEditing(false);
+    clearTaskEdit(task.taskId);
   };
 
   const handleDelete = async (): Promise<void> => {
@@ -155,13 +197,13 @@ export function QuestTaskCard({
             value={titleDraft}
             maxLength={200}
             disabled={disabled}
-            onValueChange={setTitleDraft}
+            onValueChange={(nextTitle) => patchTaskEdit(task.taskId, { title: nextTitle })}
             onEnter={() => void saveEdit()}
           />
           <QuestDescriptionEditor
             projectId={task.projectId}
             value={descDraft}
-            onChange={setDescDraft}
+            onChange={(nextDesc) => patchTaskEdit(task.taskId, { description: nextDesc })}
             disabled={disabled}
             maxLength={8000}
             ariaLabel={t("whiteboard.quests.descriptionLabel")}
@@ -171,11 +213,48 @@ export function QuestTaskCard({
             onUploadingChange={setUploading}
             className="bg-parchment"
           />
+          {hasRemoteTextChange ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber/60 bg-amber/12 px-2.5 py-1.5 text-[12px]"
+            >
+              <span className="min-w-0 flex-1 font-semibold text-amber-deep">
+                {t("whiteboard.quests.editConflict", { version: task.version })}
+              </span>
+              <div className="flex flex-none items-center gap-1.5">
+                <GuildButton
+                  size="xs"
+                  variant="ghost"
+                  disabled={disabled || uploading}
+                  onClick={() => rebaseTaskEdit(task, "reload")}
+                >
+                  {t("whiteboard.quests.reloadLatest")}
+                </GuildButton>
+                {hasConflict ? (
+                  <GuildButton
+                    size="xs"
+                    variant="gold"
+                    disabled={disabled || uploading}
+                    onClick={() => rebaseTaskEdit(task, "keepDraft")}
+                  >
+                    {t("whiteboard.quests.overwriteDraft")}
+                  </GuildButton>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
           <div className="flex justify-end gap-1.5">
             <GuildButton size="xs" variant="ghost" leadingIcon={<X />} disabled={disabled || uploading} onClick={cancelEdit}>
               {t("common.cancel")}
             </GuildButton>
-            <GuildButton size="xs" variant="gold" type="submit" leadingIcon={<Check />} loading={busy === "edit"} disabled={!titleDraft.trim() || disabled || uploading}>
+            <GuildButton
+              size="xs"
+              variant="gold"
+              type="submit"
+              leadingIcon={<Check />}
+              loading={editSaving}
+              disabled={!titleDraft.trim() || disabled || uploading || hasConflict}
+            >
               {t("common.save")}
             </GuildButton>
           </div>
@@ -204,7 +283,7 @@ export function QuestTaskCard({
                   title={t("whiteboard.quests.edit")}
                   onClick={() => {
                     setConfirmDelete(false);
-                    setEditing(true);
+                    startTaskEdit(task);
                   }}
                   className={ICON_BTN_CLASS}
                 >
@@ -223,8 +302,11 @@ export function QuestTaskCard({
               </div>
             ) : null}
           </header>
-          {task.descriptionMd ? (
-            <MarkdownLite text={task.descriptionMd} className="text-[12.5px] leading-relaxed text-ink-soft" richContext={{ projectId: task.projectId }} />
+          {bodyText ? (
+            <MarkdownLite text={bodyText} className="text-[12.5px] leading-relaxed text-ink-soft" richContext={{ projectId: task.projectId }} />
+          ) : null}
+          {attachments.length > 0 ? (
+            <QuestAttachmentsStrip projectId={task.projectId} attachments={attachments} />
           ) : null}
         </>
       )}
@@ -250,15 +332,20 @@ export function QuestTaskCard({
           shape={visual.shape}
           variant="soft"
           disabled={!canEdit || disabled}
-          ariaLabel={t("whiteboard.quests.statusSelect")}
-          title={t("whiteboard.quests.statusSelect")}
-          popoverLabel={t("whiteboard.quests.statusSelect")}
+          ariaLabel={isBulkTarget ? t("whiteboard.quests.bulkStatusHint", { count: bulkCount }) : t("whiteboard.quests.statusSelect")}
+          title={isBulkTarget ? t("whiteboard.quests.bulkStatusHint", { count: bulkCount }) : t("whiteboard.quests.statusSelect")}
+          popoverLabel={isBulkTarget ? t("whiteboard.quests.bulkStatusHint", { count: bulkCount }) : t("whiteboard.quests.statusSelect")}
           popoverClassName="w-[11rem]"
           trigger={<span className="min-w-0 truncate">{t(visual.labelKey)}</span>}
           items={statusItems}
           value={task.status}
+          allowReselect={isBulkTarget}
           onSelect={(nextStatus) => {
-            if (nextStatus !== task.status) void patchTask("status", { status: nextStatus });
+            if (isBulkTarget && onBulkUpdate) {
+              void onBulkUpdate({ status: nextStatus });
+            } else if (nextStatus !== task.status) {
+              void patchTask("status", { status: nextStatus });
+            }
           }}
         />
 
@@ -268,11 +355,15 @@ export function QuestTaskCard({
           selectedSeat={claimer ?? retiredClaimer}
           fallbackSeatId={task.claimedBySeatId}
           placeholder={t("whiteboard.quests.unclaimed")}
-          ariaLabel={t("whiteboard.quests.assignTo")}
-          menuTitle={t("whiteboard.quests.assignTo")}
+          ariaLabel={isBulkTarget ? t("whiteboard.quests.bulkAssigneeHint", { count: bulkCount }) : t("whiteboard.quests.assignTo")}
+          menuTitle={isBulkTarget ? t("whiteboard.quests.bulkAssigneeHint", { count: bulkCount }) : t("whiteboard.quests.assignTo")}
           disabled={!canEdit || disabled || podSeats.length === 0}
           onSelectSeat={(seatId) => {
-            if (seatId !== task.claimedBySeatId) void patchTask("assign", { claimedBySeatId: seatId });
+            if (isBulkTarget && onBulkUpdate) {
+              void onBulkUpdate({ claimedBySeatId: seatId });
+            } else if (seatId !== task.claimedBySeatId) {
+              void patchTask("assign", { claimedBySeatId: seatId });
+            }
           }}
           extraOptions={[
             {
@@ -281,7 +372,11 @@ export function QuestTaskCard({
               iconKind: "unassigned",
               active: task.claimedBySeatId === null,
               onSelect: () => {
-                if (task.claimedBySeatId !== null) void patchTask("assign", { claimedBySeatId: null });
+                if (isBulkTarget && onBulkUpdate) {
+                  void onBulkUpdate({ claimedBySeatId: null });
+                } else if (task.claimedBySeatId !== null) {
+                  void patchTask("assign", { claimedBySeatId: null });
+                }
               },
             },
           ]}

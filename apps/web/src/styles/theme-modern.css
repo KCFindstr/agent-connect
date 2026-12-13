@@ -1241,6 +1241,12 @@
     background: var(--m3-card);
     color: var(--m3-on-surface);
   }
+  :root[data-guild-theme="modern"] .pcr-select option:disabled {
+    background: transparent;
+    color: var(--m3-on-surface-variant);
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
   :root[data-guild-theme="modern"] .pcr-select-chevron {
     border: 0;
     background: transparent;
@@ -1256,6 +1262,15 @@
     color: var(--m3-inverse-on-surface);
     font-weight: 600;
     box-shadow: var(--m3-elev-2);
+  }
+  :root[data-guild-theme="modern"] .pcr-quota-row-value[data-tone="cool"] {
+    color: var(--color-mint-hi);
+  }
+  :root[data-guild-theme="modern"] .pcr-quota-row-value[data-tone="warm"] {
+    color: var(--color-amber-hi);
+  }
+  :root[data-guild-theme="modern"] .pcr-quota-row-value[data-tone="alert"] {
+    color: var(--color-rose-hi);
   }
 
   /* Linear progress: flat track, flat fill, stop-indicator ticks */
@@ -1388,10 +1403,16 @@
     color: var(--m3-on-surface);
     font-weight: 600;
   }
-  :root[data-guild-theme="modern"] .pcr-menu-item:hover,
-  :root[data-guild-theme="modern"] .pcr-menu-item:focus-visible {
+  :root[data-guild-theme="modern"] .pcr-menu-item:hover:not(:disabled),
+  :root[data-guild-theme="modern"] .pcr-menu-item:focus-visible:not(:disabled) {
     background: var(--m3-state-hover);
     color: var(--m3-on-surface);
+  }
+  :root[data-guild-theme="modern"] .pcr-menu-item:disabled {
+    color: var(--m3-on-surface-variant);
+    background: transparent;
+    opacity: 0.42;
+    cursor: not-allowed;
   }
   :root[data-guild-theme="modern"] .pcr-menu-item:focus-visible,
   :root[data-guild-theme="modern"] .pcr-menu-item:focus-visible:hover {
@@ -1735,9 +1756,15 @@
     :root[data-guild-theme="modern"] .pcr-select option {
       border-radius: 10px;
     }
-    :root[data-guild-theme="modern"] .pcr-select option:hover,
-    :root[data-guild-theme="modern"] .pcr-select option:focus-visible {
+    :root[data-guild-theme="modern"] .pcr-select option:hover:not(:disabled),
+    :root[data-guild-theme="modern"] .pcr-select option:focus-visible:not(:disabled) {
       background: var(--m3-state-hover);
+    }
+    :root[data-guild-theme="modern"] .pcr-select option:disabled {
+      background: transparent;
+      color: var(--m3-on-surface-variant);
+      opacity: 0.42;
+      cursor: not-allowed;
     }
     :root[data-guild-theme="modern"] .pcr-select option:checked {
       background: var(--m3-secondary-container);

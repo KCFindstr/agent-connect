@@ -17,6 +17,7 @@
 //!   `InterruptSettled`, strict `acr_world`-only MCP loading, and native session close.
 
 pub(crate) mod antigravity;
+pub(crate) mod subagent_transcript;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -55,6 +56,7 @@ use crate::transport::{
     TryPushBatchErr, FRAME_QUEUED, FRAME_WRITING,
 };
 
+use self::subagent_transcript::AgySubagentTailerManager;
 use self::wire::{
     acp_config_effort, acp_prompt_usage, acp_reported_model, build_acp_permission_cancelled_reply,
     build_acp_permission_selected_reply, normalize_acp_frame, resolve_acp_permission_option,
@@ -67,7 +69,9 @@ pub const AGY_SCHEMA_HASH: &str = "acp-v1-agy-1.5";
 pub const GEMINI_ACP_SCHEMA_HASH: &str = "acp-v1-gemini-0.1";
 pub const OPENCODE_ACP_SCHEMA_HASH: &str = "acp-v1-opencode-0.1";
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const ACP_LEAD_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Idle timeout for an in-flight ACP `session/prompt` turn: resets on every inbound JSON-RPC 2.0
+/// frame and human approval resolution, and stays alive while a human approval is pending.
+const ACP_LEAD_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const ACP_LOAD_REPLAY_SETTLE: Duration = Duration::from_millis(120);
 
 /// Supported ACP vendor manifests qualified under `GenericAcpDriver`.
@@ -425,6 +429,7 @@ impl GenericAcpDriver {
         let (fault_tx, fault_rx) = watch::channel::<Option<String>>(None);
         let (startup_done_tx, startup_done_rx) = watch::channel(false);
         let (reader_cancel_tx, reader_cancel_rx) = watch::channel(false);
+        let (prompt_activity_tx, _prompt_activity_rx) = watch::channel(0u64);
 
         let base_fence = SessionFence {
             connection_id: request.connection_id.clone(),
@@ -580,9 +585,15 @@ impl GenericAcpDriver {
             }
         }));
 
+        let subagent_tailers = Arc::new(AgySubagentTailerManager::new());
         let reader_pending = pending_rpcs.clone();
         let reader_norm = Arc::clone(&normalizer);
         let reader_fence = Arc::clone(&fence_shared);
+        let reader_subagent_tailers = Arc::clone(&subagent_tailers);
+        let reader_subagent_tailers_close = Arc::clone(&subagent_tailers);
+        let reader_control_tx = control_tx.clone();
+        let reader_delta_tx = delta_tx.clone();
+        let reader_is_antigravity = self.vendor == AcpVendor::Antigravity;
         let reader_base_fence = base_fence.clone();
         let reader_base_fence_close = base_fence.clone();
         let reader_bind_gate = Arc::clone(&bind_gate);
@@ -596,6 +607,7 @@ impl GenericAcpDriver {
         let reader_writer_close = writer.clone();
         let reader_fault_tx = fault_tx.clone();
         let reader_cancel_tx_line = reader_cancel_tx.clone();
+        let reader_prompt_activity_tx = prompt_activity_tx.clone();
 
         let close_pending = pending_rpcs.clone();
         let close_stderr = stderr_ring.clone();
@@ -607,6 +619,9 @@ impl GenericAcpDriver {
                 let reader_pending = reader_pending.clone();
                 let reader_norm = Arc::clone(&reader_norm);
                 let reader_fence = Arc::clone(&reader_fence);
+                let reader_subagent_tailers = Arc::clone(&reader_subagent_tailers);
+                let reader_control_tx = reader_control_tx.clone();
+                let reader_delta_tx = reader_delta_tx.clone();
                 let reader_bind_gate = Arc::clone(&reader_bind_gate);
                 let reader_pub_queue = reader_pub_queue.clone();
                 let reader_session_new_id = Arc::clone(&reader_session_new_id);
@@ -616,6 +631,7 @@ impl GenericAcpDriver {
                 let fallback_fence = reader_base_fence.clone();
                 let r_fault_tx = reader_fault_tx.clone();
                 let r_cancel = reader_cancel_tx_line.clone();
+                let r_prompt_activity = reader_prompt_activity_tx.clone();
                 async move {
                     let line_bytes = line.len();
                     let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) else {
@@ -625,6 +641,7 @@ impl GenericAcpDriver {
                     if frame.jsonrpc.as_deref() != Some("2.0") {
                         return Ok(());
                     }
+                    r_prompt_activity.send_modify(|n| *n = n.wrapping_add(1));
                     if let (Some(id), None) = (&frame.id, &frame.method) {
                         // Bind `bound_session_id` ONCE atomically on `session/new` response by
                         // consuming the token (`take()`), preventing repeated responses from
@@ -708,14 +725,45 @@ impl GenericAcpDriver {
                             )));
                         }
                     }
-                    let norm_out = {
+                    let (norm_out, tail_requests, launch_acks, parent_sid) = {
                         let mut norm = reader_norm.lock().await;
                         if norm.quarantining_load_replay {
                             // P1.9: Update replay activity atomically under the SAME normalizer lock!
                             norm.last_replay_activity = Some(tokio::time::Instant::now());
                         }
-                        normalize_acp_frame(&fence_snap, &mut norm, &frame)
+                        let out = normalize_acp_frame(&fence_snap, &mut norm, &frame);
+                        let reqs = std::mem::take(&mut norm.subagent_transcript_requests);
+                        let acks = std::mem::take(&mut norm.subagent_launch_acks);
+                        let sid = norm.bound_session_id.clone();
+                        (out, reqs, acks, sid)
                     };
+                    if reader_is_antigravity {
+                        for req in tail_requests {
+                            reader_subagent_tailers
+                                .ensure_tailing(
+                                    req,
+                                    parent_sid.clone(),
+                                    fence_snap.clone(),
+                                    Arc::clone(&reader_norm),
+                                    reader_control_tx.clone(),
+                                    reader_delta_tx.clone(),
+                                )
+                                .await;
+                        }
+                        for (child_id, auth_conv_id) in launch_acks {
+                            reader_subagent_tailers
+                                .notify_launch_ack(&child_id, auth_conv_id)
+                                .await;
+                        }
+                        for (_, ev) in &norm_out.events {
+                            if let DriverEvent::Subagent {
+                                event: crate::protocol::SubagentEvent::Completed { child_id, .. },
+                            } = &ev.event
+                            {
+                                reader_subagent_tailers.finish_child(child_id).await;
+                            }
+                        }
+                    }
                     for reply in norm_out.immediate_replies {
                         let is_selected = reply
                             .result
@@ -797,6 +845,7 @@ impl GenericAcpDriver {
                 }
             },
             move |close_err| async move {
+                reader_subagent_tailers_close.stop_all().await;
                 reader_writer_close.close();
                 let reason = match close_err {
                     Some(err) => err.to_string(),
@@ -1576,6 +1625,11 @@ impl GenericAcpDriver {
 
         let launched_with_sandbox = self.vendor != AcpVendor::Antigravity
             || request.approval_mode != ApprovalMode::FullControl;
+        if self.vendor == AcpVendor::Antigravity {
+            subagent_tailers
+                .seed_existing_parent_launches(&session_id)
+                .await;
+        }
         // Seed live effort from initial config options unless a live update already arrived.
         let reported_effort = {
             let norm = normalizer.lock().await;
@@ -1614,12 +1668,14 @@ impl GenericAcpDriver {
             fault_tx,
             _startup_done_tx: startup_done_tx,
             reader_cancel_tx,
+            prompt_activity_tx,
             turn_settled_notify,
             steer_handoff_notify: Arc::new(Notify::new()),
             process_handles: Arc::new(Mutex::new(process_handles)),
             reader_task: Mutex::new(reader_task),
             writer_task: Mutex::new(writer_task),
             publisher_task: Mutex::new(publisher_task),
+            subagent_tailers,
         };
 
         Ok((
@@ -1873,15 +1929,50 @@ struct AcpSession {
     control_tx: mpsc::Sender<FencedDriverEvent>,
     delta_tx: DriverDeltaSender,
     pub_queue: BoundedEventPublisher,
+    subagent_tailers: Arc<AgySubagentTailerManager>,
     fault_tx: watch::Sender<Option<String>>,
     _startup_done_tx: watch::Sender<bool>,
     reader_cancel_tx: watch::Sender<bool>,
+    prompt_activity_tx: watch::Sender<u64>,
     turn_settled_notify: Arc<Notify>,
     steer_handoff_notify: Arc<Notify>,
     process_handles: Arc<Mutex<Option<AcpProcessHandles>>>,
     reader_task: Mutex<AbortOnDrop>,
     writer_task: Mutex<AbortOnDrop>,
     publisher_task: Mutex<AbortOnDrop>,
+}
+
+async fn wait_for_lead_prompt<F, Fut>(
+    mut rx: tokio::sync::oneshot::Receiver<DriverResult<Value>>,
+    mut activity_rx: watch::Receiver<u64>,
+    idle_timeout: Duration,
+    has_pending_approval: F,
+) -> Result<Result<DriverResult<Value>, tokio::sync::oneshot::error::RecvError>, ()>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut rx => return Ok(res),
+            changed = activity_rx.changed() => {
+                if changed.is_err() {
+                    return Ok(rx.await);
+                }
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+            }
+            () = &mut sleep => {
+                if has_pending_approval().await {
+                    sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                } else {
+                    return Err(());
+                }
+            }
+        }
+    }
 }
 
 impl AcpSession {
@@ -2105,12 +2196,24 @@ impl AcpSession {
         let pending_cleanup = self.pending_rpcs.clone();
         let next = self.next_id.clone();
         let session_id = self.session_id.clone();
+        let subagent_tailers = Arc::clone(&self.subagent_tailers);
+        let activity_rx = self.prompt_activity_tx.subscribe();
         tokio::spawn(async move {
-            // P1.10: Bound `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
+            // P1.10: Bound idle `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
             let mut timed_out = false;
             let mut reported_events = Vec::new();
             let mut rpc_error: Option<DriverError> = None;
-            let outcome = match tokio::time::timeout(ACP_LEAD_PROMPT_TIMEOUT, rx).await {
+            let outcome = match wait_for_lead_prompt(
+                rx,
+                activity_rx,
+                ACP_LEAD_PROMPT_IDLE_TIMEOUT,
+                || {
+                    let normalizer = Arc::clone(&normalizer);
+                    async move { !normalizer.lock().await.pending_permissions.is_empty() }
+                },
+            )
+            .await
+            {
                 Ok(Ok(Ok(val))) => {
                     let norm = normalizer.lock().await;
                     let actual_model =
@@ -2307,9 +2410,10 @@ impl AcpSession {
                 }
             }
             turn_epoch.fetch_add(1, Ordering::SeqCst);
-            let (settled_bg_tool_calls, completed_subagent_events): (
+            let (settled_bg_tool_calls, completed_subagent_events, drained_subagent_acks): (
                 Vec<String>,
                 Vec<(bool, FencedDriverEvent)>,
+                Vec<(String, Option<String>)>,
             ) = {
                 let mut norm = normalizer.lock().await;
                 if !timed_out && norm.active_turn_id.as_deref() == Some(turn_id.as_str()) {
@@ -2325,6 +2429,14 @@ impl AcpSession {
                 norm.suppressed_tool_call_ids.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 norm.revoke_all_pending_permissions();
+                let mut acks = std::mem::take(&mut norm.subagent_launch_acks);
+                for (cid, active_sub) in &norm.active_subagents {
+                    if active_sub.launch_ack_received
+                        || active_sub.authoritative_conversation_id.is_some()
+                    {
+                        acks.push((cid.clone(), active_sub.authoritative_conversation_id.clone()));
+                    }
+                }
                 let subagent_events = wire::drain_active_subagent_events(
                     &fence,
                     &mut norm,
@@ -2343,9 +2455,14 @@ impl AcpSession {
                     norm.turn_in_progress_bg_tool_calls.clear();
                     Vec::new()
                 };
-                (settled_bg, subagent_events)
+                (settled_bg, subagent_events, acks)
             };
             turn_settled.notify_waiters();
+            for (child_id, auth_conv_id) in drained_subagent_acks {
+                subagent_tailers
+                    .notify_launch_ack(&child_id, auth_conv_id)
+                    .await;
+            }
             for tool_call_id in settled_bg_tool_calls {
                 let _ = emit_fenced_event(
                     &control_tx,
@@ -2369,6 +2486,12 @@ impl AcpSession {
             }
             let mut control_faulted = false;
             for (is_control, subagent_ev) in completed_subagent_events {
+                if let DriverEvent::Subagent {
+                    event: crate::protocol::SubagentEvent::Completed { child_id, .. },
+                } = &subagent_ev.event
+                {
+                    subagent_tailers.finish_child(child_id).await;
+                }
                 if let Err(err) =
                     emit_fenced_event(&control_tx, &delta_tx, is_control, subagent_ev).await
                 {
@@ -2383,6 +2506,7 @@ impl AcpSession {
                     break;
                 }
             }
+            subagent_tailers.finish_turn(&turn_id).await;
             if compacting && outcome == TurnOutcome::Completed {
                 reported_events.push(DriverEvent::TurnActivity {
                     turn_id: turn_id.clone(),
@@ -2981,6 +3105,8 @@ impl DriverSession for AcpSession {
                         if let Some(p) = norm.pending_permissions.remove(&native_request_id) {
                             p.revoked.store(true, Ordering::Release);
                         }
+                        self.prompt_activity_tx
+                            .send_modify(|n| *n = n.wrapping_add(1));
                     }
                     Err(err) => {
                         claim_guard.disarm();
@@ -3132,6 +3258,7 @@ impl DriverSession for AcpSession {
                 .await;
             }
             DriverRequest::Shutdown => {
+                self.subagent_tailers.stop_all().await;
                 self.writer.enter_draining();
                 if self.supports_close {
                     let rid = self.next_rpc_id();
@@ -3157,6 +3284,7 @@ impl DriverSession for AcpSession {
     }
 
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
+        self.subagent_tailers.stop_all().await;
         let _ = self.reader_cancel_tx.send(true);
         self.writer.close();
         self.normalizer
@@ -4592,5 +4720,63 @@ mod acp_fork_tests {
 
         drop(session);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lead_prompt_idle_timeout_resets_on_streaming_activity() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<DriverResult<Value>>();
+        let (activity_tx, activity_rx) = watch::channel(0u64);
+        let feeder = tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                activity_tx.send_modify(|n| *n = n.wrapping_add(1));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx.send(Ok(json!({ "stopReason": "end_turn" })));
+        });
+        // Total elapsed (~165ms) exceeds the 80ms idle window, but periodic activity keeps it alive.
+        let res = wait_for_lead_prompt(rx, activity_rx, Duration::from_millis(80), || async {
+            false
+        })
+        .await;
+        feeder.await.unwrap();
+        let val = res.expect("active stream must not time out").unwrap().unwrap();
+        assert_eq!(val["stopReason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn lead_prompt_idle_timeout_waits_for_pending_approval() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<DriverResult<Value>>();
+        let (_activity_tx, activity_rx) = watch::channel(0u64);
+        let waiting_for_human = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&waiting_for_human);
+        let resolver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            flag.store(false, Ordering::SeqCst);
+            let _ = tx.send(Ok(json!({ "stopReason": "end_turn" })));
+        });
+        let flag_check = Arc::clone(&waiting_for_human);
+        let res = wait_for_lead_prompt(rx, activity_rx, Duration::from_millis(50), move || {
+            let flag_check = Arc::clone(&flag_check);
+            async move { flag_check.load(Ordering::SeqCst) }
+        })
+        .await;
+        resolver.await.unwrap();
+        let val = res
+            .expect("pending human approval must keep turn alive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(val["stopReason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn lead_prompt_idle_timeout_fires_when_truly_silent() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<DriverResult<Value>>();
+        let (_activity_tx, activity_rx) = watch::channel(0u64);
+        let res = wait_for_lead_prompt(rx, activity_rx, Duration::from_millis(50), || async {
+            false
+        })
+        .await;
+        assert!(res.is_err(), "silent stalled turn must time out");
     }
 }

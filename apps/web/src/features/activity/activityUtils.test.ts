@@ -33,6 +33,8 @@ import {
   filterActivityEntries,
   formatRelativeTimestamp,
   insertActivityEntry,
+  localizeActivityDetail,
+  localizeActivityTitle,
   matchesActivityFilter,
   mergeActivityEntries,
   sortActivityNewestFirst,
@@ -755,6 +757,59 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(serverSearchWord("gemini release", names) === "release", "a word that names an agent is not searched for in the stored text");
     assert(serverSearchWord("fix the Parser", names) === "parser", "the longest word is searched for");
     assert(serverSearchWord("  agent ", names) === null && serverSearchWord("", names) === null, "nothing left to search for");
+    passed += 1;
+  }
+
+  // Canonical daemon titles & details localize cleanly into zh-CN while preserving custom text.
+  {
+    const zhT = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]): string =>
+      translate("zh-CN", key, params);
+    const wbUpdate = makeEntry("act-loc-1", "whiteboard_updated", "2026-12-01T12:00:00.000Z", {
+      title: "Whiteboard task updated",
+      detail: "Updated whiteboard task status: review",
+    });
+    assert(localizeActivityTitle(wbUpdate, zhT) === "已更新白板任务", "whiteboard task updated title localizes");
+    assert(
+      localizeActivityDetail(wbUpdate, null, zhT) === "已更新白板任务状态：审核中",
+      `whiteboard task status detail localizes (got ${localizeActivityDetail(wbUpdate, null, zhT)})`,
+    );
+
+    const wbSent = makeEntry("act-loc-2", "whiteboard_updated", "2026-12-01T12:00:01.000Z", {
+      title: "Whiteboard tasks sent to owners",
+      detail: "Sent 5 task(s) to 2 owner(s)",
+    });
+    assert(localizeActivityTitle(wbSent, zhT) === "已派发白板任务给负责人", "whiteboard tasks sent title localizes");
+    assert(
+      localizeActivityDetail(wbSent, null, zhT) === "已向 2 位负责人派发 5 项任务",
+      `whiteboard tasks sent detail localizes (got ${localizeActivityDetail(wbSent, null, zhT)})`,
+    );
+
+    const reward = makeEntry("act-loc-3", "reward_granted", "2026-12-01T12:00:02.000Z", {
+      title: "Reward granted",
+      detail: "Granted reward: mana_parfait (+2)",
+    });
+    assert(localizeActivityTitle(reward, zhT) === "已发放奖励", "reward title localizes");
+    assert(
+      localizeActivityDetail(reward, null, zhT) === "已发放奖励：魔力芭菲（+2）",
+      `reward detail localizes (got ${localizeActivityDetail(reward, null, zhT)})`,
+    );
+
+    const build = makeEntry("act-loc-4", "build_edited", "2026-12-01T12:00:03.000Z", {
+      title: "Build edit applied",
+      detail: "Placed coding_desk object",
+    });
+    assert(localizeActivityTitle(build, zhT) === "已应用建造修改", "build title localizes");
+    assert(
+      localizeActivityDetail(build, null, zhT) === "已放置 编程书桌",
+      `build detail localizes (got ${localizeActivityDetail(build, null, zhT)})`,
+    );
+
+    const custom = makeEntry("act-loc-5", "turn_started", "2026-12-01T12:00:04.000Z", {
+      title: "Custom user note",
+      detail: "Freeform summary text",
+    });
+    assert(localizeActivityTitle(custom, zhT) === "Custom user note", "custom title stays untouched");
+    assert(localizeActivityDetail(custom, null, zhT) === "Freeform summary text", "custom detail stays untouched");
     passed += 1;
   }
 

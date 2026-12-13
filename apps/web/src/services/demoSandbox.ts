@@ -878,7 +878,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       const position = seat.userPaused ? Math.min(0, ...positions) - 1 : Math.max(0, ...positions) + 1;
       prompts.set(operationId, { request, ...(mentionText === undefined ? {} : { mentionText }), record: { operationId, seatId, text: request.input.text,
         attachments, mentions: request.mentions ?? [], origin: "user", position,
-        revision: 1, createdAt: nowIso(), held: hold(seatId) } });
+        revision: 1, createdAt: nowIso(), held: hold(seatId), isCommand: false } });
       publishQueue(seatId);
     } else {
       startPrompt(seatId, request, operationId, mentionText);
@@ -1091,6 +1091,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       const seatId = queued.record.seatId;
       if (queued.record.text === "demo: queue indeterminate") {
         throw new DaemonClientError("indeterminate", translateCurrent("demo.queue.indeterminate"));
+      }
+      if (queued.record.isCommand && findRuntime(seatId)?.activeOperation) {
+        throw new DaemonClientError(
+          "command_not_steerable",
+          "Slash commands cannot be steered into a running turn and will run on the next turn",
+        );
       }
       if (queued.record.attachments.length && !findRuntime(seatId)?.promptOptions?.steer.files) {
         throw new DaemonClientError("files_not_steerable", "This seat cannot steer a prompt with files");

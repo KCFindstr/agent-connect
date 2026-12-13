@@ -66,11 +66,15 @@ export function runAttachmentModelTests(): { passed: number } {
   assert(postPromptDrop(Array.from({ length: 21 }, () => dropped), host) === null && postPromptDrop([], host) === null && posts.length === 1, "more than twenty files, or none: copies");
   passed += 1;
 
-  const sent = queueOutcomeNotice("already_started");
   const back = queueOutcomeNotice("requeued");
-  assert(sent !== null && translate("en", sent) === "Already sent" && translate("zh-CN", sent) === "已发送", "the sent race has a short notice");
-  assert(back !== null && translate("en", back) === "Back in the queue" && translate("zh-CN", back) === "已放回队列", "requeue has a short notice");
+  assert(queueOutcomeNotice("already_started") === null, "already-started prompts stay quiet");
+  assert(back !== null && translate("en", back).includes("kept next in queue") && translate("zh-CN", back).includes("下一轮次"), "requeue has a clear notice");
   assert(queueOutcomeNotice("updated") === null && queueOutcomeNotice("steered") === null, "routine outcomes stay quiet");
+  assert(
+    translate("en", "errors.code.command_not_steerable").includes("Slash commands") &&
+      translate("zh-CN", "errors.code.command_not_steerable").includes("斜杠命令"),
+    "slash-command steer rejection has clear localized text",
+  );
   passed += 1;
 
   // Picked mentions live with the draft, so a composer that remounts still sends them.

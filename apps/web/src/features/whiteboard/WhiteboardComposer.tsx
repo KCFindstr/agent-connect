@@ -15,6 +15,7 @@ import { GuildButton, cx } from "../../ui";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "../inspector/composer/composerKeyPolicy";
 import { detectToken, filterMentions, replaceRange } from "../inspector/composer/composerModel";
 import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
+import { DEFAULT_COMMS_DRAFT, useWhiteboardDraftStore } from "./whiteboardDrafts";
 
 export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): ReactElement {
   const { t } = useI18n();
@@ -24,12 +25,17 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
   const directory = useMentionDirectory();
   const postWhiteboardMessage = useGuildStore((state) => state.postWhiteboardMessage);
   const enterToSend = useUiStore((state) => state.enterToSend);
-  const [value, setValue] = useState("");
-  const [caret, setCaret] = useState(0);
+  const commsDraft = useWhiteboardDraftStore((state) => state.commsByPod[projectId] ?? DEFAULT_COMMS_DRAFT);
+  const setCommsDraft = useWhiteboardDraftStore((state) => state.setCommsDraft);
+  const beginCommsSend = useWhiteboardDraftStore((state) => state.beginCommsSend);
+  const finishCommsSend = useWhiteboardDraftStore((state) => state.finishCommsSend);
+  const value = commsDraft.text;
+  const busy = commsDraft.sending;
+  const setValue = (next: string): void => setCommsDraft(projectId, next);
+  const [caret, setCaret] = useState(value.length);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [busy, setBusy] = useState(false);
   useRegisterFocusScope("composer", focused);
 
   const podDirectory = useMemo(() => directory.filter((entry) => entry.seat.projectId === projectId), [directory, projectId]);
@@ -70,10 +76,15 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
 
   const submit = async (): Promise<void> => {
     if (!value.trim() || busy) return;
-    setBusy(true);
+    const submittedRevision = beginCommsSend(projectId);
+    if (submittedRevision === null) return;
     const ok = await postWhiteboardMessage(projectId, value);
-    setBusy(false);
-    if (ok) update("", 0);
+    const cleared = finishCommsSend(projectId, submittedRevision, ok);
+    if (cleared) {
+      setCaret(0);
+      setDismissed(false);
+      setActiveIndex(0);
+    }
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -130,6 +141,7 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
           aria-activedescendant={open ? `${listId}-${index}` : undefined}
+          disabled={busy}
           onChange={(event) => update(event.target.value, event.target.selectionStart)}
           onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}

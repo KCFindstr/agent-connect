@@ -1171,3 +1171,65 @@ async fn steer_rejection_reports_failed_while_timeout_reports_unconfirmed() {
         }
     ));
 }
+
+#[tokio::test]
+async fn queued_slash_command_reports_is_command_and_rejects_live_steer() {
+    use crate::commands::{CommandInvokeRequest, PromptInputEnvelope};
+    use crate::error::{CoreError, RejectionCode};
+
+    let store = store().await;
+    let active = human_turn(&store, A, "cmd-steer-active").await;
+    let fence = attach_turn(&store, &active, A, "conn-cmd-steer").await;
+
+    let ack = store
+        .admit_operation(
+            &Principal::Desktop,
+            &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
+                client_request_id: "req-queued-cmd".into(),
+                target: DispatchTarget::Seat { seat_id: A.into() },
+                input: PromptInputEnvelope::RegistryCommand {
+                    request: CommandInvokeRequest {
+                        target_seat_id: A.into(),
+                        catalog_revision: 1,
+                        command_id: "plan".into(),
+                        args: "check queue".into(),
+                        structured_args: None,
+                        client_request_id: "req-queued-cmd".into(),
+                    },
+                },
+                expected_turn_id: None,
+                mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .ack;
+    assert_eq!(ack.delivery, crate::policy::PromptDelivery::Queued);
+
+    let list = store
+        .list_queued_prompts(&Principal::Desktop, A)
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].is_command);
+
+    let err = store
+        .claim_prompt_steer(
+            &Principal::Desktop,
+            &ack.operation_id,
+            Some((&fence, "turn")),
+            false,
+        )
+        .await
+        .err()
+        .expect("live steer of a queued slash command should be rejected");
+    assert!(matches!(
+        err,
+        CoreError::Rejected {
+            code: RejectionCode::CommandNotSteerable,
+            ..
+        }
+    ));
+}

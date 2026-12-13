@@ -41,6 +41,8 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
       return `whiteboard:${tab.projectId ?? "unknown"}`;
     case "artifact":
       return `artifact:${tab.artifactId ?? tab.relPath ?? "unknown"}`;
+    case "attachment":
+      return `attachment:${tab.attachmentId ?? "unknown"}`;
     case "file":
       return `file:${tab.projectId ?? ""}:${tab.seatId ?? "_root"}:${tab.relPath ?? "unknown"}`;
     case "activity":
@@ -94,6 +96,9 @@ function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab 
     ...(input.childId !== undefined ? { childId: input.childId } : {}),
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     ...(input.artifactId !== undefined ? { artifactId: input.artifactId } : {}),
+    ...(input.attachmentId !== undefined ? { attachmentId: input.attachmentId } : {}),
+    ...(input.attachmentMime !== undefined ? { attachmentMime: input.attachmentMime } : {}),
+    ...(input.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: input.attachmentSizeBytes } : {}),
     ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
     ...(input.focusLine !== undefined ? { focusLine: input.focusLine } : {}),
     ...(input.focusEndLine !== undefined ? { focusEndLine: input.focusEndLine } : {}),
@@ -124,6 +129,9 @@ function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput
     ...(incoming.childId !== undefined ? { childId: incoming.childId } : {}),
     ...(incoming.projectId !== undefined ? { projectId: incoming.projectId } : {}),
     ...(incoming.artifactId !== undefined ? { artifactId: incoming.artifactId } : {}),
+    ...(incoming.attachmentId !== undefined ? { attachmentId: incoming.attachmentId } : {}),
+    ...(incoming.attachmentMime !== undefined ? { attachmentMime: incoming.attachmentMime } : {}),
+    ...(incoming.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: incoming.attachmentSizeBytes } : {}),
     ...(incoming.relPath !== undefined ? { relPath: incoming.relPath } : {}),
     ...(incoming.focusLine !== undefined ? { focusLine: incoming.focusLine } : {}),
     // Opening non-preview pins an existing preview tab; opening preview never demotes a pinned tab.

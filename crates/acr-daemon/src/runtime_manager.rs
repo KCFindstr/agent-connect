@@ -1789,6 +1789,7 @@ impl RuntimeManager {
             .await
             .map(|s| s.locale)
             .unwrap_or_else(|_| DEFAULT_LOCALE.to_string());
+        let canonical_locale = acr_core::prompt_templates::normalize_locale(&locale);
         let persona = self
             .store
             .seat_persona(&seat.seat_id)
@@ -1808,7 +1809,8 @@ impl RuntimeManager {
                 && pinned.seat.harness == seat.harness
                 && pinned.seat.model_slug == seat.model_slug
                 && pinned.seat.effort == seat.effort
-                && pinned.seat.approval_mode == seat.approval_mode;
+                && pinned.seat.approval_mode == seat.approval_mode
+                && pinned.locale == canonical_locale;
             if compatible {
                 Some(pinned)
             } else {
@@ -2612,11 +2614,35 @@ impl RuntimeManager {
             }
             _ => raw_prompt,
         };
-        // A conversation learns its persona from the instructions of its first launch. Later
-        // changes reach it once, in front of the next prompt, because a CLI may keep the
+        // A conversation learns its persona and language from the instructions of its first launch.
+        // Later changes reach it once, in front of the next prompt, because a CLI may keep the
         // instructions it started with. The stored prompt stays what the user typed.
         let mut persona_note = None;
+        let mut language_note = None;
         let mut persona_delivery = None;
+        let known_locale = match &resumed_session {
+            Some(session) => match self.store.session_locale(&seat.seat_id, session).await {
+                Ok(known) => known,
+                Err(err) => {
+                    tracing::warn!("session locale could not be read: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let (send_language_note, record_locale, locale_changed) = plan_session_locale_delivery(
+            starts_turn,
+            resumed_session.is_some(),
+            known_locale.as_deref(),
+            canonical_locale,
+            world_skill_dir.is_some(),
+            seat.harness,
+        );
+        if send_language_note {
+            language_note = Some(acr_core::prompt_templates::render_language_change_note(
+                canonical_locale,
+            ));
+        }
         if let Some(record) = &persona {
             let wanted = acr_core::sqlite::PersonaDelivery {
                 revision: record.revision,
@@ -2626,13 +2652,15 @@ impl RuntimeManager {
                 Some(session) => {
                     match self.store.persona_delivery(&seat.seat_id, session).await {
                         // Kept up to date in case the CLI resumes under another id.
-                        Ok(known) if known == Some(wanted) => persona_delivery = Some(wanted),
+                        Ok(known) if known == Some(wanted) && !locale_changed => {
+                            persona_delivery = Some(wanted);
+                        }
                         Ok(known) if starts_turn => {
                             if wanted.active || known.is_some_and(|known| known.active) {
                                 persona_note = Some(acr_core::persona::render_change(
                                     record.persona.as_ref(),
                                     seat.autonomy_mode,
-                                    &locale,
+                                    canonical_locale,
                                 ));
                             }
                             persona_delivery = Some(wanted);
@@ -2647,16 +2675,28 @@ impl RuntimeManager {
                 {
                     persona_delivery = Some(wanted);
                 }
+                None if world_skill_dir.is_none() && starts_turn => {
+                    if let Some(section) = &persona_section {
+                        persona_note = Some(section.clone());
+                    }
+                    persona_delivery = Some(wanted);
+                }
                 None => {}
             }
         }
+        let style_and_language_note = match (language_note, persona_note) {
+            (Some(lang), Some(style)) => Some(format!("{lang}\n\n{style}")),
+            (Some(lang), None) => Some(lang),
+            (None, Some(style)) => Some(style),
+            (None, None) => None,
+        };
         let is_registry_command =
             matches!(&intent.input, PromptInputEnvelope::RegistryCommand { .. });
         let localized_prompt = assemble_turn_prompt(
             localized_prompt,
             is_registry_command,
             starts_turn,
-            persona_note.as_deref(),
+            style_and_language_note.as_deref(),
             &peer_items,
             project.custom_instructions_md.as_deref(),
             &locale,
@@ -3352,6 +3392,21 @@ impl RuntimeManager {
                                     persona_delivery,
                                 )
                                 .await;
+                                if record_locale {
+                                    if let Some(session_id) = conversation.as_deref() {
+                                        if let Err(err) = self
+                                            .store
+                                            .record_session_locale(
+                                                &seat.seat_id,
+                                                session_id,
+                                                canonical_locale,
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!("session locale was not recorded: {err}");
+                                        }
+                                    }
+                                }
                                 self.record_cli_turn_completed(&seat).await;
                                 OperationState::Completed
                             }
@@ -3672,6 +3727,7 @@ impl RuntimeManager {
                     pre_spawn_marker,
                     active_worktree,
                     conversation,
+                    locale: canonical_locale.to_owned(),
                 },
                 shutdown_rx,
             )
@@ -6000,6 +6056,7 @@ mod health_tests {
                     pre_spawn_marker: "fake-marker".into(),
                     active_worktree: None,
                     conversation: Some("fake-sid-1".into()),
+                    locale: "en".into(),
                 },
                 shutdown_rx,
             )
@@ -6178,6 +6235,7 @@ mod health_tests {
                     pre_spawn_marker: "fake-marker".into(),
                     active_worktree: None,
                     conversation: Some("fake-sub-sid".into()),
+                    locale: "en".into(),
                 },
                 shutdown_rx,
             )
@@ -7080,14 +7138,18 @@ fn assemble_turn_prompt(
         }
         return format!("{}\n\n{context}", base_prompt.trim_end());
     }
-    let prompt = match persona_note {
-        Some(note) => format!("{note}\n\n{base_prompt}"),
-        None => base_prompt,
-    };
-    let prompt = format!(
-        "{}{prompt}",
-        acr_core::inbox::quote_inbox(peer_items, locale)
-    );
+    let inbox_note = acr_core::inbox::quote_inbox(peer_items, locale);
+    let mut parts = Vec::new();
+    if let Some(note) = persona_note.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    if !inbox_note.trim().is_empty() {
+        parts.push(inbox_note.trim_end().to_owned());
+    }
+    if !base_prompt.is_empty() {
+        parts.push(base_prompt);
+    }
+    let prompt = parts.join("\n\n");
     if starts_turn {
         acr_core::prompt_templates::with_project_instructions(&prompt, project_instructions)
     } else {
@@ -7095,9 +7157,39 @@ fn assemble_turn_prompt(
     }
 }
 
+/// Decides whether the current turn should prepend a one-time language note and/or persist the
+/// session's delivered locale. Resumed/upgraded conversations without a `session_locales` row
+/// receive one language note because resumed ACP sessions skip the first-prompt guide.
+fn plan_session_locale_delivery(
+    starts_turn: bool,
+    resumed: bool,
+    known_locale: Option<&str>,
+    canonical_locale: &str,
+    has_world_skill_dir: bool,
+    harness: HarnessKind,
+) -> (bool, bool, bool) {
+    let locale_changed = known_locale.is_some_and(|known| known != canonical_locale);
+    if !starts_turn {
+        return (false, false, locale_changed);
+    }
+    if locale_changed {
+        return (true, true, true);
+    }
+    if !resumed {
+        let send_note = !has_world_skill_dir;
+        let record = has_world_skill_dir || harness != HarnessKind::Acp;
+        return (send_note, record, false);
+    }
+    if known_locale.is_none() {
+        return (true, true, false);
+    }
+    (false, false, false)
+}
+
 #[cfg(test)]
 mod prompt_assembly_tests {
-    use super::assemble_turn_prompt;
+    use super::{assemble_turn_prompt, plan_session_locale_delivery};
+    use acr_core::domain::HarnessKind;
     use acr_core::inbox::{InboxItem, InboxKind, InboxState};
 
     #[test]
@@ -7159,5 +7251,63 @@ mod prompt_assembly_tests {
         );
         assert!(prompt.starts_with("Project instructions"));
         assert!(prompt.ends_with("[Style update]\n\nfix the bug"));
+    }
+
+    #[test]
+    fn wake_turn_places_style_update_before_quoted_inbox_without_trailing_blank_lines() {
+        let peer = InboxItem {
+            id: "msg-2".into(),
+            target_seat_id: "seat-1".into(),
+            from_seat_id: None,
+            sender_name: "Guild Master".into(),
+            kind: InboxKind::Handoff,
+            text: "Assigned whiteboard tasks".into(),
+            post_id: "post-2".into(),
+            root_id: "root-2".into(),
+            depth: 0,
+            created_at: chrono::Utc::now(),
+            state: InboxState::Pending,
+            delivered_at: None,
+            delivered_op_id: None,
+            drop_reason: None,
+        };
+        let prompt = assemble_turn_prompt(
+            String::new(),
+            false,
+            true,
+            Some("[语言设置更新] 请使用简体中文"),
+            &[peer],
+            None,
+            "zh-CN",
+        );
+        assert!(prompt.starts_with("[语言设置更新] 请使用简体中文\n\n"));
+        assert!(prompt.contains("Assigned whiteboard tasks"));
+        assert!(!prompt.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn resumed_upgraded_acp_session_with_unknown_locale_sends_one_language_note() {
+        // Upgraded/resumed ACP conversation lacking a `session_locales` row: send note once & record.
+        let (send, record, changed) =
+            plan_session_locale_delivery(true, true, None, "zh-CN", true, HarnessKind::Acp);
+        assert!(send, "unknown prior locale on resume must send language note");
+        assert!(record, "must record locale after sending");
+        assert!(!changed);
+
+        // Next turn after locale is recorded: steady state, no duplicate note.
+        let (send2, record2, changed2) = plan_session_locale_delivery(
+            true,
+            true,
+            Some("zh-CN"),
+            "zh-CN",
+            true,
+            HarnessKind::Acp,
+        );
+        assert!(!send2 && !record2 && !changed2);
+
+        // Switching language on a resumed session: sends note and updates recorded locale.
+        let (send3, record3, changed3) =
+            plan_session_locale_delivery(true, true, Some("en"), "zh-CN", true, HarnessKind::Acp);
+        assert!(send3 && record3 && changed3);
     }
 }

@@ -7,7 +7,7 @@ import { useEffect, useId, useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { GuildButton, GuildTextField, pushToast } from "../../ui";
+import { GuildButton, GuildTextField } from "../../ui";
 import { AgentSettingsFields } from "./AgentSettingsFields";
 import { useUsedModels } from "./SeatModelButton";
 import { isValidAgentName, isValidEffort, isValidModelId } from "./agentDraft";
@@ -71,7 +71,6 @@ export function AgentEditSection({ seat }: { seat: SeatInstance }): ReactElement
     setBusy(null);
     if (!done) return;
     closeInspector();
-    pushToast({ tone: "info", title: t("agents.retire.done", { name: seat.displayName }) });
   };
 
   return (

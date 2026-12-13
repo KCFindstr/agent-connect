@@ -1035,6 +1035,7 @@ pub struct ClaudeNormalizerState {
     pub seen_control_request_ids: std::collections::VecDeque<NativeRequestId>,
     pub bucket_rate_limited: HashMap<String, bool>,
     pub stream_item_ids: HashMap<Option<String>, String>,
+    pub streamed_child_ids: HashSet<String>,
     pub lead_assistant_text_seen: bool,
     pub chat_output_lost: bool,
     /// Set once the CLI itself reported that `acr_world` runs the command this app gave it.
@@ -1884,6 +1885,33 @@ pub fn normalize_claude_frame(
                     }
                 }
                 if was_subagent || !was_bg {
+                    let had_streamed = state.streamed_child_ids.remove(&task_id);
+                    if !had_streamed {
+                        if let Some(ref text) = summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.push((
+                                false,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: task_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin: state.current_origin(),
+                                    emitted_at: now,
+                                    event: DriverEvent::AssistantSnapshot {
+                                        turn_id: state.current_turn_id(),
+                                        item_id: Some(format!("claude-task-summary-{task_id}")),
+                                        text: redact_sensitive_text(text),
+                                        truncated: false,
+                                    },
+                                },
+                            ));
+                        }
+                    }
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -2299,6 +2327,11 @@ pub fn normalize_claude_frame(
                                 ))
                             });
                         *text_segments_emitted += 1;
+                        if let ThreadScope::Child { child_id, .. } = &thread_scope {
+                            if state.streamed_child_ids.len() < 128 {
+                                state.streamed_child_ids.insert(child_id.clone());
+                            }
+                        }
                         out.push((
                             true,
                             FencedDriverEvent {
@@ -2781,13 +2814,13 @@ pub fn normalize_claude_frame(
         ClaudeInboundFrame::User {
             message,
             parent_tool_use_id,
+            session_id,
             tool_use_result,
             uuid,
             is_replay,
-            ..
         } => {
             if is_replay == Some(true) && parent_tool_use_id.is_none() {
-                if let Some(replay_uuid) = uuid {
+                if let Some(replay_uuid) = uuid.clone() {
                     state.pending_unreplayed_steer_uuids.remove(&replay_uuid);
                     if state.active_human_turn_uuid.as_deref() != Some(replay_uuid.as_str()) {
                         state.in_flight_human_uuids.remove(&replay_uuid);
@@ -2807,10 +2840,25 @@ pub fn normalize_claude_frame(
                     }
                 }
             }
-            let child_id = match parent_tool_use_id {
+            let child_id = match parent_tool_use_id.clone() {
                 Some(id) => match state.known_subagents.get(&id) {
                     Some(child) => Some(child.clone()),
-                    None => return Ok(out),
+                    None => {
+                        state.chat_output_lost |= !buffer_orphan_frame(
+                            &mut state.orphan_child_frames,
+                            &mut state.retained_orphan_bytes,
+                            &id,
+                            ClaudeInboundFrame::User {
+                                message,
+                                parent_tool_use_id,
+                                session_id,
+                                uuid,
+                                is_replay,
+                                tool_use_result,
+                            },
+                        );
+                        return Ok(out);
+                    }
                 },
                 None => None,
             };

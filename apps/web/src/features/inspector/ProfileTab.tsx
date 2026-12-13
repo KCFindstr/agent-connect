@@ -10,7 +10,7 @@ import { useEffect, useId, useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore, usePod, useUiStore } from "../../stores";
-import { ApprovalModeChip, CharacterPortraitFrame, GuildBadge, GuildButton, PodShapeGlyph, pushToast } from "../../ui";
+import { ApprovalModeChip, CharacterPortraitFrame, GuildBadge, GuildButton, PodShapeGlyph } from "../../ui";
 import { SeatModelButton, useSeatModelLabel } from "../agents";
 import { isValidAgentName } from "../agents/agentDraft";
 import { LaunchRejectionNote } from "../harness";
@@ -216,7 +216,6 @@ function RetireAgentAction({ seat }: { seat: SeatInstance }): ReactElement | nul
     setBusy(false);
     if (!done) return;
     closeInspector();
-    pushToast({ tone: "info", title: t("agents.retire.done", { name: seat.displayName }) });
   };
 
   return (

@@ -32,7 +32,8 @@ import { noteServerTime } from "../../services/serverClock";
 import { pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
 import { useAgentPresence } from "../agentPresenceStore";
-import { flushPendingLocale } from "../localeActions";
+import { useWhiteboardDraftStore } from "../../features/whiteboard/whiteboardDrafts";
+import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat } from "../selectors";
@@ -76,6 +77,11 @@ function adoptDaemonLocale(
     if (settings !== null && settings.locale === "en" && localeStore.locale !== "en") {
       pushLocale(localeStore.locale);
     }
+    return;
+  }
+  // On a brand-new untouched daemon (`revision === 0`) still on default `"en"`, seed it with the detected OS locale.
+  if (settings !== null && (settings.revision ?? 0) === 0 && settings.locale === "en" && localeStore.locale !== "en") {
+    pushLocale(localeStore.locale);
     return;
   }
   if (!isLocale(settings?.locale)) return;
@@ -258,6 +264,8 @@ export function createConnectionActions(
   const scopedCacheReset = () => {
     buildOverlay.clear();
     settingsOverlay.clear();
+    dismissRemoteLocaleSync();
+    useWhiteboardDraftStore.getState().resetAll();
     return {
       snapshot: null,
       confirmedEpoch: null,
@@ -948,6 +956,11 @@ export function createConnectionActions(
         companionDevices,
       };
     });
+    if (!flushPendingLocale()) {
+      adoptDaemonLocale(client.mode, settings, (locale) => {
+        void get().updateSettings({ locale });
+      });
+    }
     // Reconcile Stage 2 against the latest same-epoch roster with bounded concurrency so removed IDs are discarded and added IDs are fetched.
     const fetchedCatalogs: Record<SeatId, CommandCatalog> = {};
     const fetchedBoards: Record<ProjectId, WhiteboardSnapshot> = {};
@@ -1023,11 +1036,6 @@ export function createConnectionActions(
           state.connectionState === "unauthorized" ? (client.mode === "companion" ? "reconnecting" : "connected") : state.connectionState,
       };
     });
-    if (!flushPendingLocale()) {
-      adoptDaemonLocale(client.mode, settings, (locale) => {
-        void get().updateSettings({ locale });
-      });
-    }
     const countNewAsUnread = countNewActivityUnreadKey === key;
     if (countNewAsUnread) countNewActivityUnreadKey = null;
     void useActivityStore.getState().reconcile(client, { scopeKey: key, countNewAsUnread });

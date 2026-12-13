@@ -284,6 +284,16 @@ pub fn render_world_skill_prompt(
     )
 }
 
+/// Renders a concise localized directive when the Guild language setting changes mid-session
+/// (or when a session starts without a provisioned World Skill file).
+pub fn render_language_change_note(locale: &str) -> String {
+    if normalize_locale(locale) == "zh-CN" {
+        "[语言设置更新] 请从这一轮起始终使用简体中文撰写你的回复、思考摘要、白板留言、任务标题与说明、固定产物、对话气泡和同伴私信（除非用户明确要求使用其他语言）。".to_string()
+    } else {
+        "[Language setting updated] From this turn onward, follow the user's language setting (English) for your replies, thinking/reasoning summaries, Whiteboard posts, quest titles/descriptions, pinned artifacts, speech bubbles, and peer messages (unless the user explicitly asks for another language).".to_string()
+    }
+}
+
 /// Prepends instructions from desktop project settings to a new turn.
 pub fn with_project_instructions(prompt: &str, instructions: Option<&str>) -> String {
     let clean = crate::redaction::strip_bidi_overrides(instructions.unwrap_or_default());

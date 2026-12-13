@@ -320,8 +320,8 @@
       background-color 120ms ease,
       color 120ms ease;
   }
-  .pcr-menu-item:hover,
-  .pcr-menu-item:focus-visible {
+  .pcr-menu-item:hover:not(:disabled),
+  .pcr-menu-item:focus-visible:not(:disabled) {
     background: var(--color-vellum);
     color: var(--color-ink);
     outline: none;
@@ -347,8 +347,8 @@
   .pcr-menu-item--danger {
     color: var(--color-rose-deep);
   }
-  .pcr-menu-item--danger:hover,
-  .pcr-menu-item--danger:focus-visible {
+  .pcr-menu-item--danger:hover:not(:disabled),
+  .pcr-menu-item--danger:focus-visible:not(:disabled) {
     background: color-mix(in srgb, var(--color-rose-hi) 22%, var(--color-parchment-elevated));
     color: var(--color-rose-deep);
   }

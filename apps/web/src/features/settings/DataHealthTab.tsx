@@ -9,6 +9,7 @@ import { en, useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton, GuildSelect, pushToast } from "../../ui";
 import type { ToneName } from "../../ui";
+import { writeClipboardText } from "../shared/clipboard";
 import { formatBytes, useFormatters } from "../shared/format";
 import { useClientQuery } from "../shared/useClientQuery";
 import { SettingsSection } from "./SettingsSection";
@@ -128,7 +129,7 @@ function Report({ report, loading, onReload }: { report: AppDiagnostics; loading
   const [tablesOpen, setTablesOpen] = useState(false);
   const copy = async (): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      await writeClipboardText(JSON.stringify(report, null, 2));
       pushToast({ tone: "success", title: t("data.copied") });
     } catch {
       pushToast({ tone: "danger", title: t("data.copyFailed") });

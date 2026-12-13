@@ -11,7 +11,12 @@ import type { TownObject } from "@acr/shared-types";
 
 import { cellKey } from "./IsoMath";
 import { resolveErrandTarget } from "./agentActions";
-import { hasStationChairForHome, resolveBuildPauseTransition, resolveSyncRestingTarget } from "./CharacterLayer";
+import {
+  hasStationChairForHome,
+  planSubagentTarget,
+  resolveBuildPauseTransition,
+  resolveSyncRestingTarget,
+} from "./CharacterLayer";
 import type { GridPoint } from "./types";
 import { getFurnitureManifest } from "./assetPacks";
 import { buildOccupancy, seatPlacementFor } from "./furnitureGeometry";
@@ -1510,6 +1515,102 @@ export function runIdleLifeTests(): { passed: number } {
       }
     }
     assert(farPicked === "far-only", "must fall back to far reachable decor when none exist within 20 tiles");
+
+    passed += 1;
+  }
+
+  // Independent subagent locomotion: never orbits when idle, holds during parent drag, walks independently on parent move.
+  {
+    const initialGoal = { gx: 3.5, gz: 3.5 };
+    const slot0 = planSubagentTarget({
+      parentGoal: initialGoal,
+      parentDragging: false,
+      slot: 0,
+      currentPos: { gx: 3.5, gz: 3.5 },
+      currentTarget: { gx: 3.5, gz: 3.5 },
+      pendingTarget: null,
+      delayS: 0,
+      dt: 0.016,
+      reduceMotion: true,
+    }).target;
+
+    // 1. Stationary unseated parent over many frames -> zero orbiting or drifting.
+    let target = slot0;
+    let pending: GridPoint | null = null;
+    let delayS = 0;
+    for (let i = 0; i < 120; i += 1) {
+      const step = planSubagentTarget({
+        parentGoal: initialGoal,
+        parentDragging: false,
+        slot: 0,
+        currentPos: slot0,
+        currentTarget: target,
+        pendingTarget: pending,
+        delayS,
+        dt: 0.05,
+        reduceMotion: false,
+      });
+      assert(!step.changed && step.target.gx === slot0.gx && step.target.gz === slot0.gz, "idle subagent never orbits or drifts");
+      target = step.target;
+      pending = step.pendingTarget;
+      delayS = step.delayS;
+    }
+
+    // 2. While parent is being dragged, subagent holds its own ground.
+    const duringDrag = planSubagentTarget({
+      parentGoal: { gx: 8.5, gz: 6.5 },
+      parentDragging: true,
+      slot: 0,
+      currentPos: slot0,
+      currentTarget: slot0,
+      pendingTarget: null,
+      delayS: 0,
+      dt: 0.05,
+      reduceMotion: false,
+    });
+    assert(!duringDrag.changed && duringDrag.pendingTarget === null, "subagent stays put while parent is dragged");
+
+    // 3. When parent moves to a new destination, subagent delays briefly (staggered per slot), then commits a full walking target (> 0.06 tiles).
+    const movedGoal = { gx: 8.5, gz: 6.5 };
+    const s0Start = planSubagentTarget({
+      parentGoal: movedGoal,
+      parentDragging: false,
+      slot: 0,
+      currentPos: slot0,
+      currentTarget: slot0,
+      pendingTarget: null,
+      delayS: 0,
+      dt: 0.016,
+      reduceMotion: false,
+    });
+    const s1Start = planSubagentTarget({
+      parentGoal: movedGoal,
+      parentDragging: false,
+      slot: 1,
+      currentPos: slot0,
+      currentTarget: slot0,
+      pendingTarget: null,
+      delayS: 0,
+      dt: 0.016,
+      reduceMotion: false,
+    });
+    assert(!s0Start.changed && s0Start.pendingTarget !== null, "subagent waits brief reaction delay before setting off");
+    assert(s1Start.delayS > s0Start.delayS, "different subagent slots stagger reaction timing independently");
+
+    const s0Commit = planSubagentTarget({
+      parentGoal: movedGoal,
+      parentDragging: false,
+      slot: 0,
+      currentPos: slot0,
+      currentTarget: s0Start.target,
+      pendingTarget: s0Start.pendingTarget,
+      delayS: s0Start.delayS,
+      dt: 0.2,
+      reduceMotion: false,
+    });
+    assert(s0Commit.changed, "subagent commits new target once reaction delay elapses");
+    const walkDist = Math.hypot(s0Commit.target.gx - slot0.gx, s0Commit.target.gz - slot0.gz);
+    assert(walkDist > 1.0, `subagent walks full distance independently instead of frame-by-frame sliding (got ${walkDist})`);
 
     passed += 1;
   }

@@ -394,6 +394,12 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
   const childId = boundedOptStr(record.childId, 160);
   const projectId = boundedOptStr(record.projectId, 160);
   const artifactId = boundedOptStr(record.artifactId, 160);
+  const attachmentId = boundedOptStr(record.attachmentId, 160);
+  const attachmentMime = boundedOptStr(record.attachmentMime, 128);
+  const attachmentSizeBytes =
+    typeof record.attachmentSizeBytes === "number" && Number.isFinite(record.attachmentSizeBytes) && record.attachmentSizeBytes >= 0
+      ? Math.floor(record.attachmentSizeBytes)
+      : undefined;
   const relPath = boundedOptStr(record.relPath, 512);
   const duplicateOf = boundedOptStr(record.duplicateOf, 160);
   if (
@@ -404,6 +410,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
   }
   if ((kind === "project_talk" || kind === "whiteboard" || kind === "project_changes") && !projectId) return null;
   if (kind === "artifact" && !artifactId) return null;
+  if (kind === "attachment" && !attachmentId) return null;
   if (kind === "file" && !relPath) return null;
   const focusLine = typeof record.focusLine === "number" && Number.isFinite(record.focusLine) && record.focusLine >= 1 ? Math.floor(record.focusLine) : undefined;
   const focusEndLine = typeof record.focusEndLine === "number" && Number.isFinite(record.focusEndLine) && record.focusEndLine >= 1 ? Math.floor(record.focusEndLine) : undefined;
@@ -416,6 +423,9 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
     ...(childId ? { childId } : {}),
     ...(projectId ? { projectId } : {}),
     ...(artifactId ? { artifactId } : {}),
+    ...(attachmentId ? { attachmentId } : {}),
+    ...(attachmentMime ? { attachmentMime } : {}),
+    ...(attachmentSizeBytes !== undefined ? { attachmentSizeBytes } : {}),
     ...(relPath ? { relPath } : {}),
     ...(focusLine !== undefined ? { focusLine } : {}),
     ...(focusEndLine !== undefined ? { focusEndLine } : {}),
@@ -499,6 +509,9 @@ function savePersistedWorkbench(workbench: WorkbenchState): void {
           ...(tab.childId ? { childId: tab.childId } : {}),
           ...(tab.projectId ? { projectId: tab.projectId } : {}),
           ...(tab.artifactId ? { artifactId: tab.artifactId } : {}),
+          ...(tab.attachmentId ? { attachmentId: tab.attachmentId } : {}),
+          ...(tab.attachmentMime ? { attachmentMime: tab.attachmentMime } : {}),
+          ...(tab.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: tab.attachmentSizeBytes } : {}),
           ...(tab.relPath ? { relPath: tab.relPath } : {}),
           ...(tab.focusLine !== undefined ? { focusLine: tab.focusLine } : {}),
           ...(tab.focusEndLine !== undefined ? { focusEndLine: tab.focusEndLine } : {}),

@@ -227,6 +227,8 @@ pub struct QueuedPrompt {
     pub revision: i64,
     pub created_at: DateTime<Utc>,
     pub held: Option<PromptHold>,
+    #[serde(default)]
+    pub is_command: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

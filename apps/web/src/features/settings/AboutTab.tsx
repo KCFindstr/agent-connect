@@ -8,6 +8,7 @@ import { useI18n } from "../../i18n";
 import { openExternalUrl } from "../../services/externalLinks";
 import { useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton, GuildPanel, cx, pushToast } from "../../ui";
+import { writeClipboardText } from "../shared/clipboard";
 import { useClientQuery } from "../shared/useClientQuery";
 import { AppUpdateSection } from "./AppUpdateSection";
 import { SettingsSection } from "./SettingsSection";
@@ -120,11 +121,10 @@ export function AboutTab(): ReactElement {
 
   const copyFullCommit = async (): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(APP_INFO.commitFull);
+      await writeClipboardText(APP_INFO.commitFull);
       setCommitCopied(true);
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCommitCopied(false), 1800);
-      pushToast({ tone: "success", title: t("about.commitCopied") });
     } catch {
       pushToast({ tone: "danger", title: t("about.copyFailed") });
     }
@@ -132,7 +132,7 @@ export function AboutTab(): ReactElement {
 
   const copyBuildInfo = async (): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(formatBuildSummary({ daemonVersion, transport: runtimeLabel }));
+      await writeClipboardText(formatBuildSummary({ daemonVersion, transport: runtimeLabel }));
       pushToast({ tone: "success", title: t("about.copied") });
     } catch {
       pushToast({ tone: "danger", title: t("about.copyFailed") });

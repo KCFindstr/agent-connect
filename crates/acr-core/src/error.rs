@@ -36,6 +36,8 @@ pub enum RejectionCode {
     AttachmentStoreFull,
     #[serde(rename = "files_not_steerable")]
     FilesNotSteerable,
+    #[serde(rename = "command_not_steerable")]
+    CommandNotSteerable,
     RevisionConflict,
     InvalidPersona,
     SeatNotFound,

@@ -15,6 +15,7 @@ import { CommandPaletteModal } from "../features/palette";
 import type { ProjectShowcaseNavigator } from "../features/project-showcase";
 import { loadProjectShowcaseModal } from "../features/project-showcase";
 import { loadSearchModal, useSearchHotkey } from "../features/search";
+import { RemoteLocaleSyncModal } from "../features/shared/RemoteLocaleSyncModal";
 import { TrustReviewModal } from "../features/trust";
 import { probeHarnesses, useGuildStore, useUiStore } from "../stores";
 import { offerFirstRunSetup, useSetupWizard } from "../stores/setupWizardStore";
@@ -133,6 +134,7 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
         </>
       ) : null}
       <TrustReviewModal />
+      <RemoteLocaleSyncModal />
     </>
   );
 }

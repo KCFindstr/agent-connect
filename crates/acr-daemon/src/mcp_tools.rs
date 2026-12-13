@@ -42,6 +42,27 @@ use crate::world_room::{
     WORLD_LOOK_OTHER_PROJECT_STATIONS_CAP, WORLD_LOOK_RADIUS_TILES,
 };
 
+/// Accepts JSON integers and exact integral floats within the IEEE-754 f64 exact integer range
+/// (`|f| <= 2^53`), matching ACP's preapproved `acr_world` argument validator.
+fn json_integral_i64(value: &Value) -> Option<i64> {
+    if let Some(i) = value.as_i64() {
+        return Some(i);
+    }
+    let f = value.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+fn json_integral_u64(value: &Value) -> Option<u64> {
+    if let Some(u) = value.as_u64() {
+        return Some(u);
+    }
+    json_integral_i64(value).and_then(|i| u64::try_from(i).ok())
+}
+
 /// How another project's agent is named while the Guild scopes agents to projects.
 const OTHER_POD_PEER: &str = "Guild Peer (Other Pod)";
 /// Most shared furniture or other-pod entries one `world_look` lists.
@@ -220,7 +241,8 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "cursor": { "type": "integer" }
+                    "cursor": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }),
         ),
@@ -517,7 +539,7 @@ impl WorldToolHandler {
                 let campus = args.get("scope").and_then(Value::as_str) == Some("campus");
                 let radius = args
                     .get("radius")
-                    .and_then(Value::as_i64)
+                    .and_then(json_integral_i64)
                     .map(|r| {
                         r.clamp(
                             i64::from(WORLD_LOOK_MIN_RADIUS_TILES),
@@ -820,10 +842,10 @@ impl WorldToolHandler {
                     .load_guild_settings()
                     .await?
                     .scope_agents_to_projects;
-                let after_seq = args.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
+                let after_seq = args.get("after_seq").and_then(json_integral_u64).unwrap_or(0);
                 let limit =
                     args.get("limit")
-                        .and_then(Value::as_u64)
+                        .and_then(json_integral_u64)
                         .map_or(ROOM_LOG_PAGE, |limit| {
                             usize::try_from(limit)
                                 .unwrap_or(ROOM_LOG_PAGE)
@@ -1063,7 +1085,7 @@ impl WorldToolHandler {
             "board_list_artifacts" => {
                 let limit = args
                     .get("limit")
-                    .and_then(Value::as_i64)
+                    .and_then(json_integral_i64)
                     .unwrap_or(20)
                     .clamp(1, 50) as usize;
                 let artifacts = self.store.list_whiteboard_artifacts(&project.id).await?;
@@ -1119,8 +1141,8 @@ impl WorldToolHandler {
                         "artifact_belongs_to_another_project",
                     ));
                 }
-                let start_line_arg = args.get("start_line").and_then(Value::as_i64);
-                let end_line_arg = args.get("end_line").and_then(Value::as_i64);
+                let start_line_arg = args.get("start_line").and_then(json_integral_i64);
+                let end_line_arg = args.get("end_line").and_then(json_integral_i64);
                 if let (Some(s), Some(e)) = (start_line_arg, end_line_arg) {
                     if e < s {
                         return Ok(McpToolOutcome::denied(
@@ -1131,7 +1153,7 @@ impl WorldToolHandler {
                 }
                 let max_bytes = args
                     .get("max_bytes")
-                    .and_then(Value::as_i64)
+                    .and_then(json_integral_i64)
                     .unwrap_or(65_536)
                     .clamp(1, 131_072) as usize;
                 let blob_path = content_addressed_blob_path(&self.blobs_dir, &artifact.sha256)?;
@@ -1506,10 +1528,15 @@ impl WorldToolHandler {
 
                 match tool_name {
                     "board_read" => {
-                        let cursor = args.get("cursor").and_then(Value::as_i64);
+                        let cursor = args.get("cursor").and_then(json_integral_i64);
+                        let limit = args
+                            .get("limit")
+                            .and_then(json_integral_i64)
+                            .unwrap_or(30)
+                            .clamp(1, 50) as u32;
                         let page = self
                             .store
-                            .read_guild_board_deltas(&project.id, &seat.seat_id, cursor, 30)
+                            .read_guild_board_deltas(&project.id, &seat.seat_id, cursor, limit)
                             .await?;
                         self.notify_inbox();
                         Ok(McpToolOutcome::ok(serde_json::to_value(page)?))
@@ -1730,7 +1757,7 @@ impl WorldToolHandler {
                             .to_string();
                         let expected_version = args
                             .get("expected_version")
-                            .and_then(Value::as_i64)
+                            .and_then(json_integral_i64)
                             .unwrap_or(0);
                         match self
                             .store
@@ -1804,7 +1831,7 @@ impl WorldToolHandler {
                             .to_string();
                         let expected_version = args
                             .get("expected_version")
-                            .and_then(Value::as_i64)
+                            .and_then(json_integral_i64)
                             .unwrap_or(0);
                         let status = match args.get("status") {
                             None => None,
@@ -2172,5 +2199,61 @@ mod tests {
         let saw_move = std::iter::from_fn(|| events.try_recv().ok())
             .any(|ev| matches!(ev, DaemonEvent::SeatMoveRequested { .. }));
         assert!(!saw_move, "must not emit SeatMoveRequested without a physical whiteboard");
+    }
+
+    #[tokio::test]
+    async fn board_read_and_task_updates_accept_integral_json_floats() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat_id: SeatId = "seat-claude-lead".into();
+
+        // Post 3 whiteboard messages, then read with integral float `limit: 1.0`.
+        for idx in 1..=3 {
+            let mut post_args = Map::new();
+            post_args.insert("message".into(), json!(format!("Note #{idx}")));
+            let res = daemon
+                .tools()
+                .handle_call(&seat_id, "conn-wb", "board_post", &post_args)
+                .await
+                .unwrap();
+            assert!(!res.denied);
+        }
+
+        let mut read_args = Map::new();
+        read_args.insert("cursor".into(), json!(0.0));
+        read_args.insert("limit".into(), json!(1.0));
+        let page = daemon
+            .tools()
+            .handle_call(&seat_id, "conn-wb", "board_read", &read_args)
+            .await
+            .unwrap();
+        assert!(!page.denied);
+        let posts = page.structured_content["posts"].as_array().unwrap();
+        assert_eq!(posts.len(), 1, "limit: 1.0 must bound board_read to 1 post");
+
+        // Also verify `board_update_task` accepts integral float `expected_version`.
+        let created = daemon
+            .store()
+            .create_whiteboard_task_with_assignee_authorized(
+                &Principal::Desktop,
+                &"proj-starter-guild".into(),
+                "Float version task",
+                "",
+                Some(&seat_id),
+            )
+            .await
+            .unwrap();
+        let mut upd_args = Map::new();
+        upd_args.insert("task_id".into(), json!(created.task_id));
+        upd_args.insert("expected_version".into(), json!(created.version as f64));
+        upd_args.insert("status".into(), json!("in_progress"));
+        let upd = daemon
+            .tools()
+            .handle_call(&seat_id, "conn-wb", "board_update_task", &upd_args)
+            .await
+            .unwrap();
+        assert!(!upd.denied, "expected_version as integral float must succeed: {:?}", upd);
+        assert_eq!(upd.structured_content["status"], json!("in_progress"));
     }
 }

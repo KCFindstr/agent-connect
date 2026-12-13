@@ -14,6 +14,7 @@ import { useGuildStore } from "../../stores";
 import { GuildButton, GuildTextField } from "../../ui";
 import { AgentPicker } from "../shared/AgentPicker";
 import { QuestDescriptionEditor } from "./QuestDescriptionEditor";
+import { DEFAULT_NEW_QUEST_DRAFT, useWhiteboardDraftStore } from "./whiteboardDrafts";
 
 export interface NewQuestFormProps {
   pod: ProjectPod;
@@ -26,24 +27,30 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
   const descriptionId = useId();
   const ime = useImeGuard();
   const createWhiteboardTask = useGuildStore((state) => state.createWhiteboardTask);
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [assignee, setAssignee] = useState<SeatId | null>(null);
-  const [busy, setBusy] = useState(false);
+  const draft = useWhiteboardDraftStore((state) => state.newQuestByPod[pod.id] ?? DEFAULT_NEW_QUEST_DRAFT);
+  const patchNewQuest = useWhiteboardDraftStore((state) => state.patchNewQuest);
+  const beginNewQuestSave = useWhiteboardDraftStore((state) => state.beginNewQuestSave);
+  const finishNewQuestSave = useWhiteboardDraftStore((state) => state.finishNewQuestSave);
+  const clearNewQuest = useWhiteboardDraftStore((state) => state.clearNewQuest);
+  const { title, description, assignee, saving: busy } = draft;
   const [uploading, setUploading] = useState(false);
 
   const selectedSeat = assignee ? (podSeats.find((seat) => seat.seatId === assignee) ?? null) : null;
 
   const submit = async (): Promise<void> => {
     if (!title.trim() || busy || uploading) return;
-    setBusy(true);
+    const submittedRevision = beginNewQuestSave(pod.id);
+    if (submittedRevision === null) return;
     const ok = await createWhiteboardTask(pod.id, title, description.trim(), assignee);
-    setBusy(false);
-    if (ok) onDone();
+    const cleared = finishNewQuestSave(pod.id, submittedRevision, ok);
+    if (cleared) {
+      onDone();
+    }
   };
 
   const cancel = (): void => {
     if (busy || uploading) return;
+    clearNewQuest(pod.id);
     onDone();
   };
 
@@ -61,7 +68,8 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
         placeholder={t("whiteboard.quests.titlePlaceholder")}
         value={title}
         maxLength={200}
-        onValueChange={setTitle}
+        disabled={busy}
+        onValueChange={(nextTitle) => patchNewQuest(pod.id, { title: nextTitle })}
         onEnter={() => void submit()}
       />
       <div className="flex flex-col gap-1">
@@ -72,7 +80,7 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
           id={descriptionId}
           projectId={pod.id}
           value={description}
-          onChange={setDescription}
+          onChange={(nextDescription) => patchNewQuest(pod.id, { description: nextDescription })}
           disabled={busy}
           maxLength={8000}
           placeholder={t("whiteboard.quests.descriptionPlaceholder")}
@@ -93,14 +101,14 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
               ariaLabel={t("whiteboard.quests.assignTo")}
               menuTitle={t("whiteboard.quests.assignTo")}
               disabled={busy}
-              onSelectSeat={setAssignee}
+              onSelectSeat={(seatId: SeatId) => patchNewQuest(pod.id, { assignee: seatId })}
               extraOptions={[
                 {
                   key: "unassigned",
                   label: t("whiteboard.quests.unassigned"),
                   iconKind: "unassigned",
                   active: assignee === null,
-                  onSelect: () => setAssignee(null),
+                  onSelect: () => patchNewQuest(pod.id, { assignee: null }),
                 },
               ]}
             />

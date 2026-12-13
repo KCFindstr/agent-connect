@@ -24,8 +24,9 @@ import { collectMarkdownRefs, resolveMarkdownRefs } from "../shared/markdownRefs
 import { AgentChip } from "../shared/RichChips";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { WhiteboardComposer } from "./WhiteboardComposer";
+import { type WhiteboardChannelFilter, useWhiteboardDraftStore } from "./whiteboardDrafts";
 
-type ChannelFilter = "all" | "guild" | "native";
+type ChannelFilter = WhiteboardChannelFilter;
 
 function PostCard({
   post,
@@ -146,7 +147,10 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   const interactive = useUiStore((state) => state.workbenchHosted);
   const loadWhiteboardPostsPage = useGuildStore((state) => state.loadWhiteboardPostsPage);
   const nativeTeam = pod.collaborationMode === "native_team";
-  const [filter, setFilter] = useState<ChannelFilter>(nativeTeam ? "native" : "all");
+  const storedFilter = useWhiteboardDraftStore((state) => state.commsFilterByPod[pod.id]);
+  const setStoredFilter = useWhiteboardDraftStore((state) => state.setCommsFilter);
+  const filter: ChannelFilter = nativeTeam ? "native" : (storedFilter ?? "all");
+  const setFilter = useCallback((next: ChannelFilter) => setStoredFilter(pod.id, next), [pod.id, setStoredFilter]);
   // Track older history and exhaustion per channel so an older native post in "All" never skips unpaged guild posts.
   const [olderGuildPosts, setOlderGuildPosts] = useState<WhiteboardFeedPost[]>([]);
   const [olderNativePosts, setOlderNativePosts] = useState<WhiteboardFeedPost[]>([]);

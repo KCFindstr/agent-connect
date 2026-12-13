@@ -1,7 +1,7 @@
 /** Which account's quota an agent's ring shows. */
 import type { AccountQuotaRecord, FourLedgersSnapshot, SeatInstance } from "@acr/shared-types";
 
-import { quotaForSeat } from "./selectors";
+import { quotaForSeat, seatQuotaWindows } from "./selectors";
 import { windowName } from "../features/stats/quotaMath";
 
 function assert(condition: boolean, message: string): void {
@@ -64,6 +64,42 @@ export function runQuotaForSeatTests(): { passed: number } {
   const parsedWeekly = windowName("3p-weekly");
   assert(parsed5h.span === "5h" && parsed5h.limit === "gemini", "parses gemini-5h window");
   assert(parsedWeekly.span === "7d" && parsedWeekly.limit === "3p", "parses 3p-weekly window");
+
+  // Multi-window selector returns both 5h and 7d quotas within the matching model group.
+  const gemWindows = seatQuotaWindows(agyLedgers, gemSeat, [gemSeat, thirdPartyAgySeat]);
+  assert(
+    gemWindows.kind === "matched" &&
+      gemWindows.windows.fiveHour?.limitBucket === "gemini-5h" &&
+      gemWindows.windows.sevenDay?.limitBucket === "gemini-weekly",
+    "Gemini model on Agy resolves both gemini-5h and gemini-weekly windows",
+  );
+  const thirdWindows = seatQuotaWindows(agyLedgers, thirdPartyAgySeat, [gemSeat, thirdPartyAgySeat]);
+  assert(
+    thirdWindows.kind === "matched" &&
+      thirdWindows.windows.fiveHour?.limitBucket === "3p-5h" &&
+      thirdWindows.windows.sevenDay?.limitBucket === "3p-weekly",
+    "3p model on Agy resolves both 3p-5h and 3p-weekly windows",
+  );
+  const codexWindows = seatQuotaWindows(shared, a, seats);
+  assert(
+    codexWindows.kind === "matched" &&
+      codexWindows.windows.fiveHour?.utilization === 0.6 &&
+      codexWindows.windows.sevenDay?.utilization === 0.2,
+    "Codex seat resolves both 5h and 7d shared account windows",
+  );
+  const codexSparkLedgers = ledgers(
+    quota("openai-codex", "local", "codex_spark:five_hour", 0.99, "2026-12-03T10:05:00.000Z"),
+    quota("openai-codex", "local", "codex:five_hour", 0.35, "2026-12-03T10:00:00.000Z"),
+    quota("openai-codex", "local", "codex:seven_day", 0.45, "2026-12-03T10:00:00.000Z"),
+  );
+  const regularCodex = seat("codex-reg", "codex", "gpt-5.5-codex", "gpt");
+  const regularCodexWindows = seatQuotaWindows(codexSparkLedgers, regularCodex, [regularCodex]);
+  assert(
+    regularCodexWindows.kind === "matched" &&
+      regularCodexWindows.windows.fiveHour?.limitBucket === "codex:five_hour" &&
+      regularCodexWindows.windows.sevenDay?.limitBucket === "codex:seven_day",
+    "Regular Codex seat prefers general codex:* windows over newer codex_spark:* buckets",
+  );
   passed += 1;
   return { passed };
 }

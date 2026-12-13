@@ -13,7 +13,8 @@ use acr_core::commands::CommandExecClass;
 use acr_core::domain::{ApprovalMode, AutonomyMode, CollaborationMode, HarnessKind, TrustProfile};
 use acr_core::runtime::{SessionFence, ThreadScope};
 use acr_drivers::acp::wire::{
-    drain_active_subagent_events, normalize_acp_frame, AcpInboundFrame, AcpNormalizerState,
+    drain_active_subagent_events, is_acp_subagent_tool, normalize_acp_frame, AcpInboundFrame,
+    AcpNormalizerState,
 };
 use acr_drivers::acp::{AcpVendor, GenericAcpDriver};
 use acr_drivers::claude::wire::{
@@ -141,6 +142,34 @@ fn agy_live_interleaved_turn_preserves_text_tool_text_order() {
 }
 
 #[test]
+fn acp_identifies_launches_without_matching_tool_arguments_or_status_titles() {
+    for (title, launches) in [
+        ("Run invoke_subagent", true),
+        ("Agent: Scout", true),
+        ("spawn_agent", true),
+        ("Subagent", true),
+        ("Run wait_for_subagents", false),
+        ("File src/SubagentsTab.tsx", false),
+        ("Run rg spawn_agent", false),
+    ] {
+        let detected = is_acp_subagent_tool(None, Some(title), None, None);
+        assert_eq!(detected, launches, "{title}");
+    }
+    assert!(!is_acp_subagent_tool(
+        Some("agent_status"),
+        Some("Subagent status"),
+        Some("other"),
+        None,
+    ));
+    assert!(is_acp_subagent_tool(
+        None,
+        None,
+        Some("other"),
+        Some(&json!({"Role": "Scout", "TypeName": "research"})),
+    ));
+}
+
+#[test]
 fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_skips_replay() {
     let mut state = AcpNormalizerState {
         bound_session_id: Some("agy-sub-1".into()),
@@ -252,6 +281,40 @@ fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_sk
     }));
     assert!(state.active_subagents.contains_key("call_12094582542573895882"));
 
+    // Synthetic follow-ups: a wait tool and a file title mentioning subagents are
+    // ordinary lead calls. Neither should create a second child before turn end.
+    for (id, name, title) in [
+        ("wait", "wait_for_subagents", "Run wait_for_subagents"),
+        ("read", "read_file", "File src/SubagentsTab.tsx"),
+    ] {
+        let tool: AcpInboundFrame = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-sub-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "name": name,
+                    "title": title,
+                    "kind": "other",
+                    "status": "in_progress"
+                }
+            }
+        }))
+        .unwrap();
+        let result = normalize_acp_frame(&f, &mut state, &tool);
+        assert_eq!(
+            state.active_subagents.len(),
+            1,
+            "{name} spawned a phantom child"
+        );
+        assert!(matches!(
+            &result.events[0].1.event,
+            DriverEvent::ToolStarted { tool_call_id, child_id: None, .. } if tool_call_id == id
+        ));
+    }
+
     // 3. Lead turn ends -> drain emits SubagentEvent::Completed on control lane.
     let drained = drain_active_subagent_events(
         &f,
@@ -281,6 +344,98 @@ fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_sk
         "HistoryReplay must not spawn live subagents"
     );
     assert!(state.active_subagents.is_empty());
+}
+
+#[test]
+fn agy_confirmed_stops_retire_only_the_requested_async_children() {
+    let mut state = AcpNormalizerState {
+        bound_session_id: Some("agy-stop".into()),
+        active_turn_id: Some("turn".into()),
+        is_antigravity: true,
+        ..Default::default()
+    };
+    let f = fence("agy-stop");
+    let send = |state: &mut AcpNormalizerState, update: Value| {
+        let frame = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "agy-stop", "update": update}
+        }))
+        .unwrap();
+        normalize_acp_frame(&f, state, &frame).events
+    };
+    let launch = |state: &mut AcpNormalizerState, id: &str, output: Value| {
+        send(
+            state,
+            json!({
+                "sessionUpdate": "tool_call", "toolCallId": id,
+                "name": "invoke_subagent", "status": "in_progress"
+            }),
+        );
+        send(
+            state,
+            json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": id,
+                "status": "completed", "rawOutput": output
+            }),
+        );
+    };
+    let manage = |id: &str, action: &str| {
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": id, "name": "manage_subagents",
+            "status": "in_progress", "args": {"Action": action, "ConversationIds": ["conv-b"]}
+        })
+    };
+    let result = |id: &str, status: &str| {
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status,
+            "content": [{"content":{"text":"Successfully killed 1 subagent(s) and their descendants."}}]
+        })
+    };
+    launch(&mut state, "a", json!({"conversationId":"conv-a"}));
+    launch(&mut state, "b", json!("conversationId: \"conv-b\""));
+    send(&mut state, manage("list", "list"));
+    assert!(state.pending_subagent_stops.is_empty());
+    let mut unknown = manage("unknown", "kill");
+    unknown["args"]["ConversationIds"] = json!(["missing"]);
+    send(&mut state, unknown);
+    send(&mut state, result("unknown", "completed"));
+    send(&mut state, manage("partial", "kill_all"));
+    send(&mut state, result("partial", "completed"));
+    state.quarantining_load_replay = true;
+    send(&mut state, manage("old", "kill"));
+    state.quarantining_load_replay = false;
+    send(&mut state, result("old", "completed"));
+    send(&mut state, manage("failed", "kill"));
+    send(&mut state, result("failed", "failed"));
+    assert!(state.pending_subagent_stops.is_empty());
+    send(&mut state, manage("stop", "kill"));
+    assert_eq!(state.active_subagents.len(), 2);
+    let events = send(&mut state, result("stop", "completed"));
+    assert!(events.iter().any(|(control, e)| *control && matches!(
+        &e.event,
+        DriverEvent::Subagent { event: SubagentEvent::Completed { child_id, .. } } if child_id == "b"
+    )));
+    assert!(events
+        .iter()
+        .any(|(_, e)| matches!(e.event, DriverEvent::ToolCompleted { .. })));
+    assert_eq!(state.active_subagents.len(), 1);
+    assert!(state.active_subagents.contains_key("a"));
+
+    send(&mut state, manage("all", "kill_all"));
+    launch(&mut state, "later", Value::Null);
+    send(&mut state, result("all", "completed"));
+    assert_eq!(state.active_subagents.len(), 1);
+    assert!(state.active_subagents.contains_key("later"));
+    send(&mut state, manage("pending", "kill_all"));
+    let remaining = drain_active_subagent_events(
+        &f,
+        &mut state,
+        EventOrigin::LiveTurn,
+        &TurnOutcome::Completed,
+        Utc::now(),
+    );
+    assert_eq!(remaining.len(), 1);
+    assert!(state.pending_subagent_stops.is_empty());
 }
 
 #[tokio::test]
@@ -1247,4 +1402,213 @@ fn claude_builtin_skills_and_terminal_commands_are_deduplicated_with_pty_only_pr
     assert!(updated_catalog
         .iter()
         .any(|e| e.command_id == "plugin:unity:using-unity"));
+}
+
+#[test]
+fn claude_child_summary_fallback_respects_thinking_only_and_snapshot_only_children() {
+    let mut state = ClaudeNormalizerState::default();
+    let f = fence("claude-sess-fallback");
+
+    // 1. Child A: emits ONLY thinking, then TaskNotification with summary -> summary MUST emit!
+    let start_a: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "task-think-only",
+        "tool_use_id": "tu-think-only",
+        "description": "Analyze logs"
+    }))
+    .unwrap();
+    normalize_claude_frame(&f, &mut state, start_a).unwrap();
+
+    let think_a: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "stream_event",
+        "parent_tool_use_id": "tu-think-only",
+        "event": {
+            "type": "content_block_delta",
+            "delta": { "type": "thinking_delta", "thinking": "Scanning traces..." }
+        }
+    }))
+    .unwrap();
+    let think_evs = normalize_claude_frame(&f, &mut state, think_a).unwrap();
+    assert!(think_evs
+        .iter()
+        .any(|(_, ev)| matches!(ev.event, DriverEvent::Thinking { .. })));
+
+    let notify_a: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task-think-only",
+        "status": "completed",
+        "summary": "Found 2 errors in trace."
+    }))
+    .unwrap();
+    let notify_a_evs = normalize_claude_frame(&f, &mut state, notify_a).unwrap();
+    assert!(
+        notify_a_evs.iter().any(|(_, ev)| matches!(
+            (&ev.thread_scope, &ev.event),
+            (
+                ThreadScope::Child { child_id, .. },
+                DriverEvent::AssistantSnapshot { text, .. }
+            ) if child_id == "task-think-only" && text == "Found 2 errors in trace."
+        )),
+        "thinking-only child must still emit TaskNotification summary as AssistantSnapshot"
+    );
+
+    // 2. Child B: emits Assistant snapshot WITHOUT prior text deltas -> TaskNotification summary MUST NOT duplicate!
+    let start_b: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "task-snap-only",
+        "tool_use_id": "tu-snap-only",
+        "description": "Summarize diff"
+    }))
+    .unwrap();
+    normalize_claude_frame(&f, &mut state, start_b).unwrap();
+
+    let snap_b: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "assistant",
+        "parent_tool_use_id": "tu-snap-only",
+        "message": {
+            "id": "msg-child-b",
+            "content": [{ "type": "text", "text": "Diff looks clean." }]
+        }
+    }))
+    .unwrap();
+    let snap_b_evs = normalize_claude_frame(&f, &mut state, snap_b).unwrap();
+    assert!(snap_b_evs.iter().any(|(_, ev)| matches!(
+        (&ev.thread_scope, &ev.event),
+        (
+            ThreadScope::Child { child_id, .. },
+            DriverEvent::AssistantSnapshot { text, .. }
+        ) if child_id == "task-snap-only" && text == "Diff looks clean."
+    )));
+
+    let notify_b: ClaudeInboundFrame = serde_json::from_value(json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task-snap-only",
+        "status": "completed",
+        "summary": "Diff looks clean."
+    }))
+    .unwrap();
+    let notify_b_evs = normalize_claude_frame(&f, &mut state, notify_b).unwrap();
+    assert!(
+        !notify_b_evs
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::AssistantSnapshot { .. })),
+        "child that already emitted an Assistant snapshot must not get duplicate summary snapshot"
+    );
+}
+
+#[test]
+fn codex_collab_completion_does_not_duplicate_already_streamed_child_reply() {
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("thread-root".into()),
+        ..Default::default()
+    };
+    let f = fence("thread-root");
+
+    // Register two child threads via collabAgentToolCall start.
+    let spawn_collab: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/started",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root",
+            "item": {
+                "type": "collabAgentToolCall",
+                "id": "call-collab-1",
+                "tool": "spawn_agent",
+                "status": "inProgress",
+                "senderThreadId": "thread-root",
+                "receiverThreadIds": ["child-streamed", "child-silent"],
+                "prompt": "Check both modules"
+            }
+        }
+    }))
+    .unwrap();
+    normalize_codex_frame(&f, &mut state, &spawn_collab);
+
+    // Child 1 streams an agentMessage delta and finishes its own turn BEFORE parent collab completes.
+    let child_delta: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/agentMessage/delta",
+        "params": {
+            "threadId": "child-streamed",
+            "turnId": "turn-child-1",
+            "itemId": "item-child-1",
+            "delta": "Streamed answer from child 1"
+        }
+    }))
+    .unwrap();
+    let delta_evs = normalize_codex_frame(&f, &mut state, &child_delta);
+    assert!(delta_evs.iter().any(|(_, ev)| matches!(
+        (&ev.thread_scope, &ev.event),
+        (
+            ThreadScope::Child { child_id, .. },
+            DriverEvent::AssistantDelta { text_delta, .. }
+        ) if child_id == "child-streamed" && text_delta == "Streamed answer from child 1"
+    )));
+
+    let child_turn_done: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "child-streamed",
+            "turn": {
+                "id": "turn-child-1",
+                "status": "completed",
+                "items": []
+            }
+        }
+    }))
+    .unwrap();
+    normalize_codex_frame(&f, &mut state, &child_turn_done);
+
+    // Later, parent collabAgentToolCall completes with final messages for both children.
+    let collab_done: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root",
+            "item": {
+                "type": "collabAgentToolCall",
+                "id": "call-collab-1",
+                "tool": "wait",
+                "status": "completed",
+                "senderThreadId": "thread-root",
+                "receiverThreadIds": ["child-streamed", "child-silent"],
+                "agentsStates": {
+                    "child-streamed": {
+                        "status": "completed",
+                        "message": "Streamed answer from child 1"
+                    },
+                    "child-silent": {
+                        "status": "completed",
+                        "message": "Fallback answer from child 2"
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let collab_done_evs = normalize_codex_frame(&f, &mut state, &collab_done);
+
+    assert!(
+        !collab_done_evs.iter().any(|(_, ev)| matches!(
+            (&ev.thread_scope, &ev.event),
+            (
+                ThreadScope::Child { child_id, .. },
+                DriverEvent::AssistantSnapshot { .. }
+            ) if child_id == "child-streamed"
+        )),
+        "already-streamed child must not receive duplicate collab AssistantSnapshot after turn/completed"
+    );
+    assert!(
+        collab_done_evs.iter().any(|(_, ev)| matches!(
+            (&ev.thread_scope, &ev.event),
+            (
+                ThreadScope::Child { child_id, .. },
+                DriverEvent::AssistantSnapshot { text, .. }
+            ) if child_id == "child-silent" && text == "Fallback answer from child 2"
+        )),
+        "child that never streamed directly must receive fallback collab AssistantSnapshot"
+    );
 }

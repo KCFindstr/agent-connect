@@ -5,7 +5,7 @@ import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useState } from "react";
 
 import { useI18n } from "../../../i18n";
-import { toDaemonClientError } from "../../../services";
+import { rejectionMessage, toDaemonClientError } from "../../../services";
 import { useGuildStore } from "../../../stores";
 import { getClient } from "../../../stores/guild/support";
 import { GuildButton, pushToast } from "../../../ui";
@@ -69,7 +69,7 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
         if (outcome === "already_started") setEditing(null);
         return true;
       } catch (error) {
-        pushToast({ tone: "warning", title: t("composer.queue.failed"), message: toDaemonClientError(error).message });
+        pushToast({ tone: "warning", title: t("composer.queue.failed"), message: rejectionMessage(toDaemonClientError(error)) });
         return false;
       } finally {
         setBusy(false);
@@ -96,8 +96,13 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
     <ol aria-label={t("composer.queue.title", { count: prompts.length })} className="pcr-scroll flex max-h-[11rem] min-w-0 flex-col gap-1 overflow-y-auto">
       {prompts.map((prompt) => {
         const draft = editing?.id === prompt.operationId ? editing : null;
-        const canSteer = !running || (options?.steer.supported === true && (prompt.attachments.length === 0 || options.steer.files));
-        const note = [prompt.origin === "user" ? null : t(`composer.queue.from.${prompt.origin}`), prompt.held === null ? null : t(`composer.queue.held.${prompt.held}`)].filter(Boolean).join(" · ");
+        const isCommand = prompt.isCommand === true;
+        const canSteer = !running || (!isCommand && options?.steer.supported === true && (prompt.attachments.length === 0 || options.steer.files));
+        const note = [
+          prompt.origin === "user" ? null : t(`composer.queue.from.${prompt.origin}`),
+          prompt.held === null ? null : t(`composer.queue.held.${prompt.held}`),
+          running && isCommand ? t("composer.queue.commandWaitsTurn") : null,
+        ].filter(Boolean).join(" · ");
         return (
           <li key={prompt.operationId} className="flex min-w-0 flex-col gap-1 rounded-xl border-[1.5px] border-dashed border-gold/60 bg-parchment-elevated/80 px-2 py-1">
             {draft ? (

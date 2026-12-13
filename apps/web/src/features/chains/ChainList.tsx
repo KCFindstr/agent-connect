@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import { findPod, findSeat, useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import type { ToneName } from "../../ui";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton } from "../../ui";
 import { useFormatters } from "../shared/format";
 import { isActive, startsWhen } from "./chainMath";
 import { useChains } from "./useChains";
@@ -117,8 +117,7 @@ export function ChainList({ projectId }: { projectId: ProjectId | null }): React
   const stopAll = async (): Promise<void> => {
     setBusy(true);
     try {
-      const { stopped } = await getClient().stopAllCausalChains(projectId);
-      pushToast({ tone: "success", title: t(stopped === 1 ? "chains.stopped.one" : "chains.stopped.many", { count: stopped }) });
+      await getClient().stopAllCausalChains(projectId);
       reload();
     } catch (caught) {
       reportError(caught);

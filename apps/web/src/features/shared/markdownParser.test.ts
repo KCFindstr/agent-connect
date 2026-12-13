@@ -303,5 +303,58 @@ export function runMarkdownParserTests(): { passed: number } {
     passed += 1;
   }
 
+  // Ordered lists preserve numbering across blank lines, nested sub-lists, indented blocks, and custom start values.
+  {
+    const looseAndNested = parseMarkdown([
+      "1. First item",
+      "   - Nested bullet A",
+      "   - Nested bullet B",
+      "",
+      "2. Second item",
+      "   ```ts",
+      "   const ok = true;",
+      "   ```",
+      "",
+      "   Follow-up paragraph inside item 2.",
+      "",
+      "3. Third item",
+    ].join("\n"));
+
+    assert(looseAndNested.blocks.length === 1 && looseAndNested.blocks[0]?.kind === "list", "loose/nested ordered list stays a single list block");
+    const list = looseAndNested.blocks[0];
+    assert(list.ordered && list.items.length === 3, "ordered list keeps all 3 items together");
+    assert(
+      list.items[0]?.blocks?.length === 1 &&
+        list.items[0].blocks[0]?.kind === "list" &&
+        !list.items[0].blocks[0].ordered &&
+        list.items[0].blocks[0].items.length === 2,
+      "nested unordered sub-list attaches to item 1",
+    );
+    assert(
+      list.items[1]?.blocks?.length === 2 &&
+        list.items[1].blocks[0]?.kind === "code" &&
+        list.items[1].blocks[1]?.kind === "paragraph",
+      "nested fenced code block and indented paragraph attach to item 2",
+    );
+
+    const resumedList = parseMarkdown([
+      "1. First",
+      "",
+      "Interlude paragraph.",
+      "",
+      "4. Fourth",
+      "5. Fifth",
+    ].join("\n"));
+    assert(resumedList.blocks.length === 3, "interrupting paragraph splits lists");
+    assert(
+      resumedList.blocks[2]?.kind === "list" &&
+        resumedList.blocks[2].ordered &&
+        resumedList.blocks[2].start === 4 &&
+        resumedList.blocks[2].items.length === 2,
+      "resumed ordered list preserves custom start number 4",
+    );
+    passed += 1;
+  }
+
   return { passed };
 }

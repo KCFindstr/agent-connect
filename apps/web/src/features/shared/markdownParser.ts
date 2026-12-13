@@ -66,7 +66,7 @@ export type MarkdownAstBlock =
   | { kind: "paragraph"; children: MarkdownInlineNode[] }
   | { kind: "code"; lang: string; code: string; isHtmlArtifact: boolean; autoExpandHtml: boolean; unclosed?: boolean }
   | { kind: "blockquote"; children: MarkdownAstBlock[] }
-  | { kind: "list"; ordered: boolean; items: MarkdownListItem[] }
+  | { kind: "list"; ordered: boolean; start?: number; items: MarkdownListItem[] }
   | { kind: "table"; headers: MarkdownInlineNode[][]; alignments: TableAlignment[]; rows: MarkdownInlineNode[][][] }
   | { kind: "hr" }
   | { kind: "standalone_artifact"; artifactId: string; label: string };
@@ -917,25 +917,90 @@ function stripBlockquotePrefix(line: string): string {
   return line.slice(i);
 }
 
+const MAX_LIST_DEPTH = 6;
+
 interface ListMarkerMatch {
   ordered: boolean;
+  indent: number;
+  contentIndent: number;
+  start?: number;
   content: string;
+}
+
+function leadingIndentWidth(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") width += 1;
+    else if (ch === "\t") width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+function stripIndentWidth(line: string, target: number): string {
+  if (target <= 0) return line;
+  let width = 0;
+  let i = 0;
+  while (i < line.length && width < target) {
+    const ch = line[i];
+    if (ch === " ") {
+      width += 1;
+      i += 1;
+    } else if (ch === "\t") {
+      const step = 4 - (width % 4);
+      if (width + step > target) {
+        return " ".repeat(width + step - target) + line.slice(i + 1);
+      }
+      width += step;
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(i);
 }
 
 function parseListLine(line: string): ListMarkerMatch | null {
   let i = 0;
-  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+  let indent = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === " ") {
+      indent += 1;
+      i += 1;
+    } else if (ch === "\t") {
+      indent += 4 - (indent % 4);
+      i += 1;
+    } else {
+      break;
+    }
+  }
   const ch = line[i];
   if (ch === "-" || ch === "*" || ch === "+" || ch === "\u2022") {
     if (line[i + 1] === " " || line[i + 1] === "\t") {
-      return { ordered: false, content: line.slice(i + 2) };
+      const contentStart = i + 2;
+      return {
+        ordered: false,
+        indent,
+        contentIndent: indent + 2,
+        content: line.slice(contentStart),
+      };
     }
     return null;
   }
   const digitStart = i;
   while (i < line.length && i - digitStart < 9 && line[i]! >= "0" && line[i]! <= "9") i += 1;
   if (i > digitStart && (line[i] === "." || line[i] === ")") && (line[i + 1] === " " || line[i + 1] === "\t")) {
-    return { ordered: true, content: line.slice(i + 2) };
+    const markerLen = i - digitStart + 1;
+    const startNum = Number(line.slice(digitStart, i));
+    return {
+      ordered: true,
+      indent,
+      contentIndent: indent + markerLen + 1,
+      start: Number.isSafeInteger(startNum) ? startNum : 1,
+      content: line.slice(i + 2),
+    };
   }
   return null;
 }
@@ -1192,19 +1257,159 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       continue;
     }
 
-    // 6. Ordered or unordered list
+    // 6. Ordered or unordered list (supports loose lists, custom start numbers, and nested/indented blocks)
     const listFirst = parseListLine(line);
     if (listFirst) {
       const ordered = listFirst.ordered;
+      const baseIndent = listFirst.indent;
+      const startNumber = ordered && listFirst.start !== undefined && listFirst.start !== 1 ? listFirst.start : undefined;
       const items: MarkdownListItem[] = [];
+
       while (index < lines.length) {
         const current = parseListLine(lines[index] ?? "");
-        if (!current || current.ordered !== ordered) break;
-        const { checked, text } = parseCheckboxItem(current.content);
-        items.push({ checked, children: parseMarkdownInline(text) });
+        if (!current || current.ordered !== ordered || current.indent < baseIndent - 1 || current.indent > baseIndent + 1) {
+          break;
+        }
+        const { checked, text: firstText } = parseCheckboxItem(current.content);
+        const itemTextLines: string[] = [firstText];
+        const nestedLines: string[] = [];
+        const minChildIndent = Math.min(current.contentIndent, baseIndent + 2);
         index += 1;
+
+        let sawBlankInItem = false;
+        let continueList = true;
+        let activeFence: ReturnType<typeof parseFenceOpening> = null;
+
+        while (index < lines.length) {
+          const nextLine = lines[index] ?? "";
+          if (activeFence !== null) {
+            nestedLines.push(nextLine);
+            const dedented = stripIndentWidth(nextLine, minChildIndent);
+            if (isFenceClosing(dedented, activeFence)) {
+              activeFence = null;
+            }
+            index += 1;
+            continue;
+          }
+
+          if (nextLine.trim() === "") {
+            let lookahead = index + 1;
+            while (lookahead < lines.length && (lines[lookahead] ?? "").trim() === "") {
+              lookahead += 1;
+            }
+            if (lookahead >= lines.length) {
+              index = lookahead;
+              continueList = false;
+              break;
+            }
+            const afterBlank = lines[lookahead] ?? "";
+            const afterList = parseListLine(afterBlank);
+            if (
+              afterList &&
+              afterList.ordered === ordered &&
+              afterList.indent >= baseIndent - 1 &&
+              afterList.indent <= baseIndent + 1
+            ) {
+              // Loose list: skip blank lines and advance to the next sibling item.
+              index = lookahead;
+              break;
+            }
+            if (leadingIndentWidth(afterBlank) >= minChildIndent) {
+              // Indented continuation block inside this list item.
+              sawBlankInItem = true;
+              for (let k = index; k < lookahead; k += 1) {
+                nestedLines.push("");
+              }
+              index = lookahead;
+              continue;
+            }
+            // Non-indented non-sibling content ends the list; leave blank line for outer loop.
+            continueList = false;
+            break;
+          }
+
+          const nextIndent = leadingIndentWidth(nextLine);
+          const nextList = parseListLine(nextLine);
+          if (nextList) {
+            if (nextList.indent >= baseIndent + 2) {
+              nestedLines.push(nextLine);
+              index += 1;
+              continue;
+            }
+            // Same-level list item: either next sibling of this list or a different list type that splits.
+            if (nextList.ordered !== ordered || nextList.indent < baseIndent - 1) {
+              continueList = false;
+            }
+            break;
+          }
+
+          if (nextIndent >= minChildIndent) {
+            const dedented = stripIndentWidth(nextLine, minChildIndent);
+            const openedFence = parseFenceOpening(dedented);
+            if (openedFence) {
+              activeFence = openedFence;
+              nestedLines.push(nextLine);
+              index += 1;
+              continue;
+            }
+            const isNestedBlockStart =
+              sawBlankInItem ||
+              nestedLines.length > 0 ||
+              isHorizontalRule(dedented) ||
+              parseHeading(dedented) !== null ||
+              isBlockquoteLine(dedented) ||
+              canStartTable(dedented, lines[index + 1] ? stripIndentWidth(lines[index + 1]!, minChildIndent) : undefined) !== null;
+            if (isNestedBlockStart) {
+              nestedLines.push(nextLine);
+            } else {
+              itemTextLines.push(nextLine.trim());
+            }
+            index += 1;
+            continue;
+          }
+
+          // Unindented non-list line: stop on block boundaries or after nested blocks/blank lines.
+          if (sawBlankInItem || nestedLines.length > 0 || isBlockBoundary(index)) {
+            continueList = false;
+            break;
+          }
+          // Tight lazy continuation line.
+          itemTextLines.push(nextLine.trim());
+          index += 1;
+        }
+
+        let itemBlocks: MarkdownAstBlock[] | undefined;
+        if (nestedLines.length > 0) {
+          let stripWidth = current.contentIndent;
+          for (const rawNested of nestedLines) {
+            if (rawNested.trim() !== "") {
+              stripWidth = Math.min(stripWidth, leadingIndentWidth(rawNested));
+            }
+          }
+          const dedentedNested = nestedLines.map((rawNested) =>
+            rawNested.trim() === "" ? "" : stripIndentWidth(rawNested, stripWidth),
+          );
+          if (depth + 1 < MAX_LIST_DEPTH) {
+            itemBlocks = parseLinesToBlocks(dedentedNested, ctx, depth + 1);
+          } else {
+            itemBlocks = [{ kind: "paragraph", children: parseMarkdownInline(dedentedNested.join("\n")) }];
+          }
+        }
+
+        items.push({
+          checked,
+          children: parseMarkdownInline(itemTextLines.join("\n")),
+          ...(itemBlocks && itemBlocks.length > 0 ? { blocks: itemBlocks } : {}),
+        });
+        if (!continueList) break;
       }
-      blocks.push({ kind: "list", ordered, items });
+
+      blocks.push({
+        kind: "list",
+        ordered,
+        ...(startNumber !== undefined ? { start: startNumber } : {}),
+        items,
+      });
       ctx.totalBlocks += 1;
       continue;
     }

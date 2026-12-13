@@ -2,21 +2,32 @@ import { translateCurrent } from "../../i18n";
 import { pushToast } from "../../ui";
 
 export async function writeClipboardText(text: string): Promise<void> {
-  if (navigator.clipboard) {
-    await navigator.clipboard.writeText(text);
-    return;
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand when Clipboard API rejects (e.g. WebView/HTTP focus or permission quirk).
+    }
   }
 
-  // Direct LAN HTTP lacks the secure-context Clipboard API.
+  // Direct LAN HTTP or restricted WebView contexts lack/deny the async Clipboard API.
   const previousFocus = document.activeElement;
   const source = document.createElement("textarea");
   source.value = text;
   source.readOnly = true;
   source.tabIndex = -1;
+  source.setAttribute("aria-hidden", "true");
   source.className = "fixed inset-s-0 top-0 opacity-0 pointer-events-none";
-  document.body.append(source);
+  // Mount inside the topmost open <dialog> when present, because inert/modal dialogs can block selection outside.
+  const openDialogs = document.querySelectorAll("dialog[open]");
+  const host = openDialogs.length > 0 ? openDialogs[openDialogs.length - 1] : document.body;
+  if (!host) throw new Error("Copy is unavailable");
+  host.append(source);
   try {
+    source.focus({ preventScroll: true });
     source.select();
+    source.setSelectionRange(0, text.length);
     if (!document.execCommand("copy")) throw new Error("Copy is unavailable");
   } finally {
     source.remove();

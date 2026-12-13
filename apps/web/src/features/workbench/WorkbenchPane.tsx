@@ -26,6 +26,7 @@ import { WhiteboardView } from "../whiteboard/WhiteboardView";
 import { ArtifactViewerPane } from "./ArtifactViewerPane";
 import { FileViewerPane } from "./FileViewerPane";
 import { ProjectChangesPane } from "./ProjectChangesPane";
+import { PromptAttachmentViewerPane } from "./PromptAttachmentViewerPane";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
 
@@ -227,6 +228,8 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
       return tab.projectId ? <WhiteboardPane projectId={tab.projectId} wide={wide} /> : <Unavailable />;
     case "artifact":
       return <ArtifactPane tab={tab} />;
+    case "attachment":
+      return <PromptAttachmentViewerPane key={tab.attachmentId ?? tab.id} tab={tab} />;
     case "file":
       return <FileViewerPane tab={tab} />;
     case "activity":

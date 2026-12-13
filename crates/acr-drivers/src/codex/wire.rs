@@ -551,6 +551,10 @@ pub struct CodexNormalizerState {
     pub completed_subagent_threads: HashSet<String>,
     /// `(thread_id, turn_id)` pairs that already emitted live `agentMessage` deltas or completed items.
     pub streamed_agent_message_turns: HashSet<(String, String)>,
+    /// Child thread IDs that already emitted assistant text directly on their own child thread,
+    /// retained across child `turn/completed` so a later parent `collabAgentToolCall` completion
+    /// never duplicates the child's reply.
+    pub streamed_child_threads: HashSet<String>,
     /// Active turn ID per thread (root and descendants).
     pub active_turn_by_thread: HashMap<String, String>,
     /// Queued native turn IDs (`startedAt: null`) per thread awaiting `turn/started` (`P1.5`, `R13 P1 #4`).
@@ -1574,6 +1578,11 @@ fn normalize_notification(
                         .filter_map(|item| item["text"].as_str());
                     let (text, truncated) = collect_assistant_text(parts);
                     if !text.is_empty() {
+                        if let ThreadScope::Child { child_id, .. } = &terminal.thread_scope {
+                            if state.streamed_child_threads.len() < MAX_SETTLED_TURNS {
+                                state.streamed_child_threads.insert(child_id.clone());
+                            }
+                        }
                         let snapshot = FencedDriverEvent {
                             event: DriverEvent::AssistantSnapshot {
                                 turn_id: turn_id_str.to_owned(),
@@ -1596,6 +1605,11 @@ fn normalize_notification(
                         };
                         let (text, truncated) = collect_assistant_text(std::iter::once(content));
                         if !text.is_empty() {
+                            if let ThreadScope::Child { child_id, .. } = &terminal.thread_scope {
+                                if state.streamed_child_threads.len() < MAX_SETTLED_TURNS {
+                                    state.streamed_child_threads.insert(child_id.clone());
+                                }
+                            }
                             let snapshot = FencedDriverEvent {
                                 event: DriverEvent::AssistantSnapshot {
                                     turn_id: turn_id_str.to_owned(),
@@ -1653,6 +1667,11 @@ fn normalize_notification(
                     state
                         .streamed_agent_message_turns
                         .insert((thread_id.unwrap_or_default().to_string(), turn_id.clone()));
+                }
+                if let Some(ref cid) = child_id {
+                    if state.streamed_child_threads.len() < MAX_SETTLED_TURNS {
+                        state.streamed_child_threads.insert(cid.clone());
+                    }
                 }
                 out.push((
                     false,
@@ -2675,6 +2694,29 @@ fn normalize_item_started(
                             },
                         },
                     ));
+                    if let Some(prompt) = collab
+                        .prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push((
+                            false,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: rid.clone(),
+                                    native_thread_id: Some(rid.clone()),
+                                },
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at,
+                                event: DriverEvent::TaskSummary {
+                                    turn_id: turn_id.clone(),
+                                    text: Some(redact_sensitive_text(prompt)),
+                                },
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -2697,6 +2739,41 @@ fn collect_assistant_text<'a>(parts: impl Iterator<Item = &'a str>) -> (String, 
         }
     }
     (text, truncated)
+}
+
+fn extract_codex_mcp_output(item: &Value) -> Option<String> {
+    if let Some(err) = item.get("error").filter(|v| !v.is_null()) {
+        if let Some(msg) = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+        {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                return Some(redact_sensitive_text(trimmed));
+            }
+        }
+        return Some(redact_tool_value(err).to_string());
+    }
+    let result = item.get("result").filter(|v| !v.is_null())?;
+    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        return Some(redact_tool_value(structured).to_string());
+    }
+    if let Some(blocks) = result.get("content").and_then(Value::as_array) {
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !texts.is_empty() {
+            return Some(redact_sensitive_text(&texts.join("\n")));
+        }
+    }
+    match result {
+        Value::String(s) if !s.trim().is_empty() => Some(redact_sensitive_text(s.trim())),
+        other => Some(redact_tool_value(other).to_string()),
+    }
 }
 
 fn normalize_item_completed(
@@ -2793,6 +2870,13 @@ fn normalize_item_completed(
                         .streamed_agent_message_turns
                         .insert((thread_id.unwrap_or_default().to_string(), turn_id.clone()));
                 }
+                if !content.is_empty() {
+                    if let ThreadScope::Child { child_id, .. } = &thread_scope {
+                        if state.streamed_child_threads.len() < MAX_SETTLED_TURNS {
+                            state.streamed_child_threads.insert(child_id.clone());
+                        }
+                    }
+                }
                 let (text, truncated) = collect_assistant_text(std::iter::once(content));
                 out.push((
                     true,
@@ -2869,6 +2953,13 @@ fn normalize_item_completed(
                 .get("aggregatedOutput")
                 .and_then(Value::as_str)
                 .map(redact_sensitive_text)
+                .or_else(|| {
+                    if item_type == "mcpToolCall" {
+                        extract_codex_mcp_output(item)
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| state.item_summaries.remove(&item_id));
             out.push((
                 false,
@@ -2897,6 +2988,38 @@ fn normalize_item_completed(
                         astate.status.as_str(),
                         "completed" | "errored" | "shutdown" | "interrupted"
                     ) {
+                        if let Some(msg) = astate
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let already_streamed = state.streamed_child_threads.remove(rid)
+                                || state
+                                    .streamed_agent_message_turns
+                                    .iter()
+                                    .any(|(tid, _)| tid == rid);
+                            if !already_streamed {
+                                out.push((
+                                    false,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Child {
+                                            child_id: rid.clone(),
+                                            native_thread_id: Some(rid.clone()),
+                                        },
+                                        origin: EventOrigin::LiveTurn,
+                                        emitted_at,
+                                        event: DriverEvent::AssistantSnapshot {
+                                            turn_id: turn_id.clone(),
+                                            item_id: Some(format!("collab-final-{rid}")),
+                                            text: redact_sensitive_text(msg),
+                                            truncated: false,
+                                        },
+                                    },
+                                ));
+                            }
+                        }
                         // P1.6: Revoke closed child address AND its entire descendant subtree!
                         emit_pruned_subagent_completions(
                             fence,

@@ -47,7 +47,7 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
     if (dirty && !confirmDiscard) return;
     setBusy(true);
     try {
-      const outcome = await getClient().removeWorktree({
+      await getClient().removeWorktree({
         worktreeId: tree.worktreeId,
         expectedHead: tree.headOid,
         discard: risky,
@@ -55,7 +55,6 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
         expectedContentsToken: tree.contentsToken,
         expectedUnmergedCommits: tree.unmergedCommits,
       });
-      pushToast({ tone: "success", title: t(outcome.branchKept ? "showcase.worktrees.removedKeptBranch" : "showcase.worktrees.removed", { branch: outcome.branch }) });
       setConfirmDiscard(false);
       setAsking(false);
     } catch (error) {
@@ -171,14 +170,16 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
     try {
       const result = await pruneProjectWorktrees(pod.id);
       if (!result) return;
-      pushToast({
-        tone: result.errors.length > 0 ? "warning" : "success",
-        title: t("projectSettings.worktreePolicy.pruned", { count: result.removedCount }),
-        message: [
-          result.skippedDirtyCount > 0 ? t("projectSettings.worktreePolicy.pruneSkipped", { count: result.skippedDirtyCount }) : null,
-          ...result.errors,
-        ].filter((line): line is string => line !== null).join(" ") || undefined,
-      });
+      if (result.errors.length > 0 || result.skippedDirtyCount > 0) {
+        pushToast({
+          tone: "warning",
+          title: t("projectSettings.worktreePolicy.pruned", { count: result.removedCount }),
+          message: [
+            result.skippedDirtyCount > 0 ? t("projectSettings.worktreePolicy.pruneSkipped", { count: result.skippedDirtyCount }) : null,
+            ...result.errors,
+          ].filter((line): line is string => line !== null).join(" ") || undefined,
+        });
+      }
     } finally {
       setPruning(false);
       query.reload();

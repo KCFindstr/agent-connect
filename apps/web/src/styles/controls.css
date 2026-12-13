@@ -1014,6 +1014,12 @@
     background: var(--color-parchment-elevated);
     color: var(--color-ink);
   }
+  .pcr-select option:disabled {
+    color: var(--color-ink-muted);
+    background: transparent;
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
   .pcr-select-chevron {
     position: absolute;
     top: 50%;
@@ -1086,6 +1092,92 @@
     border-top-width: 0;
     border-right-width: 0;
   }
+
+  /* ── Party portrait quota tooltip ──────────────────────────── */
+  .pcr-quota-tip {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 176px;
+  }
+  .pcr-quota-tip-head {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .pcr-quota-tip-name {
+    font-size: 12.5px;
+    font-weight: 800;
+    line-height: 1.25;
+  }
+  .pcr-quota-tip-hint {
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.25;
+    opacity: 0.72;
+  }
+  .pcr-quota-tip-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 5px;
+    border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  }
+  .pcr-quota-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .pcr-quota-row-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11.5px;
+    line-height: 1.2;
+  }
+  .pcr-quota-row-label {
+    font-weight: 700;
+    opacity: 0.8;
+  }
+  .pcr-quota-row-value {
+    font-variant-numeric: tabular-nums;
+    font-weight: 800;
+  }
+  .pcr-quota-row-value[data-tone="cool"] {
+    color: var(--color-mint-deep);
+  }
+  .pcr-quota-row-value[data-tone="warm"] {
+    color: var(--color-amber-deep);
+  }
+  .pcr-quota-row-value[data-tone="alert"] {
+    color: var(--color-rose-deep);
+  }
+  .pcr-quota-row-value[data-tone="empty"] {
+    opacity: 0.6;
+  }
+  .pcr-quota-bar {
+    height: 6px;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 999px;
+    background: color-mix(in srgb, currentColor 16%, transparent);
+  }
+  .pcr-quota-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--color-mint-hi);
+    transition: width 180ms ease;
+  }
+  .pcr-quota-fill[data-tone="warm"] {
+    background: var(--color-amber-hi);
+  }
+  .pcr-quota-fill[data-tone="alert"] {
+    background: var(--color-rose-hi);
+  }
+  .pcr-quota-fill[data-tone="empty"] {
+    width: 0;
+  }
 }
 
 /* Progressive enhancement: parchment picker popover where customizable <select> is supported. */
@@ -1126,9 +1218,15 @@
       border-radius: 10px;
       line-height: 1.35;
     }
-    .pcr-select option:hover,
-    .pcr-select option:focus-visible {
+    .pcr-select option:hover:not(:disabled),
+    .pcr-select option:focus-visible:not(:disabled) {
       background: var(--color-vellum);
+    }
+    .pcr-select option:disabled {
+      color: var(--color-ink-muted);
+      background: transparent;
+      opacity: 0.46;
+      cursor: not-allowed;
     }
     .pcr-select option:checked {
       background: color-mix(in srgb, var(--color-amber-hi) 45%, var(--color-parchment-elevated));

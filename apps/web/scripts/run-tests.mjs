@@ -98,6 +98,9 @@ try {
   const attachmentMod = await server.ssrLoadModule("/src/features/inspector/composer/attachmentModel.test.ts");
   console.log(`PASS attachmentModel.test.ts (${attachmentMod.runAttachmentModelTests().passed} groups)`);
 
+  const questAttachmentsMod = await server.ssrLoadModule("/src/features/whiteboard/questAttachments.test.ts");
+  console.log(`PASS questAttachments.test.ts (${questAttachmentsMod.runQuestAttachmentsTests().passed} groups)`);
+
   const composerMod = await server.ssrLoadModule("/src/features/inspector/composer/composerModel.test.ts");
   console.log(`PASS composerModel.test.ts (${(await composerMod.runComposerModelTests()).passed} groups)`);
 
@@ -112,6 +115,9 @@ try {
 
   const diffHunkMod = await server.ssrLoadModule("/src/features/shared/diffHunkModel.test.ts");
   console.log(`PASS diffHunkModel.test.ts (${diffHunkMod.runDiffHunkModelTests().passed} groups)`);
+
+  const toolCommandMod = await server.ssrLoadModule("/src/features/shared/toolCommandParser.test.ts");
+  console.log(`PASS toolCommandParser.test.ts (${(await toolCommandMod.runToolCommandParserTests()).passed} groups)`);
 
   const exportConvMod = await server.ssrLoadModule("/src/features/shared/exportConversation.test.ts");
   const exportGroups =

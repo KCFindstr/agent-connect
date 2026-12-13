@@ -27,10 +27,8 @@ import type { ReactElement } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useReducedMotion } from "../../hooks";
 
-import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useActivityStore } from "../../stores/activityStore";
-import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
 import { getClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
 import {
@@ -50,6 +48,8 @@ import {
   activityToneOf,
   filterActivityEntries,
   formatRelativeTimestamp,
+  localizeActivityDetail,
+  localizeActivityTitle,
   searchActivityEntries,
   type ActivityFilterKind,
 } from "./activityUtils";
@@ -124,84 +124,6 @@ interface ActivityCardProps {
   onJump: (() => void) | null;
 }
 
-const WAKE_WAIT_DETAILS: Readonly<Record<string, TranslationKey>> = {
-  project_untrusted: "activity.wakeDetail.project_untrusted",
-  stopped: "activity.wakeDetail.stopped",
-  asleep: "activity.wakeDetail.asleep",
-  wakes_off: "activity.wakeDetail.wakes_off",
-  busy: "activity.wakeDetail.busy",
-  debounce: "activity.wakeDetail.debounce",
-  rate: "activity.wakeDetail.rate",
-  silent: "activity.wakeDetail.silent",
-  retired: "activity.wakeDetail.retired",
-  project_orphaned: "activity.wakeDetail.project_orphaned",
-};
-
-const SCHEDULED_WAKE_SKIP_DETAILS: Readonly<Record<string, TranslationKey>> = {
-  quiet: "activity.scheduledSkipDetail.quiet",
-  outside_active_hours: "activity.scheduledSkipDetail.outside_active_hours",
-  busy: "activity.scheduledSkipDetail.busy",
-  rate: "activity.scheduledSkipDetail.rate",
-  cli_not_ready: "activity.scheduledSkipDetail.cli_not_ready",
-  cli_limit: "activity.scheduledSkipDetail.cli_limit",
-  cli_unavailable: "activity.scheduledSkipDetail.cli_unavailable",
-  auth: "activity.scheduledSkipDetail.auth",
-  quota: "activity.scheduledSkipDetail.quota",
-  asleep: "activity.scheduledSkipDetail.asleep",
-  stopped: "activity.scheduledSkipDetail.stopped",
-  wakes_off: "activity.scheduledSkipDetail.wakes_off",
-  project_untrusted: "activity.scheduledSkipDetail.project_untrusted",
-  silent: "activity.scheduledSkipDetail.silent",
-  work_focused_excluded: "activity.scheduledSkipDetail.work_focused_excluded",
-  retired: "activity.scheduledSkipDetail.retired",
-  project_orphaned: "activity.scheduledSkipDetail.project_orphaned",
-};
-
-const WAKE_PROMPT_DETAILS: Readonly<Record<string, TranslationKey>> = {
-  look_around: "autoWake.prompt.builtin.look_around",
-  board_triage: "autoWake.prompt.builtin.board_triage",
-  status_note: "autoWake.prompt.builtin.status_note",
-  social: "autoWake.prompt.builtin.social",
-  custom: "autoWake.prompt.custom",
-};
-
-const TURN_OUTCOME_DETAILS: Readonly<Record<string, TranslationKey>> = {
-  completed: "activity.turnOutcome.completed",
-  interrupted: "activity.turnOutcome.interrupted",
-  failed: "activity.turnOutcome.failed",
-  rejected: "activity.turnOutcome.rejected",
-  indeterminate: "activity.turnOutcome.indeterminate",
-};
-
-function formatActivityDetail(
-  entry: ActivityWireEntry,
-  pod: ProjectPod | null,
-  t: (key: TranslationKey) => string,
-): string | null {
-  const raw = entry.detail?.trim() ?? "";
-  if (!raw) return null;
-  if (entry.kind === "agent_wake_waiting") {
-    if (raw === "project_untrusted" && pod?.trusted) {
-      return t("activity.wakeDetail.project_untrusted_resolved");
-    }
-    const key = WAKE_WAIT_DETAILS[raw];
-    if (key) return t(key);
-  }
-  if (entry.kind === "scheduled_wake_skipped") {
-    const key = SCHEDULED_WAKE_SKIP_DETAILS[raw];
-    if (key) return t(key);
-  }
-  if (entry.kind === "scheduled_wake_started") {
-    const key = WAKE_PROMPT_DETAILS[raw];
-    if (key) return t(key);
-  }
-  if (entry.kind === "turn_completed") {
-    const directOutcome = TURN_OUTCOME_DETAILS[raw.toLowerCase()];
-    if (directOutcome) return t(directOutcome);
-  }
-  return raw;
-}
-
 function ActivityCard({
   entry,
   seat,
@@ -212,8 +134,8 @@ function ActivityCard({
   onJump,
 }: ActivityCardProps): ReactElement {
   const { t } = useI18n();
-  const notice = entry.kind === "seat_notice" ? seatNoticeCode(entry.title) : null;
-  const detailText = notice ? null : formatActivityDetail(entry, pod, t);
+  const titleText = localizeActivityTitle(entry, t);
+  const detailText = localizeActivityDetail(entry, pod, t);
   const tone = activityToneOf(entry.kind);
   const cta = onJump && jump ? jump : null;
   // The CTA already names its target, so the metadata strip drops that name instead of truncating it twice.
@@ -244,7 +166,7 @@ function ActivityCard({
           </time>
         </div>
 
-        <p className="text-[13px] leading-snug font-bold text-ink">{notice ? seatNoticeText(t, notice) : entry.title}</p>
+        <p className="text-[13px] leading-snug font-bold text-ink">{titleText}</p>
 
         {detailText ? (
           <p className="truncate text-[12px] leading-snug text-ink-muted" title={detailText}>
@@ -345,11 +267,17 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
     filterProjectId !== "all" && podsById.has(filterProjectId) ? filterProjectId : "all";
 
   const namesOf = useCallback(
-    (entry: ActivityWireEntry): readonly string[] => [
-      (entry.seatId ? seatsById.get(entry.seatId)?.displayName : undefined) ?? "",
-      (entry.projectId ? podsById.get(entry.projectId)?.name : undefined) ?? "",
-    ],
-    [seatsById, podsById],
+    (entry: ActivityWireEntry): readonly string[] => {
+      const pod = entry.projectId ? podsById.get(entry.projectId) ?? null : null;
+      return [
+        (entry.seatId ? seatsById.get(entry.seatId)?.displayName : undefined) ?? "",
+        pod?.name ?? "",
+        t(activityKindLabelKey(entry.kind)),
+        localizeActivityTitle(entry, t),
+        localizeActivityDetail(entry, pod, t) ?? "",
+      ];
+    },
+    [seatsById, podsById, t],
   );
   const names = useMemo(() => [...seatsById.values()].map(({ displayName }) => displayName).concat(pods.map(({ name }) => name)), [seatsById, pods]);
   const liveEntries = useMemo(
