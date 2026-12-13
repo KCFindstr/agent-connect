@@ -435,7 +435,7 @@ export const enInspector = {
   "approvalMode.effect.cli": "The CLI reviews each request.",
   "approvalMode.effect.cliAsks": "The CLI reviews requests and may ask about {list}.",
   "approvalMode.needsTrust": "Only Manual until the project folder is trusted.",
-  "approvalMode.blocked.remote": "Only the desktop can raise an approval mode.",
+  "approvalMode.blocked.remote": "Only the desktop app or Remote PC can raise an approval mode.",
   "approvalMode.nextTurn": "{name} switches mode from the next turn",
   "approvalMode.nextTurn.many": "{count} agents switch mode from the next turn",
   "approvalMode.turnStopped": "{name}'s turn was stopped",

@@ -7,6 +7,7 @@ import type { CampusSnapshot, SeatId, SeatRuntimeSnapshot } from "@acr/shared-ty
 import type { SeatActivityHint } from "../../campus/types";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatActivityEntry, ChatEntry, ChatThinkingEntry, ChatToolCallEntry, ChatThreads } from "../../services";
+import { isNonActiveUserEntry } from "../../services/chatHistory";
 import { podThreadKey, seatThreadKey } from "../../services/threadKeys";
 
 export type WorkCategory = "read" | "search" | "edit" | "command" | "web" | "agent" | "plan" | "tool";
@@ -135,12 +136,16 @@ export type LiveStatus =
   | { kind: "working"; counts: WorkCounts; lead: WorkCategory; since: string }
   | { kind: "writing"; since: string };
 
+function isActiveTimelineEntry(entry: ChatEntry): boolean {
+  return entry.kind !== "status" && !isNonActiveUserEntry(entry);
+}
+
 /**
  * What the running turn at the end of `entries` is doing now; `null` when nothing is running. The
  * CLI's own summary wins over the derived one, except for compaction and retries it reports itself.
  */
 export function liveStatus(all: readonly ChatEntry[], summary?: string | null): LiveStatus | null {
-  const entries = all.filter((entry) => entry.kind !== "status");
+  const entries = all.filter(isActiveTimelineEntry);
   const derived = derivedStatus(entries);
   if (!derived || derived.kind === "compacting" || derived.kind === "retrying") return derived;
   const native = summary === undefined ? nativeSummary(all, entries.at(-1)?.turnId) : summary;
@@ -232,7 +237,7 @@ export function liveBubble(all: readonly ChatEntry[], t: Translate): SeatActivit
   const status = liveStatus(all);
   if (!status) return null;
   if (status.kind === "compacting" || status.kind === "retrying") return { text: liveStatusText(status, t) };
-  const entries = all.filter((entry) => entry.kind !== "status");
+  const entries = all.filter(isActiveTimelineEntry);
   const turnId = entries.at(-1)?.turnId;
   const turn = entries.filter((entry) => entry.turnId === turnId);
   const tool = turn.filter((entry): entry is ChatToolCallEntry => entry.kind === "tool_call" && entry.status === "running").at(-1);
@@ -316,31 +321,40 @@ export function pendingTurnSince(
   pendingSubmittedAt?: string | null,
 ): string | null {
   if (runtime && runtime.pendingApprovals.length > 0) return null;
-  let last: ChatEntry | undefined;
+  let lastRaw: ChatEntry | undefined;
+  let lastActive: ChatEntry | undefined;
   for (let i = all.length - 1; i >= 0; i -= 1) {
     const candidate = all[i];
-    if (candidate && candidate.kind !== "status") {
-      last = candidate;
+    if (!candidate || candidate.kind === "status") continue;
+    if (lastRaw === undefined) lastRaw = candidate;
+    if (!isNonActiveUserEntry(candidate)) {
+      lastActive = candidate;
       break;
     }
   }
-  if (last && last.turnStatus === "streaming" && !(last.kind === "message" && last.author === "human")) {
+  if (lastActive && lastActive.turnStatus === "streaming" && !(lastActive.kind === "message" && lastActive.author === "human")) {
     return null;
   }
   const op = runtime?.activeOperation ?? null;
   const opActive = op !== null && (op.state === "dispatching" || op.state === "accepted");
-  if (last?.kind === "message" && last.author === "human") {
-    if (last.delivery === "queued" || last.delivery === "failed" || last.delivery === "canceled") {
-      return null;
-    }
-    if (last.delivery === "sending") {
+  if (lastRaw?.kind === "message" && lastRaw.author === "human") {
+    if (lastRaw.delivery === "sending") {
       // Do not flash "Working..." while sending if the seat is paused/asleep or already busy with another turn.
       const seatBusyOrPaused =
         runtime?.userPaused === true ||
         opActive ||
         runtime?.derivedAnimation === "running_turn" ||
         runtime?.derivedAnimation === "awaiting_approval";
-      return seatBusyOrPaused ? null : last.createdAt;
+      return seatBusyOrPaused ? null : lastRaw.createdAt;
+    }
+    if (isNonActiveUserEntry(lastRaw)) {
+      // A trailing queued/canceled/failed/unknown follow-up must not hide the working dots of an
+      // already-delivered turn waiting for its first chunk, while a standalone queued prompt with
+      // no active prior context still stays quiet.
+      if (lastActive !== undefined && op && opActive && operationMatchesTarget(op, target)) {
+        return op.createdAt;
+      }
+      return null;
     }
   }
   if (op && opActive && operationMatchesTarget(op, target)) {
@@ -352,9 +366,9 @@ export function pendingTurnSince(
   // Bridge the gap between `admitOperation` returning `"started"` and `SeatRuntimeUpdated` arriving.
   if (
     pendingSubmittedAt &&
-    last?.kind === "message" &&
-    last.author === "human" &&
-    last.delivery === "delivered" &&
+    lastActive?.kind === "message" &&
+    lastActive.author === "human" &&
+    lastActive.delivery === "delivered" &&
     !(op && (op.state === "failed" || op.state === "interrupted" || op.state === "indeterminate"))
   ) {
     return pendingSubmittedAt;
@@ -383,6 +397,12 @@ export type TimelineItem =
 export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatEntry) => string): TimelineItem[] {
   // The CLI's own live summary only feeds the live status line.
   const entries = all.filter((entry) => entry.kind !== "status");
+  // Trailing non-active human prompts (queued/canceled/failed/unconfirmed) never took over the
+  // running turn and must not mark its active tail as finished.
+  let activeEnd = entries.length;
+  while (activeEnd > 0 && isNonActiveUserEntry(entries[activeEnd - 1] as ChatEntry)) {
+    activeEnd -= 1;
+  }
   const items: TimelineItem[] = [];
   let index = 0;
   while (index < entries.length) {
@@ -397,8 +417,8 @@ export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatE
     }
     const next = entries[end];
     const endedAt = next && next.turnId === entry.turnId ? next.createdAt : null;
-    const live = end === entries.length && entry.turnStatus === "streaming";
     const run = entries.slice(index, end);
+    const live = end === activeEnd && run.some((item) => item.turnStatus === "streaming");
     if (run.length > 1 && run.some((item) => item.kind === "tool_call")) {
       const summary = live ? nativeSummary(all, entry.turnId) : null;
       items.push({ kind: "work", key: "work:" + entryKey(entry), entries: run.filter(isWorkEntry), endedAt, live, summary });
@@ -412,4 +432,49 @@ export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatE
     index = end;
   }
   return items;
+}
+
+const COMPACT_HEADER_GAP_MS = 5 * 60 * 1000;
+
+/**
+ * True when `items[index]` is a message from the same speaker as the preceding visible message in
+ * the same turn (or within 5 minutes, with only that speaker's own work rows in between), so
+ * repeating the author name and timestamp header adds clutter.
+ */
+export function shouldHideMessageHeader(items: readonly TimelineItem[], index: number): boolean {
+  const current = items[index];
+  if (!current || current.kind !== "entry" || current.entry.kind !== "message") return false;
+  const msg = current.entry;
+  if (msg.author === "system") return false;
+
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const prev = items[i];
+    if (!prev) continue;
+    if (prev.kind === "work") {
+      if (msg.author !== "agent") return false;
+      if (!prev.entries.every((entry) => entry.seatId === msg.seatId)) return false;
+      continue;
+    }
+    const entry = prev.entry;
+    if (
+      entry.kind === "thinking" ||
+      entry.kind === "tool_call" ||
+      entry.kind === "activity" ||
+      entry.kind === "diff" ||
+      entry.kind === "plan"
+    ) {
+      if (msg.author !== "agent" || entry.seatId !== msg.seatId) return false;
+      continue;
+    }
+    if (entry.kind !== "message") return false;
+    if (entry.author !== msg.author) return false;
+    if (msg.author === "agent" && (entry.seatId !== msg.seatId || entry.authorLabel !== msg.authorLabel)) {
+      return false;
+    }
+    if (msg.turnId && entry.turnId && msg.turnId === entry.turnId) return true;
+    const curMs = Date.parse(msg.createdAt);
+    const prevMs = Date.parse(entry.createdAt);
+    return Number.isFinite(curMs) && Number.isFinite(prevMs) && curMs >= prevMs && curMs - prevMs <= COMPACT_HEADER_GAP_MS;
+  }
+  return false;
 }

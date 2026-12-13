@@ -296,6 +296,8 @@ pub struct ClaudeResultEvent {
     pub permission_denials: Vec<Value>,
     pub usage: Option<Value>,
     pub result: Option<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 const MAX_TRUST_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -1002,6 +1004,11 @@ pub struct ClaudeNormalizerState {
     pub last_total_cost: Option<(acr_core::ids::ConnGen, f64)>,
     /// Human prompt & steer UUIDs pre-registered BEFORE stdin write (`P1.8`).
     pub in_flight_human_uuids: HashMap<String, String>, // prompt_uuid -> client_request_id
+    /// Steer UUIDs written to stdin that have not yet been echoed back as a lead
+    /// `User { is_replay: Some(true) }` frame. When Claude finishes streaming text for the
+    /// prior prompt before ingesting a steer, it emits a `Result` for the prior prompt
+    /// BEFORE replaying the steer `User` frame and starting the steer reply (`Result #2`).
+    pub pending_unreplayed_steer_uuids: HashSet<String>,
     /// UUIDs for which `TurnAcknowledged` was already emitted so `queued` never duplicates (`P1.8`).
     pub acknowledged_human_uuids: HashSet<String>,
     pub active_human_turn_uuid: Option<String>,
@@ -2496,21 +2503,77 @@ pub fn normalize_claude_frame(
                     return Ok(out);
                 }
             }
+            let outcome = if res.is_error == Some(true)
+                || res
+                    .subtype
+                    .as_deref()
+                    .map(|s| s.starts_with("error"))
+                    .unwrap_or(false)
+            {
+                let error_message = res
+                    .result
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(redact_sensitive_text)
+                    .or_else(|| {
+                        let joined = res
+                            .errors
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (!joined.is_empty()).then(|| redact_sensitive_text(&joined))
+                    })
+                    .or_else(|| {
+                        res.subtype
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("Claude turn failed ({})", redact_sensitive_text(s)))
+                    })
+                    .unwrap_or_else(|| "Claude turn failed".to_string());
+                TurnOutcome::Failed { error_message }
+            } else if res.stop_reason.as_deref() == Some("interrupted")
+                || res.subtype.as_deref() == Some("interrupted")
+            {
+                TurnOutcome::Interrupted
+            } else {
+                TurnOutcome::Completed
+            };
+
             // P1.8: Correlate result accurately: if an autonomous wake is STILL active AND the
             // newly-dispatched human turn hasn't been observed executing on wire yet, settle the
             // autonomous wake first so a late same-session wake result never clobbers a newer turn!
-            let (origin, turn_id) = if state.active_autonomous_wake_id.is_some()
-                && (state.active_human_turn_uuid.is_none() || !state.human_turn_started_on_wire)
-            {
+            let is_live_human_result = !(state.active_autonomous_wake_id.is_some()
+                && (state.active_human_turn_uuid.is_none() || !state.human_turn_started_on_wire))
+                && state.active_human_turn_uuid.is_some();
+            // When a mid-turn steer was sent while Claude was streaming text, Claude finishes
+            // the first prompt with `Result #1` BEFORE replaying the steer `User` message and
+            // executing the steer (`Result #2`). Defer `TurnTerminal` while any steer UUID has
+            // not yet been replayed so the live turn stays open for the steer response.
+            let defer_terminal = is_live_human_result
+                && matches!(outcome, TurnOutcome::Completed)
+                && !state.pending_unreplayed_steer_uuids.is_empty();
+            let (origin, turn_id) = if !is_live_human_result {
                 let wake_id = state
                     .active_autonomous_wake_id
                     .take()
                     .unwrap_or_else(|| format!("claude-wake-{}", now.timestamp_millis()));
                 (EventOrigin::AutonomousWake, wake_id)
+            } else if defer_terminal {
+                let human_uuid = state
+                    .active_human_turn_uuid
+                    .clone()
+                    .unwrap_or_else(|| format!("claude-turn-{}", now.timestamp_millis()));
+                state.human_turn_started_on_wire = true;
+                (EventOrigin::LiveTurn, human_uuid)
             } else if let Some(human_uuid) = state.active_human_turn_uuid.take() {
                 state.human_turn_started_on_wire = false;
                 state.in_flight_human_uuids.remove(&human_uuid);
                 state.acknowledged_human_uuids.remove(&human_uuid);
+                state.pending_unreplayed_steer_uuids.clear();
                 (EventOrigin::LiveTurn, human_uuid)
             } else {
                 let wake_id = state
@@ -2624,6 +2687,15 @@ pub fn normalize_claude_frame(
                     .and_then(Value::as_i64)
                     .unwrap_or(0)
                     .max(0);
+                let usage_suffix = if defer_terminal {
+                    res.uuid
+                        .as_deref()
+                        .filter(|u| !u.is_empty())
+                        .map(|u| format!("-{u}"))
+                        .unwrap_or_else(|| "-pre".to_string())
+                } else {
+                    String::new()
+                };
                 out.push((
                     true,
                     FencedDriverEvent {
@@ -2633,7 +2705,10 @@ pub fn normalize_claude_frame(
                         emitted_at: now,
                         event: DriverEvent::UsageReported {
                             sample: UsageSample {
-                                id: format!("claude-usage-g{}-{turn_id}", fence.conn_gen),
+                                id: format!(
+                                    "claude-usage-g{}-{turn_id}{usage_suffix}",
+                                    fence.conn_gen
+                                ),
                                 seat_id: fence.seat_id.clone(),
                                 harness: HarnessKind::ClaudeCode,
                                 model_slug: state.model_slug.clone(),
@@ -2642,7 +2717,7 @@ pub fn normalize_claude_frame(
                                 child_id: None,
                                 child_key: String::new(),
                                 source_frame_id: format!(
-                                    "claude-res-g{}-{turn_id}",
+                                    "claude-res-g{}-{turn_id}{usage_suffix}",
                                     fence.conn_gen
                                 ),
                                 accounting_mode: UsageAccountingMode::Delta,
@@ -2660,27 +2735,6 @@ pub fn normalize_claude_frame(
                 ));
             }
 
-            let outcome = if res.is_error == Some(true)
-                || res
-                    .subtype
-                    .as_deref()
-                    .map(|s| s.starts_with("error"))
-                    .unwrap_or(false)
-            {
-                TurnOutcome::Failed {
-                    error_message: res
-                        .result
-                        .as_deref()
-                        .map(redact_sensitive_text)
-                        .unwrap_or_else(|| "Claude turn failed".to_string()),
-                }
-            } else if res.stop_reason.as_deref() == Some("interrupted")
-                || res.subtype.as_deref() == Some("interrupted")
-            {
-                TurnOutcome::Interrupted
-            } else {
-                TurnOutcome::Completed
-            };
             if matches!(outcome, TurnOutcome::Completed) && !state.lead_assistant_text_seen {
                 if let Some(result) = res.result.as_deref().filter(|text| !text.is_empty()) {
                     let mut text = String::new();
@@ -2710,17 +2764,19 @@ pub fn normalize_claude_frame(
             state.stream_item_ids.clear();
             state.pending_edits.clear();
             state.pending_bg_tools.clear();
-            state.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
-            out.push((
-                true,
-                FencedDriverEvent {
-                    fence: fence.clone(),
-                    thread_scope: ThreadScope::Lead,
-                    origin,
-                    emitted_at: now,
-                    event: DriverEvent::TurnTerminal { turn_id, outcome },
-                },
-            ));
+            if !defer_terminal {
+                state.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::TurnTerminal { turn_id, outcome },
+                    },
+                ));
+            }
         }
         ClaudeInboundFrame::User {
             message,
@@ -2731,19 +2787,24 @@ pub fn normalize_claude_frame(
             ..
         } => {
             if is_replay == Some(true) && parent_tool_use_id.is_none() {
-                if let Some(turn_id) =
-                    uuid.filter(|id| state.active_human_turn_uuid.as_ref() == Some(id))
-                {
-                    out.push((
-                        true,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin: EventOrigin::LiveTurn,
-                            emitted_at: now,
-                            event: DriverEvent::CheckpointRecorded { turn_id },
-                        },
-                    ));
+                if let Some(replay_uuid) = uuid {
+                    state.pending_unreplayed_steer_uuids.remove(&replay_uuid);
+                    if state.active_human_turn_uuid.as_deref() != Some(replay_uuid.as_str()) {
+                        state.in_flight_human_uuids.remove(&replay_uuid);
+                    } else {
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Lead,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: now,
+                                event: DriverEvent::CheckpointRecorded {
+                                    turn_id: replay_uuid,
+                                },
+                            },
+                        ));
+                    }
                 }
             }
             let child_id = match parent_tool_use_id {
@@ -4179,5 +4240,176 @@ mod thinking_tests {
                 ..
             } if task_id == "cron-42"
         )));
+    }
+
+    #[test]
+    fn claude_steer_replayed_after_result_one_defers_turn_terminal_until_result_two() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("sess-steer".into()),
+            initial_init_verified: true,
+            active_human_turn_uuid: Some("u-1".into()),
+            human_turn_started_on_wire: true,
+            ..Default::default()
+        };
+        state
+            .in_flight_human_uuids
+            .insert("u-1".into(), "req-1".into());
+        state
+            .in_flight_human_uuids
+            .insert("u-2".into(), "req-2".into());
+        state.pending_unreplayed_steer_uuids.insert("u-2".into());
+
+        // Result #1 arrives BEFORE Claude replays `u-2` (happens when steering mid-text-stream).
+        let res1_events = run(
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "session_id": "sess-steer",
+                "uuid": "res-1",
+                "result": "partial first reply",
+                "usage": { "input_tokens": 10, "output_tokens": 5 }
+            }),
+        );
+        assert!(
+            !res1_events
+                .iter()
+                .any(|ev| matches!(ev, DriverEvent::TurnTerminal { .. })),
+            "Result #1 must not emit TurnTerminal while steer u-2 has not yet been replayed"
+        );
+        assert_eq!(state.active_human_turn_uuid.as_deref(), Some("u-1"));
+        assert!(state.pending_unreplayed_steer_uuids.contains("u-2"));
+
+        // Claude emits a fresh `system:init` before executing the queued steer; because
+        // `active_human_turn_uuid` stayed active, this must NOT start an autonomous wake.
+        run(
+            &mut state,
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "sess-steer",
+                "cwd": "/tmp",
+                "model": "claude-haiku-5-5",
+                "claude_code_version": "2.1.345",
+                "permissionMode": "default"
+            }),
+        );
+        assert!(state.active_autonomous_wake_id.is_none());
+
+        // Claude replays `u-2`, clearing the pending steer UUID.
+        run(
+            &mut state,
+            json!({
+                "type": "user",
+                "session_id": "sess-steer",
+                "uuid": "u-2",
+                "isReplay": true,
+                "message": { "role": "user", "content": "STEER_OK" }
+            }),
+        );
+        assert!(state.pending_unreplayed_steer_uuids.is_empty());
+
+        // Result #2 settles the turn once and for all.
+        let res2_events = run(
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "session_id": "sess-steer",
+                "uuid": "res-2",
+                "result": "STEER_OK_CLAUDE",
+                "usage": { "input_tokens": 20, "output_tokens": 8 }
+            }),
+        );
+        assert!(res2_events.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::TurnTerminal {
+                turn_id,
+                outcome: TurnOutcome::Completed
+            } if turn_id == "u-1"
+        )));
+        assert!(state.active_human_turn_uuid.is_none());
+    }
+
+    #[test]
+    fn claude_steer_replayed_before_result_one_settles_immediately() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("sess-steer-tool".into()),
+            initial_init_verified: true,
+            active_human_turn_uuid: Some("u-1".into()),
+            human_turn_started_on_wire: true,
+            ..Default::default()
+        };
+        state
+            .in_flight_human_uuids
+            .insert("u-1".into(), "req-1".into());
+        state
+            .in_flight_human_uuids
+            .insert("u-2".into(), "req-2".into());
+        state.pending_unreplayed_steer_uuids.insert("u-2".into());
+
+        // Mid-tool steer: Claude replays `u-2` BEFORE emitting its single `result`.
+        run(
+            &mut state,
+            json!({
+                "type": "user",
+                "session_id": "sess-steer-tool",
+                "uuid": "u-2",
+                "isReplay": true,
+                "message": { "role": "user", "content": "STEER_TOOL_OK" }
+            }),
+        );
+        assert!(state.pending_unreplayed_steer_uuids.is_empty());
+
+        let res_events = run(
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "session_id": "sess-steer-tool",
+                "uuid": "res-only",
+                "result": "STEER_TOOL_OK"
+            }),
+        );
+        assert!(res_events.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::TurnTerminal {
+                turn_id,
+                outcome: TurnOutcome::Completed
+            } if turn_id == "u-1"
+        )));
+        assert!(state.active_human_turn_uuid.is_none());
+    }
+
+    #[test]
+    fn claude_steer_interrupted_result_never_defers_turn_terminal() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("sess-steer-int".into()),
+            initial_init_verified: true,
+            active_human_turn_uuid: Some("u-1".into()),
+            human_turn_started_on_wire: true,
+            ..Default::default()
+        };
+        state.pending_unreplayed_steer_uuids.insert("u-2".into());
+
+        let events = run(
+            &mut state,
+            json!({
+                "type": "result",
+                "subtype": "interrupted",
+                "stop_reason": "interrupted",
+                "session_id": "sess-steer-int",
+                "uuid": "res-int"
+            }),
+        );
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::TurnTerminal {
+                turn_id,
+                outcome: TurnOutcome::Interrupted
+            } if turn_id == "u-1"
+        )));
+        assert!(state.pending_unreplayed_steer_uuids.is_empty());
+        assert!(state.active_human_turn_uuid.is_none());
     }
 }

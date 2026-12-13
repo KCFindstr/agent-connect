@@ -96,6 +96,7 @@ function TableRows({ tables }: { tables: readonly GrowingTable[] }): ReactElemen
 
 function RetentionSection({ retention, quotaDays }: { retention: RetentionSettings; quotaDays: number | null }): ReactElement {
   const { t, locale } = useI18n();
+  const canEditSettings = useGuildStore((state) => state.capabilities.settingsEdit);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const save = (patch: Partial<RetentionSettings>): void => void updateSettings(patch);
   const count = new Intl.NumberFormat(locale);
@@ -105,12 +106,14 @@ function RetentionSection({ retention, quotaDays }: { retention: RetentionSettin
         <GuildSelect<string>
           label={t("data.keep.activity")}
           value={String(retention.activityRetention)}
+          disabled={!canEditSettings}
           options={withCurrent(ACTIVITY_CHOICES, retention.activityRetention).map((value) => ({ value: String(value), label: t("data.keep.entries", { count: count.format(value) }) }))}
           onChange={(value) => save({ activityRetention: Number(value) })}
         />
         <GuildSelect<string>
           label={t("data.keep.usage")}
           value={String(retention.usageRetentionDays)}
+          disabled={!canEditSettings}
           options={withCurrent(USAGE_CHOICES, retention.usageRetentionDays).map((value) => ({ value: String(value), label: value === 0 ? t("data.keep.forever") : t("data.keep.days", { count: value }) }))}
           onChange={(value) => save({ usageRetentionDays: Number(value) })}
         />

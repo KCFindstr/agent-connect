@@ -927,13 +927,8 @@ impl SqliteStore {
             (Principal::SeatMcp { seat_id, .. }, Some(assignee)) if seat_id == assignee => 1,
             _ => 0,
         };
-        let actor_root = task_actor_root_causal_id(
-            &mut tx,
-            principal,
-            project_id,
-            self.daemon_epoch,
-        )
-        .await?;
+        let actor_root =
+            task_actor_root_causal_id(&mut tx, principal, project_id, self.daemon_epoch).await?;
         let now = Utc::now();
         let task = WhiteboardTask {
             task_id: Uuid::new_v4().to_string(),
@@ -1123,13 +1118,9 @@ impl SqliteStore {
             _ => existing_seen,
         };
 
-        let actor_root = task_actor_root_causal_id(
-            &mut tx,
-            principal,
-            &task_project_id,
-            self.daemon_epoch,
-        )
-        .await?;
+        let actor_root =
+            task_actor_root_causal_id(&mut tx, principal, &task_project_id, self.daemon_epoch)
+                .await?;
         let now = Utc::now();
         let res = sqlx::query(
             "UPDATE whiteboard_tasks
@@ -1263,13 +1254,9 @@ impl SqliteStore {
         } else {
             existing.assignee_seen_version
         };
-        let actor_root = task_actor_root_causal_id(
-            &mut tx,
-            principal,
-            &existing.project_id,
-            self.daemon_epoch,
-        )
-        .await?;
+        let actor_root =
+            task_actor_root_causal_id(&mut tx, principal, &existing.project_id, self.daemon_epoch)
+                .await?;
         let now = Utc::now();
 
         let res = sqlx::query(
@@ -1957,7 +1944,11 @@ mod read_unread_tests {
 
         // Marking seen at v1 must only advance assignee_seen_version to 1 (leaving v2 unread!).
         let updated = store
-            .mark_whiteboard_tasks_seen_by_assignee(&project_id, &seat_id, &[(t1.task_id.clone(), 1)])
+            .mark_whiteboard_tasks_seen_by_assignee(
+                &project_id,
+                &seat_id,
+                &[(t1.task_id.clone(), 1)],
+            )
             .await
             .unwrap();
         assert_eq!(updated, 1);
@@ -1973,7 +1964,11 @@ mod read_unread_tests {
 
         // Mark seen at v2, move to review, then human reopens review -> in_progress.
         store
-            .mark_whiteboard_tasks_seen_by_assignee(&project_id, &seat_id, &[(t1.task_id.clone(), 2)])
+            .mark_whiteboard_tasks_seen_by_assignee(
+                &project_id,
+                &seat_id,
+                &[(t1.task_id.clone(), 2)],
+            )
             .await
             .unwrap();
         let in_review = store

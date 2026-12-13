@@ -1315,6 +1315,16 @@ pub struct AcpNormalizerState {
     pub requested_model: String,
     pub bound_worktree_root: Option<PathBuf>,
     pub active_turn_id: Option<String>,
+    /// In-flight `session/prompt` RPC IDs belonging to the active lead turn. When a mid-turn
+    /// steer `session/prompt` arrives on Antigravity (`agy`), the server immediately resolves
+    /// the older `session/prompt` RPC with `stopReason: "end_turn"` and hands execution over to
+    /// the newer steer RPC. Keeping all in-flight RPC IDs here ensures only the final settling
+    /// RPC clears `active_turn_id` and emits `TurnTerminal`.
+    pub in_flight_prompt_rpcs: std::collections::HashSet<AcpRequestId>,
+    /// Whether the active lead turn switched native mode to `"plan"` and must restore on final settle.
+    pub active_turn_plan: bool,
+    /// Whether the active lead turn is an `/compact` run that emits `TurnActivity::Compacted`.
+    pub active_turn_compacting: bool,
     pub last_settled_turn: Option<(String, TurnOutcome)>,
     pub active_detached_wake_id: Option<String>,
     pub detached_wake_seq: u64,
@@ -2607,7 +2617,8 @@ pub fn normalize_acp_frame(
                 let mut seen_ids = std::collections::HashSet::new();
                 state.native_commands.clear();
                 if state.review_plan_supported {
-                    let plan = acr_core::command_registry::native_plan_command(!state.is_antigravity);
+                    let plan =
+                        acr_core::command_registry::native_plan_command(!state.is_antigravity);
                     seen_ids.insert(plan.command_id.clone());
                     entries.push(plan);
                 }
@@ -4765,10 +4776,11 @@ pub(crate) fn acp_native_control_command(
             .filter(|value| !value.is_empty())
             .or_else(|| default_hint.map(str::to_owned))
     };
-    let arg_schema = arg_hint.clone().map_or(
-        acr_core::commands::CommandArgSchema::None,
-        |hint| acr_core::commands::CommandArgSchema::Freeform { hint },
-    );
+    let arg_schema = arg_hint
+        .clone()
+        .map_or(acr_core::commands::CommandArgSchema::None, |hint| {
+            acr_core::commands::CommandArgSchema::Freeform { hint }
+        });
     Some(acr_core::commands::CommandEntry {
         command_id: format!("acp:{normalized}"),
         display_name: format!("/{normalized}"),

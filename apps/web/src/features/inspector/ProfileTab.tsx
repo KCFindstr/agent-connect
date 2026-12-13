@@ -177,7 +177,11 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
           <>
             {pod ? <PodShapeGlyph pod={pod} size={16} showName /> : null}
             {runtime?.activeOperation?.summary ? (
-              <p className="text-[12.5px] leading-snug text-ink-soft">{t("inspector.workingOn", { summary: runtime.activeOperation.summary })}</p>
+              <p className="text-[12.5px] leading-snug text-ink-soft">
+                {runtime.activeOperation.state === "indeterminate"
+                  ? runtime.activeOperation.summary
+                  : t("inspector.workingOn", { summary: runtime.activeOperation.summary })}
+              </p>
             ) : null}
             <SeatLiveStatus seatId={seat.seatId} projectId={seat.projectId} />
           </>

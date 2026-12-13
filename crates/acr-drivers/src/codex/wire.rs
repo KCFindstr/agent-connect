@@ -561,6 +561,10 @@ pub struct CodexNormalizerState {
     pub settled_turns: HashSet<(String, String)>,
     pub settled_turn_outcomes: HashMap<(String, String), TurnOutcome>,
     pub settled_turns_order: std::collections::VecDeque<(String, String)>,
+    /// Latest non-retriable `error` notification message per `(thread_id, turn_id)` so a subsequent
+    /// `turn/completed` with `status: "failed"` preserves the CLI's error text even if `turn.error`
+    /// is omitted.
+    pub last_turn_errors: HashMap<(String, String), String>,
     pub pending_server_requests: HashMap<NativeRequestId, PendingCodexRequest>,
     /// Bounded history of seen request IDs preventing late duplicate replay (`P0.4`, `P1.4`).
     pub seen_request_ids: std::collections::VecDeque<NativeRequestId>,
@@ -1504,15 +1508,16 @@ fn normalize_notification(
             let thread_key = thread_id.unwrap_or_default().to_string();
             // Never map unknown terminal statuses to Completed (`P1.5`)!
             let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
+            let cached_error = state
+                .last_turn_errors
+                .remove(&(thread_key.clone(), turn_id.clone()));
             let outcome = match status {
                 "completed" => TurnOutcome::Completed,
                 "interrupted" => TurnOutcome::Interrupted,
                 "cancelled" => TurnOutcome::Cancelled,
                 "failed" => {
-                    let msg = turn
-                        .get("error")
-                        .and_then(|e| e.get("message").and_then(Value::as_str))
-                        .map(redact_sensitive_text)
+                    let msg = codex_error_message(turn.get("error"), turn)
+                        .or(cached_error)
                         .unwrap_or_else(|| "Codex turn failed".to_string());
                     TurnOutcome::Failed { error_message: msg }
                 }
@@ -1545,8 +1550,7 @@ fn normalize_notification(
             let already_streamed = state
                 .streamed_agent_message_turns
                 .remove(&(thread_key.clone(), turn_id.clone()));
-            let is_summary_view =
-                turn.get("itemsView").and_then(Value::as_str) == Some("summary");
+            let is_summary_view = turn.get("itemsView").and_then(Value::as_str) == Some("summary");
             out.push((
                 true,
                 FencedDriverEvent {
@@ -2091,29 +2095,76 @@ fn normalize_notification(
                     },
                 ));
             }
-            let msg = params
-                .get("error")
-                .and_then(|e| e.get("message").and_then(Value::as_str))
-                .or_else(|| params.get("message").and_then(Value::as_str))
-                .map(redact_sensitive_text)
+            let msg = codex_error_message(params.get("error"), params)
                 .unwrap_or_else(|| "Codex protocol error".to_string());
             let will_retry = params
                 .get("willRetry")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            out.push((
-                true,
-                FencedDriverEvent {
-                    fence: fence.clone(),
-                    thread_scope: ThreadScope::Lead,
-                    origin: EventOrigin::LiveTurn,
-                    emitted_at,
-                    event: DriverEvent::TransportFaulted {
-                        reason: msg,
-                        recoverable: will_retry,
+            let thread_id = params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or(state.root_thread_id.as_deref());
+            let turn_id = params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    thread_id
+                        .and_then(|tid| state.active_turn_by_thread.get(tid).map(String::as_str))
+                });
+            if will_retry {
+                if let Some(turn_id) = turn_id {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: scope_for_thread(state, thread_id),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event: DriverEvent::TurnActivity {
+                                turn_id: turn_id.to_owned(),
+                                activity: TurnActivity::Retrying {
+                                    attempt: params
+                                        .get("attempt")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0)
+                                        as u32,
+                                    max_attempts: params
+                                        .get("maxAttempts")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0)
+                                        as u32,
+                                },
+                            },
+                        },
+                    ));
+                }
+            } else if let Some(turn_id) = turn_id {
+                // Codex app-server v2 sends a turn-scoped `error` notification immediately before
+                // `turn/completed` (`status: "failed"`). Do NOT emit `TransportFaulted` here, or
+                // the runtime manager aborts the loop as `Indeterminate` before `turn/completed`
+                // arrives and swallows the actual error message.
+                let key = (thread_id.unwrap_or_default().to_owned(), turn_id.to_owned());
+                if state.last_turn_errors.len() < 32 || state.last_turn_errors.contains_key(&key) {
+                    state.last_turn_errors.insert(key, msg);
+                }
+            } else {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::TransportFaulted {
+                            reason: msg,
+                            recoverable: false,
+                        },
                     },
-                },
-            ));
+                ));
+            }
         }
         _ => {}
     }
@@ -3060,6 +3111,30 @@ pub(crate) fn codex_auth_error(error: Option<&Value>) -> bool {
         == Some("unauthorized")
 }
 
+fn codex_error_message(error: Option<&Value>, fallback_params: &Value) -> Option<String> {
+    let base = error
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .or_else(|| fallback_params.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_sensitive_text)?;
+    let details = error
+        .and_then(|e| e.get("additionalDetails").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_sensitive_text)
+        .filter(|s| !base.contains(s.as_str()));
+    let combined = match details {
+        Some(extra) => format!("{base} ({extra})"),
+        None => base,
+    };
+    Some(combined)
+}
+
 #[cfg(test)]
 mod thinking_tests {
     use super::*;
@@ -3230,5 +3305,126 @@ mod thinking_tests {
                 ..
             } if task_id == "bg-cmd"
         )));
+    }
+
+    #[test]
+    fn turn_scoped_codex_error_waits_for_failed_completion_and_preserves_message() {
+        let fence = SessionFence {
+            daemon_epoch: 1,
+            seat_id: "seat".into(),
+            connection_id: "conn".into(),
+            conn_gen: 1,
+            harness_session_id: Some("root".into()),
+        };
+        let mut state = CodexNormalizerState {
+            root_thread_id: Some("root".into()),
+            ..Default::default()
+        };
+        state
+            .active_turn_by_thread
+            .insert("root".into(), "turn-1".into());
+
+        let run = |state: &mut CodexNormalizerState, method: &str, params: Value| {
+            let frame = CodexInboundFrame {
+                id: None,
+                method: Some(method.into()),
+                params: Some(params),
+                result: None,
+                error: None,
+                emitted_at_ms: None,
+            };
+            normalize_codex_frame(&fence, state, &frame)
+                .into_iter()
+                .map(|(_, ev)| ev.event)
+                .collect::<Vec<_>>()
+        };
+
+        // 1. Retryable turn error emits Retrying activity and does NOT fault the transport.
+        let retrying = run(
+            &mut state,
+            "error",
+            json!({
+                "threadId": "root",
+                "turnId": "turn-1",
+                "willRetry": true,
+                "error": { "message": "temporary upstream error" }
+            }),
+        );
+        assert!(matches!(
+            &retrying[..],
+            [DriverEvent::TurnActivity {
+                turn_id,
+                activity: TurnActivity::Retrying { .. }
+            }] if turn_id == "turn-1"
+        ));
+
+        // 2. Non-retriable turn error does NOT abort as TransportFaulted; instead caches message
+        //    so the following `turn/completed` (`status: "failed"`) surfaces the real error even
+        //    if `turn.error` is absent.
+        let turn_err = run(
+            &mut state,
+            "error",
+            json!({
+                "threadId": "root",
+                "turnId": "turn-1",
+                "willRetry": false,
+                "error": {
+                    "message": "The 'gpt-6.3-astra' model is not supported.",
+                    "codexErrorInfo": "model_not_found"
+                }
+            }),
+        );
+        assert!(
+            turn_err.is_empty(),
+            "turn-scoped error must wait for turn/completed, got: {turn_err:?}"
+        );
+
+        let completed = run(
+            &mut state,
+            "turn/completed",
+            json!({
+                "threadId": "root",
+                "turn": { "id": "turn-1", "status": "failed" }
+            }),
+        );
+        assert!(matches!(
+            &completed[..],
+            [DriverEvent::TurnTerminal {
+                turn_id,
+                outcome: TurnOutcome::Failed { error_message }
+            }] if turn_id == "turn-1" && error_message.contains("gpt-6.3-astra")
+        ));
+
+        // 3. Global protocol error with no active turn still emits TransportFaulted.
+        let global_err = run(
+            &mut state,
+            "error",
+            json!({
+                "willRetry": false,
+                "error": { "message": "fatal server failure" }
+            }),
+        );
+        assert!(matches!(
+            &global_err[..],
+            [DriverEvent::TransportFaulted {
+                reason,
+                recoverable: false
+            }] if reason == "fatal server failure"
+        ));
+
+        // 4. Credentials inside `additionalDetails` (wrapped in parentheses) are redacted.
+        let secret_err = codex_error_message(
+            Some(&json!({
+                "message": "Upstream auth failed",
+                "additionalDetails": "sk-1234567890abcdef1234"
+            })),
+            &json!({}),
+        )
+        .expect("formatted codex error");
+        assert!(
+            !secret_err.contains("sk-1234567890"),
+            "credential in additionalDetails must be redacted: {secret_err}"
+        );
+        assert_eq!(secret_err, "Upstream auth failed ([REDACTED])");
     }
 }

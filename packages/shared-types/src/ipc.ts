@@ -195,6 +195,8 @@ export interface CompanionCampusSnapshot {
   projectApprovalMode?: boolean;
   /** True when the paired device holds unrestricted `companion:desktop` authority. */
   desktopAccess?: boolean;
+  /** True when the host supports `keepAwakeOnAc` and the device holds desktop authority. */
+  keepAwakeAvailable?: boolean;
   /** Unredacted full campus snapshot included ONLY for `companion:desktop` grants. */
   fullSnapshot?: CampusSnapshot;
   generatedAt: IsoTimestamp;

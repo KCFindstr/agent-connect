@@ -6,12 +6,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
-import { chatEntryKey } from "../../services/chatHistory";
+import { chatEntryKey, isNonActiveUserEntry } from "../../services/chatHistory";
 import { cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { LiveElapsed, LiveLabel } from "./WorkViews";
-import { timelineItems } from "./workSummary";
+import { shouldHideMessageHeader, timelineItems } from "./workSummary";
 
 export interface ChatTimelineProps {
   entries: readonly ChatEntry[];
@@ -135,10 +135,11 @@ export function ChatTimeline({
   const visibleTailId = useMemo(() => {
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (entry && entry.kind !== "status") return chatEntryKey(entry);
+      if (entry && entry.kind !== "status" && !isNonActiveUserEntry(entry)) return chatEntryKey(entry);
     }
     return null;
   }, [entries]);
+  const scrollAnchorId = visibleTailId && lastId && visibleTailId !== lastId ? `${visibleTailId}|${lastId}` : (visibleTailId ?? lastId);
 
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const [unreadWhileAway, setUnreadWhileAway] = useState(0);
@@ -369,7 +370,7 @@ export function ChatTimeline({
     let visibleAfter = 0;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (!entry || entry.kind === "status") continue;
+      if (!entry || entry.kind === "status" || isNonActiveUserEntry(entry)) continue;
       if (chatEntryKey(entry) === prevTail) {
         prevIndex = i;
         break;
@@ -389,16 +390,16 @@ export function ChatTimeline({
   }, [entries, visibleTailId]);
 
   useEffect(() => {
-    if (!lastId || holdScroll) return;
+    if (!scrollAnchorId || holdScroll) return;
     const isInitial = lastScrolledIdRef.current === null;
-    if (!isInitial && lastScrolledIdRef.current === lastId) return;
+    if (!isInitial && lastScrolledIdRef.current === scrollAnchorId) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
     if (!isInitial && !nearBottomRef.current && !jumpingToBottomRef.current) {
-      lastScrolledIdRef.current = lastId;
+      lastScrolledIdRef.current = scrollAnchorId;
       return;
     }
-    lastScrolledIdRef.current = lastId;
+    lastScrolledIdRef.current = scrollAnchorId;
     scrollToBottom(scroller, isInitial || reducedMotion);
     if (isInitial) {
       initialPinDoneRef.current = true;
@@ -406,7 +407,7 @@ export function ChatTimeline({
       setIsAwayFromBottom(false);
       setUnreadWhileAway(0);
     }
-  }, [lastId, holdScroll, reducedMotion, nearBottomRef, scrollToBottom]);
+  }, [scrollAnchorId, holdScroll, reducedMotion, nearBottomRef, scrollToBottom]);
 
   useEffect(() => {
     if (!pendingSince || holdScroll || (!nearBottomRef.current && !jumpingToBottomRef.current)) return;
@@ -448,7 +449,7 @@ export function ChatTimeline({
         {entries.length === 0 ? (
           <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
         ) : (
-          items.map((item) =>
+          items.map((item, index) =>
             item.kind === "work" ? (
               <WorkGroupCard key={item.key} entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
             ) : (
@@ -459,6 +460,7 @@ export function ChatTimeline({
                 richContext={richContext}
                 endedAt={item.endedAt}
                 live={item.live}
+                hideHeader={shouldHideMessageHeader(items, index)}
                 onRetryMessage={onRetryMessage}
                 onEditResendMessage={onEditResendMessage}
               />

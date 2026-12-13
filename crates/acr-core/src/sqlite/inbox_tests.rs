@@ -940,3 +940,234 @@ async fn trusting_project_requeues_untrusted_waiting_inbox_and_clears_stale_reas
     assert_eq!(wait_reason, "debounce");
     assert_eq!(drop_reason, None);
 }
+
+#[tokio::test]
+async fn queued_dispatch_and_steer_reposition_user_messages_to_delivery_point() {
+    use crate::policy::PromptQueueOutcome as Outcome;
+    use crate::sqlite::chat::{
+        ChatContent, ChatEntry, ChatHistoryRequest, ChatTurnStatus, ChatUserDelivery,
+    };
+    use crate::sqlite::prompt_queue::PromptSteerClaim;
+
+    let store = store().await;
+    let first_op = human_turn(&store, A, "Turn 1 prompt").await;
+    let fence = attach_turn(&store, &first_op, A, "conn-order").await;
+
+    let write_assistant =
+        |store: &SqliteStore, op_id: &str, turn_id: &str, id: &str, text: &str| {
+            let store = store.clone();
+            let op_id = op_id.to_owned();
+            let mut entries = vec![ChatEntry {
+                id: id.to_owned(),
+                seq: 0,
+                seat_id: A.into(),
+                project_id: POD.into(),
+                thread_key: A.into(),
+                turn_id: turn_id.to_owned(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                rewound_at: None,
+                turn_status: ChatTurnStatus::Completed,
+                truncated: false,
+                attachments: Vec::new(),
+                content: ChatContent::Assistant {
+                    text: text.to_owned(),
+                    author_label: "Agent A".into(),
+                },
+            }];
+            async move { store.write_chat_batch(&op_id, &mut entries).await.unwrap() }
+        };
+
+    // Turn 1 emits its first segment.
+    write_assistant(&store, &first_op, "turn", "asst-1a", "Turn 1 part A").await;
+
+    // User queues two follow-ups while Turn 1 is still active.
+    let mut queued = Vec::new();
+    for (req_id, text) in [
+        ("req-queue", "Queued for Turn 2"),
+        ("req-steer", "Steered into Turn 1"),
+    ] {
+        let ack = store
+            .admit_operation(
+                &Principal::Desktop,
+                &OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
+                    client_request_id: req_id.into(),
+                    target: DispatchTarget::Seat { seat_id: A.into() },
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: text.into(),
+                        attributed_context: Vec::new(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .ack;
+        assert_eq!(ack.delivery, crate::policy::PromptDelivery::Queued);
+        queued.push(ack.operation_id);
+    }
+
+    // Turn 1 keeps emitting pre-steer output AFTER both queued prompts were admitted.
+    write_assistant(&store, &first_op, "turn", "asst-1b", "Turn 1 part B").await;
+
+    // Steer the second queued prompt into Turn 1: reposition right before sending, then settle.
+    let (_, claim) = store
+        .claim_prompt_steer(
+            &Principal::Desktop,
+            &queued[1],
+            Some((&fence, "turn")),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(claim, PromptSteerClaim::Send(_)));
+    store
+        .reposition_queued_user_chat_entry(&queued[1])
+        .await
+        .unwrap();
+    store
+        .settle_prompt_steer(&queued[1], Some(Outcome::Steered))
+        .await
+        .unwrap();
+    write_assistant(
+        &store,
+        &first_op,
+        "turn",
+        "asst-1c",
+        "Turn 1 post-steer reply",
+    )
+    .await;
+
+    // Complete Turn 1 and claim the first queued prompt for Turn 2.
+    sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id = ?")
+        .bind(&first_op)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let (next_op, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
+    assert_eq!(next_op.op_id, queued[0]);
+    write_assistant(&store, &next_op.op_id, "turn-2", "asst-2", "Turn 2 reply").await;
+
+    let page = store
+        .chat_history(
+            &Principal::Desktop,
+            ChatHistoryRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                thread_key: Some(A.into()),
+                before_seq: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+    let entries = &page.threads[0].entries;
+    let labels: Vec<String> = entries
+        .iter()
+        .map(|entry| match &entry.content {
+            ChatContent::User { text, .. } => format!("user:{text}"),
+            ChatContent::Assistant { text, .. } => format!("assistant:{text}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "user:Human prompt",
+            "assistant:Turn 1 part A",
+            "assistant:Turn 1 part B",
+            "user:Steered into Turn 1",
+            "assistant:Turn 1 post-steer reply",
+            "user:Queued for Turn 2",
+            "assistant:Turn 2 reply",
+        ]
+    );
+    let steered_entry = entries.iter().find(|e| e.id == queued[1]).unwrap();
+    assert!(matches!(
+        steered_entry.content,
+        ChatContent::User {
+            delivery: Some(ChatUserDelivery::Delivered),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn steer_rejection_reports_failed_while_timeout_reports_unconfirmed() {
+    use crate::error::RejectionCode;
+    use crate::sqlite::chat::{ChatContent, ChatTurnStatus, ChatUserDelivery};
+    use crate::sqlite::prompt_queue::PromptSteerClaim;
+
+    let store = store().await;
+    let active = human_turn(&store, A, "steer-err-active").await;
+    let fence = attach_turn(&store, &active, A, "conn-steer-err").await;
+
+    let mut ops = Vec::new();
+    for (req_id, text) in [
+        ("req-reject", "Explicitly rejected steer"),
+        ("req-timeout", "Timed out unconfirmed steer"),
+    ] {
+        let ack = store
+            .admit_operation(
+                &Principal::Desktop,
+                &OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
+                    client_request_id: req_id.into(),
+                    target: DispatchTarget::Seat { seat_id: A.into() },
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: text.into(),
+                        attributed_context: Vec::new(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .ack;
+        ops.push(ack.operation_id);
+    }
+
+    // Confirmed rejection settles as Failed -> `delivery: Failed` ("Not delivered").
+    let (_, claim) = store
+        .claim_prompt_steer(&Principal::Desktop, &ops[0], Some((&fence, "turn")), false)
+        .await
+        .unwrap();
+    assert!(matches!(claim, PromptSteerClaim::Send(_)));
+    store
+        .settle_prompt_steer_with_error(&ops[0], None, Some(RejectionCode::ServiceUnavailable))
+        .await
+        .unwrap();
+    let rejected = store.chat_user_entry(&ops[0]).await.unwrap().unwrap();
+    assert_eq!(rejected.turn_status, ChatTurnStatus::Failed);
+    assert!(matches!(
+        rejected.content,
+        ChatContent::User {
+            delivery: Some(ChatUserDelivery::Failed),
+            ..
+        }
+    ));
+
+    // Unconfirmed timeout settles with `indeterminate` -> `delivery: Unknown` ("Delivery unconfirmed").
+    let (_, claim) = store
+        .claim_prompt_steer(&Principal::Desktop, &ops[1], Some((&fence, "turn")), false)
+        .await
+        .unwrap();
+    assert!(matches!(claim, PromptSteerClaim::Send(_)));
+    store
+        .settle_prompt_steer_with_error(&ops[1], None, Some(RejectionCode::Indeterminate))
+        .await
+        .unwrap();
+    let unconfirmed = store.chat_user_entry(&ops[1]).await.unwrap().unwrap();
+    assert_eq!(unconfirmed.turn_status, ChatTurnStatus::Indeterminate);
+    assert!(matches!(
+        unconfirmed.content,
+        ChatContent::User {
+            delivery: Some(ChatUserDelivery::Unknown),
+            ..
+        }
+    ));
+}

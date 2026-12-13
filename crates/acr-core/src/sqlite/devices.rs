@@ -236,7 +236,9 @@ pub(crate) async fn verify_remote_desktop_grant_tx(
     if !scopes_grant_desktop_authority(&scopes) {
         return Err(CoreError::rejected(
             RejectionCode::Forbidden,
-            format!("Companion device grant missing unrestricted `{COMPANION_DESKTOP_SCOPE}` scope"),
+            format!(
+                "Companion device grant missing unrestricted `{COMPANION_DESKTOP_SCOPE}` scope"
+            ),
         ));
     }
     Ok(())

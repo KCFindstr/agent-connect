@@ -50,7 +50,10 @@ mod tests {
         MAX_SAFE_JS_INT,
     };
     use crate::redaction::{redact_sensitive_text, strip_bidi_overrides, wrap_attributed_data};
-    use crate::runtime::{AuthState, OperationState, WorkspaceWriterLease};
+    use crate::runtime::{
+        AuthState, DerivedAnimationState, OperationKind, OperationRecord, OperationState,
+        SeatRuntimeSnapshot, ThreadScope, TransportState, WorkspaceWriterLease,
+    };
 
     #[test]
     fn tagged_unions_serialize_camel_case_fields() {
@@ -98,6 +101,76 @@ mod tests {
         assert!(OperationState::Indeterminate.can_transition_to(OperationState::Interrupted));
         assert!(!OperationState::Completed.can_transition_to(OperationState::Accepted));
         assert!(!OperationState::Queued.can_transition_to(OperationState::Completed));
+    }
+
+    #[test]
+    fn indeterminate_and_queued_operations_do_not_derive_running_turn() {
+        let make_op = |state| OperationRecord {
+            op_id: "op-1".into(),
+            seat_id: "seat-1".into(),
+            principal_id: "desktop".into(),
+            client_request_id: "req-1".into(),
+            request_digest: "digest-1".into(),
+            root_causal_id: "root-1".into(),
+            target_thread: ThreadScope::Lead,
+            kind: OperationKind::UserPrompt,
+            state,
+            connection_id: None,
+            conn_gen: None,
+            harness_session_id: None,
+            harness_turn_id: None,
+            daemon_epoch: 1,
+            input_ref: None,
+            summary: Some("Previous session ended unexpectedly".into()),
+            created_at: chrono::Utc::now(),
+            terminal_at: None,
+        };
+
+        for non_running in [
+            OperationState::Indeterminate,
+            OperationState::Queued,
+            OperationState::Completed,
+            OperationState::Failed,
+            OperationState::Interrupted,
+        ] {
+            let op = make_op(non_running);
+            assert_eq!(
+                SeatRuntimeSnapshot::compute_derived_animation(
+                    TransportState::Stopped,
+                    Some(&op),
+                    &[],
+                ),
+                DerivedAnimationState::IdleSleeping,
+                "state {non_running:?} on stopped seat must not appear as RunningTurn"
+            );
+            assert_eq!(
+                SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+                    TransportState::Stopped,
+                    Some(&op),
+                    &[],
+                    true,
+                ),
+                DerivedAnimationState::ReadyHot,
+                "state {non_running:?} with stay_awake must derive ReadyHot, not RunningTurn"
+            );
+        }
+
+        for running in [
+            OperationState::Dispatching,
+            OperationState::Accepted,
+            OperationState::Cancelling,
+        ] {
+            let op = make_op(running);
+            assert_eq!(
+                SeatRuntimeSnapshot::compute_derived_animation(
+                    TransportState::Stopped,
+                    Some(&op),
+                    &[],
+                ),
+                DerivedAnimationState::RunningTurn,
+                "state {running:?} must derive RunningTurn"
+            );
+        }
     }
 
     #[test]
@@ -166,6 +239,10 @@ mod tests {
         let redacted = redact_sensitive_text("using sk-1234567890abcdef1234 and ok");
         assert!(!redacted.contains("sk-1234567890"));
         assert!(redacted.contains("[REDACTED]"));
+        let wrapped_secret =
+            redact_sensitive_text("failed (sk-1234567890abcdef1234) [AIzaSyB1234567890123456]");
+        assert!(!wrapped_secret.contains("sk-1234567890"));
+        assert!(!wrapped_secret.contains("AIzaSyB123456"));
 
         let cleaned = strip_bidi_overrides("safe\u{202E}evil");
         assert_eq!(cleaned, "safeevil");

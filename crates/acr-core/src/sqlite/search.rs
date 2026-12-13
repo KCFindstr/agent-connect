@@ -278,7 +278,7 @@ impl SqliteStore {
                     break;
                 }
                 let rows = sqlx::query(&sql)
-                    .bind(principal.is_remote())
+                    .bind(!principal.has_desktop_authority())
                     .bind(&projects)
                     .bind(&seats)
                     .bind(&query.project_id)

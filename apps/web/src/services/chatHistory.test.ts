@@ -99,6 +99,20 @@ export function runChatHistoryTests(): number {
   const forkUi = chatEntryForUi(forkNotice);
   check(forkUi.kind === "message" && forkUi.author === "system", "fork handoff notice projects as system author");
 
+  const turnErrorNotice: ChatWireEntry = {
+    ...assistant,
+    id: "turn-error-op-1",
+    seq: 4,
+    turnStatus: "failed",
+    text: "The 'gpt-6.3-astra' model is not supported.",
+    truncated: false,
+  };
+  const turnErrorUi = chatEntryForUi(turnErrorNotice);
+  check(
+    turnErrorUi.kind === "message" && turnErrorUi.author === "system" && turnErrorUi.text.includes("gpt-6.3-astra"),
+    "turn error entry projects as system author with full CLI error text",
+  );
+
   const attachment: PromptAttachment = {
     attachmentId: "attachment-1", name: "notes.txt", mime: "text/plain", kind: "text",
     sizeBytes: 4, width: null, height: null, available: true, createdAt: time,
@@ -134,6 +148,43 @@ export function runChatHistoryTests(): number {
   const stoppedUi = chatEntryForUi(stoppedFailedUser);
   check(canceledUi.kind === "message" && canceledUi.delivery === "canceled", "canceled queued prompt reports canceled delivery");
   check(stoppedUi.kind === "message" && stoppedUi.delivery === "delivered", "stopped already-started prompt stays delivered even when turn failed");
+
+  // Queued/steered ordering: queued prompts stay below streaming output until dispatched/steered,
+  // and reposition cleanly when their daemon `seq` advances on delivery.
+  const orderProjection = createChatProjection();
+  const t1User: ChatWireEntry = { ...user, id: "op-1", seq: 1, turnId: "t-1", text: "First prompt", clientRequestId: "crq-t1", delivery: "delivered" };
+  const t1Reply1: ChatWireEntry = { ...assistant, id: "asst-1", seq: 2, turnId: "t-1", text: "Part 1", truncated: false };
+  const queuedOpAdmit: ChatWireEntry = { ...user, id: "op-2", seq: 3, turnId: "op-2", turnStatus: "streaming", text: "Follow-up", clientRequestId: "crq-t2", delivery: "queued" };
+  const t1Reply2: ChatWireEntry = { ...assistant, id: "asst-2", seq: 4, turnId: "t-1", text: "Part 2", truncated: false };
+  const queuedOpDelivered: ChatWireEntry = { ...queuedOpAdmit, seq: 5, turnStatus: "completed", delivery: "delivered" };
+  const t2Reply: ChatWireEntry = { ...assistant, id: "asst-3", seq: 6, turnId: "t-2", text: "Follow-up reply", truncated: false };
+
+  let liveThreads = upsertThreadEntry({}, threadKey, chatEntryForUi(t1User));
+  liveThreads = upsertThreadEntry(liveThreads, threadKey, chatEntryForUi(t1Reply1));
+  liveThreads = upsertThreadEntry(liveThreads, threadKey, chatEntryForUi(queuedOpAdmit));
+  liveThreads = upsertThreadEntry(liveThreads, threadKey, chatEntryForUi(t1Reply2));
+  check(
+    (liveThreads[threadKey] ?? []).map((e) => e.id).join(",") === "op-1,asst-1,asst-2,op-2",
+    "active turn replies insert ahead of a still-queued user prompt",
+  );
+  check(orderProjection.shouldPublish(queuedOpAdmit), "initial queued prompt publishes");
+  check(orderProjection.shouldPublish(queuedOpDelivered), "repositioned higher-seq steered/dispatched prompt publishes even with identical timestamp");
+  check(!orderProjection.shouldPublish(queuedOpAdmit), "stale lower-seq queued echo cannot regress a repositioned prompt");
+  liveThreads = upsertThreadEntry(liveThreads, threadKey, chatEntryForUi(queuedOpDelivered));
+  liveThreads = upsertThreadEntry(liveThreads, threadKey, chatEntryForUi(t2Reply));
+  check(
+    (liveThreads[threadKey] ?? []).map((e) => e.id).join(",") === "op-1,asst-1,asst-2,op-2,asst-3",
+    "delivered queued/steered prompt sits directly before the reply that answered it",
+  );
+  // Hydration from history also keeps a still-queued prompt below later entries from the running turn.
+  const hydratedQueued = createChatProjection().project({
+    daemonEpoch: 2,
+    threads: [{ threadKey, entries: [t1User, t1Reply1, queuedOpAdmit, t1Reply2], nextCursor: null }],
+  });
+  check(
+    (hydratedQueued[threadKey] ?? []).map((e) => e.id).join(",") === "op-1,asst-1,asst-2,op-2",
+    "history projection anchors still-queued prompt below running turn output",
+  );
 
   // Companion boundary guards (shape + host-path redaction + vendor accountLabel openness).
   const publicHealth = {

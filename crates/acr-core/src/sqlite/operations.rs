@@ -796,6 +796,7 @@ impl SqliteStore {
             },
         };
         let op_record = row_to_operation(op_row)?;
+        super::chat::reposition_user_chat_entry_tx(&mut tx, &op_id, Utc::now()).await?;
 
         tx.commit()
             .await

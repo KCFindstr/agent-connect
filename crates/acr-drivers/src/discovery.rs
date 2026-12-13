@@ -204,9 +204,8 @@ pub fn discover_binary(
     match harness {
         HarnessKind::Codex => {
             #[cfg(windows)]
-            if let Some(codex_exe) = discover_windows_codex_exe() {
-                candidates.push(codex_exe);
-            }
+            candidates.extend(discover_windows_codex_candidates());
+            #[cfg(not(windows))]
             if let Some(found) = search_path("codex") {
                 candidates.push(found);
             }
@@ -384,7 +383,7 @@ fn unwrap_windows_shim(path: &Path, harness: HarnessKind) -> Option<PathBuf> {
         HarnessKind::Codex => {
             #[cfg(windows)]
             {
-                discover_windows_codex_exe()
+                discover_windows_codex_candidates().into_iter().next()
             }
             #[cfg(not(windows))]
             {
@@ -406,27 +405,179 @@ fn unwrap_windows_shim(path: &Path, harness: HarnessKind) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn discover_windows_codex_exe() -> Option<PathBuf> {
-    let local_app_data = env::var_os("LOCALAPPDATA")?;
-    let bin_root = PathBuf::from(local_app_data)
-        .join("OpenAI")
-        .join("Codex")
-        .join("bin");
-    let entries = std::fs::read_dir(bin_root).ok()?;
-    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let exe = dir.join("codex.exe");
-        if exe.is_file() {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            dirs.push((mtime, exe));
+fn discover_windows_codex_candidates() -> Vec<PathBuf> {
+    let mut found = discover_windows_codex_appx_exes();
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        let bin_root = PathBuf::from(local_app_data)
+            .join("OpenAI")
+            .join("Codex")
+            .join("bin");
+        let direct = bin_root.join("codex.exe");
+        if direct.is_file() {
+            found.push(direct);
+        }
+        if let Ok(entries) = std::fs::read_dir(bin_root) {
+            for entry in entries.flatten() {
+                let exe = entry.path().join("codex.exe");
+                if exe.is_file() {
+                    found.push(exe);
+                }
+            }
         }
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-    dirs.into_iter().next().map(|(_, exe)| exe)
+    if let Some(path_exe) = search_path("codex") {
+        found.push(path_exe);
+    }
+    sort_codex_candidates_newest_first(found)
+}
+
+/// Discovers native `codex.exe` bundled inside the MSIX / Microsoft Store Codex Desktop package
+/// (`OpenAI.Codex_*\\app\\resources\\codex.exe`) via the per-user AppModel registry key (no admin
+/// privilege or subprocess required).
+#[cfg(windows)]
+fn discover_windows_codex_appx_exes() -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        RRF_RT_REG_SZ,
+    };
+
+    const PACKAGES_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    const VALUE_NAME: &str = "PackageRootFolder";
+    const MAX_PACKAGES_SCAN: u32 = 4096;
+
+    let key_wide: Vec<u16> = std::ffi::OsStr::new(PACKAGES_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_wide: Vec<u16> = std::ffi::OsStr::new(VALUE_NAME)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut root_key: HKEY = std::ptr::null_mut();
+    // SAFETY: `key_wide` is NUL-terminated UTF-16 and `root_key` is a valid out-pointer.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_wide.as_ptr(),
+            0,
+            KEY_READ,
+            &mut root_key,
+        )
+    };
+    if status != ERROR_SUCCESS || root_key.is_null() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut name_buf = vec![0u16; 512];
+    for index in 0..MAX_PACKAGES_SCAN {
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: `root_key` is an open registry key and `name_buf` has capacity `name_len`.
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                root_key,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if enum_status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if enum_status != ERROR_SUCCESS {
+            continue;
+        }
+        let subkey_os = OsString::from_wide(&name_buf[..name_len as usize]);
+        let subkey_str = subkey_os.to_string_lossy();
+        if !subkey_str
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("OpenAI.Codex_"))
+        {
+            continue;
+        }
+
+        let mut subkey_wide: Vec<u16> = name_buf[..name_len as usize].to_vec();
+        subkey_wide.push(0);
+        let mut data_bytes: u32 = 0;
+        // SAFETY: Queries required byte size for `PackageRootFolder` under `root_key\subkey`.
+        let size_status = unsafe {
+            RegGetValueW(
+                root_key,
+                subkey_wide.as_ptr(),
+                value_wide.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut data_bytes,
+            )
+        };
+        if size_status != ERROR_SUCCESS || data_bytes < 2 || data_bytes > 32 * 1024 {
+            continue;
+        }
+        let mut data_buf = vec![0u16; (data_bytes as usize).div_ceil(2)];
+        let mut actual_bytes = (data_buf.len() * 2) as u32;
+        // SAFETY: `data_buf` is sized to `actual_bytes` bytes for the UTF-16 registry string.
+        let read_status = unsafe {
+            RegGetValueW(
+                root_key,
+                subkey_wide.as_ptr(),
+                value_wide.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                data_buf.as_mut_ptr().cast(),
+                &mut actual_bytes,
+            )
+        };
+        if read_status != ERROR_SUCCESS {
+            continue;
+        }
+        let used_u16 = (actual_bytes as usize / 2).min(data_buf.len());
+        let trimmed = match data_buf[..used_u16].iter().position(|&ch| ch == 0) {
+            Some(nul) => &data_buf[..nul],
+            None => &data_buf[..used_u16],
+        };
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pkg_root = PathBuf::from(OsString::from_wide(trimmed));
+        let exe = pkg_root.join("app").join("resources").join("codex.exe");
+        if exe.is_file() {
+            out.push(exe);
+        }
+    }
+
+    // SAFETY: `root_key` was opened by `RegOpenKeyExW` above.
+    unsafe {
+        RegCloseKey(root_key);
+    }
+    out
+}
+
+fn sort_codex_candidates_newest_first(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut ranked: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        if ranked.iter().any(|(_, existing)| existing == &path) {
+            continue;
+        }
+        let mtime = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        ranked.push((mtime, path));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, path)| path).collect()
 }
 
 #[cfg(windows)]
@@ -773,5 +924,26 @@ mod tests {
             started.elapsed() < Duration::from_secs(4),
             "process-tree kill should prevent waiting on orphaned grandchild"
         );
+    }
+
+    #[test]
+    fn sort_codex_candidates_prefers_newest_existing_binary_and_deduplicates() {
+        let dir = env::temp_dir().join(format!("acr-codex-sort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = dir.join("old_codex.exe");
+        let newer = dir.join("new_codex.exe");
+        let missing = dir.join("missing_codex.exe");
+        std::fs::write(&older, b"old").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&newer, b"new").unwrap();
+
+        let ranked = sort_codex_candidates_newest_first(vec![
+            older.clone(),
+            missing,
+            newer.clone(),
+            newer.clone(),
+        ]);
+        assert_eq!(ranked, vec![newer, older]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

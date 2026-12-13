@@ -10,7 +10,7 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
 use crate::policy::Principal;
-use crate::redaction::{redact_sensitive_text, strip_bidi_overrides};
+use crate::redaction::{could_be_secret_token_prefix, redact_sensitive_text, strip_bidi_overrides};
 use crate::runtime::OperationState;
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
@@ -53,7 +53,16 @@ pub enum ChatUserDelivery {
 }
 
 impl ChatUserDelivery {
+    #[cfg(test)]
     fn from_operation(state: OperationState, has_started: bool) -> Self {
+        Self::from_operation_with_error(state, has_started, None)
+    }
+
+    fn from_operation_with_error(
+        state: OperationState,
+        has_started: bool,
+        error_code: Option<&str>,
+    ) -> Self {
         match state {
             OperationState::Queued => Self::Queued,
             OperationState::Dispatching => Self::Sending,
@@ -70,6 +79,8 @@ impl ChatUserDelivery {
             OperationState::Failed => {
                 if has_started {
                     Self::Delivered
+                } else if error_code == Some("indeterminate") {
+                    Self::Unknown
                 } else {
                     Self::Failed
                 }
@@ -192,9 +203,17 @@ pub fn bounded_chat_text(raw: &str, limit: usize) -> (String, bool) {
     while !raw.is_char_boundary(end) {
         end -= 1;
     }
-    // Drop the trailing partial token before applying the token redactor.
+    // Drop the trailing partial token only when it could still be a truncated secret prefix,
+    // so CJK / space-free text is not wiped back to the previous whitespace.
     if end < raw.len() && !raw[end..].starts_with(char::is_whitespace) {
-        end = raw[..end].rfind(char::is_whitespace).unwrap_or(0);
+        let ws_idx = raw[..end].rfind(char::is_whitespace);
+        let tail_start = match ws_idx {
+            Some(idx) => idx + raw[idx..end].chars().next().map_or(0, char::len_utf8),
+            None => 0,
+        };
+        if could_be_secret_token_prefix(&raw[tail_start..end]) {
+            end = ws_idx.unwrap_or(0);
+        }
     }
     (
         redact_sensitive_text(&strip_bidi_overrides(&raw[..end])),
@@ -283,6 +302,91 @@ pub(super) async fn write_chat_entry(
     Ok(seq)
 }
 
+pub(super) async fn reposition_user_chat_entry_tx(
+    conn: &mut SqliteConnection,
+    operation_id: &str,
+    now: DateTime<Utc>,
+) -> CoreResult<Option<i64>> {
+    let row = sqlx::query(
+        "SELECT seq, seat_id, project_id, thread_key, operation_id, turn_id, daemon_epoch,
+                status, truncated, author_label, metadata_json, updated_at
+         FROM chat_entries
+         WHERE id = ?",
+    )
+    .bind(operation_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(storage)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let old_seq: i64 = row.try_get("seq").map_err(storage)?;
+    let thread_key: String = row.try_get("thread_key").map_err(storage)?;
+    let has_later_in_thread: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_entries WHERE thread_key = ? AND seq > ?)",
+    )
+    .bind(&thread_key)
+    .bind(old_seq)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage)?;
+    if !has_later_in_thread {
+        return Ok(Some(old_seq));
+    }
+
+    let seat_id: String = row.try_get("seat_id").map_err(storage)?;
+    let project_id: String = row.try_get("project_id").map_err(storage)?;
+    let op_id: String = row.try_get("operation_id").map_err(storage)?;
+    let turn_id: String = row.try_get("turn_id").map_err(storage)?;
+    let daemon_epoch: i64 = row.try_get("daemon_epoch").map_err(storage)?;
+    let status: String = row.try_get("status").map_err(storage)?;
+    let truncated: bool = row.try_get("truncated").map_err(storage)?;
+    let author_label: String = row.try_get("author_label").map_err(storage)?;
+    let metadata_json: String = row.try_get("metadata_json").map_err(storage)?;
+    let prev_updated_at: String = row.try_get("updated_at").map_err(storage)?;
+    let prev_updated = parse_rfc3339(&prev_updated_at)?;
+    let ts = now.max(prev_updated + chrono::Duration::microseconds(1));
+    let ts_rfc3339 = ts.to_rfc3339();
+
+    sqlx::query("DELETE FROM chat_entries WHERE id = ?")
+        .bind(operation_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
+    let new_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO chat_entries (id, seat_id, project_id, thread_key, operation_id, turn_id, daemon_epoch, status, truncated, author_label, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING seq",
+    )
+    .bind(operation_id)
+    .bind(&seat_id)
+    .bind(&project_id)
+    .bind(&thread_key)
+    .bind(&op_id)
+    .bind(&turn_id)
+    .bind(daemon_epoch)
+    .bind(&status)
+    .bind(truncated)
+    .bind(&author_label)
+    .bind(&metadata_json)
+    .bind(&ts_rfc3339)
+    .bind(&ts_rfc3339)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage)?;
+
+    sqlx::query("UPDATE messages SET seq = ?, created_at = ?, created_at_ms = ? WHERE id = ?")
+        .bind(new_seq)
+        .bind(&ts_rfc3339)
+        .bind(ts.timestamp_millis())
+        .bind(operation_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
+
+    Ok(Some(new_seq))
+}
+
 async fn write_message(
     conn: &mut SqliteConnection,
     epoch: DaemonEpoch,
@@ -306,7 +410,7 @@ async fn write_message(
 static CHAT_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let attachments = super::prompt_attachments::ATTACHMENTS_JSON_SQL;
     format!("SELECT c.*, CASE WHEN m.role = 'user' THEN {attachments} ELSE '[]' END AS attachments, m.role, m.content_md, t.tool_name, t.status AS tool_status, t.input_json, t.output_summary,
-            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.client_request_id, o.terminal_at, o.rewound_at
+            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.error_code, o.client_request_id, o.terminal_at, o.rewound_at
      FROM chat_entries c
      LEFT JOIN messages m ON m.id = c.id
      LEFT JOIN tool_calls t ON t.tool_call_id = c.id
@@ -326,8 +430,15 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .map_err(storage)?
                 .map(parse_enum::<OperationState>)
                 .transpose()?;
+            let error_code: Option<String> = row.try_get("error_code").map_err(storage)?;
             if let Some(state) = operation_state {
-                turn_status = state.into();
+                turn_status = if state == OperationState::Failed
+                    && error_code.as_deref() == Some("indeterminate")
+                {
+                    ChatTurnStatus::Indeterminate
+                } else {
+                    state.into()
+                };
             }
             let native_turn_id = row
                 .try_get::<Option<String>, _>("harness_turn_id")
@@ -343,10 +454,19 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .try_get::<Option<String>, _>("terminal_at")
                 .map_err(storage)?
             {
-                updated_at = terminal;
+                let current_dt = parse_rfc3339(&updated_at)?;
+                let terminal_dt = parse_rfc3339(&terminal)?;
+                if terminal_dt >= current_dt {
+                    updated_at = terminal;
+                }
             }
-            let delivery =
-                operation_state.map(|state| ChatUserDelivery::from_operation(state, has_started));
+            let delivery = operation_state.map(|state| {
+                ChatUserDelivery::from_operation_with_error(
+                    state,
+                    has_started,
+                    error_code.as_deref(),
+                )
+            });
             let request_id: Option<String> = row.try_get("client_request_id").map_err(storage)?;
             ChatContent::User {
                 text: row.try_get("content_md").map_err(storage)?,
@@ -421,6 +541,20 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
 }
 
 impl SqliteStore {
+    pub async fn reposition_queued_user_chat_entry(
+        &self,
+        operation_id: &str,
+    ) -> CoreResult<Option<i64>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let seq = reposition_user_chat_entry_tx(&mut tx, operation_id, Utc::now()).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(seq)
+    }
+
     pub async fn chat_user_entry(&self, operation_id: &str) -> CoreResult<Option<ChatEntry>> {
         let chat_select = &*CHAT_SELECT;
         sqlx::query(&format!("{chat_select} WHERE c.id = ?"))
@@ -461,6 +595,92 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Settles any previously flushed `streaming` chat rows belonging to `operation_id` (excluding
+    /// the user prompt row itself, whose status follows `operations.state`) after a long turn that
+    /// evicted earlier entries out of `ChatCapture`'s bounded live window.
+    ///
+    /// Each `(thread_key, turn_id)` with an explicit terminal outcome in `settled_turns` receives
+    /// its own status (so a failed subagent never inherits a succeeded lead turn's status);
+    /// otherwise only `target_thread_turn` (or all rows on `Interrupted`) takes `default_status`
+    /// while unsettled side threads become `Indeterminate`.
+    pub async fn settle_streaming_chat_entries(
+        &self,
+        operation_id: &str,
+        target_thread_turn: Option<(&str, &str)>,
+        default_status: ChatTurnStatus,
+        settled_turns: &std::collections::HashMap<(String, String), ChatTurnStatus>,
+    ) -> CoreResult<Vec<ChatEntry>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let rows_meta: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, thread_key, turn_id FROM chat_entries
+             WHERE operation_id = ? AND status = 'streaming' AND id <> operation_id
+             ORDER BY seq ASC",
+        )
+        .bind(operation_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if rows_meta.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut ids_by_status: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut all_ids = Vec::with_capacity(rows_meta.len());
+        for (id, thread_key, turn_id) in rows_meta {
+            let resolved = settled_turns
+                .get(&(thread_key.clone(), turn_id.clone()))
+                .copied()
+                .unwrap_or_else(|| {
+                    let is_target = target_thread_turn.is_some_and(|(t_thread, t_turn)| {
+                        t_thread == thread_key && t_turn == turn_id
+                    });
+                    if is_target || default_status == ChatTurnStatus::Interrupted {
+                        default_status
+                    } else {
+                        ChatTurnStatus::Indeterminate
+                    }
+                });
+            let status_str = enum_str(&resolved)?.to_owned();
+            ids_by_status
+                .entry(status_str)
+                .or_default()
+                .push(id.clone());
+            all_ids.push(id);
+        }
+        for (status_str, group_ids) in ids_by_status {
+            let ids_json = serde_json::to_string(&group_ids)?;
+            sqlx::query(
+                "UPDATE chat_entries SET status = ?, updated_at = ?
+                 WHERE operation_id = ? AND id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&status_str)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(&ids_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        }
+        let chat_select = &*CHAT_SELECT;
+        let ids_json = serde_json::to_string(&all_ids)?;
+        let rows = sqlx::query(&format!(
+            "{chat_select}
+             WHERE c.operation_id = ? AND c.id IN (SELECT value FROM json_each(?))
+             ORDER BY c.seq ASC"
+        ))
+        .bind(operation_id)
+        .bind(&ids_json)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        rows.iter().map(decode_entry).collect()
+    }
+
     pub(super) async fn copy_seat_chat_history_tx(
         conn: &mut SqliteConnection,
         epoch: DaemonEpoch,
@@ -491,6 +711,10 @@ impl SqliteStore {
             }
             let new_id = if entry.id.starts_with("seat-fork-") {
                 format!("seat-fork-{}", uuid::Uuid::new_v4().simple())
+            } else if entry.id.starts_with("fork-handoff-") {
+                format!("fork-handoff-{}", uuid::Uuid::new_v4().simple())
+            } else if entry.id.starts_with("turn-error-") {
+                format!("turn-error-{}", uuid::Uuid::new_v4().simple())
             } else {
                 uuid::Uuid::new_v4().to_string()
             };
@@ -837,5 +1061,106 @@ mod tests {
             ChatUserDelivery::from_operation(OperationState::Indeterminate, false),
             ChatUserDelivery::Unknown
         );
+        assert_eq!(
+            ChatUserDelivery::from_operation_with_error(
+                OperationState::Failed,
+                false,
+                Some("indeterminate"),
+            ),
+            ChatUserDelivery::Unknown
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation_with_error(
+                OperationState::Failed,
+                false,
+                Some("SERVICE_UNAVAILABLE"),
+            ),
+            ChatUserDelivery::Failed
+        );
+    }
+
+    #[test]
+    fn bounded_chat_text_keeps_cjk_tail_and_hides_truncated_secret() {
+        let cjk = "思考摘要测试".repeat(5);
+        let (bounded, truncated) = bounded_chat_text(&cjk, 18);
+        assert!(truncated);
+        assert_eq!(bounded, "思考摘要测试");
+
+        let with_secret = "prefix sk-1234567890abcdef";
+        let (redacted, truncated) = bounded_chat_text(with_secret, 14);
+        assert!(truncated);
+        assert_eq!(redacted, "prefix");
+        assert!(!redacted.contains("sk-"));
+    }
+
+    #[tokio::test]
+    async fn copy_seat_chat_history_preserves_turn_error_and_fork_prefixes() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let now = Utc::now();
+        let mut tx = store.pool().begin().await.unwrap();
+        for (id, text) in [
+            ("turn-error-abc", "CLI failed: model unsupported"),
+            ("fork-handoff-abc", "Started a fresh session."),
+            ("seat-fork-abc", "Moved from another project."),
+            ("normal-reply-abc", "Hello world"),
+        ] {
+            write_chat_entry(
+                &mut tx,
+                id,
+                store.daemon_epoch(),
+                &ChatEntry {
+                    id: id.into(),
+                    seq: 0,
+                    seat_id: "seat-claude-lead".into(),
+                    project_id: "proj-starter-guild".into(),
+                    thread_key: "seat-claude-lead".into(),
+                    turn_id: "turn-1".into(),
+                    created_at: now,
+                    updated_at: now,
+                    rewound_at: None,
+                    turn_status: ChatTurnStatus::Failed,
+                    truncated: false,
+                    attachments: Vec::new(),
+                    content: ChatContent::Assistant {
+                        text: text.into(),
+                        author_label: "Claude".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let copied = SqliteStore::copy_seat_chat_history_tx(
+            &mut tx,
+            store.daemon_epoch(),
+            "seat-claude-lead",
+            "seat-gpt-lead",
+            "proj-starter-guild",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(copied, 4);
+
+        let page = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some("seat-gpt-lead".into()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let entries = &page.threads[0].entries;
+        assert!(entries[0].id.starts_with("turn-error-"));
+        assert!(entries[1].id.starts_with("fork-handoff-"));
+        assert!(entries[2].id.starts_with("seat-fork-"));
+        assert!(!entries[3].id.starts_with("turn-error-"));
     }
 }

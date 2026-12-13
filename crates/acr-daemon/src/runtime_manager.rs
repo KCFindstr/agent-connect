@@ -34,7 +34,7 @@ use acr_drivers::protocol::{
 use acr_drivers::{AgentDriver, DriverEventChannels, DriverRegistry, DriverSession, FakeDriver};
 use chrono::{Duration, Utc};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -53,10 +53,18 @@ struct LiveSessionHandle {
     fence: SessionFence,
     active_turn_id: Arc<RwLock<Option<String>>>,
     steer_inflight: Arc<Mutex<()>>,
+    /// Synchronizes the running turn's `ChatCapture` at a mid-turn steer boundary so pre-steer
+    /// entries flush and lock in lower `seq`s before the steered user message is repositioned.
+    steer_boundary_tx: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     briefing: acr_core::briefing::SeatBriefingSnapshot,
     isolate_project_config: bool,
     policy_stop: Arc<Notify>,
 }
+
+/// Maximum time to wait for a live CLI session to confirm or reject a queued mid-turn steer
+/// before reporting `Indeterminate`. Waiting does not hold the driver's dispatch permit or block
+/// the active turn's event stream, and finishes immediately on handoff, rejection, or interrupt.
+const QUEUED_STEER_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long a failed start may keep saving the events it already received.
 const STARTUP_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -1138,29 +1146,34 @@ impl RuntimeManager {
                 handle.fence.clone(),
                 handle.active_turn_id.clone(),
                 handle.steer_inflight.clone(),
+                handle.steer_boundary_tx.clone(),
             )
         });
         let _guard = match &live {
-            Some((_, _, _, inflight)) => Some(inflight.clone().lock_owned().await),
+            Some((_, _, _, inflight, _)) => Some(inflight.clone().lock_owned().await),
             None => None,
         };
         let turn_id = match &live {
-            Some((_, _, active, _)) => active.read().await.clone(),
+            Some((_, _, active, _, _)) => active.read().await.clone(),
             None => None,
         };
-        let fence = live.as_ref().map(|(_, fence, _, _)| fence);
+        let fence = live.as_ref().map(|(_, fence, _, _, _)| fence);
         let target = fence.zip(turn_id.as_deref());
         let held = quota_holds(&self.seat_auth_state(&seat).await);
         let files_steerable = live
             .as_ref()
-            .is_some_and(|(session, _, _, _)| session.prompt_steer_options().files);
+            .is_some_and(|(session, _, _, _, _)| session.prompt_steer_options().files);
         let (_, claim) = self
             .store
             .claim_prompt_steer_with_files(principal, operation_id, target, held, files_steerable)
             .await?;
-        let outcome = match (claim, live, turn_id) {
-            (PromptSteerClaim::Report(outcome), _, _) => Some(outcome),
-            (PromptSteerClaim::Send(intent), Some((session, fence, _, _)), Some(turn)) => {
+        let result: CoreResult<Outcome> = match (claim, live, turn_id) {
+            (PromptSteerClaim::Report(outcome), _, _) => Ok(outcome),
+            (
+                PromptSteerClaim::Send(intent),
+                Some((session, fence, _, _, boundary_tx)),
+                Some(turn),
+            ) => {
                 self.refresh_prompt_queue(&seat).await;
                 if !intent.mentions.is_empty() {
                     let binding = self.resume_bindings.read().await.get(&seat).cloned();
@@ -1191,6 +1204,22 @@ impl RuntimeManager {
                         return Err(error);
                     }
                 };
+                // Flush and seal pre-steer turn output before advancing this user prompt's `seq`
+                // so the steered prompt lands exactly where the agent receives it.
+                if let Some(boundary_tx) = boundary_tx {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if boundary_tx.send(ack_tx).is_ok() {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), ack_rx).await;
+                    }
+                }
+                let _ = self
+                    .store
+                    .reposition_queued_user_chat_entry(operation_id)
+                    .await;
+                if let Ok(Some(entry)) = self.store.chat_user_entry(operation_id).await {
+                    broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+                }
                 let request = DriverRequest::SteerTurn {
                     client_request_id: operation_id.to_owned(),
                     expected_turn_id: turn,
@@ -1199,24 +1228,71 @@ impl RuntimeManager {
                     target_thread: ThreadScope::Lead,
                     child_handle: None,
                 };
-                let outcome = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                let (settled_outcome, rejection, result) = match tokio::time::timeout(
+                    QUEUED_STEER_CONFIRM_TIMEOUT,
                     session.send_queued_steer_with_files(&fence, request, &intent.mentions, &files),
                 )
                 .await
                 {
-                    Ok(Ok(())) => Some(Outcome::Steered),
+                    Ok(Ok(())) => (Some(Outcome::Steered), None, Ok(Outcome::Steered)),
                     Ok(Err(
                         DriverError::StaleTurn { .. }
                         | DriverError::FenceMismatch(_)
                         | DriverError::Unsupported(_),
-                    )) => Some(Outcome::Requeued),
-                    _ => None,
+                    )) => (Some(Outcome::Requeued), None, Ok(Outcome::Requeued)),
+                    Ok(Err(
+                        err @ (DriverError::Protocol(_)
+                        | DriverError::PolicyViolation(_)
+                        | DriverError::AuthRequired
+                        | DriverError::VerificationFailed(_)
+                        | DriverError::ApprovalRejected(_)
+                        | DriverError::InvalidApprovalChoice(_)
+                        | DriverError::HarnessRejected(_)),
+                    )) => {
+                        let (code, raw_detail) = match &err {
+                            DriverError::Protocol(msg) => {
+                                (RejectionCode::ServiceUnavailable, msg.as_str())
+                            }
+                            DriverError::PolicyViolation(msg) => {
+                                (RejectionCode::PolicyDenied, msg.as_str())
+                            }
+                            DriverError::AuthRequired => {
+                                (RejectionCode::HarnessSignedOut, "Harness requires sign-in")
+                            }
+                            DriverError::HarnessRejected(code) => {
+                                (*code, "The CLI rejected the steer request")
+                            }
+                            DriverError::VerificationFailed(msg)
+                            | DriverError::ApprovalRejected(msg)
+                            | DriverError::InvalidApprovalChoice(msg) => {
+                                (RejectionCode::ServiceUnavailable, msg.as_str())
+                            }
+                            _ => (RejectionCode::ServiceUnavailable, ""),
+                        };
+                        let detail = acr_core::redaction::redact_sensitive_text(raw_detail.trim());
+                        let message = if detail.is_empty() {
+                            "The CLI rejected the steer request".to_string()
+                        } else {
+                            detail
+                        };
+                        (None, Some(code), Err(CoreError::rejected(code, message)))
+                    }
+                    _ => (
+                        None,
+                        Some(RejectionCode::Indeterminate),
+                        Err(CoreError::rejected(
+                            RejectionCode::Indeterminate,
+                            "The steer outcome is unknown",
+                        )),
+                    ),
                 };
                 self.store
-                    .settle_prompt_steer(operation_id, outcome)
+                    .settle_prompt_steer_with_error(operation_id, settled_outcome, rejection)
                     .await?;
-                outcome
+                if let Ok(Some(entry)) = self.store.chat_user_entry(operation_id).await {
+                    broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+                }
+                result
             }
             _ => {
                 return Err(CoreError::Storage(
@@ -1226,9 +1302,7 @@ impl RuntimeManager {
         };
         self.refresh_prompt_queue(&seat).await;
         self.notify_dispatch();
-        outcome.ok_or_else(|| {
-            CoreError::rejected(RejectionCode::Indeterminate, "The steer outcome is unknown")
-        })
+        result
     }
 
     /// Persists `Indeterminate` on any live in-flight operations BEFORE shutdown cancellation,
@@ -1440,6 +1514,14 @@ impl RuntimeManager {
                             let op_id = op.op_id.clone();
                             let turn_shutdown = shutdown_rx.resubscribe();
                             active_turns.spawn(async move {
+                                if let Ok(Some(entry)) = mgr.store.chat_user_entry(&op.op_id).await
+                                {
+                                    broadcast_entry(
+                                        &mgr.events_tx,
+                                        mgr.store.daemon_epoch(),
+                                        entry,
+                                    );
+                                }
                                 mgr.refresh_prompt_queue(&op.seat_id).await;
                                 let seat_id = op.seat_id.clone();
                                 mgr.dispatch_one_operation(op, intent, turn_shutdown).await;
@@ -2334,6 +2416,7 @@ impl RuntimeManager {
                     OperationState::Dispatching,
                     Some(OperationState::Failed),
                     None,
+                    None,
                     &session,
                     session.fence(),
                     leased_worktree,
@@ -2391,6 +2474,8 @@ impl RuntimeManager {
         };
         let live_turn_id = Arc::new(RwLock::new(None));
         let policy_stop = Arc::new(Notify::new());
+        let (steer_boundary_tx, mut steer_boundary_rx) =
+            mpsc::unbounded_channel::<oneshot::Sender<()>>();
         self.live_sessions.write().await.insert(
             seat.seat_id.clone(),
             LiveSessionHandle {
@@ -2398,6 +2483,7 @@ impl RuntimeManager {
                 fence: fence.clone(),
                 active_turn_id: Arc::clone(&live_turn_id),
                 steer_inflight: Arc::new(Mutex::new(())),
+                steer_boundary_tx: Some(steer_boundary_tx),
                 briefing: current_briefing.clone(),
                 isolate_project_config,
                 policy_stop: Arc::clone(&policy_stop),
@@ -2477,6 +2563,7 @@ impl RuntimeManager {
                         } else {
                             OperationState::Failed
                         }),
+                        None,
                         None,
                         &session,
                         &fence,
@@ -2563,10 +2650,8 @@ impl RuntimeManager {
                 None => {}
             }
         }
-        let is_registry_command = matches!(
-            &intent.input,
-            PromptInputEnvelope::RegistryCommand { .. }
-        );
+        let is_registry_command =
+            matches!(&intent.input, PromptInputEnvelope::RegistryCommand { .. });
         let localized_prompt = assemble_turn_prompt(
             localized_prompt,
             is_registry_command,
@@ -2610,6 +2695,7 @@ impl RuntimeManager {
         let mut active_turn_id: Option<String> = intent.expected_turn_id.clone();
         let mut pre_ack_task_list: Option<acr_core::runtime::LiveTaskList> = None;
         let mut final_target_state: Option<OperationState> = None;
+        let mut terminal_error_detail: Option<String> = None;
         let mut chat = ChatCapture::new(
             self.store.clone(),
             self.events_tx.clone(),
@@ -2668,7 +2754,20 @@ impl RuntimeManager {
                         )
                         .await;
                         tracing::warn!(op_id = %op.op_id, reason = %fault_reason, "out-of-band session fault signaled");
+                        let safe_reason = acr_core::redaction::redact_sensitive_text(fault_reason.trim());
+                        if !safe_reason.is_empty() && terminal_error_detail.is_none() {
+                            terminal_error_detail = Some(safe_reason.clone());
+                        }
                         if !current_state.is_terminal() {
+                            if !safe_reason.is_empty() {
+                                chat.record_turn_error(
+                                    &op.target_thread,
+                                    EventOrigin::LiveTurn,
+                                    active_turn_id.as_deref(),
+                                    acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                    &safe_reason,
+                                );
+                            }
                             final_target_state = Some(OperationState::Indeterminate);
                         }
                         break;
@@ -2696,7 +2795,20 @@ impl RuntimeManager {
                             )
                             .await;
                             tracing::warn!(op_id = %op.op_id, error = %err, "send_fenced failed; marking Indeterminate");
+                            let safe_err = acr_core::redaction::redact_sensitive_text(&err.to_string());
+                            if !safe_err.is_empty() && terminal_error_detail.is_none() {
+                                terminal_error_detail = Some(safe_err.clone());
+                            }
                             if !current_state.is_terminal() {
+                                if !safe_err.is_empty() {
+                                    chat.record_turn_error(
+                                        &op.target_thread,
+                                        EventOrigin::LiveTurn,
+                                        active_turn_id.as_deref(),
+                                        acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                        &safe_err,
+                                    );
+                                }
                                 final_target_state = Some(OperationState::Indeterminate);
                             }
                             break;
@@ -2718,6 +2830,17 @@ impl RuntimeManager {
                             }
                             None => snapshots_open = false,
                         }
+                        continue;
+                    }
+                    Some(ack_tx) = steer_boundary_rx.recv() => {
+                        drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+                        drain_chat_lane(
+                            &mut chat,
+                            &mut channels.snapshots,
+                            active_turn_id.as_deref(),
+                        );
+                        chat.flush_and_seal_for_steer(active_turn_id.as_deref()).await;
+                        let _ = ack_tx.send(());
                         continue;
                     }
                     _ = chat_tick.tick() => {
@@ -3239,6 +3362,11 @@ impl RuntimeManager {
                         };
                         if let TurnOutcome::Failed { ref error_message } = outcome {
                             tracing::warn!(op_id = %op.op_id, error = %error_message, "turn failed");
+                            let safe_err =
+                                acr_core::redaction::redact_sensitive_text(error_message.trim());
+                            if !safe_err.is_empty() {
+                                terminal_error_detail = Some(safe_err);
+                            }
                         }
                         final_target_state = Some(target);
                         break;
@@ -3412,6 +3540,19 @@ impl RuntimeManager {
                     }
                     DriverEvent::TransportFaulted { reason, .. } => {
                         tracing::warn!(op_id = %op.op_id, reason = %reason, "transport faulted");
+                        let safe_reason = acr_core::redaction::redact_sensitive_text(reason.trim());
+                        if !safe_reason.is_empty() && terminal_error_detail.is_none() {
+                            terminal_error_detail = Some(safe_reason.clone());
+                        }
+                        if !safe_reason.is_empty() && !current_state.is_terminal() {
+                            chat.record_turn_error(
+                                &op.target_thread,
+                                EventOrigin::LiveTurn,
+                                active_turn_id.as_deref(),
+                                acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                &safe_reason,
+                            );
+                        }
                         final_target_state = Some(OperationState::Indeterminate);
                         break;
                     }
@@ -3545,6 +3686,7 @@ impl RuntimeManager {
             current_state,
             target,
             active_turn_id.as_deref(),
+            terminal_error_detail.as_deref(),
             &session,
             &fence,
             leased_worktree,
@@ -4045,6 +4187,7 @@ impl RuntimeManager {
         mut current_state: OperationState,
         target_state: Option<OperationState>,
         active_turn_id: Option<&str>,
+        error_detail: Option<&str>,
         session: &Arc<dyn DriverSession>,
         fence: &SessionFence,
         leased_worktree: bool,
@@ -4179,12 +4322,23 @@ impl RuntimeManager {
             } else if current_state == OperationState::Accepted
                 && (target.is_terminal() || target == OperationState::Indeterminate)
             {
+                let clean_error = error_detail
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| acr_core::sqlite::chat::bounded_chat_text(s, 512).0)
+                    .filter(|s| !s.trim().is_empty());
                 let (title, detail) = match target {
-                    OperationState::Completed => ("Turn finished", "completed"),
-                    OperationState::Interrupted => ("Turn interrupted", "interrupted"),
-                    OperationState::Failed => ("Turn failed", "failed"),
-                    OperationState::Indeterminate => ("Turn stopped unexpectedly", "indeterminate"),
-                    _ => ("Turn finished", "completed"),
+                    OperationState::Completed => ("Turn finished", "completed".to_owned()),
+                    OperationState::Interrupted => ("Turn interrupted", "interrupted".to_owned()),
+                    OperationState::Failed => (
+                        "Turn failed",
+                        clean_error.unwrap_or_else(|| "failed".to_owned()),
+                    ),
+                    OperationState::Indeterminate => (
+                        "Turn stopped unexpectedly",
+                        clean_error.unwrap_or_else(|| "indeterminate".to_owned()),
+                    ),
+                    _ => ("Turn finished", "completed".to_owned()),
                 };
                 record_and_broadcast_activity(
                     &self.store,
@@ -4193,7 +4347,7 @@ impl RuntimeManager {
                     None,
                     Some(seat_id),
                     title,
-                    Some(detail.to_owned()),
+                    Some(detail),
                 )
                 .await;
             }
@@ -6312,6 +6466,7 @@ mod health_tests {
                 fence: fence.clone(),
                 active_turn_id: active.clone(),
                 steer_inflight: Arc::new(Mutex::new(())),
+                steer_boundary_tx: None,
                 briefing,
                 isolate_project_config: false,
                 policy_stop: Arc::new(Notify::new()),
@@ -6479,6 +6634,7 @@ mod approval_mode_tests {
                     fence,
                     active_turn_id: Arc::new(RwLock::new(Some("fixture-turn".into()))),
                     steer_inflight: Arc::new(Mutex::new(())),
+                    steer_boundary_tx: None,
                     briefing: briefing.clone(),
                     isolate_project_config: false,
                     policy_stop: Arc::new(Notify::new()),
@@ -6928,7 +7084,10 @@ fn assemble_turn_prompt(
         Some(note) => format!("{note}\n\n{base_prompt}"),
         None => base_prompt,
     };
-    let prompt = format!("{}{prompt}", acr_core::inbox::quote_inbox(peer_items, locale));
+    let prompt = format!(
+        "{}{prompt}",
+        acr_core::inbox::quote_inbox(peer_items, locale)
+    );
     if starts_turn {
         acr_core::prompt_templates::with_project_instructions(&prompt, project_instructions)
     } else {

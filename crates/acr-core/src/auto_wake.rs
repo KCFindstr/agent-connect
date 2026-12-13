@@ -1,4 +1,6 @@
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -437,7 +439,8 @@ fn resolve_local_datetime<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> DateTi
                 if let chrono::LocalResult::Single(dt) = tz.from_local_datetime(&shifted) {
                     return dt.with_timezone(&Utc);
                 }
-                if let chrono::LocalResult::Ambiguous(earliest, _) = tz.from_local_datetime(&shifted)
+                if let chrono::LocalResult::Ambiguous(earliest, _) =
+                    tz.from_local_datetime(&shifted)
                 {
                     return earliest.with_timezone(&Utc);
                 }
@@ -630,8 +633,7 @@ mod tests {
             ..guild
         };
         let inheriting_project = AutoWakeOverride::default();
-        let resolved_inherit =
-            resolve_auto_wake(&updated_guild, Some(&inheriting_project), None);
+        let resolved_inherit = resolve_auto_wake(&updated_guild, Some(&inheriting_project), None);
         assert_eq!(resolved_inherit.interval_minutes, Some(15));
         assert_eq!(resolved_inherit.interval_source, AutoWakeLayer::Guild);
     }
@@ -762,9 +764,7 @@ mod tests {
         assert!(validate_auto_wake_settings(&settings).is_err());
 
         settings.interval_minutes = Some(30);
-        settings.prompt = AutoWakePrompt::Custom {
-            text: "   ".into(),
-        };
+        settings.prompt = AutoWakePrompt::Custom { text: "   ".into() };
         assert!(validate_auto_wake_settings(&settings).is_err());
 
         settings.prompt = AutoWakePrompt::Custom {

@@ -9,10 +9,7 @@ const MAX_SUBAGENTS_PER_SEAT: usize = 32;
 /// wake message flushes cleanly before reaping the idle CLI process.
 const PINNED_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-pub(super) fn pending_approval_count_for_child(
-    pending: &[ApprovalRecord],
-    child_id: &str,
-) -> u32 {
+pub(super) fn pending_approval_count_for_child(pending: &[ApprovalRecord], child_id: &str) -> u32 {
     pending
         .iter()
         .filter(|a| a.child_id.as_deref() == Some(child_id))
@@ -619,6 +616,7 @@ impl RuntimeManager {
                 fence: res.fence.clone(),
                 active_turn_id: Arc::clone(&live_turn_id),
                 steer_inflight: Arc::new(Mutex::new(())),
+                steer_boundary_tx: None,
                 briefing: res.briefing.clone(),
                 isolate_project_config: res.isolate_project_config,
                 policy_stop: Arc::clone(&policy_stop),
@@ -803,7 +801,22 @@ impl RuntimeManager {
                                                     handoff_ok = true;
                                                     break;
                                                 }
-                                                DriverEvent::TransportFaulted { .. } => break,
+                                                DriverEvent::TransportFaulted { reason, .. } => {
+                                                    if let Some((wake_id, mut chat)) = wake_chat.take() {
+                                                        chat.record_turn_error(
+                                                            &ThreadScope::Lead,
+                                                            EventOrigin::AutonomousWake,
+                                                            Some(&wake_id),
+                                                            acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                                            &reason,
+                                                        );
+                                                        chat.finish(
+                                                            acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                                            Some(&wake_id),
+                                                        ).await;
+                                                    }
+                                                    break;
+                                                }
                                                 _ => {}
                                             }
                                         }
@@ -1032,7 +1045,23 @@ impl RuntimeManager {
                                 });
                             }
                         }
-                        DriverEvent::TransportFaulted { .. } => break,
+                        DriverEvent::TransportFaulted { reason, .. } => {
+                            if let Some((wake_id, mut chat)) = wake_chat.take() {
+                                chat.record_turn_error(
+                                    &ThreadScope::Lead,
+                                    EventOrigin::AutonomousWake,
+                                    Some(&wake_id),
+                                    acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                    &reason,
+                                );
+                                chat.finish(
+                                    acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
+                                    Some(&wake_id),
+                                )
+                                .await;
+                            }
+                            break;
+                        }
                         other => {
                             let rebuilt = FencedDriverEvent {
                                 fence: envelope.fence,
@@ -1052,7 +1081,7 @@ impl RuntimeManager {
 
         if let Some((wake_id, chat)) = wake_chat.take() {
             chat.finish(
-                acr_core::sqlite::chat::ChatTurnStatus::Completed,
+                acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
                 Some(&wake_id),
             )
             .await;

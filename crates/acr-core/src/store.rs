@@ -179,6 +179,9 @@ pub struct CompanionCampusSnapshot {
     /// True when the authenticated device holds unrestricted `companion:desktop` authority.
     #[serde(default)]
     pub desktop_access: bool,
+    /// True when the host supports toggling `keepAwakeOnAc` and the caller has desktop authority.
+    #[serde(default)]
+    pub keep_awake_available: bool,
     /// Unredacted full campus snapshot included ONLY for `companion:desktop` grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_snapshot: Option<CampusSnapshot>,

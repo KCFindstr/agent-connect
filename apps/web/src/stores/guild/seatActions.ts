@@ -297,7 +297,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       const state = get();
       const seat = findSeat(state.snapshot, seatId);
       if (!seat) return;
-      if (state.transportMode === "companion" && remoteApprovalModeBlock(seat.approvalMode, mode)) {
+      if (!state.capabilities.desktopAuthority && remoteApprovalModeBlock(seat.approvalMode, mode)) {
         reportError(new DaemonClientError("POLICY_DENIED", translateCurrent("approvalMode.blocked.remote")));
         return;
       }

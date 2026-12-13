@@ -2,7 +2,7 @@ import { translate } from "../../i18n/translate";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry, ChatToolCallEntry } from "../../services";
 import { chatEntryForUi } from "../../services/chatHistory";
-import { describeWork, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
+import { describeWork, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, shouldHideMessageHeader, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
 
 const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
 const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
@@ -65,8 +65,28 @@ export function runWorkSummaryTests(): { passed: number } {
   // The live status follows the tail of a running turn.
   expect(liveStatus([thinking("**Reading code**", 1)])?.kind === "thinking", "thinking tail");
   expect(liveStatusText(liveStatus([thinking("**Reading code**", 1)])!, t) === "Thinking: Reading code", "thinking heading in status");
-  const running = [reply("Let me look", 1), tool("Read", 2), tool("Read", 3), tool("Bash", 4, "running")];
+  const running = [reply("Let me look", 1), tool("Read", 2), tool("Read", 3), tool("Bash", 4, "running", '{"command":"cargo test"}')];
   expect(liveStatusText(liveStatus(running)!, t) === "Running 1 command, reading 2 files", "work since the last reply");
+  const queuedFollowUp: ChatMessageEntry = {
+    id: "q-follow", createdAt: at(5), turnId: "op-queued", turnStatus: "streaming",
+    kind: "message", author: "human", authorLabel: "Guild Master", seatId: null, text: "also check B", delivery: "queued",
+  };
+  const runningWithQueued = [...running, queuedFollowUp];
+  expect(liveStatusText(liveStatus(runningWithQueued)!, t) === "Running 1 command, reading 2 files", "trailing queued prompt does not hide live status");
+  expect(liveBubble(runningWithQueued, t)?.toolLabel === "Bash", "trailing queued prompt does not hide overhead running tool bubble");
+  const queuedTimeline = timelineItems(runningWithQueued, (entry) => entry.id);
+  expect(
+    queuedTimeline[1]?.kind === "work" && queuedTimeline[1].live && queuedTimeline[2]?.kind === "entry" && queuedTimeline[2].entry.id === "q-follow",
+    "trailing queued prompt keeps the active work group live",
+  );
+  for (const delivery of ["canceled", "failed", "unknown"] as const) {
+    const trailing: ChatMessageEntry = { ...queuedFollowUp, id: `q-${delivery}`, delivery, turnStatus: delivery === "unknown" ? "indeterminate" : delivery === "canceled" ? "interrupted" : "failed" };
+    const withTrailing = [...running, trailing];
+    expect(liveStatusText(liveStatus(withTrailing)!, t) === "Running 1 command, reading 2 files", `trailing ${delivery} follow-up does not hide live status`);
+    expect(liveBubble(withTrailing, t)?.toolLabel === "Bash", `trailing ${delivery} follow-up does not hide overhead running tool bubble`);
+    const itemsAfter = timelineItems(withTrailing, (entry) => entry.id);
+    expect(itemsAfter[1]?.kind === "work" && itemsAfter[1].live, `trailing ${delivery} follow-up keeps the active work group live`);
+  }
   expect(liveStatus([...running, reply("Done", 5)])?.kind === "writing", "reply tail");
   const settled = [{ ...tool("Read", 1), turnStatus: "completed" as const }];
   expect(liveStatus(settled) === null, "settled turn has no status");
@@ -144,6 +164,14 @@ export function runWorkSummaryTests(): { passed: number } {
     userPaused: false,
   };
   expect(pendingTurnSince([humanSent], runningRuntime) === at(11), "shows running dots right after delivery before first chunk");
+  expect(
+    pendingTurnSince([humanSent, { ...humanSent, id: "h-q", delivery: "queued", turnId: "op-q" }], runningRuntime) === at(11),
+    "queuing a follow-up during initial response wait keeps running dots visible",
+  );
+  expect(
+    pendingTurnSince([humanSent, { ...humanSent, id: "h-c", delivery: "canceled", turnId: "op-c" }], runningRuntime) === at(11),
+    "canceling a queued follow-up during initial response wait keeps running dots visible",
+  );
   expect(pendingTurnSince([humanSent, thinking("planning", 12)], runningRuntime) === null, "hides running dots once thinking streams");
   expect(pendingTurnSince([humanSent, reply("hi", 12)], runningRuntime) === null, "hides running dots once reply streams");
   expect(pendingTurnSince([humanSent], { ...runningRuntime, pendingApprovals: [{} as never] }) === null, "hides running dots while an approval card is pending");
@@ -171,5 +199,20 @@ export function runWorkSummaryTests(): { passed: number } {
   };
   expect(pendingTurnSince([humanSent], childRuntime, { kind: "seat" }) === null, "subagent op does not trigger pending dots in lead chat");
   expect(pendingTurnSince([humanSent], childRuntime, { kind: "child", childId: "c1" }) === at(11), "subagent op triggers pending dots in its own thread");
-  return { passed: 8 };
+
+  // Consecutive messages from the same speaker hide repeated author/timestamp headers even across work rows.
+  const m1: ChatMessageEntry = { id: "m1", createdAt: at(10), turnId: "t1", kind: "message", author: "agent", authorLabel: "Gemini", seatId: "seat", text: "First part" };
+  const w1 = tool("Read", 12, "succeeded", "{}", "t1");
+  const w2 = thinking("checking", 13, "t1");
+  const m2: ChatMessageEntry = { id: "m2", createdAt: at(15), turnId: "t1", kind: "message", author: "agent", authorLabel: "Gemini", seatId: "seat", text: "Second part" };
+  const m3SameSoon: ChatMessageEntry = { id: "m3", createdAt: at(120), turnId: "t2", kind: "message", author: "agent", authorLabel: "Gemini", seatId: "seat", text: "Follow up" };
+  const m4Later: ChatMessageEntry = { id: "m4", createdAt: at(600), turnId: "t3", kind: "message", author: "agent", authorLabel: "Gemini", seatId: "seat", text: "Much later" };
+  const mOther: ChatMessageEntry = { id: "m5", createdAt: at(610), turnId: "t4", kind: "message", author: "agent", authorLabel: "Claude", seatId: "seat-c", text: "Hi" };
+  const grouped = timelineItems([m1, w1, w2, m2, m3SameSoon, m4Later, mOther], (entry) => entry.id);
+  expect(!shouldHideMessageHeader(grouped, 0), "first message shows author header");
+  expect(shouldHideMessageHeader(grouped, 2), "same agent in same turn after own work hides repeated header");
+  expect(shouldHideMessageHeader(grouped, 3), "same agent within 5 minutes hides repeated header");
+  expect(!shouldHideMessageHeader(grouped, 4), "same agent after >5 minutes shows header again");
+  expect(!shouldHideMessageHeader(grouped, 5), "different speaker shows header");
+  return { passed: 9 };
 }

@@ -437,7 +437,7 @@ export const zhCNInspector = {
   "approvalMode.effect.cli": "所有请求均由 CLI 审批。",
   "approvalMode.effect.cliAsks": "请求由 CLI 审批，{list}可能需要你审批。",
   "approvalMode.needsTrust": "项目文件夹受信任之前只能使用手动审批。",
-  "approvalMode.blocked.remote": "只有桌面端可以放宽审批权限。",
+  "approvalMode.blocked.remote": "只有桌面端或远程电脑可以放宽审批权限。",
   "approvalMode.nextTurn": "{name} 将从下一轮次起切换模式",
   "approvalMode.nextTurn.many": "{count} 个代理将从下一轮次起切换模式",
   "approvalMode.turnStopped": "{name} 的轮次已停止",

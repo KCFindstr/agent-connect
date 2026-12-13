@@ -286,6 +286,7 @@ export function createCompanionClient(): DaemonClient {
   let seatModelAvailable = false;
   let projectApprovalModeAvailable = false;
   let desktopAccessAvailable = false;
+  let keepAwakeAvailable = false;
   const recentBrowserNotifications: number[] = [];
   const browserFullscreenSupported = (): boolean =>
     typeof document !== "undefined" && typeof document.documentElement?.requestFullscreen === "function";
@@ -329,6 +330,7 @@ export function createCompanionClient(): DaemonClient {
     get harnessExecutablePath() { return desktopAccessAvailable; },
     get windowFullscreen() { return desktopAccessAvailable && browserFullscreenSupported(); },
     get desktopNotifications() { return desktopAccessAvailable && browserNotificationsSupported(); },
+    get keepAwake() { return desktopAccessAvailable && keepAwakeAvailable; },
     get runtimeDetail(): "full" | "summary" { return desktopAccessAvailable ? "full" : "summary"; },
   });
   let needsActivityReconcile = false;
@@ -346,6 +348,7 @@ export function createCompanionClient(): DaemonClient {
     seatModelAvailable = false;
     projectApprovalModeAvailable = false;
     desktopAccessAvailable = false;
+    keepAwakeAvailable = false;
   };
 
   /** Invalidate refresher + caches and clear scoped store state immediately (P1 #1). */
@@ -455,6 +458,7 @@ export function createCompanionClient(): DaemonClient {
     seatModelAvailable = raw.seatModel === true;
     projectApprovalModeAvailable = raw.projectApprovalMode === true;
     desktopAccessAvailable = raw.desktopAccess === true;
+    keepAwakeAvailable = raw.keepAwakeAvailable === true;
     const adapted = adaptCompanionSnapshot(raw);
     const prev = lastSnapshot;
     const incomingIds = new Set(adapted.projects.map((pod) => pod.id));

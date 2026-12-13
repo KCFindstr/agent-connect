@@ -56,18 +56,20 @@ export function MobileApprovalsTab(): ReactElement {
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-start gap-2 rounded-2xl border-2 border-sky/50 bg-sky/8 px-3 py-2">
-        <ShieldHalf size={18} aria-hidden="true" className="mt-0.5 flex-none text-sky-deep" />
-        <div className="min-w-0">
-          <p className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-bold text-ink">
-            {t("companion.remotePolicy")}
-            <GuildBadge size="sm" tone="sky">
-              {policy === null ? t("common.unknown") : t(`companion.remotePolicy.${displayPolicy}`)}
-            </GuildBadge>
-          </p>
-          <p className="text-[11.5px] leading-snug text-ink-soft">{t(`settings.companion.policy.${displayPolicy}.description`)}</p>
+      {remote ? (
+        <div className="flex items-start gap-2 rounded-2xl border-2 border-sky/50 bg-sky/8 px-3 py-2">
+          <ShieldHalf size={18} aria-hidden="true" className="mt-0.5 flex-none text-sky-deep" />
+          <div className="min-w-0">
+            <p className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-bold text-ink">
+              {t("companion.remotePolicy")}
+              <GuildBadge size="sm" tone="sky">
+                {policy === null ? t("common.unknown") : t(`companion.remotePolicy.${displayPolicy}`)}
+              </GuildBadge>
+            </p>
+            <p className="text-[11.5px] leading-snug text-ink-soft">{t(`settings.companion.policy.${displayPolicy}.description`)}</p>
+          </div>
         </div>
-      </div>
+      ) : null}
       {approvals.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-12 text-center">
           <GuildAssetIcon name="shield" size={56} />

@@ -43,6 +43,10 @@ try {
   const depthRes = depthMod.runDepthOrdering3dTests();
   console.log(`PASS depthOrdering3d.test.ts (${depthRes.passed} groups)`);
 
+  const overlayMod = await server.ssrLoadModule("/src/campus/overlayProjection.test.ts");
+  const overlayRes = overlayMod.runOverlayProjectionTests();
+  console.log(`PASS overlayProjection.test.ts (${overlayRes.passed} groups)`);
+
   const rigMod = await server.ssrLoadModule("/src/campus/rigAnimator.test.ts");
   const rigRes = rigMod.runRigAnimatorTests();
   console.log(`PASS rigAnimator.test.ts (${rigRes.passed} groups)`);

@@ -29,10 +29,15 @@ export async function runProjectApprovalStoreTests(): Promise<{ passed: number }
   const store = () => useGuildStore.getState();
   // The daemon's own state, fetched after a refusal; by default what the screen already shows.
   let daemonState: (() => CampusSnapshot) | null = null;
+  const seatModeCalls: Array<{ seatId: string; mode: ApprovalMode }> = [];
   const wrapped: DaemonClient = {
     ...client,
     subscribe: () => () => undefined,
     setProjectApprovalMode: (projectId, mode) => answer(projectId, mode),
+    setSeatApprovalMode: async (seatId, mode) => {
+      seatModeCalls.push({ seatId, mode });
+      return { appliesFrom: "now" };
+    },
     getCampusSnapshot: async () => daemonState?.() ?? store().snapshot ?? client.getCampusSnapshot(),
   };
   installClient(wrapped, () => undefined);
@@ -239,6 +244,64 @@ export async function runProjectApprovalStoreTests(): Promise<{ passed: number }
       passed += 1;
     } finally {
       demo.dispose();
+    }
+
+    // Remote PC (`transportMode: "companion"` with `desktopAuthority: true`) can raise seat approval
+    // modes just like the local desktop app, whereas Pocket Companion (`desktopAuthority: false`) cannot.
+    {
+      installClient(wrapped, () => undefined);
+      const seatId = ids[0]!;
+      const manualRoom: CampusSnapshot = {
+        ...room,
+        seats: room.seats.map((seat) => (seat.seatId === seatId ? { ...seat, approvalMode: "manual" } : seat)),
+      };
+      const seatModesSent = (): ApprovalMode[] => seatModeCalls.map((call) => call.mode);
+      seatModeCalls.length = 0;
+      useGuildStore.setState({
+        transportMode: "companion",
+        capabilities: { ...client.capabilities, desktopAuthority: true },
+        confirmedEpoch: start.daemonEpoch,
+        snapshot: manualRoom,
+      });
+      useToastStore.getState().clearToasts();
+      await store().setSeatApprovalMode(seatId, "auto_workspace");
+      await store().setSeatApprovalMode(seatId, "full_control");
+      assert(
+        seatModesSent().join(",") === "auto_workspace,full_control",
+        "Remote PC companion with desktopAuthority can raise seat approval mode to auto_workspace and full_control",
+      );
+      assert(
+        store().snapshot?.seats.find((seat) => seat.seatId === seatId)?.approvalMode === "full_control",
+        "Remote PC seat approval mode updates to full_control",
+      );
+      assert(useToastStore.getState().toasts.length === 0, "Remote PC raise emits no policy-denied error toast");
+
+      seatModeCalls.length = 0;
+      useGuildStore.setState({
+        transportMode: "companion",
+        capabilities: { ...client.capabilities, desktopAuthority: false },
+        confirmedEpoch: start.daemonEpoch,
+        snapshot: manualRoom,
+      });
+      useToastStore.getState().clearToasts();
+      await store().setSeatApprovalMode(seatId, "auto_workspace");
+      assert(seatModesSent().length === 0, "Pocket Companion without desktopAuthority cannot raise seat approval mode");
+      assert(useToastStore.getState().toasts.length === 1, "Pocket Companion raise reports policy-denied toast");
+
+      seatModeCalls.length = 0;
+      useGuildStore.setState({
+        transportMode: "companion",
+        capabilities: { ...client.capabilities, desktopAuthority: false },
+        confirmedEpoch: start.daemonEpoch,
+        snapshot: room,
+      });
+      useToastStore.getState().clearToasts();
+      await store().setSeatApprovalMode(seatId, "manual");
+      assert(
+        seatModesSent().join(",") === "manual",
+        "Pocket Companion without desktopAuthority may still lower seat approval mode",
+      );
+      passed += 1;
     }
   } finally {
     client.dispose();

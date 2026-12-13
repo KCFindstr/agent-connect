@@ -1,5 +1,5 @@
 /** One chat timeline entry: messages, thinking, collapsible tool calls & diffs, inter-agent cards, command results. */
-import { ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, Terminal, Wrench } from "lucide-react";
+import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -72,12 +72,14 @@ function MessageView({
   entry,
   actions,
   richContext,
+  hideHeader = false,
   onRetryMessage,
   onEditResendMessage,
 }: {
   entry: ChatMessageEntry;
   actions?: ReactNode;
   richContext?: MarkdownRichContext;
+  hideHeader?: boolean;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
 }): ReactElement {
@@ -108,6 +110,35 @@ function MessageView({
   }, [entry.text]);
 
   if (entry.author === "system") {
+    if (entry.id.startsWith("turn-error-")) {
+      return (
+        <div
+          role="alert"
+          className="group/msg flex max-w-[92%] items-start gap-2 self-start rounded-2xl border-2 border-rose/50 bg-rose/10 px-3 py-2 text-rose-deep shadow-xs"
+        >
+          <AlertCircle size={14} aria-hidden="true" className="mt-0.5 flex-none" />
+          <div className="min-w-0 flex-1 break-words">
+            <MarkdownLite text={entry.text} className="text-[12px] leading-snug" richContext={richContext} />
+          </div>
+          {entry.text.trim().length > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              aria-label={copied ? t("chat.message.copied") : t("chat.message.copy")}
+              title={copied ? t("chat.message.copied") : t("chat.message.copy")}
+              className={cx(
+                "flex-none cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-bold transition-opacity",
+                copied
+                  ? "border-mint/60 bg-mint/15 text-mint-deep opacity-100"
+                  : "border-rose/40 bg-parchment-elevated/90 text-rose-deep opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100 hover:border-rose",
+              )}
+            >
+              {copied ? <Check size={11} strokeWidth={2.5} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+            </button>
+          ) : null}
+        </div>
+      );
+    }
     return (
       <div className="mx-auto max-w-[92%] rounded-full bg-vellum px-2.5 py-0.5 text-center text-ink-soft">
         <MarkdownLite text={entry.text} className="text-[11.5px] leading-snug" richContext={richContext} />
@@ -177,16 +208,21 @@ function MessageView({
     </span>
   ) : null;
 
+  const showHeader = !hideHeader || Boolean(actions);
   return (
-    <div className={cx("group/msg flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
-      <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", human && "justify-end")}>
-        {human ? hoverToolbar : null}
-        {actions}
-        <span>
-          {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
-        </span>
-        {!human ? hoverToolbar : null}
-      </div>
+    <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
+      {showHeader ? (
+        <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", human && "justify-end")}>
+          {human ? hoverToolbar : null}
+          {actions}
+          <span>
+            {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
+          </span>
+          {!human ? hoverToolbar : null}
+        </div>
+      ) : hoverToolbar ? (
+        <div className={cx("absolute -top-2.5 z-10", human ? "start-2" : "end-2")}>{hoverToolbar}</div>
+      ) : null}
       {entry.text.trim() === "" && attachments.length > 0 ? null : (
         <div
           className={cx(
@@ -514,6 +550,8 @@ export interface ChatEntryCardProps {
   endedAt?: string | null;
   /** This is the running tail of a streaming turn. */
   live?: boolean;
+  /** Hide the repeated author + timestamp header for consecutive messages from the same speaker. */
+  hideHeader?: boolean;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
 }
@@ -524,6 +562,7 @@ export function ChatEntryCard({
   richContext,
   endedAt = null,
   live = false,
+  hideHeader = false,
   onRetryMessage,
   onEditResendMessage,
 }: ChatEntryCardProps): ReactElement {
@@ -545,6 +584,7 @@ export function ChatEntryCard({
           entry={entry}
           actions={actions}
           richContext={richContext}
+          hideHeader={hideHeader}
           onRetryMessage={onRetryMessage}
           onEditResendMessage={onEditResendMessage}
         />

@@ -181,7 +181,10 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         (Method::GET, "/api/v1/diagnostics", Body::empty()),
         (
             Method::GET,
-            &format!("/api/v1/projects/{}/files/read?relPath=README.md", created.id),
+            &format!(
+                "/api/v1/projects/{}/files/read?relPath=README.md",
+                created.id
+            ),
             Body::empty(),
         ),
         (
@@ -196,15 +199,18 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
             ),
         ),
     ] {
-        let mut req = req_for(method.clone(), uri)
-            .header(header::COOKIE, &pocket_cookie);
+        let mut req = req_for(method.clone(), uri).header(header::COOKIE, &pocket_cookie);
         if method != Method::GET {
             req = req
                 .header(header::ORIGIN, TEST_ORIGIN)
                 .header("x-acr-csrf", &pocket_csrf)
                 .header(header::CONTENT_TYPE, "application/json");
         }
-        let resp = router.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let resp = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             resp.status(),
             StatusCode::FORBIDDEN,
@@ -252,7 +258,10 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         .any(|e| e["path"].as_str().unwrap_or("").ends_with("README.md")));
 
     // 4. Workspace file read succeeds inside project AND rejects arbitrary host paths outside project.
-    let read_ok_uri = format!("/api/v1/projects/{}/files/read?relPath=README.md", created.id);
+    let read_ok_uri = format!(
+        "/api/v1/projects/{}/files/read?relPath=README.md",
+        created.id
+    );
     let read_ok = router
         .clone()
         .oneshot(
@@ -515,7 +524,11 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         .await
         .is_err());
     assert!(daemon
-        .revoke_device(&remote_desktop_principal, &desktop_id, daemon.daemon_epoch())
+        .revoke_device(
+            &remote_desktop_principal,
+            &desktop_id,
+            daemon.daemon_epoch()
+        )
         .await
         .is_err());
 
@@ -695,10 +708,7 @@ async fn local_user_ipc_companion_admin_flow_works_for_headless_cli() {
     assert_eq!(set_resp["configured"], json!(true));
 
     let mut pair_args = Map::new();
-    pair_args.insert(
-        "scopes".into(),
-        json!([COMPANION_DESKTOP_SCOPE]),
-    );
+    pair_args.insert("scopes".into(), json!([COMPANION_DESKTOP_SCOPE]));
     pair_args.insert("ttlSecs".into(), json!(180));
     let pair_resp = send_ipc("companion.pair", pair_args).await;
     assert_eq!(pair_resp["code"].as_str().unwrap().len(), 6);
@@ -710,6 +720,297 @@ async fn local_user_ipc_companion_admin_flow_works_for_headless_cli() {
 
     let devices_resp = send_ipc("companion.devices", Map::new()).await;
     assert!(devices_resp["devices"].is_array());
+
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn remote_pc_can_raise_seat_and_project_approval_modes_while_pocket_cannot() {
+    let root = unique_temp_dir("approval-parity");
+    let project_dir = root.join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("README.md"), "# Approval parity\n").unwrap();
+
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = root.join("data");
+    cfg.worktrees_dir = root.join("worktrees");
+    cfg.blobs_dir = root.join("blobs");
+    cfg.seed_starter_campus = true;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttp;
+    cfg.companion.allowed_origin = Some(TEST_ORIGIN.to_owned());
+    cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
+
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let passphrase = "approval-parity-passphrase";
+    daemon.set_companion_passphrase(passphrase).unwrap();
+
+    // Create a trusted project with an active seat starting in `manual`.
+    let created = daemon
+        .create_project_pod(CreateProjectPodRequest {
+            client_request_id: Uuid::new_v4().to_string(),
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            draft: ProjectPodDraft {
+                name: "Approval Parity Pod".into(),
+                repo_path: project_dir.display().to_string(),
+                accent_color: "#7c5cff".into(),
+                shape_glyph: "diamond".into(),
+                collaboration_mode: None,
+            },
+        })
+        .await
+        .unwrap();
+    let inspection = daemon
+        .inspect_project_trust(&Principal::Desktop, &created.id)
+        .await
+        .unwrap();
+    daemon
+        .set_project_trust(
+            &Principal::Desktop,
+            &created.id,
+            Some(&inspection.settings_hash),
+            true,
+            daemon.daemon_epoch(),
+        )
+        .await
+        .unwrap();
+    let seat = daemon
+        .create_seat(
+            &Principal::Desktop,
+            acr_core::management::CreateSeatRequest {
+                client_request_id: Uuid::new_v4().to_string(),
+                expected_daemon_epoch: daemon.daemon_epoch(),
+                draft: acr_core::management::SeatDraft {
+                    project_id: created.id.clone(),
+                    display_name: "Parity Tester".into(),
+                    source: acr_core::management::SeatSource::Custom {
+                        settings: acr_core::management::SeatSettingsDraft {
+                            harness: acr_core::domain::HarnessKind::Codex,
+                            family: "gpt".into(),
+                            model_id: "gpt-5.3-codex".into(),
+                            effort: None,
+                            approval_mode: Some(acr_core::domain::ApprovalMode::Manual),
+                            autonomy_mode: Some(acr_core::domain::AutonomyMode::WorkFocused),
+                        },
+                    },
+                    seat_role: acr_core::domain::SeatRole::Worker,
+                    seat_object_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+
+    let (_pocket_id, pocket_cookie, pocket_csrf) = enroll_device(
+        &daemon,
+        &router,
+        "Pocket Phone",
+        vec!["companion:read".into(), "companion:write".into()],
+        passphrase,
+    )
+    .await;
+    let (_desktop_id, desktop_cookie, desktop_csrf) = enroll_device(
+        &daemon,
+        &router,
+        "Remote Desktop",
+        vec![COMPANION_DESKTOP_SCOPE.into()],
+        passphrase,
+    )
+    .await;
+
+    // 0. Snapshot exposes keepAwakeAvailable matching host OS for Remote PC only.
+    let desktop_snap = read_json(
+        router
+            .clone()
+            .oneshot(
+                req_for(Method::GET, "/api/v1/snapshot")
+                    .header(header::COOKIE, &desktop_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(desktop_snap["desktopAccess"], json!(true));
+    assert_eq!(desktop_snap["keepAwakeAvailable"], json!(cfg!(windows)));
+
+    let pocket_snap = read_json(
+        router
+            .clone()
+            .oneshot(
+                req_for(Method::GET, "/api/v1/snapshot")
+                    .header(header::COOKIE, &pocket_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pocket_snap["desktopAccess"], json!(false));
+    assert_eq!(pocket_snap["keepAwakeAvailable"], json!(false));
+
+    // 1. Pocket Companion is denied raising seat or project approval mode.
+    let pocket_seat_raise = router
+        .clone()
+        .oneshot(
+            req_for(
+                Method::POST,
+                &format!("/api/v1/seats/{}/approval-mode", seat.seat_id),
+            )
+            .header(header::COOKIE, &pocket_cookie)
+            .header(header::ORIGIN, TEST_ORIGIN)
+            .header("x-acr-csrf", &pocket_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "clientRequestId": Uuid::new_v4().to_string(),
+                    "approvalMode": "auto_workspace"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pocket_seat_raise.status(),
+        StatusCode::FORBIDDEN,
+        "Pocket Companion must not raise seat approval mode"
+    );
+
+    let pocket_proj_raise = router
+        .clone()
+        .oneshot(
+            req_for(
+                Method::POST,
+                &format!("/api/v1/projects/{}/approval-mode", created.id),
+            )
+            .header(header::COOKIE, &pocket_cookie)
+            .header(header::ORIGIN, TEST_ORIGIN)
+            .header("x-acr-csrf", &pocket_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "mode": "auto_workspace",
+                    "expectedDaemonEpoch": daemon.daemon_epoch()
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pocket_proj_raise.status(),
+        StatusCode::FORBIDDEN,
+        "Pocket Companion must not raise project approval mode"
+    );
+
+    // 2. Remote PC (`companion:desktop`) can raise seat approval mode all the way to full_control.
+    for target in ["auto_workspace", "full_control", "manual"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                req_for(
+                    Method::POST,
+                    &format!("/api/v1/seats/{}/approval-mode", seat.seat_id),
+                )
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "clientRequestId": Uuid::new_v4().to_string(),
+                        "approvalMode": target
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "Remote PC must be allowed to set seat approval mode to {target}"
+        );
+    }
+
+    // 3. Remote PC (`companion:desktop`) can raise project approval mode all the way to full_control
+    //    and every active trusted seat follows without `remote_raise` skips.
+    for target in ["auto_workspace", "full_control"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                req_for(
+                    Method::POST,
+                    &format!("/api/v1/projects/{}/approval-mode", created.id),
+                )
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": target,
+                        "expectedDaemonEpoch": daemon.daemon_epoch()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "Remote PC must be allowed to raise project approval mode to {target}"
+        );
+        let outcome = read_json(resp).await;
+        assert_eq!(outcome["pod"]["defaultApprovalMode"], json!(target));
+        assert_eq!(outcome["seats"][0]["approvalMode"], json!(target));
+        assert_eq!(outcome["seats"][0]["skipped"], json!(null));
+    }
+
+    // 4. Pocket Companion may still tighten/lower the seat back to manual.
+    let pocket_lower = router
+        .clone()
+        .oneshot(
+            req_for(
+                Method::POST,
+                &format!("/api/v1/seats/{}/approval-mode", seat.seat_id),
+            )
+            .header(header::COOKIE, &pocket_cookie)
+            .header(header::ORIGIN, TEST_ORIGIN)
+            .header("x-acr-csrf", &pocket_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "clientRequestId": Uuid::new_v4().to_string(),
+                    "approvalMode": "manual"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pocket_lower.status(),
+        StatusCode::OK,
+        "Pocket Companion may still lower seat approval mode"
+    );
 
     daemon.graceful_shutdown().await.unwrap();
     drop(daemon);

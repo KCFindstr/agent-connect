@@ -51,6 +51,7 @@ export function HarnessesTrustTab(): ReactElement {
   const snapshot = useGuildStore((state) => state.snapshot);
   const allowWorldLook = useGuildStore((state) => state.settings?.allowWorldLookScreenshots ?? false);
   const hasSettings = useGuildStore((state) => state.settings !== null);
+  const canEditSettings = useGuildStore((state) => state.capabilities.settingsEdit);
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
   const canSetUp = useGuildStore((state) => state.capabilities.setupState);
   const updateSettings = useGuildStore((state) => state.updateSettings);
@@ -127,7 +128,7 @@ export function HarnessesTrustTab(): ReactElement {
         <GuildToggle
           tone="lavender"
           checked={allowWorldLook}
-          disabled={!hasSettings}
+          disabled={!hasSettings || !canEditSettings}
           onChange={(allow) => void updateSettings({ allowWorldLookScreenshots: allow })}
           label={allowWorldLook ? t("settings.worldLook.on") : t("settings.worldLook.off")}
           description={t("settings.worldLook.description")}

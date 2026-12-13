@@ -111,7 +111,9 @@ impl DaemonHandle {
         self.runtime()
             .set_seat_awake_state(&seat.seat_id, awake, seat.user_paused)
             .await;
-        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
+        self.runtime()
+            .recompute_seat_scheduled_wake(&seat.seat_id)
+            .await;
         self.runtime().refresh_prompt_queue(&seat.seat_id).await;
         self.runtime().notify_dispatch();
         self.management_updated("seat_awake_changed");
@@ -142,7 +144,9 @@ impl DaemonHandle {
             .create_managed_seat_with_smart(&request, None, None, smart)
             .await?;
         self.runtime().reflect_managed_seat(&seat).await;
-        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
+        self.runtime()
+            .recompute_seat_scheduled_wake(&seat.seat_id)
+            .await;
         self.ensure_seat_command_catalog(&seat).await;
         self.management_updated("seat_created");
         self.project_actions_updated(&seat.project_id);
@@ -301,7 +305,9 @@ impl DaemonHandle {
                 .apply_live_approval_mode(&seat.seat_id, previous_mode, mode)
                 .await;
         }
-        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
+        self.runtime()
+            .recompute_seat_scheduled_wake(&seat.seat_id)
+            .await;
         self.runtime().notify_dispatch();
         self.management_updated("seat_updated");
         Ok(seat)
@@ -485,7 +491,9 @@ impl DaemonHandle {
         let _guard = self.desktop_management_lock.lock().await;
         let seat = self.store().restore_managed_seat(request).await?;
         self.runtime().reflect_managed_seat(&seat).await;
-        self.runtime().recompute_seat_scheduled_wake(&seat.seat_id).await;
+        self.runtime()
+            .recompute_seat_scheduled_wake(&seat.seat_id)
+            .await;
         self.ensure_seat_command_catalog(&seat).await;
         self.management_updated("seat_restored");
         self.project_actions_updated(&seat.project_id);
@@ -676,7 +684,7 @@ impl DaemonHandle {
                 });
             }
             drop(_policy);
-            if matches!(principal, Principal::Desktop) {
+            if principal.has_desktop_authority() {
                 pod.project_settings =
                     crate::project_settings::status(daemon.store(), &pod, None).await;
             }
@@ -757,7 +765,9 @@ impl DaemonHandle {
         self.runtime()
             .invalidate_project_resume_bindings(project_id)
             .await;
-        self.runtime().recompute_project_scheduled_wakes(project_id).await;
+        self.runtime()
+            .recompute_project_scheduled_wakes(project_id)
+            .await;
         self.runtime().notify_dispatch();
         self.management_updated("project_trust_changed");
         let mut updated = self.store().get_project(&project.id).await?;

@@ -10,7 +10,10 @@ import { useGuildStore } from "../../stores";
 export function canInterrupt(runtime: SeatRuntimeSnapshot | null, interruptTurn: boolean, runtimeDetail: "full" | "summary"): boolean {
   if (!interruptTurn) return false;
   // A summary runtime cannot see the active operation: let the daemon decide (`interrupted: false`).
-  return runtimeDetail === "summary" || runtime?.activeOperation != null;
+  const op = runtime?.activeOperation ?? null;
+  const active =
+    op !== null && (op.state === "dispatching" || op.state === "accepted" || op.state === "cancelling");
+  return runtimeDetail === "summary" || active;
 }
 
 export interface SeatControls {

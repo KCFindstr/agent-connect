@@ -152,6 +152,7 @@ export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (v): v is Com
   (v.remoteApprovalPolicy === undefined || isRemotePolicy(v.remoteApprovalPolicy)) &&
   (v.requireStepUpForHighRisk === undefined || isBool(v.requireStepUpForHighRisk)) &&
   (v.desktopAccess === undefined || isBool(v.desktopAccess)) &&
+  (v.keepAwakeAvailable === undefined || isBool(v.keepAwakeAvailable)) &&
   (v.fullSnapshot === undefined || (isRecord(v.fullSnapshot) && isCount(v.fullSnapshot.daemonEpoch) && Array.isArray(v.fullSnapshot.projects) && Array.isArray(v.fullSnapshot.seats) && Array.isArray(v.fullSnapshot.runtimes)));
 
 export const isAdmissionAck: Guard<OperationAdmissionAck> = (v): v is OperationAdmissionAck =>

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use acr_core::domain::SeatInstance;
-use acr_core::redaction::{redact_json_map, redact_sensitive_text};
+use acr_core::redaction::{could_be_secret_token_prefix, redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{OperationKind, OperationRecord, SessionFence, ThreadScope};
 use acr_core::sqlite::chat::{
     bounded_chat_text, ChatActivityKind, ChatContent, ChatEntry, ChatTurnStatus,
@@ -12,13 +12,14 @@ use acr_drivers::protocol::{
     append_bounded_text, DriverEvent, EventOrigin, FencedDriverEvent, TurnActivity, TurnOutcome,
 };
 use chrono::Utc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::events::DaemonEvent;
 
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 256;
+const MAX_EVICTED_BACKLOG: usize = 4096;
 const MAX_ITEMS: usize = 32;
 const MAX_EARLY_EVENTS: usize = 512;
 const MAX_EARLY_BYTES: usize = 512 * 1024;
@@ -39,6 +40,8 @@ enum EntryKey {
     Retry,
     /// The harness's own live summary; one per turn, updated in place.
     Status,
+    /// Terminal error message reported by the CLI/runtime for a failed or faulted turn.
+    Error,
 }
 
 struct TextPart {
@@ -150,7 +153,16 @@ impl AssistantText {
 
 fn redact_assistant(text: &str, hide_tail: bool) -> String {
     let visible = if hide_tail && !text.ends_with(char::is_whitespace) {
-        &text[..text.rfind(char::is_whitespace).unwrap_or(0)]
+        let ws_idx = text.rfind(char::is_whitespace);
+        let tail_start = match ws_idx {
+            Some(idx) => idx + text[idx..].chars().next().map_or(0, char::len_utf8),
+            None => 0,
+        };
+        if could_be_secret_token_prefix(&text[tail_start..]) {
+            &text[..ws_idx.unwrap_or(0)]
+        } else {
+            text
+        }
     } else {
         text
     };
@@ -162,7 +174,14 @@ struct CapturedEntry {
     entry: ChatEntry,
     assistant: AssistantText,
     dirty: bool,
+    /// True once at least one snapshot of this entry has been handed to the ordered SQLite writer.
+    persisted: bool,
+    /// Sealed at a mid-turn steer boundary so post-steer anonymous chunks start fresh rows below
+    /// the steered user prompt instead of appending into pre-steer bubbles.
+    sealed: bool,
 }
+
+type ChatWriteBatch = (Vec<ChatEntry>, Option<oneshot::Sender<()>>);
 
 pub(crate) struct ChatCapture {
     fence: SessionFence,
@@ -171,11 +190,23 @@ pub(crate) struct ChatCapture {
     author_label: String,
     target: ThreadScope,
     entries: Vec<CapturedEntry>,
+    /// Ordered overflow queue for entries evicted from `entries` before `flush_live` drained them;
+    /// always flushed ahead of `entries` so SQLite `seq` order never reverses.
+    evicted_backlog: Vec<ChatEntry>,
+    /// Set once any entry is evicted out of `entries`, so `finish()` settles any evicted rows still
+    /// marked `streaming` in SQLite and broadcasts their terminal state.
+    evicted_any: bool,
+    /// `(thread_key, turn_id)` pairs that already emitted non-empty assistant text in an evicted
+    /// entry since the last steer boundary, so turn-wide fallback snapshots will not duplicate them.
+    evicted_assistants: HashSet<(String, String)>,
+    /// Terminal statuses observed per `(thread_key, turn_id)` via `settle_turn`, so evicted
+    /// subagent entries inherit their own turn's outcome instead of the parent lead's status.
+    settled_turns: HashMap<(String, String), ChatTurnStatus>,
     child_names: HashMap<String, String>,
     early: Vec<FencedDriverEvent>,
     early_bytes: usize,
     loss: bool,
-    writer: mpsc::Sender<Vec<ChatEntry>>,
+    writer: mpsc::Sender<ChatWriteBatch>,
     write_task: JoinHandle<()>,
     review: HashMap<String, crate::turn_changes::PendingChanges>,
     review_store: SqliteStore,
@@ -255,31 +286,36 @@ impl ChatCapture {
     ) -> Self {
         let review_store = store.clone();
         let review_events = events.clone();
-        let (writer, mut batches) = mpsc::channel::<Vec<ChatEntry>>(1);
+        let (writer, mut batches) = mpsc::channel::<ChatWriteBatch>(2);
         let op_id_for_writer = operation_id.clone();
         let epoch = fence.daemon_epoch;
         let write_task = tokio::spawn(async move {
-            while let Some(mut batch) = batches.recv().await {
-                match store.write_chat_batch(&op_id_for_writer, &mut batch).await {
-                    Ok(()) => {
-                        let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
-                        for entry in batch {
-                            threads
-                                .entry(entry.thread_key.clone())
-                                .or_default()
-                                .push(entry);
+            while let Some((mut batch, ack)) = batches.recv().await {
+                if !batch.is_empty() {
+                    match store.write_chat_batch(&op_id_for_writer, &mut batch).await {
+                        Ok(()) => {
+                            let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
+                            for entry in batch {
+                                threads
+                                    .entry(entry.thread_key.clone())
+                                    .or_default()
+                                    .push(entry);
+                            }
+                            for (thread_key, entries) in threads {
+                                let _ = events.send(DaemonEvent::ChatUpsert {
+                                    daemon_epoch: epoch,
+                                    thread_key,
+                                    entries,
+                                });
+                            }
                         }
-                        for (thread_key, entries) in threads {
-                            let _ = events.send(DaemonEvent::ChatUpsert {
-                                daemon_epoch: epoch,
-                                thread_key,
-                                entries,
-                            });
+                        Err(error) => {
+                            tracing::warn!(%error, operation_id = %op_id_for_writer, "chat batch persistence failed")
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(%error, operation_id = %op_id_for_writer, "chat batch persistence failed")
-                    }
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
         });
@@ -290,6 +326,10 @@ impl ChatCapture {
             author_label: bounded_chat_text(&seat.display_name, CHAT_IDENTIFIER_BYTES).0,
             target,
             entries: Vec::new(),
+            evicted_backlog: Vec::new(),
+            evicted_any: false,
+            evicted_assistants: HashSet::new(),
+            settled_turns: HashMap::new(),
             child_names: HashMap::new(),
             early: Vec::new(),
             early_bytes: 0,
@@ -463,7 +503,8 @@ impl ChatCapture {
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
-                    c.entry.thread_key == thread_key
+                    !c.sealed
+                        && c.entry.thread_key == thread_key
                         && c.entry.turn_id == turn_id
                         && matches!(c.key, EntryKey::Assistant(_))
                 })
@@ -471,7 +512,10 @@ impl ChatCapture {
                 .collect();
             let any_non_empty = assistant_indices
                 .iter()
-                .any(|&idx| self.entries[idx].assistant.has_text());
+                .any(|&idx| self.entries[idx].assistant.has_text())
+                || self
+                    .evicted_assistants
+                    .contains(&(thread_key.clone(), turn_id.clone()));
             if any_non_empty {
                 let single_trailing_anonymous = assistant_indices.len() == 1
                     && self.entries[assistant_indices[0]].key == EntryKey::Assistant(None)
@@ -484,8 +528,9 @@ impl ChatCapture {
                     return;
                 }
             } else {
-                latest_visible_in_turn(&self.entries, &thread_key, &turn_id)
-                    .filter(|&idx| self.entries[idx].key == EntryKey::Assistant(None))
+                latest_visible_in_turn(&self.entries, &thread_key, &turn_id).filter(|&idx| {
+                    !self.entries[idx].sealed && self.entries[idx].key == EntryKey::Assistant(None)
+                })
             }
         } else {
             find_entry(
@@ -497,6 +542,7 @@ impl ChatCapture {
                 snapshot_text,
             )
         };
+        let high_priority = matches!(key, EntryKey::Assistant(_) | EntryKey::Error);
         let index = match existing {
             Some(index) => {
                 if matches!(self.entries[index].key, EntryKey::Assistant(None))
@@ -506,7 +552,7 @@ impl ChatCapture {
                 }
                 index
             }
-            None if self.entries.len() < MAX_ENTRIES => {
+            None if self.ensure_capacity(high_priority) => {
                 let content = match key {
                     EntryKey::Assistant(_) => {
                         let name = match &envelope.thread_scope {
@@ -534,7 +580,7 @@ impl ChatCapture {
                         attempt: None,
                         max_attempts: None,
                     },
-                    EntryKey::Status => ChatContent::Status {
+                    EntryKey::Status | EntryKey::Error => ChatContent::Status {
                         text: String::new(),
                     },
                     EntryKey::Tool(_) => ChatContent::ToolCall {
@@ -549,6 +595,8 @@ impl ChatCapture {
                     key,
                     assistant: AssistantText::default(),
                     dirty: true,
+                    persisted: false,
+                    sealed: false,
                     entry: ChatEntry {
                         rewound_at: None,
                         attachments: Vec::new(),
@@ -682,11 +730,14 @@ impl ChatCapture {
                     TurnActivity::Retrying {
                         attempt,
                         max_attempts,
-                    } => (
-                        ChatActivityKind::Retrying,
-                        Some(attempt),
-                        Some(max_attempts),
-                    ),
+                    } => {
+                        let counted = attempt > 0 && max_attempts > 0;
+                        (
+                            ChatActivityKind::Retrying,
+                            counted.then_some(attempt),
+                            counted.then_some(max_attempts),
+                        )
+                    }
                 };
             }
             (DriverEvent::TaskSummary { text, .. }, ChatContent::Status { text: saved }) => {
@@ -703,6 +754,206 @@ impl ChatCapture {
         }
     }
 
+    /// Ensures `self.entries` has room for another entry without dropping long-turn outputs.
+    /// Evicts the oldest settled/inactive entry (preferring ones already flushed to SQLite); if
+    /// all inactive entries are still dirty, snapshots the oldest one into `evicted_backlog` so
+    /// the ordered SQLite writer persists it ahead of newer entries.
+    fn ensure_capacity(&mut self, high_priority: bool) -> bool {
+        if self.entries.len() < MAX_ENTRIES {
+            return true;
+        }
+        let mut latest_visible_by_turn: HashMap<(&str, &str), usize> = HashMap::new();
+        for (idx, captured) in self.entries.iter().enumerate() {
+            if !is_invisible_in_timeline(&captured.key) {
+                latest_visible_by_turn.insert(
+                    (
+                        captured.entry.thread_key.as_str(),
+                        captured.entry.turn_id.as_str(),
+                    ),
+                    idx,
+                );
+            }
+        }
+        let is_evictable_inactive = |idx: usize, captured: &CapturedEntry| -> bool {
+            if matches!(
+                captured.key,
+                EntryKey::Diff | EntryKey::Status | EntryKey::Error
+            ) {
+                return false;
+            }
+            let is_open_tail = !captured.sealed
+                && latest_visible_by_turn
+                    .get(&(
+                        captured.entry.thread_key.as_str(),
+                        captured.entry.turn_id.as_str(),
+                    ))
+                    .copied()
+                    == Some(idx);
+            if is_open_tail {
+                return false;
+            }
+            match &captured.key {
+                EntryKey::Tool(_) => matches!(
+                    captured.entry.content,
+                    ChatContent::ToolCall {
+                        succeeded: Some(_),
+                        ..
+                    }
+                ),
+                EntryKey::Compaction => !matches!(
+                    captured.entry.content,
+                    ChatContent::Activity {
+                        activity: ChatActivityKind::Compacting,
+                        ..
+                    }
+                ),
+                _ => true,
+            }
+        };
+
+        // 1. Best case: already flushed to SQLite and inactive — drop straight from RAM.
+        let clean_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|&(idx, c)| c.persisted && !c.dirty && is_evictable_inactive(idx, c))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = clean_idx {
+            self.evict_at(idx, false);
+            return true;
+        }
+
+        // 2. Inactive but not yet flushed: queue its snapshot into the ordered backlog.
+        if self.evicted_backlog.len() < MAX_EVICTED_BACKLOG {
+            let dirty_inactive_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .find(|&(idx, c)| is_evictable_inactive(idx, c))
+                .map(|(idx, _)| idx);
+            if let Some(idx) = dirty_inactive_idx {
+                self.evict_at(idx, true);
+                if self.evicted_backlog.len() >= 64 {
+                    self.flush_live();
+                }
+                return true;
+            }
+
+            // 3. High-priority entries (Assistant reply or turn Error) must never be dropped
+            // because concurrent in-flight tools filled the live window.
+            if high_priority {
+                let fallback_idx = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, c)| {
+                        !matches!(
+                            c.key,
+                            EntryKey::Diff
+                                | EntryKey::Status
+                                | EntryKey::Error
+                                | EntryKey::Assistant(_)
+                        )
+                    })
+                    .map(|(idx, _)| idx);
+                if let Some(idx) = fallback_idx {
+                    self.evict_at(idx, true);
+                    if self.evicted_backlog.len() >= 64 {
+                        self.flush_live();
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn evict_at(&mut self, index: usize, queue_snapshot: bool) {
+        let mut removed = self.entries.remove(index);
+        if matches!(removed.key, EntryKey::Assistant(_))
+            && !removed.sealed
+            && removed.assistant.has_text()
+        {
+            self.evicted_assistants.insert((
+                removed.entry.thread_key.clone(),
+                removed.entry.turn_id.clone(),
+            ));
+        }
+        if queue_snapshot && removed.key != EntryKey::Diff {
+            self.evicted_backlog
+                .push(snapshot_one(&mut removed, self.loss));
+        }
+        self.evicted_any = true;
+    }
+
+    fn drain_flush_batch(&mut self, all: bool) -> Vec<ChatEntry> {
+        let mut batch = std::mem::take(&mut self.evicted_backlog);
+        batch.extend(snapshot_entries(&mut self.entries, self.loss, all));
+        batch
+    }
+
+    pub(crate) fn record_turn_error(
+        &mut self,
+        scope: &ThreadScope,
+        origin: EventOrigin,
+        turn_id: Option<&str>,
+        status: ChatTurnStatus,
+        message: &str,
+    ) {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let thread_key = self.thread_key(scope, origin);
+        let turn_id = turn_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.operation_id)
+            .to_owned();
+        if self.entries.iter().any(|captured| {
+            captured.key == EntryKey::Error
+                && captured.entry.thread_key == thread_key
+                && captured.entry.turn_id == turn_id
+        }) {
+            return;
+        }
+        if !self.ensure_capacity(true) {
+            return;
+        }
+        let (safe_text, truncated) = bounded_chat_text(trimmed, 2048);
+        let safe_text = safe_text.trim().to_owned();
+        if safe_text.is_empty() {
+            return;
+        }
+        let mut assistant = AssistantText::default();
+        assistant.apply(None, &safe_text, true, truncated);
+        let now = Utc::now();
+        self.entries.push(CapturedEntry {
+            key: EntryKey::Error,
+            assistant,
+            dirty: true,
+            persisted: false,
+            sealed: false,
+            entry: ChatEntry {
+                rewound_at: None,
+                attachments: Vec::new(),
+                id: format!("turn-error-{}", Uuid::new_v4()),
+                seq: 0,
+                seat_id: self.fence.seat_id.clone(),
+                project_id: self.project_id.clone(),
+                thread_key,
+                turn_id,
+                created_at: now,
+                updated_at: now,
+                turn_status: status,
+                truncated,
+                content: ChatContent::Assistant {
+                    text: safe_text,
+                    author_label: self.author_label.clone(),
+                },
+            },
+        });
+    }
+
     pub(crate) fn settle_turn(
         &mut self,
         scope: &ThreadScope,
@@ -716,10 +967,27 @@ impl ChatCapture {
             TurnOutcome::Interrupted | TurnOutcome::Cancelled => ChatTurnStatus::Interrupted,
             TurnOutcome::Failed { .. } => ChatTurnStatus::Failed,
         };
+        self.settled_turns
+            .insert((thread_key.clone(), turn_id.to_owned()), status);
+        for entry in &mut self.evicted_backlog {
+            if entry.thread_key == thread_key && entry.turn_id == turn_id {
+                entry.turn_status = status;
+                entry.updated_at = Utc::now().max(entry.updated_at);
+            }
+        }
         for captured in &mut self.entries {
             if captured.entry.thread_key == thread_key && captured.entry.turn_id == turn_id {
                 settle(captured, status);
             }
+        }
+        if let TurnOutcome::Failed { error_message } = outcome {
+            self.record_turn_error(
+                scope,
+                origin,
+                Some(turn_id),
+                ChatTurnStatus::Failed,
+                error_message,
+            );
         }
     }
 
@@ -727,9 +995,31 @@ impl ChatCapture {
         let Ok(slot) = self.writer.try_reserve() else {
             return;
         };
-        let batch = snapshot_entries(&mut self.entries, self.loss, false);
+        let mut batch = std::mem::take(&mut self.evicted_backlog);
+        batch.extend(snapshot_entries(&mut self.entries, self.loss, false));
         if !batch.is_empty() {
-            slot.send(batch);
+            slot.send((batch, None));
+        }
+    }
+
+    /// Flushes all pre-steer captured entries to SQLite (waiting for the writer commit barrier so
+    /// their `seq` values are finalized) and seals existing lead-thread segments so post-steer
+    /// output starts new entries below the steered user message.
+    pub(crate) async fn flush_and_seal_for_steer(&mut self, active_turn_id: Option<&str>) {
+        for captured in &mut self.entries {
+            if captured.entry.thread_key == self.lead_thread
+                && active_turn_id.is_none_or(|turn_id| captured.entry.turn_id == turn_id)
+            {
+                captured.sealed = true;
+            }
+        }
+        self.evicted_assistants.retain(|(thread, turn)| {
+            thread != &self.lead_thread || active_turn_id.is_some_and(|active| turn != active)
+        });
+        let batch = self.drain_flush_batch(false);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.writer.send((batch, Some(ack_tx))).await.is_ok() {
+            let _ = ack_rx.await;
         }
     }
 
@@ -738,11 +1028,14 @@ impl ChatCapture {
             if let Some(turn_id) = turn_id {
                 let target_scope = self.target.clone();
                 let thread = self.thread_key(&target_scope, EventOrigin::LiveTurn);
-                if !self.entries.iter().any(|c| {
+                let has_assistant = self.entries.iter().any(|c| {
                     matches!(c.key, EntryKey::Assistant(_))
                         && c.entry.turn_id == turn_id
                         && c.entry.thread_key == thread
-                }) {
+                }) || self
+                    .evicted_assistants
+                    .contains(&(thread.clone(), turn_id.to_owned()));
+                if !has_assistant {
                     self.ingest(
                         FencedDriverEvent {
                             fence: self.fence.clone(),
@@ -761,16 +1054,34 @@ impl ChatCapture {
                 }
             }
         }
+        let target_thread = match &self.target {
+            ThreadScope::Lead => self.lead_thread.clone(),
+            ThreadScope::Child { child_id, .. } => {
+                format!("child:{}:{child_id}", self.fence.seat_id)
+            }
+        };
+        for entry in &mut self.evicted_backlog {
+            if entry.turn_status == ChatTurnStatus::Streaming {
+                entry.turn_status = self
+                    .settled_turns
+                    .get(&(entry.thread_key.clone(), entry.turn_id.clone()))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let is_target = Some(entry.turn_id.as_str()) == turn_id
+                            && entry.thread_key == target_thread;
+                        if is_target || status == ChatTurnStatus::Interrupted {
+                            status
+                        } else {
+                            ChatTurnStatus::Indeterminate
+                        }
+                    });
+                entry.updated_at = Utc::now().max(entry.updated_at);
+            }
+        }
         for captured in &mut self.entries {
             if captured.entry.turn_status == ChatTurnStatus::Streaming {
                 let is_target = Some(captured.entry.turn_id.as_str()) == turn_id
-                    && captured.entry.thread_key
-                        == match &self.target {
-                            ThreadScope::Lead => self.lead_thread.clone(),
-                            ThreadScope::Child { child_id, .. } => {
-                                format!("child:{}:{child_id}", self.fence.seat_id)
-                            }
-                        };
+                    && captured.entry.thread_key == target_thread;
                 settle(
                     captured,
                     if is_target || status == ChatTurnStatus::Interrupted {
@@ -821,12 +1132,46 @@ impl ChatCapture {
                 }
             }
         }
-        let batch = snapshot_entries(&mut self.entries, self.loss, true);
+        let batch = self.drain_flush_batch(true);
         if !batch.is_empty() {
-            let _ = self.writer.send(batch).await;
+            let _ = self.writer.send((batch, None)).await;
         }
         drop(self.writer);
         let _ = self.write_task.await;
+        if self.evicted_any {
+            let target_thread_turn = turn_id.map(|id| (target_thread.as_str(), id));
+            match self
+                .review_store
+                .settle_streaming_chat_entries(
+                    &self.operation_id,
+                    target_thread_turn,
+                    status,
+                    &self.settled_turns,
+                )
+                .await
+            {
+                Ok(settled) if !settled.is_empty() => {
+                    let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
+                    for entry in settled {
+                        threads
+                            .entry(entry.thread_key.clone())
+                            .or_default()
+                            .push(entry);
+                    }
+                    for (thread_key, entries) in threads {
+                        let _ = self.review_events.send(DaemonEvent::ChatUpsert {
+                            daemon_epoch: self.fence.daemon_epoch,
+                            thread_key,
+                            entries,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, operation_id = %self.operation_id, "settling evicted chat entries failed");
+                }
+            }
+        }
     }
 }
 
@@ -864,12 +1209,14 @@ fn find_entry(
     };
     match key {
         EntryKey::Thinking(None) => {
-            return latest_visible_in_turn(entries, thread_key, turn_id)
-                .filter(|&index| entries[index].key == EntryKey::Thinking(None));
+            return latest_visible_in_turn(entries, thread_key, turn_id).filter(|&index| {
+                !entries[index].sealed && entries[index].key == EntryKey::Thinking(None)
+            });
         }
         EntryKey::Assistant(None) => {
-            return latest_visible_in_turn(entries, thread_key, turn_id)
-                .filter(|&index| entries[index].key == EntryKey::Assistant(None));
+            return latest_visible_in_turn(entries, thread_key, turn_id).filter(|&index| {
+                !entries[index].sealed && entries[index].key == EntryKey::Assistant(None)
+            });
         }
         EntryKey::Assistant(Some(_)) => {
             if let Some(index) = entries
@@ -880,7 +1227,8 @@ fn find_entry(
             }
             if let Some(text) = snapshot_text {
                 return latest_visible_in_turn(entries, thread_key, turn_id).filter(|&index| {
-                    entries[index].key == EntryKey::Assistant(None)
+                    !entries[index].sealed
+                        && entries[index].key == EntryKey::Assistant(None)
                         && entries[index]
                             .assistant
                             .is_upgradeable_anonymous_for_snapshot(text)
@@ -921,27 +1269,29 @@ fn settle(captured: &mut CapturedEntry, status: ChatTurnStatus) {
     captured.dirty = true;
 }
 
+fn snapshot_one(captured: &mut CapturedEntry, loss: bool) -> ChatEntry {
+    captured.dirty = false;
+    captured.persisted = true;
+    let mut entry = captured.entry.clone();
+    if let ChatContent::Assistant { text, .. } | ChatContent::Thinking { text } = &mut entry.content
+    {
+        let (rendered, truncated) = captured.assistant.render(
+            loss || entry.turn_status == ChatTurnStatus::Indeterminate,
+            entry.turn_status == ChatTurnStatus::Streaming,
+        );
+        *text = rendered;
+        entry.truncated = truncated;
+    } else {
+        entry.truncated |= loss;
+    }
+    entry
+}
+
 fn snapshot_entries(entries: &mut [CapturedEntry], loss: bool, all: bool) -> Vec<ChatEntry> {
     entries
         .iter_mut()
         .filter(|entry| all || entry.dirty && entry.key != EntryKey::Diff)
-        .map(|captured| {
-            captured.dirty = false;
-            let mut entry = captured.entry.clone();
-            if let ChatContent::Assistant { text, .. } | ChatContent::Thinking { text } =
-                &mut entry.content
-            {
-                let (rendered, truncated) = captured.assistant.render(
-                    loss || entry.turn_status == ChatTurnStatus::Indeterminate,
-                    entry.turn_status == ChatTurnStatus::Streaming,
-                );
-                *text = rendered;
-                entry.truncated = truncated;
-            } else {
-                entry.truncated |= loss;
-            }
-            entry
-        })
+        .map(|captured| snapshot_one(captured, loss))
         .collect()
 }
 
@@ -954,6 +1304,8 @@ mod tests {
             key,
             assistant: AssistantText::default(),
             dirty: false,
+            persisted: false,
+            sealed: false,
             entry: ChatEntry {
                 id: Uuid::new_v4().to_string(),
                 seq: 0,
@@ -1399,7 +1751,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(assistants, vec!["Commentary before tool. ", "Final answer. "]);
+        assert_eq!(
+            assistants,
+            vec!["Commentary before tool. ", "Final answer. "]
+        );
 
         // When no assistant text was captured yet, fallback snapshot still populates the entry.
         let (mut fallback_only, fence, _) = make_capture().await;
@@ -1435,5 +1790,493 @@ mod tests {
             &fallback_rendered[1].content,
             ChatContent::Assistant { text, .. } if text == "Fallback summary"
         ));
+    }
+
+    #[test]
+    fn streaming_render_preserves_cjk_and_normal_tail_while_hiding_partial_secrets() {
+        let mut cjk = AssistantText::default();
+        cjk.apply(
+            None,
+            "定位到报错在 runtime_manager.rs 的关键分支。",
+            false,
+            false,
+        );
+        assert_eq!(
+            cjk.render(false, true),
+            ("定位到报错在 runtime_manager.rs 的关键分支。".into(), false)
+        );
+
+        let mut cjk_no_space = AssistantText::default();
+        cjk_no_space.apply(None, "**排查思考摘要最后几个字被切断的原因**", false, false);
+        assert_eq!(
+            cjk_no_space.render(false, true),
+            ("**排查思考摘要最后几个字被切断的原因**".into(), false)
+        );
+
+        let mut english = AssistantText::default();
+        english.apply(None, "Planning command", false, false);
+        assert_eq!(
+            english.render(false, true),
+            ("Planning command".into(), false)
+        );
+
+        // Partial secret prefixes must still stay hidden while streaming (including bidi obfuscation).
+        let mut secret = AssistantText::default();
+        secret.apply(None, "token sk-12345", false, false);
+        assert_eq!(secret.render(false, true), ("token".into(), false));
+        secret.apply(None, "67890abcdef", false, false);
+        assert_eq!(secret.render(false, true), ("token".into(), false));
+        assert_eq!(
+            secret.render(false, false),
+            ("token [REDACTED]".into(), false)
+        );
+
+        let mut quoted_secret = AssistantText::default();
+        quoted_secret.apply(None, "key \"AIzaSyB123", false, false);
+        assert_eq!(quoted_secret.render(false, true), ("key".into(), false));
+
+        let mut bidi_secret = AssistantText::default();
+        bidi_secret.apply(None, "key s\u{202e}k-12345", false, false);
+        assert_eq!(bidi_secret.render(false, true), ("key".into(), false));
+    }
+
+    #[tokio::test]
+    async fn settle_turn_failed_records_redacted_turn_error_once() {
+        let (mut capture, _fence, _store) = make_capture().await;
+        capture.settle_turn(
+            &ThreadScope::Lead,
+            EventOrigin::LiveTurn,
+            "turn-err-1",
+            &TurnOutcome::Failed {
+                error_message: "Model error with secret sk-1234567890abcdef1234".into(),
+            },
+        );
+        // Duplicate error on the same turn is ignored.
+        capture.record_turn_error(
+            &ThreadScope::Lead,
+            EventOrigin::LiveTurn,
+            Some("turn-err-1"),
+            ChatTurnStatus::Failed,
+            "second duplicate error",
+        );
+        let rendered = snapshot_entries(&mut capture.entries, false, true);
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].id.starts_with("turn-error-"));
+        assert_eq!(rendered[0].turn_status, ChatTurnStatus::Failed);
+        assert!(matches!(
+            &rendered[0].content,
+            ChatContent::Assistant { text, .. }
+                if text.contains("Model error")
+                    && text.contains("[REDACTED]")
+                    && !text.contains("sk-1234567890")
+        ));
+    }
+
+    #[tokio::test]
+    async fn flush_and_seal_for_steer_splits_anonymous_output_around_steered_user_prompt() {
+        let (mut capture, fence, store) = make_capture().await;
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "turn-steer".into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "Before steer ".into(),
+                },
+            ),
+            Some("turn-steer"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::Thinking {
+                    turn_id: "turn-steer".into(),
+                    child_id: None,
+                    item_id: None,
+                    text: "Pre-steer reasoning".into(),
+                    snapshot: false,
+                },
+            ),
+            Some("turn-steer"),
+        );
+
+        // Flush pre-steer entries to SQLite and seal them before inserting the steered prompt.
+        capture.flush_and_seal_for_steer(Some("turn-steer")).await;
+
+        let steered_op = store
+            .admit_operation(
+                &acr_core::policy::Principal::Desktop,
+                &acr_core::policy::OperationAdmissionRequest {
+                    client_request_id: "steer-msg".into(),
+                    target: acr_core::domain::DispatchTarget::Seat {
+                        seat_id: fence.seat_id.clone(),
+                    },
+                    input: acr_core::commands::PromptInputEnvelope::LiteralPrompt {
+                        text: "Change direction now".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .ack
+            .operation_id;
+        store
+            .reposition_queued_user_chat_entry(&steered_op)
+            .await
+            .unwrap();
+
+        // Post-steer anonymous chunks must start fresh entries below the steered user message.
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::Thinking {
+                    turn_id: "turn-steer".into(),
+                    child_id: None,
+                    item_id: None,
+                    text: "Post-steer reasoning".into(),
+                    snapshot: false,
+                },
+            ),
+            Some("turn-steer"),
+        );
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "turn-steer".into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "After steer".into(),
+                },
+            ),
+            Some("turn-steer"),
+        );
+        capture
+            .finish(ChatTurnStatus::Completed, Some("turn-steer"))
+            .await;
+
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(fence.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let summary: Vec<String> = page.threads[0]
+            .entries
+            .iter()
+            .map(|entry| match &entry.content {
+                ChatContent::User { text, .. } => format!("user:{text}"),
+                ChatContent::Assistant { text, .. } => format!("assistant:{text}"),
+                ChatContent::Thinking { text } => format!("thinking:{text}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                "assistant:Before steer ",
+                "thinking:Pre-steer reasoning",
+                "user:Change direction now",
+                "thinking:Post-steer reasoning",
+                "assistant:After steer",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn long_turn_exceeding_max_entries_evicts_settled_tools_without_dropping_final_reply() {
+        let (mut capture, fence, store) = make_capture().await;
+        let turn_id = "turn-long-320";
+
+        // Early progress note before a long burst of tool calls.
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: turn_id.into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "Starting long refactor.".into(),
+                },
+            ),
+            Some(turn_id),
+        );
+
+        // Emit more than MAX_ENTRIES completed tool calls, mixing live flushes and bursts.
+        let tool_count = MAX_ENTRIES + 80;
+        for i in 0..tool_count {
+            let call_id = format!("call-{i}");
+            capture.ingest(
+                fenced(
+                    &fence,
+                    DriverEvent::ToolStarted {
+                        turn_id: turn_id.into(),
+                        child_id: None,
+                        tool_call_id: call_id.clone(),
+                        tool_name: "read_file".into(),
+                        input: serde_json::json!({ "idx": i }),
+                        category: Some("read".into()),
+                    },
+                ),
+                Some(turn_id),
+            );
+            capture.ingest(
+                fenced(
+                    &fence,
+                    DriverEvent::ToolCompleted {
+                        turn_id: turn_id.into(),
+                        child_id: None,
+                        tool_call_id: call_id,
+                        succeeded: true,
+                        output_summary: Some(format!("ok-{i}")),
+                    },
+                ),
+                Some(turn_id),
+            );
+            if i % 32 == 0 {
+                capture.flush_live();
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Final assistant reply after all tools must be preserved intact with `truncated == false`.
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: turn_id.into(),
+                    child_id: None,
+                    item_id: None,
+                    text_delta: "All done! Every single fix is verified.".into(),
+                },
+            ),
+            Some(turn_id),
+        );
+        assert!(
+            capture.entries.len() <= MAX_ENTRIES,
+            "in-memory live window must remain bounded"
+        );
+        assert!(!capture.loss, "evicting settled entries must not mark loss");
+
+        capture
+            .finish(ChatTurnStatus::Completed, Some(turn_id))
+            .await;
+
+        // Read every persisted row directly across pagination boundaries.
+        let mut all_entries = Vec::new();
+        let mut before_seq = None;
+        loop {
+            let page = store
+                .chat_history(
+                    &acr_core::policy::Principal::Desktop,
+                    acr_core::sqlite::chat::ChatHistoryRequest {
+                        expected_daemon_epoch: store.daemon_epoch(),
+                        thread_key: Some(fence.seat_id.clone()),
+                        before_seq,
+                        limit: Some(100),
+                    },
+                )
+                .await
+                .unwrap();
+            let Some(thread) = page.threads.into_iter().next() else {
+                break;
+            };
+            all_entries.extend(thread.entries);
+            before_seq = thread.next_cursor;
+            if before_seq.is_none() {
+                break;
+            }
+        }
+        all_entries.sort_by_key(|entry| entry.seq);
+
+        assert_eq!(all_entries.len(), tool_count + 2);
+        assert!(
+            all_entries
+                .iter()
+                .all(|entry| entry.turn_status == ChatTurnStatus::Completed),
+            "every evicted and retained entry must settle to Completed"
+        );
+        assert!(
+            all_entries.iter().all(|entry| !entry.truncated),
+            "no entry should be spuriously flagged as truncated"
+        );
+        assert!(matches!(
+            &all_entries.first().unwrap().content,
+            ChatContent::Assistant { text, .. } if text == "Starting long refactor."
+        ));
+        assert!(matches!(
+            &all_entries.last().unwrap().content,
+            ChatContent::Assistant { text, .. } if text == "All done! Every single fix is verified."
+        ));
+    }
+
+    #[tokio::test]
+    async fn long_turn_records_error_even_when_live_window_is_full_of_running_tools() {
+        let (mut capture, fence, _store) = make_capture().await;
+        let turn_id = "turn-full-err";
+        for i in 0..MAX_ENTRIES {
+            capture.ingest(
+                fenced(
+                    &fence,
+                    DriverEvent::ToolStarted {
+                        turn_id: turn_id.into(),
+                        child_id: None,
+                        tool_call_id: format!("open-call-{i}"),
+                        tool_name: "run_command".into(),
+                        input: serde_json::json!({}),
+                        category: Some("execute".into()),
+                    },
+                ),
+                Some(turn_id),
+            );
+        }
+        capture.record_turn_error(
+            &ThreadScope::Lead,
+            EventOrigin::LiveTurn,
+            Some(turn_id),
+            ChatTurnStatus::Failed,
+            "CLI exited with code 1",
+        );
+        assert!(capture.entries.iter().any(|c| c.key == EntryKey::Error));
+    }
+
+    #[tokio::test]
+    async fn evicted_subagent_entries_keep_subagent_failed_status_when_lead_succeeds() {
+        let (mut capture, fence, store) = make_capture().await;
+        let lead_turn = "turn-lead-ok";
+        let child_scope = ThreadScope::Child {
+            child_id: "helper-1".into(),
+            native_thread_id: Some("native-helper-1".into()),
+        };
+        let child_turn = "turn-child-fail";
+        let child_thread = format!("child:{}:helper-1", fence.seat_id);
+
+        // Subagent emits a tool call early, gets flushed to SQLite, then lead floods > MAX_ENTRIES
+        // completed tools to force eviction of the earlier subagent row.
+        capture.ingest(
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: child_scope.clone(),
+                origin: EventOrigin::LiveTurn,
+                emitted_at: Utc::now(),
+                event: DriverEvent::ToolStarted {
+                    turn_id: child_turn.into(),
+                    child_id: Some("helper-1".into()),
+                    tool_call_id: "child-call-0".into(),
+                    tool_name: "read_file".into(),
+                    input: serde_json::json!({}),
+                    category: Some("read".into()),
+                },
+            },
+            Some(lead_turn),
+        );
+        capture.ingest(
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: child_scope.clone(),
+                origin: EventOrigin::LiveTurn,
+                emitted_at: Utc::now(),
+                event: DriverEvent::ToolCompleted {
+                    turn_id: child_turn.into(),
+                    child_id: Some("helper-1".into()),
+                    tool_call_id: "child-call-0".into(),
+                    succeeded: true,
+                    output_summary: Some("ok".into()),
+                },
+            },
+            Some(lead_turn),
+        );
+        capture.flush_live();
+        tokio::task::yield_now().await;
+
+        for i in 0..(MAX_ENTRIES + 20) {
+            let call_id = format!("lead-call-{i}");
+            capture.ingest(
+                fenced(
+                    &fence,
+                    DriverEvent::ToolStarted {
+                        turn_id: lead_turn.into(),
+                        child_id: None,
+                        tool_call_id: call_id.clone(),
+                        tool_name: "read_file".into(),
+                        input: serde_json::json!({ "idx": i }),
+                        category: Some("read".into()),
+                    },
+                ),
+                Some(lead_turn),
+            );
+            capture.ingest(
+                fenced(
+                    &fence,
+                    DriverEvent::ToolCompleted {
+                        turn_id: lead_turn.into(),
+                        child_id: None,
+                        tool_call_id: call_id,
+                        succeeded: true,
+                        output_summary: Some("ok".into()),
+                    },
+                ),
+                Some(lead_turn),
+            );
+            if i % 32 == 0 {
+                capture.flush_live();
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Subagent fails while lead succeeds.
+        capture.settle_turn(
+            &child_scope,
+            EventOrigin::LiveTurn,
+            child_turn,
+            &TurnOutcome::Failed {
+                error_message: "subagent failed".into(),
+            },
+        );
+        capture
+            .finish(ChatTurnStatus::Completed, Some(lead_turn))
+            .await;
+
+        let child_page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(child_thread),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let child_entries = &child_page.threads[0].entries;
+        assert!(
+            child_entries
+                .iter()
+                .any(|e| matches!(e.content, ChatContent::ToolCall { .. })),
+            "evicted subagent tool call must still exist in SQLite"
+        );
+        assert!(
+            child_entries
+                .iter()
+                .all(|e| e.turn_status == ChatTurnStatus::Failed),
+            "evicted subagent rows must settle to Failed, not parent Completed: {:?}",
+            child_entries
+                .iter()
+                .map(|e| (&e.id, e.turn_status))
+                .collect::<Vec<_>>()
+        );
     }
 }

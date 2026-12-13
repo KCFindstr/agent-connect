@@ -3514,6 +3514,7 @@ impl SqliteStore {
             seat_model: false,
             project_approval_mode: false,
             desktop_access: false,
+            keep_awake_available: false,
             full_snapshot: None,
             generated_at: Utc::now(),
         })

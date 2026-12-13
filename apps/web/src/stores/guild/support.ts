@@ -3,7 +3,7 @@ import type { GuildSettings, ProjectId, RewardEvent } from "@acr/shared-types";
 import type { StoreApi } from "zustand";
 
 import type { WhiteboardSnapshot } from "../../services/types";
-import { chatEntryKey, compareChatEntries, reconcileChatEntry } from "../../services/chatHistory";
+import { chatEntryKey, compareChatEntries, isQueuedUserEntry, reconcileChatEntry } from "../../services/chatHistory";
 import { rejectionMessage } from "../../services/errors";
 import { translateCurrent } from "../../i18n";
 import type { ChatEntry, ChatThreadKey, ChatThreads, DaemonClient, DaemonClientListener } from "../../services";
@@ -110,13 +110,59 @@ export function settle<T>(promise: Promise<T>, fallback: T): Promise<T> {
   return promise.catch(() => fallback);
 }
 
-/** Insert or replace a chat entry, including daemon copies of local prompts. */
+function hasPositiveSeq(entry: ChatEntry): boolean {
+  return typeof entry.seq === "number" && Number.isFinite(entry.seq) && entry.seq > 0;
+}
+
+function insertOrderedEntry(entries: readonly ChatEntry[], entry: ChatEntry): ChatEntry[] {
+  const next = [...entries];
+  if (!hasPositiveSeq(entry)) {
+    // Keep unsynced local entries immune to host/client clock skew: queued entries append at the
+    // end, while active local entries sit at the tail of non-queued entries.
+    if (isQueuedUserEntry(entry)) {
+      next.push(entry);
+      return next;
+    }
+    const firstQueuedIdx = next.findIndex(isQueuedUserEntry);
+    if (firstQueuedIdx >= 0) {
+      next.splice(firstQueuedIdx, 0, entry);
+      return next;
+    }
+    next.push(entry);
+    return next;
+  }
+  const insertAt = next.findIndex((existing) => {
+    if (isQueuedUserEntry(existing) && !isQueuedUserEntry(entry)) return true;
+    if (!isQueuedUserEntry(existing) && isQueuedUserEntry(entry)) return false;
+    if (hasPositiveSeq(existing)) return compareChatEntries(entry, existing) < 0;
+    return false;
+  });
+  if (insertAt < 0) {
+    next.push(entry);
+  } else {
+    next.splice(insertAt, 0, entry);
+  }
+  return next;
+}
+
+/** Insert or replace a chat entry, keeping queued prompts anchored at the tail and repositioning entries when their daemon `seq` advances. */
 export function upsertThreadEntry(threads: ChatThreads, threadKey: ChatThreadKey, entry: ChatEntry): ChatThreads {
   const thread = threads[threadKey] ?? [];
   const key = chatEntryKey(entry);
   const index = thread.findIndex((existing) => existing.id === entry.id || chatEntryKey(existing) === key);
-  const next = index >= 0 ? thread.map((existing, i) => (i === index ? reconcileChatEntry(existing, entry) : existing)) : [...thread, entry];
-  return { ...threads, [threadKey]: next };
+  if (index >= 0) {
+    const existing = thread[index]!;
+    const reconciled = reconcileChatEntry(existing, entry);
+    const sameOrderSlot =
+      reconciled.seq === existing.seq && isQueuedUserEntry(reconciled) === isQueuedUserEntry(existing);
+    if (sameOrderSlot) {
+      const next = thread.map((item, i) => (i === index ? reconciled : item));
+      return { ...threads, [threadKey]: next };
+    }
+    const withoutExisting = thread.filter((_, i) => i !== index);
+    return { ...threads, [threadKey]: insertOrderedEntry(withoutExisting, reconciled) };
+  }
+  return { ...threads, [threadKey]: insertOrderedEntry(thread, entry) };
 }
 
 /** Transition any surviving `"sending"` prompt entries to `"unknown"` on a same-credential reset (R10 P2 #4). */

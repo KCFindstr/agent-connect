@@ -91,6 +91,10 @@ function formatQuotaBucket(bucket: string): string {
 }
 
 /** Live telemetry summary shown only while the user hovers a character rig or its nameplate. */
+function isRunningOperation(op: SeatRuntimeSnapshot["activeOperation"] | undefined): boolean {
+  return op != null && (op.state === "dispatching" || op.state === "accepted" || op.state === "cancelling");
+}
+
 function buildHoverStats(
   seat: SeatInstance,
   allSeats: readonly SeatInstance[],
@@ -169,7 +173,10 @@ function buildHoverStats(
     modelSlug: latestLeadSample?.modelSlug ?? seat.modelSlug,
     paused: seat.userPaused,
     sinceIso,
-    activeSummary: state === "running_turn" ? (runtime?.activeOperation?.summary ?? null) : null,
+    activeSummary:
+      state === "running_turn" && isRunningOperation(runtime?.activeOperation)
+        ? (runtime?.activeOperation?.summary ?? null)
+        : null,
     quota,
     context,
     usage,
@@ -211,12 +218,14 @@ export function buildOverlayItems(
     });
 
     const hint = activityHints[seat.seatId];
-    if (hint || state === "running_turn") {
+    const op = runtime?.activeOperation;
+    const activeTurnRunning = state === "running_turn" && (op == null || isRunningOperation(op));
+    if (hint || activeTurnRunning) {
       items.push({
         kind: "bubble",
         key: overlayKey("bubble", seat.seatId),
         seatId: seat.seatId,
-        text: hint?.text ?? runtime?.activeOperation?.summary ?? "",
+        text: hint?.text ?? (isRunningOperation(op) ? (op?.summary ?? "") : ""),
         toolLabel: hint?.speech ? null : (hint?.toolLabel ?? runtime?.subagents.find((s) => s.activeTool)?.activeTool ?? null),
         stationKind: station?.kind ?? null,
         objectId: station?.id ?? null,

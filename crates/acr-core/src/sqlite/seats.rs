@@ -226,20 +226,22 @@ async fn set_seat_approval_mode_tx(
     seat: &SeatInstance,
     project_trust: TrustProfile,
     mode: ApprovalMode,
-    project_wide: bool,
+    project_wide_enforce_remote: Option<bool>,
 ) -> CoreResult<Option<ProjectApprovalModeSkip>> {
-    let enforce_remote_policy = if !project_wide {
-        let live_scopes = super::devices::verified_remote_scopes_tx(
-            tx,
-            principal,
-            "companion:write",
-            Some(&seat.project_id),
-            Some(&seat.seat_id),
-        )
-        .await?;
-        principal.is_remote() && !crate::policy::scopes_grant_desktop_authority(&live_scopes)
-    } else {
-        principal.is_remote() && !principal.has_desktop_authority()
+    let project_wide = project_wide_enforce_remote.is_some();
+    let enforce_remote_policy = match project_wide_enforce_remote {
+        Some(enforce) => enforce,
+        None => {
+            let live_scopes = super::devices::verified_remote_scopes_tx(
+                tx,
+                principal,
+                "companion:write",
+                Some(&seat.project_id),
+                Some(&seat.seat_id),
+            )
+            .await?;
+            principal.is_remote() && !crate::policy::scopes_grant_desktop_authority(&live_scopes)
+        }
     };
     if enforce_remote_policy && mode == seat.approval_mode {
         return Ok(None);
@@ -561,7 +563,7 @@ impl SqliteStore {
         }
         let project_trust =
             super::management::project_trust_profile(&mut tx, &seat.project_id).await?;
-        set_seat_approval_mode_tx(&mut tx, principal, &seat, project_trust, mode, false).await?;
+        set_seat_approval_mode_tx(&mut tx, principal, &seat, project_trust, mode, None).await?;
         tx.commit().await.map_err(seat_storage_error)?;
         Ok(seat.approval_mode)
     }
@@ -606,7 +608,9 @@ impl SqliteStore {
         if let Some(mode) = mode {
             require_mode_trust(trust, mode)?;
         }
-        if principal.is_remote() && !crate::policy::scopes_grant_desktop_authority(&scopes) {
+        let enforce_remote_policy =
+            principal.is_remote() && !crate::policy::scopes_grant_desktop_authority(&scopes);
+        if enforce_remote_policy {
             require_remote_project_mode(&mut tx, trust, project.default_approval_mode, mode)
                 .await?;
         }
@@ -634,8 +638,15 @@ impl SqliteStore {
                 } else {
                     mode
                 };
-                let skipped =
-                    set_seat_approval_mode_tx(&mut tx, principal, &seat, trust, mode, true).await?;
+                let skipped = set_seat_approval_mode_tx(
+                    &mut tx,
+                    principal,
+                    &seat,
+                    trust,
+                    mode,
+                    Some(enforce_remote_policy),
+                )
+                .await?;
                 seats.push(ProjectSeatApprovalChange {
                     seat_id: seat.seat_id,
                     previous_mode: seat.approval_mode,

@@ -1615,6 +1615,7 @@ impl GenericAcpDriver {
             _startup_done_tx: startup_done_tx,
             reader_cancel_tx,
             turn_settled_notify,
+            steer_handoff_notify: Arc::new(Notify::new()),
             process_handles: Arc::new(Mutex::new(process_handles)),
             reader_task: Mutex::new(reader_task),
             writer_task: Mutex::new(writer_task),
@@ -1876,6 +1877,7 @@ struct AcpSession {
     _startup_done_tx: watch::Sender<bool>,
     reader_cancel_tx: watch::Sender<bool>,
     turn_settled_notify: Arc<Notify>,
+    steer_handoff_notify: Arc<Notify>,
     process_handles: Arc<Mutex<Option<AcpProcessHandles>>>,
     reader_task: Mutex<AbortOnDrop>,
     writer_task: Mutex<AbortOnDrop>,
@@ -1959,7 +1961,11 @@ impl AcpSession {
                     )));
                 }
                 norm.active_turn_id = Some(turn_id.clone());
+                norm.in_flight_prompt_rpcs.clear();
+                norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
                 norm.review_plan_active = plan;
+                norm.active_turn_plan = plan;
+                norm.active_turn_compacting = compacting;
             }
 
             if plan {
@@ -1974,14 +1980,22 @@ impl AcpSession {
                 {
                     let mut norm = self.normalizer.lock().await;
                     norm.active_turn_id = None;
+                    norm.in_flight_prompt_rpcs.clear();
                     norm.review_plan_active = false;
+                    norm.active_turn_plan = false;
+                    norm.active_turn_compacting = false;
                     return Err(error);
                 }
             }
             let rx = match self.pending_rpcs.insert(rpc_id.clone()).await {
                 Ok(r) => r,
                 Err(err) => {
-                    self.normalizer.lock().await.active_turn_id = None;
+                    let mut norm = self.normalizer.lock().await;
+                    norm.active_turn_id = None;
+                    norm.in_flight_prompt_rpcs.clear();
+                    norm.review_plan_active = false;
+                    norm.active_turn_plan = false;
+                    norm.active_turn_compacting = false;
                     return Err(err);
                 }
             };
@@ -2019,7 +2033,12 @@ impl AcpSession {
                 .await
             {
                 self.pending_rpcs.remove(&rpc_id).await;
-                self.normalizer.lock().await.active_turn_id = None;
+                let mut norm = self.normalizer.lock().await;
+                norm.active_turn_id = None;
+                norm.in_flight_prompt_rpcs.clear();
+                norm.review_plan_active = false;
+                norm.active_turn_plan = false;
+                norm.active_turn_compacting = false;
                 if guide.is_some() {
                     *self
                         .first_prompt_guide
@@ -2058,6 +2077,20 @@ impl AcpSession {
             .await?;
         }
 
+        self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, false, None);
+        Ok(())
+    }
+
+    /// Awaits an ACP lead or steer `session/prompt` RPC and coordinates handoff when multiple
+    /// `session/prompt` RPCs are concurrently in-flight for the same lead turn.
+    fn spawn_lead_prompt_waiter(
+        &self,
+        turn_id: String,
+        rpc_id: AcpRequestId,
+        rx: tokio::sync::oneshot::Receiver<DriverResult<Value>>,
+        is_steer: bool,
+        early_reject_tx: Option<tokio::sync::oneshot::Sender<DriverResult<()>>>,
+    ) {
         let fence = self.fence.clone();
         let control_tx = self.control_tx.clone();
         let delta_tx = self.delta_tx.clone();
@@ -2066,15 +2099,17 @@ impl AcpSession {
         let reader_cancel_tx = self.reader_cancel_tx.clone();
         let normalizer = Arc::clone(&self.normalizer);
         let turn_settled = Arc::clone(&self.turn_settled_notify);
+        let steer_handoff = Arc::clone(&self.steer_handoff_notify);
         let turn_epoch = Arc::clone(&self.turn_epoch);
         let writer_timeout_fence = self.writer.clone();
         let pending_cleanup = self.pending_rpcs.clone();
         let next = self.next_id.clone();
         let session_id = self.session_id.clone();
         tokio::spawn(async move {
-            // P1.10: Bound lead `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
+            // P1.10: Bound `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
             let mut timed_out = false;
             let mut reported_events = Vec::new();
+            let mut rpc_error: Option<DriverError> = None;
             let outcome = match tokio::time::timeout(ACP_LEAD_PROMPT_TIMEOUT, rx).await {
                 Ok(Ok(Ok(val))) => {
                     let norm = normalizer.lock().await;
@@ -2102,10 +2137,25 @@ impl AcpSession {
                             "end_turn" | "max_tokens" | "stop_sequence" | "refusal" | "tool_use",
                         ) => TurnOutcome::Completed,
                         Some("cancelled") => TurnOutcome::Cancelled,
-                        Some("error" | "failed") => TurnOutcome::Failed {
-                            error_message: "ACP session/prompt reported error stopReason"
-                                .to_string(),
-                        },
+                        Some("error" | "failed") => {
+                            let detail = val
+                                .get("error")
+                                .and_then(|e| {
+                                    e.get("message")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| e.as_str())
+                                })
+                                .or_else(|| val.get("message").and_then(Value::as_str))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(acr_core::redaction::redact_sensitive_text)
+                                .unwrap_or_else(|| {
+                                    "ACP session/prompt reported error stopReason".to_string()
+                                });
+                            TurnOutcome::Failed {
+                                error_message: detail,
+                            }
+                        }
                         Some(other) => TurnOutcome::Failed {
                             error_message: format!(
                                 "ACP session/prompt returned unrecognized stopReason `{other}`"
@@ -2117,9 +2167,11 @@ impl AcpSession {
                         },
                     }
                 }
-                Ok(Ok(Err(err))) => TurnOutcome::Failed {
-                    error_message: err.to_string(),
-                },
+                Ok(Ok(Err(err))) => {
+                    let msg = err.to_string();
+                    rpc_error = Some(err);
+                    TurnOutcome::Failed { error_message: msg }
+                }
                 Ok(Err(_)) => TurnOutcome::Interrupted,
                 Err(_) => {
                     timed_out = true;
@@ -2128,10 +2180,113 @@ impl AcpSession {
                     // still be running after lead timeout!
                     writer_timeout_fence.close();
                     TurnOutcome::Failed {
-                        error_message: "ACP lead session/prompt timed out".to_string(),
+                        error_message: if is_steer {
+                            "ACP steer session/prompt timed out".to_string()
+                        } else {
+                            "ACP lead session/prompt timed out".to_string()
+                        },
                     }
                 }
             };
+
+            let (handed_off, plan, compacting) = {
+                let mut norm = normalizer.lock().await;
+                norm.in_flight_prompt_rpcs.remove(&rpc_id);
+                let still_active_same_turn = !timed_out
+                    && norm.active_turn_id.as_deref() == Some(turn_id.as_str())
+                    && !norm.in_flight_prompt_rpcs.is_empty();
+                if timed_out {
+                    norm.in_flight_prompt_rpcs.clear();
+                }
+                (
+                    still_active_same_turn,
+                    norm.active_turn_plan,
+                    norm.active_turn_compacting,
+                )
+            };
+
+            if handed_off {
+                // Another `session/prompt` RPC is still running for this lead turn.
+                let steer_failure: Option<DriverError> = if is_steer {
+                    if let Some(err) = rpc_error {
+                        Some(err)
+                    } else if let TurnOutcome::Failed { error_message } = &outcome {
+                        Some(DriverError::Protocol(error_message.clone()))
+                    } else if outcome != TurnOutcome::Completed {
+                        Some(DriverError::Protocol(
+                            "ACP steer session/prompt did not take over active turn".to_string(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(err) = steer_failure {
+                    // Another prompt RPC is still actively running for this lead turn, so a
+                    // rejected steer (even if it arrives after the caller timed out) must never
+                    // emit `TransportFaulted` and kill the healthy active turn.
+                    match early_reject_tx {
+                        Some(tx) => {
+                            if let Err(Err(undelivered)) = tx.send(Err(err)) {
+                                tracing::warn!(
+                                    seat_id = %fence.seat_id,
+                                    turn_id = %turn_id,
+                                    error = %undelivered,
+                                    "ACP steer session/prompt rejected after caller stopped waiting; keeping active turn alive"
+                                );
+                            }
+                        }
+                        None => {
+                            tracing::warn!(
+                                seat_id = %fence.seat_id,
+                                turn_id = %turn_id,
+                                error = %err,
+                                "unconfirmed ACP steer session/prompt rejected; keeping active turn alive"
+                            );
+                        }
+                    }
+                    return;
+                }
+                if let Some(tx) = early_reject_tx {
+                    let _ = tx.send(Ok(()));
+                }
+                // Emit usage/model updates from the superseded RPC without closing the turn,
+                // then wake any steer caller waiting for handoff confirmation.
+                for event in reported_events {
+                    let _ = emit_fenced_event(
+                        &control_tx,
+                        &delta_tx,
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event,
+                        },
+                    )
+                    .await;
+                }
+                steer_handoff.notify_waiters();
+                return;
+            }
+
+            if let Some(tx) = early_reject_tx {
+                let steer_result = if is_steer {
+                    if let Some(err) = rpc_error {
+                        Err(err)
+                    } else if let TurnOutcome::Failed { error_message } = &outcome {
+                        Err(DriverError::Protocol(error_message.clone()))
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                let _ = tx.send(steer_result);
+            }
+
             if plan && !timed_out {
                 let mode = if normalizer.lock().await.approval_mode == ApprovalMode::Smart {
                     "auto"
@@ -2162,6 +2317,8 @@ impl AcpSession {
                     norm.cancel_in_progress = false;
                 }
                 norm.review_plan_active = false;
+                norm.active_turn_plan = false;
+                norm.active_turn_compacting = false;
                 norm.pending_file_diffs.clear();
                 norm.pending_file_edits.clear();
                 norm.pending_bg_tools.clear();
@@ -2272,12 +2429,11 @@ impl AcpSession {
                 let _ = fault_tx.send(Some(reason));
             }
         });
-
-        Ok(())
     }
 
     /// Dispatches a mid-turn steering `session/prompt` WITHOUT clobbering `active_turn_id`,
-    /// enforces `downgrade_fenced` (`P0.6`), and closes the writer on steer timeout (`P1.10`).
+    /// enforces `downgrade_fenced` (`P0.6`), coordinates handoff with any in-flight prompt RPC,
+    /// and closes the writer on steer timeout (`P1.10`).
     async fn dispatch_steer_prompt(
         &self,
         expected_turn_id: &str,
@@ -2288,25 +2444,40 @@ impl AcpSession {
     ) -> DriverResult<()> {
         let blocks = self.prompt_blocks(text, mentions, files)?;
         let rpc_id = self.next_rpc_id();
+        // Subscribe BEFORE sending the JSON-RPC frame so a fast handoff (<1ms) cannot race.
+        let handoff_notified = self.steer_handoff_notify.notified();
+        tokio::pin!(handoff_notified);
+        handoff_notified.as_mut().enable();
+
         let rx = {
             let _permit = self.dispatch_permit.lock().await;
-            let active = {
-                let norm = self.normalizer.lock().await;
+            {
+                let mut norm = self.normalizer.lock().await;
                 if norm.downgrade_fenced {
                     return Err(DriverError::PolicyViolation(
                         "ACP session is fenced during/after FullControl downgrade; steer blocked until settled or relaunched"
                             .into(),
                     ));
                 }
-                norm.active_turn_id.clone()
-            };
-            if active.as_deref() != Some(expected_turn_id) {
-                return Err(DriverError::StaleTurn {
-                    expected: expected_turn_id.to_string(),
-                    active,
-                });
+                if norm.active_turn_id.as_deref() != Some(expected_turn_id) {
+                    return Err(DriverError::StaleTurn {
+                        expected: expected_turn_id.to_string(),
+                        active: norm.active_turn_id.clone(),
+                    });
+                }
+                norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
             }
-            let rx = self.pending_rpcs.insert(rpc_id.clone()).await?;
+            let rx = match self.pending_rpcs.insert(rpc_id.clone()).await {
+                Ok(rx) => rx,
+                Err(err) => {
+                    self.normalizer
+                        .lock()
+                        .await
+                        .in_flight_prompt_rpcs
+                        .remove(&rpc_id);
+                    return Err(err);
+                }
+            };
             if let Err(err) = self
                 .writer
                 .send_json(&AcpRequest {
@@ -2321,92 +2492,42 @@ impl AcpSession {
                 .await
             {
                 self.pending_rpcs.remove(&rpc_id).await;
+                self.normalizer
+                    .lock()
+                    .await
+                    .in_flight_prompt_rpcs
+                    .remove(&rpc_id);
                 return Err(err);
             }
             rx
         };
 
-        let (completion, verified) = tokio::sync::oneshot::channel();
-        let pending_cleanup = self.pending_rpcs.clone();
-        let writer_timeout_fence = self.writer.clone();
-        let fence = self.fence.clone();
-        let control_tx = self.control_tx.clone();
-        let delta_tx = self.delta_tx.clone();
-        let normalizer = self.normalizer.clone();
-        let turn_id = expected_turn_id.to_owned();
-        tokio::spawn(async move {
-            match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                Ok(Ok(Ok(result))) => {
-                    let _ = completion.send(Ok(()));
-                    let (requested_model, actual_model) = {
-                        let norm = normalizer.lock().await;
-                        (norm.requested_model.clone(), norm.actual_model.clone())
-                    };
-                    let observed_at = Utc::now();
-                    let actual_model = acp_reported_model(&result).or(actual_model);
-                    if let Some(sample) = acp_prompt_usage(
-                        &fence,
-                        &turn_id,
-                        &rpc_id,
-                        requested_model,
-                        actual_model,
-                        &result,
-                        observed_at,
-                    ) {
-                        let event = FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin: EventOrigin::LiveTurn,
-                            emitted_at: observed_at,
-                            event: DriverEvent::UsageReported { sample },
-                        };
-                        if let Err(err) =
-                            emit_fenced_event(&control_tx, &delta_tx, true, event).await
-                        {
-                            writer_timeout_fence.close();
-                            emit_fault_bounded(
-                                &control_tx,
-                                fence,
-                                format!("ACP usage delivery failed: {err}"),
-                                true,
-                            )
-                            .await;
-                        }
-                    }
-                }
-                Ok(Ok(Err(err))) => {
-                    if confirm {
-                        let _ = completion.send(Err(err));
-                        return;
-                    }
-                    emit_fault_bounded(
-                        &control_tx,
-                        fence,
-                        format!("ACP steer session/prompt failed: {err}"),
-                        true,
-                    )
-                    .await;
-                }
-                Ok(Err(_)) => {}
-                Err(_) => {
-                    pending_cleanup.remove(&rpc_id).await;
-                    // P1.10: Close writer matching lead timeout so overlapping dispatch cannot race
-                    // an unconfirmed steer execution!
-                    writer_timeout_fence.close();
-                    emit_fault_bounded(
-                        &control_tx,
-                        fence,
-                        "ACP steer session/prompt timed out; transport fenced".to_string(),
-                        true,
-                    )
-                    .await;
-                }
-            }
-        });
         if confirm {
-            verified.await.map_err(|_| DriverError::Closed)??;
+            let (early_reject_tx, early_reject_rx) = tokio::sync::oneshot::channel();
+            self.spawn_lead_prompt_waiter(
+                expected_turn_id.to_owned(),
+                rpc_id,
+                rx,
+                true,
+                Some(early_reject_tx),
+            );
+            // Wait for actual handoff confirmation (older RPC settling) or the steer RPC's own
+            // response/rejection. Never fabricate success after a short sleep — the outer caller
+            // bounds total wait and surfaces Indeterminate if the server never confirms handoff.
+            tokio::select! {
+                res = early_reject_rx => {
+                    match res {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(DriverError::Closed),
+                    }
+                }
+                _ = &mut handoff_notified => Ok(()),
+            }
+        } else {
+            self.spawn_lead_prompt_waiter(expected_turn_id.to_owned(), rpc_id, rx, true, None);
+            Ok(())
         }
-        Ok(())
     }
 
     /// Shared cancel path used by `InterruptTurn`, `/stop`, and `SetApprovalMode` downgrade (`P0.6`, `P1.10`, `P1.2`, `P1.6`).
@@ -3991,5 +4112,485 @@ mod acp_fork_tests {
         assert_eq!(fence_unsup.harness_session_id.as_deref(), Some("acp-new-3"));
         assert_eq!(bound_unsup.as_deref(), Some("acp-new-3"));
         assert!(fell_back_unsup);
+    }
+
+    async fn spawn_acp_steer_test_session(
+        server_mode: &'static str,
+    ) -> (
+        Box<dyn DriverSession>,
+        DriverEventChannels,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_out, server_in) = tokio::io::duplex(65536);
+        let (server_out, client_in) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_out).lines();
+            let mut writer = server_in;
+            let mut first_prompt_id: Option<Value> = None;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(id) = frame.get("id").cloned() else {
+                    continue;
+                };
+                match method {
+                    "initialize" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.27" },
+                                "agentCapabilities": {
+                                    "sessionCapabilities": { "resume": {} }
+                                }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "acp-steer-1",
+                                "configOptions": [],
+                                "modes": {}
+                            }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        if first_prompt_id.is_none() {
+                            first_prompt_id = Some(id);
+                            continue;
+                        }
+                        let lead_id = first_prompt_id.take().unwrap();
+                        if server_mode == "handoff" {
+                            // Real `agy` behavior: immediately resolve the older prompt RPC
+                            // with `end_turn` and continue executing under the newer steer RPC.
+                            let lead_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": lead_id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer
+                                .write_all(format!("{lead_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            let steer_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer
+                                .write_all(format!("{steer_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+                        } else if server_mode == "delayed_reject" {
+                            // Delay rejection past the old 250ms window while keeping lead alive.
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            let err_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "busy after delay" }
+                            });
+                            writer
+                                .write_all(format!("{err_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let lead_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": lead_id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer
+                                .write_all(format!("{lead_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+                        } else if server_mode == "failed_stop_reason" {
+                            // Reject steer via failed stopReason rather than JSON-RPC error.
+                            let err_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "error", "message": "session busy" }
+                            });
+                            writer
+                                .write_all(format!("{err_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let lead_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": lead_id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer
+                                .write_all(format!("{lead_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+                        } else {
+                            // Reject concurrent steer RPC immediately while keeping lead alive.
+                            let err_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "busy" }
+                            });
+                            writer
+                                .write_all(format!("{err_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let lead_reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": lead_id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer
+                                .write_all(format!("{lead_reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+                        }
+                    }
+                    _ => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-acp-steer".into(),
+            seat_id: "seat-acp-steer".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/acp-steer".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44210,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.27".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp steer duplex");
+        (session, channels, server)
+    }
+
+    #[tokio::test]
+    async fn acp_steer_handoff_keeps_turn_open_until_steer_rpc_settles() {
+        let (session, mut channels, server) = spawn_acp_steer_test_session("handoff").await;
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-1".into(),
+                    prompt_text: "initial task".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        let steer_started = tokio::time::Instant::now();
+        session
+            .send_queued_steer(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-1".into(),
+                    expected_turn_id: "turn-1".into(),
+                    input_text: "change course".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+            )
+            .await
+            .expect("steer should confirm promptly on handoff");
+        assert!(
+            steer_started.elapsed() < Duration::from_millis(250),
+            "steer should confirm on handoff instead of blocking for the whole turn"
+        );
+
+        // Drain events for 150ms: the old RPC already returned `end_turn`, so NO TurnTerminal
+        // may be emitted yet while the steer RPC is still executing.
+        let early_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        while let Ok(Some(ev)) =
+            tokio::time::timeout_at(early_deadline, channels.control.recv()).await
+        {
+            assert!(
+                !matches!(ev.event, DriverEvent::TurnTerminal { .. }),
+                "premature TurnTerminal emitted during steer handoff: {:?}",
+                ev.event
+            );
+        }
+
+        // Once the steer RPC finishes (~350ms total), exactly one TurnTerminal(Completed) arrives.
+        let mut terminal = None;
+        let final_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) =
+            tokio::time::timeout_at(final_deadline, channels.control.recv()).await
+        {
+            if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+                terminal = Some((turn_id, outcome));
+                break;
+            }
+        }
+        assert_eq!(terminal, Some(("turn-1".into(), TurnOutcome::Completed)));
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_steer_immediate_rpc_error_preserves_running_lead_turn() {
+        let (session, mut channels, server) = spawn_acp_steer_test_session("reject").await;
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-2".into(),
+                    prompt_text: "initial task".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        let steer_res = session
+            .send_queued_steer(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-2".into(),
+                    expected_turn_id: "turn-2".into(),
+                    input_text: "change course".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+            )
+            .await;
+        assert!(
+            steer_res.is_err(),
+            "busy RPC error must propagate to caller"
+        );
+
+        let mut terminal = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+                terminal = Some((turn_id, outcome));
+                break;
+            }
+        }
+        assert_eq!(terminal, Some(("turn-2".into(), TurnOutcome::Completed)));
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_steer_delayed_rejection_past_250ms_is_not_silently_dropped() {
+        let (session, mut channels, server) = spawn_acp_steer_test_session("delayed_reject").await;
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-3".into(),
+                    prompt_text: "initial task".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        let steer_res = session
+            .send_queued_steer(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-3".into(),
+                    expected_turn_id: "turn-3".into(),
+                    input_text: "change course".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+            )
+            .await;
+        assert!(
+            steer_res.is_err(),
+            "delayed steer rejection after 350ms must propagate instead of silently succeeding"
+        );
+
+        let mut terminal = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+                terminal = Some((turn_id, outcome));
+                break;
+            }
+        }
+        assert_eq!(terminal, Some(("turn-3".into(), TurnOutcome::Completed)));
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_steer_failed_stop_reason_propagates_error_and_preserves_running_turn() {
+        let (session, mut channels, server) =
+            spawn_acp_steer_test_session("failed_stop_reason").await;
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-4".into(),
+                    prompt_text: "initial task".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        let steer_res = session
+            .send_queued_steer(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-4".into(),
+                    expected_turn_id: "turn-4".into(),
+                    input_text: "change course".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(steer_res, Err(DriverError::Protocol(ref msg)) if msg.contains("session busy")),
+            "failed stopReason on steer must return error, got {steer_res:?}"
+        );
+
+        let mut terminal = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+                terminal = Some((turn_id, outcome));
+                break;
+            }
+        }
+        assert_eq!(terminal, Some(("turn-4".into(), TurnOutcome::Completed)));
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_steer_rejection_after_caller_timeout_does_not_fault_active_turn() {
+        let (session, mut channels, server) = spawn_acp_steer_test_session("delayed_reject").await;
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-5".into(),
+                    prompt_text: "initial task".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        // Caller times out before the 350ms rejection arrives, dropping `early_reject_rx`.
+        let timed = tokio::time::timeout(
+            Duration::from_millis(50),
+            session.send_queued_steer(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-5".into(),
+                    expected_turn_id: "turn-5".into(),
+                    input_text: "change course".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+            ),
+        )
+        .await;
+        assert!(timed.is_err(), "caller should time out before 350ms reject");
+
+        // The late rejection must NOT emit TransportFaulted; the active turn must still finish cleanly.
+        let mut terminal = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            assert!(
+                !matches!(ev.event, DriverEvent::TransportFaulted { .. }),
+                "late steer rejection must not fault the healthy active turn: {:?}",
+                ev.event
+            );
+            if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+                terminal = Some((turn_id, outcome));
+                break;
+            }
+        }
+        assert_eq!(terminal, Some(("turn-5".into(), TurnOutcome::Completed)));
+
+        drop(session);
+        server.await.unwrap();
     }
 }

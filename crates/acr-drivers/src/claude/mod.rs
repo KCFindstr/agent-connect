@@ -1899,6 +1899,7 @@ impl DriverSession for ClaudeSession {
                     norm.in_flight_human_uuids
                         .insert(msg_uuid.clone(), client_request_id.clone());
                     norm.acknowledged_human_uuids.insert(msg_uuid.clone());
+                    norm.pending_unreplayed_steer_uuids.clear();
                     norm.active_human_turn_uuid = Some(msg_uuid.clone());
                     norm.human_turn_started_on_wire = false;
                 }
@@ -1986,6 +1987,7 @@ impl DriverSession for ClaudeSession {
                 let msg_uuid = Uuid::new_v4().to_string();
                 norm.in_flight_human_uuids
                     .insert(msg_uuid.clone(), client_request_id);
+                norm.pending_unreplayed_steer_uuids.insert(msg_uuid.clone());
                 if let Err(err) = self
                     .writer
                     .send_json(&ClaudeUserMessageOut {
@@ -2000,6 +2002,7 @@ impl DriverSession for ClaudeSession {
                     .await
                 {
                     norm.in_flight_human_uuids.remove(&msg_uuid);
+                    norm.pending_unreplayed_steer_uuids.remove(&msg_uuid);
                     return Err(err);
                 }
             }
@@ -2031,6 +2034,7 @@ impl DriverSession for ClaudeSession {
                     }
                     // P0.4: Revoke ALL pending control requests atomically before sending interrupt.
                     norm.revoke_all_pending_requests();
+                    norm.pending_unreplayed_steer_uuids.clear();
                     norm.active_human_turn_uuid.clone()
                 };
 

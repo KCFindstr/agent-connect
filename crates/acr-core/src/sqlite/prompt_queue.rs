@@ -336,6 +336,16 @@ impl SqliteStore {
         operation_id: &str,
         outcome: Option<Outcome>,
     ) -> CoreResult<()> {
+        self.settle_prompt_steer_with_error(operation_id, outcome, None)
+            .await
+    }
+
+    pub async fn settle_prompt_steer_with_error(
+        &self,
+        operation_id: &str,
+        outcome: Option<Outcome>,
+        rejection: Option<RejectionCode>,
+    ) -> CoreResult<()> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -357,7 +367,7 @@ impl SqliteStore {
                         &mut tx,
                         operation_id,
                         "failed",
-                        Some(RejectionCode::Indeterminate),
+                        Some(rejection.unwrap_or(RejectionCode::Indeterminate)),
                     )
                     .await?
                 }

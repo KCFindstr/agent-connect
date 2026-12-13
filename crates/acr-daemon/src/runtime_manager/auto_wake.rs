@@ -157,7 +157,8 @@ impl RuntimeManager {
         let Some(record) = self.store.get_scheduled_wake_record(seat_id).await? else {
             return Ok(None);
         };
-        let resolved = resolve_auto_wake(&guild, project.auto_wake.as_ref(), seat.auto_wake.as_ref());
+        let resolved =
+            resolve_auto_wake(&guild, project.auto_wake.as_ref(), seat.auto_wake.as_ref());
 
         // Lasting ineligible states (off, retired, silent, excluded, paused, asleep, wakes off,
         // untrusted, Project Storage) pause the schedule cleanly instead of ticking and logging skips.
@@ -178,7 +179,9 @@ impl RuntimeManager {
             return Ok(None);
         }
 
-        let interval = resolved.interval_minutes.expect("eligible implies interval");
+        let interval = resolved
+            .interval_minutes
+            .expect("eligible implies interval");
         let last_activity_ms = match (record.last_turn_end_ms, record.last_scheduled_wake_ms) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -295,7 +298,9 @@ impl RuntimeManager {
                 continue;
             }
 
-            let interval = resolved.interval_minutes.expect("eligible implies interval");
+            let interval = resolved
+                .interval_minutes
+                .expect("eligible implies interval");
             let next_ms = match record.next_scheduled_wake_ms {
                 Some(ms) => ms,
                 None => {
@@ -436,7 +441,9 @@ impl RuntimeManager {
             }
         }
 
-        let since_ms = record.last_turn_end_ms.unwrap_or(record.project_created_at_ms);
+        let since_ms = record
+            .last_turn_end_ms
+            .unwrap_or(record.project_created_at_ms);
         if resolved.skip_when_quiet {
             let has_db_activity = self
                 .store
@@ -490,7 +497,11 @@ impl RuntimeManager {
         }
 
         let minutes_since_last_turn = (now_ms.saturating_sub(since_ms) / 60_000) as u64;
-        let local_time = now.with_timezone(tz).naive_local().format("%H:%M").to_string();
+        let local_time = now
+            .with_timezone(tz)
+            .naive_local()
+            .format("%H:%M")
+            .to_string();
         let fallback_user = if normalize_locale(locale) == "zh-CN" {
             "用户"
         } else {
@@ -625,7 +636,12 @@ impl RuntimeManager {
             content: ChatContent::ScheduledWake { prompt_key },
             attachments: Vec::new(),
         }];
-        if self.store.write_chat_batch(&op.op_id, &mut entries).await.is_ok() {
+        if self
+            .store
+            .write_chat_batch(&op.op_id, &mut entries)
+            .await
+            .is_ok()
+        {
             if let Some(entry) = entries.into_iter().next() {
                 broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
             }

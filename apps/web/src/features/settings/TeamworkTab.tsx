@@ -103,7 +103,7 @@ export function TeamworkTab(): ReactElement {
         />
       </SettingsSection>
       <SettingsSection title={t("settings.models.title")} description={t("settings.models.subtitle")} icon={<Cpu size={16} />}>
-        <ModelDefaultsFields value={settings?.defaultModels ?? {}} disabled={!settings} onChange={(defaultModels) => void updateSettings({ defaultModels })} />
+        <ModelDefaultsFields value={settings?.defaultModels ?? {}} disabled={disabled} onChange={(defaultModels) => void updateSettings({ defaultModels })} />
       </SettingsSection>
       <SettingsSection title={t("settings.swarm.title")} description={t("settings.swarm.subtitle")} icon={<Waves size={16} />}>
         <GuildSlider

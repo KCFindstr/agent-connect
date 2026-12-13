@@ -92,6 +92,12 @@ impl OperationState {
         !self.is_terminal()
     }
 
+    /// Whether this operation is actively executing a turn right now (as opposed to waiting
+    /// in the queue, settled terminally, or lingering as crash-recovery `Indeterminate`).
+    pub fn is_actively_running(self) -> bool {
+        matches!(self, Self::Dispatching | Self::Accepted | Self::Cancelling)
+    }
+
     /// Strict finite-state transition guard (§5.1, P0-2).
     pub fn can_transition_to(self, next: Self) -> bool {
         use OperationState::*;
@@ -610,7 +616,7 @@ impl SeatRuntimeSnapshot {
             return DerivedAnimationState::AwaitingApproval;
         }
         if let Some(op) = active_operation {
-            if !op.state.is_terminal() {
+            if op.state.is_actively_running() {
                 return DerivedAnimationState::RunningTurn;
             }
         }

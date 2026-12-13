@@ -1051,6 +1051,7 @@ impl DaemonHandle {
         };
         snap.project_approval_mode = snap.seat_model && seat_scope.is_none();
         snap.desktop_access = principal.has_desktop_authority();
+        snap.keep_awake_available = snap.desktop_access && cfg!(windows);
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
@@ -1297,8 +1298,9 @@ impl DaemonHandle {
                     _ => {
                         return Ok(CommandInvokeResponse::Rejected {
                             code: RejectionCode::InvalidInput,
-                            reason: "Specify a mode: manual, auto_workspace, smart, or full_control"
-                                .into(),
+                            reason:
+                                "Specify a mode: manual, auto_workspace, smart, or full_control"
+                                    .into(),
                         });
                     }
                 };
@@ -1700,7 +1702,9 @@ impl DaemonHandle {
                 .invalidate_project_resume_bindings(&project_id)
                 .await;
         }
-        self.runtime.recompute_project_scheduled_wakes(&project_id).await;
+        self.runtime
+            .recompute_project_scheduled_wakes(&project_id)
+            .await;
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "project_updated".to_string(),
@@ -1734,7 +1738,9 @@ impl DaemonHandle {
             .store
             .shelve_project_pod(project_id, expected_daemon_epoch)
             .await?;
-        self.runtime.recompute_project_scheduled_wakes(project_id).await;
+        self.runtime
+            .recompute_project_scheduled_wakes(project_id)
+            .await;
         self.management_updated("project_shelved");
         self.runtime.notify_dispatch();
         project.project_settings =
@@ -4165,7 +4171,12 @@ mod acp_control_command_tests {
             CommandInvokeResponse::GuildResult { message } if message == "Model set to gemini-2.5-flash"
         ));
         assert_eq!(
-            daemon.store().get_seat(&seat.seat_id).await.unwrap().model_slug,
+            daemon
+                .store()
+                .get_seat(&seat.seat_id)
+                .await
+                .unwrap()
+                .model_slug,
             "gemini-2.5-flash"
         );
 

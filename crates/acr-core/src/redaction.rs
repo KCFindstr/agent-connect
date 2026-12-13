@@ -73,8 +73,33 @@ fn redact_json_value(v: &Value) -> Value {
     }
 }
 
+const TOKEN_EDGE_CHARS: &[char] = &['"', '\'', ',', ';', '(', ')', '{', '}', '[', ']', '<', '>'];
+
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "AIza",
+    "ghp_",
+    "gho_",
+    "ACR_AGENT_TOKEN=",
+    "ACR_MCP_BOOTSTRAP_NONCE=",
+    "ACR_BOOTSTRAP_NONCE=",
+];
+
+/// Returns true when a trailing non-whitespace fragment could still grow into a redacted secret
+/// token as more streaming deltas arrive (or was cut short mid-secret).
+pub fn could_be_secret_token_prefix(token: &str) -> bool {
+    let cleaned = strip_bidi_overrides(token);
+    let clean = cleaned.trim_start_matches(TOKEN_EDGE_CHARS);
+    if clean.is_empty() {
+        return false;
+    }
+    SECRET_PREFIXES
+        .iter()
+        .any(|prefix| prefix.starts_with(clean) || clean.starts_with(prefix))
+}
+
 fn looks_like_secret_token(token: &str) -> bool {
-    let clean = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'));
+    let clean = token.trim_matches(TOKEN_EDGE_CHARS);
     if clean.starts_with("sk-") && clean.len() >= 16 {
         return true;
     }

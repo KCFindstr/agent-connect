@@ -356,7 +356,11 @@ export class CharacterLayer {
           lifecycleState: seat.lifecycleState,
           userPaused: seat.userAsleep === true || seat.userPaused === true,
           derivedAnimation: mood,
-          hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
+          hasActiveTurn:
+            runtime?.activeOperation != null &&
+            (runtime.activeOperation.state === "dispatching" ||
+              runtime.activeOperation.state === "accepted" ||
+              runtime.activeOperation.state === "cancelling"),
           hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
           hasManualFloorOverride,
           isDragging: lead.dragging,
@@ -1068,7 +1072,11 @@ export class CharacterLayer {
         lifecycleState: seat.lifecycleState,
         userPaused: seat.userAsleep === true || seat.userPaused === true,
         derivedAnimation: entity.mood,
-        hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
+        hasActiveTurn:
+          runtime?.activeOperation != null &&
+          (runtime.activeOperation.state === "dispatching" ||
+            runtime.activeOperation.state === "accepted" ||
+            runtime.activeOperation.state === "cancelling"),
         hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
         hasManualFloorOverride: this.pending.get(seat.seatId)?.kind === "floor",
         isDragging: entity.dragging,
