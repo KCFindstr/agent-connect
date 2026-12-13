@@ -3,6 +3,7 @@
 ## Dual-License Boundary
 
 - **Source Code (`crates/`, `apps/`, `packages/`, `tools/`, `docs/`):** Licensed under the **MIT License** (see [`LICENSE`](./LICENSE)).
+- **Windows installer artwork** in [`apps/desktop/src-tauri/windows/artwork/`](./apps/desktop/src-tauri/windows/artwork/) adapts the CrossPet character references credited below and is licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
 - **Default & Bundled Theme Art Packs (`assets/pack-default/`, `assets/pack-modern/`, `assets/pack-cyberpunk/`):** Licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`CC BY-NC-SA 4.0`)** unless an individual entry below specifies a more permissive license.
 - **Bundled Modular Asset Packs:** Visual assets are organized into self-contained bundled packs (`assets/pack-default/`, `assets/pack-modern/`, `assets/pack-cyberpunk/`, mirrored into `apps/web/public/assets/` for Vite serving), with per-file dimensions and 16-character SHA-256 digest prefixes recorded in each pack's `manifest.json`.
 

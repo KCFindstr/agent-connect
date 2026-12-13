@@ -56,8 +56,8 @@
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico",
-        "headerImage": "windows/nsis-header.bmp",
-        "sidebarImage": "windows/nsis-sidebar.bmp",
+        "headerImage": "windows/artwork/five-more-minutes/header.bmp",
+        "sidebarImage": "windows/artwork/five-more-minutes/sidebar.bmp",
         "installerHooks": "windows/hooks.nsh",
         "languages": ["English", "SimpChinese"],
         "displayLanguageSelector": true
