@@ -6,7 +6,7 @@ import type { TranslationKey } from "../../i18n";
 import { en } from "../../i18n";
 import { healthFor, useHarnessHealth } from "../../stores";
 import type { ModelHint } from "../harness/harnessModel";
-import { defaultEffortOf, defaultModelLabel, effortHints, modelHints } from "../harness/harnessModel";
+import { defaultEffortOf, defaultModelLabel, effortHints, effortsUnverified, modelHints } from "../harness/harnessModel";
 
 export function effortLabelKey(effort: string): TranslationKey | null {
   const key = `agents.effort.${effort.toLowerCase()}`;
@@ -19,6 +19,8 @@ export interface ModelChoices {
   isListed: (id: string) => boolean;
   models: readonly ModelHint[];
   efforts: readonly string[];
+  /** True when the effort list is a Codex fallback for an unlisted model rather than catalog-confirmed. */
+  effortsUnverified: boolean;
   /** The model the CLI picks on its own, when it names one. */
   cliDefault: string | null;
   /** The level the CLI uses when none is set, when it says so. */
@@ -32,11 +34,13 @@ export function useModelChoices(harness: HarnessKind, modelId: string, effort: s
   const health = healthFor(allHealth, harness);
   const models = useMemo(() => modelHints(health, modelId === "" ? used : [...used, modelId]), [health, used, modelId]);
   const listed = useMemo(() => effortHints(health, modelId), [health, modelId]);
+  const unverifiedEfforts = useMemo(() => effortsUnverified(health, modelId), [health, modelId]);
   return {
     known: health !== null,
     isListed: (id) => id === "" || health === null || health.models.some((model) => model.id === id),
     models,
     efforts: effort === "" || listed.includes(effort) ? listed : [...listed, effort],
+    effortsUnverified: unverifiedEfforts,
     cliDefault: defaultModelLabel(health),
     defaultEffort: defaultEffortOf(health, modelId),
     patchFor: (next) => {

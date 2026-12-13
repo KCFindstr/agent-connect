@@ -95,6 +95,7 @@ export const enInspector = {
   "agents.effort.default": "Default",
   "agents.effort.none": "The CLI lists no levels for this model.",
   "agents.effort.unknown": "The CLI has not been checked yet.",
+  "agents.effort.unverifiedHint": "This model is not in the CLI's model list, so some thinking levels may not be supported.",
   "agents.effort.minimal": "Minimal",
   "agents.effort.low": "Low",
   "agents.effort.medium": "Medium",

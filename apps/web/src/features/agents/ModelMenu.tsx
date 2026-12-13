@@ -23,7 +23,7 @@ export function ModelMenu({ modelId, effort, harness, usedModels, onChange }: Mo
   const { t } = useI18n();
   const modelTitle = useId();
   const effortTitle = useId();
-  const { known, models, isListed, efforts, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
+  const { known, models, isListed, efforts, effortsUnverified, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
   const [typed, setTyped] = useState<string | null>(null);
   useEffect(() => {
     if (useHarnessHealth.getState().health === null) void probeHarnesses(false);
@@ -78,8 +78,13 @@ export function ModelMenu({ modelId, effort, harness, usedModels, onChange }: Mo
       </div>
       {efforts.length === 0 ? null : (
         <div className="mt-1.5 flex min-w-0 flex-col border-t border-gold/40 pt-1">
-          <p id={effortTitle} className="pcr-menu-title">
-            {t("agents.field.effort")}
+          <p id={effortTitle} className="pcr-menu-title flex items-center justify-between gap-2">
+            <span>{t("agents.field.effort")}</span>
+            {effortsUnverified ? (
+              <span className="text-[11px] font-normal text-ink-muted" title={t("agents.effort.unverifiedHint")}>
+                {t("agents.field.model.unverified")}
+              </span>
+            ) : null}
           </p>
           <div role="radiogroup" aria-labelledby={effortTitle} className="flex min-w-0 flex-wrap gap-1 px-1.5 pb-1.5">
             {["", ...efforts].map((level) => {

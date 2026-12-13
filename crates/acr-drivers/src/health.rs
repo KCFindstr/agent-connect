@@ -481,6 +481,7 @@ pub(crate) fn model_option(
         label,
         is_default,
         efforts,
+        efforts_unverified: false,
         default_effort: model_field(
             model
                 .get("defaultReasoningEffort")

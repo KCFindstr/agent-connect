@@ -8,7 +8,7 @@ import { rejectionMessage } from "../../services/errors";
 import { canEditSeatModel } from "../agents/SeatModelButton";
 import { launchRejectionText, useHarnessHealth } from "../../stores";
 import { SETUP_STEPS, isSetupStep } from "../../stores/setupWizardStore";
-import { defaultModelLabel, effortHints, formatQuotaWindowLabel, healthAdvice, isUsable, modelHints, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
+import { defaultModelLabel, effortHints, effortsUnverified, formatQuotaWindowLabel, healthAdvice, isUsable, modelHints, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
 import { neighbourStep, repositoryNote, testProgress } from "./setupModel";
 
 function assert(condition: boolean, message: string): void {
@@ -108,6 +108,14 @@ export function runSetupTests(): { passed: number } {
 
   // Models
   const offered = health({ models: [{ id: "a", label: "Model A", isDefault: true, efforts: ["low", "max"], defaultEffort: null, description: null, inputs: null }, { id: "b", label: "Model B", isDefault: false, efforts: [], defaultEffort: null, description: null, inputs: null }] });
+  const claudeOffered = health({ harness: "claude_code", displayName: "Claude Code", models: offered.models });
+  const acpOffered = health({ harness: "acp", displayName: "Antigravity (agy)", models: offered.models });
+  const synthCodex = health({
+    models: [
+      { id: "gpt-6.3-astra", label: "gpt-6.3-astra", isDefault: true, efforts: ["low", "medium", "high", "xhigh"], effortsUnverified: true, defaultEffort: "medium", description: null, inputs: null },
+      ...offered.models.map((m) => ({ ...m, isDefault: false })),
+    ],
+  });
   assert(modelHints(offered, ["", "b", "z"]).map(({ id }) => id).join() === "a,b,z", "the CLI's models come first, used ones follow, nothing repeats");
   assert(modelHints(health({ models: [{ id: "default", label: "Default", isDefault: true, efforts: ["low"], defaultEffort: null, description: null, inputs: null }] }), []).length === 0, "the CLI's own default entry is the empty choice");
   assert(defaultModelLabel(offered) === "Model A" && defaultModelLabel(null) === null, "the default model's name");
@@ -115,8 +123,21 @@ export function runSetupTests(): { passed: number } {
     effortHints(offered, "").join() === "low,max"
       && effortHints(offered, "b").length === 0
       && effortHints(offered, "gpt-6.3-astra").join() === "low,max"
+      && effortHints(claudeOffered, "custom-claude-preview").length === 0
+      && effortHints(acpOffered, "custom-gemini-preview").length === 0
       && effortHints(null, "a").length === 0,
-    "levels come from the chosen or default model, unlisted models inherit CLI catalog levels, and empty/unknown CLIs stay empty",
+    "levels come from the chosen or default model; only Codex falls back to catalog levels for unlisted models",
+  );
+  assert(
+    !effortsUnverified(offered, "")
+      && !effortsUnverified(offered, "a")
+      && effortsUnverified(offered, "gpt-6.3-astra")
+      && effortsUnverified(synthCodex, "")
+      && effortsUnverified(synthCodex, "gpt-6.3-astra")
+      && !effortsUnverified(synthCodex, "a")
+      && !effortsUnverified(claudeOffered, "custom-claude-preview")
+      && !effortsUnverified(acpOffered, "custom-gemini-preview"),
+    "effortsUnverified flags only unlisted or synthesized Codex fallback models",
   );
   passed += 1;
 

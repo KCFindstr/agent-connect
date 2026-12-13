@@ -132,6 +132,8 @@ pub struct HarnessModelOption {
     pub label: String,
     pub is_default: bool,
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub efforts_unverified: bool,
     pub default_effort: Option<String>,
     pub description: Option<String>,
     pub inputs: Option<Vec<ModelInput>>,

@@ -97,6 +97,7 @@ export const zhCNInspector = {
   "agents.effort.default": "默认",
   "agents.effort.none": "CLI 没有列出此模型的强度。",
   "agents.effort.unknown": "尚未检查此 CLI。",
+  "agents.effort.unverifiedHint": "此模型未出现在 CLI 模型列表中，部分推理强度可能不受支持。",
   "agents.effort.minimal": "极低",
   "agents.effort.low": "低",
   "agents.effort.medium": "中",

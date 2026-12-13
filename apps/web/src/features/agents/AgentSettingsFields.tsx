@@ -27,7 +27,7 @@ export interface AgentSettingsFieldsProps {
 export function AgentSettingsFields({ modelId, effort, harness, usedModels, onChange, saveTypedOnCommit = false }: AgentSettingsFieldsProps): ReactElement {
   const { t } = useI18n();
   const effortId = useId();
-  const { known, models, efforts, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
+  const { known, models, efforts, effortsUnverified, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
   const [typing, setTyping] = useState(false);
   const [draft, setDraft] = useState(modelId);
   useEffect(() => {
@@ -78,8 +78,13 @@ export function AgentSettingsFields({ modelId, effort, harness, usedModels, onCh
         ) : null}
       </div>
       <div className="flex min-w-0 flex-col gap-1">
-        <span id={effortId} className="pcr-display text-[13px] text-ink-soft">
-          {t("agents.field.effort")}
+        <span id={effortId} className="flex items-center gap-1.5 pcr-display text-[13px] text-ink-soft">
+          <span>{t("agents.field.effort")}</span>
+          {effortsUnverified && efforts.length > 0 ? (
+            <span className="font-sans text-[11px] font-normal text-ink-muted" title={t("agents.effort.unverifiedHint")}>
+              {t("agents.field.model.unverified")}
+            </span>
+          ) : null}
         </span>
         <div role="radiogroup" aria-labelledby={effortId} className="flex min-w-0 flex-wrap gap-1.5 py-1">
           {["", ...efforts].map((level) => {

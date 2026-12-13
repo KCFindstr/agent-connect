@@ -19,6 +19,7 @@ export interface HarnessModelOption {
   label: string;
   isDefault: boolean;
   efforts: string[];
+  effortsUnverified?: boolean;
   defaultEffort: string | null;
   description: string | null;
   attachmentSupport?: AttachmentSupport;

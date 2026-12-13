@@ -3791,6 +3791,7 @@ fn codex_probe_details(
                     label: configured_id,
                     is_default: true,
                     efforts,
+                    efforts_unverified: true,
                     default_effort: configured_effort,
                     description: None,
                     quota_model_slug: None,
@@ -4153,6 +4154,7 @@ mod probe_regressions {
         assert_eq!(defaults[0].id, "gpt-6-luna");
         assert_eq!(defaults[0].label, "GPT-6-Luna");
         assert_eq!(defaults[0].default_effort.as_deref(), Some("low"));
+        assert!(!defaults[0].efforts_unverified);
 
         let custom = codex_probe_details(
             None,
@@ -4169,6 +4171,7 @@ mod probe_regressions {
         assert_eq!(custom_defaults.len(), 1);
         assert_eq!(custom_defaults[0].id, "gpt-6.3-astra");
         assert_eq!(custom_defaults[0].default_effort.as_deref(), Some("xhigh"));
+        assert!(custom_defaults[0].efforts_unverified);
         assert_eq!(
             custom_defaults[0].efforts,
             vec!["low", "medium", "high", "xhigh"]

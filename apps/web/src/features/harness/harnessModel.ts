@@ -117,13 +117,13 @@ const CANONICAL_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhi
 
 /**
  * The levels the CLI lists for a model. Listed models keep their exact advertised list (including
- * empty when the model has no thinking levels). Custom/preview models not yet in the CLI catalog
- * inherit the union of efforts advertised by the CLI's other models, never made up from scratch.
+ * empty when the model has no thinking levels). For Codex only, custom/preview models absent from
+ * `model/list` inherit the union of efforts advertised by Codex's other models, marked unverified.
  */
 export function effortHints(health: HarnessHealth | null, modelId: string): string[] {
   const matched = modelOf(health, modelId);
   if (matched) return matched.efforts;
-  if (modelId === "" || !health) return [];
+  if (modelId === "" || !health || health.harness !== "codex") return [];
   const seen = new Set<string>();
   const union: string[] = [];
   for (const model of health.models) {
@@ -138,6 +138,13 @@ export function effortHints(health: HarnessHealth | null, modelId: string): stri
     return idx === -1 ? CANONICAL_EFFORT_ORDER.length : idx;
   };
   return union.sort((a, b) => rank(a) - rank(b));
+}
+
+/** True when the offered thinking levels come from the unlisted Codex fallback rather than the model's catalog entry. */
+export function effortsUnverified(health: HarnessHealth | null, modelId: string): boolean {
+  const matched = modelOf(health, modelId);
+  if (matched) return matched.effortsUnverified === true;
+  return modelId !== "" && health?.harness === "codex" && effortHints(health, modelId).length > 0;
 }
 
 function modelOf(health: HarnessHealth | null, modelId: string): HarnessModelOption | undefined {
