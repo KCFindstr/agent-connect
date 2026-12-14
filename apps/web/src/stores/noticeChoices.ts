@@ -45,3 +45,34 @@ export function setNoticeOn(kind: NoticeKind, on: boolean): readonly NoticeKind[
   }
   return off;
 }
+
+const REPLY_ALERTS_KEY = "acr.notices.replyAlerts";
+
+/** Stored "off" turns reply alerts off; anything else (including nothing stored) keeps them on. */
+export function parseReplyAlertsOn(raw: string | null): boolean {
+  return raw !== "off";
+}
+
+let replyAlertsOn: boolean = (() => {
+  if (typeof window === "undefined") return true;
+  try {
+    return parseReplyAlertsOn(window.localStorage.getItem(REPLY_ALERTS_KEY));
+  } catch {
+    return true;
+  }
+})();
+
+/** Whether a finished turn with unread replies raises a toast, a sound, and a background notice. */
+export function isReplyAlertOn(): boolean {
+  return replyAlertsOn;
+}
+
+export function setReplyAlertOn(on: boolean): boolean {
+  replyAlertsOn = on;
+  try {
+    window.localStorage.setItem(REPLY_ALERTS_KEY, on ? "on" : "off");
+  } catch {
+    // Storage may be unavailable; the choice then lasts until the window closes.
+  }
+  return replyAlertsOn;
+}

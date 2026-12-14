@@ -1,11 +1,13 @@
 /** What counts as news between two snapshots, and which notices are switched off. */
-import type { ApprovalRecord, AuthState, CampusSnapshot, HarnessKind, OperationKind, OperationRecord, SeatRuntimeSnapshot } from "@acr/shared-types";
+import type { ApprovalRecord, AuthState, CampusSnapshot, HarnessKind, OperationKind, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
-import { NOTICE_KINDS, isNoticeOn, parseNoticesOff } from "../../stores/noticeChoices";
+import { NOTICE_KINDS, isNoticeOn, isReplyAlertOn, parseNoticesOff, parseReplyAlertsOn, setReplyAlertOn } from "../../stores/noticeChoices";
 import { createDemoWorld } from "../../services/demo/world";
 import { POD_ART, POD_CORE, SEAT_CLAUDE, SEAT_GPT } from "../../services/demo/constants";
+import { childThreadKey, podThreadKey, seatThreadKey } from "../../services/threadKeys";
 import { mentionNoticeTitle } from "./mentionNoticeTitle";
 import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whiteboardMentionNotices } from "./noticeDiff";
+import { finishedSubagentThreadKeys, isSeatTurnRunning, isThreadTurnActive } from "./useDesktopNotices";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`noticeDiff.test: ${message}`);
@@ -108,6 +110,72 @@ export function runNoticeDiffTests(): { passed: number } {
     const event = noticeFromEvent(launch, campus);
     assert(event?.kind === "turn_failed" && event.seatId === "a" && event.rejection.code === "OWN_WRITER_LEASE_HELD", "a launch rejection notifies even without an active turn");
     assert(noticeFromEvent({ ...launch, daemonEpoch: 99 }, campus) === null, "old daemon launches stay quiet");
+    passed += 1;
+  }
+
+  {
+    assert(parseReplyAlertsOn(null) === true && parseReplyAlertsOn("on") === true && parseReplyAlertsOn("other") === true, "reply alerts default on");
+    assert(parseReplyAlertsOn("off") === false, "stored off disables reply alerts");
+    const prior = isReplyAlertOn();
+    assert(setReplyAlertOn(false) === false && !isReplyAlertOn(), "setReplyAlertOn(false) turns alerts off");
+    assert(setReplyAlertOn(true) === true && isReplyAlertOn(), "setReplyAlertOn(true) turns alerts back on");
+    setReplyAlertOn(prior);
+
+    const { snapshot: demo } = createDemoWorld("en");
+    const runningChild: SubagentSummary = {
+      childId: "c-run",
+      parentSeatId: SEAT_GPT,
+      nativeThreadId: null,
+      nickname: "Scout",
+      roleLabel: "research",
+      interactionTier: "steer_via_lead",
+      depth: 1,
+      statusLabel: "Running",
+      activeTool: null,
+      lifecycleState: "running",
+      pendingApprovalCount: 0,
+    };
+    const idleChild: SubagentSummary = {
+      ...runningChild,
+      childId: "c-idle",
+      statusLabel: "Idle",
+      lifecycleState: "idle",
+    };
+    const midTurn: CampusSnapshot = {
+      ...demo,
+      projects: demo.projects.map((pod) => (pod.id === POD_CORE ? { ...pod, coordinatorSeatId: SEAT_GPT } : pod)),
+      runtimes: demo.runtimes.map((rt) =>
+        rt.seatId === SEAT_GPT
+          ? { ...rt, activeOperation: op("op-1"), derivedAnimation: "running_turn", subagents: [runningChild, idleChild] }
+          : { ...rt, activeOperation: null, derivedAnimation: "idle_sleeping", subagents: [] },
+      ),
+    };
+    assert(isSeatTurnRunning(midTurn, SEAT_GPT), "running lead seat defers mid-turn reply alerts");
+    assert(!isSeatTurnRunning(midTurn, SEAT_CLAUDE), "idle lead seat is not running");
+    assert(isThreadTurnActive(midTurn, seatThreadKey(SEAT_GPT)), "lead thread active while turn runs");
+    assert(isThreadTurnActive(midTurn, podThreadKey(POD_CORE)), "project talk active while coordinator runs");
+    assert(isThreadTurnActive(midTurn, childThreadKey(SEAT_GPT, "c-run")), "running subagent thread is active");
+    assert(!isThreadTurnActive(midTurn, childThreadKey(SEAT_GPT, "c-idle")), "idle subagent thread is inactive");
+
+    const afterTurn: CampusSnapshot = {
+      ...midTurn,
+      runtimes: midTurn.runtimes.map((rt) =>
+        rt.seatId === SEAT_GPT
+          ? {
+              ...rt,
+              activeOperation: null,
+              derivedAnimation: "idle_sleeping",
+              subagents: [{ ...runningChild, lifecycleState: "idle", statusLabel: "Idle" }, idleChild],
+            }
+          : rt,
+      ),
+    };
+    const finishedChildren = finishedSubagentThreadKeys(midTurn, afterTurn);
+    assert(
+      finishedChildren.length === 1 && finishedChildren[0] === childThreadKey(SEAT_GPT, "c-run"),
+      "detects running-to-idle subagent completion without re-firing already idle children",
+    );
+    assert(!isThreadTurnActive(afterTurn, seatThreadKey(SEAT_GPT)), "lead thread inactive after turn ends");
     passed += 1;
   }
 

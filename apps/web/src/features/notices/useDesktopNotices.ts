@@ -1,10 +1,13 @@
-/** Desktop notifications while the window is in the background, plus in-app alerts and sounds for incoming replies. */
-import type { OperationRecord, SeatId, TurnRow } from "@acr/shared-types";
+/** Desktop notifications while the window is in the background, plus turn-end in-app reply alerts and sounds. */
+import type { CampusSnapshot, OperationRecord, SeatId, TurnRow } from "@acr/shared-types";
 import { useEffect } from "react";
 
+import { isSubagentIdle } from "../../campus/CharacterLayer";
 import { translateCurrent, useLocaleStore } from "../../i18n";
+import { childThreadKey } from "../../services";
 import {
   findPod,
+  findRuntime,
   findSeat,
   findSubagent,
   launchRejectionText,
@@ -19,7 +22,7 @@ import {
 } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { NoticeKind } from "../../stores/noticeChoices";
-import { isNoticeOn } from "../../stores/noticeChoices";
+import { isNoticeOn, isReplyAlertOn } from "../../stores/noticeChoices";
 import { dismissToastByKey, pushToast, type ToastAvatar } from "../../ui";
 import { goToPocketTab } from "../companion/pocketStore";
 import { longChain } from "../shared/chainsWire";
@@ -30,7 +33,8 @@ import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whitebo
 import { mentionNoticeTitle } from "./mentionNoticeTitle";
 
 const RECENT_TURNS = 10;
-const INCOMING_TOAST_DEBOUNCE_MS = 900;
+/** Short coalesce delay only when an unread reply arrives while no turn is actively running (e.g. out-of-order after turn_ended). */
+const IDLE_REPLY_COALESCE_MS = 450;
 const SOUND_DEDUPE_WINDOW_MS = 3000;
 const DESKTOP_NOTICE_DEDUPE_WINDOW_MS = 4000;
 const INCOMING_TOAST_DURATION_MS = 6000;
@@ -42,10 +46,52 @@ export function incomingToastKey(threadKey: string): string {
   return `incoming:${threadKey}`;
 }
 
+/** True while a seat still has an active running turn and should defer unread reply alerts until turn end. */
+export function isSeatTurnRunning(snapshot: CampusSnapshot | null, seatId: SeatId): boolean {
+  const runtime = findRuntime(snapshot, seatId);
+  if (!runtime) return false;
+  if (runtime.activeOperation !== null && runtime.activeOperation.terminalAt === null) return true;
+  return runtime.derivedAnimation === "running_turn";
+}
+
+/** True while the thread's owning lead, subagent, or project coordinator is actively mid-turn. */
+export function isThreadTurnActive(snapshot: CampusSnapshot | null, threadKey: string): boolean {
+  if (!snapshot) return false;
+  const parsed = parseChatThreadKey(threadKey);
+  if (!parsed) return false;
+  if (parsed.kind === "seat") return isSeatTurnRunning(snapshot, parsed.seatId);
+  if (parsed.kind === "pod") {
+    const coordinator = projectCoordinator(snapshot, parsed.projectId);
+    return coordinator ? isSeatTurnRunning(snapshot, coordinator.seatId) : false;
+  }
+  const child = findSubagent(snapshot, parsed.seatId, parsed.childId);
+  return child !== null && !isSubagentIdle(child);
+}
+
+/** Subagent thread keys that just transitioned from running to idle or completed between two snapshots. */
+export function finishedSubagentThreadKeys(previous: CampusSnapshot | null, current: CampusSnapshot | null): string[] {
+  if (!previous || !current || previous === current || previous.daemonEpoch !== current.daemonEpoch) return [];
+  const afterBySeat = new Map(current.runtimes.map((runtime) => [runtime.seatId, runtime] as const));
+  const finished: string[] = [];
+  for (const oldRuntime of previous.runtimes) {
+    if (oldRuntime.subagents.length === 0) continue;
+    const nextRuntime = afterBySeat.get(oldRuntime.seatId);
+    const nextById = new Map((nextRuntime?.subagents ?? []).map((child) => [child.childId, child] as const));
+    for (const oldChild of oldRuntime.subagents) {
+      if (isSubagentIdle(oldChild)) continue;
+      const nextChild = nextById.get(oldChild.childId);
+      if (!nextChild || isSubagentIdle(nextChild)) {
+        finished.push(childThreadKey(oldRuntime.seatId, oldChild.childId));
+      }
+    }
+  }
+  return finished;
+}
+
 interface PendingIncoming {
   entryId: string;
   fallbackText: string;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 const pendingIncomingByThread = new Map<string, PendingIncoming>();
@@ -101,22 +147,30 @@ function openIncomingThread(target: ParsedChatThreadKey): void {
   }
 }
 
+function cancelPendingTimer(pending: PendingIncoming): void {
+  if (pending.timer !== null) {
+    clearTimeout(pending.timer);
+    pending.timer = null;
+  }
+}
+
 function clearPendingIncoming(threadKey: string): void {
   const pending = pendingIncomingByThread.get(threadKey);
   if (!pending) return;
-  clearTimeout(pending.timer);
+  cancelPendingTimer(pending);
   pendingIncomingByThread.delete(threadKey);
 }
 
 function clearAllPendingIncoming(): void {
   for (const pending of pendingIncomingByThread.values()) {
-    clearTimeout(pending.timer);
+    cancelPendingTimer(pending);
   }
   pendingIncomingByThread.clear();
 }
 
 function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText: string): void {
   clearPendingIncoming(threadKey);
+  if (!isReplyAlertOn()) return;
   const unread = useChatUnreadStore.getState();
   if (unread.isThreadVisible(threadKey)) return;
   const parsed = parseChatThreadKey(threadKey);
@@ -192,19 +246,57 @@ function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText:
   }
 }
 
-function scheduleIncomingNotice(threadKey: string, entryId: string, text: string): void {
+function queueIncomingNotice(threadKey: string, entryId: string, text: string): void {
   clearPendingIncoming(threadKey);
-  const timer = setTimeout(() => {
-    deliverIncomingNotice(threadKey, entryId, text);
-  }, INCOMING_TOAST_DEBOUNCE_MS);
-  pendingIncomingByThread.set(threadKey, { entryId, fallbackText: text, timer });
+  if (!isReplyAlertOn()) return;
+  const snapshot = useGuildStore.getState().snapshot;
+  // While the turn is actively running, park only the latest reply and wait for turn end.
+  if (isThreadTurnActive(snapshot, threadKey)) {
+    pendingIncomingByThread.set(threadKey, { entryId, fallbackText: text, timer: null });
+    return;
+  }
+  // If no turn is running (e.g. a final chat_upsert arrived right after turn_ended), coalesce briefly before alerting.
+  const entry: PendingIncoming = {
+    entryId,
+    fallbackText: text,
+    timer: null,
+  };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (isThreadTurnActive(useGuildStore.getState().snapshot, threadKey)) return;
+    deliverIncomingNotice(threadKey, entry.entryId, entry.fallbackText);
+  }, IDLE_REPLY_COALESCE_MS);
+  pendingIncomingByThread.set(threadKey, entry);
+}
+
+function flushPendingIncomingForThread(threadKey: string): void {
+  const pending = pendingIncomingByThread.get(threadKey);
+  if (!pending) return;
+  deliverIncomingNotice(threadKey, pending.entryId, pending.fallbackText);
 }
 
 function flushPendingIncomingForSeat(seatId: SeatId): void {
+  const snapshot = useGuildStore.getState().snapshot;
   for (const [threadKey, pending] of [...pendingIncomingByThread.entries()]) {
     const parsed = parseChatThreadKey(threadKey);
-    if (parsed && parsed.kind !== "pod" && parsed.seatId === seatId) {
+    if (!parsed) continue;
+    if (parsed.kind === "seat" && parsed.seatId === seatId) {
       deliverIncomingNotice(threadKey, pending.entryId, pending.fallbackText);
+    } else if (parsed.kind === "pod" && projectCoordinator(snapshot, parsed.projectId)?.seatId === seatId) {
+      deliverIncomingNotice(threadKey, pending.entryId, pending.fallbackText);
+    }
+  }
+}
+
+function clearPendingIncomingForSeat(seatId: SeatId): void {
+  const snapshot = useGuildStore.getState().snapshot;
+  for (const threadKey of [...pendingIncomingByThread.keys()]) {
+    const parsed = parseChatThreadKey(threadKey);
+    if (!parsed) continue;
+    if (parsed.kind === "seat" && parsed.seatId === seatId) {
+      clearPendingIncoming(threadKey);
+    } else if (parsed.kind === "pod" && projectCoordinator(snapshot, parsed.projectId)?.seatId === seatId) {
+      clearPendingIncoming(threadKey);
     }
   }
 }
@@ -229,10 +321,13 @@ async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<v
   const seat = findSeat(snapshot, seatId);
   const end = await readEnd(seatId, operation);
   const state = end?.state;
+  if (state !== "completed") {
+    clearPendingIncomingForSeat(seatId);
+  }
   if (!seat || (state !== "completed" && state !== "failed" && state !== "indeterminate")) return;
   const finished = state === "completed";
   if (finished && !startedByUser(operation)) {
-    // Still flush any unread reply produced by an autonomous or peer-woken turn right away.
+    // Autonomous or peer-woken turn finished: deliver its unread reply alert once at turn end.
     flushPendingIncomingForSeat(seatId);
     return;
   }
@@ -301,6 +396,16 @@ export function useDesktopNotices(): void {
       for (const event of noticesBetween(previous.snapshot, snapshot)) {
         if (rememberNotice(seen, event.key)) report(event);
       }
+      // Flush parked subagent replies once the subagent transitions from running to idle/completed.
+      for (const childKey of finishedSubagentThreadKeys(previous.snapshot, snapshot)) {
+        flushPendingIncomingForThread(childKey);
+      }
+      // If a thread started a new turn while a late-coalesce timer was armed, pause the timer until turn end.
+      for (const [threadKey, pending] of pendingIncomingByThread.entries()) {
+        if (pending.timer !== null && isThreadTurnActive(snapshot, threadKey)) {
+          cancelPendingTimer(pending);
+        }
+      }
       if (state.whiteboardsByProject !== previous.whiteboardsByProject && state.capabilities.desktopNotifications) {
         for (const board of Object.values(state.whiteboardsByProject)) {
           for (const notice of whiteboardMentionNotices(previous.whiteboardsByProject[board.projectId], board, snapshot)) {
@@ -314,7 +419,7 @@ export function useDesktopNotices(): void {
     const unsubscribe = useChatUnreadStore.subscribe((state, previous) => {
       if (state.latestIncoming && state.latestIncoming !== previous.latestIncoming) {
         const { threadKey, entryId, text } = state.latestIncoming;
-        scheduleIncomingNotice(threadKey, entryId, text);
+        queueIncomingNotice(threadKey, entryId, text);
       }
       if (
         state.desktopVisibleThreads !== previous.desktopVisibleThreads ||

@@ -203,9 +203,9 @@
     text-shadow: 0 1px 0 #962f56;
   }
   .pcr-portrait-bubble--unread {
-    background: linear-gradient(180deg, var(--color-sky-hi), var(--color-sky) 55%, var(--color-sky-deep));
+    background: linear-gradient(180deg, #b51d52, #9e1545 60%, #860f39);
     color: #ffffff;
-    text-shadow: 0 1px 0 color-mix(in srgb, var(--color-sky-deep) 80%, #000000);
+    text-shadow: 0 1px 0 #5b0927;
     font-size: max(10px, calc(var(--pf-size) * 0.16));
     animation-duration: 2.2s;
   }

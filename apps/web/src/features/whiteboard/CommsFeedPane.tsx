@@ -13,7 +13,7 @@ import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildAssetIcon, GuildBadge, cx } from "../../ui";
+import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, cx } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { useFormatters } from "../shared/format";
@@ -453,11 +453,8 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
             >
               <ArrowDown size={15} strokeWidth={2.4} aria-hidden="true" />
               {unreadWhileAway > 0 ? (
-                <span
-                  aria-hidden="true"
-                  className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-extrabold ring-1 ring-parchment-elevated"
-                >
-                  {unreadWhileAway > 9 ? "9+" : unreadWhileAway}
+                <span aria-hidden="true" className="pointer-events-none absolute -end-1 -top-1">
+                  <CountBubble count={unreadWhileAway} max={9} className="h-4 min-w-4 px-1 text-[9.5px] leading-none" />
                 </span>
               ) : null}
             </button>

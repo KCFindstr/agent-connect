@@ -214,14 +214,21 @@ const DEFAULT_BOTTOM_SNAPSHOT: SavedScrollPosition = {
   updatedAt: 0,
 };
 
-function findOwningScroller(root: HTMLElement, target: EventTarget | null): HTMLElement | null {
-  if (!(target instanceof HTMLElement) || !root.contains(target)) return null;
-  let current: HTMLElement | null = target;
+/**
+ * Collect every scrollable container along the ancestor chain from `target` up to (excluding) `root`.
+ * Walking the full scroll chain ensures that wheel/touch/keyboard input inside nested horizontal
+ * scrollers (such as Markdown `<pre>` code blocks, diff blocks, or SVG icons inside them) also marks
+ * the outer vertical pane as user-interacted when scroll chaining moves the outer pane.
+ */
+export function collectOwningScrollers(root: HTMLElement, target: EventTarget | null): HTMLElement[] {
+  if (!(target instanceof Node) || !root.contains(target)) return [];
+  const scrollers: HTMLElement[] = [];
+  let current: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
   while (current && current !== root) {
-    if (isScrollableElement(current)) return current;
+    if (isScrollableElement(current)) scrollers.push(current);
     current = current.parentElement;
   }
-  return null;
+  return scrollers;
 }
 
 const NON_SCROLL_KEY_TARGET_SELECTOR = "input, textarea, select, [contenteditable='true'], [contenteditable='']";
@@ -256,6 +263,7 @@ export function useWorkbenchScrollPreservation(
     let windowExpired = false;
     const restoredElements = new WeakSet<HTMLElement>();
     const interactedScrollers = new WeakSet<HTMLElement>();
+    const lastObservedScrollTop = new WeakMap<HTMLElement, number>();
 
     const seedDefaultBottoms = (): void => {
       if (bypassForFocus) return;
@@ -287,6 +295,7 @@ export function useWorkbenchScrollPreservation(
           if (!saved) continue;
           if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
           const satisfied = applySavedToElement(el, saved);
+          lastObservedScrollTop.set(el, el.scrollTop);
           restoredElements.add(el);
           if (windowExpired) {
             pendingRestore.delete(id);
@@ -314,15 +323,16 @@ export function useWorkbenchScrollPreservation(
     };
     ensureExpiryTimer();
 
-    const markScrollerInteracted = (scroller: HTMLElement | null): void => {
-      if (!scroller) return;
-      interactedScrollers.add(scroller);
-      const id = resolveScrollerId(root, scroller);
-      if (id) pendingRestore.delete(id);
+    const markScrollersInteracted = (scrollers: readonly HTMLElement[]): void => {
+      for (const scroller of scrollers) {
+        interactedScrollers.add(scroller);
+        const id = resolveScrollerId(root, scroller);
+        if (id) pendingRestore.delete(id);
+      }
     };
 
     const onWheelOrTouch = (event: Event): void => {
-      markScrollerInteracted(findOwningScroller(root, event.target));
+      markScrollersInteracted(collectOwningScrollers(root, event.target));
     };
 
     const onPointerDown = (event: PointerEvent): void => {
@@ -330,7 +340,7 @@ export function useWorkbenchScrollPreservation(
       // clicking inputs, buttons, or inner sub-tabs must not abort initial scroll-to-bottom.
       const target = event.target;
       if (target instanceof HTMLElement && root.contains(target) && isScrollableElement(target)) {
-        markScrollerInteracted(target);
+        markScrollersInteracted([target]);
       }
     };
 
@@ -341,6 +351,13 @@ export function useWorkbenchScrollPreservation(
       if (!isScrollableElement(target)) return;
       const scrollerId = resolveScrollerId(root, target);
       if (!scrollerId) return;
+      const prevTop = lastObservedScrollTop.get(target);
+      const nextTop = target.scrollTop;
+      lastObservedScrollTop.set(target, nextTop);
+      // Programmatic bottom-pinning never scrolls upward; an upward scroll outside `restoring` proves user scroll.
+      if (!interactedScrollers.has(target) && prevTop !== undefined && nextTop < prevTop - SCROLL_EPSILON_PX) {
+        markScrollersInteracted([target]);
+      }
       const interacted = interactedScrollers.has(target);
       // Clear restored marker once the user actively moves the scroller.
       if (interacted) delete target.dataset.scrollRestored;
@@ -359,8 +376,8 @@ export function useWorkbenchScrollPreservation(
       ) {
         return;
       }
-      if (event.target instanceof HTMLElement && event.target.closest(NON_SCROLL_KEY_TARGET_SELECTOR)) return;
-      markScrollerInteracted(findOwningScroller(root, event.target));
+      if (event.target instanceof Element && event.target.closest(NON_SCROLL_KEY_TARGET_SELECTOR)) return;
+      markScrollersInteracted(collectOwningScrollers(root, event.target));
     };
 
     root.addEventListener("scroll", onScrollCapture, { capture: true, passive: true });

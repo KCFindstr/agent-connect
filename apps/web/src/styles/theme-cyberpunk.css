@@ -1512,11 +1512,11 @@
     box-shadow: 0 0 10px rgb(255 42 133 / 0.8);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-bubble--unread {
-    background: #007ea8;
-    border-color: var(--cy-cyan-hi);
+    background: #c0105c;
+    border-color: var(--cy-void);
     color: #ffffff;
     text-shadow: none;
-    box-shadow: 0 0 10px rgb(0 240 255 / 0.75);
+    box-shadow: 0 0 8px rgb(255 42 133 / 0.7);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-bubble--sleep {
     background: #1a1236;

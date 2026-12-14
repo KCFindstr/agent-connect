@@ -1353,8 +1353,8 @@
     text-shadow: none;
   }
   :root[data-guild-theme="modern"] .pcr-portrait-bubble--unread {
-    background: var(--m3-primary);
-    color: var(--m3-on-primary);
+    background: var(--m3-error);
+    color: var(--m3-on-error);
     text-shadow: none;
   }
   :root[data-guild-theme="modern"] .pcr-portrait-bubble--sleep {

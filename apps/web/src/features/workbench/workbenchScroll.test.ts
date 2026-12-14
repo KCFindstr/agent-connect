@@ -1,6 +1,7 @@
 /** Unit tests for Guild Workbench scroll preservation and default-bottom behavior. */
 import {
   clearWorkbenchScrollSnapshots,
+  collectOwningScrollers,
   computeCapturedScrollPosition,
   getTabScrollSnapshot,
   pruneWorkbenchScrollSnapshots,
@@ -108,6 +109,82 @@ export function runWorkbenchScrollTests(): { passed: number } {
   assert(getTabScrollSnapshot(boardKey) === undefined, "Closed tab snapshot is pruned");
   clearWorkbenchScrollSnapshots();
   passed += 1;
+
+  // 4. Nested code blocks (`overflow-x: auto`) and SVG/Text nodes propagate scroll interaction to the outer pane.
+  {
+    const prevNode = globalThis.Node;
+    const prevHtml = globalThis.HTMLElement;
+    const prevWindow = globalThis.window;
+
+    class MockNode {
+      parentElement: MockHtmlElement | null = null;
+      contains(target: unknown): boolean {
+        let cur = target as MockNode | null;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+    }
+    class MockHtmlElement extends MockNode {
+      attrs = new Map<string, string>();
+      classes = new Set<string>();
+      overflowX = "visible";
+      overflowY = "visible";
+      classList = { contains: (name: string) => this.classes.has(name) };
+      hasAttribute(name: string): boolean {
+        return this.attrs.has(name);
+      }
+      append<T extends MockNode>(child: T): T {
+        child.parentElement = this;
+        return child;
+      }
+    }
+    class MockSvgNode extends MockNode {}
+
+    (globalThis as Record<string, unknown>).Node = MockNode;
+    (globalThis as Record<string, unknown>).HTMLElement = MockHtmlElement;
+    (globalThis as Record<string, unknown>).window = {
+      getComputedStyle: (el: MockHtmlElement) => ({ overflowX: el.overflowX, overflowY: el.overflowY }),
+    };
+
+    try {
+      const root = new MockHtmlElement();
+      const paneBody = root.append(new MockHtmlElement());
+      paneBody.attrs.set("data-scroll-id", "pane-body");
+      paneBody.classes.add("pcr-scroll");
+      paneBody.overflowY = "auto";
+
+      const codePre = paneBody.append(new MockHtmlElement());
+      codePre.overflowX = "auto";
+      const codeInner = codePre.append(new MockHtmlElement());
+      const copyIconSvg = codePre.append(new MockSvgNode());
+      const footerInput = root.append(new MockHtmlElement());
+
+      const fromCode = collectOwningScrollers(root as unknown as HTMLElement, codeInner as unknown as EventTarget);
+      assert(
+        fromCode.length === 2 &&
+          fromCode[0] === (codePre as unknown as HTMLElement) &&
+          fromCode[1] === (paneBody as unknown as HTMLElement),
+        "Wheel inside a horizontal code block marks both the code block and outer pane-body",
+      );
+
+      const fromSvg = collectOwningScrollers(root as unknown as HTMLElement, copyIconSvg as unknown as EventTarget);
+      assert(
+        fromSvg.length === 2 && fromSvg[1] === (paneBody as unknown as HTMLElement),
+        "Wheel over an SVG node inside a code block still resolves outer pane-body",
+      );
+
+      const fromFooter = collectOwningScrollers(root as unknown as HTMLElement, footerInput as unknown as EventTarget);
+      assert(fromFooter.length === 0, "Events in footer outside scrollers do not mark pane-body");
+    } finally {
+      (globalThis as Record<string, unknown>).Node = prevNode;
+      (globalThis as Record<string, unknown>).HTMLElement = prevHtml;
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    passed += 1;
+  }
 
   return { passed };
 }

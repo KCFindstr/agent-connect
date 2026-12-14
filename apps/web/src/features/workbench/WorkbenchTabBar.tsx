@@ -10,7 +10,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
 import { liveSeats, useChatUnreadStore, useGuildStore, useUiStore } from "../../stores";
-import { GuildMenu, cx } from "../../ui";
+import { CountBubble, GuildMenu, cx } from "../../ui";
 import { WorkbenchTabIcon, useWorkbenchTabMeta } from "./WorkbenchTabIcon";
 import { WORKBENCH_EXTRA_TAB_VIEWS, WORKBENCH_VIEW_META, isWorkbenchViewAvailable } from "./workbenchViews";
 import { openWorkbenchView } from "./workbenchOpeners";
@@ -161,12 +161,11 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
         <WorkbenchTabIcon tab={tab} seat={seat} pod={pod} />
         <span className={cx("min-w-0 truncate", preview && "italic", (active || showUnread) && !preview && "font-bold")}>{label}</span>
         {showUnread ? (
-          <span
-            aria-hidden="true"
-            className="pcr-pill-sky inline-flex h-4 min-w-4 flex-none items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-extrabold"
-          >
-            {unreadCount > 9 ? "9+" : unreadCount}
-          </span>
+          <CountBubble
+            count={unreadCount}
+            max={9}
+            className="h-4 min-w-4 flex-none border-0 px-1 text-[9.5px] leading-none shadow-none"
+          />
         ) : null}
       </button>
       <button
