@@ -99,6 +99,7 @@ export type {
 
 export {
   INITIAL_CHAT_UNREAD_STATE,
+  incomingToastKey,
   isNotifiableAgentMessage,
   parseChatThreadKey,
   summarizeIncomingMessageText,

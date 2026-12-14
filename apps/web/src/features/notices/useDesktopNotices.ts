@@ -10,6 +10,7 @@ import {
   findRuntime,
   findSeat,
   findSubagent,
+  incomingToastKey,
   launchRejectionText,
   parseChatThreadKey,
   playSound,
@@ -42,9 +43,7 @@ const POCKET_PHONE_BREAKPOINT_PX = 640;
 
 const currentLocale = () => useLocaleStore.getState().locale;
 
-export function incomingToastKey(threadKey: string): string {
-  return `incoming:${threadKey}`;
-}
+export { incomingToastKey };
 
 /** True while a seat still has an active running turn and should defer unread reply alerts until turn end. */
 export function isSeatTurnRunning(snapshot: CampusSnapshot | null, seatId: SeatId): boolean {

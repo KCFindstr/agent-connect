@@ -234,27 +234,39 @@ fn storage(error: sqlx::Error) -> CoreError {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolCallMetadata {
+struct ChatEntryMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parsed_command: Option<ParsedToolCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parsed_output: Option<ParsedToolOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_session_id: Option<String>,
 }
 
-fn encode_entry_metadata(content: &ChatContent) -> CoreResult<String> {
-    match content {
+fn encode_entry_metadata(
+    content: &ChatContent,
+    harness_session_id: Option<&str>,
+) -> CoreResult<String> {
+    let (parsed_command, parsed_output) = match content {
         ChatContent::ToolCall {
             parsed_command,
             parsed_output,
             ..
-        } if parsed_command.is_some() || parsed_output.is_some() => {
-            Ok(serde_json::to_string(&ToolCallMetadata {
-                parsed_command: parsed_command.clone(),
-                parsed_output: parsed_output.clone(),
-            })?)
-        }
-        _ => Ok("{}".to_owned()),
+        } => (parsed_command.clone(), parsed_output.clone()),
+        _ => (None, None),
+    };
+    let session = harness_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if parsed_command.is_none() && parsed_output.is_none() && session.is_none() {
+        return Ok("{}".to_owned());
     }
+    Ok(serde_json::to_string(&ChatEntryMetadata {
+        parsed_command,
+        parsed_output,
+        harness_session_id: session,
+    })?)
 }
 
 pub(super) async fn write_chat_entry(
@@ -263,12 +275,32 @@ pub(super) async fn write_chat_entry(
     epoch: DaemonEpoch,
     entry: &ChatEntry,
 ) -> CoreResult<i64> {
-    let metadata_json = encode_entry_metadata(&entry.content)?;
+    write_chat_entry_with_session(conn, operation_id, epoch, None, entry).await
+}
+
+pub(super) async fn write_chat_entry_with_session(
+    conn: &mut SqliteConnection,
+    operation_id: &str,
+    epoch: DaemonEpoch,
+    harness_session_id: Option<&str>,
+    entry: &ChatEntry,
+) -> CoreResult<i64> {
+    let metadata_json = encode_entry_metadata(&entry.content, harness_session_id)?;
     let seq = sqlx::query_scalar(
         "INSERT INTO chat_entries (id, seat_id, project_id, thread_key, operation_id, turn_id, daemon_epoch, status, truncated, author_label, metadata_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET status = excluded.status, truncated = excluded.truncated, author_label = excluded.author_label,
-            metadata_json = CASE WHEN excluded.metadata_json <> '{}' THEN excluded.metadata_json ELSE chat_entries.metadata_json END,
+            metadata_json = CASE
+                WHEN excluded.metadata_json = '{}' THEN chat_entries.metadata_json
+                ELSE json_patch(
+                    json_remove(
+                        chat_entries.metadata_json,
+                        CASE WHEN json_type(excluded.metadata_json, '$.parsedCommand') IS NOT NULL THEN '$.parsedCommand' ELSE '$.__noop__' END,
+                        CASE WHEN json_type(excluded.metadata_json, '$.parsedOutput') IS NOT NULL THEN '$.parsedOutput' ELSE '$.__noop__' END
+                    ),
+                    excluded.metadata_json
+                )
+            END,
             updated_at = excluded.updated_at
          RETURNING seq",
     )
@@ -541,7 +573,7 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .ok_or_else(|| CoreError::Storage("invalid scheduled wake chat entry".into()))?
         }
         None => {
-            let meta: ToolCallMetadata = row
+            let meta: ChatEntryMetadata = row
                 .try_get::<String, _>("metadata_json")
                 .ok()
                 .filter(|raw| !raw.is_empty() && raw != "{}")
@@ -617,6 +649,16 @@ impl SqliteStore {
         operation_id: &str,
         entries: &mut [ChatEntry],
     ) -> CoreResult<()> {
+        self.write_chat_batch_for_session(operation_id, None, entries)
+            .await
+    }
+
+    pub async fn write_chat_batch_for_session(
+        &self,
+        operation_id: &str,
+        harness_session_id: Option<&str>,
+        entries: &mut [ChatEntry],
+    ) -> CoreResult<()> {
         let mut has_persistent = false;
         for entry in entries.iter_mut() {
             if matches!(entry.content, ChatContent::Status { .. }) {
@@ -634,7 +676,14 @@ impl SqliteStore {
             if matches!(entry.content, ChatContent::Status { .. }) {
                 continue;
             }
-            entry.seq = write_chat_entry(&mut tx, operation_id, self.daemon_epoch, entry).await?;
+            entry.seq = write_chat_entry_with_session(
+                &mut tx,
+                operation_id,
+                self.daemon_epoch,
+                harness_session_id,
+                entry,
+            )
+            .await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(())
@@ -740,6 +789,7 @@ impl SqliteStore {
         let query = format!(
             "{chat_select}
              WHERE c.seat_id = ? AND c.thread_key = ? AND o.rewound_at IS NULL
+               AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0
              ORDER BY c.seq ASC"
         );
         let rows = sqlx::query(&query)
@@ -867,7 +917,9 @@ impl SqliteStore {
         let visibility = "c.seq < ?2
             AND (?3 = 0 OR s.project_id = c.project_id)
             AND (json_array_length(?4) = 0 OR c.project_id IN (SELECT value FROM json_each(?4)))
-            AND (json_array_length(?5) = 0 OR c.seat_id IN (SELECT value FROM json_each(?5)))";
+            AND (json_array_length(?5) = 0 OR c.seat_id IN (SELECT value FROM json_each(?5)))
+            AND COALESCE(o.rewound_conversation, 0) = 0
+            AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0";
         let query = if request.thread_key.is_some() {
             // Direct index seek for pagination and export. Filter before counting the page.
             format!(
@@ -878,7 +930,9 @@ impl SqliteStore {
             format!(
                 "WITH visible AS (
                     SELECT c.seq, ROW_NUMBER() OVER (PARTITION BY c.thread_key ORDER BY c.seq DESC) AS pos
-                    FROM chat_entries c JOIN seat_instances s ON s.seat_id = c.seat_id
+                    FROM chat_entries c
+                    JOIN seat_instances s ON s.seat_id = c.seat_id
+                    LEFT JOIN operations o ON o.op_id = c.operation_id
                     WHERE ?1 IS NULL AND {visibility}
                 )
                 {chat_select} JOIN visible v ON v.seq = c.seq WHERE v.pos <= ?6 ORDER BY c.seq DESC"
@@ -1041,10 +1095,14 @@ impl SqliteStore {
         let chat_select = &*CHAT_SELECT;
         let sql = format!(
             "WITH visible AS NOT MATERIALIZED (
-                SELECT c.seq, c.id FROM chat_entries c JOIN seat_instances s ON s.seat_id = c.seat_id
+                SELECT c.seq, c.id FROM chat_entries c
+                JOIN seat_instances s ON s.seat_id = c.seat_id
+                LEFT JOIN operations o ON o.op_id = c.operation_id
                 WHERE c.thread_key = ?1 AND (NOT ?2 OR s.project_id = c.project_id)
                   AND (?3 IS NULL OR c.project_id IN (SELECT value FROM json_each(?3)))
                   AND (?4 IS NULL OR c.seat_id IN (SELECT value FROM json_each(?4)))
+                  AND COALESCE(o.rewound_conversation, 0) = 0
+                  AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0
              ), hit AS (SELECT seq FROM visible WHERE id = ?5),
              earlier AS (SELECT seq FROM visible WHERE seq < (SELECT seq FROM hit) ORDER BY seq DESC LIMIT ?6),
              later AS (SELECT seq FROM visible WHERE seq > (SELECT seq FROM hit) ORDER BY seq LIMIT ?7),
@@ -1308,5 +1366,668 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn conversation_rewind_hides_chat_history_and_search_while_files_only_preserves_it() {
+        use crate::history::{ChatHistoryAroundQuery, SearchKind, SearchQuery};
+
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let epoch = store.daemon_epoch();
+        let now = Utc::now();
+
+        sqlx::raw_sql(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms)
+             VALUES ('rewind-chat-root', '2026-12-14T00:00:00Z', 1000);
+             INSERT INTO operations (op_id, seat_id, project_id, principal_id, client_request_id, request_digest,
+                root_causal_id, kind, state, harness_session_id, harness_turn_id, target_thread_key,
+                daemon_epoch, created_at, created_at_ms, started_at_ms)
+             VALUES
+                ('op-rw-1', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-rw-1', 'd1',
+                 'rewind-chat-root', 'user_prompt', 'completed', 'sess-rw', 'turn-rw-1', 'lead',
+                 1, '2026-12-14T00:00:01Z', 1000, 1000),
+                ('op-rw-2', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-rw-2', 'd2',
+                 'rewind-chat-root', 'user_prompt', 'completed', 'sess-rw', 'turn-rw-2', 'lead',
+                 1, '2026-12-14T00:00:02Z', 2000, 2000),
+                ('op-rw-3', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-rw-3', 'd3',
+                 'rewind-chat-root', 'user_prompt', 'failed', NULL, NULL, 'lead',
+                 1, '2026-12-14T00:00:03Z', 3000, NULL);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let make_user = |id: &str, turn: &str, text: &str| ChatEntry {
+            id: id.into(),
+            seq: 0,
+            seat_id: "seat-claude-lead".into(),
+            project_id: "proj-starter-guild".into(),
+            thread_key: "seat-claude-lead".into(),
+            turn_id: turn.into(),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::User {
+                text: text.into(),
+                client_request_id: None,
+                delivery: Some(ChatUserDelivery::Delivered),
+            },
+        };
+        let make_assistant = |id: &str, thread: &str, turn: &str, text: &str| ChatEntry {
+            id: id.into(),
+            seq: 0,
+            seat_id: "seat-claude-lead".into(),
+            project_id: "proj-starter-guild".into(),
+            thread_key: thread.into(),
+            turn_id: turn.into(),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::Assistant {
+                text: text.into(),
+                author_label: "Claude".into(),
+            },
+        };
+
+        let mut orphan_batch = vec![make_assistant(
+            "seat-fork-intro",
+            "seat-claude-lead",
+            "turn-fork",
+            "orphan-keep-marker",
+        )];
+        store
+            .write_chat_batch("seat-fork-intro", &mut orphan_batch)
+            .await
+            .unwrap();
+
+        let mut turn1_batch = vec![
+            make_user("op-rw-1", "turn-rw-1", "keep-turn-one-prompt"),
+            make_assistant(
+                "asst-rw-1",
+                "seat-claude-lead",
+                "turn-rw-1",
+                "keep-turn-one-reply",
+            ),
+        ];
+        store
+            .write_chat_batch("op-rw-1", &mut turn1_batch)
+            .await
+            .unwrap();
+
+        let mut turn2_batch = vec![
+            make_user("op-rw-2", "turn-rw-2", "hide-turn-two-prompt"),
+            make_assistant(
+                "asst-rw-2",
+                "seat-claude-lead",
+                "turn-rw-2",
+                "hide-turn-two-reply",
+            ),
+            make_assistant(
+                "child-asst-rw-2",
+                "child:seat-claude-lead:sub-1",
+                "child-turn-9",
+                "hide-child-reply",
+            ),
+        ];
+        store
+            .write_chat_batch("op-rw-2", &mut turn2_batch)
+            .await
+            .unwrap();
+
+        let mut turn3_batch = vec![
+            make_user("op-rw-3", "op-rw-3", "hide-trailing-failed-prompt"),
+            make_assistant(
+                "turn-error-op-rw-3",
+                "seat-claude-lead",
+                "op-rw-3",
+                "hide-trailing-failed-error",
+            ),
+        ];
+        store
+            .write_chat_batch("op-rw-3", &mut turn3_batch)
+            .await
+            .unwrap();
+
+        let target = store
+            .rewind_target("seat-claude-lead", "sess-rw", "turn-rw-2")
+            .await
+            .unwrap()
+            .expect("target rewind point exists");
+
+        // 1. Files-only rewind (conversation = false) keeps all chat messages visible.
+        store
+            .record_rewind("seat-claude-lead", &target, false, None)
+            .await
+            .unwrap();
+        let files_only_page = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: Some("seat-claude-lead".into()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let files_only_ids: Vec<&str> = files_only_page.threads[0]
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert!(files_only_ids.contains(&"op-rw-1"));
+        assert!(files_only_ids.contains(&"op-rw-2"));
+        assert!(files_only_ids.contains(&"asst-rw-2"));
+        assert!(files_only_ids.contains(&"op-rw-3"));
+        assert!(files_only_ids.contains(&"seat-fork-intro"));
+
+        // 2. Conversation rewind (conversation = true) hides Turn 2, its subagent entries, and trailing failed Turn 3.
+        store
+            .record_rewind("seat-claude-lead", &target, true, None)
+            .await
+            .unwrap();
+
+        let single_thread = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: Some("seat-claude-lead".into()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let single_ids: Vec<&str> = single_thread.threads[0]
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(single_ids, vec!["seat-fork-intro", "op-rw-1", "asst-rw-1"]);
+
+        let all_threads = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: None,
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !all_threads
+                .threads
+                .iter()
+                .any(|t| t.thread_key == "child:seat-claude-lead:sub-1"),
+            "rewound subagent child entries should be excluded from all-thread chat history"
+        );
+        let lead_all_ids: Vec<&str> = all_threads
+            .threads
+            .iter()
+            .find(|t| t.thread_key == "seat-claude-lead")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            lead_all_ids,
+            vec!["seat-fork-intro", "op-rw-1", "asst-rw-1"]
+        );
+
+        let around_rewound = store
+            .chat_history_around(
+                &Principal::Desktop,
+                epoch,
+                &ChatHistoryAroundQuery {
+                    thread_key: "seat-claude-lead".into(),
+                    entry_id: "asst-rw-2".into(),
+                    before: 5,
+                    after: 5,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(around_rewound.entries.is_empty());
+
+        let around_kept = store
+            .chat_history_around(
+                &Principal::Desktop,
+                epoch,
+                &ChatHistoryAroundQuery {
+                    thread_key: "seat-claude-lead".into(),
+                    entry_id: "op-rw-1".into(),
+                    before: 5,
+                    after: 5,
+                },
+            )
+            .await
+            .unwrap();
+        let around_kept_ids: Vec<&str> =
+            around_kept.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            around_kept_ids,
+            vec!["seat-fork-intro", "op-rw-1", "asst-rw-1"]
+        );
+
+        let search_rewound = store
+            .search_history(
+                &Principal::Desktop,
+                &SearchQuery {
+                    query: "hide-turn-two".into(),
+                    project_id: None,
+                    seat_id: Some("seat-claude-lead".into()),
+                    kinds: Some(vec![SearchKind::Chat]),
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(search_rewound.items.is_empty());
+
+        let search_trailing = store
+            .search_history(
+                &Principal::Desktop,
+                &SearchQuery {
+                    query: "hide-trailing-failed".into(),
+                    project_id: None,
+                    seat_id: Some("seat-claude-lead".into()),
+                    kinds: Some(vec![SearchKind::Chat]),
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(search_trailing.items.is_empty());
+
+        let search_kept = store
+            .search_history(
+                &Principal::Desktop,
+                &SearchQuery {
+                    query: "keep-turn-one".into(),
+                    project_id: None,
+                    seat_id: Some("seat-claude-lead".into()),
+                    kinds: Some(vec![SearchKind::Chat]),
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_kept.items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rewind_boundary_excludes_inflight_prompts_follows_steer_and_hides_synthetic_entries() {
+        use crate::history::{ChatHistoryAroundQuery, SearchKind, SearchQuery};
+
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let epoch = store.daemon_epoch();
+        let now = Utc::now();
+
+        sqlx::raw_sql(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms)
+             VALUES ('rewind-edge-root', '2026-12-14T00:00:00Z', 1000);
+             INSERT INTO operations (op_id, seat_id, project_id, principal_id, client_request_id, request_digest,
+                root_causal_id, kind, state, harness_session_id, harness_turn_id, target_thread_key,
+                steered_into_operation_id, daemon_epoch, created_at, created_at_ms, started_at_ms)
+             VALUES
+                ('op-e1', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-e1', 'd1',
+                 'rewind-edge-root', 'user_prompt', 'completed', 'sess-edge', 'turn-e1', 'lead',
+                 NULL, 1, '2026-12-14T00:00:01Z', 1000, 1000),
+                ('op-steer-kept', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-sk', 'd2',
+                 'rewind-edge-root', 'user_prompt', 'completed', NULL, NULL, 'lead',
+                 'op-e1', 1, '2026-12-14T00:00:01Z', 1100, NULL),
+                ('op-steer-early', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-se', 'd3',
+                 'rewind-edge-root', 'user_prompt', 'completed', NULL, NULL, 'lead',
+                 'op-e2', 1, '2026-12-14T00:00:01Z', 1500, NULL),
+                ('op-e2', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-e2', 'd4',
+                 'rewind-edge-root', 'user_prompt', 'completed', 'sess-edge', 'turn-e2', 'lead',
+                 NULL, 1, '2026-12-14T00:00:02Z', 2000, 2000);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let make_user = |id: &str, turn: &str, text: &str| ChatEntry {
+            id: id.into(),
+            seq: 0,
+            seat_id: "seat-claude-lead".into(),
+            project_id: "proj-starter-guild".into(),
+            thread_key: "seat-claude-lead".into(),
+            turn_id: turn.into(),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::User {
+                text: text.into(),
+                client_request_id: None,
+                delivery: Some(ChatUserDelivery::Delivered),
+            },
+        };
+        let make_assistant = |id: &str, thread: &str, turn: &str, text: &str| ChatEntry {
+            id: id.into(),
+            seq: 0,
+            seat_id: "seat-claude-lead".into(),
+            project_id: "proj-starter-guild".into(),
+            thread_key: thread.into(),
+            turn_id: turn.into(),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::Assistant {
+                text: text.into(),
+                author_label: "Claude".into(),
+            },
+        };
+
+        let mut t1 = vec![
+            make_user("op-e1", "turn-e1", "edge-keep-turn-1"),
+            make_assistant(
+                "asst-e1",
+                "seat-claude-lead",
+                "turn-e1",
+                "edge-keep-reply-1",
+            ),
+        ];
+        store
+            .write_chat_batch_for_session("op-e1", Some("sess-edge"), &mut t1)
+            .await
+            .unwrap();
+
+        let mut steer_kept = vec![make_user(
+            "op-steer-kept",
+            "op-steer-kept",
+            "edge-keep-steered-into-1",
+        )];
+        store
+            .write_chat_batch("op-steer-kept", &mut steer_kept)
+            .await
+            .unwrap();
+
+        let mut wake_before = vec![make_assistant(
+            "wake-msg-before",
+            "seat-claude-lead",
+            "wake-turn-before",
+            "edge-keep-wake-before-turn-2",
+        )];
+        store
+            .write_chat_batch_for_session("wake-before-1", Some("sess-edge"), &mut wake_before)
+            .await
+            .unwrap();
+
+        // Steered prompt originally queued before Turn 2 started (earlier rowid and created_at_ms).
+        let mut steer_early = vec![make_user(
+            "op-steer-early",
+            "op-steer-early",
+            "edge-hide-early-steered-into-2",
+        )];
+        store
+            .write_chat_batch("op-steer-early", &mut steer_early)
+            .await
+            .unwrap();
+
+        let mut t2 = vec![
+            make_user("op-e2", "turn-e2", "edge-hide-turn-2"),
+            make_assistant(
+                "asst-e2",
+                "seat-claude-lead",
+                "turn-e2",
+                "edge-hide-reply-2",
+            ),
+        ];
+        store
+            .write_chat_batch_for_session("op-e2", Some("sess-edge"), &mut t2)
+            .await
+            .unwrap();
+
+        // Autonomous wake and background subagent entries emitted after Turn 2 with synthetic op IDs.
+        let mut wake_after = vec![make_assistant(
+            "wake-msg-after",
+            "seat-claude-lead",
+            "wake-turn-after",
+            "edge-hide-wake-after-turn-2",
+        )];
+        store
+            .write_chat_batch_for_session("wake-after-1", Some("sess-edge"), &mut wake_after)
+            .await
+            .unwrap();
+
+        let mut pinned_child = vec![make_assistant(
+            "pinned-child-msg",
+            "child:seat-claude-lead:bg-1",
+            "child-turn-bg",
+            "edge-hide-pinned-child-bg",
+        )];
+        store
+            .write_chat_batch_for_session(
+                "pinned-child-after-1",
+                Some("sess-edge"),
+                &mut pinned_child,
+            )
+            .await
+            .unwrap();
+
+        // Legacy synthetic wake row without harnessSessionId metadata.
+        let mut wake_legacy = vec![make_assistant(
+            "wake-msg-legacy",
+            "seat-claude-lead",
+            "wake-turn-legacy",
+            "edge-hide-legacy-wake",
+        )];
+        store
+            .write_chat_batch("wake-legacy-1", &mut wake_legacy)
+            .await
+            .unwrap();
+
+        // Capture rewind target boundary BEFORE starting native rewind.
+        let target = store
+            .rewind_target("seat-claude-lead", "sess-edge", "turn-e2")
+            .await
+            .unwrap()
+            .expect("rewind target resolved");
+
+        // Simulate a brand-new prompt admitted while native rewind is still running (P1).
+        sqlx::raw_sql(
+            "INSERT INTO operations (op_id, seat_id, project_id, principal_id, client_request_id, request_digest,
+                root_causal_id, kind, state, harness_session_id, harness_turn_id, target_thread_key,
+                daemon_epoch, created_at, created_at_ms, started_at_ms)
+             VALUES
+                ('op-during-rewind', 'seat-claude-lead', 'proj-starter-guild', 'desktop', 'crq-during', 'd5',
+                 'rewind-edge-root', 'user_prompt', 'queued', NULL, NULL, 'lead',
+                 1, '2026-12-14T00:00:05Z', 5000, NULL);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut during_prompt = vec![make_user(
+            "op-during-rewind",
+            "op-during-rewind",
+            "edge-keep-submitted-during-rewind",
+        )];
+        store
+            .write_chat_batch("op-during-rewind", &mut during_prompt)
+            .await
+            .unwrap();
+
+        let mut wake_during = vec![make_assistant(
+            "wake-msg-during",
+            "seat-claude-lead",
+            "wake-turn-during",
+            "edge-keep-post-boundary-wake",
+        )];
+        store
+            .write_chat_batch_for_session("wake-during-1", Some("sess-edge"), &mut wake_during)
+            .await
+            .unwrap();
+
+        store
+            .record_rewind("seat-claude-lead", &target, true, None)
+            .await
+            .unwrap();
+
+        let (during_rewound, steer_early_rewound, steer_kept_rewound): (i64, i64, i64) = (
+            sqlx::query_scalar(
+                "SELECT rewound_conversation FROM operations WHERE op_id = 'op-during-rewind'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap(),
+            sqlx::query_scalar(
+                "SELECT rewound_conversation FROM operations WHERE op_id = 'op-steer-early'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap(),
+            sqlx::query_scalar(
+                "SELECT rewound_conversation FROM operations WHERE op_id = 'op-steer-kept'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            during_rewound, 0,
+            "prompt admitted during rewind must not be marked rewound"
+        );
+        assert_eq!(
+            steer_early_rewound, 1,
+            "early queued prompt steered into rewound turn must be marked rewound"
+        );
+        assert_eq!(
+            steer_kept_rewound, 0,
+            "prompt steered into kept turn must stay visible"
+        );
+
+        let lead_page = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: Some("seat-claude-lead".into()),
+                    before_seq: None,
+                    limit: Some(50),
+                },
+            )
+            .await
+            .unwrap();
+        let lead_ids: Vec<&str> = lead_page.threads[0]
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            lead_ids,
+            vec![
+                "op-e1",
+                "asst-e1",
+                "op-steer-kept",
+                "wake-msg-before",
+                "op-during-rewind",
+                "wake-msg-during",
+            ]
+        );
+
+        let all_pages = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: None,
+                    before_seq: None,
+                    limit: Some(50),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !all_pages
+                .threads
+                .iter()
+                .any(|t| t.thread_key == "child:seat-claude-lead:bg-1"),
+            "rewound pinned background subagent thread must be excluded"
+        );
+
+        let around_wake = store
+            .chat_history_around(
+                &Principal::Desktop,
+                epoch,
+                &ChatHistoryAroundQuery {
+                    thread_key: "seat-claude-lead".into(),
+                    entry_id: "wake-msg-after".into(),
+                    before: 5,
+                    after: 5,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(around_wake.entries.is_empty());
+
+        for hidden_query in [
+            "edge-hide-early-steered-into-2",
+            "edge-hide-wake-after-turn-2",
+            "edge-hide-pinned-child-bg",
+            "edge-hide-legacy-wake",
+        ] {
+            let hits = store
+                .search_history(
+                    &Principal::Desktop,
+                    &SearchQuery {
+                        query: hidden_query.into(),
+                        project_id: None,
+                        seat_id: Some("seat-claude-lead".into()),
+                        kinds: Some(vec![SearchKind::Chat]),
+                        limit: Some(10),
+                        cursor: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                hits.items.is_empty(),
+                "rewound entry matching `{hidden_query}` must not appear in search"
+            );
+        }
+
+        let surviving_hits = store
+            .search_history(
+                &Principal::Desktop,
+                &SearchQuery {
+                    query: "edge-keep-submitted-during-rewind".into(),
+                    project_id: None,
+                    seat_id: Some("seat-claude-lead".into()),
+                    kinds: Some(vec![SearchKind::Chat]),
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(surviving_hits.items.len(), 1);
     }
 }

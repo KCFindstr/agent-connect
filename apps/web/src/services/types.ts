@@ -413,6 +413,8 @@ export type DaemonClientEvent =
   | Extract<DaemonEvent, { kind: "seat_background_tasks_updated" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
+  /** Transport reconnected or lagged: reconcile cached chat history against authoritative daemon pages. */
+  | { kind: "chat_resync_needed"; daemonEpoch: number }
   | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
   | { kind: "ledgers"; ledgers: FourLedgersSnapshot; dispatchGen?: number }
   | { kind: "settings"; settings: GuildSettings }

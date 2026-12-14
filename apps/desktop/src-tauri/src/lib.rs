@@ -41,7 +41,9 @@ pub fn run() {
             // strictly inside `.setup()` AFTER `tauri-plugin-single-instance` has verified this
             // process is the primary instance (so duplicate launches never touch SQLite/IPC).
             let mut daemon_config = DaemonConfig::default();
-            let web_dir = if cfg!(feature = "custom-protocol") {
+            // The CLI can enable tauri/custom-protocol directly without enabling
+            // this crate's feature. Match the running webview's build mode.
+            let web_dir = if !tauri::is_dev() {
                 app.path().resource_dir()?.join("companion-web")
             } else {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -21,18 +21,26 @@ import {
   connectDaemonClient,
   exchangeEntry,
   nextResourceGen,
+  podThreadKey,
   randomId,
   seatThreadKey,
   systemMessage,
   toDaemonClientError,
 } from "../../services";
+import {
+  maxChatEntrySeq,
+  pruneRewoundChatEntries,
+  reconcileAuthoritativeChatThreads,
+  reconcileRewoundThreadEntries,
+  reconnectChatPage,
+} from "../../services/chatHistory";
 import { patchRuntime } from "../../services/snapshotPatch";
 import { seatNoticeText } from "../../services/seatNotices";
 import { noteServerTime } from "../../services/serverClock";
-import { pushToast } from "../../ui";
+import { dismissToastByKey, pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
 import { useAgentPresence } from "../agentPresenceStore";
-import { useChatUnreadStore } from "../chatUnreadStore";
+import { incomingToastKey, isNotifiableAgentMessage, useChatUnreadStore } from "../chatUnreadStore";
 import { useWhiteboardDraftStore } from "../../features/whiteboard/whiteboardDrafts";
 import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
@@ -47,7 +55,6 @@ import {
   isScopeOriginActive,
   markSendingAsUnknown,
   mergeRewardEvents,
-  mergeThreads,
   reportError,
   resetResourceApplyFences,
   retainWhiteboardDelivery,
@@ -205,6 +212,9 @@ export function createConnectionActions(
 ): GuildConnectionActions {
   /** Highest confirmed `policyRevision` per project for the active `(clientSession, transport, daemonEpoch)` (P1 #1). */
   const highestProjectRevision = new Map<ProjectId, number>();
+  const recentRewindEvents = new Map<string, number>();
+  const rewindRefreshGenByThread = new Map<string, number>();
+  let allChatSyncGen = 0;
   /** Per-seat throttle/dedup for automatic work-driven campus walks. */
   const lastWorkErrandBySeat = new Map<SeatId, { target: string; at: number }>();
   const maybeTriggerWorkErrand = (seatId: SeatId, target: string, force = false): void => {
@@ -301,8 +311,106 @@ export function createConnectionActions(
 
   const resetScopeFences = (): void => {
     highestProjectRevision.clear();
+    recentRewindEvents.clear();
+    rewindRefreshGenByThread.clear();
+    allChatSyncGen += 1;
     trackedEpoch = null;
     resetResourceApplyFences();
+  };
+
+  // Previously connected clients can receive replies while secondary data is still loading.
+  const canNotifyForChat = (): boolean => {
+    const { hydration, confirmedEpoch } = get();
+    return (hydration === "ready" && !needsSecondaryHydration) ||
+      (confirmedEpoch !== null && countNewActivityUnreadKey === scopeKeyOf(activeSessionGen, confirmedEpoch));
+  };
+
+  const reconcileAllChatThreads = async (
+    client: DaemonClient,
+    isCurrent: () => boolean,
+  ): Promise<void> => {
+    const syncGen = (allChatSyncGen += 1);
+    const notify = canNotifyForChat();
+    const threadGenSnapshot = new Map(rewindRefreshGenByThread);
+    const beforeThreads = get().chatByThread;
+    const preFetchSeqByThread = new Map<string, number>();
+    for (const [threadKey, entries] of Object.entries(beforeThreads)) {
+      preFetchSeqByThread.set(threadKey, maxChatEntrySeq(entries));
+    }
+    const fetchStartedAtIso = new Date().toISOString();
+    const chatPage =
+      typeof client.getChatHistoryPage === "function"
+        ? await settle(client.getChatHistoryPage(), null)
+        : await settle(client.getChatThreads(), null).then((threads) =>
+            threads === null ? null : { threads, cursors: {} as Record<string, number | null> },
+          );
+    const stillCurrent = () => isCurrent() && allChatSyncGen === syncGen;
+    if (chatPage === null || !stillCurrent()) return;
+    const skipThreads = new Set<string>();
+    const threads = { ...chatPage.threads };
+    const cursors = { ...chatPage.cursors };
+    await runBounded(
+      Object.keys(threads).filter((key) => cursors[key] != null && beforeThreads[key]?.length),
+      SECONDARY_HYDRATION_CONCURRENCY,
+      async (key) => {
+        const state = get();
+        const page = await settle(reconnectChatPage(
+          client, key, threads[key]!, cursors[key]!, state.chatByThread[key] ?? [],
+          state.chatCursorByThread[key] ?? null, stillCurrent,
+        ), null);
+        if (!page) {
+          skipThreads.add(key);
+          return;
+        }
+        threads[key] = page.entries;
+        cursors[key] = page.cursor;
+      },
+      stillCurrent,
+    );
+    if (!stillCurrent()) return;
+    for (const [threadKey, currentGen] of rewindRefreshGenByThread) {
+      if (currentGen !== (threadGenSnapshot.get(threadKey) ?? 0)) {
+        skipThreads.add(threadKey);
+      }
+    }
+    let prunedThreads: string[] = [];
+    set((state) => {
+      const reconciled = reconcileAuthoritativeChatThreads(
+        threads,
+        cursors,
+        state.chatByThread,
+        state.chatCursorByThread,
+        preFetchSeqByThread,
+        fetchStartedAtIso,
+        skipThreads,
+      );
+      prunedThreads = reconciled.prunedThreads;
+      return {
+        chatByThread: reconciled.threads,
+        chatCursorByThread: reconciled.cursors,
+      };
+    });
+    for (const threadKey of prunedThreads) {
+      useChatUnreadStore.getState().markThreadRead(threadKey);
+      dismissToastByKey(incomingToastKey(threadKey));
+    }
+    if (notify) {
+      for (const [threadKey, entries] of Object.entries(threads)) {
+        if (skipThreads.has(threadKey)) continue;
+        const previous = beforeThreads[threadKey] ?? [];
+        const lastSeq = preFetchSeqByThread.get(threadKey) ?? 0;
+        const emptyReplies = new Set(previous.filter((entry) =>
+          entry.kind === "message" && entry.author === "agent" && !entry.text.trim(),
+        ).map((entry) => entry.id));
+        for (const entry of entries) {
+          if (!isNotifiableAgentMessage(entry)) continue;
+          // Don't alert on older history revealed by undo. The unread store also
+          // deduplicates replies already delivered live while this page was loading.
+          if ((entry.seq ?? 0) <= lastSeq && !emptyReplies.has(entry.id)) continue;
+          useChatUnreadStore.getState().recordIncomingMessage({ threadKey, entry, alreadyExistedWithText: false });
+        }
+      }
+    }
   };
 
   const clearPreservedActivity = (): void => {
@@ -668,6 +776,103 @@ export function createConnectionActions(
           entry: systemMessage(seatNoticeText(translateCurrent, event.code, event.details)),
         });
         return;
+      case "seat_rewound": {
+        if (event.daemonEpoch !== get().confirmedEpoch || !event.conversation) return;
+        const dedupeKey = `${event.daemonEpoch}:${event.seatId}:${event.turnId}`;
+        const nowMs = Date.now();
+        const priorMs = recentRewindEvents.get(dedupeKey);
+        if (priorMs !== undefined && nowMs - priorMs < 15_000) return;
+        recentRewindEvents.set(dedupeKey, nowMs);
+        if (recentRewindEvents.size > 64) {
+          for (const [key, recordedAt] of recentRewindEvents) {
+            if (nowMs - recordedAt >= 60_000) recentRewindEvents.delete(key);
+          }
+        }
+        const beforeState = get();
+        const leadKey = seatThreadKey(event.seatId);
+        const childPrefix = `child:${event.seatId}:`;
+        const loadedChildKeys = Object.keys(beforeState.chatByThread).filter((key) =>
+          key.startsWith(childPrefix),
+        );
+        const seat = findSeat(beforeState.snapshot, event.seatId);
+        const podKey = seat ? podThreadKey(seat.projectId) : null;
+        const refreshPod =
+          podKey !== null &&
+          (beforeState.chatByThread[podKey]?.some(
+            (entry) => "seatId" in entry && entry.seatId === event.seatId,
+          ) ?? false);
+        const seatThreads = [leadKey, ...loadedChildKeys];
+        const threadsToRefresh = refreshPod && podKey ? [...seatThreads, podKey] : seatThreads;
+        const preRewindSeqByThread = new Map<string, number>();
+        const preRewindCountByThread = new Map<string, number>();
+        for (const threadKey of threadsToRefresh) {
+          const existing = beforeState.chatByThread[threadKey] ?? [];
+          preRewindSeqByThread.set(threadKey, maxChatEntrySeq(existing));
+          preRewindCountByThread.set(threadKey, existing.length);
+        }
+        const rewindStartedAtIso = new Date().toISOString();
+        set((state) => {
+          const nextChat = { ...state.chatByThread };
+          let chatChanged = false;
+          for (const threadKey of seatThreads) {
+            if (!(threadKey in nextChat)) continue;
+            const existing = nextChat[threadKey] ?? [];
+            const pruned = pruneRewoundChatEntries(existing, event.turnId);
+            if (pruned.length !== existing.length) {
+              nextChat[threadKey] = pruned;
+              chatChanged = true;
+            }
+          }
+          const nextPendingEntries = Object.entries(state.pendingSubmitByThread).filter(
+            ([key, rec]) => rec.seatId !== event.seatId && !seatThreads.includes(key),
+          );
+          const pendingChanged =
+            nextPendingEntries.length !== Object.keys(state.pendingSubmitByThread).length;
+          if (!chatChanged && !pendingChanged) return state;
+          return {
+            ...(chatChanged ? { chatByThread: nextChat } : {}),
+            ...(pendingChanged ? { pendingSubmitByThread: Object.fromEntries(nextPendingEntries) } : {}),
+          };
+        });
+        for (const threadKey of seatThreads) {
+          useChatUnreadStore.getState().markThreadRead(threadKey);
+          dismissToastByKey(incomingToastKey(threadKey));
+        }
+        const origin = captureScopeOrigin(get);
+        for (const threadKey of threadsToRefresh) {
+          const refreshGen = (rewindRefreshGenByThread.get(threadKey) ?? 0) + 1;
+          rewindRefreshGenByThread.set(threadKey, refreshGen);
+          const preRewindSeq = preRewindSeqByThread.get(threadKey) ?? 0;
+          const limit = Math.min(100, Math.max(32, preRewindCountByThread.get(threadKey) ?? 32));
+          void origin.client
+            .getChatHistoryPage({ threadKey, limit })
+            .then(async (page) => {
+              const stillCurrent = () => isScopeOriginActive(get, origin) &&
+                rewindRefreshGenByThread.get(threadKey) === refreshGen;
+              if (!stillCurrent()) return;
+              const { entries: fetched, cursor: nextCursor } = await reconnectChatPage(
+                origin.client, threadKey, page.threads[threadKey] ?? [], page.cursors[threadKey] ?? null,
+                get().chatByThread[threadKey] ?? [], get().chatCursorByThread[threadKey] ?? null, stillCurrent,
+              );
+              if (!stillCurrent()) return;
+              set((state) => {
+                const current = state.chatByThread[threadKey] ?? [];
+                const reconciled = reconcileRewoundThreadEntries(
+                  fetched,
+                  current,
+                  rewindStartedAtIso,
+                  preRewindSeq,
+                );
+                return {
+                  chatByThread: { ...state.chatByThread, [threadKey]: reconciled },
+                  chatCursorByThread: { ...state.chatCursorByThread, [threadKey]: nextCursor },
+                };
+              });
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
       case "harness_launch_rejected": {
         if (event.daemonEpoch !== get().confirmedEpoch) return;
         set((state) => {
@@ -722,9 +927,15 @@ export function createConnectionActions(
         }
         set({ connectionState: event.state });
         return;
+      case "chat_resync_needed": {
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        const origin = captureScopeOrigin(get);
+        void reconcileAllChatThreads(origin.client, () => isScopeOriginActive(get, origin));
+        return;
+      }
       case "chat_upsert": {
         const beforeState = get();
-        const readyForUnread = beforeState.hydration === "ready" && !needsSecondaryHydration;
+        const readyForUnread = canNotifyForChat();
         const existingThread = beforeState.chatByThread[event.threadKey];
         const alreadyExistedWithText =
           existingThread?.some(
@@ -928,19 +1139,7 @@ export function createConnectionActions(
       get().confirmedEpoch === originEpoch;
     startedSecondaryKey = key;
     const ledgerDispatchGen = nextResourceGen();
-    const chatPromise = (
-      typeof client.getChatHistoryPage === "function"
-        ? settle(client.getChatHistoryPage(), { threads: {}, cursors: {} })
-        : settle(client.getChatThreads(), {}).then((threads) => ({ threads, cursors: {} as Record<string, number | null> }))
-    ).then((chatPage) => {
-      // Publish chat history as soon as it arrives for the current epoch before per-seat catalogs and project boards finish.
-      if (!isCurrent()) return chatPage;
-      set((state) => ({
-        chatByThread: mergeThreads(chatPage.threads, state.chatByThread),
-        chatCursorByThread: { ...state.chatCursorByThread, ...chatPage.cursors },
-      }));
-      return chatPage;
-    });
+    const chatPromise = reconcileAllChatThreads(client, isCurrent);
     const [, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
       chatPromise,
       settle(client.getSettings(), null),

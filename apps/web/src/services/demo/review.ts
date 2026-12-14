@@ -1,7 +1,9 @@
 import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFile, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 
+import { pruneRewoundChatEntries } from "../chatHistory";
 import { DaemonClientError } from "../errors";
 import type { ClientEventEmitter } from "../emitter";
+import { seatThreadKey } from "../threadKeys";
 import type { createDemoHistory } from "./history";
 import type { createDemoWorld } from "./world";
 
@@ -133,6 +135,19 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       const at = new Date().toISOString();
       for (const turn of changes(request.seatId)) {
         if (turn.startedAt >= target.startedAt && !turn.rewoundAt) rewound.set(turn.turnId, at);
+      }
+      if (request.conversation) {
+        const leadKey = seatThreadKey(request.seatId);
+        const leadEntries = world.chat[leadKey];
+        if (leadEntries) {
+          world.chat[leadKey] = pruneRewoundChatEntries(leadEntries, request.turnId, target.startedAt);
+        }
+        const childPrefix = `child:${request.seatId}:`;
+        for (const [key, entries] of Object.entries(world.chat)) {
+          if (key.startsWith(childPrefix)) {
+            world.chat[key] = pruneRewoundChatEntries(entries, request.turnId, target.startedAt);
+          }
+        }
       }
       events.emit({ kind: "seat_rewound", daemonEpoch: request.expectedDaemonEpoch, seatId: request.seatId,
         turnId: request.turnId, conversation: request.conversation, files });

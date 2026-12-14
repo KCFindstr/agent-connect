@@ -292,11 +292,19 @@ impl ChatCapture {
         let review_events = events.clone();
         let (writer, mut batches) = mpsc::channel::<ChatWriteBatch>(2);
         let op_id_for_writer = operation_id.clone();
+        let harness_session_id = fence.harness_session_id.clone();
         let epoch = fence.daemon_epoch;
         let write_task = tokio::spawn(async move {
             while let Some((mut batch, ack)) = batches.recv().await {
                 if !batch.is_empty() {
-                    match store.write_chat_batch(&op_id_for_writer, &mut batch).await {
+                    match store
+                        .write_chat_batch_for_session(
+                            &op_id_for_writer,
+                            harness_session_id.as_deref(),
+                            &mut batch,
+                        )
+                        .await
+                    {
                         Ok(()) => {
                             let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
                             for entry in batch {

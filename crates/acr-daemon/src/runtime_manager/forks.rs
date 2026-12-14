@@ -175,7 +175,7 @@ impl RuntimeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acr_core::sqlite::review::{ClaudeRewindResume, RewindTarget};
+    use acr_core::sqlite::review::ClaudeRewindResume;
     use acr_drivers::fake::FakeDriver;
 
     #[tokio::test]
@@ -238,14 +238,11 @@ mod tests {
         .await
         .unwrap();
 
-        let target = RewindTarget {
-            operation_id: "op-1".into(),
-            turn_id: "turn-1".into(),
-            session_id: source_session.into(),
-            started_at: now,
-            prompt: "hello".into(),
-            checkpoint: None,
-        };
+        let target = store
+            .rewind_target(&seat_id, source_session, "turn-1")
+            .await
+            .unwrap()
+            .expect("seeded turn should be a rewind target");
         let source = store.get_seat(&seat_id).await.unwrap();
         let project_id = source.project_id.clone();
 

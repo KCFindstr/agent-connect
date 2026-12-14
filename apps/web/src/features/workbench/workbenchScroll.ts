@@ -135,7 +135,7 @@ export function resolveRestoreTargetTop(saved: Pick<SavedScrollPosition, "scroll
   return saved.atBottom ? clampedMax : Math.min(Math.max(0, saved.scrollTop), clampedMax);
 }
 
-/** Decide what scroll position to record on capture, preventing default-bottom panes from saving an accidental top=0 offset before interaction. */
+/** Decide what scroll position to record on capture, preventing default-bottom panes from saving an accidental top=0 offset before interaction and ensuring top-anchored panes never pin to the bottom. */
 export function computeCapturedScrollPosition(input: {
   scrollTop: number;
   scrollLeft: number;
@@ -145,7 +145,14 @@ export function computeCapturedScrollPosition(input: {
   restoredMode: string | undefined;
 }): Omit<SavedScrollPosition, "updatedAt"> {
   const clampedMaxTop = Math.max(0, input.maxTop);
-  if (input.defaultBottom && !input.userInteracted && input.restoredMode !== "offset") {
+  if (!input.defaultBottom) {
+    return {
+      scrollTop: Math.max(0, input.scrollTop),
+      scrollLeft: Math.max(0, input.scrollLeft),
+      atBottom: false,
+    };
+  }
+  if (!input.userInteracted && input.restoredMode !== "offset") {
     return {
       scrollTop: clampedMaxTop,
       scrollLeft: Math.max(0, input.scrollLeft),
@@ -161,10 +168,10 @@ export function computeCapturedScrollPosition(input: {
 }
 
 function captureElementScroll(tabKey: string, scrollerId: string, el: HTMLElement, userInteracted: boolean): void {
+  // Ignore detached or collapsed 0x0 containers (e.g. unmounting tab, hidden column, or inactive whiteboard sub-tab) so we never clobber a valid saved offset.
+  if (!el.isConnected || (el.clientHeight <= 0 && el.clientWidth <= 0)) return;
   const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
   const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-  // Ignore detached or collapsed 0x0 containers (e.g. hidden column or inactive whiteboard sub-tab) so we never clobber a valid saved offset.
-  if (el.clientHeight <= 0 && el.clientWidth <= 0) return;
   const defaultBottom = isDefaultBottomElement(el);
   if (maxTop <= 0 && maxLeft <= 0) {
     // Only record zero if the tab didn't already have an unhydrated non-zero saved offset.
@@ -186,19 +193,20 @@ function captureElementScroll(tabKey: string, scrollerId: string, el: HTMLElemen
 }
 
 function applySavedToElement(el: HTMLElement, saved: SavedScrollPosition): boolean {
-  if (el.clientHeight <= 0 && el.clientWidth <= 0) return false;
-  if (saved.atBottom && el.dataset.scrollHold === "true") return true;
+  if (!el.isConnected || (el.clientHeight <= 0 && el.clientWidth <= 0)) return false;
+  const pinBottom = saved.atBottom && isDefaultBottomElement(el);
+  if (pinBottom && el.dataset.scrollHold === "true") return true;
   const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
   const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-  const targetTop = resolveRestoreTargetTop(saved, maxTop);
+  const targetTop = resolveRestoreTargetTop({ scrollTop: saved.scrollTop, atBottom: pinBottom }, maxTop);
   const targetLeft = Math.min(saved.scrollLeft, maxLeft);
 
   if (Math.abs(el.scrollTop - targetTop) > 0.5) el.scrollTop = targetTop;
   if (Math.abs(el.scrollLeft - targetLeft) > 0.5) el.scrollLeft = targetLeft;
 
-  el.dataset.scrollRestored = saved.atBottom ? "bottom" : "offset";
+  el.dataset.scrollRestored = pinBottom ? "bottom" : "offset";
 
-  if (saved.atBottom) {
+  if (pinBottom) {
     // Keep following async hydration growth during the restore window unless the user interacts.
     return false;
   }
@@ -447,9 +455,11 @@ export function useWorkbenchScrollPreservation(
       root.removeEventListener("pointerdown", onPointerDown, { capture: true });
       root.removeEventListener("touchstart", onWheelOrTouch, { capture: true });
       root.removeEventListener("keydown", onKeyDown, { capture: true });
-      // Final snapshot of every mounted scrollable container right before unmount.
-      for (const { id, el } of collectScrollables(root)) {
-        captureElementScroll(tabKey, id, el, interactedScrollers.has(el));
+      // Final snapshot of every mounted scrollable container still connected to the live DOM.
+      if (root.isConnected) {
+        for (const { id, el } of collectScrollables(root)) {
+          captureElementScroll(tabKey, id, el, interactedScrollers.has(el));
+        }
       }
     };
   }, [hostRef, tabKey, focusNonce]);

@@ -65,6 +65,10 @@ export type ChatUnreadStore = ChatUnreadState & ChatUnreadActions;
 
 const MAX_SEEN_ENTRY_KEYS = 800;
 
+export function incomingToastKey(threadKey: string): string {
+  return `incoming:${threadKey}`;
+}
+
 /** Parse a `ChatThreadKey` back into its owning seat, subagent, or project pod. */
 export function parseChatThreadKey(threadKey: string): ParsedChatThreadKey | null {
   if (!threadKey) return null;

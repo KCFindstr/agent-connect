@@ -664,6 +664,7 @@ async fn fork_history(
                    AND c.thread_key = ?
                    AND c.id NOT LIKE 'seat-fork-%'
                    AND o.rewound_at IS NULL
+                   AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0
              )",
         )
         .bind(source_id)

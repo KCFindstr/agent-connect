@@ -188,6 +188,9 @@ try {
   const shownEditsMod = await server.ssrLoadModule("/src/features/build-mode/shownEdits.test.ts");
   console.log(`PASS shownEdits.test.ts (${(await shownEditsMod.runShownEditTests()).passed} groups)`);
 
+  const seatRewindMod = await server.ssrLoadModule("/src/stores/guild/seatRewind.test.ts");
+  console.log(`PASS seatRewind.test.ts (${(await seatRewindMod.runSeatRewindTests()).passed} groups)`);
+
   const quotaSeatMod = await server.ssrLoadModule("/src/stores/quotaForSeat.test.ts");
   console.log(`PASS quotaForSeat.test.ts (${quotaSeatMod.runQuotaForSeatTests().passed} groups)`);
 

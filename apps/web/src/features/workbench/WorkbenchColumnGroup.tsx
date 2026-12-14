@@ -3,7 +3,7 @@
  * mounted. Acting inside a preview tab pins it, and the active column shows a focus ring when several
  * columns are open.
  */
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { useId, useRef } from "react";
 
 import { useUiStore } from "../../stores";
@@ -31,12 +31,29 @@ export interface WorkbenchColumnGroupProps {
   onContextMenu: (request: TabContextRequest) => void;
 }
 
+function WorkbenchTabScrollHost({
+  tabKey,
+  focusNonce,
+  children,
+}: {
+  tabKey: string | null;
+  focusNonce: number | undefined;
+  children: ReactNode;
+}): ReactElement {
+  const hostRef = useRef<HTMLDivElement>(null);
+  useWorkbenchScrollPreservation(hostRef, tabKey, focusNonce);
+  return (
+    <div ref={hostRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {children}
+    </div>
+  );
+}
+
 export function WorkbenchColumnGroup({ group, hidden = false, active, multi, widthPx, fill, resizing, onContextMenu }: WorkbenchColumnGroupProps): ReactElement {
   const idBase = useId();
-  const panelHostRef = useRef<HTMLDivElement>(null);
   const activeTab = group.tabs.find((tab) => tab.id === group.activeTabId) ?? group.tabs[0] ?? null;
-  const scrollTabKey = !hidden && activeTab ? workbenchScrollTabKey(activeTab.id, activeTab.kind) : null;
-  useWorkbenchScrollPreservation(panelHostRef, scrollTabKey, activeTab?.focusNonce);
+  const paneKey = activeTab ? workbenchScrollTabKey(activeTab.id, activeTab.kind) : null;
+  const scrollTabKey = !hidden ? paneKey : null;
   const pinIfPreview = (): void => {
     if (activeTab?.preview) useUiStore.getState().pinWorkbenchTab(group.id, activeTab.id);
   };
@@ -57,7 +74,6 @@ export function WorkbenchColumnGroup({ group, hidden = false, active, multi, wid
     >
       <WorkbenchTabBar group={group} groupActive={active} idBase={idBase} onContextMenu={onContextMenu} />
       <div
-        ref={panelHostRef}
         role="tabpanel"
         id={`${idBase}-panel-${group.id}`}
         aria-labelledby={activeTab ? tabDomIdOf(idBase, activeTab.id) : undefined}
@@ -78,7 +94,11 @@ export function WorkbenchColumnGroup({ group, hidden = false, active, multi, wid
         }}
         className={cx("flex min-h-0 min-w-0 flex-1 flex-col", resizing && "pointer-events-none select-none")}
       >
-        {activeTab ? <WorkbenchPane key={activeTab.id} groupId={group.id} tab={activeTab} wide={widthPx >= WHITEBOARD_COLUMNS_MIN_PX} /> : null}
+        {activeTab && paneKey ? (
+          <WorkbenchTabScrollHost key={paneKey} tabKey={scrollTabKey} focusNonce={activeTab.focusNonce}>
+            <WorkbenchPane groupId={group.id} tab={activeTab} wide={widthPx >= WHITEBOARD_COLUMNS_MIN_PX} />
+          </WorkbenchTabScrollHost>
+        ) : null}
       </div>
       {multi && active ? <span aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 ring-2 ring-inset ring-gold-deep/70" /> : null}
     </section>

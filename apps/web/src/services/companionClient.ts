@@ -836,13 +836,8 @@ export function createCompanionClient(): DaemonClient {
 
   const refreshChat = createKeyedCoalescer(() => {
     if (acceptedEpochFloor === null) return;
-    void readChatHistory(acceptedEpochFloor).then((page) => {
-      for (const { threadKey, entries } of page.threads) {
-        for (const entry of entries) {
-          if (chat.shouldPublish(entry)) emitter.emit({ kind: "chat_upsert", threadKey, entry: chatEntryForUi(entry) });
-        }
-      }
-    }).catch(() => undefined);
+    chat.resetLive();
+    emitter.emit({ kind: "chat_resync_needed", daemonEpoch: acceptedEpochFloor });
   });
 
   const fetchGuardedSnapshot = async (): Promise<CampusSnapshot> => {

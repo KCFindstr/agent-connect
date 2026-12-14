@@ -89,6 +89,46 @@ export function runWorkbenchScrollTests(): { passed: number } {
     !topDefaultPane.atBottom && topDefaultPane.scrollTop === 0,
     "Normal top-anchored panes still capture scrollTop=0 as non-bottom offset",
   );
+
+  // Non-conversation tabs never record atBottom=true even when empty/loading, short, or scrolled to the current end.
+  const emptyNonChatPane = computeCapturedScrollPosition({
+    scrollTop: 0,
+    scrollLeft: 0,
+    maxTop: 0,
+    defaultBottom: false,
+    userInteracted: false,
+    restoredMode: undefined,
+  });
+  assert(
+    !emptyNonChatPane.atBottom && emptyNonChatPane.scrollTop === 0,
+    "Empty/unhydrated non-conversation tab stays top-anchored instead of pinning to bottom",
+  );
+
+  const shortNonChatPane = computeCapturedScrollPosition({
+    scrollTop: 0,
+    scrollLeft: 0,
+    maxTop: 32,
+    defaultBottom: false,
+    userInteracted: false,
+    restoredMode: undefined,
+  });
+  assert(
+    !shortNonChatPane.atBottom && shortNonChatPane.scrollTop === 0,
+    "Short non-conversation tab near bottom threshold never pins to bottom",
+  );
+
+  const scrolledEndNonChatPane = computeCapturedScrollPosition({
+    scrollTop: 600,
+    scrollLeft: 0,
+    maxTop: 600,
+    defaultBottom: false,
+    userInteracted: true,
+    restoredMode: undefined,
+  });
+  assert(
+    !scrolledEndNonChatPane.atBottom && scrolledEndNonChatPane.scrollTop === 600,
+    "Non-conversation tab scrolled to its current end keeps exact offset instead of tracking future bottom growth",
+  );
   passed += 1;
 
   // 3. Registry save, prune, and focusNonce bypass behavior.

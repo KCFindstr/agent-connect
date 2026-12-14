@@ -126,7 +126,19 @@ function UndoDialog({ seat, point, support, onClose }: { seat: SeatInstance; poi
     try {
       const result = await getClient().rewindSeat({ seatId: seat.seatId, turnId: point.turnId, conversation, files, expectedDaemonEpoch: epoch });
       if (result.outcome === "rewound" || result.outcome === "partial") {
-        if (conversation && result.restoredPrompt) restoreDraftText(draftKey("panel", { kind: "seat", seatId: seat.seatId }), result.restoredPrompt);
+        if (conversation) {
+          useGuildStore.getState().applyClientEvent({
+            kind: "seat_rewound",
+            daemonEpoch: epoch,
+            seatId: seat.seatId,
+            turnId: point.turnId,
+            conversation: true,
+            files: files && result.filesRestored !== null,
+          });
+          if (result.restoredPrompt) {
+            restoreDraftText(draftKey("panel", { kind: "seat", seatId: seat.seatId }), result.restoredPrompt);
+          }
+        }
         pushToast({
           tone: result.outcome === "rewound" ? "success" : "warning",
           title: t(onlyConversation ? "undo.done.conversation" : "undo.done"),

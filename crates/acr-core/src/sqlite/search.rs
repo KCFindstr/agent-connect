@@ -46,6 +46,8 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
     JOIN seat_instances s ON s.seat_id = c.seat_id
     LEFT JOIN operations o ON o.op_id = c.operation_id
     WHERE m.role IN ('user', 'assistant')
+      AND COALESCE(o.rewound_conversation, 0) = 0
+      AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0
       AND (NOT ?1 OR EXISTS (SELECT 1 FROM visible_seats v WHERE v.seat_id = c.seat_id AND v.project_id = c.project_id))
       AND (?2 IS NULL OR c.project_id IN (SELECT value FROM json_each(?2)))
       AND (?4 IS NULL OR c.project_id = ?4)

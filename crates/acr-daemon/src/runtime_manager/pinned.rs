@@ -1269,10 +1269,14 @@ impl RuntimeManager {
             && matches!(envelope.thread_scope, ThreadScope::Child { .. })
         {
             if child_chat.is_none() {
+                let mut wake_fence = res.fence.clone();
+                if wake_fence.harness_session_id.is_none() {
+                    wake_fence.harness_session_id = envelope.fence.harness_session_id.clone();
+                }
                 let mut chat = ChatCapture::new_wake(
                     self.store.clone(),
                     self.events_tx.clone(),
-                    res.fence.clone(),
+                    wake_fence,
                     &res.seat,
                     format!("pinned-child-{}", Uuid::new_v4().simple()),
                     &res.cwd,
@@ -1305,10 +1309,14 @@ impl RuntimeManager {
         };
         if wake_chat.is_none() {
             *live_turn_id.write().await = Some(turn_id.clone());
+            let mut wake_fence = res.fence.clone();
+            if wake_fence.harness_session_id.is_none() {
+                wake_fence.harness_session_id = envelope.fence.harness_session_id.clone();
+            }
             let mut chat = ChatCapture::new_wake(
                 self.store.clone(),
                 self.events_tx.clone(),
-                res.fence.clone(),
+                wake_fence,
                 &res.seat,
                 format!("wake-{}", Uuid::new_v4().simple()),
                 &res.cwd,

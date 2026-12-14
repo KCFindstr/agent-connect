@@ -432,15 +432,9 @@ export function createTauriClient(): DaemonClient {
   };
 
   const refreshChat = createKeyedCoalescer(() => {
-    if (lastTauriEpoch === null) return;
-    void readChatHistory(lastTauriEpoch).then((page) => {
-      if (!subscribed) return;
-      for (const { threadKey, entries } of page.threads) {
-        for (const entry of entries) {
-          if (chat.shouldPublish(entry)) emitter.emit({ kind: "chat_upsert", threadKey, entry: chatEntryForUi(entry) });
-        }
-      }
-    }).catch(() => undefined);
+    if (lastTauriEpoch === null || !subscribed) return;
+    chat.resetLive();
+    emitter.emit({ kind: "chat_resync_needed", daemonEpoch: lastTauriEpoch });
   });
 
   const setProjectTrust: DaemonClient["setProjectTrust"] = async (projectId, expectedHash, trusted) => {

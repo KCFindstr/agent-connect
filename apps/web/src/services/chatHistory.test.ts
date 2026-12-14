@@ -4,7 +4,15 @@ import type { ChatWireEntry, CompanionProjectSummary, DaemonEvent, PromptAttachm
 import { mergeThreads, upsertThreadEntry } from "../stores/guild/support";
 import { remoteApprovalModeBlock } from "./approvalModePolicy";
 import { humanMessage } from "./chatFactory";
-import { chatEntryForUi, chatEntryKey, createChatProjection } from "./chatHistory";
+import {
+  chatEntryForUi,
+  chatEntryKey,
+  createChatProjection,
+  maxChatEntrySeq,
+  pruneRewoundChatEntries,
+  reconcileAuthoritativeChatThreads,
+  reconcileRewoundThreadEntries,
+} from "./chatHistory";
 import { mergeCompanionProject, toCompanionPod } from "./companionSnapshot";
 import { dispatchDaemonEvent } from "./daemonEvents";
 import { createDemoChains } from "./demo/chains";
@@ -206,8 +214,114 @@ export function runChatHistoryTests(): number {
   check(isSearchPage({ items: [hit], nextCursor: null, incomplete: true }), "valid search page");
   check(!isSearchPage({ items: [hit], nextCursor: null, incomplete: "true" }), "incomplete must be boolean");
 
+  // Conversation rewind pruning and authoritative post-rewind reconciliation.
+  const rwEntries = [
+    chatEntryForUi({ ...t1User, id: "rw-u1", seq: 10, turnId: "rw-t1", clientRequestId: "crq-rw-1", createdAt: "2026-12-02T00:00:01Z", updatedAt: "2026-12-02T00:00:01Z" }),
+    chatEntryForUi({ ...assistant, id: "rw-a1", seq: 11, turnId: "rw-t1", createdAt: "2026-12-02T00:00:02Z", updatedAt: "2026-12-02T00:00:02Z", truncated: false }),
+    chatEntryForUi({ ...t1User, id: "rw-u2", seq: 12, turnId: "rw-t2", clientRequestId: "crq-rw-2", createdAt: "2026-12-02T00:00:03Z", updatedAt: "2026-12-02T00:00:03Z" }),
+    chatEntryForUi({ ...assistant, id: "rw-a2", seq: 13, turnId: "rw-t2", createdAt: "2026-12-02T00:00:04Z", updatedAt: "2026-12-02T00:00:04Z", truncated: false }),
+    { ...humanMessage("Queued during rewind", "queued", "2026-12-02T00:00:04.500Z"), id: "rw-queued", clientRequestId: "crq-queued" },
+    { ...humanMessage("Sending next", "sending", "2026-12-02T00:00:05Z"), id: "rw-sending", clientRequestId: "crq-sending" },
+  ];
+  check(maxChatEntrySeq(rwEntries) === 13, "maxChatEntrySeq finds highest persisted seq");
+  const prunedRw = pruneRewoundChatEntries(rwEntries, "rw-t2");
+  check(
+    prunedRw.map((e) => e.id).join(",") === "rw-u1,rw-a1,rw-queued,rw-sending",
+    "pruneRewoundChatEntries drops rewound turn onward while preserving queued/sending prompts",
+  );
+  const prunedFallback = pruneRewoundChatEntries(
+    rwEntries.map((entry) => {
+      if (entry.kind !== "message") return entry;
+      const { turnId: _omitTurnId, ...withoutTurnId } = entry;
+      return withoutTurnId;
+    }),
+    "missing-turn",
+    "2026-12-02T00:00:03Z",
+  );
+  check(
+    prunedFallback.map((e) => e.id).join(",") === "rw-u1,rw-a1,rw-queued,rw-sending",
+    "pruneRewoundChatEntries falls back to startedAt when turnId is absent",
+  );
+  const unchangedRw = pruneRewoundChatEntries(rwEntries, "unknown-turn");
+  check(unchangedRw.length === rwEntries.length, "pruneRewoundChatEntries keeps all entries when target turn is absent");
+
+  const fetchedAfterRw = [rwEntries[0]!, rwEntries[1]!];
+  const staleChildOrRewound = chatEntryForUi({
+    ...assistant,
+    id: "rw-stale-seq13",
+    seq: 13,
+    turnId: "other-child-turn",
+    createdAt: "2026-12-02T00:00:04Z",
+    updatedAt: "2026-12-02T00:00:04Z",
+    truncated: false,
+  });
+  const brandNewPersisted = chatEntryForUi({
+    ...t1User,
+    id: "rw-u3",
+    seq: 14,
+    turnId: "rw-t3",
+    clientRequestId: "crq-rw-3",
+    createdAt: "2026-12-02T00:00:06Z",
+    updatedAt: "2026-12-02T00:00:06Z",
+  });
+  const brandNewOptimistic = {
+    ...humanMessage("Fresh optimistic", "sending", "2026-12-02T00:00:07Z"),
+    id: "rw-fresh-opt",
+    clientRequestId: "crq-fresh",
+  };
+  const oldLocalEcho = {
+    ...humanMessage("Old echo", "delivered", "2026-12-02T00:00:03Z"),
+    id: "rw-old-local",
+  };
+  const reconciledRw = reconcileRewoundThreadEntries(
+    fetchedAfterRw,
+    [...fetchedAfterRw, staleChildOrRewound, oldLocalEcho, brandNewPersisted, brandNewOptimistic],
+    "2026-12-02T00:00:05.500Z",
+    13,
+  );
+  check(
+    reconciledRw.map((e) => e.id).join(",") === "rw-u1,rw-a1,rw-u3,rw-fresh-opt",
+    "reconcileRewoundThreadEntries discards stale rewound entries and keeps post-rewind new messages",
+  );
+  const reconciledEmpty = reconcileRewoundThreadEntries([], [rwEntries[0]!, rwEntries[1]!], "2026-12-02T00:00:05.500Z", 11);
+  check(reconciledEmpty.length === 0, "reconcileRewoundThreadEntries clears thread completely when first turn is rewound");
+
+  // Reconnect reconciliation removes deleted turns, drops disappeared threads, and preserves unsynced local prompts.
+  const unsyncedUnknown = {
+    ...humanMessage("Disconnected mid-send", "unknown", "2026-12-02T00:00:02.500Z"),
+    id: "rw-unknown-local",
+    clientRequestId: "crq-unknown-local",
+  };
+  const reconnectAuth = reconcileAuthoritativeChatThreads(
+    { [threadKey]: [rwEntries[0]!, rwEntries[1]!] },
+    { [threadKey]: null },
+    {
+      [threadKey]: [rwEntries[0]!, rwEntries[1]!, rwEntries[2]!, rwEntries[3]!, unsyncedUnknown],
+      "seat-vanished": [rwEntries[0]!, rwEntries[1]!],
+      "seat-skipped": [rwEntries[0]!],
+    },
+    { [threadKey]: 5, "seat-vanished": 1, "seat-skipped": 9 },
+    new Map([
+      [threadKey, 13],
+      ["seat-vanished", 11],
+      ["seat-skipped", 10],
+    ]),
+    "2026-12-02T00:00:06Z",
+    new Set(["seat-skipped"]),
+  );
+  check(
+    (reconnectAuth.threads[threadKey] ?? []).map((e) => e.id).join(",") === "rw-u1,rw-a1,rw-unknown-local",
+    "reconnect reconciliation removes rewound messages while keeping unsynced local unknown prompts",
+  );
+  check(!("seat-vanished" in reconnectAuth.threads) && !("seat-vanished" in reconnectAuth.cursors), "reconnect reconciliation removes threads that disappeared entirely");
+  check((reconnectAuth.threads["seat-skipped"] ?? []).map((e) => e.id).join(",") === "rw-u1" && reconnectAuth.cursors["seat-skipped"] === 9, "reconnect reconciliation preserves threads skipped by newer targeted rewind");
+  check(
+    reconnectAuth.prunedThreads.includes(threadKey) && reconnectAuth.prunedThreads.includes("seat-vanished"),
+    "reconnect reconciliation reports threads whose messages were pruned or removed",
+  );
+
   return (
-    6 +
+    8 +
     checkPromptQueueWire(time, threadKey) +
     checkHistoryAndDemo() +
     checkApprovalAndNotices() +

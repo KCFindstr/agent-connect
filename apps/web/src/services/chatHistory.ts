@@ -1,6 +1,6 @@
 import type { ChatHistoryPage, ChatWireEntry } from "@acr/shared-types";
 
-import type { ChatEntry, ChatThreads } from "./types";
+import type { ChatEntry, ChatThreads, DaemonClient } from "./types";
 
 const MAX_LOCAL_REQUESTS = 4096;
 
@@ -253,4 +253,199 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
 export function chatEntryKey(entry: ChatEntry): string {
   return entry.kind === "message" && entry.author === "human" && entry.clientRequestId !== undefined
     ? "request:" + entry.clientRequestId : entry.id;
+}
+
+/** Highest positive daemon sequence number present in a thread, or `0` when none are persisted yet. */
+export function maxChatEntrySeq(entries: readonly ChatEntry[]): number {
+  let maxSeq = 0;
+  for (const entry of entries) {
+    const seq = positiveSeq(entry);
+    if (seq !== null && seq > maxSeq) maxSeq = seq;
+  }
+  return maxSeq;
+}
+
+function isPendingHumanEntry(entry: ChatEntry): boolean {
+  return (
+    entry.kind === "message" &&
+    entry.author === "human" &&
+    (entry.delivery === "sending" || entry.delivery === "queued")
+  );
+}
+
+function isUnsyncedLocalPromptEntry(entry: ChatEntry): boolean {
+  return (
+    entry.kind === "message" &&
+    entry.author === "human" &&
+    (entry.delivery === "sending" || entry.delivery === "unknown" || entry.delivery === "failed")
+  );
+}
+
+/**
+ * Optimistically remove entries from the rewound turn onward while preserving any local
+ * `"sending"` or newly `"queued"` human prompt submitted after the rewind began.
+ */
+export function pruneRewoundChatEntries(
+  entries: readonly ChatEntry[],
+  turnId: string,
+  fallbackStartedAt?: string,
+): ChatEntry[] {
+  let cutIndex = entries.findIndex((entry) => entry.turnId === turnId);
+  if (cutIndex < 0 && fallbackStartedAt) {
+    const cutoff = comparableChatTimestamp(fallbackStartedAt);
+    cutIndex = entries.findIndex(
+      (entry) => !isPendingHumanEntry(entry) && comparableChatTimestamp(entry.createdAt) >= cutoff,
+    );
+  }
+  if (cutIndex < 0) return [...entries];
+  const kept = entries.slice(0, cutIndex);
+  const pendingTail = entries.slice(cutIndex).filter(isPendingHumanEntry);
+  return [...kept, ...pendingTail];
+}
+
+/**
+ * Replace a thread's cached entries with an authoritative daemon page, while retaining
+ * any genuinely newer entries created after the refresh began (and optionally unsynced
+ * local failed/unknown/sending prompts during a reconnect reconciliation).
+ */
+export function reconcileRewoundThreadEntries(
+  fetched: readonly ChatEntry[],
+  current: readonly ChatEntry[],
+  rewindStartedAtIso: string,
+  maxPreRewindSeq: number,
+  options?: { preserveUnsyncedLocalPrompts?: boolean },
+): ChatEntry[] {
+  const byKey = new Map<string, ChatEntry>();
+  const fetchedIds = new Set<string>();
+  let seqFloor = maxPreRewindSeq;
+  for (const entry of fetched) {
+    const seq = positiveSeq(entry);
+    if (seq !== null && seq > seqFloor) seqFloor = seq;
+    fetchedIds.add(entry.id);
+    byKey.set(chatEntryKey(entry), entry);
+  }
+  const rewindCutoff = comparableChatTimestamp(rewindStartedAtIso);
+  const preserveUnsynced = options?.preserveUnsyncedLocalPrompts === true;
+  for (const entry of current) {
+    const key = chatEntryKey(entry);
+    const existing = byKey.get(key);
+    if (existing !== undefined) {
+      byKey.set(key, reconcileChatEntry(existing, entry));
+      continue;
+    }
+    if (fetchedIds.has(entry.id)) continue;
+    const seq = positiveSeq(entry);
+    if (seq !== null) {
+      if (seq > seqFloor) {
+        byKey.set(key, entry);
+      }
+    } else if (
+      comparableChatTimestamp(entry.createdAt) >= rewindCutoff ||
+      (preserveUnsynced && isUnsyncedLocalPromptEntry(entry))
+    ) {
+      byKey.set(key, entry);
+    }
+  }
+  return [...byKey.values()].sort(compareChatEntries);
+}
+
+function lastAgentMessageId(entries: readonly ChatEntry[]): string | null {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (entry.kind === "message" && entry.author === "agent" && !entry.id.startsWith("child-prompt-")) {
+      return entry.id;
+    }
+  }
+  return null;
+}
+
+/** A page is authoritative only back to its cursor. Join at an unchanged sequence
+ * or page backwards across a gap (e.g. a long disconnect or an offline undo). */
+export async function reconnectChatPage(
+  client: DaemonClient,
+  threadKey: string,
+  fetched: ChatEntry[],
+  cursor: number | null,
+  cached: readonly ChatEntry[],
+  cachedCursor: number | null,
+  isCurrent: () => boolean,
+): Promise<{ entries: ChatEntry[]; cursor: number | null }> {
+  const oldest = cached.reduce((min, entry) => Math.min(min, positiveSeq(entry) ?? Infinity), Infinity);
+  if (cursor === null || cursor <= oldest) return { entries: fetched, cursor };
+  const cachedSeqs = new Set(cached.map(positiveSeq));
+  const pages = [fetched];
+  let before = cursor;
+  while (!cachedSeqs.has(before)) {
+    if (!isCurrent()) break;
+    const older = await client.getChatHistoryPage({ threadKey, beforeSeq: before, limit: 100 });
+    pages.push(older.threads[threadKey] ?? []);
+    const next = older.cursors[threadKey] ?? null;
+    if (next === null || next <= oldest) return { entries: pages.reverse().flat(), cursor: next };
+    if (next >= before) throw new Error("Chat history cursor did not advance");
+    before = next;
+  }
+  const prefix = cached.filter((entry) => (positiveSeq(entry) ?? Infinity) < before);
+  return { entries: prefix.concat(...pages.reverse()), cursor: cachedCursor };
+}
+
+/**
+ * Reconcile all cached chat threads against an authoritative multi-thread daemon snapshot
+ * (used on hydration, reconnect, and lag resync). Removes deleted/rewound messages and
+ * drops threads that disappeared completely from the daemon, while preserving newer
+ * live entries, unsynced local prompts, and threads skipped due to a newer targeted rewind.
+ */
+export function reconcileAuthoritativeChatThreads(
+  fetchedThreads: ChatThreads,
+  fetchedCursors: Record<string, number | null>,
+  currentThreads: ChatThreads,
+  currentCursors: Record<string, number | null>,
+  preFetchSeqByThread: ReadonlyMap<string, number>,
+  fetchStartedAtIso: string,
+  skipThreads?: ReadonlySet<string>,
+): {
+  threads: ChatThreads;
+  cursors: Record<string, number | null>;
+  prunedThreads: string[];
+} {
+  const threads: ChatThreads = {};
+  const cursors: Record<string, number | null> = {};
+  const prunedThreads: string[] = [];
+  const allKeys = new Set([...Object.keys(fetchedThreads), ...Object.keys(currentThreads)]);
+  for (const threadKey of allKeys) {
+    if (skipThreads?.has(threadKey)) {
+      if (Object.hasOwn(currentThreads, threadKey)) {
+        threads[threadKey] = currentThreads[threadKey]!;
+      }
+      if (Object.hasOwn(currentCursors, threadKey)) {
+        cursors[threadKey] = currentCursors[threadKey]!;
+      }
+      continue;
+    }
+    const hasFetched = Object.hasOwn(fetchedThreads, threadKey);
+    const fetched = hasFetched ? (fetchedThreads[threadKey] ?? []) : [];
+    const current = currentThreads[threadKey] ?? [];
+    const preFetchSeq = preFetchSeqByThread.get(threadKey) ?? 0;
+    const reconciled = reconcileRewoundThreadEntries(
+      fetched,
+      current,
+      fetchStartedAtIso,
+      preFetchSeq,
+      { preserveUnsyncedLocalPrompts: true },
+    );
+    if (current.length > 0) {
+      if (reconciled.length === 0) {
+        prunedThreads.push(threadKey);
+      } else {
+        const beforeTail = lastAgentMessageId(current);
+        if (beforeTail !== null && !reconciled.some((entry) => entry.id === beforeTail)) {
+          prunedThreads.push(threadKey);
+        }
+      }
+    }
+    if (reconciled.length > 0 || hasFetched) {
+      threads[threadKey] = reconciled;
+      cursors[threadKey] = Object.hasOwn(fetchedCursors, threadKey) ? fetchedCursors[threadKey]! : null;
+    }
+  }
+  return { threads, cursors, prunedThreads };
 }

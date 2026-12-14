@@ -197,6 +197,12 @@ pub struct RewindTarget {
     pub started_at: DateTime<Utc>,
     pub prompt: String,
     pub checkpoint: Option<String>,
+    /// Upper operation-rowid boundary captured before starting native rewind,
+    /// excluding any operations admitted while the rewind is running.
+    pub cutoff_op_rowid: i64,
+    /// Upper chat-entry sequence boundary captured before starting native rewind,
+    /// excluding any chat entries written while the rewind is running.
+    pub cutoff_chat_seq: i64,
 }
 
 pub struct ClaudeRewindResume {
@@ -239,7 +245,9 @@ impl SqliteStore {
     ) -> CoreResult<Option<RewindTarget>> {
         let row = sqlx::query(
             "SELECT o.op_id, o.harness_turn_id, o.harness_session_id, o.started_at_ms, o.checkpoint_uuid,
-                 COALESCE(m.content_md, '') AS prompt, o.input_ref
+                 COALESCE(m.content_md, '') AS prompt, o.input_ref,
+                 COALESCE((SELECT MAX(rowid) FROM operations WHERE seat_id = o.seat_id), 0) AS cutoff_op_rowid,
+                 COALESCE((SELECT MAX(seq) FROM chat_entries WHERE seat_id = o.seat_id), 0) AS cutoff_chat_seq
              FROM operations o LEFT JOIN messages m ON m.id = o.op_id AND m.role = 'user'
              WHERE o.seat_id = ? AND o.harness_session_id = ? AND o.harness_turn_id = ?
                  AND o.target_thread_key = 'lead' AND o.started_at_ms IS NOT NULL AND o.rewound_conversation = 0
@@ -285,6 +293,7 @@ impl SqliteStore {
         resume: Option<&ClaudeRewindResume>,
     ) -> CoreResult<()> {
         let mut tx = self.pool().begin().await.map_err(storage)?;
+        let now = Utc::now().to_rfc3339();
         if let Some(resume) = resume {
             sqlx::query("INSERT INTO claude_rewind_resume (seat_id, source_session, resume_at, fork_id)
                 VALUES (?, ?, ?, ?) ON CONFLICT(seat_id) DO UPDATE SET
@@ -292,11 +301,112 @@ impl SqliteStore {
                 .bind(seat_id).bind(&resume.source_session).bind(&resume.resume_at).bind(&resume.fork_id)
                 .execute(&mut *tx).await.map_err(storage)?;
         }
-        sqlx::query("UPDATE operations SET rewound_at = ?, rewound_conversation = MAX(rewound_conversation, ?)
-            WHERE seat_id = ? AND harness_session_id = ? AND rewound_conversation = 0
-                AND (started_at_ms, rowid) >= (SELECT started_at_ms, rowid FROM operations WHERE op_id = ?)")
-            .bind(Utc::now().to_rfc3339()).bind(conversation).bind(seat_id).bind(&target.session_id).bind(&target.operation_id)
-            .execute(&mut *tx).await.map_err(storage)?;
+        sqlx::query(
+            "UPDATE operations
+             SET rewound_at = ?1,
+                 rewound_conversation = MAX(rewound_conversation, ?2)
+             WHERE seat_id = ?3
+               AND rewound_conversation = 0
+               AND rowid <= ?6
+               AND state NOT IN ('queued', 'dispatching', 'accepted', 'cancelling')
+               AND (
+                 (harness_session_id = ?4
+                   AND (started_at_ms, rowid) >= (SELECT started_at_ms, rowid FROM operations WHERE op_id = ?5))
+                 OR (?2 = 1
+                   AND harness_session_id IS NULL
+                   AND steered_into_operation_id IS NULL
+                   AND (COALESCE(started_at_ms, created_at_ms), rowid) >= (SELECT started_at_ms, rowid FROM operations WHERE op_id = ?5))
+               )",
+        )
+        .bind(&now)
+        .bind(conversation)
+        .bind(seat_id)
+        .bind(&target.session_id)
+        .bind(&target.operation_id)
+        .bind(target.cutoff_op_rowid)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+
+        if conversation {
+            // Follow `steered_into_operation_id` so prompts queued before a rewound turn started
+            // and later steered into that turn are rewound together with it.
+            sqlx::query(
+                "WITH RECURSIVE rewound_chain(op_id) AS (
+                     SELECT op_id FROM operations
+                     WHERE seat_id = ?2 AND rewound_conversation = 1
+                     UNION
+                     SELECT o.op_id FROM operations o
+                     JOIN rewound_chain rc ON o.steered_into_operation_id = rc.op_id
+                     WHERE o.seat_id = ?2
+                       AND o.rowid <= ?3
+                       AND o.state NOT IN ('queued', 'dispatching', 'accepted', 'cancelling')
+                 )
+                 UPDATE operations
+                 SET rewound_at = COALESCE(rewound_at, ?1),
+                     rewound_conversation = 1
+                 WHERE op_id IN (SELECT op_id FROM rewound_chain)
+                   AND rewound_conversation = 0",
+            )
+            .bind(&now)
+            .bind(seat_id)
+            .bind(target.cutoff_op_rowid)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+
+            // Mark synthetic conversation entries (autonomous wakes and background subagent
+            // output without matching `operations` rows) within this conversation's rewound
+            // sequence window, without touching entries written after the rewind began.
+            let start_chat_seq: Option<i64> = sqlx::query_scalar(
+                "SELECT MIN(c.seq)
+                 FROM chat_entries c
+                 JOIN operations o ON o.op_id = c.operation_id
+                 WHERE c.seat_id = ?1
+                   AND o.seat_id = ?1
+                   AND o.harness_session_id = ?2
+                   AND o.rewound_conversation = 1
+                   AND o.rowid <= ?3
+                   AND (o.started_at_ms, o.rowid) >= (SELECT started_at_ms, rowid FROM operations WHERE op_id = ?4)",
+            )
+            .bind(seat_id)
+            .bind(&target.session_id)
+            .bind(target.cutoff_op_rowid)
+            .bind(&target.operation_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?;
+
+            if let Some(start_seq) = start_chat_seq {
+                if start_seq <= target.cutoff_chat_seq {
+                    sqlx::query(
+                        "UPDATE chat_entries
+                         SET metadata_json = json_set(metadata_json, '$.rewoundConversation', 1)
+                         WHERE seat_id = ?1
+                           AND seq >= ?2
+                           AND seq <= ?3
+                           AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.op_id = chat_entries.operation_id)
+                           AND (
+                             json_extract(metadata_json, '$.harnessSessionId') = ?4
+                             OR (
+                               json_extract(metadata_json, '$.harnessSessionId') IS NULL
+                               AND (
+                                 operation_id LIKE 'wake-%'
+                                 OR operation_id LIKE 'pinned-child-%'
+                               )
+                             )
+                           )",
+                    )
+                    .bind(seat_id)
+                    .bind(start_seq)
+                    .bind(target.cutoff_chat_seq)
+                    .bind(&target.session_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                }
+            }
+        }
         tx.commit().await.map_err(storage)
     }
 
@@ -341,6 +451,8 @@ fn rewind_target(row: &sqlx::sqlite::SqliteRow) -> CoreResult<RewindTarget> {
         started_at: timestamp(row.get("started_at_ms"))?,
         prompt: row.get("prompt"),
         checkpoint: row.get("checkpoint_uuid"),
+        cutoff_op_rowid: row.try_get("cutoff_op_rowid").unwrap_or(0),
+        cutoff_chat_seq: row.try_get("cutoff_chat_seq").unwrap_or(0),
     })
 }
 
