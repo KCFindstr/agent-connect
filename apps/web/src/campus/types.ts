@@ -817,6 +817,12 @@ export interface ApprovalSealOverlayItem extends SeatOverlayItemBase {
   displayName: string;
 }
 
+export interface UnreadBadgeOverlayItem extends SeatOverlayItemBase {
+  kind: "unread_badge";
+  count: number;
+  displayName: string;
+}
+
 export interface EdgeArrowOverlayItem extends SeatOverlayItemBase {
   kind: "edge_arrow";
   displayName: string;
@@ -887,6 +893,7 @@ export type ProjectedOverlayItem =
   | NameplateOverlayItem
   | BubbleOverlayItem
   | ApprovalSealOverlayItem
+  | UnreadBadgeOverlayItem
   | EdgeArrowOverlayItem
   | SubagentBadgeOverlayItem
   | ProjectTagOverlayItem

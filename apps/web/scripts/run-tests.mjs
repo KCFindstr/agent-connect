@@ -246,6 +246,14 @@ try {
   const workbenchShellRes = workbenchShellMod.runWorkbenchShellTests();
   console.log(`PASS workbenchShell.test.tsx (${workbenchShellRes.passed} groups)`);
 
+  const workbenchScrollMod = await server.ssrLoadModule("/src/features/workbench/workbenchScroll.test.ts");
+  const workbenchScrollRes = workbenchScrollMod.runWorkbenchScrollTests();
+  console.log(`PASS workbenchScroll.test.ts (${workbenchScrollRes.passed} groups)`);
+
+  const chatUnreadMod = await server.ssrLoadModule("/src/stores/chatUnreadStore.test.ts");
+  const chatUnreadRes = chatUnreadMod.runChatUnreadStoreTests();
+  console.log(`PASS chatUnreadStore.test.ts (${chatUnreadRes.passed} groups)`);
+
   const markdownParserMod = await server.ssrLoadModule("/src/features/shared/markdownParser.test.ts");
   const markdownParserRes = markdownParserMod.runMarkdownParserTests();
   console.log(`PASS markdownParser.test.ts (${markdownParserRes.passed} groups)`);

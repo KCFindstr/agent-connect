@@ -185,8 +185,9 @@
     right: -4%;
     display: grid;
     place-items: center;
-    width: max(18px, calc(var(--pf-size) * 0.3));
+    min-width: max(18px, calc(var(--pf-size) * 0.3));
     height: max(18px, calc(var(--pf-size) * 0.3));
+    padding-inline: 3px;
     border-radius: 999px;
     border: 2px solid var(--color-parchment-elevated);
     font-family: var(--font-display);
@@ -200,6 +201,13 @@
     background: linear-gradient(180deg, var(--color-amber-hi), var(--color-amber) 55%, var(--color-rose));
     color: #ffffff;
     text-shadow: 0 1px 0 #962f56;
+  }
+  .pcr-portrait-bubble--unread {
+    background: linear-gradient(180deg, var(--color-sky-hi), var(--color-sky) 55%, var(--color-sky-deep));
+    color: #ffffff;
+    text-shadow: 0 1px 0 color-mix(in srgb, var(--color-sky-deep) 80%, #000000);
+    font-size: max(10px, calc(var(--pf-size) * 0.16));
+    animation-duration: 2.2s;
   }
   .pcr-portrait-bubble--sleep {
     background: var(--color-parchment-elevated);

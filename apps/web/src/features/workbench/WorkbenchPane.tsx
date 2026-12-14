@@ -75,7 +75,7 @@ function SeatScopedPane({ groupId, tab }: { groupId: string; tab: WorkbenchTab }
   switch (tab.kind) {
     case "seat_chat":
       return (
-        <WorkbenchPaneLayout header={header} footer={<QuestComposer seat={seat} child={child} />}>
+        <WorkbenchPaneLayout header={header} footer={<QuestComposer seat={seat} child={child} />} defaultScroll="bottom">
           <QuestChatTab seat={seat} child={child} />
         </WorkbenchPaneLayout>
       );

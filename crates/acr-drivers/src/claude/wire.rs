@@ -1036,6 +1036,8 @@ pub struct ClaudeNormalizerState {
     pub resumable_subagents: HashSet<String>,
     /// Idle resumable subagents, oldest first, bounded by `MAX_IDLE_CLAUDE_SUBAGENTS`.
     pub idle_subagents: std::collections::VecDeque<String>,
+    /// Child `SubagentHandback` tool ids rendered as the child's reply, so their results are skipped.
+    pub handback_tool_ids: HashSet<String>,
     pub background_tasks: HashSet<String>,
     pub pending_bg_tools: HashMap<String, (String, Value)>,
     pub orphan_child_frames: HashMap<String, Vec<ClaudeInboundFrame>>,
@@ -2018,8 +2020,10 @@ pub fn normalize_claude_frame(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
+                            // Control lane, so the reply lands before the idle/completed
+                            // transition that settles the child's chat.
                             out.push((
-                                false,
+                                true,
                                 FencedDriverEvent {
                                     fence: fence.clone(),
                                     thread_scope: ThreadScope::Child {
@@ -2595,6 +2599,30 @@ pub fn normalize_claude_frame(
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool")
                                 .to_string();
+                            if child_id.is_some() && tool_name == "SubagentHandback" {
+                                // Claude Code 2.1+ subagents deliver their final report through
+                                // this tool; show it as the child's reply, not as a tool card.
+                                if let Some(report) =
+                                    block.pointer("/input/message").and_then(Value::as_str)
+                                {
+                                    text_truncated |= append_bounded_text(
+                                        &mut text_buf,
+                                        &redact_sensitive_text(report),
+                                        MAX_ASSISTANT_TEXT_BYTES,
+                                    );
+                                    flush_text(
+                                        &mut text_buf,
+                                        &mut text_truncated,
+                                        &mut text_segments_emitted,
+                                        state,
+                                        &mut out,
+                                    );
+                                }
+                                if state.handback_tool_ids.len() < 64 {
+                                    state.handback_tool_ids.insert(tool_call_id);
+                                }
+                                continue;
+                            }
                             if child_id.is_none()
                                 && matches!(
                                     tool_name.as_str(),
@@ -3066,6 +3094,9 @@ pub fn normalize_claude_frame(
                     let Some(id) = block["tool_use_id"].as_str() else {
                         continue;
                     };
+                    if state.handback_tool_ids.remove(id) {
+                        continue;
+                    }
                     let succeeded = block["is_error"].as_bool() != Some(true);
                     if child_id.is_none() && state.pending_task_creates.remove(id) {
                         let text = block["content"].as_str().or_else(|| {

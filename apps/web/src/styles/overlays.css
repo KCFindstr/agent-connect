@@ -543,6 +543,13 @@
     pointer-events: auto;
     animation: pcr-toast-in 420ms var(--ease-pcr-out) both;
   }
+  .pcr-toast--interactive {
+    transition: border-color 140ms ease, transform 140ms var(--ease-pcr-out);
+  }
+  .pcr-toast--interactive:hover {
+    border-color: var(--tone);
+    transform: translateY(-1px);
+  }
   .pcr-toast::before {
     content: "";
     position: absolute;

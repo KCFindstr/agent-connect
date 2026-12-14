@@ -9,6 +9,7 @@ import { toDaemonClientError } from "../../services";
 import { useGuildStore, useRuntime, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildButton, GuildModal, GuildToggle, GuildTooltip, pushToast } from "../../ui";
+import { MESSAGE_ACTION_BTN_CLASS, MESSAGE_ACTION_BTN_DISABLED_CLASS } from "../shared/ChatEntryCard";
 import { draftKey, restoreDraftText } from "./composer/drafts";
 import type { ChangedSince } from "./undoModel";
 import { CHANGES_LIMIT, changedSince, conversationOnly } from "./undoModel";
@@ -185,9 +186,15 @@ export function UndoTurnButton({ seat, point, support }: { seat: SeatInstance; p
     const tip = t("undo.unavailable", { cli: t(`settings.harness.name.${seat.harness}`) });
     return (
       <GuildTooltip content={tip}>
-        <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("undo.action")} aria-disabled="true" aria-description={tip} className="cursor-default opacity-40">
-          <Undo2 />
-        </GuildButton>
+        <button
+          type="button"
+          aria-label={t("undo.action")}
+          aria-disabled="true"
+          aria-description={tip}
+          className={MESSAGE_ACTION_BTN_DISABLED_CLASS}
+        >
+          <Undo2 size={11} aria-hidden="true" />
+        </button>
       </GuildTooltip>
     );
   }
@@ -195,9 +202,15 @@ export function UndoTurnButton({ seat, point, support }: { seat: SeatInstance; p
   const label = t(conversationOnly(support, point) ? "undo.action.conversation" : "undo.action");
   return (
     <>
-      <GuildButton size="xs" variant="ghost" iconOnly aria-label={label} title={label} onClick={() => setOpen(true)} className="opacity-60 hover:opacity-100 focus-visible:opacity-100">
-        <Undo2 />
-      </GuildButton>
+      <button
+        type="button"
+        aria-label={label}
+        title={label}
+        onClick={() => setOpen(true)}
+        className={MESSAGE_ACTION_BTN_CLASS}
+      >
+        <Undo2 size={11} aria-hidden="true" />
+      </button>
       {open ? <UndoDialog seat={seat} point={point} support={support} onClose={() => setOpen(false)} /> : null}
     </>
   );

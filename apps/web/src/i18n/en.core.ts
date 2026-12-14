@@ -293,6 +293,9 @@ export const enCore = {
 
   // ── notices ───────────────────────────────────────────────
   "notices.mention": "{author} mentioned {target}",
+  "notices.new_message": "{agent} sent a message",
+  "notices.new_message.open": "Open chat",
+  "notices.new_message.unread": "{count} unread",
   "notices.approval": "{agent} needs your approval",
   "notices.question": "{agent} has a question",
   "notices.turn_finished": "{agent} is finished",

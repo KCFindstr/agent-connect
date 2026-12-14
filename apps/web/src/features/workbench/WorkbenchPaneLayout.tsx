@@ -9,17 +9,31 @@ export interface WorkbenchPaneLayoutProps {
   children?: ReactNode;
   /** `false` when the content owns its own scroll regions (e.g. a multi-pane whiteboard). */
   scroll?: boolean;
+  /** Default vertical edge when opening a fresh tab with no saved scroll position. */
+  defaultScroll?: "top" | "bottom";
   /** `false` for edge-to-edge bodies (file and artifact viewers). */
   padded?: boolean;
   bodyClassName?: string;
 }
 
-export function WorkbenchPaneLayout({ header, footer, children, scroll = true, padded = true, bodyClassName }: WorkbenchPaneLayoutProps): ReactElement {
+export function WorkbenchPaneLayout({
+  header,
+  footer,
+  children,
+  scroll = true,
+  defaultScroll = "top",
+  padded = true,
+  bodyClassName,
+}: WorkbenchPaneLayoutProps): ReactElement {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {header ? <div className="flex min-w-0 flex-none items-center gap-2 border-b border-gold/30 bg-vellum/40 px-3 py-1.5">{header}</div> : null}
       {scroll ? (
-        <div data-scroll-id="pane-body" className={cx("pcr-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", padded && "px-3 py-2.5")}>
+        <div
+          data-scroll-id="pane-body"
+          data-scroll-default={defaultScroll === "bottom" ? "bottom" : undefined}
+          className={cx("pcr-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", padded && "px-3 py-2.5")}
+        >
           <div className={cx("min-w-0", bodyClassName)}>{children}</div>
         </div>
       ) : (

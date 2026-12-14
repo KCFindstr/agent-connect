@@ -10,7 +10,7 @@ import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { findRuntime, liveSeats, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
+import { findRuntime, liveSeats, useChatUnreadStore, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { canInterrupt } from "../inspector/useSeatControls";
@@ -23,6 +23,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
   const interruptSeat = useGuildStore((state) => state.interruptSeat);
   const capabilities = useGuildStore((state) => state.capabilities);
   const approvals = useSeatApprovals(seat.seatId, null);
+  const seatUnread = useChatUnreadStore((state) => state.unreadBySeat[seat.seatId] ?? 0);
   const known = capabilities.runtimeDetail === "full";
   const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
   const state = runtime?.derivedAnimation ?? "idle_sleeping";
@@ -35,7 +36,15 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
   return (
     <li className="pcr-pocket-seat-card flex flex-col gap-2 p-3">
       <div className="flex items-center gap-3">
-        <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} animationState={runtime?.derivedAnimation ?? null} size="sm" />
+        <CharacterPortraitFrame
+          family={seat.canonicalModelFamily}
+          name={seat.displayName}
+          seatRole={seat.seatRole}
+          roleMonogram={seat.roleMonogram}
+          animationState={runtime?.derivedAnimation ?? null}
+          unreadCount={seatUnread}
+          size="sm"
+        />
         <div className="min-w-0 flex-1">
           <p className="pcr-display truncate text-[15px] text-ink">
             <IsolatedLabel text={seat.displayName} />
@@ -58,8 +67,15 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
           {t("pocket.approve")}
           {approvals.length > 0 ? <CountBubble count={approvals.length} className="absolute -top-1.5 -right-1" /> : null}
         </GuildButton>
-        <GuildButton size="md" variant="sky" leadingIcon={<MessagesSquare />} onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })} className="pcr-btn--soft-disabled">
+        <GuildButton
+          size="md"
+          variant="sky"
+          leadingIcon={<MessagesSquare />}
+          onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })}
+          className="pcr-btn--soft-disabled relative overflow-visible"
+        >
           {t("pocket.chat")}
+          {seatUnread > 0 ? <CountBubble count={seatUnread} className="absolute -top-1.5 -right-1" /> : null}
         </GuildButton>
         <GuildButton
           size="md"

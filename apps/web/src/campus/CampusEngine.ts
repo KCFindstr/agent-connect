@@ -308,6 +308,7 @@ export class CampusEngine {
   private idleWanderingEnabled: boolean;
   private showSpeechBubbles: boolean;
   private showNameplates: "always" | "hover";
+  private unreadBySeat: Readonly<Record<SeatId, number>> = {};
   private documentHidden = typeof document !== "undefined" ? document.hidden : false;
   private occluded = false;
   private windowFocused = typeof document !== "undefined" && typeof document.hasFocus === "function" ? document.hasFocus() : true;
@@ -745,6 +746,13 @@ export class CampusEngine {
     this.idleWanderingEnabled = idleWanderingEnabled;
     this.showSpeechBubbles = showSpeechBubbles;
     this.showNameplates = showNameplates;
+    this.refreshOverlayItems();
+    this.markRenderDirty();
+  }
+
+  setUnreadBySeat(unreadBySeat: Readonly<Record<SeatId, number>>): void {
+    if (this.unreadBySeat === unreadBySeat) return;
+    this.unreadBySeat = unreadBySeat;
     this.refreshOverlayItems();
     this.markRenderDirty();
   }
@@ -1548,7 +1556,14 @@ export class CampusEngine {
 
   private refreshOverlayItems(): void {
     const selection = this.scene.selection;
-    const items = buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId);
+    const items = buildOverlayItems(
+      this.index,
+      this.scene,
+      this.layers?.fx.mentionTarget ?? null,
+      this.hoveredPodId,
+      this.hoveredSeatId,
+      this.unreadBySeat,
+    );
     const bellTag = this.bellTagItem();
     if (bellTag) items.push(bellTag);
     const actionsFor =
@@ -2365,7 +2380,8 @@ export class CampusEngine {
           this.writeAnchor(item.key, clampedX, y, true, 0, Math.round(bubbleMaxW), tailOffsetX);
           break;
         }
-        case "approval_seal": {
+        case "approval_seal":
+        case "unread_badge": {
           // Multi-sample lead visibility (head + upper torso) and full 36 px button fitting strictly
           // inside the usable viewport (respecting right-hand drawer inset).
           const headTop = anchor?.headTop ?? null;

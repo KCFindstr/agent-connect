@@ -19,6 +19,7 @@ import { OverlayNameplate } from "./overlay/OverlayNameplate";
 import { OverlayProjectTag } from "./overlay/OverlayProjectTag";
 import { OverlaySpeechBubble } from "./overlay/OverlaySpeechBubble";
 import { OverlaySubagentBadge } from "./overlay/OverlaySubagentBadge";
+import { OverlayUnreadBadge } from "./overlay/OverlayUnreadBadge";
 import type { NameplateOverlayItem, OverlayItemKind, ProjectedOverlayItem } from "./types";
 
 export interface DomOverlayActions {
@@ -66,6 +67,7 @@ const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
   nameplate: "z-10",
   subagent_badge: "z-20",
   bubble: "z-30",
+  unread_badge: "z-[39]",
   approval_seal: "z-40",
   edge_arrow: "z-50",
   build_actions: "z-50",
@@ -88,6 +90,8 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       return <OverlaySpeechBubble item={item} onSelectSeat={actions.onSelectSeat} />;
     case "approval_seal":
       return <OverlayApprovalSeal item={item} onOpenApprovals={actions.onOpenApprovals} />;
+    case "unread_badge":
+      return <OverlayUnreadBadge item={item} onSelectSeat={actions.onSelectSeat} />;
     case "edge_arrow":
       return <OverlayEdgeArrow item={item} onFocusSeat={actions.onFocusSeat} />;
     case "subagent_badge":

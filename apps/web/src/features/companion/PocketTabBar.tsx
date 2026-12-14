@@ -5,7 +5,7 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import type { MobileTab } from "../../stores";
-import { usePendingApprovals, useUiStore } from "../../stores";
+import { useChatUnreadStore, usePendingApprovals, useUiStore } from "../../stores";
 import { CountBubble, cx } from "../../ui";
 
 const TABS: ReadonlyArray<{ id: MobileTab; icon: LucideIcon }> = [
@@ -21,6 +21,7 @@ export function PocketTabBar({ panelId }: { panelId: string }): ReactElement {
   const active = useUiStore((state) => state.mobileTab);
   const setMobileTab = useUiStore((state) => state.setMobileTab);
   const pending = usePendingApprovals().length;
+  const unreadChat = useChatUnreadStore((state) => state.totalUnread);
 
   return (
     <nav
@@ -30,13 +31,14 @@ export function PocketTabBar({ panelId }: { panelId: string }): ReactElement {
       <ul className="relative z-[1] grid grid-cols-5 items-stretch">
         {TABS.map(({ id, icon: Icon }) => {
           const selected = id === active;
+          const badgeCount = id === "approvals" ? pending : id === "chat" ? unreadChat : 0;
           return (
             <li key={id} className="min-w-0 border-s border-ink/25 first:border-s-0">
               <button
                 type="button"
                 aria-current={selected ? "page" : undefined}
                 aria-controls={panelId}
-                aria-label={id === "approvals" && pending > 0 ? `${t(`mobile.tab.${id}`)} (${pending})` : undefined}
+                aria-label={badgeCount > 0 ? `${t(`mobile.tab.${id}`)} (${badgeCount})` : undefined}
                 onClick={() => setMobileTab(id)}
                 className={cx(
                   "relative flex h-full min-h-[64px] w-full min-w-0 flex-col items-center justify-center gap-1 rounded-none px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] text-[10.5px] font-extrabold leading-tight transition-colors focus-visible:outline-offset-[-3px] sm:text-[11px]",
@@ -48,12 +50,12 @@ export function PocketTabBar({ panelId }: { panelId: string }): ReactElement {
                 <span className="inline-flex items-center justify-center">
                   <span className="relative inline-flex h-5 w-5 items-center justify-center">
                     <Icon size={20} strokeWidth={selected ? 2.6 : 2.1} aria-hidden="true" />
-                    {id === "approvals" && pending > 0 ? (
+                    {badgeCount > 0 ? (
                       <span
                         aria-hidden="true"
                         className="pointer-events-none absolute -top-1.5 left-[calc(100%-4px)]"
                       >
-                        <CountBubble count={pending} />
+                        <CountBubble count={badgeCount} />
                       </span>
                     ) : null}
                   </span>

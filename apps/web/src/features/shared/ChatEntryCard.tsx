@@ -46,8 +46,11 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-const MESSAGE_ACTION_BTN_CLASS =
+export const MESSAGE_ACTION_BTN_CLASS =
   "inline-flex cursor-pointer items-center gap-1 rounded-md border border-gold/40 bg-parchment-elevated/90 px-1.5 py-0.5 text-[10px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink";
+
+export const MESSAGE_ACTION_BTN_DISABLED_CLASS =
+  "inline-flex cursor-default items-center gap-1 rounded-md border border-gold/30 bg-parchment-elevated/60 px-1.5 py-0.5 text-[10px] font-bold text-ink-soft opacity-45";
 
 function MessageView({
   entry,
@@ -141,7 +144,7 @@ function MessageView({
       entry.turnStatus === "failed" ||
       entry.turnStatus === "interrupted");
   const canEditResend = human && Boolean(onEditResendMessage) && entry.text.trim().length > 0 && entry.delivery !== "sending";
-  const hasToolbar = canCopy || canRetry || canEditResend;
+  const hasToolbar = canCopy || canRetry || canEditResend || Boolean(actions);
 
   const hoverToolbar = hasToolbar ? (
     <span
@@ -189,16 +192,16 @@ function MessageView({
           <Pencil size={11} aria-hidden="true" />
         </button>
       ) : null}
+      {actions}
     </span>
   ) : null;
 
-  const showHeader = !hideHeader || Boolean(actions);
+  const showHeader = !hideHeader;
   return (
     <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", rightAligned ? "self-end items-end" : "self-start")}>
       {showHeader ? (
         <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", rightAligned && "justify-end")}>
           {rightAligned ? hoverToolbar : null}
-          {actions}
           <span>
             {human ? (preferredUserName || t("chat.guildMaster")) : entry.authorLabel} · {relative(entry.createdAt)}
           </span>

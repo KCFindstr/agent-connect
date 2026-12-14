@@ -197,9 +197,13 @@ export function ChatTimeline({
 
   const scrollToBottom = useCallback(
     (scroller: HTMLElement, instant: boolean): void => {
-      if (instant) clearJumpGuard();
-      else startJumpGuard();
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: instant ? "auto" : "smooth" });
+      if (instant) {
+        clearJumpGuard();
+        scroller.scrollTop = scroller.scrollHeight;
+      } else {
+        startJumpGuard();
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+      }
       lastMaxScrollTopRef.current = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       if (instant) {
         const currentTop = scroller.scrollTop;
@@ -212,6 +216,16 @@ export function ChatTimeline({
     },
     [clearJumpGuard, startJumpGuard],
   );
+
+  // Signal to workbenchScroll when a focused inline approval holds scroll so auto-bottom yields to it.
+  useLayoutEffect(() => {
+    const scroller = findScrollContainer(logNode);
+    if (!scroller || !holdScroll) return undefined;
+    scroller.dataset.scrollHold = "true";
+    return () => {
+      delete scroller.dataset.scrollHold;
+    };
+  }, [logNode, holdScroll]);
 
   useEffect(() => {
     return () => {
@@ -230,6 +244,20 @@ export function ChatTimeline({
       const nextMaxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
 
       if (!fromScrollEvent) {
+        if (
+          !initialPinDoneRef.current &&
+          !holdScrollRef.current &&
+          hasContentRef.current &&
+          scroller.clientHeight > 0 &&
+          scroller.dataset.scrollRestored !== "offset"
+        ) {
+          scrollToBottom(scroller, true);
+          initialPinDoneRef.current = true;
+          nearBottomStateRef.current.current = true;
+          setIsAwayFromBottom(false);
+          setUnreadWhileAway(0);
+          return;
+        }
         const follow = shouldAutoFollowOnResize({
           prevMaxScrollTop: lastMaxScrollTopRef.current,
           scrollHeight: scroller.scrollHeight,
@@ -391,12 +419,13 @@ export function ChatTimeline({
     }
   }, [entries, visibleTailId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!scrollAnchorId || holdScroll) return;
     const isInitial = lastScrolledIdRef.current === null;
     if (!isInitial && lastScrolledIdRef.current === scrollAnchorId) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
+    if (isInitial && scroller.clientHeight <= 0) return;
     if (isInitial && scroller.dataset.scrollRestored === "offset") {
       lastScrolledIdRef.current = scrollAnchorId;
       initialPinDoneRef.current = true;

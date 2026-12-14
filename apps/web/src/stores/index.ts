@@ -97,5 +97,22 @@ export type {
   UpdateStore,
 } from "./updateStore";
 
+export {
+  INITIAL_CHAT_UNREAD_STATE,
+  isNotifiableAgentMessage,
+  parseChatThreadKey,
+  summarizeIncomingMessageText,
+  useChatUnreadStore,
+  visibleDesktopChatThreadKeys,
+} from "./chatUnreadStore";
+export type {
+  ChatUnreadActions,
+  ChatUnreadState,
+  ChatUnreadStore,
+  DesktopChatVisibilitySlice,
+  IncomingChatNotice,
+  ParsedChatThreadKey,
+} from "./chatUnreadStore";
+
 export * from "./selectors";
 export * from "./hooks";

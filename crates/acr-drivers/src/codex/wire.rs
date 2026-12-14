@@ -2335,7 +2335,37 @@ fn normalize_codex_subagent_activity(
     };
 
     match kind {
-        "started" => {
+        // `interacted` (a follow-up message) wakes a known child, or re-registers one that an
+        // earlier `interrupted`/close retired, since the native agent stays addressable.
+        "interacted"
+            if state.spawned_subagent_threads.contains(agent_thread_id)
+                && !state.completed_subagent_threads.contains(agent_thread_id) =>
+        {
+            state.mark_collab_child_running(agent_thread_id);
+            out.push((
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Child {
+                        child_id: agent_thread_id.to_string(),
+                        native_thread_id: Some(agent_thread_id.to_string()),
+                    },
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::Subagent {
+                        event: SubagentEvent::Updated {
+                            child_id: agent_thread_id.to_string(),
+                            status_label: "Running".to_string(),
+                            active_tool: None,
+                            lifecycle_state: Some(
+                                acr_core::domain::SubagentLifecycleState::Running,
+                            ),
+                        },
+                    },
+                },
+            ));
+        }
+        "started" | "interacted" => {
             let Some(parent_tid) = parent_thread_id.or(state.root_thread_id.as_deref()) else {
                 return;
             };
@@ -2437,7 +2467,52 @@ fn normalize_codex_subagent_activity(
                 },
             ));
         }
-        "completed" | "failed" | "cancelled" | "canceled" | "interrupted" | "errored" => {
+        // Live Codex 26.12 (multi-agent v2) sends `completed` after every child turn while the
+        // agent stays listed and messageable, so it parks the child as idle; `close_agent`
+        // reports `interrupted`, which retires it below.
+        "completed" => {
+            if state.completed_subagent_threads.contains(agent_thread_id)
+                || !state.spawned_subagent_threads.contains(agent_thread_id)
+                || state
+                    .idle_collab_threads
+                    .iter()
+                    .any(|id| id == agent_thread_id)
+            {
+                return;
+            }
+            let evicted = state.mark_collab_child_idle(agent_thread_id);
+            out.push((
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Child {
+                        child_id: agent_thread_id.to_string(),
+                        native_thread_id: Some(agent_thread_id.to_string()),
+                    },
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::Subagent {
+                        event: SubagentEvent::Updated {
+                            child_id: agent_thread_id.to_string(),
+                            status_label: "Idle".to_string(),
+                            active_tool: None,
+                            lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                        },
+                    },
+                },
+            ));
+            for evicted_id in evicted {
+                emit_pruned_subagent_completions(
+                    fence,
+                    state,
+                    &evicted_id,
+                    Some("Retired oldest idle subagent".to_owned()),
+                    emitted_at,
+                    out,
+                );
+            }
+        }
+        "failed" | "cancelled" | "canceled" | "interrupted" | "errored" => {
             if state.completed_subagent_threads.contains(agent_thread_id) {
                 return;
             }
@@ -2453,7 +2528,7 @@ fn normalize_codex_subagent_activity(
                 .and_then(Value::as_str)
                 .map(redact_sensitive_text)
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| (kind != "completed").then(|| kind.to_string()));
+                .or_else(|| Some(kind.to_string()));
             emit_pruned_subagent_completions(
                 fence,
                 state,

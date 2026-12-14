@@ -125,28 +125,72 @@ export function clearWorkbenchScrollSnapshots(): void {
   lastAppliedFocusNonce.clear();
 }
 
-function captureElementScroll(tabKey: string, scrollerId: string, el: HTMLElement): void {
+export function isDefaultBottomElement(el: HTMLElement): boolean {
+  return el.dataset.scrollDefault === "bottom";
+}
+
+/** Resolve the vertical scroll offset to restore, keeping `atBottom` pinned to the latest bottom edge. */
+export function resolveRestoreTargetTop(saved: Pick<SavedScrollPosition, "scrollTop" | "atBottom">, maxTop: number): number {
+  const clampedMax = Math.max(0, maxTop);
+  return saved.atBottom ? clampedMax : Math.min(Math.max(0, saved.scrollTop), clampedMax);
+}
+
+/** Decide what scroll position to record on capture, preventing default-bottom panes from saving an accidental top=0 offset before interaction. */
+export function computeCapturedScrollPosition(input: {
+  scrollTop: number;
+  scrollLeft: number;
+  maxTop: number;
+  defaultBottom: boolean;
+  userInteracted: boolean;
+  restoredMode: string | undefined;
+}): Omit<SavedScrollPosition, "updatedAt"> {
+  const clampedMaxTop = Math.max(0, input.maxTop);
+  if (input.defaultBottom && !input.userInteracted && input.restoredMode !== "offset") {
+    return {
+      scrollTop: clampedMaxTop,
+      scrollLeft: Math.max(0, input.scrollLeft),
+      atBottom: true,
+    };
+  }
+  const atBottom = clampedMaxTop <= 0 || clampedMaxTop - input.scrollTop <= BOTTOM_SNAP_PX;
+  return {
+    scrollTop: Math.max(0, input.scrollTop),
+    scrollLeft: Math.max(0, input.scrollLeft),
+    atBottom,
+  };
+}
+
+function captureElementScroll(tabKey: string, scrollerId: string, el: HTMLElement, userInteracted: boolean): void {
   const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
   const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-  // Ignore detached or collapsed 0x0 containers (e.g. hidden column) so we never clobber a valid saved offset.
+  // Ignore detached or collapsed 0x0 containers (e.g. hidden column or inactive whiteboard sub-tab) so we never clobber a valid saved offset.
   if (el.clientHeight <= 0 && el.clientWidth <= 0) return;
+  const defaultBottom = isDefaultBottomElement(el);
   if (maxTop <= 0 && maxLeft <= 0) {
     // Only record zero if the tab didn't already have an unhydrated non-zero saved offset.
     const existing = tabScrollMap.get(tabKey)?.get(scrollerId);
     if (existing && (existing.scrollTop > 0 || existing.scrollLeft > 0)) return;
   }
-  const atBottom = maxTop <= 0 || maxTop - el.scrollTop <= BOTTOM_SNAP_PX;
-  saveTabScrollPosition(tabKey, scrollerId, {
-    scrollTop: el.scrollTop,
-    scrollLeft: el.scrollLeft,
-    atBottom,
-  });
+  saveTabScrollPosition(
+    tabKey,
+    scrollerId,
+    computeCapturedScrollPosition({
+      scrollTop: el.scrollTop,
+      scrollLeft: el.scrollLeft,
+      maxTop,
+      defaultBottom,
+      userInteracted,
+      restoredMode: el.dataset.scrollRestored,
+    }),
+  );
 }
 
 function applySavedToElement(el: HTMLElement, saved: SavedScrollPosition): boolean {
+  if (el.clientHeight <= 0 && el.clientWidth <= 0) return false;
+  if (saved.atBottom && el.dataset.scrollHold === "true") return true;
   const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
   const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-  const targetTop = Math.min(saved.scrollTop, maxTop);
+  const targetTop = resolveRestoreTargetTop(saved, maxTop);
   const targetLeft = Math.min(saved.scrollLeft, maxLeft);
 
   if (Math.abs(el.scrollTop - targetTop) > 0.5) el.scrollTop = targetTop;
@@ -154,15 +198,39 @@ function applySavedToElement(el: HTMLElement, saved: SavedScrollPosition): boole
 
   el.dataset.scrollRestored = saved.atBottom ? "bottom" : "offset";
 
+  if (saved.atBottom) {
+    // Keep following async hydration growth during the restore window unless the user interacts.
+    return false;
+  }
   const topSatisfied = saved.scrollTop <= SCROLL_EPSILON_PX || maxTop + SCROLL_EPSILON_PX >= saved.scrollTop;
   const leftSatisfied = saved.scrollLeft <= SCROLL_EPSILON_PX || maxLeft + SCROLL_EPSILON_PX >= saved.scrollLeft;
   return topSatisfied && leftSatisfied;
 }
 
+const DEFAULT_BOTTOM_SNAPSHOT: SavedScrollPosition = {
+  scrollTop: 0,
+  scrollLeft: 0,
+  atBottom: true,
+  updatedAt: 0,
+};
+
+function findOwningScroller(root: HTMLElement, target: EventTarget | null): HTMLElement | null {
+  if (!(target instanceof HTMLElement) || !root.contains(target)) return null;
+  let current: HTMLElement | null = target;
+  while (current && current !== root) {
+    if (isScrollableElement(current)) return current;
+    current = current.parentElement;
+  }
+  return null;
+}
+
+const NON_SCROLL_KEY_TARGET_SELECTOR = "input, textarea, select, [contenteditable='true'], [contenteditable='']";
+
 /**
  * Capture and restore scroll offsets for every scrollable container inside a Workbench tab host.
- * Handles synchronous remounts, async data hydration (file/activity/artifact panes), and inner
- * sub-tab swaps (Whiteboard narrow mode) while immediately yielding to any user scroll input.
+ * Handles synchronous remounts, async data hydration (file/activity/artifact panes), default-bottom
+ * chat/comms feeds, and inner sub-tab swaps (Whiteboard narrow mode) while immediately yielding to
+ * any user scroll input.
  */
 export function useWorkbenchScrollPreservation(
   hostRef: RefObject<HTMLElement | null>,
@@ -185,21 +253,42 @@ export function useWorkbenchScrollPreservation(
     }
 
     let restoring = false;
-    let userInteracted = false;
     let windowExpired = false;
     const restoredElements = new WeakSet<HTMLElement>();
+    const interactedScrollers = new WeakSet<HTMLElement>();
+
+    const seedDefaultBottoms = (): void => {
+      if (bypassForFocus) return;
+      const savedBucket = tabScrollMap.get(tabKey);
+      for (const { id, el } of collectScrollables(root)) {
+        if (!isDefaultBottomElement(el) || interactedScrollers.has(el)) continue;
+        if (pendingRestore.has(id)) continue;
+        const saved = savedBucket?.get(id);
+        if (saved) {
+          pendingRestore.set(id, saved);
+        } else {
+          pendingRestore.set(id, DEFAULT_BOTTOM_SNAPSHOT);
+        }
+      }
+    };
 
     const restoreVisible = (): void => {
-      if (userInteracted || pendingRestore.size === 0) return;
+      seedDefaultBottoms();
+      if (pendingRestore.size === 0) return;
       const scrollables = collectScrollables(root);
       restoring = true;
       try {
         for (const { id, el } of scrollables) {
+          if (interactedScrollers.has(el)) {
+            pendingRestore.delete(id);
+            continue;
+          }
           const saved = pendingRestore.get(id);
           if (!saved) continue;
+          if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
           const satisfied = applySavedToElement(el, saved);
           restoredElements.add(el);
-          if (satisfied && windowExpired) {
+          if (windowExpired) {
             pendingRestore.delete(id);
           } else if (satisfied && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
             pendingRestore.delete(id);
@@ -214,17 +303,35 @@ export function useWorkbenchScrollPreservation(
     restoreVisible();
 
     let expiryTimer: ReturnType<typeof setTimeout> | null = null;
-    if (pendingRestore.size > 0) {
+    const ensureExpiryTimer = (): void => {
+      if (expiryTimer !== null || windowExpired || pendingRestore.size === 0) return;
       expiryTimer = setTimeout(() => {
+        expiryTimer = null;
         windowExpired = true;
         restoreVisible();
         pendingRestore.clear();
       }, ASYNC_RESTORE_WINDOW_MS);
-    }
+    };
+    ensureExpiryTimer();
 
-    const cancelRestore = (): void => {
-      userInteracted = true;
-      pendingRestore.clear();
+    const markScrollerInteracted = (scroller: HTMLElement | null): void => {
+      if (!scroller) return;
+      interactedScrollers.add(scroller);
+      const id = resolveScrollerId(root, scroller);
+      if (id) pendingRestore.delete(id);
+    };
+
+    const onWheelOrTouch = (event: Event): void => {
+      markScrollerInteracted(findOwningScroller(root, event.target));
+    };
+
+    const onPointerDown = (event: PointerEvent): void => {
+      // Only clicking directly on a scroller (e.g. dragging its scrollbar thumb) counts as scroll intent;
+      // clicking inputs, buttons, or inner sub-tabs must not abort initial scroll-to-bottom.
+      const target = event.target;
+      if (target instanceof HTMLElement && root.contains(target) && isScrollableElement(target)) {
+        markScrollerInteracted(target);
+      }
     };
 
     const onScrollCapture = (event: Event): void => {
@@ -234,29 +341,32 @@ export function useWorkbenchScrollPreservation(
       if (!isScrollableElement(target)) return;
       const scrollerId = resolveScrollerId(root, target);
       if (!scrollerId) return;
+      const interacted = interactedScrollers.has(target);
       // Clear restored marker once the user actively moves the scroller.
-      if (userInteracted) delete target.dataset.scrollRestored;
-      captureElementScroll(tabKey, scrollerId, target);
+      if (interacted) delete target.dataset.scrollRestored;
+      captureElementScroll(tabKey, scrollerId, target, interacted);
     };
 
     const onKeyDown = (event: KeyboardEvent): void => {
       if (
-        event.key === "ArrowUp" ||
-        event.key === "ArrowDown" ||
-        event.key === "PageUp" ||
-        event.key === "PageDown" ||
-        event.key === "Home" ||
-        event.key === "End" ||
-        event.key === " "
+        event.key !== "ArrowUp" &&
+        event.key !== "ArrowDown" &&
+        event.key !== "PageUp" &&
+        event.key !== "PageDown" &&
+        event.key !== "Home" &&
+        event.key !== "End" &&
+        event.key !== " "
       ) {
-        cancelRestore();
+        return;
       }
+      if (event.target instanceof HTMLElement && event.target.closest(NON_SCROLL_KEY_TARGET_SELECTOR)) return;
+      markScrollerInteracted(findOwningScroller(root, event.target));
     };
 
     root.addEventListener("scroll", onScrollCapture, { capture: true, passive: true });
-    root.addEventListener("wheel", cancelRestore, { capture: true, passive: true });
-    root.addEventListener("pointerdown", cancelRestore, { capture: true, passive: true });
-    root.addEventListener("touchstart", cancelRestore, { capture: true, passive: true });
+    root.addEventListener("wheel", onWheelOrTouch, { capture: true, passive: true });
+    root.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
+    root.addEventListener("touchstart", onWheelOrTouch, { capture: true, passive: true });
     root.addEventListener("keydown", onKeyDown, { capture: true });
 
     let mutationObserver: MutationObserver | null = null;
@@ -274,9 +384,29 @@ export function useWorkbenchScrollPreservation(
       }
     };
 
+    const restoreNewlyVisibleSubScrollers = (): void => {
+      if (bypassForFocus) return;
+      const savedBucket = tabScrollMap.get(tabKey);
+      restoring = true;
+      try {
+        for (const { id, el } of collectScrollables(root)) {
+          if (restoredElements.has(el) || interactedScrollers.has(el)) continue;
+          if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
+          const saved = savedBucket?.get(id) ?? (isDefaultBottomElement(el) ? DEFAULT_BOTTOM_SNAPSHOT : undefined);
+          if (!saved) continue;
+          restoredElements.add(el);
+          applySavedToElement(el, saved);
+        }
+      } finally {
+        restoring = false;
+      }
+    };
+
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
+        restoreNewlyVisibleSubScrollers();
         restoreVisible();
+        ensureExpiryTimer();
       });
       attachResizeObservers();
     }
@@ -284,23 +414,9 @@ export function useWorkbenchScrollPreservation(
     if (typeof MutationObserver !== "undefined") {
       mutationObserver = new MutationObserver(() => {
         attachResizeObservers();
-        // Also restore freshly mounted inner sub-tab scrollers (e.g. Whiteboard narrow mode pane swaps).
-        const savedBucket = tabScrollMap.get(tabKey);
-        if (savedBucket && !bypassForFocus) {
-          restoring = true;
-          try {
-            for (const { id, el } of collectScrollables(root)) {
-              if (restoredElements.has(el)) continue;
-              const saved = savedBucket.get(id);
-              if (!saved) continue;
-              restoredElements.add(el);
-              applySavedToElement(el, saved);
-            }
-          } finally {
-            restoring = false;
-          }
-        }
+        restoreNewlyVisibleSubScrollers();
         restoreVisible();
+        ensureExpiryTimer();
       });
       mutationObserver.observe(root, { childList: true, subtree: true });
     }
@@ -310,13 +426,13 @@ export function useWorkbenchScrollPreservation(
       mutationObserver?.disconnect();
       resizeObserver?.disconnect();
       root.removeEventListener("scroll", onScrollCapture, { capture: true });
-      root.removeEventListener("wheel", cancelRestore, { capture: true });
-      root.removeEventListener("pointerdown", cancelRestore, { capture: true });
-      root.removeEventListener("touchstart", cancelRestore, { capture: true });
+      root.removeEventListener("wheel", onWheelOrTouch, { capture: true });
+      root.removeEventListener("pointerdown", onPointerDown, { capture: true });
+      root.removeEventListener("touchstart", onWheelOrTouch, { capture: true });
       root.removeEventListener("keydown", onKeyDown, { capture: true });
       // Final snapshot of every mounted scrollable container right before unmount.
       for (const { id, el } of collectScrollables(root)) {
-        captureElementScroll(tabKey, id, el);
+        captureElementScroll(tabKey, id, el, interactedScrollers.has(el));
       }
     };
   }, [hostRef, tabKey, focusNonce]);

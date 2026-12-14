@@ -32,6 +32,7 @@ import { noteServerTime } from "../../services/serverClock";
 import { pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
 import { useAgentPresence } from "../agentPresenceStore";
+import { useChatUnreadStore } from "../chatUnreadStore";
 import { useWhiteboardDraftStore } from "../../features/whiteboard/whiteboardDrafts";
 import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
@@ -336,11 +337,13 @@ export function createConnectionActions(
       activeSessionGen += 1;
       countNewActivityUnreadKey = null;
       useActivityStore.getState().reset();
+      useChatUnreadStore.getState().reset();
     } else if (sameTransientReconnect) {
       countNewActivityUnreadKey = scopeKeyOf(activeSessionGen, incoming.daemonEpoch);
     } else if (hadPreservedActivity || (scopeChanged && current !== null)) {
       countNewActivityUnreadKey = null;
       useActivityStore.getState().reset();
+      useChatUnreadStore.getState().reset();
     }
     if (scopeChanged || epochChanged || trackedEpoch === null || trackedEpoch !== incoming.daemonEpoch) {
       highestProjectRevision.clear();
@@ -531,6 +534,7 @@ export function createConnectionActions(
         } else {
           clearPreservedActivity();
           useActivityStore.getState().reset();
+          useChatUnreadStore.getState().reset();
         }
         if (event.credentialChanged) {
           retireHydrationRuns();
@@ -706,6 +710,7 @@ export function createConnectionActions(
           needsSecondaryHydration = false;
           clearPreservedActivity();
           useActivityStore.getState().reset();
+          useChatUnreadStore.getState().reset();
           set({
             sessionGen: nextGen,
             hydration: "idle",
@@ -718,6 +723,16 @@ export function createConnectionActions(
         set({ connectionState: event.state });
         return;
       case "chat_upsert": {
+        const beforeState = get();
+        const readyForUnread = beforeState.hydration === "ready" && !needsSecondaryHydration;
+        const existingThread = beforeState.chatByThread[event.threadKey];
+        const alreadyExistedWithText =
+          existingThread?.some(
+            (candidate) =>
+              candidate.id === event.entry.id &&
+              candidate.kind === "message" &&
+              candidate.text.trim().length > 0,
+          ) ?? false;
         const clearsPending =
           event.entry.kind !== "status" && !(event.entry.kind === "message" && event.entry.author === "human");
         set((state) => {
@@ -729,6 +744,13 @@ export function createConnectionActions(
           delete next[event.threadKey];
           return { chatByThread, pendingSubmitByThread: next };
         });
+        if (readyForUnread) {
+          useChatUnreadStore.getState().recordIncomingMessage({
+            threadKey: event.threadKey,
+            entry: event.entry,
+            alreadyExistedWithText,
+          });
+        }
         if (event.entry.kind === "tool_call" && event.entry.status === "running" && event.threadKey === seatThreadKey(event.entry.seatId)) {
           const seatId = event.entry.seatId;
           const workTarget = classifyWorkToolTarget(event.entry.toolName);
@@ -1132,6 +1154,7 @@ export function createConnectionActions(
             needsSecondaryHydration = false;
             clearPreservedActivity();
             useActivityStore.getState().reset();
+            useChatUnreadStore.getState().reset();
             set({ sessionGen: nextGen, hydration: "idle", connectionState: "unauthorized", ...credentialBoundaryReset() });
             wakeHydrationWaiters();
             return;
@@ -1207,6 +1230,7 @@ export function createConnectionActions(
       clearAllQuestionDrafts();
       clearPreservedActivity();
       useActivityStore.getState().reset();
+      useChatUnreadStore.getState().reset();
       installClient(client, (event) => {
         if (getClient() === client) get().applyClientEvent(event);
       });
@@ -1275,6 +1299,7 @@ export function createConnectionActions(
       const originSessionGen = bumpSessionGen();
       clearPreservedActivity();
       useActivityStore.getState().reset();
+      useChatUnreadStore.getState().reset();
       set({
         sessionGen: originSessionGen,
         hydration: "loading",

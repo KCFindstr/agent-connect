@@ -1,6 +1,13 @@
+import type { SeatRole } from "@acr/shared-types";
 import { create } from "zustand";
 
 export type ToastTone = "info" | "success" | "warning" | "danger";
+
+export interface ToastAvatar {
+  family: string;
+  name: string;
+  seatRole?: SeatRole;
+}
 
 export interface ToastInput {
   tone?: ToastTone;
@@ -9,6 +16,14 @@ export interface ToastInput {
   message?: string;
   /** Auto-dismiss delay; `null` keeps the toast until dismissed. */
   durationMs?: number | null;
+  /** Coalesce into an existing visible toast with the same key instead of stacking duplicates. */
+  replaceKey?: string;
+  /** Optional click handler invoked when the user clicks the toast body (also dismisses the toast). */
+  onClick?: () => void;
+  /** Short hint shown alongside clickable toasts (e.g. "Open chat"). */
+  actionLabel?: string;
+  /** Optional character portrait rendered in place of the generic tone icon. */
+  avatar?: ToastAvatar | null;
 }
 
 export interface ToastItem {
@@ -17,6 +32,10 @@ export interface ToastItem {
   title: string | null;
   message: string | null;
   durationMs: number | null;
+  replaceKey: string | null;
+  onClick: (() => void) | null;
+  actionLabel: string | null;
+  avatar: ToastAvatar | null;
 }
 
 const DEFAULT_DURATION_MS: Readonly<Record<ToastTone, number>> = {
@@ -32,6 +51,7 @@ interface ToastStoreState {
   toasts: readonly ToastItem[];
   pushToast: (input: ToastInput) => string;
   dismissToast: (id: string) => void;
+  dismissToastByKey: (replaceKey: string) => void;
   clearToasts: () => void;
 }
 
@@ -48,15 +68,35 @@ export const useToastStore = create<ToastStoreState>()((set) => ({
       title: input.title ?? null,
       message: input.message ?? null,
       durationMs: input.durationMs === undefined ? DEFAULT_DURATION_MS[tone] : input.durationMs,
+      replaceKey: input.replaceKey ?? null,
+      onClick: input.onClick ?? null,
+      actionLabel: input.actionLabel ?? null,
+      avatar: input.avatar ?? null,
     };
-    set((state) => ({ toasts: [...state.toasts, toast].slice(-MAX_VISIBLE_TOASTS) }));
+    set((state) => {
+      const base =
+        toast.replaceKey === null
+          ? state.toasts
+          : state.toasts.filter((existing) => existing.replaceKey !== toast.replaceKey);
+      return { toasts: [...base, toast].slice(-MAX_VISIBLE_TOASTS) };
+    });
     return toast.id;
   },
   dismissToast: (id) => set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
+  dismissToastByKey: (replaceKey) =>
+    set((state) => {
+      if (!state.toasts.some((toast) => toast.replaceKey === replaceKey)) return state;
+      return { toasts: state.toasts.filter((toast) => toast.replaceKey !== replaceKey) };
+    }),
   clearToasts: () => set({ toasts: [] }),
 }));
 
 /** Fire-and-forget toast from anywhere (stores, IPC handlers, components). */
 export function pushToast(input: ToastInput): string {
   return useToastStore.getState().pushToast(input);
+}
+
+/** Dismiss any visible toast matching `replaceKey` (e.g. once the user opens that chat thread). */
+export function dismissToastByKey(replaceKey: string): void {
+  useToastStore.getState().dismissToastByKey(replaceKey);
 }

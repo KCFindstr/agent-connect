@@ -2,6 +2,8 @@ import type { SeatId } from "@acr/shared-types";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
+import { childThreadKey } from "../../services";
+import { useChatUnreadStore } from "../../stores";
 import { cx, monogramOf } from "../../ui";
 import type { SubagentBadgeOverlayItem } from "../types";
 
@@ -13,6 +15,7 @@ export interface OverlaySubagentBadgeProps {
 /** Role badge floating over a mini-chibi subagent (click → inspect the child). */
 export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagentBadgeProps): ReactElement {
   const { t } = useI18n();
+  const unreadCount = useChatUnreadStore((state) => state.unreadByThread[childThreadKey(item.seatId, item.childId)] ?? 0);
   const idle = item.isIdle === true;
   const label = t(idle ? "campus.overlay.subagentIdle" : "campus.overlay.subagent", {
     nickname: item.nickname,
@@ -36,10 +39,11 @@ export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagent
       )}
     >
       {monogramOf(item.roleLabel || item.nickname)}
-      {item.pendingApprovalCount > 0 ? (
+      {item.pendingApprovalCount > 0 || unreadCount > 0 ? (
         <span
           aria-hidden="true"
-          className="absolute -right-1 -top-1 size-2.5 rounded-full bg-rose ring-2 ring-parchment-elevated animate-pcr-pulse-halo"
+          className="absolute -right-1 -top-1 size-2.5 rounded-full ring-2 ring-parchment-elevated animate-pcr-pulse-halo"
+          style={{ backgroundColor: "#e0244f" }}
         />
       ) : idle ? (
         <span

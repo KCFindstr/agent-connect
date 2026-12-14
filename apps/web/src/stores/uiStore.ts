@@ -61,6 +61,7 @@ import {
   moodForTime,
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
+import { useChatUnreadStore, visibleDesktopChatThreadKeys } from "./chatUnreadStore";
 
 export const INSPECTOR_TABS = ["chat", "profile", "subagents", "artifacts", "reward"] as const;
 export type InspectorTab = (typeof INSPECTOR_TABS)[number];
@@ -1023,11 +1024,15 @@ export const useUiStore = create<UiStore>()((set, get) => {
       const next = setActiveGroup(state.workbench, groupId);
       return next === state.workbench ? {} : { workbench: next };
     }),
-  pruneWorkbenchForSnapshot: (snapshot) =>
+  pruneWorkbenchForSnapshot: (snapshot) => {
+    const liveSeatIds = new Set(snapshot.seats.filter((seat) => seat.lifecycleState !== "retired").map((seat) => seat.seatId));
+    const liveProjectIds = new Set(snapshot.projects.filter((pod) => pod.orphanedAt === null).map((pod) => pod.id));
+    useChatUnreadStore.getState().pruneMissingTargets(liveSeatIds, liveProjectIds);
     set((state) => {
       const next = pruneWorkbenchBySnapshot(state.workbench, snapshot);
       return next === state.workbench ? {} : { workbench: next };
-    }),
+    });
+  },
   getActiveConversationTarget: () => resolveActiveConversationTarget(get().workbench),
   };
 });
@@ -1104,6 +1109,30 @@ useUiStore.subscribe((state, previous) => {
     return;
   }
   useActivityStore.getState().setViewing(isActivityTabVisible(state));
+});
+
+// Keep agent chat unread counters synced with whichever chat threads are currently visible on screen.
+function syncDesktopVisibleChatThreads(state: UiState): void {
+  useChatUnreadStore.getState().setDesktopVisibleThreads(visibleDesktopChatThreadKeys(state));
+}
+
+syncDesktopVisibleChatThreads(useUiStore.getState());
+
+useUiStore.subscribe((state, previous) => {
+  if (
+    state.workbenchHosted === previous.workbenchHosted &&
+    state.workbench === previous.workbench &&
+    state.zenMode === previous.zenMode &&
+    state.buildModeEnabled === previous.buildModeEnabled &&
+    state.inspectorOpen === previous.inspectorOpen &&
+    state.inspectorTab === previous.inspectorTab &&
+    state.selectedSeatId === previous.selectedSeatId &&
+    state.selectedChildId === previous.selectedChildId &&
+    state.projectTalkPodId === previous.projectTalkPodId
+  ) {
+    return;
+  }
+  syncDesktopVisibleChatThreads(state);
 });
 
 /** Re-read live `localStorage` for `acr.ui` without echoing a write back. */

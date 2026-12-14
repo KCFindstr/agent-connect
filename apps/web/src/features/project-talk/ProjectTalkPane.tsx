@@ -77,6 +77,7 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
 
   return (
     <WorkbenchPaneLayout
+      defaultScroll="bottom"
       footer={
         <div className="flex w-full min-w-0 flex-col gap-1.5">
           {coordinator && coordinatorPaused ? (

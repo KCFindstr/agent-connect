@@ -95,6 +95,7 @@ export function buildOverlayItems(
   mention: MentionSpotlightTarget | null,
   hoveredPodId: ProjectId | null,
   hoveredSeatId: SeatId | null = null,
+  unreadBySeat: Readonly<Record<SeatId, number>> = {},
 ): ProjectedOverlayItem[] {
   const items: ProjectedOverlayItem[] = [];
   const { selection, activityHints } = scene;
@@ -141,12 +142,21 @@ export function buildOverlayItems(
     }
 
     const pendingCount = runtime?.pendingApprovals.length ?? 0;
+    const unreadCount = unreadBySeat[seat.seatId] ?? 0;
     if (pendingCount > 0) {
       items.push({
         kind: "approval_seal",
         key: overlayKey("approval_seal", seat.seatId),
         seatId: seat.seatId,
         count: pendingCount,
+        displayName: seat.displayName,
+      });
+    } else if (unreadCount > 0) {
+      items.push({
+        kind: "unread_badge",
+        key: overlayKey("unread_badge", seat.seatId),
+        seatId: seat.seatId,
+        count: unreadCount,
         displayName: seat.displayName,
       });
     }

@@ -6,6 +6,7 @@ import { useI18n } from "../../i18n";
 import { cx } from "../lib/cx";
 import type { JewelTone } from "../lib/tones";
 import { toneClass } from "../lib/tones";
+import { CharacterPortraitFrame } from "./CharacterPortraitFrame";
 import { GuildCloseButton } from "./GuildCloseButton";
 import type { ToastItem, ToastTone } from "./toastStore";
 import { useToastStore } from "./toastStore";
@@ -34,23 +35,59 @@ export function GuildToastCard({ toast }: GuildToastCardProps): ReactElement {
   const dismissToast = useToastStore((state) => state.dismissToast);
   const Icon = TOAST_ICON[toast.tone];
   const dismiss = (): void => dismissToast(toast.id);
+  const activate = (): void => {
+    const action = toast.onClick;
+    dismiss();
+    action?.();
+  };
 
-  return (
-    <div
-      role={toast.tone === "danger" ? "alert" : undefined}
-      className={cx("pcr-toast", toneClass(TOAST_TONE[toast.tone]))}
-    >
-      <span className="pcr-toast-jewel" aria-hidden="true">
-        <Icon size={18} strokeWidth={2.6} />
-      </span>
+  const body = (
+    <>
+      {toast.avatar ? (
+        <CharacterPortraitFrame
+          as="span"
+          family={toast.avatar.family}
+          name={toast.avatar.name}
+          seatRole={toast.avatar.seatRole ?? "lead"}
+          size={38}
+          showCrown={false}
+          className="mt-0.5 flex-none"
+        />
+      ) : (
+        <span className="pcr-toast-jewel" aria-hidden="true">
+          <Icon size={18} strokeWidth={2.6} />
+        </span>
+      )}
       <div className="min-w-0 flex-1 pt-0.5">
         <p className="pcr-display text-[14px] leading-tight text-ink">
           {toast.title ?? t(`toast.${toast.tone}`)}
         </p>
         {toast.message ? (
-          <p className="mt-0.5 text-[13px] leading-snug text-ink-soft">{toast.message}</p>
+          <p className="mt-0.5 line-clamp-2 text-[13px] leading-snug text-ink-soft">{toast.message}</p>
+        ) : null}
+        {toast.actionLabel ? (
+          <span className="mt-1 inline-block text-[11.5px] font-extrabold text-sky-deep">{toast.actionLabel}</span>
         ) : null}
       </div>
+    </>
+  );
+
+  return (
+    <div
+      role={toast.tone === "danger" ? "alert" : undefined}
+      className={cx("pcr-toast", toast.onClick && "pcr-toast--interactive", toneClass(TOAST_TONE[toast.tone]))}
+    >
+      {toast.onClick ? (
+        <button
+          type="button"
+          onClick={activate}
+          className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5 rounded-lg text-start outline-none focus-visible:ring-2 focus-visible:ring-sky/60"
+        >
+          {body}
+        </button>
+      ) : (
+        body
+      )}
       <GuildCloseButton size="xs" label={t("common.dismiss")} onClick={dismiss} />
       {toast.durationMs !== null ? (
         <span

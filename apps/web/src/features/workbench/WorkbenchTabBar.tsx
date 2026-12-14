@@ -8,7 +8,8 @@ import type { DragEvent, KeyboardEvent, MouseEvent, ReactElement } from "react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { liveSeats, useGuildStore, useUiStore } from "../../stores";
+import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
+import { liveSeats, useChatUnreadStore, useGuildStore, useUiStore } from "../../stores";
 import { GuildMenu, cx } from "../../ui";
 import { WorkbenchTabIcon, useWorkbenchTabMeta } from "./WorkbenchTabIcon";
 import { WORKBENCH_EXTRA_TAB_VIEWS, WORKBENCH_VIEW_META, isWorkbenchViewAvailable } from "./workbenchViews";
@@ -64,12 +65,25 @@ interface TabItemProps {
   panelDomId: string;
 }
 
+function tabUnreadThreadKey(tab: WorkbenchTab): string | null {
+  if (tab.kind === "seat_chat" && tab.seatId) {
+    return tab.childId ? childThreadKey(tab.seatId, tab.childId) : seatThreadKey(tab.seatId);
+  }
+  if (tab.kind === "project_talk" && tab.projectId) {
+    return podThreadKey(tab.projectId);
+  }
+  return null;
+}
+
 function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark, onDropAt, onContextMenu, tabDomId, panelDomId }: TabItemProps): ReactElement {
   const { t } = useI18n();
   const focusTab = useUiStore((state) => state.focusWorkbenchTab);
   const pinTab = useUiStore((state) => state.pinWorkbenchTab);
   const closeTab = useUiStore((state) => state.closeWorkbenchTab);
   const { label, seat, pod } = useWorkbenchTabMeta(tab);
+  const unreadThreadKey = tabUnreadThreadKey(tab);
+  const unreadCount = useChatUnreadStore((state) => (unreadThreadKey ? (state.unreadByThread[unreadThreadKey] ?? 0) : 0));
+  const showUnread = !active && unreadCount > 0;
   const preview = tab.preview === true;
   const markSide = mark?.tabId === tab.id ? mark.side : null;
   const itemRef = useRef<HTMLDivElement>(null);
@@ -138,13 +152,22 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
         id={tabDomId}
         aria-selected={active}
         aria-controls={active ? panelDomId : undefined}
+        aria-label={showUnread ? `${label} · ${t("notices.new_message.unread", { count: unreadCount })}` : undefined}
         tabIndex={active ? 0 : -1}
         onClick={() => focusTab(group.id, tab.id)}
         onDoubleClick={() => pinTab(group.id, tab.id)}
         className="flex h-full min-w-0 flex-1 items-center gap-1.5 ps-2 pe-1 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky"
       >
         <WorkbenchTabIcon tab={tab} seat={seat} pod={pod} />
-        <span className={cx("min-w-0 truncate", preview && "italic", active && !preview && "font-bold")}>{label}</span>
+        <span className={cx("min-w-0 truncate", preview && "italic", (active || showUnread) && !preview && "font-bold")}>{label}</span>
+        {showUnread ? (
+          <span
+            aria-hidden="true"
+            className="pcr-pill-sky inline-flex h-4 min-w-4 flex-none items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-extrabold"
+          >
+            {unreadCount > 9 ? "9+" : unreadCount}
+          </span>
+        ) : null}
       </button>
       <button
         type="button"

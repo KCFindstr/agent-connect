@@ -165,8 +165,9 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const [unreadWhileAway, setUnreadWhileAway] = useState(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
+  const initialPinnedRef = useRef(false);
   const lastNewestSeqRef = useRef<number | null>(null);
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const seatsById = useMemo(() => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat])), [snapshot?.seats]);
@@ -182,6 +183,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     setIsAwayFromBottom(false);
     setUnreadWhileAway(0);
     nearBottomRef.current = true;
+    initialPinnedRef.current = false;
     lastNewestSeqRef.current = null;
   }, [pod.id]);
 
@@ -189,6 +191,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     setIsAwayFromBottom(false);
     setUnreadWhileAway(0);
     nearBottomRef.current = true;
+    initialPinnedRef.current = false;
     lastNewestSeqRef.current = null;
   }, [filter]);
 
@@ -278,30 +281,83 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     }
   }, [olderGuildPosts, olderNativePosts]);
 
-  useEffect(() => {
-    if (newestSeq === null) return;
-    const prev = lastNewestSeqRef.current;
-    lastNewestSeqRef.current = newestSeq;
+  const newestSeqRef = useRef<number | null>(newestSeq);
+  newestSeqRef.current = newestSeq;
+
+  const pinScrollerBottom = useCallback((scroller: HTMLDivElement, instant: boolean): void => {
+    if (instant) {
+      scroller.scrollTop = scroller.scrollHeight;
+    } else {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+    }
+  }, []);
+
+  const syncInitialPosition = useCallback(
+    (scroller: HTMLDivElement): boolean => {
+      if (scroller.clientHeight <= 0 || newestSeqRef.current === null) return false;
+      initialPinnedRef.current = true;
+      lastNewestSeqRef.current = newestSeqRef.current;
+      if (scroller.dataset.scrollRestored === "offset") {
+        const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        const away = distanceFromBottom > AWAY_THRESHOLD_PX;
+        nearBottomRef.current = !away;
+        setIsAwayFromBottom(away);
+        return true;
+      }
+      pinScrollerBottom(scroller, true);
+      nearBottomRef.current = true;
+      setIsAwayFromBottom(false);
+      setUnreadWhileAway(0);
+      return true;
+    },
+    [pinScrollerBottom],
+  );
+
+  // Pin to the latest message before paint on open, and follow new arrivals while near the bottom.
+  useLayoutEffect(() => {
     const scroller = scrollerRef.current;
-    if (prev === null && scroller?.dataset.scrollRestored === "offset") {
-      const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      const away = distanceFromBottom > AWAY_THRESHOLD_PX;
-      nearBottomRef.current = !away;
-      setIsAwayFromBottom(away);
+    if (newestSeq === null || !scroller) return;
+    if (!initialPinnedRef.current) {
+      syncInitialPosition(scroller);
       return;
     }
-    if (prev === null || nearBottomRef.current) {
-      endRef.current?.scrollIntoView({ block: "end", behavior: prev === null || reducedMotion ? "auto" : "smooth" });
+    const prev = lastNewestSeqRef.current;
+    lastNewestSeqRef.current = newestSeq;
+    if (prev !== null && newestSeq === prev) return;
+    if (nearBottomRef.current && scroller.clientHeight > 0) {
+      pinScrollerBottom(scroller, reducedMotion);
       setUnreadWhileAway(0);
-    } else if (newestSeq > prev) {
+    } else if (prev !== null && newestSeq > prev) {
       const added = posts.filter((post) => post.seq > prev).length;
       if (added > 0) setUnreadWhileAway((count) => count + added);
     }
-  }, [newestSeq, posts, reducedMotion]);
+  }, [newestSeq, posts, reducedMotion, pinScrollerBottom, syncInitialPosition]);
+
+  // Keep pinned when hidden narrow-mode Comms becomes visible or async markdown/images grow height.
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(() => {
+      if (scroller.clientHeight <= 0) return;
+      if (!initialPinnedRef.current) {
+        syncInitialPosition(scroller);
+        return;
+      }
+      if (nearBottomRef.current && prependAnchorRef.current === null) {
+        const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (distanceFromBottom > 1) {
+          pinScrollerBottom(scroller, true);
+        }
+      }
+    });
+    observer.observe(scroller);
+    if (contentRef.current) observer.observe(contentRef.current);
+    return () => observer.disconnect();
+  }, [pinScrollerBottom, syncInitialPosition]);
 
   const handleScroll = useCallback((): void => {
     const scroller = scrollerRef.current;
-    if (!scroller) return;
+    if (!scroller || scroller.clientHeight <= 0) return;
     const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     const away = distanceFromBottom > AWAY_THRESHOLD_PX;
     nearBottomRef.current = !away;
@@ -313,11 +369,12 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   }, [handleLoadOlder, hasMoreOlder, loadingOlder]);
 
   const handleJumpToBottom = useCallback((): void => {
+    const scroller = scrollerRef.current;
     nearBottomRef.current = true;
     setIsAwayFromBottom(false);
     setUnreadWhileAway(0);
-    endRef.current?.scrollIntoView({ block: "end", behavior: reducedMotion ? "auto" : "smooth" });
-  }, [reducedMotion]);
+    if (scroller) pinScrollerBottom(scroller, reducedMotion);
+  }, [pinScrollerBottom, reducedMotion]);
 
   const filters: FilterPillItem<ChannelFilter>[] = [
     { id: "all", label: t("whiteboard.filter.all"), count: guildPosts.length + nativePosts.length },
@@ -339,42 +396,43 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
         </div>
       ) : null}
       <div className="relative flex min-h-[10rem] flex-1 flex-col overflow-hidden">
-        <div ref={scrollerRef} data-scroll-id="wb-comms" onScroll={handleScroll} className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-1">
-          {hasMoreOlder || loadingOlder ? (
-            <div className="flex justify-center py-1.5">
-              {loadingOlder ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-gold/35 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-muted">
-                  <Loader2 size={12} aria-hidden="true" className="animate-spin text-oak" />
-                  <span>{t("chat.timeline.loadingOlder")}</span>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleLoadOlder()}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink"
-                >
-                  <span>{t("chat.timeline.loadOlder")}</span>
-                </button>
-              )}
-            </div>
-          ) : null}
-          {posts.length === 0 ? (
-            <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
-          ) : (
-            <ol aria-label={t("whiteboard.pane.comms")} className="flex flex-col gap-2">
-              {posts.map((post) => (
-                <PostCard
-                  key={post.postId}
-                  post={post}
-                  author={post.authorSeatId ? (seatsById.get(post.authorSeatId) ?? null) : null}
-                  seatsById={seatsById}
-                  snapshot={snapshot}
-                  interactive={interactive}
-                />
-              ))}
-            </ol>
-          )}
-          <div ref={endRef} aria-hidden="true" />
+        <div ref={scrollerRef} data-scroll-id="wb-comms" data-scroll-default="bottom" onScroll={handleScroll} className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-1">
+          <div ref={contentRef}>
+            {hasMoreOlder || loadingOlder ? (
+              <div className="flex justify-center py-1.5">
+                {loadingOlder ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-gold/35 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-muted">
+                    <Loader2 size={12} aria-hidden="true" className="animate-spin text-oak" />
+                    <span>{t("chat.timeline.loadingOlder")}</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadOlder()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink"
+                  >
+                    <span>{t("chat.timeline.loadOlder")}</span>
+                  </button>
+                )}
+              </div>
+            ) : null}
+            {posts.length === 0 ? (
+              <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
+            ) : (
+              <ol aria-label={t("whiteboard.pane.comms")} className="flex flex-col gap-2">
+                {posts.map((post) => (
+                  <PostCard
+                    key={post.postId}
+                    post={post}
+                    author={post.authorSeatId ? (seatsById.get(post.authorSeatId) ?? null) : null}
+                    seatsById={seatsById}
+                    snapshot={snapshot}
+                    interactive={interactive}
+                  />
+                ))}
+              </ol>
+            )}
+          </div>
         </div>
         {isAwayFromBottom ? (
           <div className="pointer-events-none absolute inset-x-0 bottom-2.5 z-20 flex justify-center">

@@ -967,14 +967,19 @@ fn codex_live_subagent_activity_lifecycle_and_lineage() {
     }))
     .unwrap();
 
+    // `completed` ends one child turn; the agent stays listed and messageable, so it parks idle.
     let evs3 = normalize_codex_frame(&f, &mut state, &done_started);
     let evs4 = normalize_codex_frame(&f, &mut state, &done_completed);
     assert_eq!(evs3.len(), 1);
-    assert!(evs3[0].0, "SubagentEvent::Completed must be on control lane");
+    assert!(evs3[0].0, "the idle transition must be on control lane");
     assert!(matches!(
         &evs3[0].1.event,
         DriverEvent::Subagent {
-            event: SubagentEvent::Completed { child_id, .. }
+            event: SubagentEvent::Updated {
+                child_id,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
         } if child_id == "thread-child-1"
     ));
     assert!(
@@ -982,8 +987,36 @@ fn codex_live_subagent_activity_lifecycle_and_lineage() {
         "item/completed for same completed subAgentActivity must be deduplicated"
     );
     assert!(
+        state.is_known_lineage_thread("thread-child-1"),
+        "an idle child stays in parent_to_children"
+    );
+
+    // `close_agent` reports `interrupted`, which retires the child and its lineage.
+    let closed: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root-2",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "call_close_1",
+                "kind": "interrupted",
+                "agentThreadId": "thread-child-1",
+                "agentPath": "/root/read_hello"
+            }
+        }
+    }))
+    .unwrap();
+    let evs5 = normalize_codex_frame(&f, &mut state, &closed);
+    assert!(evs5.iter().any(|(ctrl, ev)| *ctrl
+        && matches!(
+            &ev.event,
+            DriverEvent::Subagent { event: SubagentEvent::Completed { child_id, .. } }
+                if child_id == "thread-child-1"
+        )));
+    assert!(
         !state.is_known_lineage_thread("thread-child-1"),
-        "completed subAgentActivity must prune child from parent_to_children"
+        "interrupted subAgentActivity must prune child from parent_to_children"
     );
 
     // Fallback: `thread/started` using `thread.source.subagent.thread_spawn.parent_thread_id`.
@@ -1055,8 +1088,8 @@ fn codex_live_subagent_activity_lifecycle_and_lineage() {
             "turnId": "turn-root-2",
             "item": {
                 "type": "subAgentActivity",
-                "id": "subagent-completed-parent",
-                "kind": "completed",
+                "id": "call_close_parent",
+                "kind": "interrupted",
                 "agentThreadId": "thread-child-2",
                 "agentPath": "/root/fallback"
             }
@@ -2225,4 +2258,153 @@ fn codex_camel_case_collab_tools_spawn_idle_wake_and_close_child() {
         "closeAgent must retire the child even when its state reads completed: {closed:?}"
     );
     assert!(!state.is_known_lineage_thread("thread-kid"));
+}
+
+/// Live `claude 2.1.346`: a subagent reports through `SubagentHandback`, and the parent-only
+/// `task_notification` summary merely points at that report.
+#[test]
+fn claude_subagent_handback_renders_as_child_reply_before_idle() {
+    let mut state = ClaudeNormalizerState {
+        observed_session_id: Some("claude-handback-1".into()),
+        active_human_turn_uuid: Some("turn-handback-1".into()),
+        human_turn_started_on_wire: true,
+        ..Default::default()
+    };
+    let f = fence("claude-handback-1");
+    let mut run = |raw: Value| {
+        let frame: ClaudeInboundFrame = serde_json::from_value(raw).unwrap();
+        normalize_claude_frame(&f, &mut state, frame).unwrap()
+    };
+    run(json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "task_h1",
+        "tool_use_id": "toolu_spawn_h1",
+        "description": "Read-only check",
+        "is_backgrounded": true,
+        "task_type": "local_agent",
+        "accepts_messages": true
+    }));
+    let handback = run(json!({
+        "type": "assistant",
+        "session_id": "claude-handback-1",
+        "parent_tool_use_id": "toolu_spawn_h1",
+        "message": {
+            "id": "msg_child_h1",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_handback_h1",
+                "name": "SubagentHandback",
+                "input": {"message": "Two tray items: Show and Quit."}
+            }]
+        }
+    }));
+    assert!(
+        handback.iter().any(|(is_ctrl, ev)| *is_ctrl
+            && matches!(
+                &ev.event,
+                DriverEvent::AssistantSnapshot { text, .. } if text == "Two tray items: Show and Quit."
+            )),
+        "the handback report must render as the child's reply: {handback:?}"
+    );
+    assert!(
+        !handback
+            .iter()
+            .any(|(_, ev)| matches!(&ev.event, DriverEvent::ToolStarted { .. })),
+        "the handback must not render as a tool card"
+    );
+    let result = run(json!({
+        "type": "user",
+        "session_id": "claude-handback-1",
+        "parent_tool_use_id": "toolu_spawn_h1",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_handback_h1",
+                "content": "Report delivered to your caller."
+            }]
+        }
+    }));
+    assert!(!result
+        .iter()
+        .any(|(_, ev)| matches!(&ev.event, DriverEvent::ToolCompleted { .. })));
+    let finished = run(json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task_h1",
+        "tool_use_id": "toolu_spawn_h1",
+        "status": "completed",
+        "summary": "This agent's report was delivered to you as a message. Read it there."
+    }));
+    assert!(
+        !finished
+            .iter()
+            .any(|(_, ev)| matches!(&ev.event, DriverEvent::AssistantSnapshot { .. })),
+        "the parent-only pointer summary must not be added to the child's chat"
+    );
+    assert!(finished.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Updated {
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
+        }
+    )));
+}
+
+/// Live Codex 26.1209 multi-agent v2 trace (`gpt-6-luna`, sanitized IDs): `completed` after each
+/// child turn, `interacted` for a follow-up message, and `interrupted` for `close_agent`.
+#[test]
+fn codex_v2_subagent_parks_idle_wakes_on_interacted_and_retires_on_close() {
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("thread-root".into()),
+        ..Default::default()
+    };
+    let f = fence("thread-root");
+    let mut activity = |kind: &str, id: &str| -> Vec<SubagentEvent> {
+        let frame: CodexInboundFrame = serde_json::from_value(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-root",
+                "turnId": "turn-root-1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": id,
+                    "kind": kind,
+                    "model": if kind == "started" { Some("gpt-6-luna") } else { None },
+                    "reasoningEffort": if kind == "started" { Some("low") } else { None },
+                    "agentThreadId": "thread-pong",
+                    "agentPath": "/root/pong"
+                }
+            }
+        }))
+        .unwrap();
+        normalize_codex_frame(&f, &mut state, &frame)
+            .into_iter()
+            .filter_map(|(_, ev)| match ev.event {
+                DriverEvent::Subagent { event } => Some(event),
+                _ => None,
+            })
+            .collect()
+    };
+    let lifecycle = |events: &[SubagentEvent]| -> Vec<String> {
+        events
+            .iter()
+            .map(|ev| match ev {
+                SubagentEvent::Spawned { nickname, .. } => format!("spawned:{nickname}"),
+                SubagentEvent::Updated { lifecycle_state, .. } => format!("{lifecycle_state:?}"),
+                SubagentEvent::Completed { .. } => "retired".to_owned(),
+            })
+            .collect()
+    };
+
+    assert_eq!(lifecycle(&activity("started", "call_spawn")), ["spawned:pong"]);
+    assert_eq!(lifecycle(&activity("completed", "subagent-completed-1")), ["Some(Idle)"]);
+    assert_eq!(lifecycle(&activity("interacted", "call_followup")), ["Some(Running)"]);
+    assert_eq!(lifecycle(&activity("completed", "subagent-completed-2")), ["Some(Idle)"]);
+    assert_eq!(lifecycle(&activity("interrupted", "call_close")), ["retired"]);
+    // A follow-up to a closed agent puts it back on the roster.
+    assert_eq!(lifecycle(&activity("interacted", "call_followup_2")), ["spawned:pong"]);
 }

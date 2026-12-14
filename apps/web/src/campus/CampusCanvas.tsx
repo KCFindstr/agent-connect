@@ -17,6 +17,7 @@ import {
 import { registerDesktopCampusLayoutProvider } from "../features/build-mode/campusReadiness";
 import { useReducedMotion } from "../hooks";
 import { useI18n } from "../i18n";
+import { useChatUnreadStore } from "../stores/chatUnreadStore";
 import { useUiStore } from "../stores/uiStore";
 import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, useLatestRef, type GraphicsQuality } from "../ui";
 import type { CampusEngine } from "./CampusEngine";
@@ -105,6 +106,7 @@ export function CampusCanvas({
   const idleWanderingEnabled = useUiStore((state) => state.idleWanderingEnabled);
   const showSpeechBubbles = useUiStore((state) => state.showSpeechBubbles);
   const showNameplates = useUiStore((state) => state.showNameplates);
+  const unreadBySeat = useChatUnreadStore((state) => state.unreadBySeat);
   const systemReduceMotion = useReducedMotion();
   const effectiveReduceMotion = reduceMotion ?? systemReduceMotion;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -204,6 +206,7 @@ export function CampusCanvas({
   useEffect(() => {
     engine?.setCampusPreferences(idleWanderingEnabled, showSpeechBubbles, showNameplates);
   }, [engine, idleWanderingEnabled, showSpeechBubbles, showNameplates]);
+  useEffect(() => engine?.setUnreadBySeat(unreadBySeat), [engine, unreadBySeat]);
   useEffect(() => engine?.setBuildMode(buildMode), [engine, buildMode]);
   useEffect(() => engine?.setMentionTarget(mentionTarget), [engine, mentionTarget]);
   useEffect(() => engine?.setRightInset(rightInsetPx), [engine, rightInsetPx]);

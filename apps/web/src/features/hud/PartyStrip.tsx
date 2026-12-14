@@ -15,10 +15,12 @@ import {
   INSPECTOR_MAX_WIDTH_PX,
   INSPECTOR_MIN_WIDTH_PX,
   findRuntime,
+  useChatUnreadStore,
   useGuildStore,
   useLiveSeats,
   useUiStore,
 } from "../../stores";
+import { childThreadKey } from "../../services";
 import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx, monogramOf } from "../../ui";
 import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
 import { AddAgentModal } from "../agents";
@@ -205,12 +207,15 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
 
   const portraitAnimation = runtime?.derivedAnimation ?? null;
   const children = runtime?.subagents ?? [];
+  const seatUnread = useChatUnreadStore((state) => state.unreadBySeat[seat.seatId] ?? 0);
+  const unreadByThread = useChatUnreadStore((state) => state.unreadByThread);
+  const unreadSuffix = seatUnread > 0 ? " · " + t("notices.new_message.unread", { count: seatUnread }) : "";
   return (
     <li className="flex items-end gap-0.5">
       <GuildTooltip content={tooltipContent} side="top" variant="card">
         <button
           type="button"
-          aria-label={t("campus.overlay.inspect", { name: seat.displayName }) + " · " + usage.label}
+          aria-label={t("campus.overlay.inspect", { name: seat.displayName }) + unreadSuffix + " · " + usage.label}
           aria-pressed={selectedSeatId === seat.seatId && selectedChildId === null}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -234,11 +239,13 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
             animationState={portraitAnimation}
             size={LEAD_SIZE}
             utilization={usage}
+            unreadCount={seatUnread}
           />
         </button>
       </GuildTooltip>
       {children.map((child) => {
         const idle = isSubagentIdle(child);
+        const childUnread = unreadByThread[childThreadKey(seat.seatId, child.childId)] ?? 0;
         const childAnim =
           child.pendingApprovalCount > 0
             ? "awaiting_approval"
@@ -253,7 +260,10 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
           <GuildTooltip key={child.childId} content={tip} side="top">
             <button
               type="button"
-              aria-label={t("campus.overlay.inspect", { name: child.nickname })}
+              aria-label={
+                t("campus.overlay.inspect", { name: child.nickname }) +
+                (childUnread > 0 ? " · " + t("notices.new_message.unread", { count: childUnread }) : "")
+              }
               aria-pressed={selectedChildId === child.childId}
               onClick={() => inspect(child.childId)}
               className={cx(
@@ -268,6 +278,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
                 animationState={childAnim}
                 size={CHILD_SIZE}
                 showCrown={false}
+                unreadCount={childUnread}
               />
             </button>
           </GuildTooltip>

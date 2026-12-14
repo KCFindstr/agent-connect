@@ -38,6 +38,8 @@ export interface CharacterPortraitFrameProps {
   showCrown?: boolean;
   /** Live remaining quota ratio (1 = 100% remaining, 0 = exhausted) for a circular frame. A null ratio shows the dim track. */
   utilization?: { ratio: number | null; label: string };
+  /** Unread message count for this seat/subagent; takes priority over the sleep bubble when > 0. */
+  unreadCount?: number;
   className?: string;
 }
 
@@ -57,6 +59,7 @@ export function CharacterPortraitFrame({
   framed = true,
   showCrown = true,
   utilization,
+  unreadCount = 0,
   className,
 }: CharacterPortraitFrameProps): ReactElement {
   const { t } = useI18n();
@@ -129,8 +132,11 @@ export function CharacterPortraitFrame({
       ) : null}
       {animationState === "awaiting_approval" ? (
         <span className="pcr-portrait-bubble pcr-portrait-bubble--alert">!</span>
-      ) : null}
-      {animationState === "idle_sleeping" ? (
+      ) : unreadCount > 0 ? (
+        <span className="pcr-portrait-bubble pcr-portrait-bubble--unread" aria-hidden="true">
+          {unreadCount > 9 ? "9+" : unreadCount}
+        </span>
+      ) : animationState === "idle_sleeping" ? (
         <span className="pcr-portrait-bubble pcr-portrait-bubble--sleep">z</span>
       ) : null}
     </Element>

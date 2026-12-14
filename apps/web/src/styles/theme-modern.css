@@ -1352,6 +1352,11 @@
     color: var(--m3-on-error);
     text-shadow: none;
   }
+  :root[data-guild-theme="modern"] .pcr-portrait-bubble--unread {
+    background: var(--m3-primary);
+    color: var(--m3-on-primary);
+    text-shadow: none;
+  }
   :root[data-guild-theme="modern"] .pcr-portrait-bubble--sleep {
     border-color: var(--m3-card);
     background: var(--m3-lavender-container);

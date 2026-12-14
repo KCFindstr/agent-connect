@@ -250,5 +250,49 @@ export function runOverlayProjectionTests(): { passed: number } {
     "reduced motion exit finishes cleanly at alpha 0",
   );
 
-  return { passed: 4 };
+  // Group 5: Unread badge projects over seats with unseen messages, yielding to approval seals when pending approvals exist.
+  const unreadSnap = makeSnapshot({ pendingApprovals: [] });
+  const unreadItems = buildOverlayItems(
+    indexScene(unreadSnap),
+    { snapshot: unreadSnap, selection: emptySelection(), activityHints: {} },
+    null,
+    null,
+    null,
+    { "seat-gpt-lead": 3 },
+  );
+  const unreadBadge = unreadItems.find((item) => item.kind === "unread_badge" && item.seatId === "seat-gpt-lead");
+  assert(unreadBadge?.kind === "unread_badge" && unreadBadge.count === 3, "emits unread_badge with unread count");
+
+  const approvalSnap = makeSnapshot({
+    pendingApprovals: [
+      {
+        approvalId: "ap-1",
+        seatId: "seat-gpt-lead",
+        projectId: "proj-1",
+        kind: "exec",
+        title: "Run tests",
+        summary: "",
+        state: "pending",
+        createdAt: "2026-12-13T10:00:00Z",
+        decidedAt: null,
+        decidedBy: null,
+        choices: [],
+      } as unknown as SeatRuntimeSnapshot["pendingApprovals"][number],
+    ],
+  });
+  const approvalPriorityItems = buildOverlayItems(
+    indexScene(approvalSnap),
+    { snapshot: approvalSnap, selection: emptySelection(), activityHints: {} },
+    null,
+    null,
+    null,
+    { "seat-gpt-lead": 3 },
+  );
+  assert(
+    approvalPriorityItems.some((item) => item.kind === "approval_seal" && item.seatId === "seat-gpt-lead") &&
+      !approvalPriorityItems.some((item) => item.kind === "unread_badge" && item.seatId === "seat-gpt-lead"),
+    "approval_seal takes head-slot priority over unread_badge",
+  );
+
+  return { passed: 5 };
 }

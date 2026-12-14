@@ -112,6 +112,7 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   return (
     <div ref={attachRef} className="flex flex-col gap-2">
       <ChatTimeline
+        key={threadKey}
         entries={entries}
         holdScroll={focused !== null}
         nearBottomRef={nearBottomRef}

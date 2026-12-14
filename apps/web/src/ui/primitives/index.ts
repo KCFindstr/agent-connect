@@ -91,5 +91,5 @@ export type { RewardBurst, RewardBurstInput } from "./rewardBurstStore";
 export { ShapeGlyph } from "./ShapeGlyph";
 export type { ShapeGlyphProps } from "./ShapeGlyph";
 
-export { pushToast, useToastStore } from "./toastStore";
-export type { ToastInput, ToastItem, ToastTone } from "./toastStore";
+export { dismissToastByKey, pushToast, useToastStore } from "./toastStore";
+export type { ToastAvatar, ToastInput, ToastItem, ToastTone } from "./toastStore";

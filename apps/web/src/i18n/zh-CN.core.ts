@@ -295,6 +295,9 @@ export const zhCNCore = {
 
   // ── notices ───────────────────────────────────────────────
   "notices.mention": "{author} 提到了 {target}",
+  "notices.new_message": "{agent} 发来新消息",
+  "notices.new_message.open": "查看对话",
+  "notices.new_message.unread": "{count} 条未读",
   "notices.approval": "{agent} 需要你审批",
   "notices.question": "{agent} 有问题要问你",
   "notices.turn_finished": "{agent} 已完成",

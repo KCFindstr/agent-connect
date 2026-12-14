@@ -7,11 +7,11 @@
  */
 import type { DispatchTarget } from "@acr/shared-types";
 import type { ReactElement } from "react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import type { ChatMessageEntry } from "../../services";
-import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectCoordinator, useChatThread, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
+import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectCoordinator, useChatThread, useChatUnreadStore, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
@@ -67,6 +67,12 @@ export function MobileChatTab(): ReactElement {
   const fallback = options[0] ? parseTarget(options[0].value) : null;
   const target = chosen && options.some((option) => option.value === encodeTarget(chosen)) ? chosen : fallback;
   const threadKey = target ? chatTargetKey(target) : null;
+  useEffect(() => {
+    useChatUnreadStore.getState().setPocketVisibleThread(threadKey);
+    return () => {
+      useChatUnreadStore.getState().setPocketVisibleThread(null);
+    };
+  }, [threadKey]);
   const entries = useChatThread(threadKey);
   const hasOlder = useGuildStore((state) => (threadKey ? (state.chatCursorByThread[threadKey] ?? null) !== null : false));
   const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
@@ -157,6 +163,7 @@ export function MobileChatTab(): ReactElement {
         onChange={(value) => setChatTarget(parseTarget(value))}
       />
       <ChatTimeline
+        key={threadKey ?? "empty"}
         entries={entries}
         nearBottomRef={nearBottomRef}
         richContext={richContext}
