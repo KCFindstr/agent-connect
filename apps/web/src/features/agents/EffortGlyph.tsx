@@ -5,14 +5,11 @@ import { useId } from "react";
 import type { ToneName } from "../../ui";
 import { cx, toneClass } from "../../ui";
 
-export type EffortTierVariant = "ultra" | "persistent";
+export type EffortTierVariant = "persistent";
 
 export function effortTierVariant(level: string | null | undefined): EffortTierVariant | null {
   if (!level) return null;
-  const normalized = level.toLowerCase();
-  if (normalized === "ultra") return "ultra";
-  if (normalized === "persistent") return "persistent";
-  return null;
+  return level.toLowerCase() === "persistent" ? "persistent" : null;
 }
 
 const LEVELS: Readonly<Record<string, { bars: number; tone: ToneName }>> = {
@@ -40,9 +37,9 @@ export function EffortGlyph({
   className?: string;
 }): ReactElement {
   const uid = useId();
-  const variant = effortTierVariant(level);
+  const normalized = level.toLowerCase();
 
-  if (variant === "ultra") {
+  if (normalized === "ultra") {
     const gradId = `effort-ultra-${uid}`;
     return (
       <svg
@@ -82,7 +79,7 @@ export function EffortGlyph({
     );
   }
 
-  if (variant === "persistent") {
+  if (normalized === "persistent") {
     const loopId = `effort-persistent-loop-${uid}`;
     const starId = `effort-persistent-star-${uid}`;
     return (

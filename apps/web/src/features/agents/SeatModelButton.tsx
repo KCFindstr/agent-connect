@@ -70,7 +70,6 @@ export function SeatModelButton({ seat, prefer = "below", size = "md", tone = "n
       popoverLabel={t("agents.model.title", { name: seat.displayName })}
       popoverClassName="w-[17.5rem]"
       className={cx(
-        tier === "ultra" && "pcr-effort-trigger-ultra",
         tier === "persistent" && "pcr-effort-trigger-persistent",
         className,
       )}

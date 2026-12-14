@@ -103,11 +103,10 @@ export function ModelMenu({ modelId, effort, harness, usedModels, onChange }: Mo
                   className={cx(
                     "inline-flex h-6.5 items-center gap-1.5 rounded-lg border-[1.5px] px-2 text-[12px] leading-none font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky",
                     tier === null && (selected ? "border-gold-deep bg-vellum text-ink" : "border-gold/40 text-ink-soft hover:border-gold hover:text-ink"),
-                    tier === "ultra" && "pcr-effort-chip pcr-effort-ultra",
                     tier === "persistent" && "pcr-effort-chip pcr-effort-persistent",
                   )}
                 >
-                  {shown === null ? null : <EffortGlyph level={shown} size={13} inverted={selected && tier !== null} />}
+                  {shown === null ? null : <EffortGlyph level={shown} size={13} inverted={selected && tier === "persistent"} />}
                   {name}
                 </button>
               );

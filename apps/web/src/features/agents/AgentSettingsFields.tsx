@@ -101,14 +101,13 @@ export function AgentSettingsFields({ modelId, effort, harness, usedModels, onCh
                 onClick={() => onChange({ effort: level === "" ? null : level })}
                 className={cx(
                   "pcr-badge",
-                  tier === null ? toneClass(selected ? "gold" : "neutral") : toneClass(tier === "ultra" ? "rose" : "lavender"),
+                  tier === "persistent" ? toneClass("lavender") : toneClass(selected ? "gold" : "neutral"),
                   selected ? "pcr-badge--solid pcr-text-outline" : "pcr-badge--outline",
-                  tier === "ultra" && "pcr-effort-chip pcr-effort-ultra",
                   tier === "persistent" && "pcr-effort-chip pcr-effort-persistent",
                 )}
               >
                 {shown === null || (selected && tier === null) ? null : (
-                  <EffortGlyph level={shown} size={12} inverted={selected && tier !== null} />
+                  <EffortGlyph level={shown} size={12} inverted={selected && tier === "persistent"} />
                 )}
                 {key === null ? level : t(key)}
               </button>

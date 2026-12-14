@@ -1181,35 +1181,19 @@
     filter: drop-shadow(0 0 6px rgb(255 42 133 / 0.5));
   }
 
-  /* Bespoke effort tiers (`ultra` & `persistent`) for Cyberpunk chamfered badges and menu chips */
+  /* Bespoke effort tier (`persistent`) for Cyberpunk chamfered badges and menu chips */
   :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-effort-chip {
     overflow: visible;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-effort-ultra {
-    --cy-rim-paint: linear-gradient(135deg, #fb923c, #ff2a85);
-    --cy-fill-paint: linear-gradient(135deg, rgb(64 16 32 / 0.9), rgb(52 24 14 / 0.88));
-    border-color: transparent;
-    background: transparent;
-    color: #ffd7e6;
-    text-shadow: none;
-    box-shadow: none;
-    filter: drop-shadow(0 0 5px rgb(255 42 133 / 0.45));
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-badge--solid.pcr-effort-ultra {
-    --cy-rim-paint: linear-gradient(135deg, #fde047, #ff2a85, #c084fc);
-    --cy-fill-paint: linear-gradient(125deg, #ea580c 0%, #db2777 56%, #7e22ce 100%);
-    color: #ffffff;
-    filter: drop-shadow(0 0 8px rgb(255 42 133 / 0.68));
-  }
   :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-effort-persistent {
     --cy-rim-paint: linear-gradient(120deg, #22d3ee, #818cf8, #f472b6, #facc15);
-    --cy-fill-paint: linear-gradient(135deg, rgb(14 26 52 / 0.92), rgb(44 16 62 / 0.92));
+    --cy-fill-paint: rgb(7 11 24 / 0.82);
     border-color: transparent;
     background: transparent;
-    color: #f0e7ff;
-    text-shadow: 0 0 6px rgb(168 85 247 / 0.55);
+    color: var(--color-ink);
+    text-shadow: none;
     box-shadow: none;
-    filter: drop-shadow(0 0 7px rgb(34 211 238 / 0.5)) drop-shadow(0 0 10px rgb(192 132 252 / 0.42));
+    filter: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-badge--solid.pcr-effort-persistent {
     --cy-rim-paint: linear-gradient(120deg, #67e8f9, #c084fc, #ff4da6, #fde047);
@@ -1218,39 +1202,22 @@
     text-shadow: 0 0 8px rgb(255 255 255 / 0.45);
     filter: drop-shadow(0 0 9px rgb(34 211 238 / 0.62)) drop-shadow(0 0 14px rgb(217 70 239 / 0.58));
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-effort-trigger-ultra {
-    --cy-rim-paint: linear-gradient(135deg, #fb923c, #ff2a85);
-    --cy-fill-paint: linear-gradient(135deg, rgb(52 14 28 / 0.9), rgb(44 20 12 / 0.88));
-    border-color: transparent;
-    background: transparent;
-    box-shadow: none;
-    filter: drop-shadow(0 0 5px rgb(255 42 133 / 0.45));
-  }
   :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-effort-trigger-persistent {
     --cy-rim-paint: linear-gradient(120deg, #22d3ee, #818cf8, #f472b6, #facc15);
-    --cy-fill-paint: linear-gradient(135deg, rgb(10 22 44 / 0.9), rgb(36 14 54 / 0.88));
+    --cy-fill-paint: rgb(7 11 24 / 0.82);
     border-color: transparent;
     background: transparent;
     box-shadow: none;
-    filter: drop-shadow(0 0 6px rgb(139 92 246 / 0.55));
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-effort-ultra:not(.pcr-badge) {
-    border-color: #ff2a85;
-    background: linear-gradient(135deg, rgb(64 16 32 / 0.9), rgb(52 24 14 / 0.88));
-    color: #ffd7e6;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-effort-ultra:not(.pcr-badge)[aria-checked="true"] {
-    border-color: #fde047;
-    background: linear-gradient(125deg, #ea580c 0%, #db2777 56%, #7e22ce 100%);
-    color: #ffffff;
+    filter: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-effort-persistent:not(.pcr-badge) {
     border-color: transparent;
     background:
-      linear-gradient(135deg, rgb(14 26 52 / 0.94), rgb(44 16 62 / 0.94)) padding-box,
+      linear-gradient(rgb(7 11 24 / 0.88), rgb(7 11 24 / 0.88)) padding-box,
       linear-gradient(120deg, #22d3ee, #818cf8, #f472b6, #facc15, #22d3ee) border-box;
     background-size: 100% 100%, 260% 260%;
-    color: #f0e7ff;
+    color: var(--color-ink);
+    box-shadow: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-effort-persistent:not(.pcr-badge)[aria-checked="true"] {
     border-color: transparent;

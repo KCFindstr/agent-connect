@@ -133,9 +133,14 @@ export function runAgentManagementTests(): { passed: number } {
   assert(effortLabelKey("ultra") === "agents.effort.ultra", "ultra effort resolves to i18n key");
   assert(effortLabelKey("persistent") === "agents.effort.persistent", "persistent effort resolves to i18n key");
   assert(effortLabelKey("PERSISTENT") === "agents.effort.persistent", "effortLabelKey is case-insensitive");
-  assert(effortTierVariant("ultra") === "ultra", "ultra uses bespoke ultra tier styling");
   assert(effortTierVariant("persistent") === "persistent", "persistent uses bespoke persistent tier styling");
-  assert(effortTierVariant("max") === null && effortTierVariant("high") === null && effortTierVariant(null) === null, "standard tiers keep standard stepped bars");
+  assert(
+    effortTierVariant("ultra") === null &&
+      effortTierVariant("max") === null &&
+      effortTierVariant("high") === null &&
+      effortTierVariant(null) === null,
+    "non-persistent tiers keep standard button styling",
+  );
   passed += 1;
 
   return { passed };
