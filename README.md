@@ -8,38 +8,38 @@
 
 > *"Welcome back, Guild Master! Fresh quests are pinned to the board, tea is brewing, and the whole party is already at their desks!"*
 
-Tired of juggling a dozen faceless black terminal tabs? Push open the door to a cozy 3D **Guildhouse** where your local **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** coding CLIs come alive as an anime-inspired party of AI girls. They code side by side at neighboring desks, claim tasks on the Guild Whiteboard, send code reviews to one another, and summon miniature chibi subagents to scout files and run tests, all powered underneath by a local-first Rust daemon.
+No need to wander across a dozen lonely black terminal tabs anymore! Push open the oak doors and welcome your local **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** companions under one cozy 3D **Guildhouse** roof. Inside, your party works side by side at neighboring desks, claims quests from the Guild Whiteboard, trades cross-desk code reviews, and summons miniature chibi helpers to scout files and run test suites—while a local Rust heart quietly tends the hearth and wards underneath.
 
 > [!WARNING]
-> **Unstable Alpha:** Agent Connect! Re: Code is currently an early, unstable alpha release. Features, UI layouts, and driver protocols are evolving rapidly. Testing and bug reports are warmly welcomed, but please avoid running critical or production workflows on it.
+> **Guild Renovation Notice (Unstable Alpha):** This Guildhouse is still in early alpha construction—furnishings, mechanisms, and pact protocols are evolving rapidly. Guild Masters are warmly invited to move in, explore, and drop feedback into the suggestion box (Issues), though life-or-death production quests are best kept elsewhere for now.
 
 ![Sunlit Fantasy Guildhouse: Afternoon sunlight streaming across oak desks while the AI party codes together](./docs/images/en-theme-fantasy.png)
 
-> **100% Local-First, Zero Cloud Middleman:** Every companion runs directly through the official coding CLIs already installed and signed in on your own machine. Your code, chats, and credentials never leave your host for any third-party cloud service.
+> **Pure Local Sanctuary, Zero Cloud Relay:** Every companion channels the official coding CLIs already installed and signed in on your own machine. Your code scrolls, tavern chatter, and sign-in seals remain strictly inside your own domain and never pass through any third-party cloud relay.
 
 ---
 
 ## Chapter 1: Meet Today's Guildhouse Party
 
-Inside the Guildhouse, every Git repository or local folder claims its own **Project Carpet**, and each model family steps in with her own specialty:
+Inside the Guildhouse, every Git repository or local folder unfurls its own **Project Carpet**, where each companion steps up with her signature craft:
 
-- **Claude (Warm Amber Saintess)**
-  > *"May clarity and order bless this refactor. Before we touch a single file, let me inspect the architecture and safeguard every edge case."*
-  A gentle yet unwavering guardian of clean design, deep code reviews, and security boundaries, complete with native file checkpoints and conversation rewind.
-- **GPT / Codex (Silver-White Dragon Verifier)**
-  > *"Leave the heavy builds and test suites to me. No flaky patch slips past this sandbox."*
-  Your relentless builder and verifier with granular sandbox approvals and directly steerable native collab subagent threads.
-- **Gemini / Antigravity (`agy`, Starry Heterochromia Catgirl)**
-  > *"Giant traces? UI screenshots? Ooh, pass them here! Tail up, zooming right into the fix!"*
-  High-energy multimodal troubleshooter who excels at trace/screenshot debugging, rapid UI polish, and reusable async subagents.
-- **Chibi Subagents on Duty!**
-  Whenever a lead delegates a deep file audit or verification pass, miniature chibi helpers pop into the room with smooth entrance animations. Click any subagent to watch her assigned mission, live thinking, and tool calls stream in real time; when she finishes, she curls up in idle standby (`Zzz`) ready to be woken again by a follow-up message until explicitly dismissed.
+- **Xiao Ke · Claude (Tome-Carrying Amber Saintess)**
+  > *"By the rules, a proper greeting first, Guild Master… Tea is warm. Let me read through the architecture carefully and handle every step in good order."*
+  A gentle, rule-bound mainstay you can always count on—excelling at deep architectural review, careful reasoning, and edge-case protection, complete with native file checkpoints and conversation rewind.
+- **White Dragon · GPT / Codex (Cool Silver-White Dragon Senior)**
+  > *"…You're here. Iced coffee is ready. Leave the builds and test suites to me—I'll call you when it's clean. …Eyes on the diff, hands off the horns."*
+  The composed veteran big sister of the hall, armed with granular sandbox approvals and directly steerable collab subagent threads for tough builds and gnarly bugs.
+- **Hagemi · Gemini / Antigravity (`agy`, Zero-Gravity Heterochromia Catgirl)**
+  > *"Morning! Hovering at full energy and extremely ready—giant logs or UI screenshots, toss them here, nya!"*
+  A lively zero-gravity multimodal catgirl who shines at visual debugging, brisk UI polish, creative brushwork, and reusable clone subagents.
+- **Miniature Helpers on Duty!**
+  Whenever a desk lead dispatches a side quest to scout files or verify tests, miniature chibi helpers pop into the hall with a soft entrance shimmer. Click any helper to watch her errand, live musings, and actions unfold; once finished, she curls up for a quiet nap (`Zzz`) ready to be roused by your next whisper until formally dismissed.
 
 ---
 
 ## Chapter 2: One Guildhouse, Three Worlds
 
-New mood, new scenery! Swap across **three complete 3D art packs & UI skins** with time-of-day lighting (Sunlit Morning, Honey Afternoon, Lantern Evening, or Auto): from a sun-drenched fantasy guild hall and bright modern studio to a midnight neon cyberpunk loft.
+New mood, new scenery! Dress the hall in **three complete 3D art packs & UI themes** paired with living window light (Sunlit Morning, Honey Afternoon, Lantern Evening, or following the flow of day and night): from a sun-drenched fantasy lodge and bright modern studio to a midnight neon cyberpunk loft.
 
 | Modern Studio | Cyberpunk Loft |
 | :---: | :---: |
@@ -50,50 +50,50 @@ New mood, new scenery! Swap across **three complete 3D art packs & UI skins** wi
 ## Chapter 3: A Day on a Guild Quest
 
 ### Scene 01: Pin the Quest, Rally the Party
-Open the 3-column **Guild Whiteboard** to post new quests, slice through work with multi-select status filters (`To do`, `In progress`, `In review`, `Blocked`, `Done`), bulk-update cards, and embed visual attachment cards right inside task descriptions. The **Comms Feed** gathers `[Guild]` team chat alongside live read-only mirrors of Codex plans and Claude `TodoWrite` lists, while **Pinned Artifacts** render interactive HTML reports, charts, and diagrams safely inside an isolated sandbox (`acr-artifact://` on desktop) with a one-click **Rendered / Source** toggle.
+Unfold the 3-column **Guild Whiteboard** to post new quests, filter with multi-select status tags (`To do`, `In progress`, `In review`, `Blocked`, `Done`), assign cards in bulk, and pin visual preview cards right inside quest notes. The **Comms Feed** gathers `[Guild]` party discussion alongside live mirrors of Codex battle plans and Claude `TodoWrite` checklists, while **Pinned Artifacts** unfurl interactive HTML reports, charts, and diagrams inside a sealed read-only ward (`acr-artifact://` on desktop) with a one-click **Rendered / Source** flip.
 
 ![Guild Whiteboard 3-Column View: Comms Feed, Multi-Select Quest Checklist, and Sandboxed HTML Artifact Preview](./docs/images/en-artifact-preview.png)
 
-### Scene 02: Split-Screen Teamwork & Surgical Code Reviews
-Press `Ctrl/Cmd+B` or click any companion to dock the **Guild Workbench** beside the 3D room, or expand full-screen into up to **4 resizable split columns** with preserved per-tab scroll positions and MRU tab close history:
+### Scene 02: Side-by-Side Desks & Cross-Desk Patch Reviews
+Press `Ctrl/Cmd+B` or tap any companion to open the **Guild Workbench** beside the 3D hall, or spread across the full screen in up to **4 resizable side-by-side desks** (remembering your scroll spot on every tab and returning to your last visited desk when one closes):
 
-- **Human-Readable Semantic Tool Pills:** Per-CLI backend parsers transform raw JSON tool payloads into crisp, compact pills for file reads, edits, shell commands, searches, MCP calls, and subagents, while keeping a one-click **View raw JSON** switch.
-- **Live Task Bars & Directional Peer Exchanges:** Follow each companion's active plan right above the composer and read clean outgoing/incoming cards whenever teammates `ask` or `handoff` work to each other without noisy duplicate tool cards.
-- **Line, Diff-Side & Image-Region Reviews:** Inspect per-turn and uncommitted diffs with hunk numbers, attach comments to old/new diff lines or boxed regions on screenshots, and click **Ask for peer review** to invite another companion to double-check a patch.
+- **Clean Action Capsules:** Each companion's raw JSON incantations are neatly gathered into readable capsules for file reads, edits, terminal commands, searches, MCP calls, and helpers, with a one-click **View raw JSON** toggle whenever you want to inspect the runes.
+- **Live Quest Checklists & Companion Notes:** Follow each companion's active checklist right above the message box and read clear outgoing/incoming notes whenever party members `ask` or `handoff` work across desks, free of duplicate chatter.
+- **Line-by-Line & Region Patch Reviews:** Flip through per-turn or uncommitted diffs in **Changes & Artifacts**, pin notes directly onto old/new diff gutters or boxed regions of screenshots, and tap **Ask for peer review** to wave another companion over for a second look!
 
 ![Multi-Column Guild Workbench: Live Task Lists, Peer Exchanges, and Inline Diff Reviews](./docs/images/en-workbench-review.png)
 
 ### Scene 03: Quest Complete! Headpats & Secret-Base Decorating
-Celebrate clean merges in the **Reward** tab with treats and headpats to earn Guild Coins and track career stats. Hit `Ctrl/Cmd+Shift+B` anytime to enter **Build Mode**: arrange coding desks, drawing corners, research nooks, quest bells, coffee bars, sofas, cat trees, plants, and project carpets across up to 4,096 floor tiles, rotate pieces in 4 directions (`R`), load presets, undo/redo freely, or share JSON room layouts.
+Celebrate a clean finish in the **Reward** tab with treats and headpats to earn Guild Coins and record career honors. Press `Ctrl/Cmd+Shift+B` anytime to enter **Build Mode**: arrange coding desks, drawing corners, research nooks, quest bells, coffee bars, sofas, cat trees, plants, and project carpets across up to 4,096 floor tiles, rotate pieces in 4 directions (`R`), load curated floorplans, undo/redo freely, or trade JSON blueprints of your secret base.
 
 ![Build Mode: Customize desks, cozy lounge decor, and carpets across your 3D Guildhouse](./docs/images/en-build-mode.png)
 
 ---
 
-## Guild Rules: Cute Outside, Ironclad Rust Inside
+## Chapter 4: Guild Precepts & Protective Wards
 
-Beneath the cozy anime aesthetic sits a security-first Rust core daemon:
+Warm tea and lively chatter aside, the Guildhouse runs on strict pacts and protective wards tended quietly beneath the floorboards by its pure Rust core:
 
-- **Fail-Closed Workspace Trust:** Every newly bound folder starts **Untrusted** in `Manual` approval mode with repo hooks, MCP configs, and custom permissions isolated (your own global user configs stay untouched). After reviewing and trusting a repository, unlock `Auto Workspace`, `Smart`, or per-seat `Full Control` in the 6-tab **Project Showcase**, and opt into isolated per-seat **Git Worktrees** whenever you want parallel branches.
-- **5h / 7d Remaining Quota Rings:** Each portrait on the bottom party strip displays an outer ring tracking the lower remaining percentage across 5-hour and 7-day quota windows; hover to pop up a themed card with exact remaining quotas (up to 2 decimals), model, and status.
-- **Scheduled Auto-Wakes & Custom Personas:** Schedule built-in or custom check-in intervals and craft playful character voices; personas shape tone only and **never** weaken permissions or approval gates.
-- **Optional Remote Access (Pocket Companion & Remote PC):** Disabled by default. Enable over trusted LAN HTTP or your own HTTPS reverse proxy with an Argon2id-hashed passphrase (8+ letters and numbers), a **Keep me signed in** option, and permanent high-contrast QR codes (`Pocket Companion` mobile view vs full `Remote PC`). Remote PC host-file reads outside the workspace pass through a strict canonical sensitive-path blocklist. Headless server mode (`acr-daemon` + `acr companion`) is built in too.
-- **Signed Native Auto-Updates:** Verifies `latest.json` manifests on GitHub Releases with Tauri's `minisign` updater, downloads quietly in the background, and shuts down the daemon and SQLite WAL gracefully before restarting.
+- **Warded New Grounds (Untrusted by Default):** Every newly laid project carpet starts under an **Untrusted · Manual** ward that seals off repository hooks, MCP configs, and custom permission files (leaving the Guild Master's own global user configs untouched). Once you inspect and grant your seal of trust, unlock `Auto Workspace`, `Smart`, or single-desk `Full Control` in the 6-tab **Project Showcase**, and spin up isolated **Git Worktree** stations whenever companions work in parallel.
+- **Party Strip 5h / 7d Stamina Rings:** Every active companion's portrait on the bottom party bar wears a glowing outer ring showing the tighter remaining share across her 5-hour and 7-day quota windows; hover to unfurl her themed namecard with model, live status, and remaining quota down to 2 decimals.
+- **Watch Bells & Distinct Personalities (Auto-Wake & Personas):** Set watch bells for companions to wake on schedule and patrol a project, or visit the Persona Studio to pick and tailor each companion's self-title, form of address, and speaking manner; no matter how playfully or sharp-tongued a companion talks, the Guild's permission wards and approval gates never budge an inch.
+- **Wayfarer's Scrying Crystal (Optional Pocket Companion & Remote PC):** Sealed off by default. When opened for journeys away from your desk, connect over trusted LAN HTTP or your own HTTPS reverse proxy using an Argon2id-sealed passphrase (8+ letters and numbers), complete with **Keep me signed in** and permanent high-contrast pass QR codes (`Pocket Companion` for mobile check-ins vs full `Remote PC`). Out-of-workspace host reads on Remote PC are guarded by a strict canonical forbidden-path roster, and headless garrison mode (`acr-daemon` + `acr companion`) is ready out of the box.
+- **Guild Courier Auto-Renovations (Signed Native Updates):** The courier verifies `latest.json` scrolls on GitHub Releases with Tauri's `minisign` seal, prepares renovation bundles quietly in the background, and tucks away the SQLite WAL ledger and daemon state safely before reopening the doors.
 
-Ready for the full spellbook? Check out the **[User Guide](./docs/user-guide.md)**!
+Ready to explore every mechanism and secret passage? Open the full **[Guild Master's Handbook (User Guide)](./docs/user-guide.md)**!
 
 ---
 
-## Quick Start
+## Moving In (Quick Start)
 
-### Option 1: Install a Prebuilt Desktop Release
+### Option 1: Move Right In (Prebuilt Desktop Installer)
 
-1. Grab the latest installer for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** (checksums published in `SHA256SUMS.txt`).
-2. Launch **Agent Connect! Re: Code** and walk through the **Setup Wizard** to verify your CLIs, bind your first project folder, greet your companions, and send a test prompt.
+1. Claim the latest installer for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** (sealed checksums in `SHA256SUMS.txt`).
+2. Step inside **Agent Connect! Re: Code** and follow the **Move-In Wizard** to check your local CLIs, lay down your first project carpet, greet your party, and exchange your first hello!
 
-### Option 2: Build the Guildhouse From Source
+### Option 2: Raise the Timber Yourself (From Source)
 
-Prerequisites: **Rust** (stable), **Node.js 22+**, **pnpm 12+**, and platform Tauri v2 dependencies (see [Developer Guide](./docs/dev-guide.md#1-prerequisites)).
+Artisan tools required: **Rust** (stable), **Node.js 22+**, **pnpm 12+**, and platform Tauri v2 dependencies (see the [Artisan's Build Guide (Developer Guide)](./docs/dev-guide.md#1-prerequisites)).
 
 ```bash
 git clone https://github.com/KCFindstr/agent-connect.git
@@ -102,39 +102,39 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm dev` starts Vite on `http://localhost:1420`, builds the local `acr` CLI sidecar and desktop binary, and opens the Tauri window with the embedded Rust daemon. Just want to tour the 3D Guildhouse in a browser first with zero setup? Run `pnpm dev:web` to launch the built-in **Demo Sandbox**!
+`pnpm dev` lights up the frontend at `http://localhost:1420`, forges the local `acr` sidecar and desktop binary, and swings open the Guildhouse window with its embedded Rust core. Just want to stroll around the 3D hall empty-handed first? Run `pnpm dev:web` to step into the zero-setup **Guild Courtyard (Demo Sandbox)**!
 
 ---
 
-## Recruitable Coding CLIs
+## Adventurer Roster: Recruitable CLI Companions
 
-Install and sign in to at least one official CLI in your terminal, then click **Check again** in **Settings -> Harnesses & Trust**:
+Install and sign in to at least one official CLI in your terminal, then tap **Check again** under **Settings -> Harnesses & Trust** to complete registration:
 
-| Companion Harness | Install / Docs | Sign-In Command | Tested / Min Version | Signature Abilities |
+| Companion Pact | Official Scroll / Install | Registration Chant | Tested / Min Version | Signature Arts |
 | :--- | :--- | :--- | :--- | :--- |
-| **Claude Code** | [Claude Code](https://code.claude.com/docs) | `claude auth login` | `2.1.346` (min `2.1.340`) | Mid-turn steering, Skills, Plan mode, conversation rewind, native file checkpoint rewind |
-| **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.177.1` (min `0.167.0`) | Mid-turn steering, Skills, Plan mode, conversation rewind, granular sandbox approvals, direct collab subagent threads |
-| **Antigravity (`agy`)** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.5.30` (min `1.5.26`) | Connects over ACP (`agy acp --stdio`); mid-turn steering, reusable sleeping subagents, per-turn diffs |
+| **Claude Code** | [Claude Code](https://code.claude.com/docs) | `claude auth login` | `2.1.346` (min `2.1.340`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, native file checkpoint rewind |
+| **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.177.1` (min `0.167.0`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, granular sandbox approvals, direct collab helper threads |
+| **Antigravity (`agy`)** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.5.30` (min `1.5.26`) | Bound via ACP (`agy acp --stdio`); mid-turn steering, napping reusable clone helpers, per-turn diffs |
 
-- **Shared Folder vs. Separate Worktrees:** Companions share the bound folder by default so edits appear right in your editor. Enable **Use worktrees** under **Project Showcase -> Workspace & Git** whenever you want isolated per-seat Git worktrees.
-- **Quick Spells (Shortcuts):** `Ctrl/Cmd+K` for the **Command Palette**, `Ctrl/Cmd+B` for the **Guild Workbench**, `Ctrl/Cmd+Shift+B` for **Build Mode**, `Ctrl/Cmd+Shift+F` for full-history search, and `H` for **Zen Mode** (full list in **Settings -> Shortcuts**).
+- **Shared Carpet vs. Parallel Worktree Desks:** Companions share the bound folder by default so every stroke appears right in your editor. Flip on **Use worktrees** under **Project Showcase -> Workspace & Git** whenever you want each companion in her own parallel Git worktree station.
+- **Guild Master Chants (Shortcuts):** `Ctrl/Cmd+K` for the **Command Palette**, `Ctrl/Cmd+B` for the **Guild Workbench**, `Ctrl/Cmd+Shift+B` for **Build Mode**, `Ctrl/Cmd+Shift+F` to search past chronicles, and `H` for **Clear Immersion View** (full scroll in **Settings -> Shortcuts**).
 
 ---
 
 ## Guild Archives (Documentation)
 
-| Document | English | 简体中文 |
+| Archive Scroll | English | 简体中文 |
 | :--- | :--- | :--- |
-| **User Guide** (workflows, worktrees, approvals, artifacts, Build Mode, updates, Remote Access) | [`docs/user-guide.md`](./docs/user-guide.md) | [`docs/user-guide.zh-CN.md`](./docs/user-guide.zh-CN.md) |
-| **Developer Guide** (setup, commands, testing, packaging, CI releases, i18n, security checklist) | [`docs/dev-guide.md`](./docs/dev-guide.md) | [`docs/dev-guide.zh-CN.md`](./docs/dev-guide.zh-CN.md) |
-| **Architecture & Driver Protocols** (daemon, 5-axis runtime, wire conventions, native approval policy, drivers, `acr_world` MCP) | [`docs/architecture.md`](./docs/architecture.md) | [`docs/architecture.zh-CN.md`](./docs/architecture.zh-CN.md) |
+| **User Guide** (daily quests, worktrees, approval wards, pinned artifacts, Build Mode, updates, scrying access) | [`docs/user-guide.md`](./docs/user-guide.md) | [`docs/user-guide.zh-CN.md`](./docs/user-guide.zh-CN.md) |
+| **Developer Guide** (workshop setup, dev & trial commands, desktop bundling, CI releases, bilingual rules, ward checklist) | [`docs/dev-guide.md`](./docs/dev-guide.md) | [`docs/dev-guide.zh-CN.md`](./docs/dev-guide.zh-CN.md) |
+| **Architecture & Pact Protocols** (core daemon, 5-axis runtime, wire pacts, native approval mapping, drivers, `acr_world` MCP) | [`docs/architecture.md`](./docs/architecture.md) | [`docs/architecture.zh-CN.md`](./docs/architecture.zh-CN.md) |
 
 ---
 
-## Credits & Licensing
+## Roll of Honor & Licenses
 
-- **Author:** [@KCFindstr](https://github.com/KCFindstr) ([Repository](https://github.com/KCFindstr/agent-connect) | [Issues](https://github.com/KCFindstr/agent-connect/issues))
-- **Source Code:** [MIT License](./LICENSE)
-- **Bundled Art Packs:** `CC BY-NC-SA 4.0` (see [`NOTICE.md`](./NOTICE.md) for provenance manifests and pack boundaries)
-- **Character Design Credits:** Original AI Gijinka concepts by **[ZipZipPipe](https://space.bilibili.com/4168597)** (Bilibili UID `4168597`); chibi sprite references adapted from **[CrossPet](https://github.com/lokicorvus/crosspet)** by `lokicorvus` (`CC BY-NC-SA 4.0`).
-- **Disclaimer:** Unofficial open-source community project. Not affiliated with Anthropic, OpenAI, or Google.
+- **Founding Guild Master (Author):** [@KCFindstr](https://github.com/KCFindstr) ([Guild Hall (Repository)](https://github.com/KCFindstr/agent-connect) | [Quest Board (Issues)](https://github.com/KCFindstr/agent-connect/issues))
+- **Source Code Pact:** [MIT License](./LICENSE)
+- **Bundled Art Packs Pact:** `CC BY-NC-SA 4.0` (see [`NOTICE.md`](./NOTICE.md) for full provenance manifests and pack boundaries)
+- **Character Design Credits:** Companion concepts by **[ZipZipPipe](https://space.bilibili.com/4168597)** (Bilibili UID `4168597`); chibi sprite references adapted from **[CrossPet](https://github.com/lokicorvus/crosspet)** by `lokicorvus` (`CC BY-NC-SA 4.0`).
+- **Notice:** Unofficial open-source fan guild project, unaffiliated with Anthropic, OpenAI, or Google.
