@@ -24,7 +24,12 @@ import { collectMarkdownRefs, resolveMarkdownRefs } from "../shared/markdownRefs
 import { AgentChip } from "../shared/RichChips";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { WhiteboardComposer } from "./WhiteboardComposer";
-import { type WhiteboardChannelFilter, useWhiteboardDraftStore } from "./whiteboardDrafts";
+import {
+  type WhiteboardChannelFilter,
+  useWhiteboardDraftStore,
+  whiteboardPostAuthorDisplay,
+  whiteboardPostAuthorSeatId,
+} from "./whiteboardDrafts";
 
 type ChannelFilter = WhiteboardChannelFilter;
 
@@ -44,12 +49,10 @@ function PostCard({
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
   const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
-  const displayAuthor =
-    post.authorSeatId === null && preferredUserName
-      ? preferredUserName
-      : post.authorLabel;
+  const displayAuthor = whiteboardPostAuthorDisplay(post, preferredUserName);
   const undelivered = post.undelivered?.map((id) => seatsById.get(id)?.displayName ?? id) ?? [];
   const native = post.channel === "native_projection";
+  const resolvedSeatId = whiteboardPostAuthorSeatId(post);
   const extraMentionSeatIds = useMemo(() => {
     if (post.mentionSeatIds.length === 0) return [];
     const doc = parseMarkdown(post.contentMd);
@@ -104,7 +107,7 @@ function PostCard({
         <MarkdownLite
           text={post.contentMd}
           className="text-[13px] leading-relaxed text-ink"
-          richContext={post.authorSeatId ? { projectId: post.projectId, seatId: post.authorSeatId } : { projectId: post.projectId }}
+          richContext={resolvedSeatId ? { projectId: post.projectId, seatId: resolvedSeatId } : { projectId: post.projectId }}
         />
         {undelivered.length > 0 ? (
           <p role="status" className="text-[12px] leading-snug text-rose-deep">
@@ -420,16 +423,19 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
               <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
             ) : (
               <ol aria-label={t("whiteboard.pane.comms")} className="flex flex-col gap-2">
-                {posts.map((post) => (
+                {posts.map((post) => {
+                  const seatId = whiteboardPostAuthorSeatId(post);
+                  return (
                   <PostCard
                     key={post.postId}
                     post={post}
-                    author={post.authorSeatId ? (seatsById.get(post.authorSeatId) ?? null) : null}
+                    author={seatId ? (seatsById.get(seatId) ?? null) : null}
                     seatsById={seatsById}
                     snapshot={snapshot}
                     interactive={interactive}
                   />
-                ))}
+                  );
+                })}
               </ol>
             )}
           </div>

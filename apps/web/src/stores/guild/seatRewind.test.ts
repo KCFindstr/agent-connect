@@ -14,6 +14,20 @@ function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`seatRewind: ${message}`);
 }
 
+async function waitUntil(
+  predicate: () => boolean,
+  label: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`seatRewind: timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 export async function runSeatRewindTests(): Promise<{ passed: number }> {
   let passed = 0;
   const previousState = useGuildStore.getState();
@@ -24,6 +38,11 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
   useChatUnreadStore.getState().reset();
 
   try {
+    // Isolate from any prior store suite's module-scoped hydration flags (e.g. `needsSecondaryHydration`).
+    useGuildStore.getState().applyClientEvent({ kind: "scope_reset", credentialChanged: true });
+    useToastStore.setState({ toasts: [] });
+    useChatUnreadStore.getState().reset();
+
     // 1. Files-only rewind (`conversation: false`) leaves chat entries and unread counters intact.
     {
       const seatId = SEAT_CLAUDE;
@@ -293,12 +312,19 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
 
       // Simulate Companion transient disconnect while Desktop performs undos, then reconnect snapshot.
       useGuildStore.getState().applyClientEvent({ kind: "scope_reset", transientDisconnect: true });
+      assert(
+        useGuildStore.getState().hydration === "loading",
+        "transient disconnect enters loading until secondary hydration finishes",
+      );
       useGuildStore.getState().applyClientEvent({
         kind: "snapshot",
         snapshot: { ...demoSnapshot, daemonEpoch: 5 },
         reconcileActivity: true,
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await waitUntil(
+        () => useGuildStore.getState().hydration === "ready",
+        "Companion reconnect secondary hydration",
+      );
 
       assert(
         (useGuildStore.getState().chatByThread[SEAT_CLAUDE] ?? []).map((e) => e.id).join(",") === "rc-u1,rc-a1",
@@ -328,12 +354,14 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
       const claudeEntry2: ChatEntry = { ...agentMessage(SEAT_CLAUDE, "Claude", "Reply 1", "2026-12-14T00:00:02Z"), id: "lag-a1", seq: 2, turnId: "lag-t1" };
       const claudeEntry3: ChatEntry = { ...humanMessage("Turn 2", "delivered", "2026-12-14T00:00:03Z"), id: "lag-u2", seq: 3, turnId: "lag-t2" };
       let shouldFail = true;
+      let fetchAttempts = 0;
       const lagClient: DaemonClient = {
         ...baseDemo,
         mode: "companion",
         subscribe: () => () => undefined,
         dispose: () => undefined,
         getChatHistoryPage: async () => {
+          fetchAttempts += 1;
           if (shouldFail) throw new Error("transient network error");
           return { threads: { [SEAT_CLAUDE]: [claudeEntry1, claudeEntry2] }, cursors: { [SEAT_CLAUDE]: null } };
         },
@@ -352,7 +380,8 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
       });
 
       useGuildStore.getState().applyClientEvent({ kind: "chat_resync_needed", daemonEpoch: 6 });
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await waitUntil(() => fetchAttempts === 1, "failed resync fetch attempt");
+      await new Promise((resolve) => setTimeout(resolve, 0));
       assert(
         (useGuildStore.getState().chatByThread[SEAT_CLAUDE] ?? []).length === 3 && SEAT_GPT in useGuildStore.getState().chatByThread,
         "failed resync fetch must never wipe cached chat threads",
@@ -360,7 +389,12 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
 
       shouldFail = false;
       useGuildStore.getState().applyClientEvent({ kind: "chat_resync_needed", daemonEpoch: 6 });
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await waitUntil(
+        () =>
+          fetchAttempts === 2 &&
+          (useGuildStore.getState().chatByThread[SEAT_CLAUDE] ?? []).map((e) => e.id).join(",") === "lag-u1,lag-a1",
+        "successful chat_resync_needed reconciliation",
+      );
       assert(
         (useGuildStore.getState().chatByThread[SEAT_CLAUDE] ?? []).map((e) => e.id).join(",") === "lag-u1,lag-a1" &&
           !(SEAT_GPT in useGuildStore.getState().chatByThread),
@@ -378,13 +412,19 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
       const reply: ChatEntry = { ...agentMessage(seat, "Claude", "Missed"), id: "missed", seq: 75 };
       let server = [...history, reply];
       const requests: Array<number | undefined> = [];
+      let inFlight = 0;
       installClient({
         ...baseDemo,
         mode: "companion",
         getChatHistoryPage: async (query) => {
-          requests.push(query?.beforeSeq);
-          const entries = server.filter((entry) => entry.seq! < (query?.beforeSeq ?? Infinity)).slice(-(query?.limit ?? 32));
-          return { threads: { [seat]: entries }, cursors: { [seat]: entries[0]?.seq ?? null } };
+          inFlight += 1;
+          try {
+            requests.push(query?.beforeSeq);
+            const entries = server.filter((entry) => entry.seq! < (query?.beforeSeq ?? Infinity)).slice(-(query?.limit ?? 32));
+            return { threads: { [seat]: entries }, cursors: { [seat]: entries[0]?.seq ?? null } };
+          } finally {
+            inFlight -= 1;
+          }
         },
       }, () => undefined);
       useChatUnreadStore.getState().reset();
@@ -392,7 +432,9 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
         hydration: "ready", confirmedEpoch: 6, chatByThread: { [seat]: history }, chatCursorByThread: { [seat]: 11 },
       });
       const sync = async () => {
+        const beforeCount = requests.length;
         useGuildStore.getState().applyClientEvent({ kind: "chat_resync_needed", daemonEpoch: 6 });
+        await waitUntil(() => requests.length > beforeCount && inFlight === 0, "lag recovery chat history fetch");
         await new Promise((resolve) => setTimeout(resolve, 0));
       };
       await sync();

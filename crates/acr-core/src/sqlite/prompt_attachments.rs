@@ -33,6 +33,21 @@ pub async fn authorize_upload(
     }
 }
 
+pub async fn authorize_remove(
+    tx: &mut Transaction<'_, Sqlite>,
+    principal: &Principal,
+) -> CoreResult<bool> {
+    if matches!(principal, Principal::Desktop) {
+        return Ok(true);
+    }
+    if principal.has_desktop_authority() {
+        super::devices::verify_remote_desktop_grant_tx(tx, principal).await?;
+        return Ok(true);
+    }
+    authorize_upload(tx, principal).await?;
+    Ok(false)
+}
+
 pub async fn authorize_read(
     tx: &mut Transaction<'_, Sqlite>,
     principal: &Principal,

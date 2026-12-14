@@ -3,6 +3,8 @@ import {
   buildTaskEditSavePlan,
   toggleQuestStatusSelection,
   useWhiteboardDraftStore,
+  whiteboardPostAuthorDisplay,
+  whiteboardPostAuthorSeatId,
 } from "./whiteboardDrafts";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -152,6 +154,49 @@ export function runQuestAttachmentsTests(): { passed: number } {
     assert(sel.length === 0, "clicking all resets back to all");
     sel = toggleQuestStatusSelection(["blocked"], "blocked");
     assert(sel.length === 0, "deselecting the last active status falls back to all");
+    passed += 1;
+  }
+
+  // 7. Native projection posts keep their CLI/source author label and resolve sourceInstanceId for avatars.
+  {
+    const nativePost = {
+      channel: "native_projection" as const,
+      authorSeatId: null,
+      sourceInstanceId: "seat-gemini-lead",
+      authorLabel: "Antigravity",
+    };
+    assert(
+      whiteboardPostAuthorDisplay(nativePost, "岛风风") === "Antigravity",
+      "native_projection post must never replace source_label with preferredUserName",
+    );
+    assert(
+      whiteboardPostAuthorSeatId(nativePost) === "seat-gemini-lead",
+      "native_projection post resolves sourceInstanceId for seat avatar",
+    );
+    const humanGuildPost = {
+      channel: "guild" as const,
+      authorSeatId: null,
+      sourceInstanceId: null,
+      authorLabel: "Guild Master",
+    };
+    assert(
+      whiteboardPostAuthorDisplay(humanGuildPost, "岛风风") === "岛风风",
+      "human guild post still displays preferredUserName",
+    );
+    assert(
+      whiteboardPostAuthorDisplay(humanGuildPost, "   ") === "Guild Master",
+      "blank preferredUserName falls back to authorLabel",
+    );
+    const agentGuildPost = {
+      channel: "guild" as const,
+      authorSeatId: "seat-claude-lead",
+      sourceInstanceId: null,
+      authorLabel: "Claude",
+    };
+    assert(
+      whiteboardPostAuthorDisplay(agentGuildPost, "岛风风") === "Claude",
+      "agent guild post keeps agent authorLabel",
+    );
     passed += 1;
   }
 

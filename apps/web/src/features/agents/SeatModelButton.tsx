@@ -6,9 +6,9 @@ import type { ReactElement } from "react";
 import { useI18n } from "../../i18n";
 import { healthFor, useGuildStore, useHarnessHealth, useRuntime } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
-import { GuildBadgeMenu, type BadgeSize, type BadgeVariant, type ToneName } from "../../ui";
+import { GuildBadgeMenu, type BadgeSize, type BadgeVariant, type ToneName, cx } from "../../ui";
 import { defaultEffortOf, defaultModelLabel, modelLabel } from "../harness/harnessModel";
-import { EffortGlyph } from "./EffortGlyph";
+import { EffortGlyph, effortTierVariant } from "./EffortGlyph";
 import { ModelMenu } from "./ModelMenu";
 import { effortLabelKey } from "./modelChoices";
 
@@ -52,6 +52,7 @@ export function SeatModelButton({ seat, prefer = "below", size = "md", tone = "n
   const health = healthFor(useHarnessHealth((state) => state.health), seat.harness);
   const level = effort === "" ? defaultEffortOf(health, seat.modelSlug) : effort;
   const levelKey = level === null ? null : effortLabelKey(level);
+  const tier = effortTierVariant(level);
   const model = useSeatModelLabel(seat);
   const text = level === null ? model : `${model} · ${levelKey === null ? level : t(levelKey)}`;
   const changeLabel = t("agents.model.change", { model: text });
@@ -68,7 +69,11 @@ export function SeatModelButton({ seat, prefer = "below", size = "md", tone = "n
       title={title ? `${title} · ${changeLabel}` : changeLabel}
       popoverLabel={t("agents.model.title", { name: seat.displayName })}
       popoverClassName="w-[17.5rem]"
-      className={className}
+      className={cx(
+        tier === "ultra" && "pcr-effort-trigger-ultra",
+        tier === "persistent" && "pcr-effort-trigger-persistent",
+        className,
+      )}
       icon={showIcon ? <Cpu size={iconSize} strokeWidth={2.4} /> : undefined}
       trigger={
         <>

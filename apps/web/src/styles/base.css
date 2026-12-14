@@ -6,6 +6,11 @@
     height: 100%;
   }
 
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+
   html {
     scrollbar-color: var(--color-gold) var(--color-vellum);
     scrollbar-width: thin;
@@ -61,11 +66,10 @@
 }
 
 @layer components {
-  /* Opt-in warm scrollbar for any scroll container. */
+  /* Opt-in warm scrollbar for any scroll container (keep default overscroll chaining so nested tables/code scroll outer panes). */
   .pcr-scroll {
     scrollbar-color: var(--color-gold) transparent;
     scrollbar-width: thin;
-    overscroll-behavior: contain;
   }
   .pcr-scroll::-webkit-scrollbar {
     width: 10px;

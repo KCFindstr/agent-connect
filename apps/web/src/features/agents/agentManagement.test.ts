@@ -4,6 +4,8 @@ import { MAX_ACTIVE_AGENTS_PER_PROJECT } from "@acr/shared-types";
 import { isProjectTrusted, modeNeedsTrust } from "../shared/projectTrust";
 import { activeEntryCount, groupTrustEntries } from "../trust/trustReviewModel";
 import { addAgentApprovalModes, defaultAgentName, formForPreset, freeStations, isValidAgentName, isValidModelId, openRoles, seatDraftOf } from "./agentDraft";
+import { effortTierVariant } from "./EffortGlyph";
+import { effortLabelKey } from "./modelChoices";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`agentManagement: ${message}`);
@@ -125,6 +127,15 @@ export function runAgentManagementTests(): { passed: number } {
   assert(groups[0]?.groups.map(({ kind }) => kind).join() === "hooks,permission,skill", "what can run comes first, and an unknown kind counts as a permission");
   assert(groups[0]?.groups[2]?.items.map(({ name }) => name).join() === "a,b", "entries are sorted and not repeated");
   assert(activeEntryCount(groups) === 2, "hooks and the unknown kind are active, skills and instructions are not");
+  passed += 1;
+
+  // Effort localization & bespoke visual tier classification
+  assert(effortLabelKey("ultra") === "agents.effort.ultra", "ultra effort resolves to i18n key");
+  assert(effortLabelKey("persistent") === "agents.effort.persistent", "persistent effort resolves to i18n key");
+  assert(effortLabelKey("PERSISTENT") === "agents.effort.persistent", "effortLabelKey is case-insensitive");
+  assert(effortTierVariant("ultra") === "ultra", "ultra uses bespoke ultra tier styling");
+  assert(effortTierVariant("persistent") === "persistent", "persistent uses bespoke persistent tier styling");
+  assert(effortTierVariant("max") === null && effortTierVariant("high") === null && effortTierVariant(null) === null, "standard tiers keep standard stepped bars");
   passed += 1;
 
   return { passed };

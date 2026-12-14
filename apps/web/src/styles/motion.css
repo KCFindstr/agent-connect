@@ -319,6 +319,49 @@
   }
 }
 
+@keyframes pcr-prism-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes pcr-prism-sheen {
+  0%,
+  52% {
+    transform: translateX(-160%) skewX(-24deg);
+    opacity: 0;
+  }
+  64% {
+    opacity: 0.72;
+  }
+  84% {
+    transform: translateX(220%) skewX(-24deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(220%) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes pcr-prism-star {
+  0%,
+  100% {
+    opacity: 0.82;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root:not([data-reduce-motion="false"]) *:not(.pcr-motion-essential),
   :root:not([data-reduce-motion="false"]) *::before,

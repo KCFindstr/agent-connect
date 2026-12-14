@@ -18,7 +18,7 @@ use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::DaemonEpoch;
 use acr_core::policy::{AttachmentKind, Principal, PromptAttachment};
 use acr_core::sqlite::prompt_attachments::{
-    authorize_read, authorize_upload, decode_attachment, ATTACHMENT_FIELDS,
+    authorize_read, authorize_remove, authorize_upload, decode_attachment, ATTACHMENT_FIELDS,
 };
 use acr_core::sqlite::SqliteStore;
 use chrono::{TimeDelta, Utc};
@@ -411,7 +411,7 @@ impl AttachmentStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        authorize_upload(&mut tx, principal).await?;
+        let has_desktop_authority = authorize_remove(&mut tx, principal).await?;
         let sha: Option<String> = sqlx::query_scalar(
             "DELETE FROM prompt_attachments
             WHERE attachment_id = ? AND (? OR owner = ?) AND NOT EXISTS (
@@ -419,7 +419,7 @@ impl AttachmentStore {
             ) RETURNING sha256",
         )
         .bind(id)
-        .bind(matches!(principal, Principal::Desktop))
+        .bind(has_desktop_authority)
         .bind(principal.canonical_id())
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -1486,5 +1486,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path.extension().unwrap(), "txt");
+    }
+
+    #[tokio::test]
+    async fn remote_pc_desktop_authority_can_remove_desktop_draft_attachment_until_revoked() {
+        let fixture = Fixture::new(1024).await;
+        let scopes = vec![acr_core::policy::COMPANION_DESKTOP_SCOPE.to_string()];
+        fixture
+            .store
+            .enroll_device(&"remote-pc".into(), "Remote PC", &scopes)
+            .await
+            .unwrap();
+        let remote_pc = Principal::RemoteDevice {
+            device_id: "remote-pc".into(),
+            scopes,
+        };
+        let desktop_draft = fixture
+            .files
+            .add(&fixture.store, &Principal::Desktop, "draft.txt", b"hello".into())
+            .await
+            .unwrap();
+        fixture
+            .files
+            .remove(&fixture.store, &remote_pc, &desktop_draft.attachment_id)
+            .await
+            .unwrap();
+
+        let second_draft = fixture
+            .files
+            .add(&fixture.store, &Principal::Desktop, "draft2.txt", b"world".into())
+            .await
+            .unwrap();
+        fixture.store.revoke_device("remote-pc").await.unwrap();
+        assert_eq!(
+            code(
+                fixture
+                    .files
+                    .remove(&fixture.store, &remote_pc, &second_draft.attachment_id)
+                    .await
+            ),
+            RejectionCode::Unauthorized
+        );
     }
 }

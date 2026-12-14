@@ -448,3 +448,26 @@ export const useWhiteboardDraftStore = create<WhiteboardDraftsState>()((set, get
 
   resetAll: () => set({ ...EMPTY_STATE }),
 }));
+
+export function whiteboardPostAuthorSeatId(post: {
+  channel: "guild" | "native_projection";
+  authorSeatId: string | null;
+  sourceInstanceId?: string | null;
+}): string | null {
+  return post.authorSeatId ?? (post.channel === "native_projection" ? (post.sourceInstanceId ?? null) : null);
+}
+
+export function whiteboardPostAuthorDisplay(
+  post: {
+    channel: "guild" | "native_projection";
+    authorSeatId: string | null;
+    authorLabel: string;
+  },
+  preferredUserName: string,
+): string {
+  const customUser = preferredUserName.trim();
+  if (post.channel !== "native_projection" && post.authorSeatId === null && customUser) {
+    return customUser;
+  }
+  return post.authorLabel;
+}

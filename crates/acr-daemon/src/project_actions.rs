@@ -435,4 +435,81 @@ mod tests {
         assert_eq!(finished.steps_sent, 2);
         daemon.graceful_shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn remote_pc_desktop_only_scope_can_manage_and_run_project_quests() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let epoch = daemon.daemon_epoch();
+        let project_id = "proj-starter-guild";
+        let scopes = vec![acr_core::policy::COMPANION_DESKTOP_SCOPE.to_string()];
+        daemon
+            .store()
+            .enroll_device(&"dev-remote-pc".into(), "Remote PC", &scopes)
+            .await
+            .unwrap();
+        let remote_pc = Principal::RemoteDevice {
+            device_id: "dev-remote-pc".into(),
+            scopes,
+        };
+
+        let action = daemon
+            .save_project_action(
+                &remote_pc,
+                serde_json::from_value(json!({
+                    "projectId": project_id,
+                    "name": "Remote Quest",
+                    "icon": null,
+                    "inputs": [],
+                    "steps": [
+                        {"target": {"kind": "seat", "seatId": "seat-gpt-lead"}, "text": "Hello", "waitForPrevious": false}
+                    ]
+                }))
+                .unwrap(),
+                epoch,
+            )
+            .await
+            .unwrap();
+
+        let listed = daemon
+            .list_project_actions(&remote_pc, project_id)
+            .await
+            .unwrap();
+        assert!(listed.iter().any(|item| item.id == action.id));
+
+        let run = daemon
+            .run_project_action(
+                &remote_pc,
+                RunProjectAction {
+                    id: action.id.clone(),
+                    inputs: Default::default(),
+                },
+                epoch,
+            )
+            .await
+            .unwrap();
+        let runs = daemon
+            .list_project_action_runs(
+                &remote_pc,
+                ProjectActionRunsQuery {
+                    action_id: action.id.clone(),
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(runs.items.iter().any(|item| item.run_id == run.run_id));
+
+        daemon
+            .stop_project_action_run(&remote_pc, &run.run_id, epoch)
+            .await
+            .unwrap();
+        daemon
+            .delete_project_action(&remote_pc, &action.id, epoch)
+            .await
+            .unwrap();
+        daemon.graceful_shutdown().await.unwrap();
+    }
 }

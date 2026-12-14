@@ -103,6 +103,7 @@ export const enInspector = {
   "agents.effort.xhigh": "Extra high",
   "agents.effort.max": "Maximum",
   "agents.effort.ultra": "Ultra",
+  "agents.effort.persistent": "Persistent",
   "agents.model.title": "Model of {name}",
   "agents.model.newSession": "Starts a new session",
   "agents.model.change": "Model: {model}",

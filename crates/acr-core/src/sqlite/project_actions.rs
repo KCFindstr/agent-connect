@@ -616,9 +616,7 @@ async fn access(
     match principal {
         Principal::Desktop => Ok(Vec::new()),
         Principal::RemoteDevice { scopes, .. }
-            if scopes
-                .iter()
-                .any(|value| value == scope || value == "companion:*") =>
+            if crate::policy::scopes_permit_action(scopes, scope) =>
         {
             verified_remote_scopes_tx(tx, principal, scope, Some(project), None).await
         }
