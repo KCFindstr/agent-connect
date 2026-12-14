@@ -34,6 +34,7 @@ pub(super) struct PinnedSessionResources {
     pub active_worktree: Option<String>,
     pub conversation: Option<String>,
     pub locale: String,
+    pub policy_revision: acr_core::ids::PolicyRevision,
 }
 
 pub(super) enum PinnedCommand {
@@ -44,6 +45,7 @@ pub(super) enum PinnedCommand {
 pub(super) struct PinnedSessionHandle {
     pub cmd_tx: mpsc::Sender<PinnedCommand>,
     pub cwd: String,
+    pub connection_id: String,
 }
 
 fn evict_one_subagent_if_full(subagents: &mut Vec<SubagentSummary>) {
@@ -551,17 +553,7 @@ impl RuntimeManager {
         self.clear_background_tasks(&seat_id).await;
         self.clear_seat_subagents(&seat_id).await;
         self.on_seat_turn_finished(&seat_id, Utc::now()).await;
-        self.update_seat_axes_with_fence(
-            &seat_id,
-            TransportState::Stopped,
-            SessionBindingState::Unbound,
-            Some(res.fence),
-            None,
-            Vec::new(),
-            None,
-            Vec::new(),
-        )
-        .await;
+        self.finalize_stopped_seat_axes(&seat_id, res.fence).await;
         self.notify_dispatch();
     }
 
@@ -619,6 +611,7 @@ impl RuntimeManager {
             PinnedSessionHandle {
                 cmd_tx,
                 cwd: res.cwd.clone(),
+                connection_id: res.fence.connection_id.clone(),
             },
         );
         let mgr = Arc::clone(self);

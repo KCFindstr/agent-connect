@@ -15,8 +15,8 @@ import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectC
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
-import { draftKey, readDraft, restoreDraftText } from "../inspector/composer/drafts";
-import { stashDraft } from "../inspector/composer/promptHistory";
+import { draftKey } from "../inspector/composer/drafts";
+import { editResendChatMessage } from "../inspector/composer/editResendMessage";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
 import { BackgroundTasksBar } from "../inspector/BackgroundTasksBar";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
@@ -125,17 +125,17 @@ export function MobileChatTab(): ReactElement {
     },
     [dispatchTarget, submitPrompt],
   );
+  const editSeatId = target?.kind === "pod"
+    ? (projectCoordinator(snapshot, target.projectId)?.seatId ?? null)
+    : (target?.seatId ?? null);
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!dispatchTarget || !entry.text.trim()) return;
-      const key = draftKey("quick", dispatchTarget);
-      const current = readDraft(key).text;
-      if (current.trim().length > 0 && current !== entry.text) {
-        stashDraft(key, current);
-      }
-      restoreDraftText(key, entry.text);
+      const hasEditablePayload =
+        entry.text.trim().length > 0 || (entry.delivery === "queued" && (entry.attachments?.length ?? 0) > 0);
+      if (!dispatchTarget || !hasEditablePayload) return;
+      void editResendChatMessage(entry, draftKey("quick", dispatchTarget), editSeatId);
     },
-    [dispatchTarget],
+    [dispatchTarget, editSeatId],
   );
 
   const podCoordinator = target?.kind === "pod" ? projectCoordinator(snapshot, target.projectId) : null;

@@ -994,8 +994,14 @@ export function createCompanionClient(): DaemonClient {
     },
     updateQueuedPrompt: async (request) => send("POST /api/v1/prompt-queue/update",
       { body: { expectedDaemonEpoch: queueEpoch(), request } }, isUpdateQueuedPromptResult),
-    cancelQueuedPrompt: async (operationId) => send("POST /api/v1/prompt-queue/:operationId/cancel",
-      { params: { operationId }, body: { expectedDaemonEpoch: queueEpoch() } }, isCancelQueuedPromptResult),
+    cancelQueuedPrompt: async (operationId, expectedRevision) => send("POST /api/v1/prompt-queue/:operationId/cancel",
+      {
+        params: { operationId },
+        body: {
+          expectedDaemonEpoch: queueEpoch(),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        },
+      }, isCancelQueuedPromptResult),
     steerQueuedPrompt: async (operationId) => send("POST /api/v1/prompt-queue/:operationId/steer",
       { params: { operationId }, body: { expectedDaemonEpoch: queueEpoch() } }, isSteerQueuedPromptResult),
     listRewindPoints: (seatId) =>

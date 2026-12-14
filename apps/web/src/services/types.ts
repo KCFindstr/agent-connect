@@ -297,6 +297,8 @@ export interface ChatMessageEntry extends ChatEntryBase {
   text: string;
   delivery?: ChatDeliveryState;
   clientRequestId?: string;
+  /** Daemon operation id for human prompts (used to cancel queued prompts before editing). */
+  operationId?: string;
 }
 
 export interface ChatToolCallEntry extends ChatEntryBase {
@@ -475,7 +477,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   setSeatModel(seatId: SeatId, modelId: string, effort: string | null): Promise<void>;
   listQueuedPrompts(seatId: SeatId): Promise<QueuedPrompt[]>;
   updateQueuedPrompt(request: UpdateQueuedPrompt): Promise<UpdateQueuedPromptResult>;
-  cancelQueuedPrompt(operationId: string): Promise<CancelQueuedPromptResult>;
+  cancelQueuedPrompt(operationId: string, expectedRevision?: number): Promise<CancelQueuedPromptResult>;
   steerQueuedPrompt(operationId: string): Promise<SteerQueuedPromptResult>;
   listRewindPoints(seatId: SeatId): Promise<RewindPoint[]>;
   rewindSeat(request: RewindRequest): Promise<RewindResult>;

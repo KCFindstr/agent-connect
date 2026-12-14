@@ -490,9 +490,17 @@ export function createTauriClient(): DaemonClient {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("update_queued_prompt", { request, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    cancelQueuedPrompt: async (operationId) => {
+    cancelQueuedPrompt: async (operationId, expectedRevision) => {
       const expectedDaemonEpoch = await epoch();
-      return invokeFenced("cancel_queued_prompt", { operationId, expectedDaemonEpoch }, expectedDaemonEpoch);
+      return invokeFenced(
+        "cancel_queued_prompt",
+        {
+          operationId,
+          expectedDaemonEpoch,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        },
+        expectedDaemonEpoch,
+      );
     },
     steerQueuedPrompt: async (operationId) => {
       const expectedDaemonEpoch = await epoch();

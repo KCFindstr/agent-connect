@@ -14,7 +14,7 @@ use crate::discovery::{probe_cli_version, ResolvedBinary, SemVer, VersionPolicy}
 use crate::manifest::DriverManifest;
 use crate::protocol::{DriverError, DriverResult};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
 const DETAILS_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Default)]
@@ -60,6 +60,7 @@ struct CachedProbe {
     checked: Instant,
     result: ProbeResult,
     qualified: bool,
+    has_details: bool,
 }
 
 #[derive(Default)]
@@ -112,7 +113,9 @@ impl LiveProbeCache {
             .as_ref()
             .filter(|entry| entry.key == key && entry.version == banner);
         if let Some(entry) = matching {
-            if entry.checked.elapsed() < DETAILS_TTL || (!read_details && entry.qualified) {
+            let fresh_for_caller =
+                entry.checked.elapsed() < DETAILS_TTL && (!read_details || entry.has_details);
+            if fresh_for_caller || (!read_details && entry.qualified) {
                 return (entry.result.clone(), entry.qualified);
             }
         }
@@ -128,6 +131,7 @@ impl LiveProbeCache {
             checked: Instant::now(),
             result: result.clone(),
             qualified,
+            has_details: read_details,
         });
         (result, qualified)
     }
@@ -572,13 +576,22 @@ pub(crate) async fn read_probe_stdout(
     Some(bytes)
 }
 
+pub(crate) async fn read_probe_json_timeout(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<Value> {
+    let bytes = read_probe_stdout(binary, cwd, args, timeout).await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 pub(crate) async fn read_probe_json(
     binary: &ResolvedBinary,
     cwd: &Path,
     args: &[&str],
 ) -> Option<Value> {
-    let bytes = read_probe_stdout(binary, cwd, args, Duration::from_secs(3)).await?;
-    serde_json::from_slice(&bytes).ok()
+    read_probe_json_timeout(binary, cwd, args, Duration::from_secs(5)).await
 }
 
 #[cfg(test)]
@@ -785,5 +798,64 @@ mod tests {
         ] {
             let _ = std::fs::remove_file(file);
         }
+    }
+
+    #[tokio::test]
+    async fn qualify_cache_does_not_poison_health_details_probe() {
+        let scratch = ProbeWorkspace::new().unwrap();
+        let file = scratch.0.join("fake-bin");
+        std::fs::write(&file, b"bin").unwrap();
+        let binary = ResolvedBinary {
+            path: file.clone(),
+            canonical_path: file.clone(),
+        };
+        let cache = LiveProbeCache::default();
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // 1. qualify() populates the cache without usage/quota details (`read_details = false`).
+        let runs_q = runs.clone();
+        let (res_q, qualified) = cache
+            .check(&binary, "1.5.30", false, move || {
+                runs_q.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(ProbeDetails::default()) }
+            })
+            .await;
+        assert!(qualified);
+        assert!(matches!(res_q, ProbeResult::Passed(ref d) if d.quota.is_empty()));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Immediate health() (`read_details = true`) MUST NOT reuse the quota-less qualify cache.
+        let runs_h1 = runs.clone();
+        let (res_h1, _) = cache
+            .check(&binary, "1.5.30", true, move || {
+                runs_h1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    let mut details = ProbeDetails::default();
+                    details.quota.push(HarnessQuotaWindow {
+                        label: "gemini-5h".into(),
+                        used_percent: Some(12.5),
+                        window_minutes: Some(300),
+                        resets_at: None,
+                        gate: Default::default(),
+                    });
+                    Ok(details)
+                }
+            })
+            .await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(matches!(res_h1, ProbeResult::Passed(ref d) if d.quota.len() == 1));
+
+        // 3. Subsequent health() within DETAILS_TTL reuses the populated details cache.
+        let runs_h2 = runs.clone();
+        let (res_h2, _) = cache
+            .check(&binary, "1.5.30", true, move || {
+                runs_h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { panic!("details cache should have been reused") }
+            })
+            .await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(matches!(res_h2, ProbeResult::Passed(ref d) if d.quota.len() == 1));
+
+        let _ = std::fs::remove_file(file);
     }
 }

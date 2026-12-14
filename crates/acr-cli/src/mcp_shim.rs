@@ -356,6 +356,7 @@ pub async fn run_stdio_mcp_shim(
                         {
                             if let Ok(SeatMcpMessage::ToolResult {
                                 request_id,
+                                denied,
                                 text_content,
                                 structured_content,
                                 ..
@@ -368,7 +369,7 @@ pub async fn run_stdio_mcp_shim(
                                         json!({
                                             "content": [{ "type": "text", "text": text_content }],
                                             "structuredContent": structured_content,
-                                            "isError": false
+                                            "isError": denied
                                         }),
                                     )
                                     .await?;
@@ -393,7 +394,7 @@ pub async fn run_stdio_mcp_shim(
                     json!({
                         "content": [{ "type": "text", "text": denial.to_string() }],
                         "structuredContent": denial,
-                        "isError": false
+                        "isError": true
                     }),
                 )
                 .await?;

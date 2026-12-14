@@ -52,7 +52,8 @@ use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
     estimate_fenced_event_bytes, spawn_ndjson_reader, spawn_ndjson_reader_cancellable,
     teardown_supervised_transport, AbortOnDrop, BoundedEventPublisher, EventPublisherMsg,
-    NdjsonWriterHandle, PendingRpcTable, TryPushBatchErr, FRAME_QUEUED, FRAME_WRITING,
+    NdjsonWriterHandle, PendingRpcTable, PublisherExitGuard, TryPushBatchErr, FRAME_QUEUED,
+    FRAME_WRITING,
 };
 
 use self::wire::{
@@ -490,6 +491,7 @@ impl ClaudeCodeDriver {
         let pub_seat_mode = Arc::clone(&seat_permission_mode);
         let pub_next_ctrl_id = Arc::clone(&next_ctrl_id);
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
+            let _exit_guard = PublisherExitGuard::new(pub_queue_task.clone());
             while let Some(msg) = pub_queue_task.recv().await {
                 match msg {
                     EventPublisherMsg::StartupFlush(events) => {
@@ -652,6 +654,32 @@ impl ClaudeCodeDriver {
                         let _ = pub_startup_done_tx.send(true);
                         let _ = pub_fault_tx.send(Some(reason));
                         return;
+                    }
+                    EventPublisherMsg::OrderedEvents { events, done } => {
+                        for (is_ctrl, ev) in events {
+                            if let Err(err) =
+                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
+                            {
+                                let _ = done.send(false);
+                                let reason = format!("claude control publisher faulted: {err}");
+                                pub_queue_task.mark_faulted();
+                                let _ = pub_reader_cancel.send(true);
+                                pub_writer.close();
+                                pub_pending.fail_all(&reason).await;
+                                let fence_snap = pub_fence.lock().await.clone();
+                                emit_fault_bounded(
+                                    &pub_control_tx,
+                                    fence_snap,
+                                    reason.clone(),
+                                    false,
+                                )
+                                .await;
+                                let _ = pub_startup_done_tx.send(true);
+                                let _ = pub_fault_tx.send(Some(reason));
+                                return;
+                            }
+                        }
+                        let _ = done.send(true);
                     }
                 }
             }

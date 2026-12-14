@@ -15,7 +15,48 @@ import { pushToast } from "../../../ui";
 import type { DraftFile, RefusedFile } from "./attachmentModel";
 import { MAX_FILES, MAX_FILE_BYTES, MAX_FILE_BYTES_REMOTE, guessKind, sortFiles } from "./attachmentModel";
 import { readDraft, subscribeDrafts, writeDraft } from "./drafts";
+import { updateStashedDraftFile } from "./promptHistory";
 import { postPromptDrop } from "./webview2";
+
+export type DraftFileUploadSettlement =
+  | { ok: true; attachment: PromptAttachment }
+  | { ok: false; errorMessage: string };
+
+/**
+ * Applies an asynchronous upload completion or failure to `fileKey` in either the active draft
+ * or its stashed full draft (if the draft was stashed while the upload was still in flight).
+ * Only calls `discard` when the file is no longer present in either active or stashed drafts.
+ */
+export function settleDraftFileUpload(
+  draftKey: string,
+  fileKey: string,
+  result: DraftFileUploadSettlement,
+  discard: (attachment: PromptAttachment) => void,
+): void {
+  const apply = (item: DraftFile): DraftFile =>
+    result.ok
+      ? {
+          ...item,
+          name: result.attachment.name,
+          kind: result.attachment.kind,
+          sizeBytes: result.attachment.sizeBytes,
+          state: "ready",
+          attachment: result.attachment,
+        }
+      : { ...item, state: "failed", error: result.errorMessage };
+
+  const activeFiles = readDraft(draftKey).files;
+  if (activeFiles.some((item) => item.key === fileKey)) {
+    writeDraft(draftKey, { files: activeFiles.map((item) => (item.key === fileKey ? apply(item) : item)) });
+    return;
+  }
+  if (updateStashedDraftFile(draftKey, fileKey, apply)) {
+    return;
+  }
+  if (result.ok) {
+    discard(result.attachment);
+  }
+}
 
 const REFUSED: Readonly<Record<RefusedFile["reason"], TranslationKey>> = {
   empty: "composer.files.empty",
@@ -78,24 +119,18 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
       for (const file of take) {
         const key = randomId("file");
         const kind = guessKind(file.type, file.name);
-        const draft: DraftFile = { key, name: file.name, kind, sizeBytes: file.size, state: "adding", attachment: null, previewUrl: kind === "image" ? URL.createObjectURL(file) : null, error: null };
-        change((now) => [...now, draft]);
+        const pendingFile: DraftFile = { key, name: file.name, kind, sizeBytes: file.size, state: "adding", attachment: null, previewUrl: kind === "image" ? URL.createObjectURL(file) : null, error: null };
+        change((now) => [...now, pendingFile]);
         void file
           .arrayBuffer()
           .then((buffer) => getClient().addPromptAttachment({ name: file.name, bytes: new Uint8Array(buffer) }))
           .then(
-            (attachment) => {
-              if (!current().some((item) => item.key === key)) {
-                discard(attachment);
-                return;
-              }
-              change((now) => now.map((item) => (item.key === key ? { ...item, name: attachment.name, kind: attachment.kind, sizeBytes: attachment.sizeBytes, state: "ready", attachment } : item)));
-            },
-            (error: unknown) => change((now) => now.map((item) => (item.key === key ? { ...item, state: "failed", error: toDaemonClientError(error).message } : item))),
+            (attachment) => settleDraftFileUpload(draft, key, { ok: true, attachment }, discard),
+            (error: unknown) => settleDraftFileUpload(draft, key, { ok: false, errorMessage: toDaemonClientError(error).message }, discard),
           );
       }
     },
-    [supported, maxBytes, change, current, discard],
+    [supported, maxBytes, change, current, discard, draft],
   );
 
   /** A pick or desktop drop the daemon refused as a whole, for example one file too large. */

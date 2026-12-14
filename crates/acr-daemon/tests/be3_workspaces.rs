@@ -1625,3 +1625,212 @@ async fn prune_cleans_empty_worktree_directory_and_relative_gitdir() {
 
     fx.daemon.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn removing_or_pruning_worktree_clears_only_affected_sleeping_seat_session_id() {
+    const GEMINI: &str = "seat-gemini-lead";
+    let drivers: Vec<Arc<dyn AgentDriver>> = [
+        HarnessKind::ClaudeCode,
+        HarnessKind::Codex,
+        HarnessKind::Acp,
+    ]
+    .into_iter()
+    .map(|harness| Arc::new(FakeDriver::new(harness)) as Arc<dyn AgentDriver>)
+    .collect();
+    let fx = boot_with(drivers).await;
+    let repo = fx.repo();
+    make_repo(&repo);
+    fx.bind(&repo).await;
+    fx.set_use_worktrees(true).await;
+
+    // 1. Run one turn on CLAUDE (main repo), GPT (worktree 1), and GEMINI (worktree 2) so all
+    //    three sleep with valid `fence.harness_session_id`.
+    let op_claude = fx.run(CLAUDE, "claude main repo turn").await;
+    let op_gpt = fx.run(GPT, "gpt worktree turn").await;
+    let op_gemini = fx.run(GEMINI, "gemini worktree turn").await;
+    let claude_cwd = fx.cwd(&op_claude).await;
+    let gpt_cwd = fx.cwd(&op_gpt).await;
+    let gemini_cwd = fx.cwd(&op_gemini).await;
+    assert_ne!(gpt_cwd, claude_cwd);
+    assert_ne!(gemini_cwd, claude_cwd);
+    assert_ne!(gpt_cwd, gemini_cwd);
+
+    let claude_sid = fx
+        .daemon
+        .runtime()
+        .get_snapshot(CLAUDE)
+        .await
+        .unwrap()
+        .fence
+        .harness_session_id
+        .expect("CLAUDE sleeping seat should retain its harness_session_id");
+    let gpt_sid = fx
+        .daemon
+        .runtime()
+        .get_snapshot(GPT)
+        .await
+        .unwrap()
+        .fence
+        .harness_session_id
+        .expect("GPT sleeping seat should retain its harness_session_id");
+    let gemini_sid = fx
+        .daemon
+        .runtime()
+        .get_snapshot(GEMINI)
+        .await
+        .unwrap()
+        .fence
+        .harness_session_id
+        .expect("GEMINI sleeping seat should retain its harness_session_id");
+    assert_ne!(gpt_sid, gemini_sid);
+
+    // 2. Single worktree removal (`remove_worktree`) clears GPT's sleeping session ID immediately
+    //    without touching CLAUDE (main repo) or GEMINI (other worktree).
+    let listed = fx.worktrees().await;
+    let gpt_wt = listed
+        .iter()
+        .find(|wt| wt.seat_id == GPT)
+        .expect("GPT worktree listed");
+    fx.daemon
+        .remove_worktree(&LOCAL, fx.removal(gpt_wt))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fx.daemon
+            .runtime()
+            .get_snapshot(GPT)
+            .await
+            .unwrap()
+            .fence
+            .harness_session_id,
+        None,
+        "remove_worktree must immediately clear the affected sleeping seat's harness_session_id"
+    );
+    assert_eq!(
+        fx.daemon
+            .runtime()
+            .get_snapshot(CLAUDE)
+            .await
+            .unwrap()
+            .fence
+            .harness_session_id
+            .as_deref(),
+        Some(claude_sid.as_str()),
+        "remove_worktree must not affect another seat on the main repo"
+    );
+    assert_eq!(
+        fx.daemon
+            .runtime()
+            .get_snapshot(GEMINI)
+            .await
+            .unwrap()
+            .fence
+            .harness_session_id
+            .as_deref(),
+        Some(gemini_sid.as_str()),
+        "remove_worktree must not affect another seat's sleeping worktree session"
+    );
+
+    // 3. Give GPT a fresh worktree with a dirty file (so batch prune skips it), then run
+    //    `prune_project_worktrees` to remove GEMINI's clean worktree.
+    let op_gpt_new = fx.run(GPT, "gpt fresh worktree turn").await;
+    let gpt_new_cwd = PathBuf::from(fx.cwd(&op_gpt_new).await);
+    std::fs::write(gpt_new_cwd.join("dirty.txt"), "keep me\n").unwrap();
+    let gpt_new_sid = fx
+        .daemon
+        .runtime()
+        .get_snapshot(GPT)
+        .await
+        .unwrap()
+        .fence
+        .harness_session_id
+        .expect("GPT should have a new harness_session_id");
+
+    let pruned = fx
+        .daemon
+        .prune_project_worktrees(&LOCAL, PROJECT)
+        .await
+        .unwrap();
+    assert_eq!(pruned.removed_count, 1);
+    assert_eq!(pruned.skipped_dirty_count, 1);
+    assert!(pruned.errors.is_empty(), "{:?}", pruned.errors);
+
+    assert_eq!(
+        fx.daemon
+            .runtime()
+            .get_snapshot(GEMINI)
+            .await
+            .unwrap()
+            .fence
+            .harness_session_id,
+        None,
+        "prune_project_worktrees must immediately clear the pruned sleeping seat's harness_session_id"
+    );
+    assert_eq!(
+        fx.daemon
+            .runtime()
+            .get_snapshot(GPT)
+            .await
+            .unwrap()
+            .fence
+            .harness_session_id
+            .as_deref(),
+        Some(gpt_new_sid.as_str()),
+        "prune_project_worktrees must not clear a seat whose worktree was kept"
+    );
+
+    // 4. Removing an older unattached worktree belonging to a seat that has already switched to
+    //    a newer session/workspace must preserve the seat's newer session ID.
+    let project_repo = fx
+        .daemon
+        .store()
+        .get_project(&PROJECT.into())
+        .await
+        .unwrap()
+        .repo_path
+        .unwrap();
+    let gpt_wt_id_old = format!("wt-old-{}", Uuid::new_v4());
+    let old_wt_path = fx.root.join("old-wt-missing");
+    fx.daemon
+        .store()
+        .record_managed_worktree(&acr_core::sqlite::ManagedWorktree {
+            worktree_id: gpt_wt_id_old.clone(),
+            project_id: PROJECT.into(),
+            seat_id: GPT.into(),
+            repo_path: project_repo.clone(),
+            repo_common_dir: PathBuf::from(&project_repo)
+                .join(".git")
+                .to_string_lossy()
+                .into_owned(),
+            worktree_path: old_wt_path.to_string_lossy().into_owned(),
+            branch_ref: "refs/heads/acr/old-switched".into(),
+            base_oid: "0000000000000000000000000000000000000000".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    let listed_again = fx.worktrees().await;
+    let old_wt = listed_again
+        .iter()
+        .find(|wt| wt.worktree_id == gpt_wt_id_old)
+        .expect("old unattached worktree listed");
+    fx.daemon
+        .remove_worktree(&LOCAL, fx.removal(old_wt))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.daemon
+            .runtime()
+            .get_snapshot(GPT)
+            .await
+            .unwrap()
+            .fence
+            .harness_session_id
+            .as_deref(),
+        Some(gpt_new_sid.as_str()),
+        "removing an old worktree must not clear a seat that switched to a newer worktree/session"
+    );
+
+    fx.daemon.graceful_shutdown().await.unwrap();
+}

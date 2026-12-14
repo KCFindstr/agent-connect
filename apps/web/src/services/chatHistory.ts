@@ -61,11 +61,19 @@ export function compareChatEntries(a: ChatEntry, b: ChatEntry): number {
 function enrichChatEntry(primary: ChatEntry, secondary: ChatEntry): ChatEntry {
   const seq = positiveSeq(primary) === null ? positiveSeq(secondary) : null;
   const attachments = primary.attachments === undefined ? secondary.attachments : undefined;
-  if (seq === null && attachments === undefined) return primary;
+  const operationId =
+    primary.kind === "message" &&
+    secondary.kind === "message" &&
+    primary.operationId === undefined &&
+    secondary.operationId !== undefined
+      ? secondary.operationId
+      : undefined;
+  if (seq === null && attachments === undefined && operationId === undefined) return primary;
   return {
     ...primary,
     ...(seq !== null ? { seq } : {}),
     ...(attachments !== undefined ? { attachments } : {}),
+    ...(operationId !== undefined ? { operationId } : {}),
   };
 }
 
@@ -207,6 +215,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
     case "user":
       return {
         ...base, kind: "message", author: "human", authorLabel: "Guild Master", seatId: null, text: entry.text,
+        operationId: id,
         ...(entry.clientRequestId === null ? {} : { clientRequestId: entry.clientRequestId }),
         delivery: entry.delivery ?? (turnStatus === "failed" ? "failed" : turnStatus === "indeterminate" ? "unknown" : "delivered"),
       };

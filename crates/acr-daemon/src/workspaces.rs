@@ -385,6 +385,12 @@ impl DaemonHandle {
                 }
                 self.take_worktree_away(&worktree, &contents, false).await?;
                 self.store().forget_managed_worktree(&worktree).await?;
+                self.runtime()
+                    .invalidate_seat_resume_binding_for_cwd(
+                        &worktree.seat_id,
+                        &worktree.worktree_path,
+                    )
+                    .await;
                 Ok::<_, CoreError>(true)
             }
             .await;
@@ -499,6 +505,9 @@ impl DaemonHandle {
             .take_worktree_away(&worktree, &contents, holds_work)
             .await?;
         self.store().forget_managed_worktree(&worktree).await?;
+        self.runtime()
+            .invalidate_seat_resume_binding_for_cwd(&worktree.seat_id, &worktree.worktree_path)
+            .await;
         self.management_updated("worktree_removed");
         Ok(RemoveWorktreeOutcome {
             worktree_id: worktree.worktree_id,

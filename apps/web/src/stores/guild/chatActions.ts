@@ -114,7 +114,11 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         const ack = await origin.client.admitOperation(request);
         // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
         if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return null;
-        upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered" });
+        upsert(threadKey, {
+          ...optimistic,
+          ...(ack.operationId ? { operationId: ack.operationId } : {}),
+          delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered",
+        });
         set((state) => {
           const next = { ...state.pendingSubmitByThread };
           if (ack.accepted && ack.delivery === "started") {

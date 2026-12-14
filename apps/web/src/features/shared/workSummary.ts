@@ -357,30 +357,58 @@ function operationMatchesTarget(
   return thread === undefined || thread.kind === "lead";
 }
 
+function hasInlineLiveIndicator(
+  all: readonly ChatEntry[],
+  lastActiveIndex: number,
+  lastActive: ChatEntry,
+): boolean {
+  if (lastActive.turnStatus !== "streaming") return false;
+  if (lastActive.kind === "thinking") return true;
+  if (lastActive.kind === "activity") return lastActive.activity !== "compacted";
+  if (lastActive.kind === "tool_call") {
+    if (lastActive.status === "running") return true;
+    // A settled tool call at the end of a multi-entry work run is rendered inside a live
+    // WorkGroupCard whose header already shows the pulsing live status and elapsed timer.
+    for (let i = lastActiveIndex - 1; i >= 0; i -= 1) {
+      const prev = all[i];
+      if (!prev || prev.kind === "status" || isSuppressedPeerMessageToolCall(prev)) continue;
+      return isWorkEntry(prev) && prev.turnId === lastActive.turnId;
+    }
+    return false;
+  }
+  return false;
+}
+
 /**
- * Start timestamp of an active turn that has not yet emitted a streaming thinking, tool, or reply
- * row (the quiet gap right after a prompt is delivered). `null` once streaming output appears, when
- * a prompt is queued (agent asleep/stopped/busy), or when an inline approval card is already waiting.
+ * Start timestamp of an active turn whose visible tail does not already render its own live
+ * indicator (the initial wait after delivery, a streaming assistant reply that may pause to
+ * think or invoke suppressed tools like `world_message_agent`, or a standalone settled tool call).
+ * Returns `null` when an inline thinking/activity/tool/work-group row is already animating, when
+ * only a queued prompt exists with no active turn, or when an inline approval card is waiting.
  */
 export function pendingTurnSince(
   all: readonly ChatEntry[],
-  runtime: Pick<SeatRuntimeSnapshot, "activeOperation" | "derivedAnimation" | "pendingApprovals" | "updatedAt" | "userPaused"> | null,
+  runtime: (Pick<SeatRuntimeSnapshot, "activeOperation" | "derivedAnimation" | "pendingApprovals" | "updatedAt" | "userPaused"> & {
+    subagents?: SeatRuntimeSnapshot["subagents"];
+  }) | null,
   target?: PendingTurnTarget,
   pendingSubmittedAt?: string | null,
 ): string | null {
   if (runtime && runtime.pendingApprovals.length > 0) return null;
   let lastRaw: ChatEntry | undefined;
   let lastActive: ChatEntry | undefined;
+  let lastActiveIndex = -1;
   for (let i = all.length - 1; i >= 0; i -= 1) {
     const candidate = all[i];
     if (!candidate || candidate.kind === "status" || isSuppressedPeerMessageToolCall(candidate)) continue;
     if (lastRaw === undefined) lastRaw = candidate;
     if (!isNonActiveUserEntry(candidate)) {
       lastActive = candidate;
+      lastActiveIndex = i;
       break;
     }
   }
-  if (lastActive && lastActive.turnStatus === "streaming" && !(lastActive.kind === "message" && lastActive.author === "human")) {
+  if (lastActive && hasInlineLiveIndicator(all, lastActiveIndex, lastActive)) {
     return null;
   }
   const op = runtime?.activeOperation ?? null;
@@ -410,6 +438,25 @@ export function pendingTurnSince(
   }
   if ((!target || target.kind === "seat") && !op && runtime?.derivedAnimation === "running_turn") {
     return runtime.updatedAt;
+  }
+  // Background subagent threads run independently of `activeOperation`; honor their live state.
+  if (
+    target?.kind === "child" &&
+    lastActive &&
+    lastActive.turnStatus === "streaming" &&
+    !(lastActive.kind === "message" && lastActive.author === "human") &&
+    runtime?.subagents?.some((child) => child.childId === target.childId && child.lifecycleState === "running")
+  ) {
+    return lastActive.createdAt;
+  }
+  // Only fall back to an unsettled streaming entry when no authoritative runtime snapshot exists yet.
+  if (
+    runtime === null &&
+    lastActive &&
+    lastActive.turnStatus === "streaming" &&
+    !(lastActive.kind === "message" && lastActive.author === "human")
+  ) {
+    return lastActive.createdAt;
   }
   // Bridge the gap between `admitOperation` returning `"started"` and `SeatRuntimeUpdated` arriving.
   if (

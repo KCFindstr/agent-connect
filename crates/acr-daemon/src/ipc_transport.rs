@@ -129,7 +129,14 @@ impl LocalIpcRouter {
                             )
                             .await
                         {
-                            let _ = fence_err;
+                            tracing::warn!(
+                                seat_id = %session.seat_id,
+                                connection_id = %session.connection_id,
+                                policy_revision = session.policy_revision,
+                                tool_name = %tool_name,
+                                error = %fence_err,
+                                "SeatMcp tool call rejected by live session fence"
+                            );
                             crate::mcp_tools::McpToolOutcome::denied(
                                 "session_fence_invalid",
                                 "reconnect_active_seat_session",

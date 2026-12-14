@@ -229,6 +229,12 @@ pub struct QueuedPrompt {
     pub held: Option<PromptHold>,
     #[serde(default)]
     pub is_command: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_attributed_context: bool,
+    /// True when every attachment on this queued prompt is available and owned by the caller's
+    /// principal (so cancelling and re-submitting as a new operation can reuse them losslessly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments_reattachable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

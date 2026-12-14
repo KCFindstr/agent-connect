@@ -143,7 +143,11 @@ function MessageView({
       entry.delivery === "unknown" ||
       entry.turnStatus === "failed" ||
       entry.turnStatus === "interrupted");
-  const canEditResend = human && Boolean(onEditResendMessage) && entry.text.trim().length > 0 && entry.delivery !== "sending";
+  const canEditResend =
+    human &&
+    Boolean(onEditResendMessage) &&
+    (entry.text.trim().length > 0 || (entry.delivery === "queued" && attachments.length > 0)) &&
+    entry.delivery !== "sending";
   const hasToolbar = canCopy || canRetry || canEditResend || Boolean(actions);
 
   const hoverToolbar = hasToolbar ? (
@@ -185,8 +189,8 @@ function MessageView({
         <button
           type="button"
           onClick={() => onEditResendMessage(entry)}
-          aria-label={t("chat.message.editResend")}
-          title={t("chat.message.editResend")}
+          aria-label={t(entry.delivery === "queued" ? "composer.queue.edit" : "chat.message.editResend")}
+          title={t(entry.delivery === "queued" ? "composer.queue.edit" : "chat.message.editResend")}
           className={MESSAGE_ACTION_BTN_CLASS}
         >
           <Pencil size={11} aria-hidden="true" />

@@ -32,16 +32,25 @@ impl SqliteStore {
     ) -> CoreResult<Vec<QueuedPrompt>> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
         queue_access(&mut tx, principal, seat_id, "companion:read").await?;
+        let caller_owner = principal.canonical_id();
         let sql = format!(
             "SELECT {ATTACHMENTS_JSON_SQL} AS attachments, o.op_id, o.principal_id, o.input_ref, o.created_at, o.queue_revision,
                     s.user_paused, s.user_asleep,
-                    EXISTS (SELECT 1 FROM approvals a WHERE a.seat_id = o.seat_id AND a.decision_state = 'pending') AS approval
+                    EXISTS (SELECT 1 FROM approvals a WHERE a.seat_id = o.seat_id AND a.decision_state = 'pending') AS approval,
+                    NOT EXISTS (
+                        SELECT 1 FROM operation_attachments r
+                        JOIN prompt_attachments a ON a.attachment_id = r.attachment_id
+                        JOIN prompt_attachment_blobs b ON b.sha256 = a.sha256
+                        WHERE r.operation_id = o.op_id
+                          AND (a.owner != ?1 OR b.available = 0)
+                    ) AS attachments_reattachable
              FROM operations o JOIN seat_instances s ON s.seat_id = o.seat_id
-             WHERE o.seat_id = ? AND o.kind = 'user_prompt' AND o.state = 'queued'
+             WHERE o.seat_id = ?2 AND o.kind = 'user_prompt' AND o.state = 'queued'
                AND o.queue_claimed_epoch IS NULL
              ORDER BY o.queue_priority, o.created_at_ms, o.rowid",
         );
         let rows = sqlx::query(&sql)
+            .bind(&caller_owner)
             .bind(seat_id)
             .fetch_all(&mut *tx)
             .await
@@ -61,6 +70,12 @@ impl SqliteStore {
                 } else {
                     None
                 };
+                let has_attributed_context = intent.attributed_context_json().is_some()
+                    || matches!(
+                        &intent.input,
+                        PromptInputEnvelope::RegistryCommand { request }
+                            if request.structured_args.is_some()
+                    );
                 Ok(QueuedPrompt {
                     operation_id: row.get("op_id"),
                     seat_id: seat_id.into(),
@@ -77,6 +92,8 @@ impl SqliteStore {
                     created_at: parse_rfc3339(&row.get::<String, _>("created_at"))?,
                     held,
                     is_command: matches!(&intent.input, PromptInputEnvelope::RegistryCommand { .. }),
+                    has_attributed_context,
+                    attachments_reattachable: Some(row.get("attachments_reattachable")),
                 })
             })
             .collect()
@@ -214,14 +231,32 @@ impl SqliteStore {
         principal: &Principal,
         operation_id: &str,
     ) -> CoreResult<(String, Outcome)> {
+        self.cancel_queued_prompt_checked(principal, operation_id, None)
+            .await
+    }
+
+    pub async fn cancel_queued_prompt_checked(
+        &self,
+        principal: &Principal,
+        operation_id: &str,
+        expected_revision: Option<i64>,
+    ) -> CoreResult<(String, Outcome)> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let (seat, queued, _, _) = queue_operation(&mut tx, principal, operation_id).await?;
+        let (seat, queued, revision, _) = queue_operation(&mut tx, principal, operation_id).await?;
         if !queued {
             return Ok((seat, Outcome::AlreadyStarted));
+        }
+        if let Some(expected) = expected_revision {
+            if revision != expected {
+                return Err(CoreError::rejected(
+                    RejectionCode::RevisionConflict,
+                    "The queued prompt has changed",
+                ));
+            }
         }
         finish_queue_operation(&mut tx, operation_id, "interrupted", None).await?;
         tx.commit().await.map_err(storage)?;
@@ -683,5 +718,188 @@ mod native_command_tests {
             store.list_queued_prompts(&principal, seat).await.unwrap()[1].text,
             "/review changed"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_prompt_checked_rejects_stale_revision_and_keeps_newer_edit() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let seat = "seat-claude-lead";
+        let principal = Principal::Desktop;
+        for (id, text) in [("lead-running", "first"), ("queued-item", "v1 text")] {
+            store
+                .admit_operation(
+                    &principal,
+                    &OperationAdmissionRequest {
+                        client_request_id: id.into(),
+                        input: PromptInputEnvelope::LiteralPrompt {
+                            text: text.into(),
+                            attributed_context: Vec::new(),
+                        },
+                        target: DispatchTarget::Seat {
+                            seat_id: seat.into(),
+                        },
+                        expected_turn_id: None,
+                        mentions: Vec::new(),
+                        artifact_mentions: Vec::new(),
+                        attachment_ids: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let rows = store.list_queued_prompts(&principal, seat).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let target = &rows[1];
+        assert_eq!(target.revision, 1);
+
+        // Second client updates queued prompt in place from rev 1 -> rev 2.
+        let (_, update_outcome) = store
+            .update_queued_prompt(
+                &principal,
+                &UpdateQueuedPrompt {
+                    operation_id: target.operation_id.clone(),
+                    expected_revision: 1,
+                    text: "v2 edited in queue".into(),
+                    mentions: Vec::new(),
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_outcome, Outcome::Updated);
+
+        // First client's edit-cancel carrying stale expected_revision=1 must fail with
+        // RevisionConflict and leave v2 intact in the queue.
+        let conflict = store
+            .cancel_queued_prompt_checked(&principal, &target.operation_id, Some(1))
+            .await
+            .expect_err("stale revision must reject edit-cancel");
+        assert!(matches!(
+            conflict,
+            CoreError::Rejected {
+                code: RejectionCode::RevisionConflict,
+                ..
+            }
+        ));
+        let after_conflict = store.list_queued_prompts(&principal, seat).await.unwrap();
+        assert_eq!(after_conflict.len(), 2);
+        assert_eq!(after_conflict[1].text, "v2 edited in queue");
+        assert_eq!(after_conflict[1].revision, 2);
+
+        // Unchecked remove (`expected_revision: None`) still cancels unconditionally.
+        let (_, cancel_outcome) = store
+            .cancel_queued_prompt(&principal, &target.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(cancel_outcome, Outcome::Cancelled);
+        assert_eq!(
+            store.list_queued_prompts(&principal, seat).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn list_queued_prompts_checks_attachment_ownership_per_remote_device() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let seat = "seat-claude-lead";
+        let scopes = vec!["companion:read".to_string(), "companion:write".to_string()];
+        let now = Utc::now();
+        for (device_id, label) in [("phone-a", "Phone A"), ("phone-b", "Phone B")] {
+            sqlx::query(
+                "INSERT INTO device_grants (device_id, label, scopes_json, created_at, created_at_ms, last_seen_at, last_seen_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(device_id)
+            .bind(label)
+            .bind(serde_json::to_string(&scopes).unwrap())
+            .bind(now.to_rfc3339())
+            .bind(now.timestamp_millis())
+            .bind(now.to_rfc3339())
+            .bind(now.timestamp_millis())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        let principal_a = Principal::RemoteDevice {
+            device_id: "phone-a".into(),
+            scopes: scopes.clone(),
+        };
+        let principal_b = Principal::RemoteDevice {
+            device_id: "phone-b".into(),
+            scopes,
+        };
+
+        // Seed an attachment owned specifically by `device:phone-a`.
+        sqlx::query(
+            "INSERT INTO prompt_attachment_blobs (sha256, size_bytes, available, created_at_ms)
+             VALUES (?, ?, 1, ?)",
+        )
+        .bind("sha-device-a")
+        .bind(64i64)
+        .bind(now.timestamp_millis())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO prompt_attachments (attachment_id, sha256, owner, name, mime, kind, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind("att-device-a")
+        .bind("sha-device-a")
+        .bind(principal_a.canonical_id())
+        .bind("note.txt")
+        .bind("text/plain")
+        .bind("text")
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Admit a queued prompt with device A's attachment.
+        store
+            .admit_operation(
+                &principal_a,
+                &OperationAdmissionRequest {
+                    client_request_id: "dev-a-queued".into(),
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: "Check attached note".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    target: DispatchTarget::Seat {
+                        seat_id: seat.into(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                    attachment_ids: vec!["att-device-a".into()],
+                },
+            )
+            .await
+            .unwrap();
+
+        // Same device A can re-attach its own file on cancel+resend.
+        let rows_a = store.list_queued_prompts(&principal_a, seat).await.unwrap();
+        assert_eq!(rows_a.len(), 1);
+        assert_eq!(rows_a[0].attachments_reattachable, Some(true));
+
+        // Another Companion device B cannot re-attach device A's file.
+        let rows_b = store.list_queued_prompts(&principal_b, seat).await.unwrap();
+        assert_eq!(rows_b.len(), 1);
+        assert_eq!(rows_b[0].attachments_reattachable, Some(false));
+
+        // Desktop principal also does not own device A's file.
+        let rows_desktop = store
+            .list_queued_prompts(&Principal::Desktop, seat)
+            .await
+            .unwrap();
+        assert_eq!(rows_desktop.len(), 1);
+        assert_eq!(rows_desktop[0].attachments_reattachable, Some(false));
     }
 }

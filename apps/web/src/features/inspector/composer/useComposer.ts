@@ -58,9 +58,11 @@ import {
   addDraftArtifactMention,
   consumeDraftContext,
   draftKey,
+  hasDraftContent,
   isDraftSending,
   readDraft,
   releaseDraftSendLock,
+  replaceDraft,
   subscribeDrafts,
   tryAcquireDraftSendLock,
   writeDraft,
@@ -71,8 +73,10 @@ import {
   getPromptHistory,
   getStashedDraft,
   popStashedDraft,
+  popStashedFullDraft,
   recordPromptHistory,
   stashDraft,
+  stashFullDraft,
   subscribeStashedDraft,
 } from "./promptHistory";
 import { useAttachments } from "./useAttachments";
@@ -486,16 +490,27 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   );
 
   const restoreStashedDraft = useCallback((): void => {
-    const popped = popStashedDraft(threadKey);
+    const full = popStashedFullDraft(threadKey);
+    const popped = full !== null ? full.text : popStashedDraft(threadKey);
     if (popped === null) return;
-    const current = readDraft(draft).text;
-    if (current.trim().length > 0) {
-      stashDraft(threadKey, current);
+    const current = readDraft(draft);
+    if (hasDraftContent(current)) {
+      stashFullDraft(threadKey, current);
     }
     resetHistoryBrowse();
     setSelected(null);
     setAmbiguous(null);
-    applyValue(popped, popped.length);
+    if (full !== null) {
+      replaceDraft(draft, full);
+      queueMicrotask(() => {
+        const area = textareaRef.current;
+        if (!area) return;
+        area.focus();
+        area.setSelectionRange(full.text.length, full.text.length);
+      });
+    } else {
+      applyValue(popped, popped.length);
+    }
   }, [threadKey, draft, resetHistoryBrowse, applyValue]);
 
   const discardStashedDraft = useCallback((): void => {

@@ -1,7 +1,13 @@
-/** Which account's quota an agent's ring shows. */
-import type { AccountQuotaRecord, FourLedgersSnapshot, SeatInstance } from "@acr/shared-types";
+/** Which account's quota an agent's ring shows and which context fill belongs to its session. */
+import type {
+  AccountQuotaRecord,
+  FourLedgersSnapshot,
+  SeatInstance,
+  SeatRuntimeSnapshot,
+  SessionContextMetrics,
+} from "@acr/shared-types";
 
-import { quotaForSeat, seatQuotaWindows } from "./selectors";
+import { isContextCurrent, liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "./selectors";
 import { windowName } from "../features/stats/quotaMath";
 
 function assert(condition: boolean, message: string): void {
@@ -99,6 +105,74 @@ export function runQuotaForSeatTests(): { passed: number } {
       regularCodexWindows.windows.fiveHour?.limitBucket === "codex:five_hour" &&
       regularCodexWindows.windows.sevenDay?.limitBucket === "codex:seven_day",
     "Regular Codex seat prefers general codex:* windows over newer codex_spark:* buckets",
+  );
+  passed += 1;
+
+  // Session context stays visible across daemon restarts, sleep/wake reconnects, and stopped resumable seats,
+  // while hiding different sessions, child threads, brand-new seats, and Companion summary snapshots.
+  const ctxMetric = (
+    seatId: string,
+    harnessSessionId: string,
+    daemonEpoch: number,
+    connGen: number,
+    used: number,
+    updatedAt = "2026-12-14T10:00:00.000Z",
+  ): SessionContextMetrics => ({
+    seatId,
+    harnessSessionId,
+    daemonEpoch,
+    connGen,
+    contextTokensUsed: used,
+    contextWindowLimit: 1_048_576,
+    fillRatio: used / 1_048_576,
+    updatedAt,
+  });
+  const runtimeOf = (
+    seatId: string,
+    transport: SeatRuntimeSnapshot["transport"],
+    binding: SeatRuntimeSnapshot["binding"],
+    daemonEpoch: number,
+    connGen: number,
+    harnessSessionId: string | null,
+  ): SeatRuntimeSnapshot =>
+    ({
+      seatId,
+      transport,
+      binding,
+      fence: { seatId, daemonEpoch, connGen, harnessSessionId },
+    }) as SeatRuntimeSnapshot;
+
+  const ctxLedgers = {
+    accountQuotas: [],
+    usageSamples: [],
+    modelCareers: [],
+    rewardEvents: [],
+    sessionContexts: [
+      ctxMetric("gem", "sess-1", 4, 1, 145_000, "2026-12-14T09:00:00.000Z"),
+      ctxMetric("gem", "sess-1::child::c1", 5, 2, 99_000, "2026-12-14T09:05:00.000Z"),
+      ctxMetric("gem", "sess-old", 5, 2, 500_000, "2026-12-14T09:10:00.000Z"),
+    ],
+  } as FourLedgersSnapshot;
+
+  // Resumed live session after daemon restart (epoch 4 -> 5, connGen 1 -> 2) keeps its exact session context.
+  const resumedLive = runtimeOf("gem", "connected", "bound", 5, 2, "sess-1");
+  const matchedLive = liveSessionContextFor(ctxLedgers, "gem", resumedLive);
+  assert(matchedLive?.contextTokensUsed === 145_000, "resumed live session keeps context across daemonEpoch/connGen bumps");
+  assert(!isContextCurrent(ctxLedgers.sessionContexts[1]!, resumedLive), "child thread context never leaks into lead session");
+  assert(!isContextCurrent(ctxLedgers.sessionContexts[2]!, resumedLive), "different harnessSessionId is rejected");
+
+  // Sleeping / restarted seat carrying its verified resumable session ID keeps its context visible before waking.
+  const sleepingResumable = runtimeOf("gem", "stopped", "unbound", 5, 0, "sess-1");
+  assert(
+    liveSessionContextFor(ctxLedgers, "gem", sleepingResumable)?.contextTokensUsed === 145_000,
+    "sleeping seat with resumable harnessSessionId still displays its conversation context",
+  );
+
+  // Brand-new seat or Pocket Companion summary snapshot (`harnessSessionId === null`) never surfaces stale context.
+  const companionOrFresh = runtimeOf("gem", "stopped", "unbound", 5, 0, null);
+  assert(
+    liveSessionContextFor(ctxLedgers, "gem", companionOrFresh) === null,
+    "seat without harnessSessionId hides context metrics",
   );
   passed += 1;
   return { passed };

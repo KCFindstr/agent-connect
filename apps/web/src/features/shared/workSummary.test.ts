@@ -173,7 +173,80 @@ export function runWorkSummaryTests(): { passed: number } {
     "canceling a queued follow-up during initial response wait keeps running dots visible",
   );
   expect(pendingTurnSince([humanSent, thinking("planning", 12)], runningRuntime) === null, "hides running dots once thinking streams");
-  expect(pendingTurnSince([humanSent, reply("hi", 12)], runningRuntime) === null, "hides running dots once reply streams");
+  expect(pendingTurnSince([humanSent, thinking("", 12)], runningRuntime) === null, "hides running dots when opaque thinking row is live");
+  expect(pendingTurnSince([humanSent, tool("Read", 12, "running")], runningRuntime) === null, "hides running dots while a standalone tool call is actively running");
+  expect(pendingTurnSince([humanSent, thinking("", 12), tool("Read", 13, "succeeded")], runningRuntime) === null, "hides running dots when a live WorkGroupCard owns the tail");
+  expect(pendingTurnSince([humanSent, tool("Read", 12, "succeeded")], runningRuntime) === at(11), "shows running dots after a standalone settled tool call while the turn keeps running");
+  expect(pendingTurnSince([humanSent, reply("Working on it", 12)], runningRuntime) === at(11), "keeps running dots visible after an intermediate streaming reply until the turn completes");
+  expect(
+    pendingTurnSince(
+      [humanSent, reply("Sending note", 12), tool("acr_world.world_message_agent", 13, "running")],
+      runningRuntime,
+    ) === at(11),
+    "keeps running dots visible when a suppressed peer message tool call runs after an intermediate reply",
+  );
+  expect(
+    pendingTurnSince(
+      [humanSent, { ...reply("Done", 12), turnStatus: "completed" as const }],
+      { ...runningRuntime, activeOperation: null, derivedAnimation: "ready_hot" as const },
+    ) === null,
+    "hides running dots once the reply and turn complete",
+  );
+  expect(
+    pendingTurnSince(
+      [humanSent, reply("Stale streaming reply", 12)],
+      { ...runningRuntime, activeOperation: null, derivedAnimation: "ready_hot" as const },
+      { kind: "seat" },
+    ) === null,
+    "hides running dots when runtime already settled to ready_hot before the message row settled",
+  );
+  expect(
+    pendingTurnSince(
+      [humanSent, reply("hi", 12)],
+      {
+        ...runningRuntime,
+        activeOperation: { ...runningRuntime.activeOperation, kind: "project_talk" as const },
+      },
+      { kind: "seat" },
+    ) === null,
+    "unsettled streaming reply in seat thread does not show running dots when another thread owns the active op",
+  );
+  expect(
+    pendingTurnSince(
+      [humanSent, reply("Subagent interim", 12)],
+      {
+        ...runningRuntime,
+        activeOperation: null,
+        derivedAnimation: "ready_hot" as const,
+        subagents: [{
+          childId: "c-bg", parentSeatId: "seat", nativeThreadId: null, depth: 1,
+          nickname: "Scout", roleLabel: "research", lifecycleState: "running",
+          interactionTier: "direct_native_thread", statusLabel: "", activeTool: null,
+          pendingApprovalCount: 0,
+        }],
+      },
+      { kind: "child", childId: "c-bg" },
+    ) === at(12),
+    "running background subagent keeps running dots visible after an intermediate reply",
+  );
+  expect(
+    pendingTurnSince(
+      [humanSent, reply("Subagent done", 12)],
+      {
+        ...runningRuntime,
+        activeOperation: null,
+        derivedAnimation: "ready_hot" as const,
+        subagents: [{
+          childId: "c-bg", parentSeatId: "seat", nativeThreadId: null, depth: 1,
+          nickname: "Scout", roleLabel: "research", lifecycleState: "idle",
+          interactionTier: "direct_native_thread", statusLabel: "", activeTool: null,
+          pendingApprovalCount: 0,
+        }],
+      },
+      { kind: "child", childId: "c-bg" },
+    ) === null,
+    "idle subagent hides running dots even if its last reply has not yet flipped to completed",
+  );
   expect(pendingTurnSince([humanSent], { ...runningRuntime, pendingApprovals: [{} as never] }) === null, "hides running dots while an approval card is pending");
   expect(pendingTurnSince([{ ...humanSent, delivery: "sending" }], null) === at(10), "shows running dots while sending before runtime arrives");
   expect(pendingTurnSince([{ ...humanSent, delivery: "sending" }], { ...runningRuntime, activeOperation: null, derivedAnimation: "idle_sleeping", userPaused: true }) === null, "does not flash running dots while sending to a paused/asleep seat");

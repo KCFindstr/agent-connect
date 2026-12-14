@@ -53,7 +53,7 @@ use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
     spawn_ndjson_reader, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
     AbortOnDrop, BoundedEventPublisher, EventPublisherMsg, NdjsonWriterHandle, PendingRpcTable,
-    TryPushBatchErr, FRAME_QUEUED, FRAME_WRITING,
+    PublisherExitGuard, TryPushBatchErr, FRAME_QUEUED, FRAME_WRITING,
 };
 
 use self::subagent_transcript::AgySubagentTailerManager;
@@ -72,6 +72,7 @@ const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle timeout for an in-flight ACP `session/prompt` turn: resets on every inbound JSON-RPC 2.0
 /// frame and human approval resolution, and stays alive while a human approval is pending.
 const ACP_LEAD_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const ACP_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACP_LOAD_REPLAY_SETTLE: Duration = Duration::from_millis(120);
 
 /// Supported ACP vendor manifests qualified under `GenericAcpDriver`.
@@ -387,7 +388,13 @@ impl GenericAcpDriver {
         let (usage, model_efforts) = tokio::join!(
             async {
                 if fetch_usage {
-                    crate::health::read_probe_json(resolved, cwd, &["usage", "--json"]).await
+                    crate::health::read_probe_json_timeout(
+                        resolved,
+                        cwd,
+                        &["usage", "--json"],
+                        ACP_USAGE_PROBE_TIMEOUT,
+                    )
+                    .await
                 } else {
                     None
                 }
@@ -522,6 +529,7 @@ impl GenericAcpDriver {
         let pub_startup_done = startup_done_tx.clone();
         let pub_reader_cancel = reader_cancel_tx.clone();
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
+            let _exit_guard = PublisherExitGuard::new(pub_queue_task.clone());
             while let Some(msg) = pub_queue_task.recv().await {
                 match msg {
                     EventPublisherMsg::StartupFlush(events) => {
@@ -582,6 +590,32 @@ impl GenericAcpDriver {
                         emit_fault_bounded(&pub_control_tx, fence, reason.clone(), true).await;
                         let _ = pub_fault_tx.send(Some(reason));
                         return;
+                    }
+                    EventPublisherMsg::OrderedEvents { events, done } => {
+                        for (is_ctrl, ev) in events {
+                            if let Err(err) =
+                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
+                            {
+                                let _ = done.send(false);
+                                let reason = format!("ACP control publisher faulted: {err}");
+                                pub_queue_task.mark_faulted();
+                                let _ = pub_startup_done.send(true);
+                                let _ = pub_reader_cancel.send(true);
+                                pub_writer.close();
+                                pub_pending.fail_all(&reason).await;
+                                let fence_snap = pub_fence.lock().await.clone();
+                                emit_fault_bounded(
+                                    &pub_control_tx,
+                                    fence_snap,
+                                    reason.clone(),
+                                    true,
+                                )
+                                .await;
+                                let _ = pub_fault_tx.send(Some(reason));
+                                return;
+                            }
+                        }
+                        let _ = done.send(true);
                     }
                 }
             }
@@ -1795,7 +1829,13 @@ impl AgentDriver for GenericAcpDriver {
             return unavailable("DRIVER_UNAVAILABLE");
         };
         let cwd = std::env::temp_dir();
-        let Some(usage) = crate::health::read_probe_json(&binary, &cwd, &["usage", "--json"]).await
+        let Some(usage) = crate::health::read_probe_json_timeout(
+            &binary,
+            &cwd,
+            &["usage", "--json"],
+            ACP_USAGE_PROBE_TIMEOUT,
+        )
+        .await
         else {
             return unavailable("PROVIDER_USAGE_UNAVAILABLE");
         };
@@ -2471,10 +2511,32 @@ impl AcpSession {
                     .notify_launch_ack(&child_id, auth_conv_id)
                     .await;
             }
+            for (_, subagent_ev) in &completed_subagent_events {
+                if let DriverEvent::Subagent {
+                    event: crate::protocol::SubagentEvent::Completed { child_id, .. },
+                } = &subagent_ev.event
+                {
+                    subagent_tailers.finish_child(child_id).await;
+                }
+            }
+            subagent_tailers.finish_turn(&turn_id).await;
+
+            if compacting && outcome == TurnOutcome::Completed {
+                reported_events.push(DriverEvent::TurnActivity {
+                    turn_id: turn_id.clone(),
+                    activity: TurnActivity::Compacted,
+                });
+            }
+            let terminal_turn_id = turn_id.clone();
+            reported_events.push(DriverEvent::TurnTerminal { turn_id, outcome });
+
+            let mut final_events: Vec<(bool, FencedDriverEvent)> = Vec::with_capacity(
+                settled_bg_tool_calls.len()
+                    + completed_subagent_events.len()
+                    + reported_events.len(),
+            );
             for tool_call_id in settled_bg_tool_calls {
-                let _ = emit_fenced_event(
-                    &control_tx,
-                    &delta_tx,
+                final_events.push((
                     false,
                     FencedDriverEvent {
                         fence: fence.clone(),
@@ -2482,7 +2544,7 @@ impl AcpSession {
                         origin: EventOrigin::LiveTurn,
                         emitted_at: Utc::now(),
                         event: DriverEvent::ToolCompleted {
-                            turn_id: turn_id.clone(),
+                            turn_id: terminal_turn_id.clone(),
                             child_id: None,
                             tool_call_id,
                             succeeded: true,
@@ -2490,76 +2552,70 @@ impl AcpSession {
                             parsed_output: None,
                         },
                     },
-                )
-                .await;
+                ));
             }
-            let mut control_faulted = false;
-            for (is_control, subagent_ev) in completed_subagent_events {
-                if let DriverEvent::Subagent {
-                    event: crate::protocol::SubagentEvent::Completed { child_id, .. },
-                } = &subagent_ev.event
-                {
-                    subagent_tailers.finish_child(child_id).await;
-                }
-                if let Err(err) =
-                    emit_fenced_event(&control_tx, &delta_tx, is_control, subagent_ev).await
-                {
-                    let reason = format!("ACP subagent completion control emit faulted: {err}");
-                    pub_queue.mark_faulted();
-                    let _ = reader_cancel_tx.send(true);
-                    writer_timeout_fence.close();
-                    pending_cleanup.fail_all(&reason).await;
-                    emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
-                    let _ = fault_tx.send(Some(reason));
-                    control_faulted = true;
-                    break;
-                }
+            final_events.extend(completed_subagent_events);
+            for event in reported_events {
+                final_events.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event,
+                    },
+                ));
             }
-            subagent_tailers.finish_turn(&turn_id).await;
-            if compacting && outcome == TurnOutcome::Completed {
-                reported_events.push(DriverEvent::TurnActivity {
-                    turn_id: turn_id.clone(),
-                    activity: TurnActivity::Compacted,
-                });
-            }
-            reported_events.push(DriverEvent::TurnTerminal { turn_id, outcome });
-            if !control_faulted {
-                for event in reported_events {
-                    let result = emit_fenced_event(
-                        &control_tx,
-                        &delta_tx,
-                        true,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin: EventOrigin::LiveTurn,
-                            emitted_at: Utc::now(),
-                            event,
-                        },
-                    )
-                    .await;
-                    if let Err(err) = result {
-                        let reason = format!("ACP TurnTerminal control emit faulted: {err}");
+
+            if !timed_out {
+                // Publish turn finalization (including `TurnTerminal`) through the same single
+                // FIFO publisher queue as stdout frames so `TurnTerminal` can never overtake an
+                // earlier `usage_update` under channel backpressure. If the publisher faults or
+                // exits, enter bounded fault fencing rather than reporting normal completion.
+                if !pub_queue.publish_ordered(final_events).await {
+                    if fault_tx.borrow().is_none() {
+                        let reason =
+                            "ACP turn finalization aborted because event publisher faulted or exited"
+                                .to_string();
                         pub_queue.mark_faulted();
                         let _ = reader_cancel_tx.send(true);
                         writer_timeout_fence.close();
                         pending_cleanup.fail_all(&reason).await;
                         emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
                         let _ = fault_tx.send(Some(reason));
-                        break;
                     }
                 }
-            }
-            if timed_out {
-                let reason =
-                    "ACP lead prompt timed out; transport fenced to prevent overlapping dispatch"
-                        .to_string();
-                pub_queue.mark_faulted();
-                let _ = reader_cancel_tx.send(true);
-                writer_timeout_fence.close();
-                pending_cleanup.fail_all(&reason).await;
-                emit_fault_bounded(&control_tx, fence, reason.clone(), true).await;
-                let _ = fault_tx.send(Some(reason));
+            } else {
+                let mut control_faulted = false;
+                for (is_control, ev) in final_events {
+                    if let Err(err) = emit_fenced_event(&control_tx, &delta_tx, is_control, ev).await
+                    {
+                        if is_control {
+                            let reason = format!("ACP TurnTerminal control emit faulted: {err}");
+                            pub_queue.mark_faulted();
+                            let _ = reader_cancel_tx.send(true);
+                            writer_timeout_fence.close();
+                            pending_cleanup.fail_all(&reason).await;
+                            emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true)
+                                .await;
+                            let _ = fault_tx.send(Some(reason));
+                            control_faulted = true;
+                            break;
+                        }
+                    }
+                }
+                if !control_faulted {
+                    let reason =
+                        "ACP lead prompt timed out; transport fenced to prevent overlapping dispatch"
+                            .to_string();
+                    pub_queue.mark_faulted();
+                    let _ = reader_cancel_tx.send(true);
+                    writer_timeout_fence.close();
+                    pending_cleanup.fail_all(&reason).await;
+                    emit_fault_bounded(&control_tx, fence, reason.clone(), true).await;
+                    let _ = fault_tx.send(Some(reason));
+                }
             }
         });
     }
@@ -4787,5 +4843,556 @@ mod acp_fork_tests {
         })
         .await;
         assert!(res.is_err(), "silent stalled turn must time out");
+    }
+
+    #[tokio::test]
+    async fn acp_turn_terminal_flushes_preceding_usage_update_context_metrics() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_in, server_in) = tokio::io::duplex(65_536);
+        let (server_out, client_out) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in);
+            let mut writer = server_out;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+                                "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "sess-ctx-order", "configOptions": [] }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        // Emit `usage_update` and `end_turn` back-to-back in a single write,
+                        // matching Antigravity's real wire timing (~2ms apart).
+                        let usage_frame = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-ctx-order",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 14522,
+                                    "size": 1048576
+                                }
+                            }
+                        });
+                        let done_frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": { "inputTokens": 3109, "outputTokens": 709 }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{usage_frame}\n{done_frame}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    _ => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-acp-ctx".into(),
+            seat_id: "seat-acp-ctx".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/acp-ctx".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44220,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.30".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp context ordering duplex");
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-ctx-1".into(),
+                    prompt_text: "hello".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        let mut saw_context_before_terminal = false;
+        let mut saw_terminal = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            match ev.event {
+                DriverEvent::ContextMetricsUpdated { metrics } => {
+                    assert!(
+                        !saw_terminal,
+                        "ContextMetricsUpdated must arrive before TurnTerminal"
+                    );
+                    assert_eq!(metrics.context_tokens_used, 14522);
+                    assert_eq!(metrics.context_window_limit, 1048576);
+                    saw_context_before_terminal = true;
+                }
+                DriverEvent::TurnTerminal { turn_id, outcome } => {
+                    assert_eq!(turn_id, "turn-ctx-1");
+                    assert_eq!(outcome, TurnOutcome::Completed);
+                    saw_terminal = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_context_before_terminal,
+            "ContextMetricsUpdated must be delivered before TurnTerminal"
+        );
+        assert!(saw_terminal, "TurnTerminal must be delivered");
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_turn_terminal_preserves_order_after_backpressure_exceeding_two_seconds() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_in, server_in) = tokio::io::duplex(262_144);
+        let (server_out, client_out) = tokio::io::duplex(262_144);
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in);
+            let mut writer = server_out;
+            let mut line = String::new();
+            let mut sent_tx = Some(sent_tx);
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+                                "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "sess-backpressure", "configOptions": [] }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        // Overflow `control_tx` (cap 128) with earlier control events so the
+                        // publisher task blocks on a control frame ahead of the final usage_update.
+                        let mut payload = String::new();
+                        for seq in 1u64..=265 {
+                            let filler = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-backpressure",
+                                    "update": {
+                                        "sessionUpdate": "usage_update",
+                                        "used": seq,
+                                        "size": 1048576
+                                    }
+                                }
+                            });
+                            payload.push_str(&filler.to_string());
+                            payload.push('\n');
+                        }
+                        let final_usage = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-backpressure",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 99_999,
+                                    "size": 1048576
+                                }
+                            }
+                        });
+                        let done_frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": { "inputTokens": 4096, "outputTokens": 512 }
+                            }
+                        });
+                        payload.push_str(&final_usage.to_string());
+                        payload.push('\n');
+                        payload.push_str(&done_frame.to_string());
+                        payload.push('\n');
+                        writer.write_all(payload.as_bytes()).await.unwrap();
+                        writer.flush().await.unwrap();
+                        if let Some(tx) = sent_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    _ => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-acp-bp".into(),
+            seat_id: "seat-acp-bp".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/acp-bp".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44221,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.30".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp backpressure duplex");
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-bp-1".into(),
+                    prompt_text: "backpressure".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        sent_rx.await.expect("server wrote backpressure burst");
+        // Pause consumption longer than the old 2s barrier timeout, but under the 5s single
+        // control emit timeout, then resume draining.
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+
+        let mut saw_final_usage_before_terminal = false;
+        let mut saw_terminal = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            match ev.event {
+                DriverEvent::ContextMetricsUpdated { metrics }
+                    if metrics.context_tokens_used == 99_999 =>
+                {
+                    assert!(
+                        !saw_terminal,
+                        "final usage_update must still arrive before TurnTerminal after backpressure"
+                    );
+                    saw_final_usage_before_terminal = true;
+                }
+                DriverEvent::TurnTerminal { turn_id, outcome } => {
+                    assert_eq!(turn_id, "turn-bp-1");
+                    assert_eq!(outcome, TurnOutcome::Completed);
+                    saw_terminal = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_final_usage_before_terminal,
+            "final ContextMetricsUpdated must arrive before TurnTerminal"
+        );
+        assert!(saw_terminal, "TurnTerminal must arrive without hanging");
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_publish_ordered_returns_false_without_hanging_on_publisher_exit_or_fault() {
+        // 1. Unit check: exiting publisher task with `PublisherExitGuard` immediately unblocks
+        //    `publish_ordered` with `false` (no hang).
+        let pub_queue = BoundedEventPublisher::new();
+        let worker_queue = pub_queue.clone();
+        let publisher = tokio::spawn(async move {
+            let _guard = PublisherExitGuard::new(worker_queue.clone());
+            // Exit immediately without processing queued ordered events.
+            tokio::task::yield_now().await;
+        });
+        let sample_fence = SessionFence {
+            seat_id: "seat-exit".into(),
+            connection_id: "conn-exit".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: None,
+        };
+        let ordered_ev = FencedDriverEvent {
+            fence: sample_fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::LiveTurn,
+            emitted_at: Utc::now(),
+            event: DriverEvent::TurnTerminal {
+                turn_id: "turn-exit".into(),
+                outcome: TurnOutcome::Completed,
+            },
+        };
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(1),
+            pub_queue.publish_ordered(vec![(true, ordered_ev)]),
+        )
+        .await
+        .expect("publish_ordered must not hang when publisher exits");
+        assert!(
+            !delivered,
+            "publish_ordered must return false when publisher exits before emitting"
+        );
+        publisher.await.unwrap();
+
+        // 2. End-to-end ACP duplex check: closing `channels.control` causes the publisher to fault
+        //    before `TurnTerminal` can be delivered; session must settle cleanly into faulted state
+        //    without hanging.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_in, server_in) = tokio::io::duplex(65_536);
+        let (server_out, client_out) = tokio::io::duplex(65_536);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in);
+            let mut writer = server_out;
+            let mut line = String::new();
+            let mut release_rx = Some(release_rx);
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+                                "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "sess-fault-exit", "configOptions": [] }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        if let Some(rx) = release_rx.take() {
+                            let _ = rx.await;
+                        }
+                        let usage_frame = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-fault-exit",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 1234,
+                                    "size": 1048576
+                                }
+                            }
+                        });
+                        let done_frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        let _ = writer
+                            .write_all(format!("{usage_frame}\n{done_frame}\n").as_bytes())
+                            .await;
+                        let _ = writer.flush().await;
+                    }
+                    _ => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                        let _ = writer.flush().await;
+                    }
+                }
+            }
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-acp-fault".into(),
+            seat_id: "seat-acp-fault".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/acp-fault".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44222,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.30".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp fault exit duplex");
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-fault-1".into(),
+                    prompt_text: "fault".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        // Drop the control receiver so the publisher faults on the next control emit.
+        drop(channels);
+        let _ = release_tx.send(());
+
+        // Wait briefly for the publisher fault to propagate and verify subsequent dispatch fails
+        // cleanly as a faulted transport rather than hanging.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_fault = false;
+        while tokio::time::Instant::now() < deadline {
+            match session
+                .send_fenced(
+                    &fence,
+                    DriverRequest::InterruptTurn {
+                        correlation_id: None,
+                        turn_id: Some("turn-fault-1".into()),
+                        target_thread: ThreadScope::Lead,
+                        child_thread_lineage: Vec::new(),
+                    },
+                )
+                .await
+            {
+                Err(_) => {
+                    saw_fault = true;
+                    break;
+                }
+                Ok(()) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+        assert!(
+            saw_fault,
+            "session must enter faulted state without hanging when publisher exits"
+        );
+
+        drop(session);
+        server.await.unwrap();
     }
 }

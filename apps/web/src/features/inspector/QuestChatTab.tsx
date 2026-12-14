@@ -17,8 +17,8 @@ import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { pendingTurnSince } from "../shared/workSummary";
 import { ComposerBar } from "./ComposerBar";
-import { draftKey, readDraft, restoreDraftText } from "./composer/drafts";
-import { stashDraft } from "./composer/promptHistory";
+import { draftKey } from "./composer/drafts";
+import { editResendChatMessage } from "./composer/editResendMessage";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
 import { LiveTaskListBar } from "./LiveTaskListBar";
@@ -81,15 +81,12 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!target || !entry.text.trim()) return;
-      const key = draftKey("panel", target);
-      const current = readDraft(key).text;
-      if (current.trim().length > 0 && current !== entry.text) {
-        stashDraft(key, current);
-      }
-      restoreDraftText(key, entry.text);
+      const hasEditablePayload =
+        entry.text.trim().length > 0 || (entry.delivery === "queued" && (entry.attachments?.length ?? 0) > 0);
+      if (!target || !hasEditablePayload) return;
+      void editResendChatMessage(entry, draftKey("panel", target), seat.seatId);
     },
-    [target],
+    [seat.seatId, target],
   );
   // The lead's own thread only: undo beside a prompt the CLI can go back to, review beside its changes.
   const renderActions = useCallback(

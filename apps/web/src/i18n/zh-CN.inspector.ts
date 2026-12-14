@@ -242,6 +242,7 @@ export const zhCNInspector = {
   "composer.queue.remove": "移除",
   "composer.queue.failed": "无法更改队列",
   "composer.queue.alreadyStarted": "已发送",
+  "composer.queue.editInPlaceOnly": "请在上方队列中直接编辑该条消息，以保留完整上下文与附件",
   "composer.queue.requeued": "当前轮次无法插入，已排在队列首位等待下一轮次",
   "composer.queue.commandWaitsTurn": "斜杠命令无法插入当前轮次，将在下一轮次执行",
   "composer.queue.from.companion": "来自手机或其他设备",

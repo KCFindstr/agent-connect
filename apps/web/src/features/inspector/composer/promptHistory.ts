@@ -4,12 +4,15 @@
  * guarded behind `typeof window !== "undefined"` and `try/catch` over an in-memory fallback.
  */
 
+import type { Draft } from "./drafts";
+
 const MAX_HISTORY_ENTRIES = 50;
 const HISTORY_STORAGE_PREFIX = "acr:prompt-history:v1:";
 const STASH_STORAGE_PREFIX = "acr:prompt-stash:v1:";
 
 const historyByThread = new Map<string, readonly string[]>();
 const stashByThread = new Map<string, string>();
+const fullStashByThread = new Map<string, Draft>();
 const stashListeners = new Set<() => void>();
 
 function getSessionStorage(): Storage | null {
@@ -108,8 +111,36 @@ export function recordPromptHistory(threadKey: string, text: string): void {
 /** Stashes non-blank raw draft text for `threadKey` and notifies subscribers. */
 export function stashDraft(threadKey: string, text: string): void {
   if (text.trim().length === 0) return;
+  fullStashByThread.delete(threadKey);
   stashByThread.set(threadKey, text);
   persistStash(threadKey, text);
+  emitStashedDraftChanged();
+}
+
+function summarizeFullDraftForPreview(draft: Draft): string {
+  if (draft.text.trim().length > 0) return draft.text;
+  if (draft.files.length > 0) return draft.files.map((file) => file.name).join(", ");
+  if (draft.artifactMentions.length > 0) return draft.artifactMentions.map((ref) => ref.title).join(", ");
+  if (draft.lineComments.length > 0) return draft.lineComments.map((comment) => comment.title).join(", ");
+  if (draft.imageAnnotations.length > 0) return draft.imageAnnotations.map((annotation) => annotation.title).join(", ");
+  if (draft.mentions.length > 0) return draft.mentions.join(" ");
+  return "";
+}
+
+/** Stashes a complete draft (text, files, mentions, artifacts, comments, annotations) in memory. */
+export function stashFullDraft(threadKey: string, draft: Draft): void {
+  const preview = summarizeFullDraftForPreview(draft);
+  if (preview.trim().length === 0) return;
+  fullStashByThread.set(threadKey, {
+    text: draft.text,
+    files: [...draft.files],
+    mentions: [...draft.mentions],
+    artifactMentions: [...draft.artifactMentions],
+    lineComments: [...draft.lineComments],
+    imageAnnotations: [...draft.imageAnnotations],
+  });
+  stashByThread.set(threadKey, preview);
+  persistStash(threadKey, draft.text.trim().length > 0 ? draft.text : null);
   emitStashedDraftChanged();
 }
 
@@ -125,10 +156,46 @@ export function getStashedDraft(threadKey: string): string | null {
   return null;
 }
 
+/** Returns and clears a stashed full draft if one was saved for `threadKey`, or `null`. */
+export function popStashedFullDraft(threadKey: string): Draft | null {
+  const full = fullStashByThread.get(threadKey);
+  if (full === undefined) return null;
+  fullStashByThread.delete(threadKey);
+  stashByThread.delete(threadKey);
+  persistStash(threadKey, null);
+  emitStashedDraftChanged();
+  return full;
+}
+
+/**
+ * Updates a file inside a stashed full draft (for example when an upload that was in flight
+ * while the draft was stashed completes or fails). Returns `true` if the file key was found
+ * in the stashed draft, `false` otherwise.
+ */
+export function updateStashedDraftFile(
+  threadKey: string,
+  fileKey: string,
+  updater: (file: Draft["files"][number]) => Draft["files"][number],
+): boolean {
+  const full = fullStashByThread.get(threadKey);
+  if (full === undefined) return false;
+  if (!full.files.some((item) => item.key === fileKey)) return false;
+  const nextFiles = full.files.map((item) => (item.key === fileKey ? updater(item) : item));
+  const nextDraft: Draft = { ...full, files: nextFiles };
+  fullStashByThread.set(threadKey, nextDraft);
+  const preview = summarizeFullDraftForPreview(nextDraft);
+  if (preview.trim().length > 0) {
+    stashByThread.set(threadKey, preview);
+  }
+  emitStashedDraftChanged();
+  return true;
+}
+
 /** Returns and clears the stashed draft for `threadKey`, notifying subscribers when cleared. */
 export function popStashedDraft(threadKey: string): string | null {
   const current = getStashedDraft(threadKey);
   if (current === null) return null;
+  fullStashByThread.delete(threadKey);
   stashByThread.delete(threadKey);
   persistStash(threadKey, null);
   emitStashedDraftChanged();
@@ -137,7 +204,8 @@ export function popStashedDraft(threadKey: string): string | null {
 
 /** Clears any stashed draft for `threadKey` and notifies subscribers if one existed. */
 export function clearStashedDraft(threadKey: string): void {
-  const existed = getStashedDraft(threadKey) !== null;
+  const existed = getStashedDraft(threadKey) !== null || fullStashByThread.has(threadKey);
+  fullStashByThread.delete(threadKey);
   stashByThread.delete(threadKey);
   persistStash(threadKey, null);
   if (existed) emitStashedDraftChanged();

@@ -874,7 +874,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       const position = seat.userPaused ? Math.min(0, ...positions) - 1 : Math.max(0, ...positions) + 1;
       prompts.set(operationId, { request, ...(mentionText === undefined ? {} : { mentionText }), record: { operationId, seatId, text: request.input.text,
         attachments, mentions: request.mentions ?? [], origin: "user", position,
-        revision: 1, createdAt: nowIso(), held: hold(seatId), isCommand: false } });
+        revision: 1, createdAt: nowIso(), held: hold(seatId), isCommand: false, attachmentsReattachable: true } });
       publishQueue(seatId);
     } else {
       startPrompt(seatId, request, operationId, mentionText);
@@ -1071,9 +1071,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       publishQueue(queued.record.seatId);
       return { outcome: "updated" } as const;
     }),
-    cancelQueuedPrompt: (operationId) => respond(() => {
+    cancelQueuedPrompt: (operationId, expectedRevision) => respond(() => {
       const queued = promptForEdit(operationId);
       if (!queued) return { outcome: "already_started" } as const;
+      if (expectedRevision !== undefined && queued.record.revision !== expectedRevision) {
+        throw new DaemonClientError("REVISION_CONFLICT", "The queued prompt has changed");
+      }
       prompts.delete(operationId);
       cancelled.add(operationId);
       publishPrompt(queued.request, operationId, queued.record.attachments, operationId, "canceled");

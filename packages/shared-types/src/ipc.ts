@@ -554,7 +554,7 @@ export interface TauriIpcContract {
   set_seat_autonomy_mode: { args: { seatId: SeatId; autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; result: void };
   list_queued_prompts: { args: { seatId: SeatId }; result: QueuedPrompt[] };
   update_queued_prompt: { args: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; result: UpdateQueuedPromptResult };
-  cancel_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch }; result: CancelQueuedPromptResult };
+  cancel_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: CancelQueuedPromptResult };
   steer_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch }; result: SteerQueuedPromptResult };
   list_rewind_points: { args: { seatId: SeatId }; result: RewindPoint[] };
   rewind_seat: { args: { request: RewindRequest }; result: RewindResult };
@@ -902,7 +902,7 @@ export interface CompanionHttpContract {
   "POST /api/v1/seats/:seatId/model": { request: SetSeatModelRequest; response: void };
   "GET /api/v1/seats/:seatId/prompt-queue": { response: QueuedPrompt[] };
   "POST /api/v1/prompt-queue/update": { request: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; response: UpdateQueuedPromptResult };
-  "POST /api/v1/prompt-queue/:operationId/cancel": { request: { expectedDaemonEpoch: DaemonEpoch }; response: CancelQueuedPromptResult };
+  "POST /api/v1/prompt-queue/:operationId/cancel": { request: { expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; response: CancelQueuedPromptResult };
   "POST /api/v1/prompt-queue/:operationId/steer": { request: { expectedDaemonEpoch: DaemonEpoch }; response: SteerQueuedPromptResult };
   "POST /api/v1/seats/:seatId/approval-mode": {
     request: SetSeatApprovalModeRequest;

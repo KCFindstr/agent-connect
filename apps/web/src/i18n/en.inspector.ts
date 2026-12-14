@@ -240,6 +240,7 @@ export const enInspector = {
   "composer.queue.remove": "Remove",
   "composer.queue.failed": "The queue could not be changed",
   "composer.queue.alreadyStarted": "Already sent",
+  "composer.queue.editInPlaceOnly": "Edit this item in the queue above to keep its full context and attachments",
   "composer.queue.requeued": "Could not steer right now - kept next in queue",
   "composer.queue.commandWaitsTurn": "Slash commands can't steer a running turn; runs next",
   "composer.queue.from.companion": "From a phone or another device",

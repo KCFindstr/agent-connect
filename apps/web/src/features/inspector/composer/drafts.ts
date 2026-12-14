@@ -469,10 +469,43 @@ export function resetDraftMemoryCache(): void {
 
 const restoreListeners = new Set<(key: string, text: string) => void>();
 
+/** True when a draft holds any unsent text, files, mentions, artifacts, comments, or annotations. */
+export function hasDraftContent(draft: Draft): boolean {
+  return (
+    draft.text.trim().length > 0 ||
+    draft.files.length > 0 ||
+    draft.mentions.length > 0 ||
+    draft.artifactMentions.length > 0 ||
+    draft.lineComments.length > 0 ||
+    draft.imageAnnotations.length > 0
+  );
+}
+
 /** Put text back into a composer, also one that is open now (the prompt of an undone turn). */
 export function restoreDraftText(key: string, text: string): void {
   writeDraft(key, { text });
   for (const listener of restoreListeners) listener(key, text);
+}
+
+/** Atomically replace a draft's full text, files, mentions, and context without merging stale fields. */
+export function replaceDraft(key: string, next: Draft): void {
+  const cloned: Draft = {
+    text: next.text,
+    files: [...next.files],
+    mentions: [...next.mentions],
+    artifactMentions: [...next.artifactMentions],
+    lineComments: [...next.lineComments],
+    imageAnnotations: [...next.imageAnnotations],
+  };
+  if (isEmptyDraft(cloned)) {
+    drafts.delete(key);
+    removePersistedDraft(key);
+  } else {
+    drafts.set(key, cloned);
+    persistDraft(key, cloned);
+  }
+  emitDraftsChanged();
+  for (const listener of restoreListeners) listener(key, cloned.text);
 }
 
 export function subscribeDraftRestore(listener: (key: string, text: string) => void): () => void {

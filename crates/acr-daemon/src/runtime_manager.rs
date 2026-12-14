@@ -144,6 +144,11 @@ pub struct RuntimeManager {
     seat_user_asleep: RwLock<HashMap<SeatId, bool>>,
     /// Live CLI sessions kept parked between turns while timers, schedules, or background tasks run.
     pinned_sessions: Mutex<HashMap<SeatId, pinned::PinnedSessionHandle>>,
+    /// Connection IDs whose resumable session identity was invalidated while running or parked
+    /// (e.g. project trust revoked or repoPath rebound). Always locked strictly inside
+    /// `self.seats.write()` so invalidation registration and teardown finalization serialize
+    /// without any concurrency window.
+    invalidated_resume_connections: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// Single-flight + cooldown gate preventing burst `agy usage --json` requests.
     agy_quota_refresh: Arc<std::sync::Mutex<AgyQuotaRefreshState>>,
     /// In-memory fast-path gate avoiding DB work in `sweep_scheduled_wakes` when idle or off.
@@ -236,6 +241,7 @@ impl RuntimeManager {
             stay_awake_minutes: RwLock::new(Some(acr_core::settings::DEFAULT_STAY_AWAKE_MINUTES)),
             seat_user_asleep: RwLock::new(HashMap::new()),
             pinned_sessions: Mutex::new(HashMap::new()),
+            invalidated_resume_connections: std::sync::Mutex::new(HashMap::new()),
             agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
         }
@@ -331,6 +337,94 @@ impl RuntimeManager {
         *self.command_catalogs.write().await = Some(catalogs);
     }
 
+    async fn mark_seats_resume_invalidated(&self, seat_ids: &[SeatId]) {
+        if seat_ids.is_empty() {
+            return;
+        }
+        let mut active_conns: HashMap<SeatId, Vec<String>> = HashMap::new();
+        {
+            let sessions = self.live_sessions.read().await;
+            for sid in seat_ids {
+                if let Some(handle) = sessions.get(sid) {
+                    active_conns
+                        .entry(sid.clone())
+                        .or_default()
+                        .push(handle.fence.connection_id.clone());
+                }
+            }
+        }
+        {
+            let pinned = self.pinned_sessions.lock().await;
+            for sid in seat_ids {
+                if let Some(handle) = pinned.get(sid) {
+                    active_conns
+                        .entry(sid.clone())
+                        .or_default()
+                        .push(handle.connection_id.clone());
+                }
+            }
+        }
+        let mut guard = self.resume_bindings.write().await;
+        for sid in seat_ids {
+            guard.remove(sid);
+        }
+        drop(guard);
+        let mut updated = Vec::new();
+        {
+            // Strict lock order: acquire `self.seats.write()` BEFORE locking
+            // `invalidated_resume_connections` (matching `finalize_stopped_seat_axes`) so an
+            // in-flight natural teardown and trust revocation serialize with zero window.
+            let mut seats = self.seats.write().await;
+            let now_instant = std::time::Instant::now();
+            let mut invalid = self
+                .invalidated_resume_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if invalid.len() > 4096 {
+                let stale_cutoff = std::time::Duration::from_secs(3600);
+                invalid.retain(|cid, recorded_at| {
+                    let still_referenced_by_seat = seats.values().any(|snap| {
+                        snap.transport != TransportState::Stopped
+                            && snap.fence.connection_id == *cid
+                    });
+                    still_referenced_by_seat
+                        || now_instant.saturating_duration_since(*recorded_at) < stale_cutoff
+                });
+            }
+            for sid in seat_ids {
+                let mut stopped_conn_id: Option<String> = None;
+                if let Some(snapshot) = seats.get_mut(sid) {
+                    if snapshot.transport == TransportState::Stopped
+                        && snapshot.binding == SessionBindingState::Unbound
+                    {
+                        stopped_conn_id = Some(snapshot.fence.connection_id.clone());
+                        invalid.remove(&snapshot.fence.connection_id);
+                        if snapshot.fence.harness_session_id.is_some() {
+                            snapshot.fence.harness_session_id = None;
+                            snapshot.updated_at = Utc::now();
+                            updated.push((sid.clone(), snapshot.derived_animation));
+                        }
+                    } else if !snapshot.fence.connection_id.is_empty() {
+                        invalid.insert(snapshot.fence.connection_id.clone(), now_instant);
+                    }
+                }
+                if let Some(cids) = active_conns.get(sid) {
+                    for cid in cids {
+                        if !cid.is_empty() && stopped_conn_id.as_deref() != Some(cid.as_str()) {
+                            invalid.insert(cid.clone(), now_instant);
+                        }
+                    }
+                }
+            }
+        }
+        for (seat_id, derived_animation) in updated {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id,
+                derived_animation,
+            });
+        }
+    }
+
     /// Invalidates cached in-memory resume bindings for every seat belonging to `project_id`
     /// when the project's `repoPath` is rebound or cleared (#6).
     pub async fn invalidate_project_resume_bindings(&self, project_id: &str) {
@@ -343,9 +437,84 @@ impl RuntimeManager {
             .filter(|s| s.project_id == project_id)
             .map(|s| s.seat_id)
             .collect();
-        let mut guard = self.resume_bindings.write().await;
-        for sid in seat_ids {
-            guard.remove(&sid);
+        self.mark_seats_resume_invalidated(&seat_ids).await;
+    }
+
+    /// Clears a single seat's cached resume binding and stopped snapshot session ID after its
+    /// managed worktree at `removed_cwd` is removed or pruned, without touching other seats or
+    /// seats that have already switched to a different workspace/session.
+    pub(crate) async fn invalidate_seat_resume_binding_for_cwd(
+        &self,
+        seat_id: &str,
+        removed_cwd: &str,
+    ) {
+        let removed_path = std::path::Path::new(removed_cwd);
+        let paths_match = |candidate: &str| {
+            candidate == removed_cwd
+                || acr_core::sqlite::world::repo_paths_equal(
+                    std::path::Path::new(candidate),
+                    removed_path,
+                )
+        };
+        let mut matched_session_id: Option<String> = None;
+        let mut binding_matched = false;
+        {
+            let mut guard = self.resume_bindings.write().await;
+            if let Some(binding) = guard.get(seat_id) {
+                if paths_match(&binding.canonical_cwd) {
+                    binding_matched = true;
+                    matched_session_id = Some(binding.harness_session_id.clone());
+                    guard.remove(seat_id);
+                }
+            }
+        }
+        // After a daemon restart, `resume_bindings` can be empty while `seats[seat_id].fence`
+        // was hydrated from the latest persisted session in SQLite; check the persisted tuple
+        // only when no live in-memory binding contradicted `removed_cwd`.
+        let persisted_matched = if binding_matched {
+            true
+        } else if self.resume_bindings.read().await.contains_key(seat_id) {
+            false
+        } else if let Ok(Some((sid, prior_cwd, _))) =
+            self.store.load_latest_resume_tuple(&seat_id.to_owned()).await
+        {
+            if paths_match(&prior_cwd) {
+                matched_session_id = Some(sid);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !persisted_matched {
+            return;
+        }
+        let broadcast = {
+            let mut seats = self.seats.write().await;
+            seats.get_mut(seat_id).and_then(|snapshot| {
+                let sid_matches = match (&matched_session_id, &snapshot.fence.harness_session_id) {
+                    (Some(expected), Some(current)) => expected == current,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if snapshot.transport == TransportState::Stopped
+                    && snapshot.binding == SessionBindingState::Unbound
+                    && sid_matches
+                {
+                    snapshot.fence.harness_session_id = None;
+                    snapshot.updated_at = Utc::now();
+                    Some(snapshot.derived_animation)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(derived_animation) = broadcast {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id: seat_id.to_string(),
+                derived_animation,
+            });
         }
     }
 
@@ -438,14 +607,37 @@ impl RuntimeManager {
             .filter(|seat| seat.project_id == project_id)
             .map(|seat| seat.seat_id)
             .collect::<Vec<_>>();
+        // Record every currently live/parked connection as resume-invalidated BEFORE signalling
+        // async stops so their teardown finalization clears `harness_session_id` even if teardown
+        // finishes after this call returns.
+        self.mark_seats_resume_invalidated(&seat_ids).await;
         let sessions = self.live_sessions.read().await;
-        for seat_id in seat_ids {
-            if let Some(handle) = sessions.get(&seat_id) {
+        for seat_id in &seat_ids {
+            if let Some(handle) = sessions.get(seat_id) {
                 self.signal_policy_stop(
                     &handle.fence,
                     &handle.policy_stop,
                     RejectionCode::WorkspaceUntrusted,
                 );
+            }
+        }
+        drop(sessions);
+        let pinned_handles: Vec<pinned::PinnedSessionHandle> = {
+            let mut pinned = self.pinned_sessions.lock().await;
+            seat_ids
+                .iter()
+                .filter_map(|seat_id| pinned.remove(seat_id))
+                .collect()
+        };
+        for handle in pinned_handles {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) =
+                handle.cmd_tx.try_send(pinned::PinnedCommand::Stop(tx))
+            {
+                let cmd_tx = handle.cmd_tx;
+                tokio::spawn(async move {
+                    let _ = cmd_tx.send(cmd).await;
+                });
             }
         }
         Ok(())
@@ -1803,15 +1995,16 @@ impl RuntimeManager {
             });
 
         // If this seat already has a live pinned session (holding timers/schedules/background
-        // tasks), reuse it when config still matches so running background jobs stay alive.
+        // tasks), reuse it when config and project policy_revision still match so running
+        // background jobs stay alive without carrying a stale SeatMcp fence.
         let reused_pinned = if let Some(pinned) = self.take_pinned_session(&seat.seat_id).await {
-            let compatible = pinned.trust_profile == trust_profile
-                && pinned.seat.harness == seat.harness
-                && pinned.seat.model_slug == seat.model_slug
-                && pinned.seat.effort == seat.effort
-                && pinned.seat.approval_mode == seat.approval_mode
-                && pinned.locale == canonical_locale;
-            if compatible {
+            if is_pinned_session_compatible(
+                &pinned,
+                &seat,
+                trust_profile,
+                canonical_locale,
+                project.policy_revision,
+            ) {
                 Some(pinned)
             } else {
                 self.teardown_pinned_resources(pinned).await;
@@ -1834,6 +2027,7 @@ impl RuntimeManager {
             pre_spawn_marker,
             active_worktree,
             resumed_session,
+            session_policy_revision,
         ) = if let Some(pinned) = reused_pinned {
             if !intent.mentions.is_empty() {
                 if let Err(err) = crate::file_mentions::validate_paths(
@@ -1890,6 +2084,7 @@ impl RuntimeManager {
                 pinned.pre_spawn_marker,
                 pinned.active_worktree,
                 resumed,
+                pinned.policy_revision,
             )
         } else {
             let workspace = match crate::workspaces::choose_workspace(
@@ -2065,8 +2260,14 @@ impl RuntimeManager {
 
             // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
             // and localized out-of-repo World Skill directory (`world_prompt.txt`).
-            let mcp_config_path = self
-                .provision_seat_mcp_config(&seat.seat_id, &connection_id, daemon_epoch, conn_gen)
+            let (mcp_config_path, session_policy_revision) = self
+                .provision_seat_mcp_config(
+                    &seat.seat_id,
+                    &connection_id,
+                    daemon_epoch,
+                    conn_gen,
+                    project.policy_revision,
+                )
                 .await;
             let launch_prompt = crate::briefing::world_prompt(
                 &locale,
@@ -2472,6 +2673,7 @@ impl RuntimeManager {
                 pre_spawn_marker,
                 active_worktree,
                 resumed_session,
+                session_policy_revision,
             )
         };
         let live_turn_id = Arc::new(RwLock::new(None));
@@ -3737,6 +3939,7 @@ impl RuntimeManager {
                     active_worktree,
                     conversation,
                     locale: canonical_locale.to_owned(),
+                    policy_revision: session_policy_revision,
                 },
                 shutdown_rx,
             )
@@ -4440,17 +4643,8 @@ impl RuntimeManager {
             self.mark_scheduled_wake_dirty().await;
         }
 
-        self.update_seat_axes_with_fence(
-            seat_id,
-            TransportState::Stopped,
-            SessionBindingState::Unbound,
-            Some(fence.clone()),
-            None,
-            Vec::new(),
-            None,
-            Vec::new(),
-        )
-        .await;
+        self.finalize_stopped_seat_axes(seat_id, fence.clone())
+            .await;
     }
 
     async fn provision_seat_mcp_config(
@@ -4459,22 +4653,28 @@ impl RuntimeManager {
         connection_id: &str,
         daemon_epoch: acr_core::ids::DaemonEpoch,
         conn_gen: acr_core::ids::ConnGen,
-    ) -> Option<PathBuf> {
+        fallback_policy_revision: acr_core::ids::PolicyRevision,
+    ) -> (Option<PathBuf>, acr_core::ids::PolicyRevision) {
         let Some(acr_bin) = resolve_verified_acr_binary() else {
             tracing::warn!(
                 seat_id = %seat_id,
                 "verified native `acr` executable not found; skipping acr_world MCP config provisioning"
             );
-            return None;
+            return (None, fallback_policy_revision);
         };
-        self.provision_seat_mcp_config_inner(
-            seat_id,
-            connection_id,
-            daemon_epoch,
-            conn_gen,
-            &acr_bin,
-        )
-        .await
+        match self
+            .provision_seat_mcp_config_inner(
+                seat_id,
+                connection_id,
+                daemon_epoch,
+                conn_gen,
+                &acr_bin,
+            )
+            .await
+        {
+            Some((path, pol_rev)) => (Some(path), pol_rev),
+            None => (None, fallback_policy_revision),
+        }
     }
 
     /// Provisions an owner-restricted per-session `acr_world` MCP config referencing a validated
@@ -4496,6 +4696,7 @@ impl RuntimeManager {
             &resolved.canonical_path,
         )
         .await
+        .map(|(path, _)| path)
     }
 
     async fn provision_seat_mcp_config_inner(
@@ -4505,7 +4706,7 @@ impl RuntimeManager {
         daemon_epoch: acr_core::ids::DaemonEpoch,
         conn_gen: acr_core::ids::ConnGen,
         verified_canon: &std::path::Path,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, acr_core::ids::PolicyRevision)> {
         let bin_str = verified_canon.to_str()?;
 
         let (ipc_auth, run_dir) = self.ipc_bootstrap.read().await.clone()?;
@@ -4562,7 +4763,7 @@ impl RuntimeManager {
         let json_bytes = serde_json::to_string_pretty(&payload).ok()?;
         let _ = acr_core::artifact_fs::ensure_owner_dir(&run_dir);
         if crate::state::write_atomic_owner_file(&cfg_path, &json_bytes).is_ok() {
-            Some(cfg_path)
+            Some((cfg_path, pol_rev))
         } else {
             None
         }
@@ -5163,9 +5364,65 @@ impl RuntimeManager {
         self.drivers.read().await.list_manifests()
     }
 
+    async fn resumable_session_id_for_seat(
+        &self,
+        seat: &SeatInstance,
+        project: &acr_core::domain::ProjectPod,
+    ) -> Option<String> {
+        use acr_core::sqlite::SeatWorkspaceLookup;
+        let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
+        if seat.trust_profile != trust_profile {
+            return None;
+        }
+        let cwd = match self.store.lookup_seat_workspace(&seat.seat_id).await.ok()? {
+            SeatWorkspaceLookup::ActiveWorktree(path) => self
+                .store
+                .seat_managed_worktree(&seat.seat_id, &path)
+                .await
+                .ok()?
+                .filter(|worktree| {
+                    project.repo_path.as_deref().is_some_and(|repo| {
+                        worktree.repo_path == repo
+                            || acr_core::sqlite::world::repo_paths_equal(
+                                std::path::Path::new(&worktree.repo_path),
+                                std::path::Path::new(repo),
+                            )
+                    })
+                })
+                .map(|tree| tree.worktree_path),
+            SeatWorkspaceLookup::InactiveWorktree { .. } => return None,
+            SeatWorkspaceLookup::NoBinding => match project.repo_path.as_ref() {
+                Some(path) => Some(path.clone()),
+                None => self
+                    .worktrees
+                    .app_folder_path(&project.id)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            },
+        }?;
+        let (session_id, prior_cwd, prior_profile) = self
+            .store
+            .load_latest_resume_tuple(&seat.seat_id)
+            .await
+            .ok()??;
+        let cwd_matches = prior_cwd == cwd
+            || acr_core::sqlite::world::repo_paths_equal(
+                std::path::Path::new(&prior_cwd),
+                std::path::Path::new(&cwd),
+            );
+        (cwd_matches && prior_profile == trust_profile).then_some(session_id)
+    }
+
     /// Hydrates initial 5-axis runtime snapshots for all active seats from SQLite.
     pub async fn hydrate_from_store(&self) -> CoreResult<()> {
         let seats = self.store.list_seats().await?;
+        let projects: HashMap<acr_core::ids::ProjectId, acr_core::domain::ProjectPod> = self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .map(|project| (project.id.clone(), project))
+            .collect();
         let pending = self.store.list_pending_approvals(None).await?;
         let indeterminate = self.store.list_indeterminate_operations().await?;
         let recovery_notice = self.crash_recovery_notice(None).await;
@@ -5178,6 +5435,18 @@ impl RuntimeManager {
         *self.stay_awake_minutes.write().await = stay_awake_minutes;
         let epoch = self.store.daemon_epoch();
         let now = Utc::now();
+
+        let mut resumable_sessions: HashMap<SeatId, String> = HashMap::new();
+        for seat in &seats {
+            if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
+                continue;
+            }
+            if let Some(project) = projects.get(&seat.project_id) {
+                if let Some(sid) = self.resumable_session_id_for_seat(seat, project).await {
+                    resumable_sessions.insert(seat.seat_id.clone(), sid);
+                }
+            }
+        }
 
         let mut asleep_map = self.seat_user_asleep.write().await;
         let mut map = self.seats.write().await;
@@ -5219,7 +5488,7 @@ impl RuntimeManager {
                         seat_id: seat.seat_id.clone(),
                         daemon_epoch: epoch,
                         conn_gen: 0,
-                        harness_session_id: None,
+                        harness_session_id: resumable_sessions.remove(&seat.seat_id),
                     },
                     user_paused: seat.user_paused,
                     prompt_options: None,
@@ -5555,6 +5824,128 @@ impl RuntimeManager {
         });
     }
 
+    /// Finalizes a seat into `Stopped / Unbound` after either normal turn teardown or parked
+    /// pinned-session teardown. Checks and consumes `invalidated_resume_connections` strictly
+    /// inside `self.seats.write()` so revocation and natural teardown serialize without a window,
+    /// clears `harness_session_id` only when invalidated, preserves normal sleep, and never
+    /// clobbers a newer connection.
+    pub(super) async fn finalize_stopped_seat_axes(&self, seat_id: &str, fence: SessionFence) {
+        self.finalize_stopped_seat_axes_inner(seat_id, fence, None)
+            .await;
+    }
+
+    async fn finalize_stopped_seat_axes_inner(
+        &self,
+        seat_id: &str,
+        mut fence: SessionFence,
+        pause_before_commit: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    ) {
+        let now = Utc::now();
+        let existing_paused = self
+            .seats
+            .read()
+            .await
+            .get(seat_id)
+            .is_some_and(|s| s.user_paused);
+        let user_asleep = self
+            .seat_user_asleep
+            .read()
+            .await
+            .get(seat_id)
+            .copied()
+            .unwrap_or(false);
+        let stay_awake = self
+            .is_stay_awake_active(seat_id, existing_paused, user_asleep, now)
+            .await;
+        let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+            TransportState::Stopped,
+            None,
+            &[],
+            stay_awake,
+        );
+
+        if let Some((ready_tx, resume_rx)) = pause_before_commit {
+            let _ = ready_tx.send(());
+            let _ = resume_rx.await;
+        }
+
+        let old_sid_if_invalidated = {
+            // Strict lock order: `self.seats.write()` -> `invalidated_resume_connections.lock()`.
+            let mut map = self.seats.write().await;
+            let mut invalid = self
+                .invalidated_resume_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(seat_id) {
+                let superseded_by_newer = existing.fence.connection_id != fence.connection_id
+                    && (existing.fence.conn_gen > fence.conn_gen
+                        || existing.transport != TransportState::Stopped);
+                if superseded_by_newer {
+                    invalid.remove(&fence.connection_id);
+                    return;
+                }
+            }
+            let invalidated = invalid.remove(&fence.connection_id).is_some();
+            drop(invalid);
+            let old_sid = if invalidated {
+                fence.harness_session_id.take()
+            } else {
+                None
+            };
+            let entry = map
+                .entry(seat_id.to_string())
+                .or_insert_with(|| SeatRuntimeSnapshot {
+                    seat_id: seat_id.to_string(),
+                    transport: TransportState::Stopped,
+                    binding: SessionBindingState::Unbound,
+                    fence: fence.clone(),
+                    user_paused: false,
+                    prompt_options: None,
+                    rewind: None,
+                    model_change: acr_core::runtime::ModelChange::NextTurn,
+                    active_task_list: None,
+                    background_tasks: Vec::new(),
+                    active_operation: None,
+                    pending_approvals: Vec::new(),
+                    writer_lease: None,
+                    auth_state: AuthState::Ok,
+                    subagents: Vec::new(),
+                    derived_animation: derived,
+                    updated_at: now,
+                    workspace: None,
+                    next_scheduled_wake_at: None,
+                });
+            entry.transport = TransportState::Stopped;
+            entry.binding = SessionBindingState::Unbound;
+            entry.fence = fence;
+            entry.active_operation = None;
+            entry.pending_approvals.clear();
+            entry.writer_lease = None;
+            entry.subagents.clear();
+            entry.derived_animation = derived;
+            entry.updated_at = now;
+            old_sid
+        };
+
+        if let Some(old_sid) = old_sid_if_invalidated.as_deref() {
+            let mut guard = self.resume_bindings.write().await;
+            if guard
+                .get(seat_id)
+                .is_some_and(|binding| binding.harness_session_id == old_sid)
+            {
+                guard.remove(seat_id);
+            }
+        }
+
+        let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+            seat_id: seat_id.to_string(),
+            derived_animation: derived,
+        });
+    }
+
     /// Account-level `AuthState` throttling (propagates `RateLimited`/`QuotaExhausted`/`Expired`
     /// across all seats sharing `(provider, account_id)`, §5.1, §6.4).
     pub async fn set_account_auth_state(
@@ -5608,6 +5999,22 @@ pub(crate) fn rewind_support(harness: HarnessKind) -> acr_core::review::RewindSu
         files: harness == HarnessKind::ClaudeCode,
         together: false,
     }
+}
+
+fn is_pinned_session_compatible(
+    pinned: &pinned::PinnedSessionResources,
+    seat: &SeatInstance,
+    trust_profile: acr_core::domain::TrustProfile,
+    canonical_locale: &str,
+    policy_revision: acr_core::ids::PolicyRevision,
+) -> bool {
+    pinned.trust_profile == trust_profile
+        && pinned.seat.harness == seat.harness
+        && pinned.seat.model_slug == seat.model_slug
+        && pinned.seat.effort == seat.effort
+        && pinned.seat.approval_mode == seat.approval_mode
+        && pinned.locale == canonical_locale
+        && pinned.policy_revision == policy_revision
 }
 
 pub(crate) fn launch_trust(
@@ -6066,6 +6473,7 @@ mod health_tests {
                     active_worktree: None,
                     conversation: Some("fake-sid-1".into()),
                     locale: "en".into(),
+                    policy_revision: 1,
                 },
                 shutdown_rx,
             )
@@ -6246,6 +6654,7 @@ mod health_tests {
                     active_worktree: None,
                     conversation: Some("fake-sub-sid".into()),
                     locale: "en".into(),
+                    policy_revision: 1,
                 },
                 shutdown_rx,
             )
@@ -7319,5 +7728,484 @@ mod prompt_assembly_tests {
         let (send3, record3, changed3) =
             plan_session_locale_delivery(true, true, Some("en"), "zh-CN", true, HarnessKind::Acp);
         assert!(send3 && record3 && changed3);
+    }
+
+    #[tokio::test]
+    async fn hydrate_from_store_seeds_resumable_session_id_and_clears_on_repo_invalidation() {
+        use super::launch_trust;
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gemini-lead").await.unwrap();
+        let project = daemon.store().get_project(&seat.project_id).await.unwrap();
+        let cwd = daemon
+            .runtime()
+            .worktrees
+            .app_folder_path(&project.id)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
+        daemon
+            .store()
+            .record_harness_session(
+                &"conn-hydrate-ctx".into(),
+                &seat.seat_id,
+                seat.harness,
+                "1.5.30",
+                "acp-v1-agy-1.5",
+                Some("sess-resumable-ctx"),
+                &cwd,
+                trust_profile,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+        daemon
+            .store()
+            .close_harness_session(&"conn-hydrate-ctx".into())
+            .await
+            .unwrap();
+
+        daemon.runtime().hydrate_from_store().await.unwrap();
+        let snap = daemon.runtime().get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(
+            snap.fence.harness_session_id.as_deref(),
+            Some("sess-resumable-ctx"),
+            "hydrate_from_store must seed valid resumable session ID for sleeping seats"
+        );
+
+        daemon
+            .runtime()
+            .invalidate_project_resume_bindings(&seat.project_id)
+            .await;
+        let cleared = daemon.runtime().get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(
+            cleared.fence.harness_session_id, None,
+            "invalidating project resume bindings must clear stopped seat session ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_session_compatibility_rejects_stale_policy_revision() {
+        use super::{is_pinned_session_compatible, pinned};
+        use acr_core::runtime::SessionFence;
+        use acr_drivers::AgentDriver;
+        use std::sync::Arc;
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        let driver = acr_drivers::FakeDriver::new(HarnessKind::Codex);
+        let plan = driver
+            .prepare_launch(acr_drivers::DriverLaunchRequest {
+                connection_id: "conn-pol-rev".into(),
+                seat_id: seat.seat_id.clone(),
+                harness: HarnessKind::Codex,
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 1,
+                canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model_slug: seat.model_slug.clone(),
+                effort: seat.effort.clone(),
+                approval_mode: seat.approval_mode,
+                autonomy_mode: seat.autonomy_mode,
+                collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+                trust_profile: seat.trust_profile,
+                resume_binding: None,
+                mcp_config_path: None,
+                world_skill_dir: None,
+                port_base: 0,
+                env_allowlist: std::collections::BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let (session, channels) = driver.spawn_session(plan).await.unwrap();
+        let pinned = pinned::PinnedSessionResources {
+            seat: seat.clone(),
+            session: Arc::from(session),
+            fence: SessionFence {
+                connection_id: "conn-pol-rev".into(),
+                seat_id: seat.seat_id.clone(),
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 1,
+                harness_session_id: Some("fake-pol-sid".into()),
+            },
+            channels,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            trust_profile: seat.trust_profile,
+            leased_worktree: false,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            briefing: acr_core::briefing::SeatBriefingSnapshot {
+                persona_section: None,
+                world_prompt: None,
+                tools: Vec::new(),
+                working_folder: None,
+                launch: acr_core::briefing::DriverLaunchDetails::default(),
+                approval_mode: seat.approval_mode,
+                autonomy_mode: seat.autonomy_mode,
+                autonomy_settings: std::collections::BTreeMap::new(),
+                requested_model: None,
+                effort: None,
+                actual_model: None,
+                actual_effort: None,
+                native_session_id: None,
+                project_instruction_files: Vec::new(),
+                trust_profile: seat.trust_profile,
+                blocked_code: None,
+                asks_questions: acr_core::domain::AsksQuestions::Native,
+            },
+            isolate_project_config: false,
+            pre_spawn_marker: "fake-marker".into(),
+            active_worktree: None,
+            conversation: Some("fake-pol-sid".into()),
+            locale: "zh-CN".into(),
+            policy_revision: 5,
+        };
+        assert!(is_pinned_session_compatible(
+            &pinned,
+            &seat,
+            seat.trust_profile,
+            "zh-CN",
+            5
+        ));
+        assert!(
+            !is_pinned_session_compatible(&pinned, &seat, seat.trust_profile, "zh-CN", 6),
+            "bumped project policy_revision must force pinned session reconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn trust_revocation_clears_session_id_after_running_and_pinned_teardown_without_clobbering_newer_or_sleep(
+    ) {
+        use super::{pinned, ResumeBinding, SessionBindingState, TransportState};
+        use acr_core::runtime::SessionFence;
+        use acr_drivers::AgentDriver;
+        use std::sync::Arc;
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat_a = daemon.store().get_seat("seat-gemini-lead").await.unwrap();
+        let seat_b = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        assert_eq!(seat_a.project_id, seat_b.project_id);
+
+        // Path A: running seat gets trust revoked first, then completes teardown.
+        let running_fence = SessionFence {
+            connection_id: "conn-running-revoke-1".into(),
+            seat_id: seat_a.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: Some("sess-running-revoke-1".into()),
+        };
+        daemon
+            .runtime()
+            .update_seat_axes_with_fence(
+                &seat_a.seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(running_fence.clone()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+        daemon.runtime().resume_bindings.write().await.insert(
+            seat_a.seat_id.clone(),
+            ResumeBinding {
+                claude_fork: None,
+                harness_session_id: "sess-running-revoke-1".into(),
+                canonical_cwd: "/tmp/revoke-a".into(),
+                trust_profile: seat_a.trust_profile,
+                fork_session: false,
+            },
+        );
+
+        // Path B: parked pinned seat gets trust revoked first, then shuts down asynchronously.
+        let driver = acr_drivers::FakeDriver::new(HarnessKind::Codex);
+        let plan = driver
+            .prepare_launch(acr_drivers::DriverLaunchRequest {
+                connection_id: "conn-pinned-revoke-2".into(),
+                seat_id: seat_b.seat_id.clone(),
+                harness: HarnessKind::Codex,
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 2,
+                canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                model_slug: seat_b.model_slug.clone(),
+                effort: seat_b.effort.clone(),
+                approval_mode: seat_b.approval_mode,
+                autonomy_mode: seat_b.autonomy_mode,
+                collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+                trust_profile: seat_b.trust_profile,
+                resume_binding: None,
+                mcp_config_path: None,
+                world_skill_dir: None,
+                port_base: 0,
+                env_allowlist: std::collections::BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let (session, channels) = driver.spawn_session(plan).await.unwrap();
+        let pinned_fence = SessionFence {
+            connection_id: "conn-pinned-revoke-2".into(),
+            seat_id: seat_b.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 2,
+            harness_session_id: Some("sess-pinned-revoke-2".into()),
+        };
+        daemon
+            .runtime()
+            .update_seat_axes_with_fence(
+                &seat_b.seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(pinned_fence.clone()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+        daemon
+            .runtime()
+            .park_pinned_session(
+                pinned::PinnedSessionResources {
+                    seat: seat_b.clone(),
+                    session: Arc::from(session),
+                    fence: pinned_fence,
+                    channels,
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    trust_profile: seat_b.trust_profile,
+                    leased_worktree: false,
+                    mcp_config_path: None,
+                    world_skill_dir: None,
+                    briefing: acr_core::briefing::SeatBriefingSnapshot {
+                        persona_section: None,
+                        world_prompt: None,
+                        tools: Vec::new(),
+                        working_folder: None,
+                        launch: acr_core::briefing::DriverLaunchDetails::default(),
+                        approval_mode: seat_b.approval_mode,
+                        autonomy_mode: seat_b.autonomy_mode,
+                        autonomy_settings: std::collections::BTreeMap::new(),
+                        requested_model: None,
+                        effort: None,
+                        actual_model: None,
+                        actual_effort: None,
+                        native_session_id: None,
+                        project_instruction_files: Vec::new(),
+                        trust_profile: seat_b.trust_profile,
+                        blocked_code: None,
+                        asks_questions: acr_core::domain::AsksQuestions::Native,
+                    },
+                    isolate_project_config: false,
+                    pre_spawn_marker: "fake-marker".into(),
+                    active_worktree: None,
+                    conversation: Some("sess-pinned-revoke-2".into()),
+                    locale: "zh-CN".into(),
+                    policy_revision: 1,
+                },
+                shutdown_rx,
+            )
+            .await;
+
+        // Revoke project trust BEFORE either session completes teardown.
+        daemon
+            .runtime()
+            .interrupt_project_for_trust(&seat_a.project_id)
+            .await
+            .unwrap();
+
+        // Now complete Path A teardown after trust revocation.
+        daemon
+            .runtime()
+            .finalize_stopped_seat_axes(&seat_a.seat_id, running_fence)
+            .await;
+        let snap_a = daemon.runtime().get_snapshot(&seat_a.seat_id).await.unwrap();
+        assert_eq!(snap_a.transport, TransportState::Stopped);
+        assert_eq!(
+            snap_a.fence.harness_session_id, None,
+            "running seat teardown after trust revocation must clear harness_session_id"
+        );
+
+        // Wait for Path B pinned session to finish async teardown.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let snap_b = loop {
+            let snap = daemon.runtime().get_snapshot(&seat_b.seat_id).await.unwrap();
+            if snap.transport == TransportState::Stopped
+                && snap.binding == SessionBindingState::Unbound
+            {
+                break snap;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pinned session must stop after project trust revocation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            snap_b.fence.harness_session_id, None,
+            "pinned seat teardown after trust revocation must clear harness_session_id"
+        );
+
+        // Path C: normal sleep without revocation preserves harness_session_id.
+        let normal_fence = SessionFence {
+            connection_id: "conn-normal-sleep-3".into(),
+            seat_id: seat_a.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 3,
+            harness_session_id: Some("sess-normal-sleep-3".into()),
+        };
+        daemon
+            .runtime()
+            .finalize_stopped_seat_axes(&seat_a.seat_id, normal_fence)
+            .await;
+        let snap_sleep = daemon.runtime().get_snapshot(&seat_a.seat_id).await.unwrap();
+        assert_eq!(
+            snap_sleep.fence.harness_session_id.as_deref(),
+            Some("sess-normal-sleep-3"),
+            "normal sleep must retain harness_session_id"
+        );
+
+        // Path D: late teardown from an older invalidated connection must not clobber a newer live connection.
+        let newer_fence = SessionFence {
+            connection_id: "conn-newer-live-4".into(),
+            seat_id: seat_a.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 4,
+            harness_session_id: Some("sess-newer-live-4".into()),
+        };
+        daemon
+            .runtime()
+            .update_seat_axes_with_fence(
+                &seat_a.seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(newer_fence.clone()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+        daemon
+            .runtime()
+            .invalidated_resume_connections
+            .lock()
+            .unwrap()
+            .insert("conn-stale-old-2".into(), std::time::Instant::now());
+        daemon
+            .runtime()
+            .finalize_stopped_seat_axes(
+                &seat_a.seat_id,
+                SessionFence {
+                    connection_id: "conn-stale-old-2".into(),
+                    seat_id: seat_a.seat_id.clone(),
+                    daemon_epoch: daemon.daemon_epoch(),
+                    conn_gen: 2,
+                    harness_session_id: Some("sess-stale-old-2".into()),
+                },
+            )
+            .await;
+        let snap_newer = daemon.runtime().get_snapshot(&seat_a.seat_id).await.unwrap();
+        assert_eq!(snap_newer.transport, TransportState::Connected);
+        assert_eq!(snap_newer.fence.connection_id, "conn-newer-live-4");
+        assert_eq!(
+            snap_newer.fence.harness_session_id.as_deref(),
+            Some("sess-newer-live-4"),
+            "late teardown of older connection must never clobber a newer connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn trust_revocation_arriving_mid_natural_teardown_clears_session_id_and_pruning_keeps_inflight(
+    ) {
+        use super::{SessionBindingState, TransportState};
+        use acr_core::runtime::SessionFence;
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gemini-lead").await.unwrap();
+
+        let inflight_fence = SessionFence {
+            connection_id: "conn-mid-teardown-1".into(),
+            seat_id: seat.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: Some("sess-mid-teardown-1".into()),
+        };
+        daemon
+            .runtime()
+            .update_seat_axes_with_fence(
+                &seat.seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(inflight_fence.clone()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        // Start natural teardown and pause right after its async `stay_awake` reads, BEFORE it
+        // acquires `self.seats.write()`.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let runtime = daemon.runtime().clone();
+        let seat_id = seat.seat_id.clone();
+        let teardown_task = tokio::spawn(async move {
+            runtime
+                .finalize_stopped_seat_axes_inner(
+                    &seat_id,
+                    inflight_fence,
+                    Some((ready_tx, resume_rx)),
+                )
+                .await;
+        });
+
+        ready_rx.await.expect("teardown reached pre-commit pause");
+
+        // Inject >4096 aged entries to also verify pruning never drops the in-flight connection.
+        {
+            let mut invalid = daemon
+                .runtime()
+                .invalidated_resume_connections
+                .lock()
+                .unwrap();
+            let old_stamp = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(7200))
+                .unwrap_or_else(std::time::Instant::now);
+            for i in 0..4100 {
+                invalid.insert(format!("aged-conn-{i}"), old_stamp);
+            }
+        }
+
+        // Revoke project trust while the seat is still `Connected` and natural teardown is mid-flight.
+        daemon
+            .runtime()
+            .interrupt_project_for_trust(&seat.project_id)
+            .await
+            .unwrap();
+        // Trigger a second invalidation pass after >4096 entries to confirm the live connection
+        // survives map pruning.
+        daemon
+            .runtime()
+            .invalidate_project_resume_bindings(&seat.project_id)
+            .await;
+
+        let _ = resume_tx.send(());
+        teardown_task.await.unwrap();
+
+        let snap = daemon.runtime().get_snapshot(&seat.seat_id).await.unwrap();
+        assert_eq!(snap.transport, TransportState::Stopped);
+        assert_eq!(
+            snap.fence.harness_session_id, None,
+            "trust revocation arriving mid-natural-teardown must still clear harness_session_id"
+        );
     }
 }

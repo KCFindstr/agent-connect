@@ -603,9 +603,15 @@ pub async fn cancel_queued_prompt(
     daemon: State<'_, DaemonHandle>,
     operation_id: String,
     expected_daemon_epoch: DaemonEpoch,
+    expected_revision: Option<i64>,
 ) -> Result<serde_json::Value, CoreRejection> {
     let outcome = daemon
-        .cancel_queued_prompt(&Principal::Desktop, &operation_id, expected_daemon_epoch)
+        .cancel_queued_prompt_with_revision(
+            &Principal::Desktop,
+            &operation_id,
+            expected_daemon_epoch,
+            expected_revision,
+        )
         .await
         .map_err(|e| e.to_wire_rejection())?;
     Ok(serde_json::json!({ "outcome": outcome }))

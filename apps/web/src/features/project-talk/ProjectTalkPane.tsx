@@ -13,8 +13,8 @@ import { podThreadKey } from "../../services";
 import { useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
-import { draftKey, readDraft, restoreDraftText } from "../inspector/composer/drafts";
-import { stashDraft } from "../inspector/composer/promptHistory";
+import { draftKey } from "../inspector/composer/drafts";
+import { editResendChatMessage } from "../inspector/composer/editResendMessage";
 import { ChatTimeline } from "../shared/ChatTimeline";
 import { pendingTurnSince } from "../shared/workSummary";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
@@ -61,15 +61,12 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!target || !entry.text.trim()) return;
-      const key = draftKey("panel", target);
-      const current = readDraft(key).text;
-      if (current.trim().length > 0 && current !== entry.text) {
-        stashDraft(key, current);
-      }
-      restoreDraftText(key, entry.text);
+      const hasEditablePayload =
+        entry.text.trim().length > 0 || (entry.delivery === "queued" && (entry.attachments?.length ?? 0) > 0);
+      if (!target || !hasEditablePayload) return;
+      void editResendChatMessage(entry, draftKey("panel", target), coordinator?.seatId ?? null);
     },
-    [target],
+    [coordinator?.seatId, target],
   );
 
   if (!pod || !target) return <p className="p-4 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;

@@ -107,6 +107,9 @@ try {
   const draftsMod = await server.ssrLoadModule("/src/features/inspector/composer/drafts.test.ts");
   console.log(`PASS drafts.test.ts (${draftsMod.runDraftsTests().passed} groups)`);
 
+  const editResendMod = await server.ssrLoadModule("/src/features/inspector/composer/editResendMessage.test.ts");
+  console.log(`PASS editResendMessage.test.ts (${(await editResendMod.runEditResendMessageTests()).passed} groups)`);
+
   const promptHistoryMod = await server.ssrLoadModule("/src/features/inspector/composer/promptHistory.test.ts");
   console.log(`PASS promptHistory.test.ts (${promptHistoryMod.runPromptHistoryTests()} groups)`);
 

@@ -377,10 +377,21 @@ impl DaemonHandle {
         operation_id: &str,
         epoch: DaemonEpoch,
     ) -> CoreResult<acr_core::policy::PromptQueueOutcome> {
+        self.cancel_queued_prompt_with_revision(principal, operation_id, epoch, None)
+            .await
+    }
+
+    pub async fn cancel_queued_prompt_with_revision(
+        &self,
+        principal: &Principal,
+        operation_id: &str,
+        epoch: DaemonEpoch,
+        expected_revision: Option<i64>,
+    ) -> CoreResult<acr_core::policy::PromptQueueOutcome> {
         self.check_prompt_queue_epoch(epoch)?;
         let (seat, outcome) = self
             .store()
-            .cancel_queued_prompt(principal, operation_id)
+            .cancel_queued_prompt_checked(principal, operation_id, expected_revision)
             .await?;
         self.announce_prompt_edit(&seat, operation_id, outcome)
             .await;

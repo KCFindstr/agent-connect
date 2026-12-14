@@ -1296,6 +1296,10 @@ pub enum EventPublisherMsg {
         fence: SessionFence,
         reason: String,
     },
+    OrderedEvents {
+        events: Vec<(bool, FencedDriverEvent)>,
+        done: oneshot::Sender<bool>,
+    },
 }
 
 pub enum TryPushBatchErr {
@@ -1413,6 +1417,25 @@ impl BoundedEventPublisher {
         Ok(())
     }
 
+    /// Enqueues `events` behind all already-queued startup/live batches on the single FIFO
+    /// publisher queue and awaits delivery completion. Returns `true` only when every event
+    /// was emitted by the publisher task; returns `false` without hanging if the queue is
+    /// already faulted or the publisher task faults/exits before finishing the batch.
+    pub async fn publish_ordered(&self, events: Vec<(bool, FencedDriverEvent)>) -> bool {
+        let rx = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.faulted {
+                return false;
+            }
+            let (tx, rx) = oneshot::channel();
+            g.queue
+                .push_back(EventPublisherMsg::OrderedEvents { events, done: tx });
+            self.notify.notify_one();
+            rx
+        };
+        rx.await.unwrap_or(false)
+    }
+
     pub fn push_ordered_fault(&self, fence: SessionFence, reason: String) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.faulted {
@@ -1454,5 +1477,22 @@ impl BoundedEventPublisher {
             }
             notified.await;
         }
+    }
+}
+
+/// RAII guard placed at the top of every `BoundedEventPublisher` consumer task so normal exits,
+/// early returns, panics, and aborts always mark the publisher faulted and release any pending
+/// `publish_ordered` waiters without hanging.
+pub struct PublisherExitGuard(BoundedEventPublisher);
+
+impl PublisherExitGuard {
+    pub fn new(publisher: BoundedEventPublisher) -> Self {
+        Self(publisher)
+    }
+}
+
+impl Drop for PublisherExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_faulted();
     }
 }

@@ -102,6 +102,9 @@ export interface QueuedPrompt {
   createdAt: IsoTimestamp;
   held: PromptHold | null;
   isCommand?: boolean;
+  hasAttributedContext?: boolean;
+  /** True when every attachment is available and owned by the caller so cancel+resend can reuse them. */
+  attachmentsReattachable?: boolean;
 }
 
 export interface UpdateQueuedPrompt {

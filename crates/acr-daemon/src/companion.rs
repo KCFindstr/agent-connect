@@ -3320,6 +3320,14 @@ struct PromptQueueEpoch {
     expected_daemon_epoch: acr_core::ids::DaemonEpoch,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PromptQueueCancelBody {
+    expected_daemon_epoch: acr_core::ids::DaemonEpoch,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+}
+
 async fn update_prompt_queue_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -3338,12 +3346,17 @@ async fn cancel_prompt_queue_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
     Path(operation_id): Path<String>,
-    Json(body): Json<PromptQueueEpoch>,
+    Json(body): Json<PromptQueueCancelBody>,
 ) -> Result<Json<serde_json::Value>, QueueHttpError> {
     let principal = queue_writer(&state, &headers).await?;
     let outcome = state
         .daemon
-        .cancel_queued_prompt(&principal, &operation_id, body.expected_daemon_epoch)
+        .cancel_queued_prompt_with_revision(
+            &principal,
+            &operation_id,
+            body.expected_daemon_epoch,
+            body.expected_revision,
+        )
         .await
         .map_err(map_error_response)?;
     Ok(Json(serde_json::json!({ "outcome": outcome })))

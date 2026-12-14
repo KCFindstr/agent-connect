@@ -23,7 +23,7 @@ No need to wander across a dozen lonely black terminal tabs anymore! Push open t
 
 Inside the Guildhouse, every Git repository or local folder unfurls its own **Project Carpet**, where each companion steps up with her signature craft:
 
-- **Xiao Ke · Claude (Tome-Carrying Amber Saintess)**
+- **Claude-chan (Tome-Carrying Amber Saintess)**
   > *"By the rules, a proper greeting first, Guild Master… Tea is warm. Let me read through the architecture carefully and handle every step in good order."*
   A gentle, rule-bound mainstay you can always count on—excelling at deep architectural review, careful reasoning, and edge-case protection, complete with native file checkpoints and conversation rewind.
 - **White Dragon · GPT / Codex (Cool Silver-White Dragon Senior)**

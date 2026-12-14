@@ -118,15 +118,18 @@ export function guildCoins(ledgers: FourLedgersSnapshot | null): number {
 }
 
 /**
- * True when a context metric belongs to the seat's *current* session: it must match the runtime's
- * `fence.harnessSessionId` when known, and its epoch / connection generation when both sides carry one.
+ * True when a context metric belongs to the seat's *current* conversation: when the runtime knows
+ * the active or resumable `fence.harnessSessionId`, matching that session ID keeps context fill
+ * visible across daemon restarts and sleep/wake reconnects (where `daemonEpoch`/`connGen` advance
+ * before the CLI emits a new `usage_update`) while hiding metrics from earlier/different sessions.
  */
 export function isContextCurrent(metrics: SessionContextMetrics, runtime: SeatRuntimeSnapshot | null): boolean {
   if (!runtime) return true;
   const fence = runtime.fence;
-  if (fence.harnessSessionId !== null && metrics.harnessSessionId !== fence.harnessSessionId) return false;
+  if (fence.harnessSessionId !== null) {
+    return metrics.harnessSessionId === fence.harnessSessionId;
+  }
   if (metrics.daemonEpoch !== undefined && metrics.daemonEpoch !== fence.daemonEpoch) return false;
-  if (metrics.connGen !== undefined && fence.harnessSessionId !== null && metrics.connGen !== fence.connGen) return false;
   return true;
 }
 
@@ -144,20 +147,16 @@ export function sessionContextFor(
 }
 
 /**
- * Ledger-3 context fill strictly fenced to a connected, bound live lead session so stopped/unbound
- * seats and Companion summary snapshots never surface stale context metrics.
+ * Ledger-3 context fill strictly fenced to a seat with a known current or resumable lead session
+ * (`fence.harnessSessionId !== null`), so Companion summary snapshots and brand-new/reset seats
+ * never surface stale context metrics while sleeping/resumed conversations stay visible.
  */
 export function liveSessionContextFor(
   ledgers: FourLedgersSnapshot | null,
   seatId: SeatId,
   runtime: SeatRuntimeSnapshot | null | undefined,
 ): SessionContextMetrics | null {
-  if (
-    !runtime ||
-    runtime.transport !== "connected" ||
-    runtime.binding !== "bound" ||
-    runtime.fence.harnessSessionId === null
-  ) {
+  if (!runtime || runtime.fence.harnessSessionId === null) {
     return null;
   }
   return sessionContextFor(ledgers, seatId, runtime);
