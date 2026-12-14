@@ -14,18 +14,19 @@ import { seatsInPod, useGuildStore } from "../../stores";
 import { GuildButton, ShapeGlyph, pushToast, toneClass } from "../../ui";
 import { AgentPicker } from "../shared/AgentPicker";
 import type { FilterPillItem } from "../shared/FilterPills";
-import { FilterPills } from "../shared/FilterPills";
+import { MultiFilterPills } from "../shared/FilterPills";
 import { NewQuestForm } from "./NewQuestForm";
 import { QuestTaskCard } from "./QuestTaskCard";
 import {
   DEFAULT_CHECKLIST_UI,
   type QuestAssigneeFilter,
-  type QuestStatusFilter,
+  type QuestStatusFilterItem,
+  toggleQuestStatusSelection,
   useWhiteboardDraftStore,
 } from "./whiteboardDrafts";
 import { ALL_TASK_STATUSES, TASK_STATUSES, TASK_STATUS_VISUALS } from "./whiteboardMeta";
 
-type StatusFilter = QuestStatusFilter;
+type StatusFilterItem = QuestStatusFilterItem;
 type AssigneeFilter = QuestAssigneeFilter;
 
 export interface QuestChecklistPaneProps {
@@ -42,8 +43,19 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
   const checklist = useWhiteboardDraftStore((state) => state.checklistByPod[pod.id] ?? DEFAULT_CHECKLIST_UI);
   const patchChecklist = useWhiteboardDraftStore((state) => state.patchChecklist);
   const setStoredSelectedIds = useWhiteboardDraftStore((state) => state.setSelectedIds);
-  const { filter, assigneeFilter, query, composing } = checklist;
-  const setFilter = useCallback((next: StatusFilter) => patchChecklist(pod.id, { filter: next }), [patchChecklist, pod.id]);
+  const { selectedStatuses, assigneeFilter, query, composing } = checklist;
+  const isAllStatuses = selectedStatuses.length === 0;
+  const selectedStatusPills = useMemo<ReadonlySet<StatusFilterItem>>(
+    () => (isAllStatuses ? new Set<StatusFilterItem>(["all"]) : new Set<StatusFilterItem>(selectedStatuses)),
+    [isAllStatuses, selectedStatuses],
+  );
+  const toggleStatusFilter = useCallback(
+    (clicked: StatusFilterItem) => {
+      const current = useWhiteboardDraftStore.getState().checklistByPod[pod.id]?.selectedStatuses ?? [];
+      patchChecklist(pod.id, { selectedStatuses: toggleQuestStatusSelection(current, clicked) });
+    },
+    [patchChecklist, pod.id],
+  );
   const setAssigneeFilter = useCallback(
     (next: AssigneeFilter) => patchChecklist(pod.id, { assigneeFilter: next }),
     [patchChecklist, pod.id],
@@ -91,7 +103,12 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
   const archivedCount = byStatus.get("archived")?.length ?? 0;
   const doneTasks = useMemo(() => filteredTasks.filter((task) => task.status === "done"), [filteredTasks]);
 
-  const lanes: readonly WhiteboardTaskStatus[] = filter === "all" ? TASK_STATUSES : [filter];
+  const lanes: readonly WhiteboardTaskStatus[] = isAllStatuses ? TASK_STATUSES : selectedStatuses;
+  const visibleTaskCount = useMemo(
+    () => lanes.reduce((sum, status) => sum + (byStatus.get(status)?.length ?? 0), 0),
+    [byStatus, lanes],
+  );
+  const onlyArchivedSelected = selectedStatuses.length === 1 && selectedStatuses[0] === "archived";
   const visibleSelectableTasks = useMemo(
     () => lanes.flatMap((status) => (status === "archived" ? [] : (byStatus.get(status) ?? []))),
     [byStatus, lanes],
@@ -206,7 +223,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
     }
   };
 
-  const filters: FilterPillItem<StatusFilter>[] = [
+  const filters: FilterPillItem<StatusFilterItem>[] = [
     { id: "all", label: t("whiteboard.quests.all"), count: activeCount },
     ...TASK_STATUSES.map((status) => ({
       id: status,
@@ -215,7 +232,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
       tone: TASK_STATUS_VISUALS[status].tone,
       shape: TASK_STATUS_VISUALS[status].shape,
     })),
-    ...(archivedCount > 0 || filter === "archived"
+    ...(archivedCount > 0 || selectedStatuses.includes("archived")
       ? [
           {
             id: "archived" as const,
@@ -245,7 +262,13 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
       <div className="flex items-start gap-2">
-        <FilterPills items={filters} value={filter} onChange={setFilter} aria-label={t("whiteboard.quests.filter")} className="min-w-0 flex-1" />
+        <MultiFilterPills
+          items={filters}
+          selectedIds={selectedStatusPills}
+          onToggle={toggleStatusFilter}
+          aria-label={t("whiteboard.quests.filter")}
+          className="min-w-0 flex-1"
+        />
         {composing || nativeTeam || !canEdit ? null : (
           <GuildButton size="xs" variant="sky" leadingIcon={<Plus />} onClick={() => setComposing(true)} className="flex-none">
             {t("whiteboard.quests.new")}
@@ -306,7 +329,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
               ]}
             />
           ) : null}
-          {canEdit && !nativeTeam && doneTasks.length > 0 && filter !== "archived" ? (
+          {canEdit && !nativeTeam && doneTasks.length > 0 && !onlyArchivedSelected ? (
             <GuildButton
               size="xs"
               variant="ghost"
@@ -362,10 +385,10 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
       ) : null}
       {nativeTeam ? <p role="note" className="text-[12px] text-ink-muted">{t("whiteboard.nativeBanner.readOnly")}</p> : null}
       {composing && !nativeTeam ? <NewQuestForm pod={pod} podSeats={podSeats} onDone={() => setComposing(false)} /> : null}
-      <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
+      <div data-scroll-id="wb-quests" className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
         {tasks.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-ink-muted">{t("whiteboard.quests.empty")}</p>
-        ) : (filter === "all" ? activeCount === 0 : (byStatus.get(filter)?.length ?? 0) === 0) ? (
+        ) : (isAllStatuses ? activeCount === 0 : visibleTaskCount === 0) ? (
           <p className="py-10 text-center text-[13px] text-ink-muted">
             {hasSearchOrAssigneeFilter ? t("whiteboard.quests.noMatches") : t("whiteboard.quests.laneEmpty")}
           </p>
@@ -373,7 +396,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
           <div className="flex flex-col gap-3">
             {lanes.map((status) => {
               const lane = byStatus.get(status) ?? [];
-              if (filter === "all" && lane.length === 0) return null;
+              if (isAllStatuses && lane.length === 0) return null;
               const visual = TASK_STATUS_VISUALS[status];
               return (
                 <section key={status} aria-label={t(visual.labelKey)} className="flex flex-col gap-1.5">

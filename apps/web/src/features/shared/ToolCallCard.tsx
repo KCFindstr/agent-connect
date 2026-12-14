@@ -1,8 +1,11 @@
 /**
- * Human-readable rendering for parsed chat tool calls (`file_read`, `file_edit`, `shell`,
- * `search`, `web_fetch`, `mcp`, `subagent`) with clean pretty-JSON fallback for unknown commands
- * and automatic decoding of string-encoded MCP JSON responses.
+ * Pure renderer for backend-parsed chat tool calls (`file_read`, `file_edit`, `shell`,
+ * `search`, `web_fetch`, `mcp`, `subagent`, `unknown`).
+ *
+ * Normal mode shows structured human-readable inputs and decoded structured/text outputs
+ * without dumping raw JSON blocks; clicking "View raw JSON" reveals verbatim JSON input/output.
  */
+import type { ParsedToolCommand, ParsedToolOutput, ToolField } from "@acr/shared-types";
 import {
   FilePenLine,
   FilePlus2,
@@ -27,8 +30,11 @@ import type { JewelTone } from "../../ui";
 import { GuildBadge, cx } from "../../ui";
 import { Collapsible } from "./Collapsible";
 import { OakConsole } from "./OakConsole";
-import type { ParsedToolCommand, ParsedToolOutput } from "./toolCommandParser";
-import { formatFallbackJson, parseToolCommand, parseToolOutput } from "./toolCommandParser";
+import {
+  formatFallbackJson,
+  resolveDisplayToolCommand,
+  resolveDisplayToolOutput,
+} from "./toolCommandParser";
 
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = {
   running: "sky",
@@ -74,28 +80,9 @@ function formatLineRange(start?: number, end?: number, offset?: number, limit?: 
   return null;
 }
 
-function summarizeScalar(value: unknown, maxLen = 120): string {
-  if (value === null) return "null";
-  if (value === undefined) return "";
-  if (typeof value === "string") {
-    const single = value.replace(/\s+/g, " ").trim();
-    return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
-  }
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) {
-    if (value.length === 0) return "[]";
-    if (value.every((v) => typeof v === "string" || typeof v === "number")) {
-      const joined = value.join(", ");
-      return joined.length > maxLen ? `${joined.slice(0, maxLen - 1)}…` : joined;
-    }
-    return `[${value.length}]`;
-  }
-  try {
-    const json = JSON.stringify(value);
-    return json.length > maxLen ? `${json.slice(0, maxLen - 1)}…` : json;
-  } catch {
-    return String(value);
-  }
+function compactText(text: string, maxLen = 88): string {
+  const single = text.replace(/\s+/g, " ").trim();
+  return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
 }
 
 function truncateLines(text: string, maxLines = 8, maxChars = 480): string {
@@ -106,18 +93,29 @@ function truncateLines(text: string, maxLines = 8, maxChars = 480): string {
   return full.length > maxChars ? `${full.slice(0, maxChars - 1)}…` : full;
 }
 
-function mcpPreviewSnippet(args: Record<string, unknown>): string {
-  const preferredKeys = ["title", "message", "text", "task_id", "status", "target", "emote", "to_seat_id", "question", "rel_path", "artifact_id", "query"];
+function mcpPreviewSnippet(args?: readonly ToolField[]): string {
+  if (!args || args.length === 0) return "";
+  const preferredKeys = [
+    "title",
+    "message",
+    "text",
+    "task_id",
+    "status",
+    "target",
+    "emote",
+    "to_seat_id",
+    "question",
+    "rel_path",
+    "artifact_id",
+    "query",
+  ];
   for (const key of preferredKeys) {
-    if (key in args && args[key] !== undefined && args[key] !== null && String(args[key]).trim() !== "") {
-      return summarizeScalar(args[key], 72);
-    }
+    const found = args.find((field) => field.key === key && field.value.trim() !== "");
+    if (found) return compactText(found.value, 72);
   }
-  const entries = Object.entries(args).filter(([, v]) => v !== undefined && v !== null && v !== "");
-  if (entries.length === 0) return "";
-  return entries
+  return args
     .slice(0, 2)
-    .map(([k, v]) => `${k}=${summarizeScalar(v, 36)}`)
+    .map((field) => `${field.key}=${compactText(field.value, 36)}`)
     .join(" · ");
 }
 
@@ -183,7 +181,7 @@ function buildHeaderMeta(parsed: ParsedToolCommand, t: TranslateFn): CommandHead
         icon: <Terminal {...iconProps} className="flex-none text-oak" />,
         label: t("chat.tool.action.runCommand"),
         isMonoLabel: false,
-        summary: parsed.description || summarizeScalar(parsed.command, 88),
+        summary: parsed.description || compactText(parsed.command, 88),
         chip: parsed.background ? t("chat.tool.meta.background") : null,
       };
     case "search":
@@ -253,30 +251,53 @@ function buildHeaderMeta(parsed: ParsedToolCommand, t: TranslateFn): CommandHead
   }
 }
 
-function KeyValueGrid({ entries }: { entries: readonly [string, unknown][] }): ReactElement | null {
-  if (entries.length === 0) return null;
+function KeyValueGrid({
+  fields,
+  title,
+}: {
+  fields: readonly ToolField[];
+  title?: string;
+}): ReactElement | null {
+  if (fields.length === 0 && !title) return null;
   return (
-    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 gap-y-1 rounded-lg border border-gold/30 bg-vellum/60 px-2.5 py-2 text-[11.5px]">
-      {entries.map(([key, value]) => (
-        <div key={key} className="contents">
-          <dt className="font-mono text-[10.5px] font-bold text-ink-muted">{key}</dt>
-          <dd className="min-w-0 break-words font-mono text-[11px] text-ink">
-            {typeof value === "object" && value !== null ? summarizeScalar(value, 240) : summarizeScalar(value, 320)}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    <div className="flex flex-col gap-1 rounded-lg border border-gold/30 bg-vellum/60 px-2.5 py-2 text-[11.5px]">
+      {title ? (
+        <div className="text-[11px] font-semibold text-ink-soft">{title}</div>
+      ) : null}
+      {fields.length > 0 ? (
+        <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 gap-y-1">
+          {fields.map((field) => (
+            <div key={field.key} className="contents">
+              <dt className="font-mono text-[10.5px] font-bold text-ink-muted">{field.key}</dt>
+              <dd className="m-0 min-w-0 break-words font-mono text-[11px] text-ink">
+                {field.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+    </div>
   );
 }
 
-function DecodedOutputBlock({ output, t }: { output: ParsedToolOutput; t: TranslateFn }): ReactElement | null {
+function RenderedOutputBlock({ output, t }: { output: ParsedToolOutput; t: TranslateFn }): ReactElement | null {
   if (output.kind === "empty") return null;
-  if (output.kind === "json") {
-    const label = output.unwrappedFromString ? t("chat.tool.outputDecoded") : t("chat.tool.output");
+  if (output.kind === "structured") {
+    const fields = output.fields ?? [];
+    if (fields.length === 0 && !output.summary) return null;
+    const summaryRedundant =
+      output.summary !== undefined &&
+      fields.some((f) => f.value === output.summary);
     return (
-      <OakConsole label={label} wrap>
-        {output.pretty}
-      </OakConsole>
+      <div className="flex flex-col gap-1">
+        <div className="text-[10px] font-bold tracking-wide text-ink-muted uppercase">
+          {t("chat.tool.output")}
+        </div>
+        <KeyValueGrid
+          fields={fields}
+          title={summaryRedundant ? undefined : output.summary}
+        />
+      </div>
     );
   }
   return (
@@ -291,23 +312,19 @@ export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElem
   const [showRaw, setShowRaw] = useState(false);
 
   const parsed = useMemo(
-    () =>
-      parseToolCommand({
-        toolName: entry.toolName,
-        title: entry.title,
-        category: entry.category,
-        input: entry.input,
-        output: entry.output,
-      }),
-    [entry.toolName, entry.title, entry.category, entry.input, entry.output],
+    () => resolveDisplayToolCommand(entry.toolName, entry.parsedCommand),
+    [entry.toolName, entry.parsedCommand],
   );
-  const decodedOutput = useMemo(() => parseToolOutput(entry.output), [entry.output]);
+  const displayOutput = useMemo(
+    () => resolveDisplayToolOutput(entry.parsedOutput, entry.output),
+    [entry.parsedOutput, entry.output],
+  );
   const header = useMemo(() => buildHeaderMeta(parsed, t), [parsed, t]);
   const fallbackInput = useMemo(() => formatFallbackJson(entry.input), [entry.input]);
   const rawOutputText = useMemo(() => (entry.output ? formatFallbackJson(entry.output) : null), [entry.output]);
 
   const metaPill =
-    "inline-flex items-center rounded-md border border-gold/35 bg-vellum px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink-soft";
+    "inline-flex items-center rounded-md border border-gold/35 bg-vellum px-1.5 py-0 font-mono text-[10px] leading-[1.35] font-semibold text-ink-soft";
 
   const renderStructuredInput = (): ReactElement => {
     switch (parsed.kind) {
@@ -392,27 +409,25 @@ export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElem
             {parsed.prompt ? <span className="text-ink-soft">{parsed.prompt}</span> : null}
           </div>
         );
-      case "mcp": {
-        const argEntries = Object.entries(parsed.args).filter(([, v]) => v !== undefined && v !== null && v !== "");
+      case "mcp":
         return (
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className={metaPill}>{parsed.server}</span>
               <span className={metaPill}>{parsed.tool}</span>
             </div>
-            <KeyValueGrid entries={argEntries} />
+            <KeyValueGrid fields={parsed.args ?? []} />
           </div>
         );
-      }
       case "subagent": {
-        const meta: [string, unknown][] = [];
-        if (parsed.role) meta.push(["Role", parsed.role]);
-        if (parsed.agentType) meta.push(["Type", parsed.agentType]);
-        if (parsed.subAction) meta.push(["Action", parsed.subAction]);
-        if (parsed.recipient) meta.push(["Recipient", parsed.recipient]);
+        const meta: ToolField[] = [];
+        if (parsed.role) meta.push({ key: "Role", value: parsed.role });
+        if (parsed.agentType) meta.push({ key: "Type", value: parsed.agentType });
+        if (parsed.subAction) meta.push({ key: "Action", value: parsed.subAction });
+        if (parsed.recipient) meta.push({ key: "Recipient", value: parsed.recipient });
         return (
           <div className="flex flex-col gap-1.5">
-            <KeyValueGrid entries={meta} />
+            <KeyValueGrid fields={meta} />
             {parsed.prompt ? (
               <OakConsole label={t("chat.tool.input")} wrap>
                 {parsed.prompt}
@@ -430,13 +445,18 @@ export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElem
     }
   };
 
+  const canToggleRaw =
+    (entry.input.trim().length > 0 || Boolean(rawOutputText)) &&
+    (parsed.kind !== "unknown" || displayOutput.kind === "structured");
+
   return (
     <Collapsible
+      compact
       header={
         <>
           {header.icon}
           {header.isMonoLabel ? (
-            <code className="min-w-0 max-w-[55%] truncate font-mono text-[11.5px] font-bold text-ink" title={entry.toolName}>
+            <code className="min-w-0 max-w-[20rem] truncate font-mono text-[11.5px] font-bold text-ink" title={entry.toolName}>
               {header.label}
             </code>
           ) : (
@@ -446,19 +466,17 @@ export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElem
           )}
           {header.summary ? (
             <span
-              className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-soft"
+              className="min-w-0 max-w-[28rem] truncate font-mono text-[11.5px] text-ink-soft"
               title={header.summary}
             >
               {header.summary}
             </span>
-          ) : (
-            <span className="flex-1" />
-          )}
+          ) : null}
           {header.chip ? <span className={cx(metaPill, "flex-none")}>{header.chip}</span> : null}
           <GuildBadge
             size="sm"
             tone={TOOL_TONE[entry.status]}
-            className={cx("flex-none", entry.status === "running" && "animate-pulse")}
+            className={cx("min-h-0 flex-none px-1.5 py-0.5 text-[10px]", entry.status === "running" && "animate-pulse")}
           >
             {t(`chat.tool.${entry.status}`)}
           </GuildBadge>
@@ -480,10 +498,10 @@ export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElem
         ) : (
           <>
             {renderStructuredInput()}
-            <DecodedOutputBlock output={decodedOutput} t={t} />
+            <RenderedOutputBlock output={displayOutput} t={t} />
           </>
         )}
-        {parsed.kind !== "unknown" || decodedOutput.kind === "json" ? (
+        {canToggleRaw ? (
           <div className="flex justify-end">
             <button
               type="button"

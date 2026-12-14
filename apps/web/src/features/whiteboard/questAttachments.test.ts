@@ -1,5 +1,9 @@
 import { composeQuestDescription, inferAttachmentKind, splitQuestAttachments } from "./questAttachments";
-import { buildTaskEditSavePlan, useWhiteboardDraftStore } from "./whiteboardDrafts";
+import {
+  buildTaskEditSavePlan,
+  toggleQuestStatusSelection,
+  useWhiteboardDraftStore,
+} from "./whiteboardDrafts";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`questAttachments.test.ts: ${msg}`);
@@ -131,6 +135,23 @@ export function runQuestAttachmentsTests(): { passed: number } {
     assert(!useWhiteboardDraftStore.getState().finishNewQuestSave("pod-1", qRev!, true), "old quest save does not wipe newer draft");
     assert(useWhiteboardDraftStore.getState().newQuestByPod["pod-1"]?.title === "Quest B", "newer quest draft preserved");
     useWhiteboardDraftStore.getState().resetAll();
+    passed += 1;
+  }
+
+  // 6. Quest status filters support multi-select with "all" reset and empty fallback.
+  {
+    let sel = toggleQuestStatusSelection([], "in_progress");
+    assert(sel.join(",") === "in_progress", "selecting one status from all activates only that status");
+    sel = toggleQuestStatusSelection(sel, "review");
+    assert(sel.join(",") === "in_progress,review", "selecting a second status keeps both in canonical order");
+    sel = toggleQuestStatusSelection(sel, "todo");
+    assert(sel.join(",") === "todo,in_progress,review", "canonical lane order is preserved regardless of click order");
+    sel = toggleQuestStatusSelection(sel, "in_progress");
+    assert(sel.join(",") === "todo,review", "clicking an active status toggles it off");
+    sel = toggleQuestStatusSelection(sel, "all");
+    assert(sel.length === 0, "clicking all resets back to all");
+    sel = toggleQuestStatusSelection(["blocked"], "blocked");
+    assert(sel.length === 0, "deselecting the last active status falls back to all");
     passed += 1;
   }
 

@@ -10,7 +10,7 @@ import { ArtifactList } from "../shared/ArtifactCard";
 export function PinnedArtifactsPane({ board }: { board: WhiteboardSnapshot | undefined }): ReactElement {
   const { t } = useI18n();
   return (
-    <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
+    <div data-scroll-id="wb-artifacts" className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
       <ArtifactList
         artifacts={board?.artifacts ?? []}
         emptyMessage={t("whiteboard.artifacts.empty")}

@@ -43,6 +43,11 @@ function PostCard({
 }): ReactElement {
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
+  const displayAuthor =
+    post.authorSeatId === null && preferredUserName
+      ? preferredUserName
+      : post.authorLabel;
   const undelivered = post.undelivered?.map((id) => seatsById.get(id)?.displayName ?? id) ?? [];
   const native = post.channel === "native_projection";
   const extraMentionSeatIds = useMemo(() => {
@@ -82,7 +87,7 @@ function PostCard({
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <header className="flex flex-wrap items-center gap-1.5">
           <span className="pcr-display truncate text-[13px] text-ink">
-            <IsolatedLabel text={post.authorLabel} />
+            <IsolatedLabel text={displayAuthor} />
           </span>
           <GuildBadge size="sm" tone={native ? "lavender" : "gold"} shape={native ? "pentagon" : "hexagon"}>
             {native ? t("whiteboard.channel.native_projection") : `[${t("whiteboard.channel.guild")}]`}
@@ -277,6 +282,14 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     if (newestSeq === null) return;
     const prev = lastNewestSeqRef.current;
     lastNewestSeqRef.current = newestSeq;
+    const scroller = scrollerRef.current;
+    if (prev === null && scroller?.dataset.scrollRestored === "offset") {
+      const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      const away = distanceFromBottom > AWAY_THRESHOLD_PX;
+      nearBottomRef.current = !away;
+      setIsAwayFromBottom(away);
+      return;
+    }
     if (prev === null || nearBottomRef.current) {
       endRef.current?.scrollIntoView({ block: "end", behavior: prev === null || reducedMotion ? "auto" : "smooth" });
       setUnreadWhileAway(0);
@@ -326,7 +339,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
         </div>
       ) : null}
       <div className="relative flex min-h-[10rem] flex-1 flex-col overflow-hidden">
-        <div ref={scrollerRef} onScroll={handleScroll} className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-1">
+        <div ref={scrollerRef} data-scroll-id="wb-comms" onScroll={handleScroll} className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-1">
           {hasMoreOlder || loadingOlder ? (
             <div className="flex justify-center py-1.5">
               {loadingOlder ? (

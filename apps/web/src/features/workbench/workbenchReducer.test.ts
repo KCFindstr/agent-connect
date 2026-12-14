@@ -22,6 +22,14 @@ import {
   switchTabKind,
   toggleSoloGroup,
 } from "./workbenchReducer";
+import {
+  clearWorkbenchScrollSnapshots,
+  getTabScrollSnapshot,
+  pruneWorkbenchScrollSnapshots,
+  saveTabScrollPosition,
+  shouldBypassSavedScrollForFocus,
+  workbenchScrollTabKey,
+} from "./workbenchScroll";
 import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX } from "./workbenchTypes";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -405,6 +413,60 @@ export function runWorkbenchReducerTests(): { passed: number } {
     } finally {
       useUiStore.setState({ workbench: prevWorkbench, workbenchDockedWidthPx: prevWidth });
     }
+    passed += 1;
+  }
+
+  // 8. Closing active tab returns to previously visited tab (MRU history) rather than nearest neighbor.
+  {
+    let state = createInitialWorkbenchState();
+    state = openTab(state, { id: "a", kind: "file", title: "a.ts", relPath: "a.ts" });
+    state = openTab(state, { id: "b", kind: "file", title: "b.ts", relPath: "b.ts" });
+    state = openTab(state, { id: "c", kind: "file", title: "c.ts", relPath: "c.ts" });
+    state = openTab(state, { id: "d", kind: "file", title: "d.ts", relPath: "d.ts" });
+    const g1 = state.groups[0]!.id;
+
+    // Visit order: a -> b -> c -> d -> a -> c. Closing c must return to a (not neighbor d or b).
+    state = focusTab(state, g1, "a");
+    state = focusTab(state, g1, "c");
+    state = closeTab(state, g1, "c");
+    assert(state.groups[0]?.activeTabId === "a", "closing c returns to previously active tab a instead of adjacent neighbor");
+
+    // Closing a next returns to d (the visit right before a).
+    state = closeTab(state, g1, "a");
+    assert(state.groups[0]?.activeTabId === "d", "closing a returns to previous MRU tab d");
+
+    // Closing an inactive tab leaves the current active tab untouched.
+    state = closeTab(state, g1, "b");
+    assert(state.groups[0]?.activeTabId === "d", "closing inactive tab preserves active tab");
+
+    // Group MRU: 3 groups [g1, g2, g3]; focus g1 -> g3, closing g3 returns to g1 (not neighbor g2).
+    state = openTab(state, { id: "g2-tab", kind: "file", title: "2.ts", relPath: "2.ts" }, { openBeside: true });
+    const g2 = state.groups[1]!.id;
+    state = openTab(state, { id: "g3-tab", kind: "file", title: "3.ts", relPath: "3.ts" }, { openBeside: true });
+    const g3 = state.groups[2]!.id;
+    state = setActiveGroup(state, g1);
+    state = setActiveGroup(state, g3);
+    state = closeTab(state, g3, "g3-tab");
+    assert(state.activeGroupId === g1, "closing emptied group returns to previously active group g1");
+    assert(state.groups.some((g) => g.id === g2), "other group g2 remains open");
+    passed += 1;
+  }
+
+  // 9. Unified workbench scroll registry: save, focusNonce bypass, and pruning on tab close.
+  {
+    clearWorkbenchScrollSnapshots();
+    const wbKey = workbenchScrollTabKey("whiteboard:p1", "whiteboard");
+    const fileKey = workbenchScrollTabKey("file:p1:_root:a.ts", "file");
+    saveTabScrollPosition(wbKey, "wb-quests", { scrollTop: 340, scrollLeft: 0, atBottom: false });
+    saveTabScrollPosition(fileKey, "pane-body", { scrollTop: 120, scrollLeft: 16, atBottom: false });
+    assert(getTabScrollSnapshot(wbKey)?.get("wb-quests")?.scrollTop === 340, "whiteboard quests scroll offset is stored");
+    assert(shouldBypassSavedScrollForFocus(fileKey, 1) === true, "new focusNonce bypasses saved scroll once");
+    assert(shouldBypassSavedScrollForFocus(fileKey, 1) === false, "same focusNonce does not bypass again on tab switch");
+    assert(shouldBypassSavedScrollForFocus(fileKey, 2) === true, "incremented focusNonce bypasses again");
+    pruneWorkbenchScrollSnapshots(new Set([wbKey]));
+    assert(getTabScrollSnapshot(wbKey)?.get("wb-quests")?.scrollTop === 340, "live tab scroll survives pruning");
+    assert(getTabScrollSnapshot(fileKey) === undefined, "closed tab scroll is pruned");
+    clearWorkbenchScrollSnapshots();
     passed += 1;
   }
 

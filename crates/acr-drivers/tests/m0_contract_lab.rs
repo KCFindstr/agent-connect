@@ -250,8 +250,20 @@ fn replay_codex_collab_subagent_direct_thread_and_approval() {
 
     assert!(events.iter().any(|(_, e)| matches!(
         &e.event,
+        DriverEvent::ChildPrompt { child_id, text, .. }
+            if child_id == "child-thread-99" && text == "Audit security"
+    )));
+
+    // Completing a `wait` collab call leaves the reusable Codex child visible in Idle standby
+    // until an explicit `close_agent` / `closeAgent` call retires it.
+    assert!(events.iter().any(|(_, e)| matches!(
+        &e.event,
         DriverEvent::Subagent {
-            event: SubagentEvent::Completed { child_id, .. }
+            event: SubagentEvent::Updated {
+                child_id,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
         } if child_id == "child-thread-99"
     )));
 }

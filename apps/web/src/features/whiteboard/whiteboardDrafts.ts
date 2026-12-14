@@ -4,14 +4,30 @@
  */
 import type { ProjectId, SeatId, WhiteboardTask, WhiteboardTaskStatus } from "@acr/shared-types";
 import { create } from "zustand";
+import { ALL_TASK_STATUSES } from "./whiteboardMeta";
 
 export type WhiteboardPaneTab = "comms" | "quests" | "artifacts";
 export type WhiteboardChannelFilter = "all" | "guild" | "native";
-export type QuestStatusFilter = "all" | WhiteboardTaskStatus;
+export type QuestStatusFilterItem = "all" | WhiteboardTaskStatus;
+/** Selected quest statuses (empty array means "all" active non-archived quests). */
+export type QuestStatusSelection = readonly WhiteboardTaskStatus[];
 export type QuestAssigneeFilter = "all" | "unassigned" | string;
 
+/** Multi-select status pill toggle: "all" clears selection; toggling off the last item returns to "all". */
+export function toggleQuestStatusSelection(
+  current: QuestStatusSelection,
+  clicked: QuestStatusFilterItem,
+): WhiteboardTaskStatus[] {
+  if (clicked === "all") return [];
+  const next = new Set(current);
+  if (next.has(clicked)) next.delete(clicked);
+  else next.add(clicked);
+  if (next.size === 0) return [];
+  return ALL_TASK_STATUSES.filter((status) => next.has(status));
+}
+
 export interface ChecklistUiDraft {
-  filter: QuestStatusFilter;
+  selectedStatuses: WhiteboardTaskStatus[];
   assigneeFilter: QuestAssigneeFilter;
   query: string;
   composing: boolean;
@@ -94,7 +110,7 @@ export function buildTaskEditSavePlan(
 }
 
 export const DEFAULT_CHECKLIST_UI: Readonly<ChecklistUiDraft> = Object.freeze({
-  filter: "all",
+  selectedStatuses: [],
   assigneeFilter: "all",
   query: "",
   composing: false,

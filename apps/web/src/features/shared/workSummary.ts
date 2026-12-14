@@ -80,10 +80,58 @@ export function isWorkEntry(entry: ChatEntry): entry is WorkEntry {
   return entry.kind === "tool_call" || entry.kind === "thinking" || entry.kind === "activity";
 }
 
+/**
+ * `world_message_agent` already surfaces as a dedicated inter-agent exchange card (`agent_exchange`)
+ * when delivered, so showing a duplicate MCP tool call pill in the chat timeline clutters the
+ * thread. Failed calls stay visible so delivery errors are never hidden.
+ */
+export function isSuppressedPeerMessageToolCall(entry: ChatEntry): boolean {
+  if (entry.kind !== "tool_call" || entry.status === "failed") return false;
+  if (
+    entry.parsedCommand?.kind === "mcp" &&
+    entry.parsedCommand.isWorld &&
+    entry.parsedCommand.tool.trim().toLowerCase() === "world_message_agent"
+  ) {
+    return true;
+  }
+  const normalized = entry.toolName.trim().toLowerCase();
+  const bare = /\s/.test(normalized) ? normalized : (normalized.split(/__|\./).at(-1) ?? normalized);
+  if (bare === "world_message_agent") return true;
+  if (bare === "call_mcp_tool" && entry.input.includes("world_message_agent")) {
+    try {
+      const parsed: unknown = JSON.parse(entry.input);
+      if (typeof parsed === "object" && parsed !== null) {
+        const rec = parsed as Record<string, unknown>;
+        const tool =
+          typeof rec.ToolName === "string"
+            ? rec.ToolName
+            : typeof rec.tool_name === "string"
+              ? rec.tool_name
+              : "";
+        const server =
+          typeof rec.ServerName === "string"
+            ? rec.ServerName
+            : typeof rec.server_name === "string"
+              ? rec.server_name
+              : "";
+        if (
+          tool.trim().toLowerCase() === "world_message_agent" &&
+          (server === "" || /^(acr[_-]world|world)$/i.test(server.trim()))
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function countWork(entries: readonly ChatEntry[]): WorkCounts {
   const counts: WorkCounts = {};
   for (const entry of entries) {
-    if (entry.kind !== "tool_call") continue;
+    if (entry.kind !== "tool_call" || isSuppressedPeerMessageToolCall(entry)) continue;
     const category = toolCategory(entry);
     counts[category] = (counts[category] ?? 0) + 1;
   }
@@ -137,7 +185,7 @@ export type LiveStatus =
   | { kind: "writing"; since: string };
 
 function isActiveTimelineEntry(entry: ChatEntry): boolean {
-  return entry.kind !== "status" && !isNonActiveUserEntry(entry);
+  return entry.kind !== "status" && !isNonActiveUserEntry(entry) && !isSuppressedPeerMessageToolCall(entry);
 }
 
 /**
@@ -325,7 +373,7 @@ export function pendingTurnSince(
   let lastActive: ChatEntry | undefined;
   for (let i = all.length - 1; i >= 0; i -= 1) {
     const candidate = all[i];
-    if (!candidate || candidate.kind === "status") continue;
+    if (!candidate || candidate.kind === "status" || isSuppressedPeerMessageToolCall(candidate)) continue;
     if (lastRaw === undefined) lastRaw = candidate;
     if (!isNonActiveUserEntry(candidate)) {
       lastActive = candidate;
@@ -395,8 +443,9 @@ export type TimelineItem =
  * which is when thinking or work stopped; `live` marks the still-running tail of a streaming turn.
  */
 export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatEntry) => string): TimelineItem[] {
-  // The CLI's own live summary only feeds the live status line.
-  const entries = all.filter((entry) => entry.kind !== "status");
+  // The CLI's own live summary only feeds the live status line; delivered `world_message_agent`
+  // calls already render as inter-agent exchange cards and should not appear as duplicate MCP pills.
+  const entries = all.filter((entry) => entry.kind !== "status" && !isSuppressedPeerMessageToolCall(entry));
   // Trailing non-active human prompts (queued/canceled/failed/unconfirmed) never took over the
   // running turn and must not mark its active tail as finished.
   let activeEnd = entries.length;

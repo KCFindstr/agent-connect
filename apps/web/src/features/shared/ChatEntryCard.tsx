@@ -66,6 +66,7 @@ function MessageView({
 }): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -127,6 +128,8 @@ function MessageView({
     );
   }
   const human = entry.author === "human";
+  const childPrompt = entry.id.startsWith("child-prompt-");
+  const rightAligned = human || childPrompt;
   const attachments = entry.attachments ?? [];
   const canCopy = entry.text.trim().length > 0;
   const canRetry =
@@ -191,31 +194,31 @@ function MessageView({
 
   const showHeader = !hideHeader || Boolean(actions);
   return (
-    <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
+    <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", rightAligned ? "self-end items-end" : "self-start")}>
       {showHeader ? (
-        <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", human && "justify-end")}>
-          {human ? hoverToolbar : null}
+        <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", rightAligned && "justify-end")}>
+          {rightAligned ? hoverToolbar : null}
           {actions}
           <span>
-            {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
+            {human ? (preferredUserName || t("chat.guildMaster")) : entry.authorLabel} · {relative(entry.createdAt)}
           </span>
-          {!human ? hoverToolbar : null}
+          {!rightAligned ? hoverToolbar : null}
         </div>
       ) : hoverToolbar ? (
-        <div className={cx("absolute -top-2.5 z-10", human ? "start-2" : "end-2")}>{hoverToolbar}</div>
+        <div className={cx("absolute -top-2.5 z-10", rightAligned ? "start-2" : "end-2")}>{hoverToolbar}</div>
       ) : null}
       {entry.text.trim() === "" && attachments.length > 0 ? null : (
         <div
           className={cx(
             "max-w-full rounded-2xl border-2 px-2.5 py-1.5 shadow-xs",
-            human ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
+            rightAligned ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
           )}
         >
           <MarkdownLite text={entry.text} richContext={richContext} />
         </div>
       )}
-      <SentFiles attachments={attachments} className={human ? "justify-end" : undefined} />
-      {human && entry.delivery ? (
+      <SentFiles attachments={attachments} className={rightAligned ? "justify-end" : undefined} />
+      {human && entry.delivery && entry.delivery !== "delivered" ? (
         <span className={cx("px-1 text-[10.5px] leading-none font-bold", entry.delivery === "failed" ? "text-rose-deep" : "text-ink-muted")}>
           {t(`chat.delivery.${entry.delivery}`)}
         </span>
@@ -246,13 +249,13 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
       : null;
   if (stats.isSummaryOnly) {
     return (
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border-2 border-gold/60 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
+      <div className="flex w-fit max-w-full flex-wrap items-center gap-x-2 gap-y-1 self-start rounded-xl border-2 border-gold/60 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
         <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{title}</span>
         {fileCountLabel ? (
           <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
         ) : null}
         <DiffStatCounts added={stats.added} removed={stats.removed} className="flex-none" />
-        {actions ? <div className="ms-auto flex flex-none items-center">{actions}</div> : null}
+        {actions ? <div className="ms-1 flex flex-none items-center">{actions}</div> : null}
       </div>
     );
   }
@@ -280,6 +283,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
   const [expanded, setExpanded] = useState(false);
   const outgoing = entry.direction === "to";
   const peerSeatId = outgoing ? entry.toSeatId : entry.fromSeatId;
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
   const peerSeat = useGuildStore((state) => (peerSeatId !== "human" ? findSeat(state.snapshot, peerSeatId) : null));
   const interactive = useUiStore((state) => state.workbenchHosted);
   const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
@@ -300,7 +304,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
   const templateKey = outgoing ? "chat.exchange.to" : "chat.exchange.from";
   const peerHeader = (() => {
     if (peerSeatId === "human") {
-      return <span>{t(templateKey, { name: entry.peerLabel })}</span>;
+      return <span>{t(templateKey, { name: preferredUserName || entry.peerLabel })}</span>;
     }
     const label = peerSeat?.displayName ?? entry.peerLabel;
     const [prefix = "", suffix = ""] = t(templateKey, { name: PEER_SLOT }).split(PEER_SLOT);
@@ -336,11 +340,11 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
     );
   })();
   return (
-    <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
+    <div className={cx("w-fit max-w-[92%] self-start rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
       <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
         <DirectionIcon size={14} strokeWidth={2.4} aria-hidden="true" className={cx("flex-none", outgoing ? "text-sky-deep" : "text-lavender-deep")} />
         {peerHeader}
-        <GuildBadge size="sm" tone="lavender" variant="outline" className="ms-auto">
+        <GuildBadge size="sm" tone="lavender" variant="outline" className="ms-1">
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>
       </div>
@@ -363,7 +367,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
 function PlanView({ text, richContext }: { text: string; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
   return (
-    <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
+    <div className={cx("w-fit max-w-[92%] self-start rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
       <div className="mb-1 flex items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
         <ListChecks size={13} aria-hidden="true" className="flex-none" />
         {t("chat.plan.title")}
@@ -376,7 +380,7 @@ function PlanView({ text, richContext }: { text: string; richContext?: MarkdownR
 function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactElement {
   const tone = RESULT_TONE[entry.tone];
   return (
-    <div className={cx("flex items-start gap-1.5 rounded-xl border-2 border-[var(--tone)] bg-parchment-elevated px-2.5 py-1.5", toneClass(tone))}>
+    <div className={cx("flex w-fit max-w-full items-start gap-1.5 self-start rounded-xl border-2 border-[var(--tone)] bg-parchment-elevated px-2.5 py-1.5", toneClass(tone))}>
       <Terminal size={14} aria-hidden="true" className="mt-px flex-none text-[var(--tone-deep)]" />
       <div className="min-w-0">
         <code className="font-mono text-[11.5px] font-bold text-ink">{entry.commandLabel}</code>
@@ -404,7 +408,7 @@ export function WorkGroupCard({ entries, endedAt, live, summary = null, richCont
       header={
         <>
           <Wrench size={13} aria-hidden="true" className={cx("flex-none text-oak", live && "animate-pulse")} />
-          <LiveLabel live={live} className="flex-1 text-[12px] font-bold text-ink">
+          <LiveLabel live={live} className="text-[12px] font-bold text-ink">
             {status ? liveStatusText(status, t) : describeWork(counts, false, t)}
           </LiveLabel>
           {failed > 0 ? (

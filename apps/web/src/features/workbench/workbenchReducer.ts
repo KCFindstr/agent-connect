@@ -76,13 +76,99 @@ function withNormalizedWeights(groups: readonly WorkbenchGroup[]): WorkbenchGrou
   }));
 }
 
-function resolveTabActiveAfterRemoval(tabs: readonly WorkbenchTab[], removedIndex: number, currentActiveId: string | null): string | null {
+function pruneTabHistory(history: readonly string[] | undefined, tabs: readonly WorkbenchTab[]): string[] {
+  if (!history || history.length === 0 || tabs.length === 0) return [];
+  const live = new Set(tabs.map((tab) => tab.id));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of history) {
+    if (!live.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function recordTabActivation(
+  history: readonly string[] | undefined,
+  tabs: readonly WorkbenchTab[],
+  activeTabId: string | null,
+  previousActiveTabId?: string | null,
+): string[] {
+  const base = pruneTabHistory(history, tabs);
+  // Seed legacy groups that did not record history yet with their previous active tab before recording the new one.
+  if (previousActiveTabId && tabs.some((t) => t.id === previousActiveTabId) && !base.includes(previousActiveTabId)) {
+    base.push(previousActiveTabId);
+  }
+  if (!activeTabId || !tabs.some((t) => t.id === activeTabId)) return base;
+  const filtered = base.filter((id) => id !== activeTabId);
+  filtered.push(activeTabId);
+  return filtered;
+}
+
+function recordGroupActivation(
+  history: readonly string[] | undefined,
+  groups: readonly WorkbenchGroup[],
+  activeGroupId: string | null,
+  previousActiveGroupId?: string | null,
+): string[] {
+  const live = new Set(groups.map((group) => group.id));
+  const base: string[] = [];
+  const seen = new Set<string>();
+  for (const id of history ?? []) {
+    if (!live.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    base.push(id);
+  }
+  if (previousActiveGroupId && live.has(previousActiveGroupId) && !seen.has(previousActiveGroupId)) {
+    base.push(previousActiveGroupId);
+  }
+  if (!activeGroupId || !live.has(activeGroupId)) return base;
+  const filtered = base.filter((id) => id !== activeGroupId);
+  filtered.push(activeGroupId);
+  return filtered;
+}
+
+function resolveTabActiveAfterRemoval(
+  tabs: readonly WorkbenchTab[],
+  removedIndex: number,
+  currentActiveId: string | null,
+  history?: readonly string[],
+): string | null {
   if (tabs.length === 0) return null;
   if (currentActiveId !== null && tabs.some((t) => t.id === currentActiveId)) {
     return currentActiveId;
   }
+  if (history && history.length > 0) {
+    const live = new Set(tabs.map((t) => t.id));
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const candidate = history[i];
+      if (candidate !== undefined && live.has(candidate)) return candidate;
+    }
+  }
   const fallbackIndex = Math.min(removedIndex, tabs.length - 1);
   return tabs[fallbackIndex]?.id ?? tabs[0]?.id ?? null;
+}
+
+function resolveGroupActiveAfterRemoval(
+  groups: readonly WorkbenchGroup[],
+  removedIndex: number,
+  removedGroupId: string,
+  currentActiveGroupId: string | null,
+  history?: readonly string[],
+): string | null {
+  if (groups.length === 0) return null;
+  if (currentActiveGroupId !== removedGroupId && currentActiveGroupId !== null && groups.some((g) => g.id === currentActiveGroupId)) {
+    return currentActiveGroupId;
+  }
+  if (history && history.length > 0) {
+    const live = new Set(groups.map((g) => g.id));
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const candidate = history[i];
+      if (candidate !== undefined && live.has(candidate)) return candidate;
+    }
+  }
+  return groups[Math.min(removedIndex, groups.length - 1)]?.id ?? groups[0]?.id ?? null;
 }
 
 function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
@@ -158,6 +244,7 @@ export function createInitialWorkbenchState(dockedWidthPx = WORKBENCH_DEFAULT_DO
     dockedWidthPx: safeWidth,
     groups: [],
     activeGroupId: null,
+    groupHistory: [],
     soloGroupId: null,
   };
 }
@@ -184,6 +271,7 @@ export function openTab(
       id: nextGroupId(state.groups),
       tabs: [buildTab({ ...tabInput, id: tabId }, preview)],
       activeTabId: tabId,
+      tabHistory: [tabId],
       weight: 1,
     };
     return {
@@ -191,6 +279,7 @@ export function openTab(
       mode: nextMode,
       groups: [newGroup],
       activeGroupId: newGroup.id,
+      groupHistory: [newGroup.id],
       soloGroupId: null,
     };
   }
@@ -217,17 +306,20 @@ export function openTab(
         id: nextGroupId(state.groups),
         tabs: [besideTab],
         activeTabId: besideTab.id,
+        tabHistory: [besideTab.id],
         weight: splitWeight,
       };
       const updatedGroups = state.groups.map((group, idx) =>
         idx === activeGroupIndex ? { ...group, weight: splitWeight } : group,
       );
       updatedGroups.splice(activeGroupIndex + 1, 0, newGroup);
+      const normalizedGroups = withNormalizedWeights(updatedGroups);
       return {
         ...state,
         mode: nextMode,
-        groups: withNormalizedWeights(updatedGroups),
+        groups: normalizedGroups,
         activeGroupId: newGroup.id,
+        groupHistory: recordGroupActivation(state.groupHistory, normalizedGroups, newGroup.id, state.activeGroupId),
         soloGroupId: null,
       };
     }
@@ -275,10 +367,12 @@ export function openTab(
   if (matchedGroup && matchedTab) {
     const groups = state.groups.map((group) => {
       if (group.id !== matchedGroup.id) return group;
+      const nextTabs = group.tabs.map((tab) => (tab.id === matchedTab.id ? mergeUpdatedTab(tab, tabInput, preview) : tab));
       return {
         ...group,
-        tabs: group.tabs.map((tab) => (tab.id === matchedTab.id ? mergeUpdatedTab(tab, tabInput, preview) : tab)),
+        tabs: nextTabs,
         activeTabId: matchedTab.id,
+        tabHistory: recordTabActivation(group.tabHistory, nextTabs, matchedTab.id, group.activeTabId),
       };
     });
     return {
@@ -286,6 +380,7 @@ export function openTab(
       mode: nextMode,
       groups,
       activeGroupId: matchedGroup.id,
+      groupHistory: recordGroupActivation(state.groupHistory, groups, matchedGroup.id, state.activeGroupId),
       soloGroupId: state.soloGroupId !== null && state.soloGroupId !== matchedGroup.id ? null : state.soloGroupId,
     };
   }
@@ -303,13 +398,16 @@ export function openTab(
           ...group,
           tabs: nextTabs,
           activeTabId: newTab.id,
+          tabHistory: recordTabActivation(group.tabHistory, nextTabs, newTab.id, group.activeTabId),
         };
       }
     }
+    const nextTabs = [...group.tabs, newTab];
     return {
       ...group,
-      tabs: [...group.tabs, newTab],
+      tabs: nextTabs,
       activeTabId: newTab.id,
+      tabHistory: recordTabActivation(group.tabHistory, nextTabs, newTab.id, group.activeTabId),
     };
   });
 
@@ -318,6 +416,7 @@ export function openTab(
     mode: nextMode,
     groups,
     activeGroupId: targetGroup.id,
+    groupHistory: recordGroupActivation(state.groupHistory, groups, targetGroup.id, state.activeGroupId),
     soloGroupId: state.soloGroupId !== null && state.soloGroupId !== targetGroup.id ? null : state.soloGroupId,
   };
 }
@@ -360,20 +459,27 @@ export function switchTabKind(
   const updated: WorkbenchTab = { ...target, kind, preview: false };
   if (clearingChild) delete updated.childId;
 
+  const nextGroups = state.groups.map((g) =>
+    g.id === groupId
+      ? (() => {
+          const nextTabs = g.tabs.map((tab) => (tab.id === tabId ? updated : tab));
+          return {
+            ...g,
+            tabs: nextTabs,
+            activeTabId: tabId,
+            tabHistory: recordTabActivation(g.tabHistory, nextTabs, tabId, g.activeTabId),
+          };
+        })()
+      : g,
+  );
+
   return {
     ...state,
     mode: nextMode,
     activeGroupId: groupId,
+    groupHistory: recordGroupActivation(state.groupHistory, nextGroups, groupId, state.activeGroupId),
     soloGroupId: nextSolo,
-    groups: state.groups.map((g) =>
-      g.id === groupId
-        ? {
-            ...g,
-            tabs: g.tabs.map((tab) => (tab.id === tabId ? updated : tab)),
-            activeTabId: tabId,
-          }
-        : g,
-    ),
+    groups: nextGroups,
   };
 }
 
@@ -388,12 +494,23 @@ export function duplicateTab(state: WorkbenchState, groupId: string, tabId: stri
   const duplicate = cloneTab(state, source);
   const tabs = group.tabs.slice();
   tabs.splice(index + 1, 0, duplicate);
+  const nextGroups = state.groups.map((g) =>
+    g === group
+      ? {
+          ...g,
+          tabs,
+          activeTabId: duplicate.id,
+          tabHistory: recordTabActivation(g.tabHistory, tabs, duplicate.id, g.activeTabId),
+        }
+      : g,
+  );
   return {
     ...state,
     mode: state.mode === "closed" ? "docked" : state.mode,
     activeGroupId: groupId,
+    groupHistory: recordGroupActivation(state.groupHistory, nextGroups, groupId, state.activeGroupId),
     soloGroupId: state.soloGroupId === groupId ? groupId : null,
-    groups: state.groups.map((g) => (g === group ? { ...g, tabs, activeTabId: duplicate.id } : g)),
+    groups: nextGroups,
   };
 }
 
@@ -432,12 +549,22 @@ export function focusTab(state: WorkbenchState, groupId: string, tabId: string):
     return state;
   }
 
+  const nextGroups = state.groups.map((g) =>
+    g.id === groupId
+      ? {
+          ...g,
+          activeTabId: tabId,
+          tabHistory: recordTabActivation(g.tabHistory, g.tabs, tabId, g.activeTabId),
+        }
+      : g,
+  );
   return {
     ...state,
     mode: nextMode,
     activeGroupId: groupId,
+    groupHistory: recordGroupActivation(state.groupHistory, nextGroups, groupId, state.activeGroupId),
     soloGroupId: nextSolo,
-    groups: state.groups.map((g) => (g.id === groupId ? { ...g, activeTabId: tabId } : g)),
+    groups: nextGroups,
   };
 }
 
@@ -477,16 +604,19 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
     id: nextGroupId(state.groups),
     tabs: [pinnedSplitTab],
     activeTabId: pinnedSplitTab.id,
+    tabHistory: [pinnedSplitTab.id],
     weight: splitWeight,
   };
 
   let nextSourceGroup: WorkbenchGroup;
   if (sourceGroup.tabs.length > 1) {
     const remainingTabs = sourceGroup.tabs.filter((_, idx) => idx !== tabIndex);
+    const nextActive = resolveTabActiveAfterRemoval(remainingTabs, tabIndex, sourceGroup.activeTabId, sourceGroup.tabHistory);
     nextSourceGroup = {
       ...sourceGroup,
       tabs: remainingTabs,
-      activeTabId: resolveTabActiveAfterRemoval(remainingTabs, tabIndex, sourceGroup.activeTabId),
+      activeTabId: nextActive,
+      tabHistory: recordTabActivation(sourceGroup.tabHistory, remainingTabs, nextActive),
       weight: splitWeight,
     };
   } else {
@@ -494,6 +624,7 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
       ...sourceGroup,
       tabs: [{ ...sourceTab, preview: false }],
       activeTabId: sourceTab.id,
+      tabHistory: [sourceTab.id],
       weight: splitWeight,
     };
   }
@@ -501,12 +632,14 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
   const nextGroups = state.groups.slice();
   nextGroups[sourceIndex] = nextSourceGroup;
   nextGroups.splice(sourceIndex + 1, 0, newGroup);
+  const normalizedGroups = withNormalizedWeights(nextGroups);
 
   return {
     ...state,
     mode: state.mode === "closed" ? "docked" : state.mode,
-    groups: withNormalizedWeights(nextGroups),
+    groups: normalizedGroups,
     activeGroupId: newGroup.id,
+    groupHistory: recordGroupActivation(state.groupHistory, normalizedGroups, newGroup.id, state.activeGroupId),
     soloGroupId: null,
   };
 }
@@ -544,12 +677,21 @@ export function moveTabToGroup(
         : Math.min(Math.max(0, Math.floor(targetIndex)), maxPos);
     const reordered = fromGroup.tabs.filter((_, idx) => idx !== tabIdx);
     reordered.splice(clampedIndex, 0, movingTab);
+    const nextGroups = state.groups.map((g) =>
+      g.id === fromGroupId
+        ? {
+            ...g,
+            tabs: reordered,
+            activeTabId: movingTab.id,
+            tabHistory: recordTabActivation(g.tabHistory, reordered, movingTab.id, g.activeTabId),
+          }
+        : g,
+    );
     return {
       ...state,
       activeGroupId: fromGroupId,
-      groups: state.groups.map((g) =>
-        g.id === fromGroupId ? { ...g, tabs: reordered, activeTabId: movingTab.id } : g,
-      ),
+      groupHistory: recordGroupActivation(state.groupHistory, nextGroups, fromGroupId, state.activeGroupId),
+      groups: nextGroups,
     };
   }
 
@@ -574,10 +716,12 @@ export function moveTabToGroup(
   for (const group of state.groups) {
     if (group.id === fromGroupId) {
       if (remainingFromTabs.length > 0) {
+        const nextActive = resolveTabActiveAfterRemoval(remainingFromTabs, tabIdx, group.activeTabId, group.tabHistory);
         nextGroups.push({
           ...group,
           tabs: remainingFromTabs,
-          activeTabId: resolveTabActiveAfterRemoval(remainingFromTabs, tabIdx, group.activeTabId),
+          activeTabId: nextActive,
+          tabHistory: recordTabActivation(group.tabHistory, remainingFromTabs, nextActive),
         });
       }
       continue;
@@ -587,6 +731,7 @@ export function moveTabToGroup(
         ...group,
         tabs: nextToTabs,
         activeTabId: movingTab.id,
+        tabHistory: recordTabActivation(group.tabHistory, nextToTabs, movingTab.id, group.activeTabId),
       });
       continue;
     }
@@ -605,6 +750,7 @@ export function moveTabToGroup(
     ...state,
     groups: normalizedGroups,
     activeGroupId: toGroupId,
+    groupHistory: recordGroupActivation(state.groupHistory, normalizedGroups, toGroupId, state.activeGroupId),
     soloGroupId: nextSolo,
   };
 }
@@ -624,6 +770,7 @@ export function closeTab(state: WorkbenchState, groupId: string, tabId: string):
 
   const nextTabs = group.tabs.filter((_, idx) => idx !== tabIdx);
   if (nextTabs.length > 0) {
+    const nextActive = resolveTabActiveAfterRemoval(nextTabs, tabIdx, group.activeTabId, group.tabHistory);
     return {
       ...state,
       groups: state.groups.map((g) =>
@@ -631,7 +778,8 @@ export function closeTab(state: WorkbenchState, groupId: string, tabId: string):
           ? {
               ...g,
               tabs: nextTabs,
-              activeTabId: resolveTabActiveAfterRemoval(nextTabs, tabIdx, g.activeTabId),
+              activeTabId: nextActive,
+              tabHistory: recordTabActivation(g.tabHistory, nextTabs, nextActive),
             }
           : g,
       ),
@@ -646,21 +794,20 @@ export function closeTab(state: WorkbenchState, groupId: string, tabId: string):
       mode: "closed",
       groups: [],
       activeGroupId: null,
+      groupHistory: [],
       soloGroupId: null,
     };
   }
 
   const normalized = withNormalizedWeights(remainingGroups);
-  const nextActiveGroupId =
-    state.activeGroupId === groupId
-      ? (normalized[Math.min(groupIdx, normalized.length - 1)]?.id ?? normalized[0]?.id ?? null)
-      : state.activeGroupId;
+  const nextActiveGroupId = resolveGroupActiveAfterRemoval(normalized, groupIdx, groupId, state.activeGroupId, state.groupHistory);
   const nextSoloGroupId = state.soloGroupId === groupId ? null : state.soloGroupId;
 
   return {
     ...state,
     groups: normalized,
     activeGroupId: nextActiveGroupId,
+    groupHistory: recordGroupActivation(state.groupHistory, normalized, nextActiveGroupId),
     soloGroupId: nextSoloGroupId,
   };
 }
@@ -674,10 +821,12 @@ export function closeOtherTabs(state: WorkbenchState, groupId: string, tabId: st
     return state;
   }
 
+  const nextGroups = state.groups.map((g) => (g.id === groupId ? { ...g, tabs: [kept], activeTabId: kept.id, tabHistory: [kept.id] } : g));
   return {
     ...state,
     activeGroupId: groupId,
-    groups: state.groups.map((g) => (g.id === groupId ? { ...g, tabs: [kept], activeTabId: kept.id } : g)),
+    groupHistory: recordGroupActivation(state.groupHistory, nextGroups, groupId, state.activeGroupId),
+    groups: nextGroups,
   };
 }
 
@@ -690,6 +839,7 @@ export function closeTabsToRight(state: WorkbenchState, groupId: string, tabId: 
 
   const nextTabs = group.tabs.slice(0, idx + 1);
   const activeStillPresent = group.activeTabId !== null && nextTabs.some((t) => t.id === group.activeTabId);
+  const nextActive = activeStillPresent ? group.activeTabId : tabId;
 
   return {
     ...state,
@@ -698,7 +848,8 @@ export function closeTabsToRight(state: WorkbenchState, groupId: string, tabId: 
         ? {
             ...g,
             tabs: nextTabs,
-            activeTabId: activeStillPresent ? g.activeTabId : tabId,
+            activeTabId: nextActive,
+            tabHistory: recordTabActivation(g.tabHistory, nextTabs, nextActive),
           }
         : g,
     ),
@@ -719,6 +870,7 @@ export function closeAllTabs(state: WorkbenchState, groupId?: string): Workbench
       mode: "closed",
       groups: [],
       activeGroupId: null,
+      groupHistory: [],
       soloGroupId: null,
     };
   }
@@ -733,20 +885,19 @@ export function closeAllTabs(state: WorkbenchState, groupId?: string): Workbench
       mode: "closed",
       groups: [],
       activeGroupId: null,
+      groupHistory: [],
       soloGroupId: null,
     };
   }
 
   const normalized = withNormalizedWeights(remainingGroups);
-  const nextActiveGroupId =
-    state.activeGroupId === groupId
-      ? (normalized[Math.min(groupIdx, normalized.length - 1)]?.id ?? normalized[0]?.id ?? null)
-      : state.activeGroupId;
+  const nextActiveGroupId = resolveGroupActiveAfterRemoval(normalized, groupIdx, groupId, state.activeGroupId, state.groupHistory);
 
   return {
     ...state,
     groups: normalized,
     activeGroupId: nextActiveGroupId,
+    groupHistory: recordGroupActivation(state.groupHistory, normalized, nextActiveGroupId),
     soloGroupId: state.soloGroupId === groupId ? null : state.soloGroupId,
   };
 }
@@ -775,6 +926,7 @@ export function toggleSoloGroup(state: WorkbenchState, groupId?: string): Workbe
     ...state,
     soloGroupId: targetId,
     activeGroupId: targetId,
+    groupHistory: recordGroupActivation(state.groupHistory, state.groups, targetId, state.activeGroupId),
   };
 }
 
@@ -821,6 +973,7 @@ export function setActiveGroup(state: WorkbenchState, groupId: string): Workbenc
   return {
     ...state,
     activeGroupId: groupId,
+    groupHistory: recordGroupActivation(state.groupHistory, state.groups, groupId, state.activeGroupId),
     soloGroupId: nextSolo,
   };
 }

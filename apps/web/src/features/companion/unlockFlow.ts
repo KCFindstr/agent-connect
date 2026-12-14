@@ -5,14 +5,22 @@ export const COMPANION_DEVICE_SCOPES: readonly string[] = ["companion:read", "co
 
 export interface EnrollmentInput {
   passphrase: string;
-  challengeId: string;
-  sixDigitCode: string;
+  challengeId?: string;
+  accessMode?: "pocket" | "desktop" | null;
   deviceLabel: string;
+  rememberMe: boolean;
 }
 
-/** Enroll this browser with the daemon on the pinned Companion origin using the challenge's authorized scopes. */
+/** Enroll this browser with the daemon on the pinned Companion origin using passphrase (plus optional mode/pairing link). */
 export async function enrollThisDevice(input: EnrollmentInput): Promise<void> {
-  await enrollCompanionDevice({ ...input, scopes: [] });
+  const scopes = !input.challengeId && input.accessMode === "pocket" ? [...COMPANION_DEVICE_SCOPES] : [];
+  await enrollCompanionDevice({
+    passphrase: input.passphrase,
+    ...(input.challengeId ? { challengeId: input.challengeId } : {}),
+    deviceLabel: input.deviceLabel,
+    scopes,
+    rememberMe: input.rememberMe,
+  });
   clearPairingLink();
 }
 
@@ -29,11 +37,18 @@ export async function signOutThisTab(): Promise<void> {
 export function clearPairingLink(): void {
   const url = new URL(window.location.href);
   url.searchParams.delete("challenge");
+  url.searchParams.delete("mode");
   window.history.replaceState(window.history.state, "", url);
 }
 
-/** Pairing challenge id carried by the QR link (`?challenge=<id>`). */
+/** Pairing challenge id carried by a legacy QR link (`?challenge=<id>`). */
 export function challengeFromLocation(): string | null {
   const value = new URLSearchParams(window.location.search).get("challenge");
   return value && /^[\w.-]{4,128}$/.test(value) ? value : null;
+}
+
+/** Access mode hint carried by a static access QR/link (`?mode=pocket` or `?mode=desktop`). */
+export function accessModeFromLocation(): "pocket" | "desktop" | null {
+  const value = new URLSearchParams(window.location.search).get("mode");
+  return value === "pocket" || value === "desktop" ? value : null;
 }

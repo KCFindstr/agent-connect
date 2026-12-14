@@ -13,7 +13,6 @@ import type { GuildDataState } from "./guild/types";
 /** Daemon-issued pairing challenge as displayed in Settings. */
 export interface PairingChallenge {
   challengeId: string;
-  sixDigitCode: string;
   pairingUrl: string;
   scopes: string[];
   /** Epoch milliseconds. */
@@ -140,7 +139,6 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
           set({
             pairing: {
               challengeId: challenge.challengeId,
-              sixDigitCode: challenge.code,
               pairingUrl: useGuildStore.getState().transportMode === "demo"
                 ? `${setup.activeOrigin}/pair?challenge=${encodeURIComponent(challenge.challengeId)}`
                 : challenge.pairingUrl,

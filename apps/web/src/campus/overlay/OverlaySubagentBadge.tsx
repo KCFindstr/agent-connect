@@ -13,7 +13,11 @@ export interface OverlaySubagentBadgeProps {
 /** Role badge floating over a mini-chibi subagent (click → inspect the child). */
 export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagentBadgeProps): ReactElement {
   const { t } = useI18n();
-  const label = t("campus.overlay.subagent", { nickname: item.nickname, role: item.roleLabel });
+  const idle = item.isIdle === true;
+  const label = t(idle ? "campus.overlay.subagentIdle" : "campus.overlay.subagent", {
+    nickname: item.nickname,
+    role: item.roleLabel,
+  });
   return (
     <button
       type="button"
@@ -22,9 +26,13 @@ export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagent
       aria-pressed={item.selected}
       title={label}
       className={cx(
-        "pointer-events-auto relative grid size-6 -translate-x-1/2 -translate-y-full place-items-center rounded-full border-2",
+        "pcr-subagent-enter pointer-events-auto relative grid size-6 -translate-x-1/2 -translate-y-full place-items-center rounded-full border-2",
         "font-display text-[10px] font-extrabold shadow-sm transition-transform hover:scale-110",
-        item.selected ? "border-gold-deep bg-gold-hi text-ink" : "pcr-pill-sky border-sky-deep",
+        item.selected
+          ? "border-gold-deep bg-gold-hi text-ink"
+          : idle
+            ? "border-lavender-deep/80 bg-parchment-elevated/92 text-ink-soft opacity-90"
+            : "pcr-pill-sky border-sky-deep",
       )}
     >
       {monogramOf(item.roleLabel || item.nickname)}
@@ -33,6 +41,13 @@ export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagent
           aria-hidden="true"
           className="absolute -right-1 -top-1 size-2.5 rounded-full bg-rose ring-2 ring-parchment-elevated animate-pcr-pulse-halo"
         />
+      ) : idle ? (
+        <span
+          aria-hidden="true"
+          className="absolute -right-1.5 -top-1.5 rounded-full border border-lavender-deep/50 bg-parchment-elevated px-1 font-mono text-[7px] leading-tight font-bold text-lavender-deep shadow-xs"
+        >
+          zZ
+        </span>
       ) : null}
     </button>
   );

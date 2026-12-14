@@ -10,6 +10,7 @@ use acr_core::error::{CoreError, RejectionCode};
 use acr_core::policy::COMPANION_DESKTOP_SCOPE;
 use acr_core::settings::{CampusLayoutExport, MAX_LAYOUT_IMPORT_BYTES};
 use acr_core::sqlite::{resolve_existing_canonical_db_path, SqliteStore};
+use acr_daemon::auth::DefaultCompanionAuthService;
 use acr_daemon::companion::{serve_companion_on, serve_dev_http};
 use acr_daemon::companion_config::{
     configure_headless_companion, listener_config_path, load_listener_config, normalize_lan_arg,
@@ -98,7 +99,7 @@ pub enum CompanionAction {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Generate a short-lived 6-digit pairing code and URL for a Remote PC (`--desktop`) or Pocket Companion (`--pocket`).
+    /// Generate a short-lived pairing URL for a Remote PC (`--desktop`) or Pocket Companion (`--pocket`).
     Pair {
         /// Grant full Remote PC desktop access (`companion:desktop`, excluding remote security admin).
         #[arg(long, conflicts_with = "pocket")]
@@ -106,7 +107,7 @@ pub enum CompanionAction {
         /// Grant standard Pocket Companion access (`companion:read`, `companion:write`).
         #[arg(long, conflicts_with = "desktop")]
         pocket: bool,
-        /// Pairing code lifetime in seconds (default: 300).
+        /// Pairing link lifetime in seconds (default: 300).
         #[arg(long, default_value_t = 300)]
         ttl: u64,
         #[arg(long)]
@@ -583,7 +584,6 @@ pub async fn handle_companion(action: CompanionAction) -> Result<(), Box<dyn std
                     .get("pairingUrl")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
                 let tier = if use_desktop {
                     "Remote PC (full desktop, local security admin disabled)"
                 } else {
@@ -591,7 +591,6 @@ pub async fn handle_companion(action: CompanionAction) -> Result<(), Box<dyn std
                 };
                 println!("Access tier: {tier}");
                 println!("Pairing URL: {url}");
-                println!("6-digit code: {code}");
                 println!("Expires in: {ttl}s");
             }
         }
@@ -643,16 +642,24 @@ pub async fn handle_companion(action: CompanionAction) -> Result<(), Box<dyn std
     Ok(())
 }
 
-fn read_passphrase_from_stdin() -> Result<String, CoreError> {
-    let stdin = io::stdin();
-    let is_tty = stdin.is_terminal();
+fn companion_passphrase_prompt() -> String {
+    format!(
+        "Enter Companion passphrase (min {} chars, letters and numbers): ",
+        DefaultCompanionAuthService::MIN_COMPANION_PASSPHRASE_LEN
+    )
+}
+
+fn read_passphrase_from_reader(
+    reader: &mut impl BufRead,
+    is_tty: bool,
+    prompt_out: &mut impl Write,
+) -> Result<String, CoreError> {
     if is_tty {
-        eprint!("Enter Companion passphrase (min 6 chars): ");
-        let _ = io::stderr().flush();
+        let _ = write!(prompt_out, "{}", companion_passphrase_prompt());
+        let _ = prompt_out.flush();
     }
     let mut line = String::new();
-    stdin
-        .lock()
+    reader
         .read_line(&mut line)
         .map_err(|e| CoreError::Storage(format!("failed reading passphrase from stdin: {e}")))?;
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
@@ -662,7 +669,16 @@ fn read_passphrase_from_stdin() -> Result<String, CoreError> {
             "passphrase must not be empty",
         ));
     }
+    DefaultCompanionAuthService::validate_passphrase_strength(&trimmed)?;
     Ok(trimmed)
+}
+
+fn read_passphrase_from_stdin() -> Result<String, CoreError> {
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut lock = stdin.lock();
+    let mut stderr = io::stderr();
+    read_passphrase_from_reader(&mut lock, is_tty, &mut stderr)
 }
 
 async fn query_daemon_as_local_user(
@@ -746,5 +762,55 @@ async fn query_daemon_as_local_user_with_config(
             RejectionCode::ServiceUnavailable,
             "unexpected or mismatched IPC response frame",
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn passphrase_prompt_matches_strength_policy() {
+        let prompt = companion_passphrase_prompt();
+        assert_eq!(
+            prompt,
+            "Enter Companion passphrase (min 8 chars, letters and numbers): "
+        );
+    }
+
+    #[test]
+    fn read_passphrase_from_reader_prompts_tty_and_enforces_strength() {
+        let mut out = Vec::new();
+        let mut cursor = Cursor::new("guild2026\r\n");
+        let parsed = read_passphrase_from_reader(&mut cursor, true, &mut out).unwrap();
+        assert_eq!(parsed, "guild2026");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            companion_passphrase_prompt()
+        );
+
+        let mut non_tty_out = Vec::new();
+        let mut non_tty_cursor = Cursor::new("guild2026\n");
+        let parsed =
+            read_passphrase_from_reader(&mut non_tty_cursor, false, &mut non_tty_out).unwrap();
+        assert_eq!(parsed, "guild2026");
+        assert!(non_tty_out.is_empty());
+
+        let mut empty_cursor = Cursor::new("\n");
+        let empty_err =
+            read_passphrase_from_reader(&mut empty_cursor, false, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            empty_err.to_wire_rejection().code,
+            RejectionCode::InvalidInput
+        );
+
+        for weak in ["123456", "abc1234", "12345678", "abcdefgh"] {
+            let mut weak_cursor = Cursor::new(format!("{weak}\n"));
+            let err =
+                read_passphrase_from_reader(&mut weak_cursor, false, &mut Vec::new()).unwrap_err();
+            assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+        }
     }
 }

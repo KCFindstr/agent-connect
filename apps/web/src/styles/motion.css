@@ -303,6 +303,20 @@
   .pcr-float {
     animation: pcr-float 3.6s ease-in-out infinite;
   }
+  .pcr-subagent-enter {
+    animation: pcr-subagent-pop 0.34s cubic-bezier(0.22, 1.35, 0.36, 1) backwards;
+  }
+}
+
+@keyframes pcr-subagent-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.65) translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

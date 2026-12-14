@@ -2744,6 +2744,14 @@ impl RuntimeManager {
             &op,
             &cwd,
         );
+        {
+            let map = self.seats.read().await;
+            if let Some(runtime) = map.get(&seat.seat_id) {
+                for sub in &runtime.subagents {
+                    chat.name_child(&sub.child_id, &sub.nickname);
+                }
+            }
+        }
         let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(100));
         chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut deltas_open = true;
@@ -2920,6 +2928,7 @@ impl RuntimeManager {
                         | DriverEvent::Thinking { .. }
                         | DriverEvent::TurnActivity { .. }
                         | DriverEvent::TaskSummary { .. }
+                        | DriverEvent::ChildPrompt { .. }
                         | DriverEvent::ToolStarted { .. }
                         | DriverEvent::ToolCompleted { .. }
                         | DriverEvent::DiffUpdated { .. }
@@ -6136,6 +6145,7 @@ mod health_tests {
                     child_id: "child-1".into(),
                     status_label: "Searching files".into(),
                     active_tool: Some("rg".into()),
+                    lifecycle_state: None,
                 },
             )
             .await;

@@ -34,6 +34,7 @@ export const enCampus = {
   "campus.overlay.mentioned": "Mentioned",
   "campus.overlay.inspect": "Inspect {name}",
   "campus.overlay.subagent": "{nickname} · {role}",
+  "campus.overlay.subagentIdle": "{nickname} · {role} (Sleeping)",
   "campus.overlay.preview": "Live preview",
   "campus.projectTag.open": "Open Project Talk for {name}",
   "campus.projectTag.seats": "Active seats: {count}",

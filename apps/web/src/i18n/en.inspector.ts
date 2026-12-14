@@ -240,7 +240,7 @@ export const enInspector = {
   "composer.queue.remove": "Remove",
   "composer.queue.failed": "The queue could not be changed",
   "composer.queue.alreadyStarted": "Already sent",
-  "composer.queue.requeued": "Could not steer right now — kept next in queue",
+  "composer.queue.requeued": "Could not steer right now - kept next in queue",
   "composer.queue.commandWaitsTurn": "Slash commands can't steer a running turn; runs next",
   "composer.queue.from.companion": "From a phone or another device",
   "composer.queue.from.agent": "From an agent",
@@ -620,6 +620,8 @@ export const enInspector = {
   "subagents.pending": "{count} pending",
   "subagents.depth": "Depth {depth}",
   "subagents.idleTool": "No active tool",
+  "subagents.state.running": "Working",
+  "subagents.state.idle": "Idle · Sleeping",
 
   // ── plan ──────────────────────────────────────────────────
   "plan.approve": "Approve plan",

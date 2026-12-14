@@ -63,6 +63,8 @@ export interface GuildTooltipProps {
   side?: TooltipSide;
   delayMs?: number;
   disabled?: boolean;
+  /** `"card"` renders a frameless viewport-clamped portal so rich hover cards own their own chrome. */
+  variant?: "tooltip" | "card";
 }
 
 /** Lightweight warm parchment tooltip (hover + keyboard focus, Esc to dismiss, clamped to viewport). */
@@ -72,6 +74,7 @@ export function GuildTooltip({
   side = "top",
   delayMs = 350,
   disabled = false,
+  variant = "tooltip",
 }: GuildTooltipProps): ReactElement {
   const tooltipId = useId();
   const anchorRef = useRef<HTMLSpanElement>(null);
@@ -174,11 +177,11 @@ export function GuildTooltip({
               id={tooltipId}
               role="tooltip"
               data-side={layout.side}
-              className="pcr-tooltip"
+              className={variant === "card" ? "pcr-tooltip-card" : "pcr-tooltip"}
               style={{ left: layout.left, top: layout.top }}
             >
               {content}
-              <span className="pcr-tooltip-arrow" style={arrowStyle} aria-hidden="true" />
+              {variant === "tooltip" ? <span className="pcr-tooltip-arrow" style={arrowStyle} aria-hidden="true" /> : null}
             </div>,
             document.body,
           )

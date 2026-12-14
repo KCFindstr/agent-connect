@@ -124,6 +124,8 @@ export interface RigFrameInput {
   freezeSprings: boolean;
   /** Lounge / decor activity after arriving at an idle stroll target (`null` / absent otherwise). */
   visit?: RigVisitKind | null;
+  /** Whole-rig visibility multiplier (0..1) used for subagent spawn/despawn fade transitions. */
+  visibilityAlpha?: number;
 }
 
 /** Texture lookups the rig needs (the `AssetPackLoader` subset; tests pass a stub). */
@@ -980,9 +982,10 @@ export class RigAnimator {
     }
 
     this.advanceGait(input);
+    const visibilityAlpha = clamp(input.visibilityAlpha ?? 1, 0, 1);
     if (this.body.visible) {
       this.layoutBones(input, motion);
-      this.setBodyOpacity(1 - smoothstep(0.3, 1, this.dragBlend));
+      this.setBodyOpacity((1 - smoothstep(0.3, 1, this.dragBlend)) * visibilityAlpha);
     }
     if (input.dragging) this.liftPx = 0;
     this.updateExpressions(input);
@@ -2198,13 +2201,14 @@ export class RigAnimator {
     });
 
     const sleepW = mw.idle_sleeping;
-    const showZzz = sleepW > 0.3 && !input.dragging && this.walkWeight < 0.3;
+    const visibilityAlpha = clamp(input.visibilityAlpha ?? 1, 0, 1);
+    const showZzz = sleepW > 0.3 && !input.dragging && this.walkWeight < 0.3 && visibilityAlpha > 0.05;
     this.zzz.forEach((z, i) => {
       z.visible = showZzz;
       if (!showZzz) return;
       const t = motion ? frac(this.idleClock / 2.4 + i / 3) : 0.15 + i * 0.28;
       z.position.set(14 * k + t * 16 * k, this.headTopPx - 6 + t * 32 * k, this.fxZ);
-      z.material.opacity = Math.sin(t * Math.PI) * clamp((sleepW - 0.3) / 0.5, 0, 1);
+      z.material.opacity = Math.sin(t * Math.PI) * clamp((sleepW - 0.3) / 0.5, 0, 1) * visibilityAlpha;
       z.scale.setScalar(((13 + i * 4) / 0.8) * k);
     });
   }

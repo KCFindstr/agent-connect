@@ -66,8 +66,8 @@ use self::wire::{
     TurnStartParams, TurnSteerParams,
 };
 
-pub const CODEX_PINNED_VERSION: &str = "0.167.0-alpha.3.2";
-pub const CODEX_SCHEMA_HASH: &str = "codex-app-server-v2-0.167";
+pub const CODEX_PINNED_VERSION: &str = "0.177.1";
+pub const CODEX_SCHEMA_HASH: &str = "codex-app-server-v2-0.177";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Asked on every turn so reasoning streams readable summaries ("**Planning the fix**").
 const CODEX_REASONING_SUMMARY: &str = "auto";

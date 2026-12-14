@@ -1481,7 +1481,6 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
     let enroll_body = json!({
         "passphrase": "Sunlit-Guildhouse-2026!",
         "challengeId": challenge.challenge_id,
-        "sixDigitCode": challenge.six_digit_code,
         "deviceLabel": "Pixel Companion"
     });
     let no_verifier_resp = router
@@ -1628,7 +1627,6 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
                     json!({
                         "passphrase": "Sunlit-Guildhouse-2026!",
                         "challengeId": ro_challenge.challenge_id,
-                        "sixDigitCode": ro_challenge.six_digit_code,
                         "deviceLabel": "Read-Only Tablet",
                         "scopes": ["companion:read", "companion:write"]
                     })
@@ -2341,7 +2339,6 @@ async fn p0_07_companion_project_scope_isolation() {
                     json!({
                         "passphrase": "Scoped-Guild-2026!",
                         "challengeId": ch.challenge_id,
-                        "sixDigitCode": ch.six_digit_code,
                         "deviceLabel": "Scoped Phone"
                     })
                     .to_string(),
@@ -2693,7 +2690,6 @@ async fn r3_p0_07_enrollment_preserves_mandatory_resource_scopes() {
                     json!({
                         "passphrase": "R3-Scoped-Pass-2026!",
                         "challengeId": ch.challenge_id,
-                        "sixDigitCode": ch.six_digit_code,
                         "deviceLabel": "Attempted Escalation Phone",
                         "scopes": ["companion:read", "companion:write"]
                     })
@@ -3432,7 +3428,6 @@ async fn r4_fe_p0_05_07_08_policy_matrix_p1_09_coord_delete_p1_15_and_p1_18_undo
                     json!({
                         "passphrase": "R4-Policy-Passphrase-2026!",
                         "challengeId": ch.challenge_id,
-                        "sixDigitCode": ch.six_digit_code,
                         "deviceLabel": "R4 Policy Phone"
                     })
                     .to_string(),
@@ -11775,7 +11770,7 @@ async fn local_companion_serves_http_and_authenticates_the_private_origin() {
         .unwrap()
         .contains(&format!("connect-src 'self' ws://{authority};")));
 
-    let passphrase = "LAN test passphrase";
+    let passphrase = "LAN-test-passphrase-1";
     daemon.set_companion_passphrase(passphrase).unwrap();
     let (challenge, url) = daemon
         .create_companion_pairing_challenge(vec![], None)
@@ -11783,7 +11778,7 @@ async fn local_companion_serves_http_and_authenticates_the_private_origin() {
     assert!(url.starts_with(&format!("{origin}/pair?challenge=")));
     let payload = json!({
         "passphrase": passphrase, "challengeId": challenge.challenge_id,
-        "sixDigitCode": challenge.six_digit_code, "deviceLabel": "Test phone",
+        "deviceLabel": "Test phone",
         "scopes": ["companion:read", "companion:write"],
     });
     let enroll = |origin: &str| {
@@ -12911,7 +12906,7 @@ async fn companion_spa_security_headers_and_csp() {
                     .header(header::ORIGIN, "https://companion.guild.ts.net")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"passphrase":"bad","challengeId":"c","sixDigitCode":"000000","deviceLabel":"p"}"#,
+                        r#"{"passphrase":"bad","challengeId":"c","deviceLabel":"p"}"#,
                     ))
                     .unwrap(),
             )
@@ -12935,7 +12930,7 @@ async fn companion_spa_security_headers_and_csp() {
                     .header(header::ORIGIN, "https://COMPANION.Guild.ts.net:443")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"passphrase":"bad","challengeId":"c","sixDigitCode":"000000","deviceLabel":"p"}"#,
+                        r#"{"passphrase":"bad","challengeId":"c","deviceLabel":"p"}"#,
                     ))
                     .unwrap(),
             )

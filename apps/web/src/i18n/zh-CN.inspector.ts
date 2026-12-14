@@ -622,6 +622,8 @@ export const zhCNInspector = {
   "subagents.pending": "{count} 项待处理",
   "subagents.depth": "层级 {depth}",
   "subagents.idleTool": "暂无工具",
+  "subagents.state.running": "工作中",
+  "subagents.state.idle": "待命休眠",
 
   // ── plan ──────────────────────────────────────────────────
   "plan.approve": "批准计划",

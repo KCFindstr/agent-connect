@@ -531,6 +531,7 @@ fn vendor_deadline_ms(ms: Option<u64>, now: DateTime<Utc>) -> Option<DateTime<Ut
 const MAX_PENDING_CODEX_REQUESTS: usize = 256;
 const MAX_SEEN_REQUEST_IDS: usize = 1024;
 const MAX_SETTLED_TURNS: usize = 1024;
+const MAX_IDLE_COLLAB_CHILDREN: usize = 16;
 
 /// Stateful per-session normalizer tracking authoritative lineage (`P1.6`), live pending approvals
 /// (`P0.4`), monotonic usage sequences (`P1.14`), and bounded collections (`P1.4`).
@@ -549,6 +550,9 @@ pub struct CodexNormalizerState {
     pub spawned_subagent_threads: HashSet<String>,
     /// Subagent thread IDs for which terminal `subAgentActivity` completion was already emitted.
     pub completed_subagent_threads: HashSet<String>,
+    /// FIFO order of idle reusable Codex collab child threads so unclosed idle children are
+    /// bounded (evicting oldest idle threads once `MAX_IDLE_COLLAB_CHILDREN` is exceeded).
+    pub idle_collab_threads: std::collections::VecDeque<String>,
     /// `(thread_id, turn_id)` pairs that already emitted live `agentMessage` deltas or completed items.
     pub streamed_agent_message_turns: HashSet<(String, String)>,
     /// Child thread IDs that already emitted assistant text directly on their own child thread,
@@ -658,6 +662,8 @@ impl CodexNormalizerState {
             self.provisional_requests_by_thread.remove(tid);
             self.reported_thread_models.remove(tid);
         }
+        self.idle_collab_threads
+            .retain(|tid| !revoke_set.contains(tid));
         self.reported_turn_models
             .retain(|(thread_id, _), _| !revoke_set.contains(thread_id));
         self.pending_server_requests.retain(|_, req| {
@@ -670,6 +676,24 @@ impl CodexNormalizerState {
             }
         });
         descendants
+    }
+
+    pub(crate) fn mark_collab_child_running(&mut self, child_id: &str) {
+        self.idle_collab_threads.retain(|id| id != child_id);
+    }
+
+    pub(crate) fn mark_collab_child_idle(&mut self, child_id: &str) -> Vec<String> {
+        self.idle_collab_threads.retain(|id| id != child_id);
+        self.idle_collab_threads.push_back(child_id.to_owned());
+        let mut evicted = Vec::new();
+        while self.idle_collab_threads.len() > MAX_IDLE_COLLAB_CHILDREN {
+            if let Some(oldest) = self.idle_collab_threads.pop_front() {
+                if oldest != child_id {
+                    evicted.push(oldest);
+                }
+            }
+        }
+        evicted
     }
 
     /// Atomically revokes all pending requests across all threads (e.g. on kill/shutdown, `P0.4`).
@@ -1487,11 +1511,38 @@ fn normalize_notification(
             {
                 out.push((true, event));
             }
+            let started_scope = scope_for_thread(state, thread_id);
+            if let ThreadScope::Child { ref child_id, .. } = started_scope {
+                state.mark_collab_child_running(child_id);
+                if state.spawned_subagent_threads.contains(child_id)
+                    && !state.completed_subagent_threads.contains(child_id)
+                {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: started_scope.clone(),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event: DriverEvent::Subagent {
+                                event: SubagentEvent::Updated {
+                                    child_id: child_id.clone(),
+                                    status_label: "Running".to_string(),
+                                    active_tool: None,
+                                    lifecycle_state: Some(
+                                        acr_core::domain::SubagentLifecycleState::Running,
+                                    ),
+                                },
+                            },
+                        },
+                    ));
+                }
+            }
             out.push((
                 true,
                 FencedDriverEvent {
                     fence: fence.clone(),
-                    thread_scope: scope_for_thread(state, thread_id),
+                    thread_scope: started_scope,
                     origin: EventOrigin::LiveTurn,
                     emitted_at,
                     event: DriverEvent::TurnStarted { turn_id },
@@ -1555,11 +1606,12 @@ fn normalize_notification(
                 .streamed_agent_message_turns
                 .remove(&(thread_key.clone(), turn_id.clone()));
             let is_summary_view = turn.get("itemsView").and_then(Value::as_str) == Some("summary");
+            let terminal_scope = scope_for_thread(state, thread_id);
             out.push((
                 true,
                 FencedDriverEvent {
                     fence: fence.clone(),
-                    thread_scope: scope_for_thread(state, thread_id),
+                    thread_scope: terminal_scope.clone(),
                     origin: EventOrigin::LiveTurn,
                     emitted_at,
                     event: DriverEvent::TurnTerminal { turn_id, outcome },
@@ -1641,6 +1693,43 @@ fn normalize_notification(
                             };
                             out.insert(out.len() - 1, (true, snapshot));
                         }
+                    }
+                }
+            }
+            if let ThreadScope::Child { ref child_id, .. } = terminal_scope {
+                let child_id = child_id.clone();
+                if state.spawned_subagent_threads.contains(&child_id)
+                    && !state.completed_subagent_threads.contains(&child_id)
+                {
+                    let evicted = state.mark_collab_child_idle(&child_id);
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: terminal_scope,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event: DriverEvent::Subagent {
+                                event: SubagentEvent::Updated {
+                                    child_id,
+                                    status_label: "Idle".to_string(),
+                                    active_tool: None,
+                                    lifecycle_state: Some(
+                                        acr_core::domain::SubagentLifecycleState::Idle,
+                                    ),
+                                },
+                            },
+                        },
+                    ));
+                    for evicted_id in evicted {
+                        emit_pruned_subagent_completions(
+                            fence,
+                            state,
+                            &evicted_id,
+                            Some("Retired oldest idle subagent".to_owned()),
+                            emitted_at,
+                            &mut out,
+                        );
                     }
                 }
             }
@@ -2525,13 +2614,26 @@ fn normalize_item_started(
         "webSearch" => {
             let query = item["query"].as_str().unwrap_or_default();
             state.insert_item_summary(item_id.clone(), query.to_owned());
+            let input = json!({ "query": redact_sensitive_text(query) });
+            let parsed_command = Some(crate::tool_parser::ToolCommandParser::parse_command(
+                &crate::tool_parser::CODEX_TOOL_PARSER,
+                &crate::tool_parser::ToolCommandContext {
+                    tool_name: "webSearch",
+                    native_name: Some("webSearch"),
+                    title: None,
+                    category: None,
+                    input: &input,
+                    locations: None,
+                },
+            ));
             return push(DriverEvent::ToolStarted {
                 turn_id,
                 child_id,
                 tool_call_id: item_id,
                 tool_name: "webSearch".to_string(),
-                input: json!({ "query": redact_sensitive_text(query) }),
+                input,
                 category: None,
+                parsed_command,
             });
         }
         _ => {}
@@ -2573,6 +2675,27 @@ fn normalize_item_started(
                 .filter(|kind| matches!(*kind, "read" | "listFiles" | "search" | "unknown"))
                 .take(16)
                 .collect();
+            let input = if actions.is_empty() {
+                json!({ "command": redact_sensitive_text(&cmd) })
+            } else {
+                json!({ "command": redact_sensitive_text(&cmd), "actions": actions })
+            };
+            let parsed_command = Some(crate::tool_parser::ToolCommandParser::parse_command(
+                &crate::tool_parser::CODEX_TOOL_PARSER,
+                &crate::tool_parser::ToolCommandContext {
+                    tool_name: "commandExecution",
+                    native_name: Some("commandExecution"),
+                    title: None,
+                    category: None,
+                    input: &json!({
+                        "command": redact_sensitive_text(&cmd),
+                        "cwd": item.get("cwd").and_then(Value::as_str).map(redact_sensitive_text),
+                        "actions": actions,
+                        "isBackground": is_background,
+                    }),
+                    locations: None,
+                },
+            ));
             state.insert_item_summary(item_id.clone(), cmd.clone());
             out.push((
                 false,
@@ -2586,12 +2709,9 @@ fn normalize_item_started(
                         child_id,
                         tool_call_id: item_id,
                         tool_name: "commandExecution".to_string(),
-                        input: if actions.is_empty() {
-                            json!({ "command": redact_sensitive_text(&cmd) })
-                        } else {
-                            json!({ "command": redact_sensitive_text(&cmd), "actions": actions })
-                        },
+                        input,
                         category: None,
+                        parsed_command,
                     },
                 },
             ));
@@ -2611,6 +2731,9 @@ fn normalize_item_started(
             } else {
                 paths.join(", ")
             };
+            let parsed_command = Some(
+                crate::tool_parser::CODEX_TOOL_PARSER.parse_file_change_item(item, &paths),
+            );
             state.insert_item_summary(item_id.clone(), summary);
             out.push((
                 false,
@@ -2626,6 +2749,7 @@ fn normalize_item_started(
                         tool_name: "fileChange".to_string(),
                         input: json!({ "paths": paths }),
                         category: None,
+                        parsed_command,
                     },
                 },
             ));
@@ -2637,6 +2761,9 @@ fn normalize_item_started(
                 .get("arguments")
                 .map(redact_tool_value)
                 .unwrap_or(Value::Null);
+            let parsed_command = Some(
+                crate::tool_parser::CODEX_TOOL_PARSER.parse_mcp_tool_call(server, tool, &args),
+            );
             out.push((
                 false,
                 FencedDriverEvent {
@@ -2651,6 +2778,7 @@ fn normalize_item_started(
                         tool_name: format!("{server}.{tool}"),
                         input: args,
                         category: None,
+                        parsed_command,
                     },
                 },
             ));
@@ -2675,6 +2803,13 @@ fn normalize_item_started(
                         .get(rid)
                         .map(|s| s.status.clone())
                         .unwrap_or_else(|| collab.status.clone());
+                    let lifecycle_state = match collab.tool.as_str() {
+                        "spawn_agent" | "send_input" | "resume_agent" => {
+                            state.mark_collab_child_running(rid);
+                            Some(acr_core::domain::SubagentLifecycleState::Running)
+                        }
+                        _ => None,
+                    };
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -2690,6 +2825,7 @@ fn normalize_item_started(
                                     child_id: rid.clone(),
                                     status_label,
                                     active_tool: Some(collab.tool.clone()),
+                                    lifecycle_state,
                                 },
                             },
                         },
@@ -2700,6 +2836,31 @@ fn normalize_item_started(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        let redacted = redact_sensitive_text(prompt);
+                        let mut bounded = String::new();
+                        crate::protocol::append_bounded_text(
+                            &mut bounded,
+                            &redacted,
+                            crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+                        );
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: rid.clone(),
+                                    native_thread_id: Some(rid.clone()),
+                                },
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at,
+                                event: DriverEvent::ChildPrompt {
+                                    turn_id: turn_id.clone(),
+                                    child_id: rid.clone(),
+                                    item_id: Some(format!("codex-{}", collab.id)),
+                                    text: bounded,
+                                },
+                            },
+                        ));
                         out.push((
                             false,
                             FencedDriverEvent {
@@ -2712,7 +2873,7 @@ fn normalize_item_started(
                                 emitted_at,
                                 event: DriverEvent::TaskSummary {
                                     turn_id: turn_id.clone(),
-                                    text: Some(redact_sensitive_text(prompt)),
+                                    text: Some(redacted),
                                 },
                             },
                         ));
@@ -2961,6 +3122,19 @@ fn normalize_item_completed(
                     }
                 })
                 .or_else(|| state.item_summaries.remove(&item_id));
+            let raw_mcp_val = if item_type == "mcpToolCall" {
+                item.get("result")
+                    .or_else(|| item.get("error"))
+                    .map(redact_tool_value)
+            } else {
+                None
+            };
+            let parsed_output = crate::tool_parser::ToolCommandParser::parse_output(
+                &crate::tool_parser::CODEX_TOOL_PARSER,
+                item_type,
+                raw_mcp_val.as_ref(),
+                summary.as_deref(),
+            );
             out.push((
                 false,
                 FencedDriverEvent {
@@ -2974,6 +3148,7 @@ fn normalize_item_completed(
                         tool_call_id: item_id,
                         succeeded,
                         output_summary: summary,
+                        parsed_output,
                     },
                 },
             ));
@@ -2983,11 +3158,16 @@ fn normalize_item_completed(
         }
         "collabAgentToolCall" => {
             if let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item.clone()) {
+                let closes_agent = collab.tool.eq_ignore_ascii_case("close_agent");
                 for (rid, astate) in &collab.agents_states {
-                    if matches!(
-                        astate.status.as_str(),
-                        "completed" | "errored" | "shutdown" | "interrupted"
-                    ) {
+                    let is_shutdown = closes_agent
+                        || matches!(
+                            astate.status.as_str(),
+                            "shutdown" | "errored" | "not_found"
+                        );
+                    let is_turn_idle =
+                        !is_shutdown && matches!(astate.status.as_str(), "completed" | "interrupted");
+                    if is_shutdown || is_turn_idle {
                         if let Some(msg) = astate
                             .message
                             .as_deref()
@@ -3020,15 +3200,53 @@ fn normalize_item_completed(
                                 ));
                             }
                         }
-                        // P1.6: Revoke closed child address AND its entire descendant subtree!
-                        emit_pruned_subagent_completions(
-                            fence,
-                            state,
-                            rid,
-                            astate.message.clone(),
-                            emitted_at,
-                            out,
-                        );
+                        if is_shutdown {
+                            // P1.6: Revoke closed child address AND its entire descendant subtree!
+                            emit_pruned_subagent_completions(
+                                fence,
+                                state,
+                                rid,
+                                astate.message.clone(),
+                                emitted_at,
+                                out,
+                            );
+                        } else {
+                            // Reusable Codex collab thread finished its turn and is now idle/sleeping
+                            // until `send_input` wakes it or `close_agent` shuts it down.
+                            let evicted = state.mark_collab_child_idle(rid);
+                            out.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: rid.clone(),
+                                        native_thread_id: Some(rid.clone()),
+                                    },
+                                    origin: EventOrigin::LiveTurn,
+                                    emitted_at,
+                                    event: DriverEvent::Subagent {
+                                        event: SubagentEvent::Updated {
+                                            child_id: rid.clone(),
+                                            status_label: "Idle".to_string(),
+                                            active_tool: None,
+                                            lifecycle_state: Some(
+                                                acr_core::domain::SubagentLifecycleState::Idle,
+                                            ),
+                                        },
+                                    },
+                                },
+                            ));
+                            for evicted_id in evicted {
+                                emit_pruned_subagent_completions(
+                                    fence,
+                                    state,
+                                    &evicted_id,
+                                    Some("Retired oldest idle subagent".to_owned()),
+                                    emitted_at,
+                                    out,
+                                );
+                            }
+                        }
                     }
                 }
             }

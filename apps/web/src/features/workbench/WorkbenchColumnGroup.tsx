@@ -4,11 +4,12 @@
  * columns are open.
  */
 import type { ReactElement } from "react";
-import { useId } from "react";
+import { useId, useRef } from "react";
 
 import { useUiStore } from "../../stores";
 import { cx } from "../../ui";
 import { WHITEBOARD_COLUMNS_MIN_PX, WorkbenchPane } from "./WorkbenchPane";
+import { useWorkbenchScrollPreservation, workbenchScrollTabKey } from "./workbenchScroll";
 import type { TabContextRequest } from "./WorkbenchTabBar";
 import { WorkbenchTabBar, dropWorkbenchTabDragOnGroup, hasWorkbenchTabDrag, tabDomIdOf } from "./WorkbenchTabBar";
 import type { WorkbenchGroup } from "./workbenchTypes";
@@ -32,7 +33,10 @@ export interface WorkbenchColumnGroupProps {
 
 export function WorkbenchColumnGroup({ group, hidden = false, active, multi, widthPx, fill, resizing, onContextMenu }: WorkbenchColumnGroupProps): ReactElement {
   const idBase = useId();
+  const panelHostRef = useRef<HTMLDivElement>(null);
   const activeTab = group.tabs.find((tab) => tab.id === group.activeTabId) ?? group.tabs[0] ?? null;
+  const scrollTabKey = !hidden && activeTab ? workbenchScrollTabKey(activeTab.id, activeTab.kind) : null;
+  useWorkbenchScrollPreservation(panelHostRef, scrollTabKey, activeTab?.focusNonce);
   const pinIfPreview = (): void => {
     if (activeTab?.preview) useUiStore.getState().pinWorkbenchTab(group.id, activeTab.id);
   };
@@ -53,6 +57,7 @@ export function WorkbenchColumnGroup({ group, hidden = false, active, multi, wid
     >
       <WorkbenchTabBar group={group} groupActive={active} idBase={idBase} onContextMenu={onContextMenu} />
       <div
+        ref={panelHostRef}
         role="tabpanel"
         id={`${idBase}-panel-${group.id}`}
         aria-labelledby={activeTab ? tabDomIdOf(idBase, activeTab.id) : undefined}

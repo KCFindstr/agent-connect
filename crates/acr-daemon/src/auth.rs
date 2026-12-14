@@ -337,12 +337,11 @@ impl CloudflareAccessVerifier for Rs256JwksCloudflareAccessVerifier {
     }
 }
 
-/// Single-use QR / 6-digit pairing challenge issued on desktop (§10.1, P0-07, P1-14).
+/// Single-use QR / link pairing challenge issued on desktop (§10.1, P0-07, P1-14).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingChallenge {
     pub challenge_id: String,
-    pub six_digit_code: String,
     pub authorized_scopes: Vec<String>,
     pub expires_at: DateTime<Utc>,
 }
@@ -351,7 +350,6 @@ impl std::fmt::Debug for PairingChallenge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingChallenge")
             .field("challenge_id", &self.challenge_id)
-            .field("six_digit_code", &"[REDACTED]")
             .field("authorized_scopes", &self.authorized_scopes)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -365,6 +363,8 @@ pub struct IssuedCompanionSession {
     pub session_cookie_value: String,
     pub csrf_token: String,
     pub expires_at: DateTime<Utc>,
+    /// When false, the session is tab-ephemeral and must not resume across page refreshes.
+    pub persistent: bool,
 }
 
 impl std::fmt::Debug for IssuedCompanionSession {
@@ -374,6 +374,7 @@ impl std::fmt::Debug for IssuedCompanionSession {
             .field("session_cookie_value", &"[REDACTED]")
             .field("csrf_token", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
+            .field("persistent", &self.persistent)
             .finish()
     }
 }
@@ -383,6 +384,7 @@ pub(crate) struct StoredSession {
     pub(crate) device_id: DeviceId,
     pub(crate) csrf_token: String,
     pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) persistent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -445,17 +447,27 @@ impl DefaultCompanionAuthService {
         Ok(self.vault.get_secret(VAULT_PASSPHRASE_HASH_KEY)?.is_some())
     }
 
-    /// Minimum character length for the Companion enrollment passphrase.
-    pub const MIN_COMPANION_PASSPHRASE_LEN: usize = 6;
+    /// Minimum character length for the Companion enrollment passphrase (must also mix letters and digits).
+    pub const MIN_COMPANION_PASSPHRASE_LEN: usize = 8;
+
+    /// Validates that a new Companion passphrase meets the minimum strength policy:
+    /// at least 8 characters including both ASCII letters and digits.
+    pub fn validate_passphrase_strength(passphrase: &str) -> CoreResult<()> {
+        let char_count = passphrase.chars().count();
+        let has_letter = passphrase.chars().any(|c| c.is_ascii_alphabetic());
+        let has_digit = passphrase.chars().any(|c| c.is_ascii_digit());
+        if char_count < Self::MIN_COMPANION_PASSPHRASE_LEN || !has_letter || !has_digit {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Companion passphrase must be at least 8 characters and include both letters and numbers",
+            ));
+        }
+        Ok(())
+    }
 
     /// Sets or rotates the Companion passphrase hashed with Argon2id inside `SecretVault` (§10.1).
     pub fn set_passphrase(&self, passphrase: &str) -> CoreResult<()> {
-        if passphrase.chars().count() < Self::MIN_COMPANION_PASSPHRASE_LEN {
-            return Err(CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "Companion passphrase must be at least 6 characters",
-            ));
-        }
+        Self::validate_passphrase_strength(passphrase)?;
         let salt_bytes = Uuid::new_v4().as_bytes().to_vec();
         let salt = SaltString::encode_b64(&salt_bytes)
             .map_err(|e| CoreError::Storage(format!("failed generating Argon2 salt: {e}")))?;
@@ -618,11 +630,8 @@ impl DefaultCompanionAuthService {
                 "companion:desktop scope cannot be combined with project: or seat: restrictions",
             ));
         }
-        let raw = Uuid::new_v4().as_u128();
-        let code = format!("{:06}", raw % 1_000_000);
         let challenge = PairingChallenge {
             challenge_id: Uuid::new_v4().to_string(),
-            six_digit_code: code,
             authorized_scopes,
             expires_at: Utc::now() + ChronoDuration::seconds(ttl_seconds.clamp(30, 600)),
         };
@@ -634,8 +643,8 @@ impl DefaultCompanionAuthService {
         Ok(challenge)
     }
 
-    /// Cancels an outstanding single-use pairing challenge server-side so its 6-digit code
-    /// can no longer be redeemed (e.g. when the user hides the code or switches access tiers).
+    /// Cancels an outstanding single-use pairing challenge server-side so its pairing link
+    /// can no longer be redeemed (e.g. when the user hides the link or switches access tiers).
     pub fn cancel_pairing_challenge(&self, challenge_id: &str) -> CoreResult<bool> {
         let mut guard = self
             .pairing_challenges
@@ -644,68 +653,85 @@ impl DefaultCompanionAuthService {
         Ok(guard.remove(challenge_id).is_some())
     }
 
-    /// Completes per-device enrollment consuming the single-use challenge + verifying passphrase.
-    /// Effective device scopes are strictly bounded by the desktop-authorized challenge scopes (P0-07).
+    /// Completes per-device sign-in by verifying the Argon2id passphrase and optionally consuming
+    /// a single-use pairing challenge link.
+    /// - When `challenge_id` is supplied, effective scopes are strictly bounded by the
+    ///   desktop-authorized challenge scopes (P0-07).
+    /// - When `challenge_id` is omitted, direct passphrase sign-in grants standard Remote PC /
+    ///   Companion scopes (optionally narrowed by `requested_scopes`).
+    /// - When `remember_me` is false, the issued session is in-memory only and refuses
+    ///   `/api/v1/auth/session` resume after a page refresh.
     pub async fn enroll_and_issue_session(
         &self,
         client_key: &str,
         passphrase: &str,
-        challenge_id: &str,
-        six_digit_code: &str,
+        challenge_id: Option<&str>,
         device_label: &str,
         requested_scopes: Vec<String>,
+        remember_me: bool,
     ) -> CoreResult<IssuedCompanionSession> {
         self.verify_passphrase_async(client_key, passphrase).await?;
 
-        let consumed = {
-            let mut guard = self
-                .pairing_challenges
-                .lock()
-                .map_err(|_| CoreError::Storage("pairing mutex poisoned".into()))?;
-            guard.remove(challenge_id)
-        }
-        .ok_or_else(|| {
-            CoreError::rejected(
-                RejectionCode::Conflict,
-                "pairing challenge invalid or already consumed",
-            )
-        })?;
+        let authorized_scopes: Vec<String> = match challenge_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => {
+                let consumed = {
+                    let mut guard = self
+                        .pairing_challenges
+                        .lock()
+                        .map_err(|_| CoreError::Storage("pairing mutex poisoned".into()))?;
+                    guard.remove(cid)
+                }
+                .ok_or_else(|| {
+                    CoreError::rejected(
+                        RejectionCode::Conflict,
+                        "pairing link invalid or already used",
+                    )
+                })?;
 
-        if consumed.expires_at < Utc::now()
-            || consumed
-                .six_digit_code
-                .as_bytes()
-                .ct_eq(six_digit_code.as_bytes())
-                .unwrap_u8()
-                != 1
-        {
-            return Err(CoreError::rejected(
-                RejectionCode::Conflict,
-                "pairing challenge expired or code mismatch",
-            ));
-        }
+                if consumed.expires_at < Utc::now() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Conflict,
+                        "pairing link expired",
+                    ));
+                }
+                consumed.authorized_scopes
+            }
+            None => {
+                // Direct passphrase-only sign-in grants `companion:desktop` authority; refuse
+                // legacy weak passphrases stored before the 8+ alphanumeric rule until rotated
+                // on the desktop host (or signed in via a desktop-issued pairing link).
+                if Self::validate_passphrase_strength(passphrase).is_err() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::PolicyDenied,
+                        "direct passphrase sign-in requires at least 8 characters with both letters and numbers; update your passphrase on the desktop app or use a pairing link",
+                    ));
+                }
+                vec![
+                    "companion:read".to_string(),
+                    "companion:write".to_string(),
+                    acr_core::policy::COMPANION_DESKTOP_SCOPE.to_string(),
+                ]
+            }
+        };
 
         // Preserve mandatory desktop resource restrictions (`project:<id>`, `seat:<id>`)
         // independently of requested action scopes - an enrolling client can narrow actions or
         // further narrow resources, NEVER drop a desktop resource restriction to gain unrestricted
         // campus access (P0-07)!
         let effective_scopes: Vec<String> = if requested_scopes.is_empty() {
-            consumed.authorized_scopes.clone()
+            authorized_scopes.clone()
         } else {
-            let auth_actions: Vec<&str> = consumed
-                .authorized_scopes
+            let auth_actions: Vec<&str> = authorized_scopes
                 .iter()
                 .map(String::as_str)
                 .filter(|s| !s.starts_with("project:") && !s.starts_with("seat:"))
                 .collect();
-            let auth_projects: Vec<&str> = consumed
-                .authorized_scopes
+            let auth_projects: Vec<&str> = authorized_scopes
                 .iter()
                 .map(String::as_str)
                 .filter(|s| s.starts_with("project:"))
                 .collect();
-            let auth_seats: Vec<&str> = consumed
-                .authorized_scopes
+            let auth_seats: Vec<&str> = authorized_scopes
                 .iter()
                 .map(String::as_str)
                 .filter(|s| s.starts_with("seat:"))
@@ -787,14 +813,26 @@ impl DefaultCompanionAuthService {
         } else {
             STANDARD_SESSION_TTL_HOURS
         };
-        self.issue_persisted_session_for_device(&device_id, ChronoDuration::hours(ttl_hours))
-            .await
+        if remember_me {
+            self.issue_persisted_session_for_device(&device_id, ChronoDuration::hours(ttl_hours))
+                .await
+        } else {
+            let (issued, _) = self.issue_session_inner(
+                &device_id,
+                ChronoDuration::hours(ttl_hours),
+                false,
+            )?;
+            Ok(issued)
+        }
     }
 
     /// Issues an HMAC-signed session cookie + per-session CSRF token for an enrolled device (in-memory only; sync test helper).
     pub fn issue_session_for_device(&self, device_id: &str) -> CoreResult<IssuedCompanionSession> {
-        let (issued, _) =
-            self.issue_session_inner(device_id, ChronoDuration::hours(STANDARD_SESSION_TTL_HOURS))?;
+        let (issued, _) = self.issue_session_inner(
+            device_id,
+            ChronoDuration::hours(STANDARD_SESSION_TTL_HOURS),
+            true,
+        )?;
         Ok(issued)
     }
 
@@ -805,7 +843,7 @@ impl DefaultCompanionAuthService {
         device_id: &str,
         ttl: ChronoDuration,
     ) -> CoreResult<IssuedCompanionSession> {
-        let (issued, session_id) = self.issue_session_inner(device_id, ttl)?;
+        let (issued, session_id) = self.issue_session_inner(device_id, ttl, true)?;
         let session_hash = hash_session_id(&session_id);
         self.store
             .save_companion_session(
@@ -822,6 +860,7 @@ impl DefaultCompanionAuthService {
         &self,
         device_id: &str,
         ttl: ChronoDuration,
+        persistent: bool,
     ) -> CoreResult<(IssuedCompanionSession, String)> {
         let session_id = Uuid::new_v4().simple().to_string();
         let csrf_token = format!("csrf-{}", Uuid::new_v4().simple());
@@ -839,6 +878,7 @@ impl DefaultCompanionAuthService {
                 device_id: device_id.to_string(),
                 csrf_token: csrf_token.clone(),
                 expires_at,
+                persistent,
             },
         );
         Ok((
@@ -847,19 +887,28 @@ impl DefaultCompanionAuthService {
                 session_cookie_value: cookie_val,
                 csrf_token,
                 expires_at,
+                persistent,
             },
             session_id,
         ))
     }
 
     /// Direct LAN HTTP omits `Secure` so browsers can accept the cookie on the local IP.
+    /// Non-persistent sessions omit `Max-Age` so the browser treats them as session-only cookies.
     pub fn format_set_cookie_header(session: &IssuedCompanionSession, secure: bool) -> String {
         let secure = if secure { "; Secure" } else { "" };
-        let max_age = (session.expires_at - Utc::now()).num_seconds().max(0);
-        format!(
-            "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age={max_age}",
-            session.session_cookie_value
-        )
+        if session.persistent {
+            let max_age = (session.expires_at - Utc::now()).num_seconds().max(0);
+            format!(
+                "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age={max_age}",
+                session.session_cookie_value
+            )
+        } else {
+            format!(
+                "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly{secure}; SameSite=Strict",
+                session.session_cookie_value
+            )
+        }
     }
 
     /// Immediately invalidates all cached sessions for a revoked device.
@@ -972,6 +1021,7 @@ impl DefaultCompanionAuthService {
             device_id: persisted.device_id,
             csrf_token: persisted.csrf_token,
             expires_at: persisted.expires_at,
+            persistent: true,
         };
         if let Ok(mut guard) = self.sessions.lock() {
             guard.insert(session_id, hydrated.clone());
@@ -1176,7 +1226,7 @@ mod passphrase_tests {
     use crate::vault::MemorySecretVault;
 
     #[tokio::test]
-    async fn passphrase_min_length_is_six_chars() {
+    async fn passphrase_requires_eight_alphanumeric_mixed_chars() {
         let store = SqliteStore::open(std::path::Path::new("unused"), true)
             .await
             .unwrap();
@@ -1188,10 +1238,81 @@ mod passphrase_tests {
             None,
         );
 
-        let err = auth.set_passphrase("12345").unwrap_err();
-        assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+        for weak in ["12345", "abc1234", "12345678", "abcdefgh", "only-letters!"] {
+            let err = auth
+                .set_passphrase(weak)
+                .expect_err(&format!("expected weak passphrase `{weak}` to be rejected"));
+            assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+        }
 
-        auth.set_passphrase("123456").unwrap();
+        auth.set_passphrase("guild2026").unwrap();
         assert!(auth.passphrase_configured().unwrap());
+    }
+
+    #[tokio::test]
+    async fn legacy_weak_passphrase_in_vault_cannot_use_direct_passphrase_signin() {
+        let store = SqliteStore::open(std::path::Path::new("unused"), true)
+            .await
+            .unwrap();
+        let vault: Arc<dyn SecretVault> = Arc::new(MemorySecretVault::default());
+
+        // Seed a legacy 6-digit passphrase hash directly into the vault (bypassing `set_passphrase`).
+        let salt_bytes = Uuid::new_v4().as_bytes().to_vec();
+        let salt = SaltString::encode_b64(&salt_bytes).unwrap();
+        let legacy_hash = Argon2::default()
+            .hash_password(b"123456", &salt)
+            .unwrap()
+            .to_string();
+        vault
+            .set_secret(VAULT_PASSPHRASE_HASH_KEY, &RedactedSecret::new(legacy_hash))
+            .unwrap();
+
+        let auth = DefaultCompanionAuthService::new(
+            store,
+            vault,
+            CompanionTransportMode::LanHttp,
+            None,
+        );
+
+        // Passphrase-only (no challenge_id) sign-in MUST be refused even though the legacy hash matches.
+        let err = auth
+            .enroll_and_issue_session("legacy-client", "123456", None, "Remote PC", vec![], true)
+            .await
+            .expect_err("legacy weak passphrase must not unlock direct companion:desktop sign-in");
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::PolicyDenied);
+        assert!(err
+            .to_wire_rejection()
+            .message
+            .contains("update your passphrase on the desktop app"));
+
+        // Desktop-issued pairing link sign-in remains usable so existing users are not locked out.
+        let challenge = auth.create_pairing_challenge(120).unwrap();
+        let paired = auth
+            .enroll_and_issue_session(
+                "legacy-client",
+                "123456",
+                Some(&challenge.challenge_id),
+                "Paired Phone",
+                vec![],
+                true,
+            )
+            .await
+            .expect("pairing link sign-in should still succeed before rotation");
+        assert!(!paired.device_id.is_empty());
+
+        // After rotating to a compliant 8+ alphanumeric passphrase, direct sign-in succeeds.
+        auth.set_passphrase("guild2026").unwrap();
+        let direct = auth
+            .enroll_and_issue_session(
+                "legacy-client",
+                "guild2026",
+                None,
+                "Remote PC",
+                vec![],
+                true,
+            )
+            .await
+            .expect("strong passphrase unlocks direct sign-in");
+        assert!(!direct.device_id.is_empty());
     }
 }

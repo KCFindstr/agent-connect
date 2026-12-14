@@ -50,8 +50,8 @@ export function QrCodeSvg({ value, size = 184, label, className }: QrCodeSvgProp
 
   return (
     <svg role="img" aria-label={label} width={size} height={size} viewBox={`0 0 ${extent} ${extent}`} shapeRendering="crispEdges" className={className}>
-      <rect width={extent} height={extent} fill="var(--color-white)" />
-      <path d={path} fill="var(--color-ink)" />
+      <rect width={extent} height={extent} fill="#ffffff" />
+      <path d={path} fill="#111111" />
     </svg>
   );
 }

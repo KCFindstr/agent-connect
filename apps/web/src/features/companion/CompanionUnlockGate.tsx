@@ -1,5 +1,5 @@
-/** Pair or resume a Companion session. Desktop and Demo use the same screen as a preview. */
-import { KeyRound, LockKeyholeOpen, Smartphone, X } from "lucide-react";
+/** Sign in or resume a Companion session using the host passphrase. Desktop and Demo use the same screen as a preview. */
+import { Eye, EyeOff, KeyRound, LockKeyholeOpen, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
@@ -7,11 +7,11 @@ import { createPortal } from "react-dom";
 import { useImeGuard, useRegisterFocusScope } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
-import { useCompanionConfigStore, useGuildStore, useUiStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildTextField } from "../../ui";
 import { LanguageMenu } from "../hud/LanguageMenu";
 import { useNow } from "../shared/useNow";
-import { challengeFromLocation, clearPairingLink, enrollThisDevice, resumeServerSession } from "./unlockFlow";
+import { accessModeFromLocation, challengeFromLocation, clearPairingLink, enrollThisDevice, resumeServerSession } from "./unlockFlow";
 
 const MAX_ATTEMPTS = 5;
 const COOLDOWN_MS = 30_000;
@@ -24,14 +24,14 @@ export function CompanionUnlockGate(): ReactElement {
   useRegisterFocusScope("modal", true);
   const transportMode = useGuildStore((state) => state.transportMode);
   const rehydrate = useGuildStore((state) => state.rehydrate);
-  const pairing = useCompanionConfigStore((state) => state.pairing);
   const setCompanionUnlocked = useUiStore((state) => state.setCompanionUnlocked);
   const setCompanionLockPreview = useUiStore((state) => state.setCompanionLockPreview);
   const live = transportMode === "companion";
   const [passphrase, setPassphrase] = useState("");
-  const [code, setCode] = useState("");
-  const challengeId = live ? challengeFromLocation() : null;
-  const showEnrollment = !live || challengeId !== null;
+  const [revealed, setRevealed] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
+  const [challengeId, setChallengeId] = useState<string | null>(() => (live ? challengeFromLocation() : null));
+  const [accessMode, setAccessMode] = useState<"pocket" | "desktop" | null>(() => (live ? accessModeFromLocation() : null));
   const [label, setLabel] = useState(() => t("unlock.defaultDevice"));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -43,6 +43,7 @@ export function CompanionUnlockGate(): ReactElement {
   const fail = (message: string): void => {
     setError(message);
     setPassphrase("");
+    setRevealed(false);
     const next = failures + 1;
     setFailures(next);
     if (next >= MAX_ATTEMPTS) {
@@ -54,7 +55,7 @@ export function CompanionUnlockGate(): ReactElement {
 
   const succeed = useCallback(async (): Promise<void> => {
     setPassphrase("");
-    setCode("");
+    setRevealed(false);
     setError(null);
     // Start rehydration first: it synchronously leaves the `unauthorized` state, so the App's re-lock
     // effect cannot observe "unlocked while still rejected" in between.
@@ -78,28 +79,32 @@ export function CompanionUnlockGate(): ReactElement {
 
   const enroll = async (): Promise<void> => {
     if (busy || coolingDown || !passphrase) return;
-    if (!/^\d{6}$/.test(code)) {
-      setError(t("unlock.codeInvalid"));
-      return;
-    }
     setBusy(true);
     try {
       if (live) {
-        if (!challengeId) return;
-        await enrollThisDevice({ passphrase, challengeId, sixDigitCode: code, deviceLabel: label.trim() || t("unlock.defaultDevice") });
+        await enrollThisDevice({
+          passphrase,
+          ...(challengeId ? { challengeId } : {}),
+          accessMode,
+          deviceLabel: label.trim() || t("unlock.defaultDevice"),
+          rememberMe,
+        });
+        setChallengeId(null);
+        setAccessMode(null);
         await succeed();
         return;
       }
-      // Preview: only rehearses the daemon-issued code shown in Settings; nothing is granted.
-      if (pairing && code === pairing.sixDigitCode) await succeed();
-      else fail(t("unlock.codeMismatch"));
+      // Preview: rehearses the unlock flow locally without sending anything to the daemon.
+      await succeed();
     } catch (caught) {
       const rejection = toDaemonClientError(caught);
-      if (live && rejection.code === "CONFLICT") {
+      if (live && rejection.code === "CONFLICT" && challengeId !== null) {
         clearPairingLink();
+        setChallengeId(null);
         setError(t("unlock.newCode"));
-        setCode("");
-      } else fail(rejection.message);
+      } else {
+        fail(rejection.message);
+      }
     } finally {
       setBusy(false);
     }
@@ -124,39 +129,50 @@ export function CompanionUnlockGate(): ReactElement {
             <p className="text-[12px] text-ink-soft">{t("unlock.previewNote")}</p>
           </div>
         )}
-        {showEnrollment ? <form className="flex flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void enroll())}>
-          <p className="flex items-center gap-1.5 text-[12.5px] font-bold text-ink-soft">
-            <Smartphone size={14} aria-hidden="true" />
-            {t("unlock.mode.enroll")}
-          </p>
-          <GuildTextField
-            data-autofocus
-            autoFocus
-            type="password"
-            autoComplete="current-password"
-            label={t("companion.password")}
-            leadingIcon={<KeyRound size={14} />}
-            value={passphrase}
-            onValueChange={setPassphrase}
-          />
-          <GuildTextField
-            label={t("settings.companion.pairing.code")}
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            maxLength={6}
-            mono
-            placeholder="000000"
-            value={code}
-            onValueChange={(value) => setCode(value.replace(/\D/g, "").slice(0, 6))}
-            fieldClassName="text-center text-[22px] tracking-[0.4em] placeholder:text-ink-muted/45"
-          />
-          <GuildTextField size="sm" label={t("unlock.deviceLabel")} value={label} maxLength={48} onValueChange={setLabel} />
-          {error ? <p role="alert" className="text-[12.5px] font-bold text-rose-deep">{error}</p> : null}
-          <GuildButton type="submit" variant="gold" size="lg" block leadingIcon={<LockKeyholeOpen />} loading={busy} disabled={!passphrase || code.length !== 6 || coolingDown}>
-            {t("unlock.enroll")}
-          </GuildButton>
-        </form> : (
-          <p className="text-[12.5px] text-ink-soft" role={error ? "alert" : "status"}>{error ?? t(resuming ? "unlock.resuming" : "unlock.scanFirst")}</p>
+        {resuming ? (
+          <p className="text-[12.5px] text-ink-soft" role="status">{t("unlock.resuming")}</p>
+        ) : (
+          <form className="flex flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void enroll())}>
+            <GuildTextField
+              data-autofocus
+              autoFocus
+              type={revealed ? "text" : "password"}
+              autoComplete="current-password"
+              label={t("companion.password")}
+              leadingIcon={<KeyRound size={14} />}
+              trailing={
+                <GuildButton
+                  size="xs"
+                  variant="ghost"
+                  iconOnly
+                  aria-label={revealed ? t("approvals.questions.hide") : t("approvals.questions.reveal")}
+                  aria-pressed={revealed}
+                  onClick={() => setRevealed((value) => !value)}
+                >
+                  {revealed ? <EyeOff /> : <Eye />}
+                </GuildButton>
+              }
+              value={passphrase}
+              onValueChange={setPassphrase}
+            />
+            <GuildTextField size="sm" label={t("unlock.deviceLabel")} value={label} maxLength={48} onValueChange={setLabel} />
+            <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-gold/45 bg-parchment-elevated/70 px-3 py-2 select-none">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(event) => setRememberMe(event.target.checked)}
+                className="mt-0.5 size-4 flex-none cursor-pointer rounded accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+              />
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="text-[12.5px] font-bold text-ink">{t("unlock.rememberMe")}</span>
+                <span className="text-[11px] leading-snug text-ink-muted">{t("unlock.rememberMeHint")}</span>
+              </span>
+            </label>
+            {error ? <p role="alert" className="text-[12.5px] font-bold text-rose-deep">{error}</p> : null}
+            <GuildButton type="submit" variant="gold" size="lg" block leadingIcon={<LockKeyholeOpen />} loading={busy} disabled={!passphrase || coolingDown}>
+              {t("unlock.unlock")}
+            </GuildButton>
+          </form>
         )}
         {live ? null : (
           <GuildButton size="sm" variant="ghost" leadingIcon={<X />} onClick={() => setCompanionLockPreview(false)} className="self-center">

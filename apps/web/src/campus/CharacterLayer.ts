@@ -140,8 +140,75 @@ interface CharacterEntity {
   subagentDelayS: number;
   /** Deferred subagent destination waiting for `subagentDelayS` to elapse. */
   pendingSubagentTarget: GridPoint | null;
+  /** Active spawn/despawn transition for subagent mini-chibis (`null` when steady). */
+  transition: SubagentTransitionState | null;
   /** Per-character light sample buffer so rim direction history stays isolated per character (zero alloc). */
   lightSample: CharacterLightSample;
+}
+
+export interface SubagentTransitionState {
+  phase: "entering" | "steady" | "exiting";
+  elapsedS: number;
+}
+
+export interface SubagentTransitionPose {
+  scale: number;
+  alpha: number;
+  liftUnits: number;
+  done: boolean;
+}
+
+export const SUBAGENT_ENTER_DURATION_S = 0.36;
+export const SUBAGENT_EXIT_DURATION_S = 0.32;
+export const SUBAGENT_REDUCED_FADE_S = 0.16;
+
+const STEADY_TRANSITION_POSE: SubagentTransitionPose = {
+  scale: 1,
+  alpha: 1,
+  liftUnits: 0,
+  done: false,
+};
+
+function easeOutBack(t: number): number {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  const x = t - 1;
+  return 1 + c3 * x * x * x + c1 * x * x;
+}
+
+/** Pure spawn/despawn curve for subagent mini-chibis (elastic pop/poof normally; gentle opacity fade when reduced motion is enabled). */
+export function evaluateSubagentTransition(
+  state: SubagentTransitionState | null,
+  reduceMotion: boolean,
+): SubagentTransitionPose {
+  if (!state || state.phase === "steady") return STEADY_TRANSITION_POSE;
+  const elapsed = Math.max(0, state.elapsedS);
+  if (state.phase === "entering") {
+    if (reduceMotion) {
+      const u = clamp(elapsed / SUBAGENT_REDUCED_FADE_S, 0, 1);
+      return { scale: 1, alpha: u, liftUnits: 0, done: u >= 1 };
+    }
+    const u = clamp(elapsed / SUBAGENT_ENTER_DURATION_S, 0, 1);
+    const inv = 1 - u;
+    return {
+      scale: clamp(0.2 + 0.8 * easeOutBack(u), 0.2, 1.12),
+      alpha: clamp(u / 0.45, 0, 1),
+      liftUnits: inv * inv * 0.22,
+      done: u >= 1,
+    };
+  }
+  // Exiting
+  if (reduceMotion) {
+    const u = clamp(elapsed / SUBAGENT_REDUCED_FADE_S, 0, 1);
+    return { scale: 1, alpha: 1 - u, liftUnits: 0, done: u >= 1 };
+  }
+  const u = clamp(elapsed / SUBAGENT_EXIT_DURATION_S, 0, 1);
+  return {
+    scale: Math.max(0.12, 1 - 0.88 * u * u),
+    alpha: Math.max(0, 1 - Math.pow(u, 0.85)),
+    liftUnits: u * 0.25,
+    done: u >= 1,
+  };
 }
 
 interface PendingHome {
@@ -203,9 +270,18 @@ const PUFF_LIFE_S = 0.45;
 /** The fixed iso camera's azimuth: walking directions resolve their 4-dir views against it. */
 const CAMERA_YAW = ISO_AZIMUTH;
 
-function subagentMood(child: SubagentSummary): DerivedAnimationState {
+/** True when a live reusable subagent is parked in idle/sleeping standby between tasks. */
+export function isSubagentIdle(child: SubagentSummary): boolean {
+  return (
+    child.lifecycleState === "idle" ||
+    (child.lifecycleState === undefined && child.statusLabel.trim().toLowerCase() === "idle")
+  );
+}
+
+export function subagentMood(child: SubagentSummary): DerivedAnimationState {
   if (child.pendingApprovalCount > 0) return "awaiting_approval";
-  if (child.activeTool) return "running_turn";
+  if (isSubagentIdle(child)) return "idle_sleeping";
+  if (child.activeTool || child.lifecycleState === "running") return "running_turn";
   return "ready_hot";
 }
 
@@ -342,6 +418,7 @@ export class CharacterLayer {
   private selectedChildKey: string | null = null;
   private dragKey: string | null = null;
   private clock = 0;
+  private hasSyncedOnce = false;
   private anyMoved = false;
   /** Sticky dirty flag set by direct teleports / rollbacks between frames so `movedLastFrame` never drops them. */
   private pendingMoved = false;
@@ -520,18 +597,37 @@ export class CharacterLayer {
       const crewOrigin = home.placement?.crewOrigin ?? home.point;
       children.slice(0, MAX_VISIBLE_SUBAGENTS).forEach((child, slot) => {
         const key = `${seat.seatId}/${child.childId}`;
+        const existedMini = this.entities.has(key);
         const mini = this.ensureEntity(key, "subagent", seat.seatId, child.childId, family, crewSlotPoint(crewOrigin, slot));
         mini.slot = slot;
         mini.mood = subagentMood(child);
+        if (!existedMini && this.hasSyncedOnce) {
+          mini.transition = { phase: "entering", elapsedS: 0 };
+          this.spawnPuff(mini.pos, 0.65);
+        } else if (mini.transition?.phase === "exiting") {
+          mini.transition = { phase: "entering", elapsedS: 0 };
+          this.spawnPuff(mini.pos, 0.55);
+        }
         alive.add(key);
       });
     }
-    for (const key of [...this.entities.keys()]) {
-      if (!alive.has(key) && key !== DOCK_GHOST_KEY) this.removeEntity(key);
+    for (const [key, entity] of [...this.entities.entries()]) {
+      if (alive.has(key) || key === DOCK_GHOST_KEY) continue;
+      if (entity.kind === "subagent") {
+        if (entity.transition?.phase !== "exiting") {
+          entity.transition = { phase: "exiting", elapsedS: 0 };
+          entity.waypoints = [];
+          entity.pendingSubagentTarget = null;
+          this.spawnPuff(entity.pos, 0.65);
+        }
+        continue;
+      }
+      this.removeEntity(key);
     }
     for (const seatId of [...this.pending.keys()]) {
       if (!index.seatsById.has(seatId)) this.pending.delete(seatId);
     }
+    this.hasSyncedOnce = true;
   }
 
   /** Update contact shadow color/opacity/visibility when hot-swapping themes or moods. */
@@ -685,11 +781,12 @@ export class CharacterLayer {
     return arrived;
   }
 
-  /** True while any character has active waypoints or a queued/active errand trip. */
+  /** True while any character has active waypoints, a queued/active errand trip, or spawn/despawn transitions. */
   hasActiveMotion(): boolean {
-    if (this.pendingMoved || this.anyMoved) return true;
+    if (this.pendingMoved || this.anyMoved || this.puffs.length > 0) return true;
     for (const entity of this.entities.values()) {
       if (entity.waypoints.length > 0 || entity.air !== null) return true;
+      if (entity.transition !== null && entity.transition.phase !== "steady") return true;
       if (
         entity.kind === "lead" &&
         (this.idlePlanner.isWalkingToErrand(entity.seatId) || this.idlePlanner.isOnErrand(entity.seatId))
@@ -823,16 +920,16 @@ export class CharacterLayer {
     return this.entities.get(seatId)?.pos ?? null;
   }
 
-  /** Per-frame lookup of one subagent's anchor (`null` when it is not on stage). */
+  /** Per-frame lookup of one subagent's anchor (`null` when it is not on stage or is fading out). */
   getSubagentAnchor(seatId: SeatId, childId: string): CharacterAnchor | null {
     const entity = this.entities.get(`${seatId}/${childId}`);
-    return entity && entity.kind === "subagent" ? this.anchorOf(entity) : null;
+    return entity && entity.kind === "subagent" && entity.transition?.phase !== "exiting" ? this.anchorOf(entity) : null;
   }
 
   subagentAnchors(): SubagentAnchor[] {
     const out: SubagentAnchor[] = [];
     for (const entity of this.entities.values()) {
-      if (entity.kind !== "subagent" || entity.childId === null) continue;
+      if (entity.kind !== "subagent" || entity.childId === null || entity.transition?.phase === "exiting") continue;
       out.push({ ...this.anchorOf(entity), parentSeatId: entity.seatId, childId: entity.childId });
     }
     return out;
@@ -854,7 +951,7 @@ export class CharacterLayer {
     const meshes: Object3D[] = [];
     const owners = new Map<Object3D, { entity: CharacterEntity; file: string }>();
     for (const entity of this.entities.values()) {
-      if (entity.dragging || entity.kind === "dock_ghost" || entity.key === excludeKey || !entity.rig.root.visible) continue;
+      if (entity.dragging || entity.kind === "dock_ghost" || entity.transition?.phase === "exiting" || entity.key === excludeKey || !entity.rig.root.visible) continue;
       for (const part of entity.rig.pickableParts()) {
         meshes.push(part.mesh);
         owners.set(part.mesh, { entity, file: part.file });
@@ -905,9 +1002,27 @@ export class CharacterLayer {
       }
     }
     this.tickIdleLife(dt, ctx.reduceMotion, ctx.idleWanderingEnabled ?? true);
+    const finishedExits: string[] = [];
     for (const entity of this.entities.values()) {
-      if (entity.kind === "subagent") this.updateMiniTarget(entity, dt, ctx.reduceMotion);
-      this.updateEntity(entity, ctx);
+      const exiting = entity.transition?.phase === "exiting";
+      if (entity.kind === "subagent" && !exiting) this.updateMiniTarget(entity, dt, ctx.reduceMotion);
+      let transitionPose = STEADY_TRANSITION_POSE;
+      if (entity.transition !== null) {
+        entity.transition.elapsedS += dt;
+        transitionPose = evaluateSubagentTransition(entity.transition, ctx.reduceMotion);
+        if (transitionPose.done) {
+          if (entity.transition.phase === "exiting") {
+            finishedExits.push(entity.key);
+            continue;
+          }
+          entity.transition = null;
+          transitionPose = STEADY_TRANSITION_POSE;
+        }
+      }
+      this.updateEntity(entity, ctx, transitionPose);
+    }
+    for (const key of finishedExits) {
+      this.removeEntity(key);
     }
     this.matricesDirty = true;
     this.drawFloorFx(ctx);
@@ -989,6 +1104,7 @@ export class CharacterLayer {
       waypoints: [],
       subagentDelayS: 0,
       pendingSubagentTarget: null,
+      transition: null,
       lightSample: createNeutralLightSample(),
     };
     this.entities.set(key, entity);
@@ -1275,7 +1391,11 @@ export class CharacterLayer {
     if (Math.abs(toward) > threshold.z) rig.setView(toward < 0);
   }
 
-  private updateEntity(entity: CharacterEntity, ctx: CharacterFrameContext): void {
+  private updateEntity(
+    entity: CharacterEntity,
+    ctx: CharacterFrameContext,
+    transitionPose: SubagentTransitionPose = STEADY_TRANSITION_POSE,
+  ): void {
     const { dt } = ctx;
     const rig = entity.rig;
 
@@ -1419,10 +1539,11 @@ export class CharacterLayer {
     const fz = groundZ - Math.sin(CAMERA_YAW) * sitSide;
     const tie = viewRayShift(deterministicTieOffset(entity.key), this.deps.proj);
     const rx = fx + tie.x;
-    const ry = height + sitLift + tie.y;
+    const ry = height + sitLift + transitionPose.liftUnits + tie.y;
     const rz = fz + tie.z;
     entity.feet = { x: rx, y: ry, z: rz };
     rig.root.position.set(rx, ry, rz);
+    rig.root.scale.setScalar(transitionPose.scale);
     rig.floorFx.position.set(groundX, ROOM_HEIGHTS.decal * 2, groundZ);
 
     const headWorldY = entity.feet.y + (rig.headTopPx + rig.lift) / this.elevPpu;
@@ -1474,20 +1595,21 @@ export class CharacterLayer {
         reduceMotion: ctx.reduceMotion,
         freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: rigMood }),
         visit,
+        visibilityAlpha: transitionPose.alpha,
       });
       rig.setDepthOrder(rx + rz);
-      this.placeShadow(entity, groundX, groundZ, height + rig.lift / this.elevPpu);
+      this.placeShadow(entity, groundX, groundZ, height + transitionPose.liftUnits + rig.lift / this.elevPpu, transitionPose.alpha);
     }
   }
 
   /** Contact shadow on the floor under `(x, z)`, shrinking and fading with height above it. */
-  private placeShadow(entity: CharacterEntity, x: number, z: number, height: number): void {
+  private placeShadow(entity: CharacterEntity, x: number, z: number, height: number, alpha = 1): void {
     const k = entity.rig.rigScale / 0.49;
     const shrink = 1 - 0.55 * Math.min(1, height / 1.4);
-    const size = 0.78 * k * shrink;
+    const size = 0.78 * k * shrink * Math.max(0.35, alpha);
     entity.shadow.position.set(x, ROOM_HEIGHTS.decal * 1.4, z);
     entity.shadow.scale.set(size, size * 0.8, 1);
-    entity.shadow.material.opacity = this.deps.shadow.alpha * 1.6 * (1 - 0.45 * Math.min(1, height / 1.4));
+    entity.shadow.material.opacity = this.deps.shadow.alpha * 1.6 * (1 - 0.45 * Math.min(1, height / 1.4)) * clamp(alpha, 0, 1);
   }
 
   private spawnPuff(point: GridPoint, scale: number): void {
@@ -1509,7 +1631,7 @@ export class CharacterLayer {
     let ringIndex = 0;
     let dotIndex = 0;
     for (const entity of this.entities.values()) {
-      if (entity.dragging) continue;
+      if (entity.dragging || entity.transition?.phase === "exiting") continue;
       const selected = (entity.kind === "lead" && entity.seatId === this.selectedSeatId) || entity.key === this.selectedChildKey;
       const slot = selected ? this.selectionRings[ringIndex] : undefined;
       if (slot) {
@@ -1527,6 +1649,7 @@ export class CharacterLayer {
       if (entity.kind !== "subagent") continue;
       const parent = this.entities.get(entity.seatId);
       if (!parent || parent.dragging) continue;
+      const tetherAlpha = entity.mood === "idle_sleeping" ? 0.32 : 0.6;
       for (let i = 1; i <= 3; i += 1) {
         const t = i / 4;
         let dot = this.tetherDots[dotIndex];
@@ -1536,7 +1659,7 @@ export class CharacterLayer {
         }
         dotIndex += 1;
         dot.visible = true;
-        dot.material.opacity = 0.6;
+        dot.material.opacity = tetherAlpha;
         dot.position.set(parent.pos.gx + (entity.pos.gx - parent.pos.gx) * t, y, parent.pos.gz + (entity.pos.gz - parent.pos.gz) * t);
       }
     }

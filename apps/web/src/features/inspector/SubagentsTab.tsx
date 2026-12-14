@@ -3,6 +3,7 @@ import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { MessagesSquare, Wrench } from "lucide-react";
 import type { ReactElement } from "react";
 
+import { isSubagentIdle } from "../../campus/CharacterLayer";
 import { useI18n } from "../../i18n";
 import { useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
@@ -27,11 +28,18 @@ export function SubagentsTab({ seat, runtime, selectedChildId }: SubagentsTabPro
     <ul aria-label={t("subagents.title")} className="flex flex-col gap-2">
       {children.map((child) => {
         const selected = child.childId === selectedChildId;
+        const idle = isSubagentIdle(child);
+        const childAnim =
+          child.pendingApprovalCount > 0
+            ? "awaiting_approval"
+            : idle
+              ? "idle_sleeping"
+              : "running_turn";
         return (
           <li
             key={child.childId}
             className={cx(
-              "flex items-start gap-3 rounded-2xl border-2 bg-parchment-elevated p-3 shadow-xs",
+              "pcr-subagent-enter flex items-start gap-3 rounded-2xl border-2 bg-parchment-elevated p-3 shadow-xs",
               selected ? "border-sky" : "border-gold/60",
             )}
           >
@@ -40,12 +48,15 @@ export function SubagentsTab({ seat, runtime, selectedChildId }: SubagentsTabPro
               name={child.nickname}
               seatRole="worker"
               size={44}
-              animationState={child.pendingApprovalCount > 0 ? "awaiting_approval" : "running_turn"}
+              animationState={childAnim}
             />
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="pcr-display text-[14px] text-ink">{child.nickname}</span>
                 <GuildBadge size="sm" tone="neutral" variant="outline">{child.roleLabel}</GuildBadge>
+                <GuildBadge size="sm" tone={idle ? "lavender" : "sky"} variant="soft">
+                  {t(idle ? "subagents.state.idle" : "subagents.state.running")}
+                </GuildBadge>
                 {child.pendingApprovalCount > 0 ? (
                   <GuildBadge size="sm" tone="rose" variant="solid">{t("subagents.pending", { count: child.pendingApprovalCount })}</GuildBadge>
                 ) : null}

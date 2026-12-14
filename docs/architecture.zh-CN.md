@@ -146,7 +146,8 @@
 
 - **启动与传输**：通过标准 JSON-RPC 2.0 NDJSON（stdio）接入 **Antigravity（`agy acp --stdio`）** 与通用 ACP 运行框架（`gemini --acp`、`opencode acp`）。
 - **能力协商与安全声明**：在 `initialize` 阶段同时兼容 camelCase 与 snake_case 字段，优先使用 `session/resume`（回退至 `session/load` 时隔离重放事件），并声明 `fs: { readTextFile: false, writeTextFile: false }` 与 `terminal: false` 以保留 `agy` 原生差异编辑。
-- **权限、实时引导与后台续传**：在 `session/request_permission` 中执行四种审批模式；在 `agy >= 1.5.0` 上通过后续 `session/prompt` 实现轮次中引导而不中断子代理（配会话级派发许可防 `session/cancel` 抢跑）；支持在 `session/prompt` 结束后以 `usage_update` 收尾的脱离式后台唤醒。
+- **权限、实时引导、子代理生命周期与后台续传**：在 `session/request_permission` 中执行四种审批模式；在 `agy >= 1.5.0` 上通过后续 `session/prompt` 实现轮次中引导而不中断子代理（配会话级派发许可防 `session/cancel` 抢跑）；可复用异步子代理在父轮次结束时转为 `Idle` 睡觉待命而非立即退场，并在父会话驻留 `pinned_sessions` 期间继续追踪转录并实时落库子代理进度；支持以 `usage_update` 收尾的脱离式后台唤醒。
+- **语义化工具命令解析层（`crates/acr-drivers/src/tool_parser.rs`）**：定义统一的 `ParsedToolCommand` / `ParsedToolOutput` 语义模型与 `trait ToolCommandParser`，由各 CLI / 厂商分别实现（`claude`、`codex`、`acp/agy`、`acp/gemini`、`acp/opencode`）。解析字段与原始输入同步执行键名级敏感脱敏后写入 `chat_entries.metadata_json`，前端 `ToolCallCard.tsx` 纯渲染并保留原始 JSON 切换。
 
 ### 4.4 跨平台进程安全机制
 
@@ -190,9 +191,9 @@
 
 ### 访问级别与安全约束
 
-- **认证与 CSRF**：设备配对需要 Argon2id 哈希存储的口令（最短 6 位字符，`MIN_COMPANION_PASSPHRASE_LEN = 6`）与限时 6 位配对码。所有写操作 `POST` 路由强制校验精确 `Origin`、CSRF 校验值、实时权限范围及当前 `expectedDaemonEpoch`。`GET /api/v1/ws` 为严格只读流，收到客户端写入帧或设备撤销时立即断开。
-- **随行模式（`companion:read` / `companion:write`）**：不暴露宿主机磁盘路径、人设原文及原始工具输入输出，并禁止远程提高审批模式（`POLICY_DENIED`）。
-- **远程电脑模式（`companion:desktop`）**：需在配对时显式授权，提供与本机桌面端一致的完整功能（项目管理、本机路径补全、文件/差异审阅、Git 操作、产物、CLI 登录、设置与建造模式）。仅远程设备管理、口令修改、远程审批策略与监听配置严格限定在本机执行。
+- **认证、口令直连与 CSRF**：设备登录校验 Argon2id 哈希存储的口令（至少 8 位且包含数字与字母，`MIN_COMPANION_PASSPHRASE_LEN = 8`，已移除 6 位动态密码）。口令直连（`challenge_id: None`）会对旧库弱口令二次拦截，并支持 `?mode=pocket` 缩窄权限范围与「保持登录状态」开关（未勾选时仅在内存存续，刷新页面后拒绝 `/api/v1/auth/session` 续期）。所有写操作 `POST` 路由强制校验精确 `Origin`、CSRF 校验值、实时权限范围及当前 `expectedDaemonEpoch`。`GET /api/v1/ws` 为严格只读流，收到客户端写入帧或设备撤销时立即断开。
+- **随行模式（`companion:read` / `companion:write`）**：不暴露宿主机磁盘路径、人设原文及原始/解析后的工具输入输出，并禁止远程提高审批模式（`POLICY_DENIED`）。
+- **远程电脑模式（`companion:desktop`）**：提供与本机桌面端一致的完整功能（项目管理、本机路径补全、文件/差异审阅、Git 操作、产物、CLI 登录、设置与建造模式）。只读查看工作区外宿主机文件会经过规范路径敏感目录黑名单校验（`check_remote_host_file_allowed_with_data_dirs`，拦截 ACR 自身数据/产物目录、系统与 CLI 凭据目录、`.env*` 与 Shell 历史，并在打开句柄后复核最终路径防 TOCTOU）。远程设备管理、口令修改、远程审批策略与监听配置严格限定在本机执行。
 
 ---
 

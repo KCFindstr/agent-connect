@@ -251,13 +251,21 @@ export class FurnitureLayer {
 
   /**
    * Seatable object whose seat anchor lies nearest to `point` within `radius` tiles, among `allowed`
-   * ids (drop targeting: releasing a character beside a chair or easel still seats it).
+   * ids (drop targeting: releasing a character beside a chair or easel still seats it). Pass
+   * `compatibilityFilter` to restrict matching to only compatible (`true`) or incompatible (`false`)
+   * stations.
    */
-  nearestSeatWithin(point: GridPoint, radius: number, allowed: ReadonlyMap<ObjectId, boolean>): ObjectId | null {
+  nearestSeatWithin(
+    point: GridPoint,
+    radius: number,
+    allowed: ReadonlyMap<ObjectId, boolean>,
+    compatibilityFilter?: boolean,
+  ): ObjectId | null {
     let best: ObjectId | null = null;
     let bestDist = radius;
     for (const entry of this.placed.values()) {
       if (entry.source.kind !== "object" || !entry.seat || !allowed.has(entry.source.objectId)) continue;
+      if (compatibilityFilter !== undefined && allowed.get(entry.source.objectId) !== compatibilityFilter) continue;
       const d = Math.hypot(entry.seat.point.gx - point.gx, entry.seat.point.gz - point.gz);
       if (d <= bestDist) {
         bestDist = d;

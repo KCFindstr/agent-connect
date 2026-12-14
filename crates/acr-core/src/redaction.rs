@@ -43,19 +43,26 @@ pub fn redact_sensitive_text(input: &str) -> String {
     out
 }
 
+/// Returns true when a JSON/object key name indicates secret material that must be redacted.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passphrase")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("authorization")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+        || lower.contains("nonce")
+}
+
 /// Recursively redacts sensitive keys & token-like string values in a JSON object map.
 pub fn redact_json_map(map: &Map<String, Value>) -> Map<String, Value> {
     let mut redacted = Map::with_capacity(map.len());
     for (k, v) in map {
-        let lower = k.to_ascii_lowercase();
-        if lower.contains("token")
-            || lower.contains("secret")
-            || lower.contains("password")
-            || lower.contains("api_key")
-            || lower.contains("apikey")
-            || lower.contains("authorization")
-            || lower.contains("nonce")
-        {
+        if is_sensitive_key(k) {
             redacted.insert(k.clone(), Value::String("[REDACTED]".to_string()));
         } else {
             redacted.insert(k.clone(), redact_json_value(v));
@@ -64,7 +71,8 @@ pub fn redact_json_map(map: &Map<String, Value>) -> Map<String, Value> {
     redacted
 }
 
-fn redact_json_value(v: &Value) -> Value {
+/// Recursively redacts sensitive keys & token-like string values in any JSON value.
+pub fn redact_json_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact_sensitive_text(s)),
         Value::Array(arr) => Value::Array(arr.iter().map(redact_json_value).collect()),

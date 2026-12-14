@@ -8,10 +8,12 @@ use acr_core::sqlite::chat::{
     CHAT_IDENTIFIER_BYTES, CHAT_TEXT_BYTES,
 };
 use acr_core::sqlite::SqliteStore;
+use acr_core::tool_command::{sanitize_parsed_tool_command, sanitize_parsed_tool_output};
 use acr_drivers::protocol::{
     append_bounded_text, DriverEvent, EventOrigin, FencedDriverEvent, TurnActivity, TurnOutcome,
 };
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -30,6 +32,8 @@ enum EntryKey {
     /// visible entry; native-id segments (`Some(id)`) match their own segment or upgrade a
     /// compatible trailing anonymous segment.
     Assistant(Option<String>),
+    /// Task prompt or follow-up message sent from a lead agent into a subagent child thread.
+    ChildPrompt(Option<String>),
     Tool(String),
     Diff,
     Plan,
@@ -401,6 +405,7 @@ impl ChatCapture {
             | DriverEvent::Thinking { turn_id, .. }
             | DriverEvent::TurnActivity { turn_id, .. }
             | DriverEvent::TaskSummary { turn_id, .. }
+            | DriverEvent::ChildPrompt { turn_id, .. }
             | DriverEvent::ToolStarted { turn_id, .. }
             | DriverEvent::ToolCompleted { turn_id, .. }
             | DriverEvent::DiffUpdated { turn_id, .. }
@@ -476,6 +481,9 @@ impl ChatCapture {
             } => EntryKey::Retry,
             DriverEvent::TurnActivity { .. } => EntryKey::Compaction,
             DriverEvent::TaskSummary { .. } => EntryKey::Status,
+            DriverEvent::ChildPrompt { item_id, .. } => {
+                EntryKey::ChildPrompt(item_id.clone().filter(|id| valid_id(id)))
+            }
             DriverEvent::AssistantDelta { item_id, .. }
             | DriverEvent::AssistantSnapshot { item_id, .. } => {
                 EntryKey::Assistant(item_id.clone().filter(|id| valid_id(id)))
@@ -542,7 +550,10 @@ impl ChatCapture {
                 snapshot_text,
             )
         };
-        let high_priority = matches!(key, EntryKey::Assistant(_) | EntryKey::Error);
+        let high_priority = matches!(
+            key,
+            EntryKey::Assistant(_) | EntryKey::ChildPrompt(_) | EntryKey::Error
+        );
         let index = match existing {
             Some(index) => {
                 if matches!(self.entries[index].key, EntryKey::Assistant(None))
@@ -566,6 +577,10 @@ impl ChatCapture {
                             author_label: name.clone(),
                         }
                     }
+                    EntryKey::ChildPrompt(_) => ChatContent::Assistant {
+                        text: String::new(),
+                        author_label: self.author_label.clone(),
+                    },
                     EntryKey::Diff => ChatContent::Diff {
                         summary: String::new(),
                     },
@@ -589,7 +604,21 @@ impl ChatCapture {
                         output: None,
                         succeeded: None,
                         category: None,
+                        parsed_command: None,
+                        parsed_output: None,
                     },
+                };
+                let entry_id = match (&key, &envelope.thread_scope) {
+                    (EntryKey::ChildPrompt(Some(item_id)), ThreadScope::Child { child_id, .. }) => {
+                        deterministic_child_prompt_id(&self.fence.seat_id, child_id, item_id)
+                    }
+                    (EntryKey::ChildPrompt(_), _) => format!("child-prompt-{}", Uuid::new_v4()),
+                    _ => Uuid::new_v4().to_string(),
+                };
+                let initial_status = if matches!(key, EntryKey::ChildPrompt(_)) {
+                    ChatTurnStatus::Completed
+                } else {
+                    ChatTurnStatus::Streaming
                 };
                 self.entries.push(CapturedEntry {
                     key,
@@ -600,7 +629,7 @@ impl ChatCapture {
                     entry: ChatEntry {
                         rewound_at: None,
                         attachments: Vec::new(),
-                        id: Uuid::new_v4().to_string(),
+                        id: entry_id,
                         seq: 0,
                         seat_id: self.fence.seat_id.clone(),
                         project_id: self.project_id.clone(),
@@ -608,7 +637,7 @@ impl ChatCapture {
                         turn_id,
                         created_at: envelope.emitted_at,
                         updated_at: envelope.emitted_at,
-                        turn_status: ChatTurnStatus::Streaming,
+                        turn_status: initial_status,
                         truncated: false,
                         content,
                     },
@@ -659,12 +688,14 @@ impl ChatCapture {
                     tool_name,
                     input,
                     category,
+                    parsed_command,
                     ..
                 },
                 ChatContent::ToolCall {
                     tool_name: name,
                     input: saved,
                     category: saved_category,
+                    parsed_command: saved_parsed_command,
                     ..
                 },
             ) => {
@@ -682,17 +713,20 @@ impl ChatCapture {
                 let (input, trimmed) =
                     bounded_chat_text(&safe["input"].to_string(), CHAT_TEXT_BYTES);
                 *saved = input;
+                *saved_parsed_command = parsed_command.map(sanitize_parsed_tool_command);
                 captured.entry.truncated |= trimmed || name_truncated;
             }
             (
                 DriverEvent::ToolCompleted {
                     succeeded,
                     output_summary,
+                    parsed_output,
                     ..
                 },
                 ChatContent::ToolCall {
                     succeeded: result,
                     output,
+                    parsed_output: saved_parsed_output,
                     ..
                 },
             ) => {
@@ -701,6 +735,9 @@ impl ChatCapture {
                     let (summary, trimmed) = bounded_chat_text(&summary, CHAT_TEXT_BYTES);
                     *output = Some(summary);
                     captured.entry.truncated |= trimmed;
+                }
+                if let Some(parsed) = parsed_output {
+                    *saved_parsed_output = Some(sanitize_parsed_tool_output(parsed));
                 }
             }
             (
@@ -744,6 +781,13 @@ impl ChatCapture {
                 let line = text.unwrap_or_default();
                 let line = line.lines().next().unwrap_or_default().trim();
                 *saved = bounded_chat_text(&redact_sensitive_text(line), 256).0;
+            }
+            (DriverEvent::ChildPrompt { text, .. }, ChatContent::Assistant { .. }) => {
+                let redacted = redact_sensitive_text(&text);
+                let (bounded, truncated) = bounded_chat_text(&redacted, CHAT_TEXT_BYTES);
+                captured.assistant.apply(None, &bounded, true, truncated);
+                captured.entry.turn_status = ChatTurnStatus::Completed;
+                captured.entry.truncated |= truncated;
             }
             (DriverEvent::PlanUpdated { text, .. }, ChatContent::Plan { text: saved }) => {
                 let (text, truncated) = bounded_chat_text(&text, 64 * 1024);
@@ -853,6 +897,7 @@ impl ChatCapture {
                                 | EntryKey::Status
                                 | EntryKey::Error
                                 | EntryKey::Assistant(_)
+                                | EntryKey::ChildPrompt(_)
                         )
                     })
                     .map(|(idx, _)| idx);
@@ -1000,6 +1045,46 @@ impl ChatCapture {
         if !batch.is_empty() {
             slot.send((batch, None));
         }
+    }
+
+    /// Marks all currently streaming entries for `child_id` as settled (`Completed` / `Failed` /
+    /// etc.) when a background subagent transitions to `Idle` or `Completed` while pinned.
+    pub(crate) fn settle_child(&mut self, child_id: &str, status: ChatTurnStatus) {
+        let thread_key = format!("child:{}:{child_id}", self.fence.seat_id);
+        for entry in &mut self.evicted_backlog {
+            if entry.thread_key == thread_key && entry.turn_status == ChatTurnStatus::Streaming {
+                entry.turn_status = status;
+                entry.updated_at = Utc::now().max(entry.updated_at);
+                self.settled_turns
+                    .insert((entry.thread_key.clone(), entry.turn_id.clone()), status);
+            }
+        }
+        for captured in &mut self.entries {
+            if captured.entry.thread_key == thread_key
+                && captured.entry.turn_status == ChatTurnStatus::Streaming
+            {
+                self.settled_turns.insert(
+                    (
+                        captured.entry.thread_key.clone(),
+                        captured.entry.turn_id.clone(),
+                    ),
+                    status,
+                );
+                settle(captured, status);
+            }
+        }
+    }
+
+    /// Flushes all pending dirty/evicted entries and shuts down the background writer without
+    /// altering `Streaming` status on still-active background child threads (used when handing a
+    /// pinned session back to a new lead turn).
+    pub(crate) async fn finish_preserving_streaming(mut self) {
+        let batch = self.drain_flush_batch(false);
+        if !batch.is_empty() {
+            let _ = self.writer.send((batch, None)).await;
+        }
+        drop(self.writer);
+        let _ = self.write_task.await;
     }
 
     /// Flushes all pre-steer captured entries to SQLite (waiting for the writer commit barrier so
@@ -1236,6 +1321,13 @@ fn find_entry(
             }
             return None;
         }
+        EntryKey::ChildPrompt(Some(_)) => {
+            return entries
+                .iter()
+                .rposition(|captured| {
+                    captured.key == *key && captured.entry.thread_key == thread_key
+                });
+        }
         _ => {}
     }
     let index = entries
@@ -1257,6 +1349,22 @@ fn same_thread(a: &ThreadScope, b: &ThreadScope) -> bool {
         (ThreadScope::Child { child_id: a, .. }, ThreadScope::Child { child_id: b, .. }) => a == b,
         _ => false,
     }
+}
+
+fn deterministic_child_prompt_id(seat_id: &str, child_id: &str, item_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(seat_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(child_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(item_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for byte in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("child-prompt-{hex}")
 }
 
 fn valid_id(id: &str) -> bool {
@@ -1344,6 +1452,8 @@ mod tests {
                 output: None,
                 succeeded: None,
                 category: None,
+                parsed_command: None,
+                parsed_output: None,
             },
         ));
         assert_eq!(find(&entries, EntryKey::Thinking(None), false), None);
@@ -1483,6 +1593,7 @@ mod tests {
                     tool_name: "run_command".into(),
                     input: serde_json::json!({ "cmd": "ls" }),
                     category: Some("command".into()),
+                    parsed_command: None,
                 },
             ),
             Some("t1"),
@@ -1556,6 +1667,7 @@ mod tests {
                     tool_name: "run_command".into(),
                     input: serde_json::json!({ "cmd": "cargo test" }),
                     category: Some("command".into()),
+                    parsed_command: None,
                 },
             ),
             Some("t2"),
@@ -1713,6 +1825,7 @@ mod tests {
                     tool_name: "run_command".into(),
                     input: serde_json::json!({}),
                     category: None,
+                    parsed_command: None,
                 },
             ),
             Some("t1"),
@@ -1768,6 +1881,7 @@ mod tests {
                     tool_name: "run_command".into(),
                     input: serde_json::json!({}),
                     category: None,
+                    parsed_command: None,
                 },
             ),
             Some("t2"),
@@ -2028,6 +2142,7 @@ mod tests {
                         tool_name: "read_file".into(),
                         input: serde_json::json!({ "idx": i }),
                         category: Some("read".into()),
+                        parsed_command: None,
                     },
                 ),
                 Some(turn_id),
@@ -2041,6 +2156,7 @@ mod tests {
                         tool_call_id: call_id,
                         succeeded: true,
                         output_summary: Some(format!("ok-{i}")),
+                        parsed_output: None,
                     },
                 ),
                 Some(turn_id),
@@ -2137,6 +2253,7 @@ mod tests {
                         tool_name: "run_command".into(),
                         input: serde_json::json!({}),
                         category: Some("execute".into()),
+                        parsed_command: None,
                     },
                 ),
                 Some(turn_id),
@@ -2178,6 +2295,7 @@ mod tests {
                     tool_name: "read_file".into(),
                     input: serde_json::json!({}),
                     category: Some("read".into()),
+                    parsed_command: None,
                 },
             },
             Some(lead_turn),
@@ -2194,6 +2312,7 @@ mod tests {
                     tool_call_id: "child-call-0".into(),
                     succeeded: true,
                     output_summary: Some("ok".into()),
+                    parsed_output: None,
                 },
             },
             Some(lead_turn),
@@ -2213,6 +2332,7 @@ mod tests {
                         tool_name: "read_file".into(),
                         input: serde_json::json!({ "idx": i }),
                         category: Some("read".into()),
+                        parsed_command: None,
                     },
                 ),
                 Some(lead_turn),
@@ -2226,6 +2346,7 @@ mod tests {
                         tool_call_id: call_id,
                         succeeded: true,
                         output_summary: Some("ok".into()),
+                        parsed_output: None,
                     },
                 ),
                 Some(lead_turn),
@@ -2277,6 +2398,148 @@ mod tests {
                 .iter()
                 .map(|e| (&e.id, e.turn_status))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn child_prompt_deduplicates_across_captures_and_pinned_child_settles_cleanly() {
+        let (mut lead_capture, fence, store) = make_capture().await;
+        let seat = store.get_seat(&fence.seat_id).await.unwrap();
+        let (events, _) = broadcast::channel(32);
+
+        let child_id = "sub-audit-1";
+        let child_scope = ThreadScope::Child {
+            child_id: child_id.into(),
+            native_thread_id: Some("conv-uuid-1".into()),
+        };
+        let child_thread = format!("child:{}:{child_id}", seat.seat_id);
+
+        // 1. Lead turn spawns subagent and emits initial ChildPrompt (`step-0`), then lead turn ends.
+        lead_capture.name_child(child_id, "Pill Width Auditor");
+        lead_capture.ingest(
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: child_scope.clone(),
+                origin: EventOrigin::LiveTurn,
+                emitted_at: Utc::now(),
+                event: DriverEvent::ChildPrompt {
+                    turn_id: "turn-lead-1".into(),
+                    child_id: child_id.into(),
+                    item_id: Some("step-0".into()),
+                    text: "Audit full-width pills.".into(),
+                },
+            },
+            Some("turn-lead-1"),
+        );
+        lead_capture
+            .finish(ChatTurnStatus::Completed, Some("turn-lead-1"))
+            .await;
+
+        // 2. While pinned (`active_turn = None`), transcript tailer re-emits `step-0` ChildPrompt
+        //    plus live Thinking, ToolStarted, ToolCompleted, AssistantSnapshot, and settles to Idle.
+        let mut pinned_capture = ChatCapture::new_wake(
+            store.clone(),
+            events,
+            fence.clone(),
+            &seat,
+            "pinned-child-test".into(),
+            ".",
+        );
+        pinned_capture.name_child(child_id, "Pill Width Auditor");
+        for ev in [
+            DriverEvent::ChildPrompt {
+                turn_id: "turn-lead-1".into(),
+                child_id: child_id.into(),
+                item_id: Some("step-0".into()),
+                text: "Audit full-width pills.".into(),
+            },
+            DriverEvent::Thinking {
+                turn_id: "turn-lead-1".into(),
+                child_id: Some(child_id.into()),
+                item_id: Some("agy-think-1".into()),
+                text: "Inspecting Collapsible.tsx".into(),
+                snapshot: true,
+            },
+            DriverEvent::ToolStarted {
+                turn_id: "turn-lead-1".into(),
+                child_id: Some(child_id.into()),
+                tool_call_id: "agy-step-1-tool-0".into(),
+                tool_name: "read_file".into(),
+                input: serde_json::json!({ "Path": "Collapsible.tsx" }),
+                category: Some("read".into()),
+                parsed_command: None,
+            },
+            DriverEvent::ToolCompleted {
+                turn_id: "turn-lead-1".into(),
+                child_id: Some(child_id.into()),
+                tool_call_id: "agy-step-1-tool-0".into(),
+                succeeded: true,
+                output_summary: Some("45 lines".into()),
+                parsed_output: None,
+            },
+            DriverEvent::AssistantSnapshot {
+                turn_id: "turn-lead-1".into(),
+                item_id: Some("agy-report-2".into()),
+                text: "Found 5 full-width offenders.".into(),
+                truncated: false,
+            },
+        ] {
+            pinned_capture.ingest(
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: child_scope.clone(),
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at: Utc::now(),
+                    event: ev,
+                },
+                None,
+            );
+        }
+        pinned_capture.settle_child(child_id, ChatTurnStatus::Completed);
+        pinned_capture.finish_preserving_streaming().await;
+
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(child_thread),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let entries = &page.threads[0].entries;
+        let prompts: Vec<_> = entries
+            .iter()
+            .filter(|e| e.id.starts_with("child-prompt-"))
+            .collect();
+        assert_eq!(prompts.len(), 1, "step-0 prompt must deduplicate across captures");
+        assert!(matches!(
+            &prompts[0].content,
+            ChatContent::Assistant { text, author_label }
+                if text == "Audit full-width pills." && author_label == &seat.display_name
+        ));
+        assert!(entries
+            .iter()
+            .any(|e| matches!(&e.content, ChatContent::Thinking { text } if text.contains("Collapsible.tsx"))));
+        assert!(entries.iter().any(|e| matches!(
+            &e.content,
+            ChatContent::ToolCall { tool_name, succeeded: Some(true), .. } if tool_name == "read_file"
+        )));
+        assert!(entries.iter().any(|e| matches!(
+            &e.content,
+            ChatContent::Assistant { text, author_label }
+                if !e.id.starts_with("child-prompt-")
+                && text == "Found 5 full-width offenders."
+                && author_label == "Pill Width Auditor"
+        )));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.turn_status == ChatTurnStatus::Completed),
+            "all settled child entries must be Completed"
         );
     }
 }

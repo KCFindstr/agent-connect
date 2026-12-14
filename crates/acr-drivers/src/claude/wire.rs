@@ -1774,6 +1774,36 @@ pub fn normalize_claude_frame(
                             },
                         },
                     ));
+                    if let Some(prompt_text) = prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let mut text = String::new();
+                        crate::protocol::append_bounded_text(
+                            &mut text,
+                            &redact_sensitive_text(prompt_text),
+                            crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+                        );
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: task_id.clone(),
+                                    native_thread_id: None,
+                                },
+                                origin: state.current_origin(),
+                                emitted_at: now,
+                                event: DriverEvent::ChildPrompt {
+                                    turn_id: state.current_turn_id(),
+                                    child_id: task_id.clone(),
+                                    item_id: Some("step-0".to_owned()),
+                                    text,
+                                },
+                            },
+                        ));
+                    }
 
                     if let Some(buffered) = state.orphan_child_frames.remove(&key) {
                         let removed_bytes: usize =
@@ -1828,6 +1858,9 @@ pub fn normalize_claude_frame(
                                     child_id: task_id,
                                     status_label: description.unwrap_or_else(|| "running".into()),
                                     active_tool: last_tool_name,
+                                    lifecycle_state: Some(
+                                        acr_core::domain::SubagentLifecycleState::Running,
+                                    ),
                                 },
                             },
                         },
@@ -1841,6 +1874,31 @@ pub fn normalize_claude_frame(
                 summary,
                 ..
             } => {
+                if status.eq_ignore_ascii_case("idle") {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Child {
+                                child_id: task_id.clone(),
+                                native_thread_id: None,
+                            },
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::Subagent {
+                                event: SubagentEvent::Updated {
+                                    child_id: task_id,
+                                    status_label: "Idle".to_string(),
+                                    active_tool: None,
+                                    lifecycle_state: Some(
+                                        acr_core::domain::SubagentLifecycleState::Idle,
+                                    ),
+                                },
+                            },
+                        },
+                    ));
+                    return Ok(out);
+                }
                 let was_bg = state.background_tasks.remove(&task_id);
                 if was_bg {
                     out.push((
@@ -2478,6 +2536,19 @@ pub fn normalize_claude_frame(
                                 .get("input")
                                 .map(redact_claude_value)
                                 .unwrap_or(Value::Null);
+                            let parsed_command = Some(
+                                crate::tool_parser::ToolCommandParser::parse_command(
+                                    &crate::tool_parser::CLAUDE_TOOL_PARSER,
+                                    &crate::tool_parser::ToolCommandContext {
+                                        tool_name: &tool_name,
+                                        native_name: Some(&tool_name),
+                                        title: None,
+                                        category: None,
+                                        input: &input,
+                                        locations: None,
+                                    },
+                                ),
+                            );
                             out.push((
                                 false,
                                 FencedDriverEvent {
@@ -2492,6 +2563,7 @@ pub fn normalize_claude_frame(
                                         tool_name,
                                         input,
                                         category: None,
+                                        parsed_command,
                                     },
                                 },
                             ));
@@ -2972,6 +3044,13 @@ pub fn normalize_claude_frame(
                     }
                     let output_summary =
                         extract_claude_tool_output_summary(block, tool_use_result.as_ref());
+                    let redacted_content = block.get("content").map(redact_claude_value);
+                    let parsed_output = crate::tool_parser::ToolCommandParser::parse_output(
+                        &crate::tool_parser::CLAUDE_TOOL_PARSER,
+                        "",
+                        redacted_content.as_ref(),
+                        output_summary.as_deref(),
+                    );
                     out.push((
                         false,
                         FencedDriverEvent {
@@ -2985,6 +3064,7 @@ pub fn normalize_claude_frame(
                                 tool_call_id: id.to_owned(),
                                 succeeded,
                                 output_summary,
+                                parsed_output,
                             },
                         },
                     ));

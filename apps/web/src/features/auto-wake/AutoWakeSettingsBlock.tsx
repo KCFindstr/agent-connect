@@ -12,7 +12,7 @@ import {
   type SeatInstance,
 } from "@acr/shared-types";
 import type { ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -71,8 +71,12 @@ export function GuildAutoWakeFields({ value, disabled = false, onChange }: Guild
       !(AUTO_WAKE_PRESET_MINUTES as readonly number[]).includes(value.intervalMinutes),
   );
   const [customMinutes, setCustomMinutes] = useState(String(value.intervalMinutes ?? 45));
+  const customInputRef = useRef<HTMLInputElement>(null);
+  const prevIntervalRef = useRef<number | null>(value.intervalMinutes);
 
   useEffect(() => {
+    if (prevIntervalRef.current === value.intervalMinutes) return;
+    prevIntervalRef.current = value.intervalMinutes;
     const isCustom =
       typeof value.intervalMinutes === "number" &&
       !(AUTO_WAKE_PRESET_MINUTES as readonly number[]).includes(value.intervalMinutes);
@@ -111,9 +115,14 @@ export function GuildAutoWakeFields({ value, disabled = false, onChange }: Guild
                 onChange({ ...value, intervalMinutes: null });
               } else if (next === CUSTOM) {
                 setCustomMode(true);
-                const parsed = clampIntervalMinutes(Number(customMinutes) || 45);
-                setCustomMinutes(String(parsed));
-                onChange({ ...value, intervalMinutes: parsed });
+                const seed = clampIntervalMinutes(Number(customMinutes) || value.intervalMinutes || 45);
+                setCustomMinutes(String(seed));
+                if (typeof requestAnimationFrame === "function") {
+                  requestAnimationFrame(() => {
+                    customInputRef.current?.focus();
+                    customInputRef.current?.select();
+                  });
+                }
               } else {
                 setCustomMode(false);
                 onChange({ ...value, intervalMinutes: Number(next) });
@@ -123,6 +132,7 @@ export function GuildAutoWakeFields({ value, disabled = false, onChange }: Guild
           {customMode ? (
             <div className="flex items-center gap-1.5">
               <input
+                ref={customInputRef}
                 type="number"
                 min={AUTO_WAKE_MIN_INTERVAL_MINUTES}
                 max={AUTO_WAKE_MAX_INTERVAL_MINUTES}
@@ -257,8 +267,16 @@ export function ProjectAutoWakeFields({
       !(AUTO_WAKE_PRESET_MINUTES as readonly number[]).includes(override.intervalMinutes),
   );
   const [customMinutes, setCustomMinutes] = useState(String(resolved.intervalMinutes ?? 45));
+  const customInputRef = useRef<HTMLInputElement>(null);
+  const prevPodIdRef = useRef(pod.id);
+  const prevIntervalRef = useRef<number | null | undefined>(override.intervalMinutes);
 
   useEffect(() => {
+    const podChanged = prevPodIdRef.current !== pod.id;
+    const intervalChanged = prevIntervalRef.current !== override.intervalMinutes;
+    if (!podChanged && !intervalChanged) return;
+    prevPodIdRef.current = pod.id;
+    prevIntervalRef.current = override.intervalMinutes;
     const isCustom =
       override.intervalMinutes !== undefined &&
       override.intervalMinutes !== null &&
@@ -266,8 +284,10 @@ export function ProjectAutoWakeFields({
     setCustomMode(isCustom);
     if (override.intervalMinutes !== undefined && override.intervalMinutes !== null) {
       setCustomMinutes(String(override.intervalMinutes));
+    } else if (podChanged) {
+      setCustomMinutes(String(resolved.intervalMinutes ?? 45));
     }
-  }, [override.intervalMinutes]);
+  }, [pod.id, override.intervalMinutes, resolved.intervalMinutes]);
 
   const patch = (next: Partial<AutoWakeOverride>): void => {
     onChange(cleanAutoWakeOverride({ ...override, ...next }));
@@ -329,9 +349,14 @@ export function ProjectAutoWakeFields({
               patch({ intervalMinutes: null });
             } else if (next === CUSTOM) {
               setCustomMode(true);
-              const parsed = clampIntervalMinutes(Number(customMinutes) || 45);
-              setCustomMinutes(String(parsed));
-              patch({ intervalMinutes: parsed });
+              const seed = clampIntervalMinutes(Number(customMinutes) || resolved.intervalMinutes || 45);
+              setCustomMinutes(String(seed));
+              if (typeof requestAnimationFrame === "function") {
+                requestAnimationFrame(() => {
+                  customInputRef.current?.focus();
+                  customInputRef.current?.select();
+                });
+              }
             } else {
               setCustomMode(false);
               patch({ intervalMinutes: Number(next) });
@@ -341,6 +366,7 @@ export function ProjectAutoWakeFields({
         {customMode ? (
           <div className="flex items-center gap-1.5">
             <input
+              ref={customInputRef}
               type="number"
               min={AUTO_WAKE_MIN_INTERVAL_MINUTES}
               max={AUTO_WAKE_MAX_INTERVAL_MINUTES}

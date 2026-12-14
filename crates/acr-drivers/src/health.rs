@@ -611,11 +611,11 @@ mod tests {
             VersionRelation::Pinned
         );
         assert_eq!(
-            classify_version(&policy, driver.manifest(), Some("2.1.341 (Claude Code)")),
+            classify_version(&policy, driver.manifest(), Some("2.1.346 (Claude Code)")),
             VersionRelation::Pinned
         );
         assert_eq!(
-            classify_version(&policy, driver.manifest(), Some("2.1.342 (Claude Code)")),
+            classify_version(&policy, driver.manifest(), Some("2.1.347 (Claude Code)")),
             VersionRelation::Newer
         );
     }
@@ -682,25 +682,25 @@ mod tests {
         };
         for (banner, reply, state, reason) in [
             (
-                "codex-cli 0.167.0-alpha.3.2",
+                "codex-cli 0.177.1",
                 r#"{"auth":"signed_in"}"#,
                 State::Ready,
                 None,
             ),
             (
-                "codex-cli 0.168.0",
+                "codex-cli 0.178.0",
                 r#"{"auth":"signed_in"}"#,
                 State::UntestedVersion,
                 None,
             ),
             (
-                "codex-cli 0.169.0",
+                "codex-cli 0.179.0",
                 r#"{"auth":"signed_out"}"#,
                 State::SignedOut,
                 Some("HARNESS_SIGNED_OUT"),
             ),
             (
-                "codex-cli 0.167.0-alpha.3.1",
+                "codex-cli 0.166.9",
                 r#"{"auth":"signed_in"}"#,
                 State::Outdated,
                 Some("BELOW_MINIMUM"),
@@ -712,13 +712,13 @@ mod tests {
                 Some("INVALID_CLI_VERSION"),
             ),
             (
-                "codex-cli 0.167.0-alpha.3.0",
+                "codex-cli 0.166.0",
                 r#"{"changed":true}"#,
                 State::HandshakeFailed,
                 Some("HANDSHAKE_FAILED"),
             ),
             (
-                "codex-cli 0.170.0",
+                "codex-cli 0.180.0",
                 r#"{"changed":true}"#,
                 State::HandshakeFailed,
                 Some("HANDSHAKE_FAILED"),

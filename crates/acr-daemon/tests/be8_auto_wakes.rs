@@ -1065,7 +1065,6 @@ async fn headless_daemon_runs_scheduled_wake_with_placeholders_inbox_system_row_
                 .body(Body::from(
                     json!({
                         "challengeId": challenge.challenge_id,
-                        "sixDigitCode": challenge.six_digit_code,
                         "passphrase": "remote-secret-99",
                         "deviceLabel": "Headless Client",
                         "scopes": []

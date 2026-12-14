@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use acr_core::commands::CommandEntry;
 use acr_core::domain::{
     ApprovalMode, AutonomyMode, ChildAddressHandle, CollaborationMode, HarnessKind, SubagentAction,
-    SubagentInteractionTier, TrustProfile,
+    SubagentInteractionTier, SubagentLifecycleState, TrustProfile,
 };
 use acr_core::ids::{
     ConnGen, ConnectionId, DaemonEpoch, NativeRequestId, PolicyRevision, RedactedSecret, SeatId,
@@ -16,6 +16,7 @@ use acr_core::runtime::{
     ApprovalChoice, ApprovalRiskClass, AuthState, InteractiveQuestion, OfferedApprovalChoice,
     SessionFence, ThreadScope,
 };
+use acr_core::tool_command::{ParsedToolCommand, ParsedToolOutput};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -708,6 +709,9 @@ pub enum SubagentEvent {
         child_id: String,
         status_label: String,
         active_tool: Option<String>,
+        /// Optional lifecycle transition (`Running` when active/woken, `Idle` when sleeping/standby).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lifecycle_state: Option<SubagentLifecycleState>,
     },
     Completed {
         child_id: String,
@@ -785,6 +789,14 @@ pub enum DriverEvent {
         turn_id: String,
         text: Option<String>,
     },
+    /// Task prompt or follow-up message sent from a lead agent to a subagent child thread.
+    ChildPrompt {
+        turn_id: String,
+        child_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        text: String,
+    },
     ToolStarted {
         turn_id: String,
         child_id: Option<String>,
@@ -795,6 +807,9 @@ pub enum DriverEvent {
         /// The harness's own tool category when it reports one (ACP `kind`: read, edit, execute...).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
+        /// Semantic command representation parsed by the originating CLI/vendor driver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parsed_command: Option<ParsedToolCommand>,
     },
     ToolCompleted {
         turn_id: String,
@@ -802,6 +817,9 @@ pub enum DriverEvent {
         tool_call_id: String,
         succeeded: bool,
         output_summary: Option<String>,
+        /// Decoded human-readable output parsed by the originating CLI/vendor driver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parsed_output: Option<ParsedToolOutput>,
     },
     DiffUpdated {
         turn_id: String,

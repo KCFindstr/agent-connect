@@ -50,6 +50,14 @@
     color: var(--color-ink-muted);
     opacity: 1;
   }
+
+  /* Suppress Edge / WebView2 built-in password icons so custom reveal toggles don't double up. */
+  input[type="password"]::-ms-reveal {
+    display: none;
+  }
+  input[type="password"]::-ms-clear {
+    display: none;
+  }
 }
 
 @layer components {

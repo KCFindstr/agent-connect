@@ -69,7 +69,6 @@ async fn enroll_device(
         .body(Body::from(
             json!({
                 "challengeId": challenge.challenge_id,
-                "sixDigitCode": challenge.six_digit_code,
                 "passphrase": passphrase,
                 "deviceLabel": label,
                 "scopes": []
@@ -116,7 +115,7 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
     cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
 
     let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
-    let passphrase = "remote-pc-test-passphrase";
+    let passphrase = "remote-pc-test-passphrase-1";
     daemon.set_companion_passphrase(passphrase).unwrap();
 
     // Create a project bound to `project_dir`.
@@ -257,7 +256,8 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         .iter()
         .any(|e| e["path"].as_str().unwrap_or("").ends_with("README.md")));
 
-    // 4. Workspace file read succeeds inside project AND rejects arbitrary host paths outside project.
+    // 4. Workspace file read succeeds inside project AND normal outside host files succeed under
+    //    the sensitive-path blocklist while sensitive credential/key files are strictly rejected.
     let read_ok_uri = format!(
         "/api/v1/projects/{}/files/read?relPath=README.md",
         created.id
@@ -279,28 +279,97 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         .unwrap_or("")
         .contains("Hello Remote PC"));
 
-    let escape_uri = format!(
+    let outside_uri = format!(
         "/api/v1/projects/{}/files/read?relPath={}",
         created.id,
         percent_encode(&outside_file.display().to_string())
     );
-    let read_escape = router
+    let read_outside = router
         .clone()
         .oneshot(
-            req_for(Method::GET, &escape_uri)
+            req_for(Method::GET, &outside_uri)
                 .header(header::COOKIE, &desktop_cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert!(
-        matches!(
-            read_escape.status(),
-            StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
-        ),
-        "outside host path must be refused, got {}",
-        read_escape.status()
+    assert_eq!(
+        read_outside.status(),
+        StatusCode::OK,
+        "regular non-sensitive host file should be readable on Remote PC"
+    );
+
+    let sensitive_file = outside_file.parent().unwrap().join("id_ed25519");
+    std::fs::write(&sensitive_file, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    let sensitive_uri = format!(
+        "/api/v1/projects/{}/files/read?relPath={}",
+        created.id,
+        percent_encode(&sensitive_file.display().to_string())
+    );
+    let read_sensitive = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &sensitive_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_sensitive.status(),
+        StatusCode::FORBIDDEN,
+        "sensitive credential/key file outside workspace must be blocked"
+    );
+
+    // ACR's own data_dir (`run/local-user.token`, `vault.json`, etc.) must be strictly blocked.
+    let run_dir = daemon.config().data_dir.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let ipc_token_file = run_dir.join("local-user.token");
+    std::fs::write(&ipc_token_file, "SECRET_IPC_TOKEN").unwrap();
+    let ipc_token_uri = format!(
+        "/api/v1/projects/{}/files/read?relPath={}",
+        created.id,
+        percent_encode(&ipc_token_file.display().to_string())
+    );
+    let read_ipc_token = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &ipc_token_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_ipc_token.status(),
+        StatusCode::FORBIDDEN,
+        "ACR data_dir/run/local-user.token must be blocked for Remote PC"
+    );
+
+    let vault_file = daemon.config().data_dir.join("vault.json");
+    std::fs::write(&vault_file, "{\"companion_argon2id_hash\":\"secret\"}").unwrap();
+    let vault_uri = format!(
+        "/api/v1/projects/{}/files/read?relPath={}",
+        created.id,
+        percent_encode(&vault_file.display().to_string())
+    );
+    let read_vault = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, &vault_uri)
+                .header(header::COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_vault.status(),
+        StatusCode::FORBIDDEN,
+        "ACR data_dir/vault.json must be blocked for Remote PC"
     );
 
     // 5. Inline HTML preview creation & confined artifact-frame serving.
@@ -482,7 +551,7 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
     assert!(saw_settings_updated, "expected SettingsUpdated event");
     assert!(saw_setup_updated, "expected SetupStateUpdated event");
 
-    // Canceling an outstanding pairing challenge invalidates its 6-digit code server-side.
+    // Canceling an outstanding pairing challenge invalidates its link server-side.
     let (canceled_ch, _) = daemon
         .create_companion_pairing_challenge(vec![COMPANION_DESKTOP_SCOPE.into()], Some(300))
         .unwrap();
@@ -498,7 +567,6 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
                 .body(Body::from(
                     json!({
                         "challengeId": canceled_ch.challenge_id,
-                        "sixDigitCode": canceled_ch.six_digit_code,
                         "passphrase": passphrase,
                         "deviceLabel": "Should Fail",
                         "scopes": []
@@ -514,6 +582,120 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         StatusCode::CONFLICT,
         "canceled pairing challenge must be rejected server-side"
     );
+
+    // Direct passphrase sign-in without a pairing challenge works and respects `rememberMe`.
+    let ephemeral_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/auth/enroll")
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "passphrase": passphrase,
+                        "deviceLabel": "Ephemeral Browser",
+                        "rememberMe": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ephemeral_resp.status(), StatusCode::CREATED);
+    let ephemeral_set_cookie = ephemeral_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !ephemeral_set_cookie.contains("Max-Age="),
+        "rememberMe=false must issue a session cookie without Max-Age"
+    );
+    let ephemeral_cookie = ephemeral_set_cookie.split(';').next().unwrap().to_string();
+    // Ephemeral session works during the live page lifecycle, then refuses resume on refresh.
+    let live_check = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/snapshot")
+                .header(header::COOKIE, &ephemeral_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_check.status(), StatusCode::OK);
+    let resume_after_refresh = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/auth/session")
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header(header::COOKIE, &ephemeral_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resume_after_refresh.status(),
+        StatusCode::UNAUTHORIZED,
+        "rememberMe=false session must not resume after page refresh"
+    );
+    assert!(
+        resume_after_refresh
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("Max-Age=0")),
+        "failed ephemeral resume must clear session cookie"
+    );
+
+    // Remembered direct passphrase sign-in resumes cleanly across refresh.
+    let remembered_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/auth/enroll")
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "passphrase": passphrase,
+                        "deviceLabel": "Remembered Browser",
+                        "rememberMe": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remembered_resp.status(), StatusCode::CREATED);
+    let remembered_set_cookie = remembered_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        remembered_set_cookie.contains("Max-Age="),
+        "rememberMe=true must include Max-Age on Set-Cookie"
+    );
+    let remembered_cookie = remembered_set_cookie.split(';').next().unwrap().to_string();
+    let resume_remembered = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/auth/session")
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header(header::COOKIE, &remembered_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resume_remembered.status(), StatusCode::OK);
 
     let remote_desktop_principal = Principal::RemoteDevice {
         device_id: desktop_id.clone(),
@@ -540,7 +722,7 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
 #[tokio::test]
 async fn persisted_session_survives_daemon_restart_and_revocation_purges_it() {
     let root = unique_temp_dir("restart-persist");
-    let passphrase = "restart-survival-passphrase";
+    let passphrase = "restart-survival-passphrase-1";
 
     let make_config = || {
         let mut cfg = DaemonConfig::for_data_dir(root.clone());
@@ -702,7 +884,7 @@ async fn local_user_ipc_companion_admin_flow_works_for_headless_cli() {
     let mut pass_args = Map::new();
     pass_args.insert(
         "passphrase".into(),
-        Value::String("headless-cli-passphrase".into()),
+        Value::String("headless-cli-passphrase-1".into()),
     );
     let set_resp = send_ipc("companion.set_passphrase", pass_args).await;
     assert_eq!(set_resp["configured"], json!(true));
@@ -711,7 +893,14 @@ async fn local_user_ipc_companion_admin_flow_works_for_headless_cli() {
     pair_args.insert("scopes".into(), json!([COMPANION_DESKTOP_SCOPE]));
     pair_args.insert("ttlSecs".into(), json!(180));
     let pair_resp = send_ipc("companion.pair", pair_args).await;
-    assert_eq!(pair_resp["code"].as_str().unwrap().len(), 6);
+    assert!(
+        !pair_resp["challengeId"].as_str().unwrap_or("").is_empty(),
+        "companion.pair must return a non-empty challengeId"
+    );
+    assert!(
+        pair_resp.get("code").is_none(),
+        "6-digit pairing code has been removed"
+    );
     assert!(pair_resp["pairingUrl"]
         .as_str()
         .unwrap()
@@ -743,7 +932,7 @@ async fn remote_pc_can_raise_seat_and_project_approval_modes_while_pocket_cannot
     cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
 
     let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
-    let passphrase = "approval-parity-passphrase";
+    let passphrase = "approval-parity-passphrase-1";
     daemon.set_companion_passphrase(passphrase).unwrap();
 
     // Create a trusted project with an active seat starting in `manual`.

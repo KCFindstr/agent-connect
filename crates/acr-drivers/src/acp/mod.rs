@@ -64,7 +64,7 @@ use self::wire::{
     AcpRequestId,
 };
 
-pub const AGY_PINNED_VERSION: &str = "1.5.27";
+pub const AGY_PINNED_VERSION: &str = "1.5.30";
 pub const AGY_SCHEMA_HASH: &str = "acp-v1-agy-1.5";
 pub const GEMINI_ACP_SCHEMA_HASH: &str = "acp-v1-gemini-0.1";
 pub const OPENCODE_ACP_SCHEMA_HASH: &str = "acp-v1-opencode-0.1";
@@ -75,8 +75,9 @@ const ACP_LEAD_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const ACP_LOAD_REPLAY_SETTLE: Duration = Duration::from_millis(120);
 
 /// Supported ACP vendor manifests qualified under `GenericAcpDriver`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AcpVendor {
+    #[default]
     Antigravity,
     GeminiCli,
     OpenCode,
@@ -492,6 +493,7 @@ impl GenericAcpDriver {
             approval_mode: request.approval_mode,
             trusted_commands: true,
             requested_model: request.model_slug.clone(),
+            vendor: self.vendor,
             vendor_uses_usage_for_wake_completion: self.vendor == AcpVendor::Antigravity,
             is_antigravity: self.vendor == AcpVendor::Antigravity,
             bound_worktree_root: Some(bound_worktree_root),
@@ -725,7 +727,7 @@ impl GenericAcpDriver {
                             )));
                         }
                     }
-                    let (norm_out, tail_requests, launch_acks, parent_sid) = {
+                    let (norm_out, tail_requests, launch_acks, wake_requests, parent_sid) = {
                         let mut norm = reader_norm.lock().await;
                         if norm.quarantining_load_replay {
                             // P1.9: Update replay activity atomically under the SAME normalizer lock!
@@ -734,8 +736,9 @@ impl GenericAcpDriver {
                         let out = normalize_acp_frame(&fence_snap, &mut norm, &frame);
                         let reqs = std::mem::take(&mut norm.subagent_transcript_requests);
                         let acks = std::mem::take(&mut norm.subagent_launch_acks);
+                        let wakes = std::mem::take(&mut norm.subagent_wake_requests);
                         let sid = norm.bound_session_id.clone();
-                        (out, reqs, acks, sid)
+                        (out, reqs, acks, wakes, sid)
                     };
                     if reader_is_antigravity {
                         for req in tail_requests {
@@ -753,6 +756,11 @@ impl GenericAcpDriver {
                         for (child_id, auth_conv_id) in launch_acks {
                             reader_subagent_tailers
                                 .notify_launch_ack(&child_id, auth_conv_id)
+                                .await;
+                        }
+                        for (child_id, wake_turn_id) in wake_requests {
+                            reader_subagent_tailers
+                                .wake_child(&child_id, &wake_turn_id)
                                 .await;
                         }
                         for (_, ev) in &norm_out.events {
@@ -2479,6 +2487,7 @@ impl AcpSession {
                             tool_call_id,
                             succeeded: true,
                             output_summary: None,
+                            parsed_output: None,
                         },
                     },
                 )

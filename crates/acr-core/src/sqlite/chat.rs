@@ -12,6 +12,7 @@ use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
 use crate::policy::Principal;
 use crate::redaction::{could_be_secret_token_prefix, redact_sensitive_text, strip_bidi_overrides};
 use crate::runtime::OperationState;
+use crate::tool_command::{ParsedToolCommand, ParsedToolOutput};
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
@@ -115,6 +116,12 @@ pub enum ChatContent {
         /// The harness's own tool category (ACP `kind`), kept in the entry's `author_label` column.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
+        /// Semantic command structure parsed by the originating CLI/vendor driver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parsed_command: Option<ParsedToolCommand>,
+        /// Decoded human-readable tool output (e.g. unwrapped MCP JSON fields).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parsed_output: Option<ParsedToolOutput>,
     },
     Diff {
         summary: String,
@@ -225,16 +232,44 @@ fn storage(error: sqlx::Error) -> CoreError {
     CoreError::Storage(error.to_string())
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCallMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parsed_command: Option<ParsedToolCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parsed_output: Option<ParsedToolOutput>,
+}
+
+fn encode_entry_metadata(content: &ChatContent) -> CoreResult<String> {
+    match content {
+        ChatContent::ToolCall {
+            parsed_command,
+            parsed_output,
+            ..
+        } if parsed_command.is_some() || parsed_output.is_some() => {
+            Ok(serde_json::to_string(&ToolCallMetadata {
+                parsed_command: parsed_command.clone(),
+                parsed_output: parsed_output.clone(),
+            })?)
+        }
+        _ => Ok("{}".to_owned()),
+    }
+}
+
 pub(super) async fn write_chat_entry(
     conn: &mut SqliteConnection,
     operation_id: &str,
     epoch: DaemonEpoch,
     entry: &ChatEntry,
 ) -> CoreResult<i64> {
+    let metadata_json = encode_entry_metadata(&entry.content)?;
     let seq = sqlx::query_scalar(
-        "INSERT INTO chat_entries (id, seat_id, project_id, thread_key, operation_id, turn_id, daemon_epoch, status, truncated, author_label, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET status = excluded.status, truncated = excluded.truncated, author_label = excluded.author_label, updated_at = excluded.updated_at
+        "INSERT INTO chat_entries (id, seat_id, project_id, thread_key, operation_id, turn_id, daemon_epoch, status, truncated, author_label, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, truncated = excluded.truncated, author_label = excluded.author_label,
+            metadata_json = CASE WHEN excluded.metadata_json <> '{}' THEN excluded.metadata_json ELSE chat_entries.metadata_json END,
+            updated_at = excluded.updated_at
          RETURNING seq",
     )
     .bind(&entry.id).bind(&entry.seat_id).bind(&entry.project_id).bind(&entry.thread_key)
@@ -243,7 +278,7 @@ pub(super) async fn write_chat_entry(
         ChatContent::Assistant { author_label, .. } => author_label.as_str(),
         ChatContent::ToolCall { category, .. } => category.as_deref().unwrap_or(""),
         _ => "",
-    }).bind(entry.created_at.to_rfc3339()).bind(entry.updated_at.to_rfc3339())
+    }).bind(&metadata_json).bind(entry.created_at.to_rfc3339()).bind(entry.updated_at.to_rfc3339())
     .fetch_one(&mut *conn).await.map_err(storage)?;
     match &entry.content {
         ChatContent::User { text, .. } => {
@@ -505,18 +540,28 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .filter(|content| matches!(content, ChatContent::ScheduledWake { .. }))
                 .ok_or_else(|| CoreError::Storage("invalid scheduled wake chat entry".into()))?
         }
-        None => ChatContent::ToolCall {
-            tool_name: row.try_get("tool_name").map_err(storage)?,
-            input: serde_json::from_str(row.try_get("input_json").map_err(storage)?)?,
-            output: row.try_get("output_summary").map_err(storage)?,
-            succeeded: match row.try_get::<&str, _>("tool_status").map_err(storage)? {
-                "succeeded" => Some(true),
-                "failed" => Some(false),
-                _ => None,
-            },
-            category: Some(row.try_get::<String, _>("author_label").map_err(storage)?)
-                .filter(|category| !category.is_empty()),
-        },
+        None => {
+            let meta: ToolCallMetadata = row
+                .try_get::<String, _>("metadata_json")
+                .ok()
+                .filter(|raw| !raw.is_empty() && raw != "{}")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            ChatContent::ToolCall {
+                tool_name: row.try_get("tool_name").map_err(storage)?,
+                input: serde_json::from_str(row.try_get("input_json").map_err(storage)?)?,
+                output: row.try_get("output_summary").map_err(storage)?,
+                succeeded: match row.try_get::<&str, _>("tool_status").map_err(storage)? {
+                    "succeeded" => Some(true),
+                    "failed" => Some(false),
+                    _ => None,
+                },
+                category: Some(row.try_get::<String, _>("author_label").map_err(storage)?)
+                    .filter(|category| !category.is_empty()),
+                parsed_command: meta.parsed_command,
+                parsed_output: meta.parsed_output,
+            }
+        }
         Some(_) => return Err(CoreError::Storage("invalid chat message role".into())),
     };
     Ok(ChatEntry {
@@ -1162,5 +1207,106 @@ mod tests {
         assert!(entries[1].id.starts_with("fork-handoff-"));
         assert!(entries[2].id.starts_with("seat-fork-"));
         assert!(!entries[3].id.starts_with("turn-error-"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_parsed_command_and_output_round_trip_through_metadata_json() {
+        use crate::tool_command::{FileReadAction, ParsedToolCommand, ParsedToolOutput, ToolField};
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let now = Utc::now();
+
+        let parsed_cmd = ParsedToolCommand::FileRead {
+            action: FileReadAction::Read,
+            path: "src/main.rs".into(),
+            start_line: Some(10),
+            end_line: Some(40),
+            offset: None,
+            limit: None,
+        };
+        let parsed_out = ParsedToolOutput::Structured {
+            summary: Some("ok".into()),
+            fields: vec![ToolField {
+                key: "lines".into(),
+                value: "31".into(),
+            }],
+            unwrapped_from_string: true,
+        };
+
+        let mut started = ChatEntry {
+            id: "tool-meta-1".into(),
+            seq: 0,
+            seat_id: "seat-claude-lead".into(),
+            project_id: "proj-starter-guild".into(),
+            thread_key: "seat-claude-lead".into(),
+            turn_id: "turn-meta-1".into(),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Streaming,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::ToolCall {
+                tool_name: "Read".into(),
+                input: "{\"file_path\":\"src/main.rs\"}".into(),
+                output: None,
+                succeeded: None,
+                category: Some("read".into()),
+                parsed_command: Some(parsed_cmd.clone()),
+                parsed_output: None,
+            },
+        };
+        store
+            .write_chat_batch("op-meta-1", std::slice::from_mut(&mut started))
+            .await
+            .unwrap();
+
+        if let ChatContent::ToolCall {
+            output,
+            succeeded,
+            parsed_output,
+            ..
+        } = &mut started.content
+        {
+            *output = Some("{\"lines\":31}".into());
+            *succeeded = Some(true);
+            *parsed_output = Some(parsed_out.clone());
+        }
+        started.turn_status = ChatTurnStatus::Completed;
+        store
+            .write_chat_batch("op-meta-1", std::slice::from_mut(&mut started))
+            .await
+            .unwrap();
+
+        let page = store
+            .chat_history(
+                &Principal::Desktop,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some("seat-claude-lead".into()),
+                    before_seq: None,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        let entry = page.threads[0]
+            .entries
+            .iter()
+            .find(|e| e.id == "tool-meta-1")
+            .expect("tool entry stored");
+        match &entry.content {
+            ChatContent::ToolCall {
+                parsed_command,
+                parsed_output,
+                ..
+            } => {
+                assert_eq!(parsed_command.as_ref(), Some(&parsed_cmd));
+                assert_eq!(parsed_output.as_ref(), Some(&parsed_out));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
     }
 }

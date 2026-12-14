@@ -8,20 +8,26 @@ import { UserPlus } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
+import { isSubagentIdle } from "../../campus/CharacterLayer";
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import {
   INSPECTOR_MAX_WIDTH_PX,
   INSPECTOR_MIN_WIDTH_PX,
   findRuntime,
-  seatQuotaWindows,
   useGuildStore,
   useLiveSeats,
   useUiStore,
 } from "../../stores";
-import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx, monogramOf } from "../../ui";
 import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
 import { AddAgentModal } from "../agents";
+import {
+  AGENT_HOVER_CARD_SHELL_CLASS,
+  AGENT_TONE_BY_ANIMATION,
+  AgentHoverCardContent,
+  buildAgentHoverStats,
+} from "../shared/AgentHoverCard";
 import { windowName } from "../stats/quotaMath";
 
 const DRAG_THRESHOLD_PX = 6;
@@ -35,33 +41,19 @@ interface PartyMemberProps {
   canvasRef: RefObject<CampusCanvasHandle | null>;
 }
 
-type QuotaTone = "cool" | "warm" | "alert" | "empty";
-
-interface QuotaMeterRow {
-  key: string;
-  label: string;
-  remaining: number | null;
-  valueText: string;
-  tone: QuotaTone;
-}
-
-function clampUnit(value: number): number {
-  return Math.max(0, Math.min(1, value));
-}
-
-function remainingTone(remaining: number | null): QuotaTone {
-  if (remaining === null) return "empty";
-  if (remaining <= 0.1) return "alert";
-  if (remaining <= 0.3) return "warm";
-  return "cool";
-}
-
 function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): ReactElement {
   const { locale, t } = useI18n();
+  const snapshot = useGuildStore((state) => state.snapshot);
   const ledgers = useGuildStore((state) => state.ledgers);
-  const quotaMatch = seatQuotaWindows(ledgers, seat, allSeats);
-  const windows = quotaMatch.kind === "matched" ? quotaMatch.windows : null;
   const percent = useMemo(() => new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }), [locale]);
+  const animation = runtime?.derivedAnimation ?? "idle_sleeping";
+  const pod = useMemo(() => snapshot?.projects.find((candidate) => candidate.id === seat.projectId) ?? null, [snapshot, seat.projectId]);
+  const liveTimestampsKnown = (snapshot?.schemaVersion ?? 0) > 0;
+  const hoverStats = useMemo(
+    () => buildAgentHoverStats(seat, allSeats, runtime ?? undefined, animation, ledgers, liveTimestampsKnown),
+    [seat, allSeats, runtime, animation, ledgers, liveTimestampsKnown],
+  );
+  const quotaRows = hoverStats.quotaRows ?? [];
 
   const localizeBucket = (bucket: string): string => {
     const parsed = windowName(bucket);
@@ -79,86 +71,45 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     return bucket;
   };
 
-  const remainingOf = (utilization: number | null | undefined): number | null =>
-    utilization != null && Number.isFinite(utilization) ? clampUnit(1 - clampUnit(utilization)) : null;
-
-  const rem5h = remainingOf(windows?.fiveHour?.utilization);
-  const rem7d = remainingOf(windows?.sevenDay?.utilization);
-  const remPrimary = remainingOf(windows?.primary?.utilization);
-
-  const meterRows: QuotaMeterRow[] = [];
-  if (rem5h !== null || rem7d !== null) {
-    meterRows.push({
-      key: "5h",
-      label: t("hud.party.usage.hours", { count: 5 }),
-      remaining: rem5h,
-      valueText: rem5h === null ? "—" : t("hud.party.usage.remaining", { percent: percent.format(rem5h) }),
-      tone: remainingTone(rem5h),
-    });
-    meterRows.push({
-      key: "7d",
-      label: t("hud.party.usage.days", { count: 7 }),
-      remaining: rem7d,
-      valueText: rem7d === null ? "—" : t("hud.party.usage.remaining", { percent: percent.format(rem7d) }),
-      tone: remainingTone(rem7d),
-    });
-  } else if (windows?.primary && remPrimary !== null) {
-    meterRows.push({
-      key: windows.primary.limitBucket,
-      label: localizeBucket(windows.primary.limitBucket),
-      remaining: remPrimary,
-      valueText: t("hud.party.usage.remaining", { percent: percent.format(remPrimary) }),
-      tone: remainingTone(remPrimary),
-    });
-  }
-
-  const reportedRemaining = meterRows.map((row) => row.remaining).filter((value): value is number => value !== null);
+  const reportedRemaining = quotaRows.map((row) => row.remaining).filter((value): value is number => value !== null);
   const ringRatio = reportedRemaining.length > 0 ? Math.min(...reportedRemaining) : null;
   const usageLabel =
-    meterRows.length > 0
-      ? meterRows
+    reportedRemaining.length > 0
+      ? quotaRows
           .filter((row) => row.remaining !== null)
-          .map((row) => t("hud.party.usage.remainingSummary", { bucket: row.label, percent: percent.format(row.remaining!) }))
+          .map((row) => t("hud.party.usage.remainingSummary", { bucket: localizeBucket(row.bucket), percent: percent.format(row.remaining!) }))
           .join(" · ")
       : t("hud.party.usage.unreported");
   const usage = { ratio: ringRatio, label: usageLabel };
+  const selectedSeatId = useUiStore((state) => state.selectedSeatId);
+  const selectedChildId = useUiStore((state) => state.selectedChildId);
+  const isSelected = selectedSeatId === seat.seatId;
   const tooltipContent = (
-    <div className="pcr-quota-tip">
-      <div className="pcr-quota-tip-head">
-        <span className="pcr-quota-tip-name">{seat.displayName}</span>
-        <span className="pcr-quota-tip-hint">{t("hud.party.drag", { name: seat.displayName })}</span>
-      </div>
-      <div className="pcr-quota-tip-rows">
-        {meterRows.length > 0 ? (
-          meterRows.map((row) => (
-            <div key={row.key} className="pcr-quota-row">
-              <div className="pcr-quota-row-meta">
-                <span className="pcr-quota-row-label">{row.label}</span>
-                <span className="pcr-quota-row-value" data-tone={row.tone}>
-                  {row.valueText}
-                </span>
-              </div>
-              <div className="pcr-quota-bar" aria-hidden="true">
-                <div
-                  className="pcr-quota-fill"
-                  data-tone={row.tone}
-                  style={{ width: row.remaining === null ? "0%" : `${row.remaining * 100}%` }}
-                />
-              </div>
-            </div>
-          ))
-        ) : (
-          <span className="pcr-quota-tip-hint">{t("hud.party.usage.unreported")}</span>
-        )}
-      </div>
+    <div
+      className={cx(
+        AGENT_HOVER_CARD_SHELL_CLASS,
+        isSelected
+          ? "border-gold-deep bg-parchment-elevated ring-2 ring-gold-hi/70"
+          : "border-gold-deep bg-parchment-elevated/96",
+      )}
+    >
+      <AgentHoverCardContent
+        displayName={seat.displayName}
+        isLead={seat.seatRole === "lead"}
+        roleMonogram={seat.roleMonogram ?? monogramOf(seat.displayName)}
+        podShapeGlyph={pod?.shapeGlyph ?? null}
+        podAccentColor={pod?.accentColor ?? null}
+        stateTone={AGENT_TONE_BY_ANIMATION[animation]}
+        stats={hoverStats}
+        showUnreportedQuota
+        footerHint={t("hud.party.drag", { name: seat.displayName })}
+      />
     </div>
   );
   const { isDesktop, width: viewportWidth } = useViewport();
   const openInspector = useUiStore((state) => state.openInspector);
   const openSeatContextMenu = useUiStore((state) => state.openSeatContextMenu);
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
-  const selectedSeatId = useUiStore((state) => state.selectedSeatId);
-  const selectedChildId = useUiStore((state) => state.selectedChildId);
   const press = useRef<{ pointerId: number; x: number; y: number; sessionId: number } | null>(null);
   const suppressClick = useRef(false);
   const suppressClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -252,11 +203,11 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     inspect(null);
   };
 
-  const animation = runtime?.derivedAnimation ?? null;
+  const portraitAnimation = runtime?.derivedAnimation ?? null;
   const children = runtime?.subagents ?? [];
   return (
     <li className="flex items-end gap-0.5">
-      <GuildTooltip content={tooltipContent} side="top">
+      <GuildTooltip content={tooltipContent} side="top" variant="card">
         <button
           type="button"
           aria-label={t("campus.overlay.inspect", { name: seat.displayName }) + " · " + usage.label}
@@ -280,32 +231,48 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
             name={seat.displayName}
             seatRole={seat.seatRole}
             roleMonogram={seat.roleMonogram}
-            animationState={animation}
+            animationState={portraitAnimation}
             size={LEAD_SIZE}
             utilization={usage}
           />
         </button>
       </GuildTooltip>
-      {children.map((child) => (
-        <GuildTooltip key={child.childId} content={t("campus.overlay.subagent", { nickname: child.nickname, role: child.roleLabel })} side="top">
-          <button
-            type="button"
-            aria-label={t("campus.overlay.inspect", { name: child.nickname })}
-            aria-pressed={selectedChildId === child.childId}
-            onClick={() => inspect(child.childId)}
-            className="rounded-full transition-transform hover:-translate-y-0.5"
-          >
-            <CharacterPortraitFrame
-              family={seat.canonicalModelFamily}
-              name={child.nickname}
-              seatRole="worker"
-              animationState={child.pendingApprovalCount > 0 ? "awaiting_approval" : null}
-              size={CHILD_SIZE}
-              showCrown={false}
-            />
-          </button>
-        </GuildTooltip>
-      ))}
+      {children.map((child) => {
+        const idle = isSubagentIdle(child);
+        const childAnim =
+          child.pendingApprovalCount > 0
+            ? "awaiting_approval"
+            : idle
+              ? "idle_sleeping"
+              : "running_turn";
+        const tip = t(idle ? "campus.overlay.subagentIdle" : "campus.overlay.subagent", {
+          nickname: child.nickname,
+          role: child.roleLabel,
+        });
+        return (
+          <GuildTooltip key={child.childId} content={tip} side="top">
+            <button
+              type="button"
+              aria-label={t("campus.overlay.inspect", { name: child.nickname })}
+              aria-pressed={selectedChildId === child.childId}
+              onClick={() => inspect(child.childId)}
+              className={cx(
+                "pcr-subagent-enter rounded-full transition-transform hover:-translate-y-0.5",
+                idle && "opacity-85",
+              )}
+            >
+              <CharacterPortraitFrame
+                family={seat.canonicalModelFamily}
+                name={child.nickname}
+                seatRole="worker"
+                animationState={childAnim}
+                size={CHILD_SIZE}
+                showCrown={false}
+              />
+            </button>
+          </GuildTooltip>
+        );
+      })}
     </li>
   );
 }

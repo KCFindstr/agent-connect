@@ -365,7 +365,6 @@ impl LocalIpcRouter {
                     .create_companion_pairing_challenge(scopes, ttl_secs)?;
                 Ok(json!({
                     "challengeId": challenge.challenge_id,
-                    "code": challenge.six_digit_code,
                     "expiresAtMs": challenge.expires_at.timestamp_millis(),
                     "pairingUrl": pairing_url,
                     "scopes": challenge.authorized_scopes,

@@ -15,7 +15,9 @@ import { GuildBadge, GuildButton, GuildTextField, pushToast } from "../../../ui"
 import { SettingsSection } from "../SettingsSection";
 import { useCompanionAdminMode } from "./adminMode";
 
-const MIN_LENGTH = 6;
+const MIN_LENGTH = 8;
+const HAS_LETTER = /[A-Za-z]/;
+const HAS_DIGIT = /[0-9]/;
 
 export function PassphraseCard(): ReactElement {
   const { t } = useI18n();
@@ -31,8 +33,15 @@ export function PassphraseCard(): ReactElement {
   const [busy, setBusy] = useState(false);
   const available = mode !== "unavailable" && !setupBusy;
   const tooShort = passphrase.length > 0 && passphrase.length < MIN_LENGTH;
+  const missingMix = passphrase.length >= MIN_LENGTH && (!HAS_LETTER.test(passphrase) || !HAS_DIGIT.test(passphrase));
   const mismatch = confirm.length > 0 && confirm !== passphrase;
-  const valid = passphrase.length >= MIN_LENGTH && confirm === passphrase;
+  const valid = passphrase.length >= MIN_LENGTH && HAS_LETTER.test(passphrase) && HAS_DIGIT.test(passphrase) && confirm === passphrase;
+  const passphraseError =
+    tooShort || (attempted && passphrase.length < MIN_LENGTH)
+      ? t("settings.companion.passphrase.tooShort", { count: MIN_LENGTH })
+      : missingMix || (attempted && !valid && passphrase.length >= MIN_LENGTH)
+        ? t("settings.companion.passphrase.needsMix", { count: MIN_LENGTH })
+        : null;
 
   const submit = async (): Promise<void> => {
     setAttempted(true);
@@ -79,7 +88,7 @@ export function PassphraseCard(): ReactElement {
           value={passphrase}
           onValueChange={setPassphrase}
           trailing={reveal}
-          error={tooShort || (attempted && passphrase.length < MIN_LENGTH) ? t("settings.companion.passphrase.tooShort", { count: MIN_LENGTH }) : null}
+          error={passphraseError}
         />
         <GuildTextField
           type={revealed ? "text" : "password"}

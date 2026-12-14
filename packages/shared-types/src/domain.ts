@@ -268,6 +268,8 @@ export interface SeatInstance {
   autoWake?: AutoWakeOverride | null;
 }
 
+export type SubagentLifecycleState = "running" | "idle";
+
 export interface SubagentSummary {
   childId: string;
   parentSeatId: SeatId;
@@ -282,4 +284,5 @@ export interface SubagentSummary {
   statusLabel: string;
   activeTool: string | null;
   pendingApprovalCount: number;
+  lifecycleState?: SubagentLifecycleState;
 }

@@ -49,16 +49,16 @@ export function ThinkingView({ entry, endedAt, live, richContext }: { entry: Cha
     </>
   );
   if (text === "") {
-    return <div className="flex min-w-0 items-center gap-1.5 px-1 text-[12px] leading-tight">{header}</div>;
+    return <div className="flex w-fit max-w-full min-w-0 items-center gap-1.5 self-start px-1 text-[12px] leading-tight">{header}</div>;
   }
   return (
-    <div className="flex min-w-0 flex-col">
+    <div className={cx("flex min-w-0 flex-col", open ? "w-full" : "w-fit max-w-full self-start")}>
       <button
         type="button"
         aria-expanded={open}
         aria-controls={bodyId}
         onClick={() => setOpen((value) => !value)}
-        className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-1 py-0.5 text-left text-[12px] leading-tight hover:bg-vellum/60"
+        className="flex w-fit max-w-full min-w-0 cursor-pointer items-center gap-1.5 self-start rounded-lg px-1 py-0.5 text-left text-[12px] leading-tight hover:bg-vellum/60"
       >
         {header}
         <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("flex-none text-ink-muted transition-transform", open && "rotate-180")} />
@@ -87,7 +87,7 @@ export function ActivityView({ entry, live: turnLive }: { entry: ChatActivityEnt
       : t(live ? "chat.activity.compacting" : "chat.activity.compaction");
   const Icon = retry ? RotateCw : Shrink;
   return (
-    <div role={live ? "status" : undefined} className="flex min-w-0 items-center gap-1.5 px-1 text-[12px] leading-tight text-ink-muted">
+    <div role={live ? "status" : undefined} className="flex w-fit max-w-full min-w-0 items-center gap-1.5 self-start px-1 text-[12px] leading-tight text-ink-muted">
       <Icon size={13} aria-hidden="true" className={cx("flex-none", retry ? "text-gold-deep" : "text-sky-deep", live && "animate-pulse")} />
       <LiveLabel live={live} className="font-bold">{label}</LiveLabel>
       {live ? <LiveElapsed since={entry.createdAt} /> : null}

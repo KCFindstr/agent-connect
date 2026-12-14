@@ -68,6 +68,8 @@ export interface WorkbenchGroup {
   id: string;
   tabs: WorkbenchTab[];
   activeTabId: string | null;
+  /** Most-recently-used tab activation history within this group (oldest -> newest). */
+  tabHistory?: string[];
   weight: number;
 }
 
@@ -76,6 +78,8 @@ export interface WorkbenchState {
   dockedWidthPx: number;
   groups: WorkbenchGroup[];
   activeGroupId: string | null;
+  /** Most-recently-used group activation history (oldest -> newest). */
+  groupHistory?: string[];
   soloGroupId: string | null;
 }
 

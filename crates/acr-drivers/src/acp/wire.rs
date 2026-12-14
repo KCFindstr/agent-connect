@@ -1028,7 +1028,14 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
             "assigned_seat_id",
             "expected_version",
         ],
-        "board_pin_artifact" => &["title", "rel_path", "content", "filename", "mime_type"],
+        "board_pin_artifact" => &[
+            "title",
+            "rel_path",
+            "content",
+            "content_base64",
+            "filename",
+            "mime_type",
+        ],
         "board_list_artifacts" => &["limit"],
         "board_read_artifact" => &["artifact_id", "start_line", "end_line", "max_bytes"],
         "world_message_agent" => &["to_seat_id", "message", "mode", "root_id"],
@@ -1268,6 +1275,8 @@ pub struct ActiveAcpSubagent {
     pub authoritative_conversation_id: Option<String>,
     /// True once the async launch tool call has reported `status: "completed"`.
     pub launch_ack_received: bool,
+    /// True while a reusable async child is parked in idle/sleeping standby between lead turns.
+    pub is_idle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1313,6 +1322,8 @@ pub struct AcpNormalizerState {
     /// by `acp/mod.rs` so child tailers receive ACKs directly even if `active_subagents` is
     /// immediately cleared by `end_turn` or explicit stop.
     pub subagent_launch_acks: Vec<(String, Option<String>)>,
+    /// Queued `(child_id, new_turn_id)` wakes when `send_message` targets an idle async child.
+    pub subagent_wake_requests: Vec<(String, String)>,
     /// Management call ID -> launch IDs targeted when the request was issued.
     pub pending_subagent_stops: HashMap<String, Vec<String>>,
     /// Maps ACP `toolCallId` -> emitted `BackgroundTaskStarted.task_id` for active background tools.
@@ -1332,6 +1343,7 @@ pub struct AcpNormalizerState {
     /// must not emit a second `ToolCompleted`, which would add a nameless card to a later turn.
     pub settled_bg_tool_calls: std::collections::HashSet<String>,
     pub suppressed_tool_call_ids: std::collections::HashSet<String>,
+    pub vendor: super::AcpVendor,
     pub is_antigravity: bool,
     pub trusted_commands: bool,
     pub native_commands: std::collections::HashSet<String>,
@@ -2160,6 +2172,15 @@ pub fn normalize_acp_frame(
                         effective_input,
                     );
                     let st = status.as_deref();
+                    let spawn_prompt = effective_input.and_then(|v| {
+                        v.get("Prompt")
+                            .or_else(|| v.get("prompt"))
+                            .or_else(|| v.get("task"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
                     if !matches!(st, Some("failed" | "cancelled"))
                         && (state.active_subagents.len() < 64
                             || state.active_subagents.contains_key(&tool_call_id))
@@ -2177,19 +2198,13 @@ pub fn normalize_acp_frame(
                                 conversation_id: conversation_id.clone(),
                                 authoritative_conversation_id: conversation_id.clone(),
                                 launch_ack_received: ack_received,
+                                is_idle: false,
                             },
                         );
                         if state.is_antigravity
                             && is_async_launch
                             && state.subagent_transcript_requests.len() < 64
                         {
-                            let prompt = effective_input.and_then(|v| {
-                                v.get("Prompt")
-                                    .or_else(|| v.get("prompt"))
-                                    .or_else(|| v.get("task"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            });
                             let role = effective_input.and_then(|v| {
                                 v.get("Role")
                                     .or_else(|| v.get("role"))
@@ -2202,7 +2217,7 @@ pub fn normalize_acp_frame(
                                     conversation_id,
                                     turn_id: turn_id.clone(),
                                     role,
-                                    prompt,
+                                    prompt: spawn_prompt.clone(),
                                     spawned_at: now,
                                 },
                             );
@@ -2238,6 +2253,32 @@ pub fn normalize_acp_frame(
                             },
                         },
                     ));
+                    if let Some(prompt_text) = spawn_prompt {
+                        let mut text = String::new();
+                        crate::protocol::append_bounded_text(
+                            &mut text,
+                            &redact_sensitive_text(&prompt_text),
+                            crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+                        );
+                        out.events.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: tool_call_id.clone(),
+                                    native_thread_id: None,
+                                },
+                                origin,
+                                emitted_at: now,
+                                event: DriverEvent::ChildPrompt {
+                                    turn_id: turn_id.clone(),
+                                    child_id: tool_call_id.clone(),
+                                    item_id: Some("step-0".to_owned()),
+                                    text,
+                                },
+                            },
+                        ));
+                    }
                     if matches!(st, Some("failed" | "cancelled")) {
                         let summary = extract_acp_tool_output_summary(None, content.as_ref())
                             .or_else(|| st.map(str::to_owned));
@@ -2263,9 +2304,62 @@ pub fn normalize_acp_frame(
                         }
                     }
                 } else {
+                    if state.is_antigravity
+                        && origin != EventOrigin::HistoryReplay
+                        && acp_tool_labels(name.as_deref(), title.as_deref(), kind.as_deref())
+                            .any(|s| acp_tool_token(s).eq_ignore_ascii_case("send_message"))
+                    {
+                        if let Some(recipient) = effective_input.and_then(|v| {
+                            v.get("Recipient")
+                                .or_else(|| v.get("recipient"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        }) {
+                            let matched_child_id = state
+                                .active_subagents
+                                .iter_mut()
+                                .find(|(_, child)| {
+                                    child.is_async_launch
+                                        && child.conversation_id.as_deref() == Some(recipient)
+                                })
+                                .map(|(cid, child)| {
+                                    child.is_idle = false;
+                                    cid.clone()
+                                });
+                            if let Some(woken_child_id) = matched_child_id {
+                                if state.subagent_wake_requests.len() < 64 {
+                                    state
+                                        .subagent_wake_requests
+                                        .push((woken_child_id.clone(), turn_id.clone()));
+                                }
+                                out.events.push(acp_child_updated(
+                                    fence,
+                                    origin,
+                                    now,
+                                    woken_child_id,
+                                    "Running".to_string(),
+                                    None,
+                                    Some(acr_core::domain::SubagentLifecycleState::Running),
+                                ));
+                            }
+                        }
+                    }
                     let redacted_input = effective_input
                         .map(redact_json_value)
                         .unwrap_or(Value::Null);
+                    let parsed_command = Some(
+                        crate::tool_parser::acp_tool_parser(state.vendor).parse_command(
+                            &crate::tool_parser::ToolCommandContext {
+                                tool_name: &tool_name,
+                                native_name: name.as_deref(),
+                                title: title.as_deref(),
+                                category: kind.as_deref(),
+                                input: &redacted_input,
+                                locations: locations.as_ref(),
+                            },
+                        ),
+                    );
                     out.events.push((
                         false,
                         FencedDriverEvent {
@@ -2280,6 +2374,7 @@ pub fn normalize_acp_frame(
                                 tool_name,
                                 input: redacted_input,
                                 category: kind.clone(),
+                                parsed_command,
                             },
                         },
                     ));
@@ -2416,6 +2511,9 @@ pub fn normalize_acp_frame(
                                             child_id: tool_call_id,
                                             status_label,
                                             active_tool: None,
+                                            lifecycle_state: Some(
+                                                acr_core::domain::SubagentLifecycleState::Running,
+                                            ),
                                         },
                                     },
                                 },
@@ -2574,10 +2672,19 @@ pub fn normalize_acp_frame(
                         }
                     }
                     if !card_already_settled {
-                        let redacted_out = raw_output
-                            .as_ref()
-                            .map(redact_json_value)
-                            .map(|v| v.to_string());
+                        let redacted_val = raw_output.as_ref().map(redact_json_value);
+                        let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
+                        let fallback_content_val = if redacted_val.is_none() {
+                            raw_content.as_ref().map(redact_json_value)
+                        } else {
+                            None
+                        };
+                        let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
+                            .parse_output(
+                                title.as_deref().unwrap_or_default(),
+                                redacted_val.as_ref().or(fallback_content_val.as_ref()),
+                                redacted_out.as_deref(),
+                            );
                         out.events.push((
                             false,
                             FencedDriverEvent {
@@ -2591,6 +2698,7 @@ pub fn normalize_acp_frame(
                                     tool_call_id,
                                     succeeded: st == "completed",
                                     output_summary: redacted_out,
+                                    parsed_output,
                                 },
                             },
                         ));
@@ -3226,6 +3334,37 @@ fn retire_stopped_children(
     targets
 }
 
+fn acp_child_updated(
+    fence: &SessionFence,
+    origin: EventOrigin,
+    emitted_at: chrono::DateTime<Utc>,
+    child_id: String,
+    status_label: String,
+    active_tool: Option<String>,
+    lifecycle_state: Option<acr_core::domain::SubagentLifecycleState>,
+) -> (bool, FencedDriverEvent) {
+    (
+        true,
+        FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Child {
+                child_id: child_id.clone(),
+                native_thread_id: None,
+            },
+            origin,
+            emitted_at,
+            event: DriverEvent::Subagent {
+                event: SubagentEvent::Updated {
+                    child_id,
+                    status_label,
+                    active_tool,
+                    lifecycle_state,
+                },
+            },
+        },
+    )
+}
+
 fn acp_child_completed(
     fence: &SessionFence,
     origin: EventOrigin,
@@ -3250,8 +3389,12 @@ fn acp_child_completed(
     )
 }
 
-/// Drains any remaining active ACP subagents when the lead turn (or detached wake) terminates,
-/// emitting control-lane `SubagentEvent::Completed` events in deterministic order.
+/// Settles active ACP subagents when the lead turn (or detached wake) terminates:
+/// - Reusable launched Antigravity async subagents (`is_antigravity && is_async_launch && launch_ack_received`)
+///   remain registered and transition to `Idle` (sleeping standby) until explicitly killed via
+///   `manage_subagents(kill/kill_all)` or session teardown.
+/// - One-shot / unacked / non-Antigravity subagents retire immediately with `SubagentEvent::Completed`
+///   so no zombie subagents ever linger.
 pub fn drain_active_subagent_events(
     fence: &SessionFence,
     state: &mut AcpNormalizerState,
@@ -3269,10 +3412,39 @@ pub fn drain_active_subagent_events(
         TurnOutcome::Cancelled => Some("Cancelled".to_string()),
         TurnOutcome::Failed { error_message } => Some(redact_sensitive_text(error_message)),
     };
-    std::mem::take(&mut state.active_subagents)
-        .into_keys()
-        .map(|id| acp_child_completed(fence, origin, emitted_at, id, summary.clone()))
-        .collect()
+    let mut events = Vec::new();
+    let mut retire_ids = Vec::new();
+    for (id, child) in state.active_subagents.iter_mut() {
+        let reusable_idle =
+            state.is_antigravity && child.is_async_launch && child.launch_ack_received;
+        if reusable_idle {
+            if !child.is_idle {
+                child.is_idle = true;
+                events.push(acp_child_updated(
+                    fence,
+                    origin,
+                    emitted_at,
+                    id.clone(),
+                    "Idle".to_string(),
+                    None,
+                    Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ));
+            }
+        } else {
+            retire_ids.push(id.clone());
+        }
+    }
+    for id in retire_ids {
+        state.active_subagents.remove(&id);
+        events.push(acp_child_completed(
+            fence,
+            origin,
+            emitted_at,
+            id,
+            summary.clone(),
+        ));
+    }
+    events
 }
 
 #[cfg(test)]

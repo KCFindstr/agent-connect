@@ -136,10 +136,6 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   runtimeDetail: "full",
 });
 
-function randomSixDigits(): string {
-  const value = globalThis.crypto?.getRandomValues(new Uint32Array(1))[0] ?? Math.floor(Math.random() * 1_000_000);
-  return String(value % 1_000_000).padStart(6, "0");
-}
 const AMBIENT_INTERVAL_MS = 9000;
 const AMBIENT_KEYS: readonly TranslationKey[] = ["demo.ambient.1", "demo.ambient.2", "demo.ambient.3", "demo.ambient.4"];
 
@@ -510,9 +506,9 @@ function validateDemoAttributedContext(blocks: readonly AttributedContextBlock[]
 function demoHarnessHealth(): HarnessHealth[] {
   const checkedAt = nowIso();
   const harnesses = [
-    ["codex", "Codex", "0.167.0-alpha.3.2", "ChatGPT Pro"],
-    ["claude_code", "Claude Code", "2.1.341", "Claude Max"],
-    ["acp", "Antigravity (agy)", "1.5.27", "Google AI Pro"],
+    ["codex", "Codex", "0.177.1", "ChatGPT Pro"],
+    ["claude_code", "Claude Code", "2.1.346", "Claude Max"],
+    ["acp", "Antigravity (agy)", "1.5.30", "Google AI Pro"],
   ] as const;
   return harnesses.map(([harness, displayName, version, accountLabel]) => ({
     harness, displayName, version, testedVersion: version, minimumVersion: version,
@@ -1944,7 +1940,6 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         const origin = typeof window === "undefined" ? "https://guildhouse.invalid" : window.location.origin;
         return {
           challengeId,
-          code: randomSixDigits(),
           expiresAtMs: Date.now() + (ttlSecs ?? PAIRING_TTL_SECS) * 1000,
           pairingUrl: `${origin}/?transport=demo&c=${encodeURIComponent(challengeId)}`,
           scopes: [...scopes],

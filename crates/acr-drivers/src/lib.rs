@@ -21,6 +21,7 @@ pub mod process_identity;
 pub mod protocol;
 mod provider_usage;
 pub mod registry;
+pub mod tool_parser;
 pub mod trait_def;
 pub mod transport;
 

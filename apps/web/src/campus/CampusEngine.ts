@@ -31,7 +31,7 @@ import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
 import { CameraController, type ScreenPoint } from "./CameraController";
 import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
-import { nearestFreeFloorPoint, planDragLanding, type DragLanding } from "./dragLanding";
+import { nearestFreeFloorPoint, planDragLanding, resolveDropTarget, type DragLanding } from "./dragLanding";
 import { advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer } from "./FurnitureLayer";
 import {
@@ -167,6 +167,7 @@ interface EngineLayers {
 const DRAG_LIFT_UNITS = 0.55;
 /** A drop whose landing point is this close (tiles) to a station's seat anchor targets that station. */
 const DROP_SEAT_SNAP_TILES = 0.7;
+const OCCUPIED_SEAT_SNAP_TILES = 0.35;
 /** Fallback grab height (scene units above the feet) before a rig reports its own. */
 const DEFAULT_DRAG_HANG_UNITS = 1.1;
 /** Composer-origin `@mention` tethers start this high above the floor. */
@@ -3020,29 +3021,35 @@ export class CampusEngine {
     const layers = this.layers;
     if (!layers || !this.isLocalInsideViewport(sx, sy)) return { kind: "none" };
     const compat = compatOverride ?? this.dragCompat;
-    // A held character lands straight below itself (its contact shadow); HTML5 drags use the pointer's floor point.
+    // A held character lands straight below itself (its contact shadow); HTML5 drags without a
+    // lifted 3D ghost use the pointer's floor point & sprite ray.
     const held = layers.characters.dragPoint;
     const landing: GridPoint = held ? { gx: held.x, gz: held.z } : this.camera.screenToGround(sx, sy);
-    const pointed = layers.furniture.hitTestRay(this.camera.rayAt(sx, sy));
-    if (pointed?.kind === "object" && compat?.has(pointed.objectId)) {
-      return { kind: "station", objectId: pointed.objectId, compatible: compat.get(pointed.objectId) ?? false };
-    }
+    const pointed = held ? null : layers.furniture.hitTestRay(this.camera.rayAt(sx, sy));
     const gx = Math.floor(landing.gx);
     const gz = Math.floor(landing.gz);
     const below = layers.furniture.objectAtCell(gx, gz);
-    if (below !== null && compat?.has(below)) {
-      return { kind: "station", objectId: below, compatible: compat.get(below) ?? false };
-    }
-    // Landing right beside a seat (chairs and standing spots often sit outside the station footprint).
-    const nearSeat = compat ? layers.furniture.nearestSeatWithin(landing, DROP_SEAT_SNAP_TILES, compat) : null;
-    if (nearSeat !== null) {
-      return { kind: "station", objectId: nearSeat, compatible: compat?.get(nearSeat) ?? false };
-    }
+    const nearestCompatibleSeatId = compat
+      ? layers.furniture.nearestSeatWithin(landing, DROP_SEAT_SNAP_TILES, compat, true)
+      : null;
+    const nearestIncompatibleSeatId = compat
+      ? layers.furniture.nearestSeatWithin(landing, OCCUPIED_SEAT_SNAP_TILES, compat, false)
+      : null;
     const pack = this.pack;
     const blocked = pack ? this.furnitureOccupancy(pack.furniture, null) : null;
     const cellOccupied = blocked?.has(cellKey(gx, gz)) ?? false;
-    if (!this.index.walkable.has(cellKey(gx, gz)) || cellOccupied) return { kind: "none" };
-    return { kind: "floor", gx, gz, projectId: layers.tileMap.hitTestPodRug(landing) };
+    const floorOpen = this.index.walkable.has(cellKey(gx, gz)) && !cellOccupied;
+    return resolveDropTarget({
+      held: held !== null,
+      landing,
+      pointedObjectId: pointed?.kind === "object" ? pointed.objectId : null,
+      belowObjectId: below,
+      nearestCompatibleSeatId,
+      nearestIncompatibleSeatId,
+      compat: compat ?? null,
+      floorOpen,
+      projectId: floorOpen ? layers.tileMap.hitTestPodRug(landing) : null,
+    });
   }
 
   /** Ring under the held character previewing where (and how) it will land. */

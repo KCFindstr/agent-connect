@@ -55,6 +55,7 @@ function parseArgs(argv) {
     locales: ["en", "zh-CN"],
     width: 1440,
     height: 900,
+    only: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -67,6 +68,13 @@ function parseArgs(argv) {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+    } else if (arg === "--only" && argv[i + 1]) {
+      opts.only = new Set(
+        argv[++i]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
     } else if (arg === "--width" && argv[i + 1]) {
       opts.width = Number(argv[++i]);
     } else if (arg === "--height" && argv[i + 1]) {
@@ -308,9 +316,10 @@ async function clickByAriaOrText(cdp, selector, matchText, exact = true) {
   }
 }
 
-async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirstLocale) {
+async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirstLocale, only) {
   const cfg = LOCALE_CONFIG[locale];
   const out = (slug) => join(outDir, `${cfg.prefix}-${slug}.png`);
+  const wants = (slug) => !only || only.has(slug);
 
   await cdp.send("Emulation.setDeviceMetricsOverride", {
     width,
@@ -324,115 +333,140 @@ async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirs
     await cdp.waitForLoad(() => cdp.send("Page.navigate", { url: baseUrl }));
   }
 
-  await cdp.evaluate(`(() => {
-    window.localStorage.setItem("acr.locale", ${JSON.stringify(locale)});
-    window.localStorage.setItem("acr.ui", JSON.stringify({
-      guildTheme: "modern",
-      lightingMood: "morning",
-      lightingAuto: false,
-      reduceMotionOverride: true,
-      graphicsQuality: "high",
-      enterToSend: true,
-      idleWanderingEnabled: false,
-      showSpeechBubbles: true,
-      showNameplates: "always",
-      inspectorWidthPx: 460,
-      inspectorSplitWidthPx: 540,
-      minimapOpen: true,
-      hoverTipDelayMs: 300,
-      interfaceScale: 100,
-      devWalkOnDrop: false
-    }));
-  })()`);
+  const seedThemeAndReload = async (guildTheme, lightingMood) => {
+    await cdp.evaluate(`(() => {
+      window.localStorage.setItem("acr.locale", ${JSON.stringify(locale)});
+      window.localStorage.setItem("acr.ui", JSON.stringify({
+        guildTheme: ${JSON.stringify(guildTheme)},
+        lightingMood: ${JSON.stringify(lightingMood)},
+        lightingAuto: false,
+        reduceMotionOverride: true,
+        graphicsQuality: "high",
+        enterToSend: true,
+        idleWanderingEnabled: false,
+        showSpeechBubbles: true,
+        showNameplates: "always",
+        inspectorWidthPx: 460,
+        inspectorSplitWidthPx: 540,
+        minimapOpen: true,
+        hoverTipDelayMs: 300,
+        interfaceScale: 100,
+        devWalkOnDrop: false
+      }));
+    })()`);
+    await cdp.waitForLoad(() => cdp.send("Page.reload", { ignoreCache: true }));
+    await cdp.waitFor(
+      `document.querySelector("canvas") !== null && document.querySelectorAll("button").length > 6`,
+      "campus canvas and HUD controls",
+    );
+    // Allow Three.js WebP textures to decode and render cleanly.
+    await sleep(1800);
+  };
 
-  await cdp.waitForLoad(() => cdp.send("Page.reload", { ignoreCache: true }));
-  await cdp.waitFor(
-    `document.querySelector("canvas") !== null && document.querySelectorAll("button").length > 6`,
-    "campus canvas and HUD controls",
-  );
-  // Allow Three.js WebP textures to decode and render cleanly.
-  await sleep(1800);
+  if (wants("theme-fantasy")) {
+    await seedThemeAndReload("fantasy", "afternoon");
+    await cdp.screenshot(out("theme-fantasy"));
+  }
+
+  if (wants("theme-cyberpunk")) {
+    await seedThemeAndReload("cyberpunk", "lantern-evening");
+    await cdp.screenshot(out("theme-cyberpunk"));
+  }
+
+  if (
+    wants("guildhouse-overview") ||
+    wants("inspector-split") ||
+    wants("artifact-preview") ||
+    wants("build-mode") ||
+    wants("settings-appearance") ||
+    wants("settings-about")
+  ) {
+    await seedThemeAndReload("modern", "morning");
+  }
 
   // 1. Guildhouse Overview
-  await cdp.screenshot(out("guildhouse-overview"));
+  if (wants("guildhouse-overview")) {
+    await cdp.screenshot(out("guildhouse-overview"));
+  }
 
-  // 2. Companion Inspector Split View (GPT has inline approval + Changes & Artifacts)
-  await clickByAriaOrText(cdp, "button", "GPT", false);
-  await cdp.waitFor(`document.querySelector("aside[role='dialog']") !== null`, "Inspector drawer open");
-  await sleep(300);
-  await clickByAriaOrText(cdp, "aside[role='dialog'] button", cfg.fillWindow, true);
-  await sleep(350);
-  await clickByAriaOrText(cdp, "aside[role='dialog'] [role='tab']", cfg.changesTab, true);
-  await sleep(450);
-  await cdp.screenshot(out("inspector-split"));
-
-  // Close split Inspector drawer cleanly via Escape.
-  await cdp.pressEscape(3);
-  await cdp.waitFor(`document.querySelector("aside[role='dialog']") === null`, "Inspector closed");
+  // 2. Companion Workbench Split View (GPT has inline approval + Changes & Artifacts)
+  if (wants("inspector-split")) {
+    await clickByAriaOrText(cdp, "button", "GPT", false);
+    await cdp.waitFor(`document.querySelector(".pcr-workbench-frame") !== null`, "Workbench open");
+    await sleep(350);
+    await clickByAriaOrText(cdp, ".pcr-workbench-frame button", cfg.changesTab, true);
+    await sleep(450);
+    await cdp.screenshot(out("inspector-split"));
+    await cdp.pressEscape(3);
+    await sleep(300);
+  }
 
   // 3. Artifact Preview via Guild Whiteboard (Comms, Quests, and Pinned Artifacts side by side on desktop)
-  await clickByAriaOrText(cdp, "button", cfg.whiteboardBtn, false);
-  await cdp.waitFor(`document.querySelector("[role='dialog']") !== null`, "Whiteboard modal open");
-  await sleep(350);
-  const previewCount = await cdp.evaluate(`(() => {
-    const needle = ${JSON.stringify(cfg.previewBtn)};
-    const dialog = document.querySelector("[role='dialog']");
-    if (!dialog) return 0;
-    const rows = Array.from(dialog.querySelectorAll("li"));
-    // Prefer an HTML artifact row if present so the sandboxed Rendered/Source preview is showcased.
-    const htmlRows = rows.filter((li) => /text\\/html|\\.html?\\b/i.test(li.textContent || ""));
-    const targetLimit = htmlRows.length > 0 ? 1 : 2;
-    const ordered = [
-      ...htmlRows,
-      ...rows.filter((li) => !/text\\/html|\\.html?\\b/i.test(li.textContent || "")),
-    ];
-    let clicked = 0;
-    for (const row of ordered) {
-      const btn = Array.from(row.querySelectorAll("button")).find((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && !el.disabled && (el.textContent || "").trim() === needle;
-      });
-      if (btn) {
-        btn.click();
-        clicked += 1;
-        if (clicked >= targetLimit) break;
+  if (wants("artifact-preview")) {
+    await clickByAriaOrText(cdp, "button", cfg.whiteboardBtn, false);
+    await cdp.waitFor(`document.querySelector(".pcr-workbench-frame") !== null`, "Whiteboard open");
+    await sleep(450);
+    const previewCount = await cdp.evaluate(`(() => {
+      const needle = ${JSON.stringify(cfg.previewBtn)};
+      const host = document.querySelector(".pcr-workbench-frame");
+      if (!host) return 0;
+      const rows = Array.from(host.querySelectorAll("li"));
+      const htmlRows = rows.filter((li) => /text\\/html|\\.html?\\b/i.test(li.textContent || ""));
+      const targetLimit = htmlRows.length > 0 ? 1 : 2;
+      const ordered = [
+        ...htmlRows,
+        ...rows.filter((li) => !/text\\/html|\\.html?\\b/i.test(li.textContent || "")),
+      ];
+      let clicked = 0;
+      for (const row of ordered) {
+        const btn = Array.from(row.querySelectorAll("button")).find((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && !el.disabled && (el.textContent || "").trim() === needle;
+        });
+        if (btn) {
+          btn.click();
+          clicked += 1;
+          if (clicked >= targetLimit) break;
+        }
       }
+      return clicked;
+    })()`);
+    if (previewCount > 0) {
+      await sleep(900);
+      await cdp.screenshot(out("artifact-preview"));
     }
-    return clicked;
-  })()`);
-  if (previewCount === 0) {
-    throw new Error(`Could not find artifact preview button "${cfg.previewBtn}" in Whiteboard`);
+    await cdp.pressEscape(3);
+    await sleep(300);
   }
-  await sleep(900);
-  await cdp.screenshot(out("artifact-preview"));
-  await cdp.pressEscape(2);
-  await cdp.waitFor(`document.querySelector("[role='dialog']") === null`, "Whiteboard closed");
 
   // 4. Build Mode
-  await clickByAriaOrText(cdp, "button", cfg.buildBtn, true);
-  await sleep(600);
-  await cdp.screenshot(out("build-mode"));
-  // Exit Build Mode via Ctrl+Shift+B.
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "B", code: "KeyB", modifiers: 10, windowsVirtualKeyCode: 66 });
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "B", code: "KeyB", modifiers: 10, windowsVirtualKeyCode: 66 });
-  await sleep(300);
+  if (wants("build-mode")) {
+    await clickByAriaOrText(cdp, "button", cfg.buildBtn, true);
+    await sleep(600);
+    await cdp.screenshot(out("build-mode"));
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "B", code: "KeyB", modifiers: 10, windowsVirtualKeyCode: 66 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "B", code: "KeyB", modifiers: 10, windowsVirtualKeyCode: 66 });
+    await sleep(300);
+  }
 
-  // 5. Settings -> Appearance & Audio
-  await clickByAriaOrText(cdp, "button", cfg.settingsBtn, true);
-  await cdp.waitFor(`document.querySelector("[role='dialog']") !== null`, "Settings modal open");
-  await sleep(250);
-  await clickByAriaOrText(cdp, "[role='dialog'] [role='tab']", cfg.appearanceTab, true);
-  await sleep(450);
-  await cdp.screenshot(out("settings-appearance"));
-
-  // 6. Settings -> About
-  await clickByAriaOrText(cdp, "[role='dialog'] [role='tab']", cfg.aboutTab, true);
-  await sleep(450);
-  await cdp.screenshot(out("settings-about"));
-
-  // Close Settings cleanly before moving to the next locale.
-  await cdp.pressEscape(2);
-  await sleep(200);
+  // 5. Settings -> Appearance & Audio / About
+  if (wants("settings-appearance") || wants("settings-about")) {
+    await clickByAriaOrText(cdp, "button", cfg.settingsBtn, true);
+    await cdp.waitFor(`document.querySelector("[role='dialog']") !== null`, "Settings modal open");
+    await sleep(250);
+    if (wants("settings-appearance")) {
+      await clickByAriaOrText(cdp, "[role='dialog'] [role='tab']", cfg.appearanceTab, true);
+      await sleep(450);
+      await cdp.screenshot(out("settings-appearance"));
+    }
+    if (wants("settings-about")) {
+      await clickByAriaOrText(cdp, "[role='dialog'] [role='tab']", cfg.aboutTab, true);
+      await sleep(450);
+      await cdp.screenshot(out("settings-about"));
+    }
+    await cdp.pressEscape(2);
+    await sleep(200);
+  }
 }
 
 async function removeDirWithRetry(dir) {
@@ -496,7 +530,7 @@ async function main() {
     for (let i = 0; i < opts.locales.length; i += 1) {
       const locale = opts.locales[i];
       console.log(`[capture] capturing locale: ${locale}`);
-      await captureLocale(cdp, baseUrl, locale, opts.outDir, opts.width, opts.height, i === 0);
+      await captureLocale(cdp, baseUrl, locale, opts.outDir, opts.width, opts.height, i === 0, opts.only);
     }
 
     console.log(`[capture] done! Screenshots written to ${opts.outDir}`);

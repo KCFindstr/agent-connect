@@ -1387,15 +1387,6 @@
     border-color: rgb(0 240 255 / 0.6);
     background: #0b1428;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-quota-row-value[data-tone="cool"] {
-    color: var(--color-mint-hi);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-quota-row-value[data-tone="warm"] {
-    color: var(--color-amber-hi);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-quota-row-value[data-tone="alert"] {
-    color: var(--color-rose-hi);
-  }
 
   :root[data-guild-theme="cyberpunk"] .pcr-gauge-track {
     border: 1px solid rgb(0 240 255 / 0.4);

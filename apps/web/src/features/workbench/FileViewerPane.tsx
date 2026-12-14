@@ -112,7 +112,7 @@ function FileBody({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-[13px] text-ink-muted">
         <FileWarning size={28} aria-hidden="true" className="text-oak-light" />
-        <p>{t("fileViewer.binary")}</p>
+        <p>{file.binary && isImageMime(file.mimeType) && file.truncated ? t("fileViewer.imageTooLarge") : t("fileViewer.binary")}</p>
       </div>
     );
   }

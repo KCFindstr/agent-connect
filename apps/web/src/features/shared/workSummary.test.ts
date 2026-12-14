@@ -2,7 +2,7 @@ import { translate } from "../../i18n/translate";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry, ChatToolCallEntry } from "../../services";
 import { chatEntryForUi } from "../../services/chatHistory";
-import { describeWork, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, shouldHideMessageHeader, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
+import { countWork, describeWork, isSuppressedPeerMessageToolCall, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, shouldHideMessageHeader, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
 
 const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
 const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
@@ -214,5 +214,34 @@ export function runWorkSummaryTests(): { passed: number } {
   expect(shouldHideMessageHeader(grouped, 3), "same agent within 5 minutes hides repeated header");
   expect(!shouldHideMessageHeader(grouped, 4), "same agent after >5 minutes shows header again");
   expect(!shouldHideMessageHeader(grouped, 5), "different speaker shows header");
-  return { passed: 9 };
+
+  // Delivered/running `world_message_agent` calls are suppressed from the timeline because the
+  // dedicated `agent_exchange` card already shows the peer message; failed calls stay visible.
+  const peerMcpSucceeded = tool("mcp__acr_world__world_message_agent", 20, "succeeded", '{"to_seat_id":"seat-c","message":"hi"}', "t5");
+  const peerMcpLegacyAgy = tool("call_mcp_tool", 21, "succeeded", '{"ServerName":"acr_world","ToolName":"world_message_agent","Arguments":{"to_seat_id":"seat-c","message":"hi"}}', "t5");
+  const peerMcpParsed: ChatToolCallEntry = {
+    ...base("t5", 22),
+    kind: "tool_call",
+    toolName: "world_message_agent",
+    title: "world_message_agent",
+    input: "{}",
+    output: null,
+    status: "running",
+    parsedCommand: { kind: "mcp", server: "acr_world", tool: "world_message_agent", isWorld: true, args: [] },
+  };
+  const peerMcpFailed = tool("acr_world.world_message_agent", 23, "failed", '{"to_seat_id":"missing"}', "t5");
+  expect(isSuppressedPeerMessageToolCall(peerMcpSucceeded), "succeeded Claude MCP peer message is suppressed");
+  expect(isSuppressedPeerMessageToolCall(peerMcpLegacyAgy), "legacy Antigravity call_mcp_tool peer message is suppressed");
+  expect(isSuppressedPeerMessageToolCall(peerMcpParsed), "parsed world_message_agent call is suppressed");
+  expect(!isSuppressedPeerMessageToolCall(peerMcpFailed), "failed peer message stays visible so errors are not hidden");
+  const peerExchange: ChatEntry = {
+    id: "xchg-1", createdAt: at(20), kind: "agent_exchange", direction: "to",
+    fromSeatId: "seat", toSeatId: "seat-c", peerLabel: "Claude", mode: "notify", text: "hi",
+  };
+  const peerTimeline = timelineItems([peerExchange, peerMcpSucceeded, peerMcpLegacyAgy, peerMcpParsed, peerMcpFailed], (entry) => entry.id);
+  expect(peerTimeline.length === 2, "suppressed peer MCP calls do not render alongside the exchange card");
+  expect(peerTimeline[0]?.kind === "entry" && peerTimeline[0].entry.id === "xchg-1", "exchange card stays visible");
+  expect(peerTimeline[1]?.kind === "entry" && peerTimeline[1].entry.id === peerMcpFailed.id, "failed peer MCP call stays visible");
+  expect(Object.keys(countWork([peerMcpSucceeded, peerMcpLegacyAgy])).length === 0, "suppressed peer MCP calls do not inflate tool counts");
+  return { passed: 10 };
 }

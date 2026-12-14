@@ -506,6 +506,15 @@ pub struct SeatInstance {
     pub auto_wake: Option<crate::auto_wake::AutoWakeOverride>,
 }
 
+/// Whether a live subagent is actively working or resting idle waiting for follow-up work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentLifecycleState {
+    #[default]
+    Running,
+    Idle,
+}
+
 /// Live summary of an active native subagent or teammate attached to a Seat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -523,6 +532,8 @@ pub struct SubagentSummary {
     pub status_label: String,
     pub active_tool: Option<String>,
     pub pending_approval_count: u32,
+    #[serde(default)]
+    pub lifecycle_state: SubagentLifecycleState,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

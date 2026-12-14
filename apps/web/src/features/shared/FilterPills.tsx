@@ -1,4 +1,4 @@
-/** Compact radiogroup of filter pills with counts and roving ←/→ focus (channel / status filters). */
+/** Compact filter pill groups (single-select radiogroup & multi-select toggle group) with counts. */
 import type { KeyboardEvent, ReactElement, ReactNode } from "react";
 import { useRef } from "react";
 
@@ -17,6 +17,14 @@ export interface FilterPillsProps<T extends string> {
   items: readonly FilterPillItem<T>[];
   value: T;
   onChange: (id: T) => void;
+  "aria-label": string;
+  className?: string;
+}
+
+export interface MultiFilterPillsProps<T extends string> {
+  items: readonly FilterPillItem<T>[];
+  selectedIds: ReadonlySet<T>;
+  onToggle: (id: T) => void;
   "aria-label": string;
   className?: string;
 }
@@ -54,7 +62,49 @@ export function FilterPills<T extends string>({ items, value, onChange, "aria-la
             className={cx(
               "inline-flex flex-none items-center justify-center gap-1.5 rounded-full border-2 px-2.5 py-1 text-[12px] font-extrabold leading-[1.2] transition-colors",
               toneClass(item.tone ?? "gold"),
-              selected ? "border-[var(--tone)] bg-[var(--tone)]/15 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
+              selected
+                ? item.tone === "neutral"
+                  ? "border-ink-soft bg-ink/10 text-ink"
+                  : "border-[var(--tone)] bg-[var(--tone)]/15 text-ink"
+                : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
+            )}
+          >
+            {item.shape ? <ShapeGlyph shape={item.shape} size={11} /> : null}
+            {item.label}
+            {item.count != null && item.count > 0 ? <CountBubble count={item.count} /> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Multi-select toggle pill bar (e.g. quest status filters where "All" resets and statuses multi-toggle). */
+export function MultiFilterPills<T extends string>({
+  items,
+  selectedIds,
+  onToggle,
+  "aria-label": ariaLabel,
+  className,
+}: MultiFilterPillsProps<T>): ReactElement {
+  return (
+    <div role="group" aria-label={ariaLabel} className={cx("flex flex-wrap gap-1.5", className)}>
+      {items.map((item) => {
+        const selected = selectedIds.has(item.id);
+        return (
+          <button
+            key={item.id}
+            type="button"
+            aria-pressed={selected}
+            onClick={() => onToggle(item.id)}
+            className={cx(
+              "inline-flex flex-none cursor-pointer items-center justify-center gap-1.5 rounded-full border-2 px-2.5 py-1 text-[12px] font-extrabold leading-[1.2] transition-colors",
+              toneClass(item.tone ?? "gold"),
+              selected
+                ? item.tone === "neutral"
+                  ? "border-ink-soft bg-ink/10 text-ink"
+                  : "border-[var(--tone)] bg-[var(--tone)]/15 text-ink"
+                : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
             )}
           >
             {item.shape ? <ShapeGlyph shape={item.shape} size={11} /> : null}

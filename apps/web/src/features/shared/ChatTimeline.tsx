@@ -11,7 +11,7 @@ import { cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { LiveElapsed, LiveLabel } from "./WorkViews";
-import { shouldHideMessageHeader, timelineItems } from "./workSummary";
+import { isSuppressedPeerMessageToolCall, shouldHideMessageHeader, timelineItems } from "./workSummary";
 
 export interface ChatTimelineProps {
   entries: readonly ChatEntry[];
@@ -135,7 +135,9 @@ export function ChatTimeline({
   const visibleTailId = useMemo(() => {
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (entry && entry.kind !== "status" && !isNonActiveUserEntry(entry)) return chatEntryKey(entry);
+      if (entry && entry.kind !== "status" && !isNonActiveUserEntry(entry) && !isSuppressedPeerMessageToolCall(entry)) {
+        return chatEntryKey(entry);
+      }
     }
     return null;
   }, [entries]);
@@ -395,6 +397,14 @@ export function ChatTimeline({
     if (!isInitial && lastScrolledIdRef.current === scrollAnchorId) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
+    if (isInitial && scroller.dataset.scrollRestored === "offset") {
+      lastScrolledIdRef.current = scrollAnchorId;
+      initialPinDoneRef.current = true;
+      const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      nearBottomRef.current = dist <= NEAR_BOTTOM_PX;
+      setIsAwayFromBottom(dist > AWAY_FROM_BOTTOM_PX);
+      return;
+    }
     if (!isInitial && !nearBottomRef.current && !jumpingToBottomRef.current) {
       lastScrolledIdRef.current = scrollAnchorId;
       return;
@@ -468,7 +478,7 @@ export function ChatTimeline({
           )
         )}
         {pendingSince ? (
-          <div role="status" aria-live="polite" className="flex min-w-0 items-center gap-1.5 px-1 py-0.5 text-[12px] leading-tight text-ink-soft">
+          <div role="status" aria-live="polite" className="flex w-fit max-w-full min-w-0 items-center gap-1.5 self-start px-1 py-0.5 text-[12px] leading-tight text-ink-soft">
             <span aria-hidden="true" className="inline-flex items-center gap-0.5">
               <span className={cx("size-1.5 rounded-full bg-lavender-deep/80", !reducedMotion && "animate-bounce [animation-delay:0ms]")} />
               <span className={cx("size-1.5 rounded-full bg-lavender-deep/80", !reducedMotion && "animate-bounce [animation-delay:150ms]")} />

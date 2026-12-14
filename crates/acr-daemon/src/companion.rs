@@ -252,16 +252,22 @@ pub struct HealthResponse {
     pub daemon_epoch: i64,
 }
 
+fn default_remember_me() -> bool {
+    true
+}
+
 /// Request body for `POST /api/v1/auth/enroll` (redacted Debug, P1-14).
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollDeviceRequest {
     pub passphrase: String,
-    pub challenge_id: String,
-    pub six_digit_code: String,
+    #[serde(default)]
+    pub challenge_id: Option<String>,
     pub device_label: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default = "default_remember_me")]
+    pub remember_me: bool,
 }
 
 impl std::fmt::Debug for EnrollDeviceRequest {
@@ -269,9 +275,9 @@ impl std::fmt::Debug for EnrollDeviceRequest {
         f.debug_struct("EnrollDeviceRequest")
             .field("passphrase", &"[REDACTED]")
             .field("challenge_id", &self.challenge_id)
-            .field("six_digit_code", &"[REDACTED]")
             .field("device_label", &self.device_label)
             .field("scopes", &self.scopes)
+            .field("remember_me", &self.remember_me)
             .finish()
     }
 }
@@ -2422,10 +2428,10 @@ async fn enroll_device_handler(
         .enroll_and_issue_session(
             &client_key,
             &body.passphrase,
-            &body.challenge_id,
-            &body.six_digit_code,
+            body.challenge_id.as_deref(),
             &body.device_label,
             body.scopes,
+            body.remember_me,
         )
         .await
         .map_err(map_error_response)?;
@@ -2468,29 +2474,65 @@ fn require_session_origin(
 async fn resume_companion_session(
     State(state): State<CompanionState>,
     headers: HeaderMap,
-) -> Result<(HeaderMap, Json<EnrollDeviceResponse>), (StatusCode, Json<CoreRejection>)> {
-    require_session_origin(&state, &headers)?;
-    state
+) -> axum::response::Response {
+    if let Err(err) = require_session_origin(&state, &headers) {
+        return err.into_response();
+    }
+    if let Err(err) = state
         .auth
         .authenticate_device(&headers)
         .await
-        .map_err(map_error_response)?;
-    let session = state
+        .map_err(map_error_response)
+    {
+        return err.into_response();
+    }
+    let session = match state
         .daemon
         .companion_auth()
         .extract_valid_session_async(&headers)
         .await
-        .map_err(map_error_response)?;
+        .map_err(map_error_response)
+    {
+        Ok(session) => session,
+        Err(err) => return err.into_response(),
+    };
+    if !session.persistent {
+        if let Err(err) = state
+            .daemon
+            .revoke_companion_device(&session.device_id)
+            .await
+        {
+            tracing::warn!(
+                device_id = %session.device_id,
+                %err,
+                "failed revoking non-persistent companion device during session resume"
+            );
+        }
+        let cookie = if state.lan_authority.is_some() {
+            "acr_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        } else {
+            "acr_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
+        };
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(SET_COOKIE, HeaderValue::from_static(cookie));
+        resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let (status, rejection) = map_error_response(CoreError::rejected(
+            RejectionCode::Unauthorized,
+            "session was not remembered; please enter passphrase again",
+        ));
+        return (status, resp_headers, rejection).into_response();
+    }
     let mut response = HeaderMap::new();
     response.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((
+    (
         response,
         Json(EnrollDeviceResponse {
             device_id: session.device_id,
             csrf_token: session.csrf_token,
             expires_at: session.expires_at,
         }),
-    ))
+    )
+        .into_response()
 }
 
 async fn sign_out_companion(
@@ -2993,10 +3035,18 @@ type ChatResponse = Result<
 >;
 
 fn redact_companion_chat(entry: &mut acr_core::sqlite::chat::ChatEntry) {
-    if let acr_core::sqlite::chat::ChatContent::ToolCall { input, output, .. } = &mut entry.content
+    if let acr_core::sqlite::chat::ChatContent::ToolCall {
+        input,
+        output,
+        parsed_command,
+        parsed_output,
+        ..
+    } = &mut entry.content
     {
         input.clear();
         *output = None;
+        *parsed_command = None;
+        *parsed_output = None;
     }
 }
 
@@ -4943,6 +4993,17 @@ mod chat_scope_tests {
                 output: Some("local output".into()),
                 succeeded: Some(true),
                 category: None,
+                parsed_command: Some(acr_core::tool_command::ParsedToolCommand::Shell {
+                    command: "secret-local-cmd".into(),
+                    cwd: None,
+                    description: None,
+                    actions: vec![],
+                    background: None,
+                }),
+                parsed_output: Some(acr_core::tool_command::ParsedToolOutput::Text {
+                    text: "secret-local-out".into(),
+                    summary: None,
+                }),
             },
         };
         let event = |entry: ChatEntry| DaemonEvent::ChatUpsert {
@@ -4978,7 +5039,17 @@ mod chat_scope_tests {
         );
         redact_companion_chat(&mut entry);
         assert!(
-            matches!(entry.content, ChatContent::ToolCall { input, output: None, succeeded: Some(true), .. } if input.is_empty())
+            matches!(
+                entry.content,
+                ChatContent::ToolCall {
+                    input,
+                    output: None,
+                    succeeded: Some(true),
+                    parsed_command: None,
+                    parsed_output: None,
+                    ..
+                } if input.is_empty()
+            )
         );
     }
 }

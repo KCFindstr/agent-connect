@@ -28,6 +28,7 @@ use acr_core::sqlite::SqliteStore;
 use acr_core::whiteboard::{
     ArtifactProvenance, WhiteboardTaskStatus, MAX_GENERATED_ARTIFACT_BYTES,
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -313,13 +314,14 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_pin_artifact",
-            "Pin an immutable SHA-256 artifact to the Pod Whiteboard: pass rel_path to snapshot a workspace file, or pass content + filename to publish a generated deliverable without touching Git.",
+            "Pin an immutable SHA-256 artifact to the Pod Whiteboard: pass rel_path to snapshot a workspace file, content + filename for UTF-8 text, or content_base64 + filename for binary/image deliverables without touching Git.",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "rel_path": { "type": "string" },
                     "content": { "type": "string" },
+                    "content_base64": { "type": "string" },
                     "filename": { "type": "string" },
                     "mime_type": { "type": "string" }
                 },
@@ -1253,24 +1255,27 @@ impl WorldToolHandler {
 
                 let rel_path_val = args.get("rel_path");
                 let content_val = args.get("content");
+                let content_base64_val = args.get("content_base64");
                 let filename_val = args.get("filename");
-                if [rel_path_val, content_val, filename_val]
+                if [rel_path_val, content_val, content_base64_val, filename_val]
                     .into_iter()
                     .flatten()
                     .any(|v| !v.is_string())
                 {
                     return Ok(McpToolOutcome::denied(
                         "invalid_artifact_input",
-                        "rel_path_content_and_filename_must_be_strings_when_provided",
+                        "rel_path_content_content_base64_and_filename_must_be_strings_when_provided",
                     ));
                 }
                 let has_rel_path = rel_path_val.is_some();
-                let has_generated = content_val.is_some() || filename_val.is_some();
+                let has_content = content_val.is_some();
+                let has_base64 = content_base64_val.is_some();
+                let has_generated = has_content || has_base64 || filename_val.is_some();
 
-                if has_rel_path == has_generated {
+                if has_rel_path == has_generated || (has_content && has_base64) {
                     return Ok(McpToolOutcome::denied(
                         "invalid_artifact_input",
-                        "provide_either_rel_path_or_both_content_and_filename",
+                        "provide_either_rel_path_or_filename_with_content_or_content_base64",
                     ));
                 }
 
@@ -1363,12 +1368,6 @@ impl WorldToolHandler {
                         )
                         .await?
                 } else {
-                    let Some(content) = content_val.and_then(Value::as_str) else {
-                        return Ok(McpToolOutcome::denied(
-                            "invalid_artifact_input",
-                            "generated_artifact_requires_string_content_and_filename",
-                        ));
-                    };
                     let Some(raw_filename) = filename_val
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -1376,16 +1375,9 @@ impl WorldToolHandler {
                     else {
                         return Ok(McpToolOutcome::denied(
                             "invalid_artifact_input",
-                            "generated_artifact_requires_string_content_and_filename",
+                            "generated_artifact_requires_filename_with_content_or_content_base64",
                         ));
                     };
-                    let content_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
-                    if content_len > MAX_GENERATED_ARTIFACT_BYTES {
-                        return Ok(McpToolOutcome::denied(
-                            "artifact_too_large",
-                            "generated_artifact_exceeds_2mib_limit",
-                        ));
-                    }
                     let clean_filename = match sanitize_generated_artifact_filename(raw_filename) {
                         Ok(clean) => clean,
                         Err(_) => {
@@ -1395,7 +1387,61 @@ impl WorldToolHandler {
                             ));
                         }
                     };
-                    let bytes = content.as_bytes().to_vec();
+                    let (bytes, max_bytes): (Vec<u8>, u64) = if let Some(b64_raw) =
+                        content_base64_val.and_then(Value::as_str)
+                    {
+                        const MAX_GENERATED_BINARY_ARTIFACT_BYTES: u64 = 5 * 1024 * 1024;
+                        let compact: String =
+                            b64_raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                        if compact.is_empty() {
+                            return Ok(McpToolOutcome::denied(
+                                "invalid_artifact_input",
+                                "content_base64_must_not_be_empty",
+                            ));
+                        }
+                        let max_encoded_len =
+                            ((MAX_GENERATED_BINARY_ARTIFACT_BYTES as usize) * 4 / 3) + 16;
+                        if compact.len() > max_encoded_len {
+                            return Ok(McpToolOutcome::denied(
+                                "artifact_too_large",
+                                "generated_binary_artifact_exceeds_5mib_limit",
+                            ));
+                        }
+                        let decoded = match base64::engine::general_purpose::STANDARD
+                            .decode(compact.as_bytes())
+                        {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                return Ok(McpToolOutcome::denied(
+                                    "invalid_artifact_input",
+                                    "content_base64_must_be_valid_base64",
+                                ));
+                            }
+                        };
+                        if u64::try_from(decoded.len()).unwrap_or(u64::MAX)
+                            > MAX_GENERATED_BINARY_ARTIFACT_BYTES
+                        {
+                            return Ok(McpToolOutcome::denied(
+                                "artifact_too_large",
+                                "generated_binary_artifact_exceeds_5mib_limit",
+                            ));
+                        }
+                        (decoded, MAX_GENERATED_BINARY_ARTIFACT_BYTES)
+                    } else if let Some(content) = content_val.and_then(Value::as_str) {
+                        let content_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+                        if content_len > MAX_GENERATED_ARTIFACT_BYTES {
+                            return Ok(McpToolOutcome::denied(
+                                "artifact_too_large",
+                                "generated_artifact_exceeds_2mib_limit",
+                            ));
+                        }
+                        (content.as_bytes().to_vec(), MAX_GENERATED_ARTIFACT_BYTES)
+                    } else {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_artifact_input",
+                            "generated_artifact_requires_filename_with_content_or_content_base64",
+                        ));
+                    };
                     let sha256_hex = hex::encode(Sha256::digest(&bytes));
                     let byte_size = i64::try_from(bytes.len()).map_err(|_| {
                         acr_core::error::CoreError::rejected(
@@ -1412,7 +1458,7 @@ impl WorldToolHandler {
                             &blobs_dir,
                             &bytes,
                             &sha_for_task,
-                            MAX_GENERATED_ARTIFACT_BYTES,
+                            max_bytes,
                         )
                     })
                     .await
@@ -2255,5 +2301,49 @@ mod tests {
             .unwrap();
         assert!(!upd.denied, "expected_version as integral float must succeed: {:?}", upd);
         assert_eq!(upd.structured_content["status"], json!("in_progress"));
+    }
+
+    #[tokio::test]
+    async fn board_pin_artifact_supports_base64_binary_images() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat_id: SeatId = "seat-claude-lead".into();
+
+        // Minimal 1x1 valid PNG header + payload bytes encoded as base64.
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R',
+        ];
+        let mut args = Map::new();
+        args.insert("title".into(), json!("Screenshot preview"));
+        args.insert("filename".into(), json!("preview.png"));
+        args.insert(
+            "content_base64".into(),
+            json!(base64::engine::general_purpose::STANDARD.encode(png_bytes)),
+        );
+        let pinned = daemon
+            .tools()
+            .handle_call(&seat_id, "conn-wb", "board_pin_artifact", &args)
+            .await
+            .unwrap();
+        assert!(!pinned.denied, "base64 PNG pin should succeed: {:?}", pinned);
+        assert_eq!(pinned.structured_content["mimeType"], json!("image/png"));
+        assert_eq!(
+            pinned.structured_content["byteSize"],
+            json!(png_bytes.len() as i64)
+        );
+
+        // Reject invalid base64 cleanly.
+        let mut bad_args = Map::new();
+        bad_args.insert("title".into(), json!("Bad image"));
+        bad_args.insert("filename".into(), json!("bad.png"));
+        bad_args.insert("content_base64".into(), json!("!!!not-base64!!!"));
+        let denied = daemon
+            .tools()
+            .handle_call(&seat_id, "conn-wb", "board_pin_artifact", &bad_args)
+            .await
+            .unwrap();
+        assert!(denied.denied, "invalid base64 must be denied");
     }
 }

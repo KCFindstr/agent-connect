@@ -62,8 +62,8 @@ use self::wire::{
     ClaudeNormalizerState, ClaudeUserInner, ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
 };
 
-pub const CLAUDE_PINNED_VERSION: &str = "2.1.341";
-pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.341";
+pub const CLAUDE_PINNED_VERSION: &str = "2.1.346";
+pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.346";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
@@ -1598,6 +1598,7 @@ fn claude_event_turn_id(ev: &DriverEvent) -> Option<&str> {
         | DriverEvent::Thinking { turn_id, .. }
         | DriverEvent::TurnActivity { turn_id, .. }
         | DriverEvent::TaskSummary { turn_id, .. }
+        | DriverEvent::ChildPrompt { turn_id, .. }
         | DriverEvent::ToolStarted { turn_id, .. }
         | DriverEvent::ToolCompleted { turn_id, .. }
         | DriverEvent::DiffUpdated { turn_id, .. }

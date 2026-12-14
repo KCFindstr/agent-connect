@@ -31,6 +31,7 @@ import {
 } from "../features/workbench/workbenchReducer";
 import { isWorkbenchVisible } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
+import { pruneWorkbenchScrollSnapshots, workbenchScrollTabKey } from "../features/workbench/workbenchScroll";
 import {
   isWorkbenchMode,
   isWorkbenchTabKind,
@@ -461,13 +462,35 @@ export function parsePersistedWorkbench(raw: string | null, dockedWidthPx: numbe
       seenGroupIds.add(groupId);
       const rawActive = boundedOptStr(g.activeTabId, 160);
       const activeTabId = rawActive && tabs.some((tab) => tab.id === rawActive) ? rawActive : tabs[0]!.id;
+      const rawTabHistory = Array.isArray(g.tabHistory) ? g.tabHistory : [];
+      const tabIds = new Set(tabs.map((tab) => tab.id));
+      const tabHistory: string[] = [];
+      const seenHistory = new Set<string>();
+      for (const entry of rawTabHistory.slice(-MAX_PERSISTED_TABS_PER_GROUP)) {
+        const id = boundedOptStr(entry, 160);
+        if (!id || !tabIds.has(id) || seenHistory.has(id)) continue;
+        seenHistory.add(id);
+        tabHistory.push(id);
+      }
+      if (!seenHistory.has(activeTabId)) tabHistory.push(activeTabId);
       const weight = typeof g.weight === "number" && Number.isFinite(g.weight) && g.weight > 0 ? g.weight : 1;
-      groups.push({ id: groupId, tabs, activeTabId, weight });
+      groups.push({ id: groupId, tabs, activeTabId, tabHistory, weight });
     }
     if (groups.length === 0) return fallback;
     const mode: WorkbenchMode = isWorkbenchMode(record.mode) ? record.mode : "docked";
     const rawActiveGroup = boundedOptStr(record.activeGroupId, 120);
     const activeGroupId = rawActiveGroup && groups.some((g) => g.id === rawActiveGroup) ? rawActiveGroup : groups[0]!.id;
+    const rawGroupHistory = Array.isArray(record.groupHistory) ? record.groupHistory : [];
+    const groupIds = new Set(groups.map((g) => g.id));
+    const groupHistory: string[] = [];
+    const seenGroupHistory = new Set<string>();
+    for (const entry of rawGroupHistory.slice(-MAX_WORKBENCH_GROUPS)) {
+      const id = boundedOptStr(entry, 120);
+      if (!id || !groupIds.has(id) || seenGroupHistory.has(id)) continue;
+      seenGroupHistory.add(id);
+      groupHistory.push(id);
+    }
+    if (!seenGroupHistory.has(activeGroupId)) groupHistory.push(activeGroupId);
     const rawSoloGroup = boundedOptStr(record.soloGroupId, 120);
     const soloGroupId = rawSoloGroup && groups.some((g) => g.id === rawSoloGroup) ? rawSoloGroup : null;
     return {
@@ -475,6 +498,7 @@ export function parsePersistedWorkbench(raw: string | null, dockedWidthPx: numbe
       dockedWidthPx: fallback.dockedWidthPx,
       groups,
       activeGroupId,
+      groupHistory,
       soloGroupId,
     };
   } catch {
@@ -499,6 +523,7 @@ function savePersistedWorkbench(workbench: WorkbenchState): void {
       groups: workbench.groups.map((group) => ({
         id: group.id,
         activeTabId: group.activeTabId,
+        ...(group.tabHistory && group.tabHistory.length > 0 ? { tabHistory: group.tabHistory } : {}),
         weight: group.weight,
         tabs: group.tabs.map((tab) => ({
           id: tab.id,
@@ -519,6 +544,7 @@ function savePersistedWorkbench(workbench: WorkbenchState): void {
         })),
       })),
       activeGroupId: workbench.activeGroupId,
+      ...(workbench.groupHistory && workbench.groupHistory.length > 0 ? { groupHistory: workbench.groupHistory } : {}),
       soloGroupId: workbench.soloGroupId,
     };
     window.localStorage.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify(payload));
@@ -544,26 +570,40 @@ function pruneWorkbenchBySnapshot(workbench: WorkbenchState, snapshot: CampusSna
       changed = true;
       continue;
     }
+    const liveTabIds = new Set(nextTabs.map((tab) => tab.id));
+    const prunedHistory = (group.tabHistory ?? []).filter((id) => liveTabIds.has(id));
+    const historyFallback = prunedHistory.length > 0 ? prunedHistory[prunedHistory.length - 1] : undefined;
     const activeTabId =
-      group.activeTabId && nextTabs.some((tab) => tab.id === group.activeTabId)
+      group.activeTabId && liveTabIds.has(group.activeTabId)
         ? group.activeTabId
-        : nextTabs[0]!.id;
+        : (historyFallback ?? nextTabs[0]!.id);
     if (activeTabId !== group.activeTabId) changed = true;
-    nextGroups.push(nextTabs.length === group.tabs.length && activeTabId === group.activeTabId ? group : { ...group, tabs: nextTabs, activeTabId });
+    const nextHistory = prunedHistory.filter((id) => id !== activeTabId);
+    nextHistory.push(activeTabId);
+    nextGroups.push(
+      nextTabs.length === group.tabs.length && activeTabId === group.activeTabId
+        ? group
+        : { ...group, tabs: nextTabs, activeTabId, tabHistory: nextHistory },
+    );
   }
   if (!changed) return workbench;
   if (nextGroups.length === 0) {
-    return { ...workbench, mode: "closed", groups: [], activeGroupId: null, soloGroupId: null };
+    return { ...workbench, mode: "closed", groups: [], activeGroupId: null, groupHistory: [], soloGroupId: null };
   }
+  const liveGroupIds = new Set(nextGroups.map((g) => g.id));
+  const prunedGroupHistory = (workbench.groupHistory ?? []).filter((id) => liveGroupIds.has(id));
+  const groupHistoryFallback = prunedGroupHistory.length > 0 ? prunedGroupHistory[prunedGroupHistory.length - 1] : undefined;
   const activeGroupId =
-    workbench.activeGroupId && nextGroups.some((g) => g.id === workbench.activeGroupId)
+    workbench.activeGroupId && liveGroupIds.has(workbench.activeGroupId)
       ? workbench.activeGroupId
-      : nextGroups[0]!.id;
+      : (groupHistoryFallback ?? nextGroups[0]!.id);
+  const nextGroupHistory = prunedGroupHistory.filter((id) => id !== activeGroupId);
+  nextGroupHistory.push(activeGroupId);
   const soloGroupId =
-    workbench.soloGroupId && nextGroups.some((g) => g.id === workbench.soloGroupId)
+    workbench.soloGroupId && liveGroupIds.has(workbench.soloGroupId)
       ? workbench.soloGroupId
       : null;
-  return { ...workbench, groups: nextGroups, activeGroupId, soloGroupId };
+  return { ...workbench, groups: nextGroups, activeGroupId, groupHistory: nextGroupHistory, soloGroupId };
 }
 
 export function motionPreferenceOf(override: boolean | null): MotionPreference {
@@ -1013,6 +1053,15 @@ useUiStore.subscribe((state, previous) => {
   }
   if (state.graphicsQuality !== previous.graphicsQuality) {
     applyGraphicsQuality(state.graphicsQuality);
+  }
+  if (state.workbench.groups !== previous.workbench.groups) {
+    const liveKeys = new Set<string>();
+    for (const group of state.workbench.groups) {
+      for (const tab of group.tabs) {
+        liveKeys.add(workbenchScrollTabKey(tab.id, tab.kind));
+      }
+    }
+    pruneWorkbenchScrollSnapshots(liveKeys);
   }
   if (
     state.workbench.mode !== previous.workbench.mode ||

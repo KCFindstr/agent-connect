@@ -75,13 +75,13 @@ function Item({ item, agent }: { item: TranscriptItem; agent: string }): ReactEl
           : null;
       if (stats?.isSummaryOnly) {
         return (
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border-2 border-gold/60 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
+          <div className="flex w-fit max-w-full flex-wrap items-center gap-x-2 gap-y-1 self-start rounded-xl border-[1.5px] border-gold/60 bg-parchment-elevated px-2 py-0.5 shadow-xs">
             <FileDiff size={13} aria-hidden="true" className="flex-none text-mint-deep" />
             <span className="min-w-0 truncate font-mono text-[12px] font-bold text-ink"><IsolatedLabel text={title} /></span>
             {fileCountLabel ? (
               <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
             ) : null}
-            <DiffStatCounts added={stats.added} removed={stats.removed} className="ms-auto flex-none" />
+            <DiffStatCounts added={stats.added} removed={stats.removed} className="flex-none" />
           </div>
         );
       }
@@ -109,10 +109,10 @@ function Item({ item, agent }: { item: TranscriptItem; agent: string }): ReactEl
     }
     case "approval":
       return (
-        <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl border-2 border-gold/60 bg-gold/8 px-2.5 py-1.5">
+        <div className="flex w-fit max-w-full min-w-0 flex-wrap items-center gap-2 self-start rounded-xl border-[1.5px] border-gold/60 bg-gold/8 px-2 py-1">
           <ShieldCheck size={14} aria-hidden="true" className="flex-none text-gold-deep" />
-          <span className="min-w-0 flex-1 basis-40 text-[12.5px] text-ink [overflow-wrap:anywhere]"><IsolatedLabel text={item.title} /></span>
-          {item.risk === null ? null : <GuildBadge size="sm" tone={RISK_TONE[item.risk]} variant="outline">{t(`approvals.risk.${item.risk}`)}</GuildBadge>}
+          <span className="min-w-0 text-[12.5px] text-ink [overflow-wrap:anywhere]"><IsolatedLabel text={item.title} /></span>
+          {item.risk === null ? null : <GuildBadge size="sm" tone={RISK_TONE[item.risk]} variant="outline" className="min-h-0 px-1.5 py-0.5 text-[10px]">{t(`approvals.risk.${item.risk}`)}</GuildBadge>}
           <span className="text-[12px] font-bold text-ink-soft">{item.chosen === null ? t("transcript.unanswered") : t(`history.chosen.${item.chosen}`)}</span>
         </div>
       );

@@ -43,6 +43,355 @@ pub struct ContainedWorkspaceFilePrefix {
     pub bytes: Vec<u8>,
 }
 
+/// Validates that a canonicalized host file path is not inside a sensitive credential/key
+/// directory or obvious secret file before allowing Remote PC (`companion:desktop`) read-only
+/// access outside the bound project workspace.
+///
+/// Callers MUST pass an already-canonicalized path (after resolving symlinks/junctions) so
+/// symlinks targeting blocked directories cannot bypass this check.
+pub fn check_remote_host_file_allowed(canonical_path: &Path) -> CoreResult<()> {
+    check_remote_host_file_allowed_with_data_dirs(canonical_path, &[])
+}
+
+/// Validates that a canonicalized host file path is not inside `extra_blocked_roots`
+/// (e.g. ACR's configured `data_dir` / `blobs_dir`), sensitive user/CLI credential paths,
+/// OS credential stores, shell histories, or secret files before allowing Remote PC
+/// (`companion:desktop`) read-only access outside the bound project workspace.
+pub fn check_remote_host_file_allowed_with_data_dirs(
+    canonical_path: &Path,
+    extra_blocked_roots: &[PathBuf],
+) -> CoreResult<()> {
+    let mut homes = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let canon = p.canonicalize().unwrap_or(p);
+                if !homes.contains(&canon) {
+                    homes.push(canon);
+                }
+            }
+        }
+    }
+    check_remote_host_file_allowed_with_context(canonical_path, &homes, extra_blocked_roots)
+}
+
+/// Testable core for `check_remote_host_file_allowed` with injectable user home directories.
+pub fn check_remote_host_file_allowed_with_homes(
+    canonical_path: &Path,
+    home_dirs: &[PathBuf],
+) -> CoreResult<()> {
+    check_remote_host_file_allowed_with_context(canonical_path, home_dirs, &[])
+}
+
+/// Full testable core for remote host file blocklist checks with injectable home directories
+/// and explicit blocked roots (such as `config.data_dir` / custom `ACR_DATA_DIR`).
+pub fn check_remote_host_file_allowed_with_context(
+    canonical_path: &Path,
+    home_dirs: &[PathBuf],
+    extra_blocked_roots: &[PathBuf],
+) -> CoreResult<()> {
+    let blocked = |reason: &str| {
+        CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!("remote host file access blocked for sensitive path: {reason}"),
+        )
+    };
+
+    let normalized_str = normalize_blocklist_path(canonical_path)?;
+    let segments: Vec<&str> = normalized_str
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Err(blocked("empty path"));
+    }
+
+    // 0. Block ACR's entire configured data/blobs roots outright (covers `ACR_DATA_DIR`,
+    // `run/local-user.token`, `run/dev-http.token`, `run/mcp-seat-*.json`, `vault.json`,
+    // `guild.sqlite*`, etc. regardless of filename or directory layout).
+    for root in extra_blocked_roots {
+        if let Ok(root_norm) = normalize_blocklist_path(root) {
+            let root_segs: Vec<&str> = root_norm.split('/').filter(|s| !s.is_empty()).collect();
+            if !root_segs.is_empty() && segments.starts_with(&root_segs) {
+                return Err(blocked("application data directory"));
+            }
+        }
+    }
+
+    // Strip optional leading Windows drive segment (`c:`) for OS-level path matching.
+    let (has_drive, after_drive): (bool, &[&str]) = if segments[0].len() == 2
+        && segments[0].as_bytes()[0].is_ascii_alphabetic()
+        && segments[0].as_bytes()[1] == b':'
+    {
+        (true, &segments[1..])
+    } else {
+        (false, &segments[..])
+    };
+
+    // 1. OS-level system credential / registry / secret paths.
+    const BLOCKED_UNIX_PREFIXES: &[&[&str]] = &[
+        &["etc", "shadow"],
+        &["etc", "gshadow"],
+        &["etc", "sudoers"],
+        &["etc", "sudoers.d"],
+        &["etc", "ssl", "private"],
+        &["etc", "security"],
+        &["root", ".ssh"],
+        &["root", ".gnupg"],
+        &["root", ".aws"],
+        &["root", ".kube"],
+        &["root", ".agent-connect"],
+    ];
+    const BLOCKED_WIN_PREFIXES: &[&[&str]] = &[
+        &["windows", "system32", "config"],
+        &["windows", "repair"],
+        &["windows", "ntds"],
+        &["programdata", "microsoft", "crypto"],
+        &["programdata", "microsoft", "vault"],
+    ];
+    if !has_drive {
+        for prefix in BLOCKED_UNIX_PREFIXES {
+            if after_drive.starts_with(prefix) {
+                return Err(blocked("system credential path"));
+            }
+        }
+        if after_drive.first() == Some(&"proc")
+            && after_drive
+                .get(2)
+                .is_some_and(|leaf| matches!(*leaf, "environ" | "mem" | "maps" | "root"))
+        {
+            return Err(blocked("process memory/environment"));
+        }
+    } else {
+        for prefix in BLOCKED_WIN_PREFIXES {
+            if after_drive.starts_with(prefix) {
+                return Err(blocked("Windows system credential store"));
+            }
+        }
+    }
+
+    // 2. Home-relative sensitive credential / key / browser-secret / ACR data directories.
+    const BLOCKED_HOME_PREFIXES: &[&[&str]] = &[
+        // ACR's entire default data directory (tokens, vault, SQLite + WAL/SHM, MCP configs).
+        &[".agent-connect"],
+        &["appdata", "roaming", "agent-connect"],
+        &["appdata", "local", "agent-connect"],
+        &["library", "application support", "agent-connect"],
+        &[".local", "share", "agent-connect"],
+        &[".config", "agent-connect"],
+        // Cloud, SSH, GPG, container, VCS, package manager, and IaC credentials.
+        &[".ssh"],
+        &[".gnupg"],
+        &[".aws"],
+        &[".kube"],
+        &[".azure"],
+        &[".gcloud"],
+        &[".config", "gcloud"],
+        &["appdata", "roaming", "gcloud"],
+        &[".docker"],
+        &[".config", "gh"],
+        &["appdata", "roaming", "github cli"],
+        &["appdata", "local", "github cli"],
+        &[".cargo", "credentials"],
+        &[".cargo", "credentials.toml"],
+        &[".terraform.d"],
+        &["appdata", "roaming", "terraform.d"],
+        &[".composer", "auth.json"],
+        &["appdata", "roaming", "composer", "auth.json"],
+        &[".gem", "credentials"],
+        &[".nuget", "nuget.config"],
+        &["appdata", "roaming", "nuget", "nuget.config"],
+        &[".m2", "settings.xml"],
+        &[".m2", "settings-security.xml"],
+        &[".gradle", "gradle.properties"],
+        &[".vault-token"],
+        &[".config", "opencode", "auth.json"],
+        &[".local", "share", "opencode", "auth.json"],
+        // Password managers & OS keyrings/keychains.
+        &[".password-store"],
+        &[".1password"],
+        &[".config", "1password"],
+        &[".bitwarden"],
+        &[".config", "bitwarden"],
+        &[".local", "share", "keyrings"],
+        &["library", "keychains"],
+        &["appdata", "local", "microsoft", "credentials"],
+        &["appdata", "roaming", "microsoft", "credentials"],
+        &["appdata", "roaming", "microsoft", "protect"],
+        &["appdata", "local", "microsoft", "vault"],
+        &["appdata", "roaming", "microsoft", "vault"],
+        &["appdata", "roaming", "microsoft", "systemcertificates"],
+        &["appdata", "roaming", "microsoft", "crypto"],
+        // PowerShell PSReadLine command history.
+        &[
+            "appdata",
+            "roaming",
+            "microsoft",
+            "windows",
+            "powershell",
+            "psreadline",
+        ],
+        // Browser credential / cookie profiles.
+        &["appdata", "local", "google", "chrome", "user data"],
+        &["appdata", "local", "microsoft", "edge", "user data"],
+        &["appdata", "local", "bravesoftware", "brave-browser", "user data"],
+        &["appdata", "roaming", "mozilla", "firefox", "profiles"],
+        &["library", "application support", "google", "chrome"],
+        &["library", "application support", "firefox", "profiles"],
+        &[".config", "google-chrome"],
+        &[".config", "chromium"],
+        &[".mozilla", "firefox"],
+    ];
+
+    let check_home_rel = |rel: &[&str]| -> CoreResult<()> {
+        for prefix in BLOCKED_HOME_PREFIXES {
+            if rel.starts_with(prefix) {
+                return Err(blocked("sensitive user credential directory"));
+            }
+        }
+        // Protect agent CLI credential/auth/token files under `.claude`, `.codex`, `.gemini`,
+        // and `.opencode`, while continuing to allow non-secret artifacts such as
+        // `.gemini/antigravity-cli/brain/...` screenshots and `.claude/projects/...` transcripts.
+        if let Some(&first) = rel.first() {
+            if matches!(first, ".claude" | ".codex" | ".gemini" | ".opencode") {
+                let leaf = rel.last().copied().unwrap_or("");
+                if matches!(
+                    leaf,
+                    ".credentials.json"
+                        | "credentials.json"
+                        | "auth.json"
+                        | "oauth_creds.json"
+                        | "google_accounts.json"
+                        | "accounts.json"
+                        | "tokens.json"
+                        | "token.json"
+                        | "api_key"
+                        | "api_keys.json"
+                ) || leaf.contains("credential")
+                    || leaf.contains("oauth")
+                    || leaf.contains("secret")
+                    || leaf.starts_with("auth.")
+                    || leaf.ends_with(".token")
+                {
+                    return Err(blocked("agent CLI credential file"));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // Match against explicit configured home directories.
+    for home in home_dirs {
+        if let Ok(home_norm) = normalize_blocklist_path(home) {
+            let home_segs: Vec<&str> = home_norm.split('/').filter(|s| !s.is_empty()).collect();
+            if !home_segs.is_empty() && segments.starts_with(&home_segs) {
+                check_home_rel(&segments[home_segs.len()..])?;
+            }
+        }
+    }
+    // Also match standard multi-user home layouts (`/home/<user>/...`, `/Users/<user>/...`, `<drive>:/users/<user>/...`).
+    if after_drive.len() >= 3 && matches!(after_drive[0], "home" | "users") {
+        check_home_rel(&after_drive[2..])?;
+    }
+
+    // 3. Standalone private keys, keystores, `.env*` secret files, shell histories, and
+    // credential filenames anywhere outside the bound workspace.
+    if let Some(&file_name) = after_drive.last() {
+        const BLOCKED_EXACT_NAMES: &[&str] = &[
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "id_ed25519_sk",
+            "id_ecdsa_sk",
+            ".netrc",
+            "_netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".pgpass",
+            "pgpass.conf",
+            ".dockercfg",
+            ".vault-token",
+            ".credentials.json",
+            "credentials.json",
+            "credentials.tfrc.json",
+            "oauth_creds.json",
+            "google_accounts.json",
+            "application_default_credentials.json",
+            "login data",
+            "logins.json",
+            "key4.db",
+            "cookies.sqlite",
+            "ntds.dit",
+            // Shell & REPL histories.
+            ".bash_history",
+            ".zsh_history",
+            ".sh_history",
+            ".fish_history",
+            ".csh_history",
+            ".tcsh_history",
+            ".python_history",
+            ".node_repl_history",
+            ".psql_history",
+            ".mysql_history",
+            ".sqlite_history",
+            ".irb_history",
+            "consolehost_history.txt",
+        ];
+        const BLOCKED_EXTENSIONS: &[&str] = &[
+            ".p12",
+            ".pfx",
+            ".kdbx",
+            ".keychain",
+            ".keychain-db",
+            ".jks",
+            ".keystore",
+            ".ppk",
+        ];
+        let is_dotenv_secret = file_name == ".env"
+            || (file_name.starts_with(".env.")
+                && !matches!(
+                    file_name,
+                    ".env.example"
+                        | ".env.sample"
+                        | ".env.template"
+                        | ".env.dist"
+                        | ".env.defaults"
+                ));
+        if is_dotenv_secret
+            || BLOCKED_EXACT_NAMES.contains(&file_name)
+            || BLOCKED_EXTENSIONS.iter().any(|ext| file_name.ends_with(ext))
+        {
+            return Err(blocked("private key, secret env, history, or credential file"));
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_blocklist_path(path: &Path) -> CoreResult<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!("UNC network paths are blocked for remote file access: {rest}"),
+        ));
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest
+    } else if raw.starts_with(r"\\") {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "UNC or device namespace paths are blocked for remote file access",
+        ));
+    } else {
+        raw.as_ref()
+    };
+    Ok(trimmed.replace('\\', "/").to_ascii_lowercase())
+}
+
 /// Validates and normalizes a relative workspace artifact path into clean non-traversal segments.
 pub fn validate_relative_artifact_segments(rel_path: &str) -> CoreResult<Vec<String>> {
     let rel = Path::new(rel_path);
@@ -209,6 +558,21 @@ pub fn read_contained_workspace_prefix(
     rel_path: &str,
     max_bytes: u64,
 ) -> CoreResult<ContainedWorkspaceFilePrefix> {
+    read_contained_workspace_prefix_verified(workspace_root, rel_path, max_bytes, |_| Ok(()))
+}
+
+/// Like [`read_contained_workspace_prefix`], but runs `verify_opened_path` against the live
+/// opened OS file handle's resolved final path BEFORE reading any bytes (eliminates symlink-swap
+/// TOCTOU races between path validation and file read).
+pub fn read_contained_workspace_prefix_verified<F>(
+    workspace_root: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+    verify_opened_path: F,
+) -> CoreResult<ContainedWorkspaceFilePrefix>
+where
+    F: FnOnce(&Path) -> CoreResult<()>,
+{
     if !workspace_root.is_absolute() {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
@@ -220,12 +584,14 @@ pub fn read_contained_workspace_prefix(
     let opened_meta = file
         .metadata()
         .map_err(|e| CoreError::Storage(format!("failed to stat opened workspace handle: {e}")))?;
-    if !opened_meta.is_file() || is_symlink_or_reparse(&opened_meta) {
+    if !is_regular_disk_file(&file, &opened_meta) {
         return Err(CoreError::rejected(
             RejectionCode::Forbidden,
             "opened workspace handle is not a regular non-reparse file",
         ));
     }
+    let opened_final_path = resolved_path_for_opened_file(&file, workspace_root, &clean_segments)?;
+    verify_opened_path(&opened_final_path)?;
 
     let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(max_usize).min(65536));
@@ -272,6 +638,66 @@ pub fn read_contained_workspace_prefix(
         truncated,
         bytes,
     })
+}
+
+fn resolved_path_for_opened_file(
+    file: &fs::File,
+    workspace_root: &Path,
+    clean_segments: &[String],
+) -> CoreResult<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = (workspace_root, clean_segments);
+        final_path_for_handle(file)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let proc_fd = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        if let Ok(target) = fs::read_link(&proc_fd) {
+            return Ok(target);
+        }
+        let canonical_root = fs::canonicalize(workspace_root).map_err(|e| {
+            CoreError::rejected(
+                RejectionCode::NotFound,
+                format!("cannot canonicalize file root: {e}"),
+            )
+        })?;
+        Ok(canonical_root.join(clean_segments.join("/")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::io::AsRawFd;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc != -1 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if len > 0 {
+                buf.truncate(len);
+                return Ok(PathBuf::from(OsString::from_vec(buf)));
+            }
+        }
+        let canonical_root = fs::canonicalize(workspace_root).map_err(|e| {
+            CoreError::rejected(
+                RejectionCode::NotFound,
+                format!("cannot canonicalize file root: {e}"),
+            )
+        })?;
+        Ok(canonical_root.join(clean_segments.join("/")))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = file;
+        let canonical_root = fs::canonicalize(workspace_root).map_err(|e| {
+            CoreError::rejected(
+                RejectionCode::NotFound,
+                format!("cannot canonicalize file root: {e}"),
+            )
+        })?;
+        Ok(canonical_root.join(clean_segments.join("/")))
+    }
 }
 
 /// Checks containment and regular-file status for a workspace path without reading file contents.
@@ -3419,5 +3845,111 @@ mod tests {
             .expect("verify html blob");
             assert_eq!(read_back, html);
         }
+    }
+
+    #[test]
+    fn remote_host_file_blocklist_allows_normal_and_blocks_sensitive_paths() {
+        let home = PathBuf::from(r"C:\Users\alice");
+        let unix_home = PathBuf::from("/home/alice");
+        let homes = vec![home.clone(), unix_home.clone()];
+        let extra_roots = vec![PathBuf::from(r"D:\CustomAcrData")];
+
+        // Allowed normal host files (including CLI artifact/brain screenshots, transcripts, and env templates).
+        for allowed in [
+            r"\\?\C:\Users\alice\.gemini\antigravity-cli\brain\sess-1\shot-01.png",
+            r"C:\Users\alice\.gemini\antigravity-cli\brain\sess-1\plan.md",
+            r"C:\Users\alice\Documents\notes.txt",
+            r"D:\Projects\other-repo\src\main.rs",
+            r"D:\Projects\other-repo\.env.example",
+            r"D:\CustomAcrData-other\README.md",
+            "/home/alice/.claude/projects/demo/transcript.jsonl",
+            "/tmp/build-output.log",
+        ] {
+            assert!(
+                check_remote_host_file_allowed_with_context(
+                    Path::new(allowed),
+                    &homes,
+                    &extra_roots
+                )
+                .is_ok(),
+                "expected allowed host path: {allowed}"
+            );
+        }
+
+        // Blocked sensitive directories, ACR data roots, CLI credentials, shell histories,
+        // `.env*`, OS credential hives, browser profiles, and private keys.
+        for blocked in [
+            r"\\?\C:\Users\alice\.ssh\id_ed25519",
+            r"C:\Users\alice\.ssh\config",
+            r"C:\Users\alice\.aws\credentials",
+            r"C:\Users\alice\.gnupg\secring.gpg",
+            r"C:\Users\alice\.kube\config",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials\DFBE70A7",
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            // ACR's own secrets (default `~/.agent-connect` AND custom `ACR_DATA_DIR`).
+            r"C:\Users\alice\.agent-connect\acr.db",
+            r"C:\Users\alice\.agent-connect\guild.sqlite-wal",
+            r"C:\Users\alice\.agent-connect\guild.sqlite-shm",
+            r"C:\Users\alice\.agent-connect\vault.json",
+            r"C:\Users\alice\.agent-connect\run\local-user.token",
+            r"C:\Users\alice\.agent-connect\run\dev-http.token",
+            r"C:\Users\alice\.agent-connect\run\mcp-seat-gemini-lead.json",
+            r"D:\CustomAcrData\run\local-user.token",
+            r"\\?\D:\CustomAcrData\vault.json",
+            // Agent CLI credentials.
+            r"C:\Users\alice\.claude\.credentials.json",
+            r"C:\Users\alice\.codex\auth.json",
+            r"C:\Users\alice\.gemini\oauth_creds.json",
+            r"C:\Users\alice\.gemini\google_accounts.json",
+            "/home/alice/.local/share/opencode/auth.json",
+            // Developer CLI credentials, histories, and `.env` files.
+            "/home/alice/.config/gh/hosts.yml",
+            r"C:\Users\alice\AppData\Roaming\GitHub CLI\hosts.yml",
+            "/home/alice/.cargo/credentials.toml",
+            "/home/alice/.terraform.d/credentials.tfrc.json",
+            "/home/alice/.bash_history",
+            "/home/alice/.zsh_history",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt",
+            r"D:\Projects\other-repo\.env",
+            r"D:\Projects\other-repo\.env.local",
+            r"D:\Projects\other-repo\.env.production",
+            // OS hives, network UNC, private keys, keystores.
+            r"C:\Windows\System32\config\SAM",
+            r"\\server\share\secret.txt",
+            "/home/alice/.ssh/known_hosts",
+            "/Users/bob/Library/Keychains/login.keychain-db",
+            "/etc/shadow",
+            "/proc/1/environ",
+            r"D:\Scratch\id_rsa",
+            r"D:\Scratch\.git-credentials",
+            r"D:\Scratch\secrets.kdbx",
+            r"D:\Scratch\cert.pfx",
+        ] {
+            let err = check_remote_host_file_allowed_with_context(
+                Path::new(blocked),
+                &homes,
+                &extra_roots,
+            )
+            .expect_err(&format!("expected blocked sensitive path: {blocked}"));
+            assert_eq!(
+                err.to_wire_rejection().code,
+                RejectionCode::Forbidden,
+                "blocked path must return Forbidden: {blocked}"
+            );
+        }
+
+        // Verify handle-level re-check rejects blocked files before reading bytes.
+        let tmp = TempDirGuard::new("acr-remote-host-blocklist");
+        let secret_file = tmp.0.join("vault.json");
+        fs::write(&secret_file, b"top-secret").expect("write vault.json");
+        let blocked_root = tmp.0.canonicalize().unwrap_or_else(|_| tmp.0.clone());
+        let err = read_contained_workspace_prefix_verified(
+            &tmp.0,
+            "vault.json",
+            1024,
+            |opened| check_remote_host_file_allowed_with_data_dirs(opened, &[blocked_root.clone()]),
+        )
+        .expect_err("opened handle inside blocked data_dir must be rejected");
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::Forbidden);
     }
 }

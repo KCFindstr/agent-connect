@@ -6,7 +6,7 @@
  * - Dev-only toggle (`walkOnDrop === true`): drops emit `mode === "walk"` so the character keeps
  *   their pre-drag position and walks across the 3D room to the drop target.
  */
-import { nearestFreeFloorPoint, planDragLanding, type LandingContext } from "./dragLanding";
+import { nearestFreeFloorPoint, planDragLanding, resolveDropTarget, type LandingContext } from "./dragLanding";
 import type { SeatPlacement } from "./furnitureGeometry";
 import type { GridPoint } from "./types";
 
@@ -101,6 +101,76 @@ export function runDragLandingTests(): { passed: number } {
   const crossPodRejected = planDragLanding({ kind: "station", objectId: "other-pod-desk", compatible: false }, { gx: 4.1, gz: 4.1 }, context(false));
   assert(crossPodRejected.mode === "direct" && crossPodRejected.home === null, "rejected cross-pod station preview stays direct in prod");
   assert(near(crossPodRejected.point.gx, PRIOR_HOME.gx) && near(crossPodRejected.point.gz, PRIOR_HOME.gz), "rejected cross-pod drop restores exact prior home");
+  passed += 1;
+
+  // 8. Held character drop targeting ignores tall furniture sprites behind the pointer and lands on open floor.
+  const compat = new Map<string, boolean>([
+    ["desk-claude", false],
+    ["desk-free", true],
+  ]);
+  const openFloorUnderHeld = resolveDropTarget({
+    held: true,
+    landing: { gx: 4.2, gz: 6.4 },
+    pointedObjectId: "desk-claude",
+    belowObjectId: null,
+    nearestCompatibleSeatId: null,
+    nearestIncompatibleSeatId: null,
+    compat,
+    floorOpen: true,
+    projectId: null,
+  });
+  assert(
+    openFloorUnderHeld.kind === "floor" && openFloorUnderHeld.gx === 4 && openFloorUnderHeld.gz === 6,
+    "held character landing on open floor must not be hijacked by an occupied desk behind the cursor",
+  );
+  // Direct footprint drop onto an occupied desk still reports that occupied station.
+  const directOccupiedDrop = resolveDropTarget({
+    held: true,
+    landing: { gx: 2.5, gz: 3.5 },
+    pointedObjectId: null,
+    belowObjectId: "desk-claude",
+    nearestCompatibleSeatId: null,
+    nearestIncompatibleSeatId: "desk-claude",
+    compat,
+    floorOpen: false,
+    projectId: "proj-1",
+  });
+  assert(
+    directOccupiedDrop.kind === "station" && directOccupiedDrop.objectId === "desk-claude" && !directOccupiedDrop.compatible,
+    "dropping directly onto an occupied station still surfaces the occupied target",
+  );
+  // Compatible seat snap wins over an adjacent incompatible seat.
+  const compatibleWins = resolveDropTarget({
+    held: true,
+    landing: { gx: 3.1, gz: 3.1 },
+    pointedObjectId: "desk-claude",
+    belowObjectId: null,
+    nearestCompatibleSeatId: "desk-free",
+    nearestIncompatibleSeatId: "desk-claude",
+    compat,
+    floorOpen: true,
+    projectId: "proj-1",
+  });
+  assert(
+    compatibleWins.kind === "station" && compatibleWins.objectId === "desk-free" && compatibleWins.compatible,
+    "compatible seat snap takes precedence over an adjacent occupied seat",
+  );
+  // Non-held fallback drag still honors pointer-ray station hit when pointer and ground coincide.
+  const pointerStation = resolveDropTarget({
+    held: false,
+    landing: { gx: 2.5, gz: 3.5 },
+    pointedObjectId: "desk-free",
+    belowObjectId: null,
+    nearestCompatibleSeatId: null,
+    nearestIncompatibleSeatId: null,
+    compat,
+    floorOpen: true,
+    projectId: "proj-1",
+  });
+  assert(
+    pointerStation.kind === "station" && pointerStation.objectId === "desk-free" && pointerStation.compatible,
+    "non-held drag resolves station under pointer ray",
+  );
   passed += 1;
 
   return { passed };

@@ -37,7 +37,7 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 
 - **Top-left (Guild Crest):** Connection status (`Daemon`, `Companion`, or `Demo`), pending approval badge, language switcher, and quick lighting mood selector.
 - **Top-right (Orb Cluster):** Quick access to **Guild Activity** (`Ctrl/Cmd+J`), **Project Showcase**, **Guild Whiteboard**, **Build Mode** (`Ctrl/Cmd+Shift+B`), **Treasury & Stats**, and **Settings** (`Ctrl/Cmd+,`).
-- **Bottom-center (Party Strip & Quick Prompt):** Live portrait cards showing active state, context fill, or quota window. Click a companion to open them in the **Guild Workbench** (right-click a character on the campus to jump directly to a specific tab), drag a portrait onto a station to reassign them, or press `/` to open **Quick Prompt** (`@mentions`, Project Talk routing, starter templates).
+- **Bottom-center (Party Strip & Quick Prompt):** Live portrait cards with an outer remaining-quota ring (reflecting the lower remaining percentage across 5-hour and 7-day windows) and a visual hover card showing both 5h/7d remaining quotas, model, and status. Click a companion to open them in the **Guild Workbench** (right-click a character on the campus to jump directly to a specific tab), drag a portrait onto a station to reassign them, or press `/` to open **Quick Prompt** (`@mentions`, Project Talk routing, starter templates).
 - **Bottom-right (Minimap) & Camera:** Click or drag the minimap to pan smoothly, drag/right-drag or use `WASD`/Arrows to pan, scroll/pinch or `+`/`-` to zoom, or hold `Space` while dragging.
 - **Zen Mode (`H`):** Hides all chrome while keeping pending approval alerts visible; press `H` or `Esc` to restore.
 - **Command Palette & History Search:** Press `Ctrl/Cmd+K` (`Ctrl/Cmd+Shift+P` / `F1`) to jump to any companion, project, modal, or action; press `Ctrl/Cmd+Shift+F` (`Ctrl/Cmd+F`) to search chat transcripts, turns, whiteboard posts, quests, and peer messages.
@@ -90,7 +90,7 @@ Personas adjust tone and phrasing (name, self-reference, user title, voice guida
 
 - **Collaboration Modes:** Choose **Guild Swarm** (open collaboration via Guild Whiteboard, `world_message_agent`, and mentions), **Native Team** (harness-native subagent/teamwork mechanisms with Guild visibility), or **Hybrid Isolated** (independent parallel work; only each model family's `Lead` posts to the shared Whiteboard).
 - **Project Talk:** Send one prompt to an entire pod. The **Chief of Staff** (or active lead fallback) or `@mentioned` companions coordinate on the shared thread, with file links resolving to each responding companion's worktree.
-- **Guild Whiteboard:** Docked or full-screen 3-column Workbench tab combining the `[Guild]` **Comms Feed** (including live read-only mirrors of Codex plans and Claude `TodoWrite` checklists), Kanban **Quest Checklist** (`To do`, `In progress`, `In review`, `Blocked`, `Done`), and **Pinned Artifacts**.
+- **Guild Whiteboard:** Docked or full-screen 3-column Workbench tab combining the `[Guild]` **Comms Feed** (including live read-only mirrors of Codex plans and Claude `TodoWrite` checklists), Kanban **Quest Checklist** with multi-select status filters (`To do`, `In progress`, `In review`, `Blocked`, `Done`), bulk status/assignee edits, and visual attachment cards in quest editing, plus **Pinned Artifacts**.
 - **Project Quests (Quest Bell):** Save reusable multi-step workflows with fillable input parameters and optional sequential execution.
 - **Agent Chains & Scope Isolation:** Configure `agentWakes`, per-project turns-per-minute limits, wake debounce windows, and **Agents stay within their project** (enabled by default) in **Settings -> Agents & Teamwork**; halt active wake chains anytime via **Stop** or **Stop all**.
 
@@ -119,7 +119,7 @@ You can set a project-wide default approval mode in **Project Showcase**. Intera
 
 ### Multi-Tab Workbench & Activity Rail
 
-- **Docked or Full-Screen:** Click any companion (`Ctrl/Cmd+B`) to open the **Guild Workbench** beside the 3D Guildhouse, drag its left edge to resize, or expand full-screen via the right-hand **Activity Rail** (up to **4 resizable split columns**; right-click tabs to **Duplicate Tab**, **Split Right**, or drag across columns).
+- **Docked or Full-Screen:** Click any companion (`Ctrl/Cmd+B`) to open the **Guild Workbench** beside the 3D Guildhouse, drag its left edge to resize, or expand full-screen via the right-hand **Activity Rail** (up to **4 resizable split columns**; right-click tabs to **Duplicate Tab**, **Split Right**, or drag across columns). Switching tabs preserves each tab's scroll position, and closing a tab returns to the most recently visited tab (MRU).
 - **Single-Row Seat Header:** Switch between **Conversation**, **Profile**, **Subagents**, **Changes & Artifacts**, and **Reward** without disturbing split layout (configure the default character click tab in **Settings -> Appearance & Audio**).
 - **Activity Rail:** Persistent 44px strip for 1-click access to Chat, Project Talk, Guild Whiteboard, Files & Artifacts, Changes, Activity, Split, Expand/Dock, and Close.
 
@@ -127,7 +127,7 @@ You can set a project-wide default approval mode in **Project Showcase**. Intera
 
 - **Live Pickers & Mentions:** Switch model, reasoning effort, and approval mode from the composer footer; type `/` for CLI skills, plugins, and `Plan` mode, `@` for fuzzy workspace files, and `#` for pinned artifacts.
 - **Attachments & Prompt Queue:** Attach via native file picker, clipboard paste, or drag-and-drop (up to 25 MiB per file, 20 files / 100 MiB per prompt on desktop; workspace files dropped on Windows become `@file` mentions). Queue additional prompts while a companion is busy, then edit, cancel, or **Steer** directly into the active turn.
-- **Live Task Lists & Peer Exchanges:** Expandable progress bar above the composer mirrors live CLI plans/to-dos; peer agent messages show clear outgoing (`Message to`) and incoming (`Message from`) direction cards alongside syntax-highlighted code, clickable workspace/local file links (including CLI temp paths; wrap paths with spaces in backticks or Markdown links), and hunk-numbered diffs.
+- **Semantic Tool Calls, Live Task Lists & Peer Exchanges:** Per-CLI command parsing turns raw JSON tool calls into compact, human-readable pills (with a one-click **View raw JSON** toggle). An expandable progress bar above the composer mirrors live CLI plans/to-dos; peer agent messages show clear outgoing (`Message to`) and incoming (`Message from`) direction cards alongside syntax-highlighted code, clickable workspace/local file links (including CLI temp paths and image previews up to 10 MiB; wrap paths with spaces in backticks or Markdown links), and hunk-numbered diffs.
 
 ### Interactive Code, Diff & Image Reviews
 
@@ -153,7 +153,7 @@ Both inline `html-artifact` chat embeds and artifacts pinned to the **Guild Whit
 
 ### Subagents & Rewards
 
-- **Subagents Tab:** Monitor spawned child agents with tier badges (`Direct thread`, `Steer via lead`, or `Approve & cancel only`) and inspect or approve child tool requests directly.
+- **Subagents Tab:** Monitor spawned child agents with tier badges (`Direct thread`, `Steer via lead`, or `Approve & cancel only`), view the lead's initial prompt and live background progress in each child's chat thread, and approve child tool requests directly. Reusable subagents stay visible in idle/sleeping standby (`Zzz`) with smooth entrance/exit animations until explicitly dismissed or reset.
 - **Reward Tab:** Grant treats or headpats for milestones and track each model family's Guild career stats and Guild Coins.
 
 ---
@@ -207,8 +207,8 @@ Remote access is **disabled by default**. When enabled, you can pair two access 
 
 1. Connect client and host on the same trusted Wi-Fi/LAN, Tailscale/WireGuard network, or HTTPS reverse proxy (direct LAN HTTP is unencrypted).
 2. In **Settings -> Remote Companion**, choose **Enable Companion**, then **Restart now**. The app detects your private IPv4 address, selects an available port starting at `41732`, and shows the URL.
-3. Set a passphrase (**minimum 6 characters**, Argon2id-hashed), choose **Pocket Companion** or **Remote PC** under **Pair a device**, and generate a short-lived 6-digit pairing code and QR/link.
-4. Open the link on your client browser, enter the 6-digit code and passphrase, and unlock. Sessions persist across refreshes and daemon restarts until you sign out or revoke the device.
+3. Set a passphrase (**minimum 8 characters with both letters and numbers**, Argon2id-hashed), then choose **Pocket Companion** or **Remote PC (Full Dev)** under **Connect a device** to display a permanent, high-contrast QR code and static access link (`/?mode=pocket` for Pocket Companion or the base origin for Remote PC; no 6-digit code or expiring countdown required).
+4. Scan the QR code or open the address on your client browser, enter your passphrase, and choose whether to check **Keep me signed in** (when unchecked, refreshing the page requires signing in again). Signed-in sessions persist until you click **Sign out** (in **Settings -> Remote Companion** or the Pocket Companion top bar) or revoke the device on the host. Remote PC read-only viewing of local host files outside a project workspace is protected by a canonical sensitive-path blocklist.
 
 Use **Custom address** to pick another private IPv4 interface or front the server with your own HTTPS proxy or Cloudflare Access tunnel (forwarding HTTP and WebSocket traffic to `http://127.0.0.1:41732`).
 
@@ -222,10 +222,10 @@ acr-daemon --companion-lan --web-dist /path/to/apps/web/dist
 # Or behind a Tailscale / Caddy / Nginx / Cloudflare Access HTTPS proxy:
 acr-daemon --companion-origin https://devbox.example.ts.net --web-dist /path/to/apps/web/dist
 
-# 2. Set the Companion passphrase (minimum 6 chars) over authenticated local IPC
+# 2. Set the Companion passphrase (minimum 8 chars, letters and numbers) over authenticated local IPC
 acr companion set-passphrase
 
-# 3. Generate a 6-digit Remote PC pairing code and URL (use --pocket for mobile)
+# 3. Optionally generate a scoped pairing link (use --pocket for mobile), or open the listener URL directly and sign in with your passphrase
 acr companion pair --desktop --ttl 300
 
 # 4. Inspect status or manage enrolled devices locally

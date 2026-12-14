@@ -1,4 +1,5 @@
-import type { BuiltinWakePrompt, WakePromptTemplate } from "@acr/shared-types";
+import type { BuiltinWakePrompt, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
+export type { ParsedToolCommand, ParsedToolOutput, ToolField } from "@acr/shared-types";
 export type { AutoWakeActiveHours, AutoWakeAudience, AutoWakeLayer, AutoWakeOverride, AutoWakePrompt, AutoWakeSettings, BuiltinWakePrompt, ResolvedAutoWake, WakePromptTemplate } from "@acr/shared-types";
 import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, StoppedChains } from "@acr/shared-types";
@@ -308,6 +309,10 @@ export interface ChatToolCallEntry extends ChatEntryBase {
   status: ToolCallStatus;
   /** The CLI's own tool category when it reports one (ACP kind: read, edit, execute...). */
   category?: string;
+  /** Semantic command structure parsed by the originating CLI / ACP vendor driver. */
+  parsedCommand?: ParsedToolCommand;
+  /** Decoded human-readable tool output parsed by the originating CLI / ACP vendor driver. */
+  parsedOutput?: ParsedToolOutput;
 }
 
 export interface ChatDiffEntry extends ChatEntryBase {
@@ -596,9 +601,9 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   revokeDevice(deviceId: DeviceId): Promise<void>;
   /** Desktop-only: hand the passphrase to the daemon (Argon2id there); plaintext never persists here. */
   setCompanionPassphrase(passphrase: string): Promise<SetCompanionPassphraseResponse>;
-  /** Desktop-only: a daemon-issued, daemon-stored pairing challenge (QR URL + 6-digit code). */
+  /** Desktop-only: a daemon-issued, daemon-stored pairing challenge (QR URL + challengeId). */
   createPairingChallenge(payload: CreatePairingChallengePayload): Promise<CreatePairingChallengeResponse>;
-  /** Desktop-only: cancels an outstanding pairing challenge server-side so its 6-digit code is invalidated. */
+  /** Desktop-only: cancels an outstanding pairing challenge server-side. */
   cancelPairingChallenge?(challengeId: string): Promise<boolean>;
   /** Seeded chat history (demo); real transports stream chat once the event bus lands. */
   getChatThreads(): Promise<ChatThreads>;

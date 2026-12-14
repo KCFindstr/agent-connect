@@ -752,6 +752,15 @@ export interface NameplateQuotaStat {
   confidence: QuotaConfidence;
 }
 
+export interface NameplateQuotaRow {
+  key: string;
+  bucket: string;
+  /** Remaining quota ratio in `0..1`, or `null` when unavailable/unreported. */
+  remaining: number | null;
+  resetsAt: string | null;
+  confidence: QuotaConfidence;
+}
+
 export interface NameplateContextStat {
   used: number;
   limit: number;
@@ -770,6 +779,7 @@ export interface NameplateHoverStats {
   sinceIso: string | null;
   activeSummary: string | null;
   quota: NameplateQuotaStat | null;
+  quotaRows?: readonly NameplateQuotaRow[];
   context: NameplateContextStat | null;
   usage: NameplateUsageStat | null;
   subagentCount: number;
@@ -820,6 +830,7 @@ export interface SubagentBadgeOverlayItem extends SeatOverlayItemBase {
   roleLabel: string;
   pendingApprovalCount: number;
   selected: boolean;
+  isIdle?: boolean;
 }
 
 /** Compact seated-agent summary shown inside the Project Carpet hover dossier card. */

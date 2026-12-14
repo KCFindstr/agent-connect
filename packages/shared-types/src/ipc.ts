@@ -256,7 +256,6 @@ export interface CompanionSetupView {
 
 export interface CreatePairingChallengeResponse {
   challengeId: string;
-  code: string;
   expiresAtMs: number;
   pairingUrl: string;
   scopes: string[];
@@ -438,10 +437,10 @@ export interface BuildUndoEntry {
 /** Companion enrollment request mirroring `EnrollDeviceRequest`. */
 export interface EnrollDeviceRequest {
   passphrase: string;
-  challengeId: string;
-  sixDigitCode: string;
+  challengeId?: string;
   deviceLabel: string;
   scopes?: string[];
+  rememberMe?: boolean;
 }
 
 /** Companion enrollment response mirroring `EnrollDeviceResponse`. */

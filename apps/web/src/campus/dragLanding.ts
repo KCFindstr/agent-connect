@@ -38,6 +38,70 @@ export interface LandingContext {
   originPoint?: GridPoint | null;
 }
 
+export interface DropTargetQuery {
+  /** True when a 3D character is lifted above its floor shadow (`dragPoint` exists). */
+  held: boolean;
+  /** Floor coordinates beneath the character's feet (or pointer ground point when not held). */
+  landing: GridPoint;
+  /** Station sprite hit by the pointer ray (only used when `!held`, where pointer == ground point). */
+  pointedObjectId: ObjectId | null;
+  /** Station whose footprint contains `floor(landing)`. */
+  belowObjectId: ObjectId | null;
+  /** Nearest compatible station seat anchor within the normal snap radius. */
+  nearestCompatibleSeatId: ObjectId | null;
+  /** Nearest occupied/incompatible station seat anchor within a tight direct-hit radius. */
+  nearestIncompatibleSeatId: ObjectId | null;
+  /** Compatibility map for seatable stations (`true` = seatable by this character, `false` = occupied/foreign). */
+  compat: ReadonlyMap<ObjectId, boolean> | null;
+  /** True when `floor(landing)` is walkable floor and not occupied by blocking furniture. */
+  floorOpen: boolean;
+  /** Project pod rug containing `landing`, if any. */
+  projectId: string | null;
+}
+
+/**
+ * Resolves the drop target for a dragged character.
+ *
+ * When a 3D character is lifted (`held === true`), its feet shadow (`landing`) sits well below the
+ * mouse pointer on screen; targeting strictly by `landing` prevents tall/dimmed furniture sprites
+ * behind the character's head from hijacking an open-floor drop and falsely reporting that another
+ * desk is occupied. Compatible nearby seats also take precedence over incompatible neighbors.
+ */
+export function resolveDropTarget(query: DropTargetQuery): CampusDropTarget {
+  const { compat, landing } = query;
+  if (!query.held && query.pointedObjectId !== null && compat?.has(query.pointedObjectId)) {
+    return {
+      kind: "station",
+      objectId: query.pointedObjectId,
+      compatible: compat.get(query.pointedObjectId) ?? false,
+    };
+  }
+  if (query.belowObjectId !== null && compat?.has(query.belowObjectId)) {
+    return {
+      kind: "station",
+      objectId: query.belowObjectId,
+      compatible: compat.get(query.belowObjectId) ?? false,
+    };
+  }
+  if (query.nearestCompatibleSeatId !== null && compat?.get(query.nearestCompatibleSeatId) === true) {
+    return { kind: "station", objectId: query.nearestCompatibleSeatId, compatible: true };
+  }
+  if (query.nearestIncompatibleSeatId !== null && compat?.has(query.nearestIncompatibleSeatId)) {
+    return {
+      kind: "station",
+      objectId: query.nearestIncompatibleSeatId,
+      compatible: compat.get(query.nearestIncompatibleSeatId) ?? false,
+    };
+  }
+  if (!query.floorOpen) return { kind: "none" };
+  return {
+    kind: "floor",
+    gx: Math.floor(landing.gx),
+    gz: Math.floor(landing.gz),
+    projectId: query.projectId,
+  };
+}
+
 export function planDragLanding(target: CampusDropTarget, release: GridPoint, ctx: LandingContext): DragLanding {
   const mode: DragLanding["mode"] = ctx.walkOnDrop ? "walk" : "direct";
   if (target.kind === "station" && target.compatible) {

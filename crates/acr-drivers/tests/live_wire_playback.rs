@@ -209,7 +209,7 @@ fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_sk
     }))
     .unwrap();
     let spawn_out = normalize_acp_frame(&f, &mut state, &spawn_frame);
-    assert_eq!(spawn_out.events.len(), 1);
+    assert_eq!(spawn_out.events.len(), 2);
     assert!(spawn_out.events[0].0, "Subagent Spawned must be on control lane");
     assert!(matches!(
         &spawn_out.events[0].1.event,
@@ -223,6 +223,18 @@ fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_sk
         } if child_id == "call_12094582542573895882"
             && nickname == "File Reader"
             && role_label == "research"
+    ));
+    assert!(spawn_out.events[1].0, "Subagent ChildPrompt must be on control lane");
+    assert!(matches!(
+        &spawn_out.events[1].1.event,
+        DriverEvent::ChildPrompt {
+            child_id,
+            item_id: Some(item_id),
+            text,
+            ..
+        } if child_id == "call_12094582542573895882"
+            && item_id == "step-0"
+            && text == "Read hello.txt and return its exact contents."
     ));
     assert!(state.active_subagents.contains_key("call_12094582542573895882"));
 
@@ -315,7 +327,8 @@ fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_sk
         ));
     }
 
-    // 3. Lead turn ends -> drain emits SubagentEvent::Completed on control lane.
+    // 3. Lead turn ends -> reusable launched Antigravity async subagent transitions to Idle
+    // (sleeping standby) instead of being prematurely retired, and wakes back to Running on send_message.
     let drained = drain_active_subagent_events(
         &f,
         &mut state,
@@ -328,12 +341,29 @@ fn agy_live_subagent_stays_alive_past_launch_ack_without_orphan_tool_card_and_sk
     assert!(matches!(
         &drained[0].1.event,
         DriverEvent::Subagent {
-            event: SubagentEvent::Completed { child_id, summary: None }
-        } if child_id == "call_12094582542573895882"
+            event: SubagentEvent::Updated {
+                child_id,
+                status_label,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
+        } if child_id == "call_12094582542573895882" && status_label == "Idle"
     ));
-    assert!(state.active_subagents.is_empty());
+    assert!(state.active_subagents.contains_key("call_12094582542573895882"));
+    assert!(state.active_subagents["call_12094582542573895882"].is_idle);
+
+    // Subsequent unrelated lead turn end must not spam duplicate Idle updates.
+    let drained_again = drain_active_subagent_events(
+        &f,
+        &mut state,
+        EventOrigin::LiveTurn,
+        &TurnOutcome::Completed,
+        Utc::now(),
+    );
+    assert!(drained_again.is_empty());
 
     // 4. HistoryReplay must SKIP subagent spawning.
+    state.active_subagents.clear();
     state.quarantining_load_replay = true;
     let replay_out = normalize_acp_frame(&f, &mut state, &spawn_frame);
     assert!(
@@ -435,7 +465,25 @@ fn agy_confirmed_stops_retire_only_the_requested_async_children() {
         Utc::now(),
     );
     assert_eq!(remaining.len(), 1);
+    assert!(matches!(
+        &remaining[0].1.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Updated {
+                child_id,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
+        } if child_id == "later"
+    ));
     assert!(state.pending_subagent_stops.is_empty());
+    // Explicit kill_all on a later turn retires the idle child cleanly.
+    send(&mut state, manage("kill-idle", "kill_all"));
+    let killed = send(&mut state, result("kill-idle", "completed"));
+    assert!(killed.iter().any(|(control, ev)| *control && matches!(
+        &ev.event,
+        DriverEvent::Subagent { event: SubagentEvent::Completed { child_id, .. } } if child_id == "later"
+    )));
+    assert!(state.active_subagents.is_empty());
 }
 
 #[tokio::test]
@@ -618,17 +666,21 @@ async fn agy_duplex_subagent_completes_on_end_turn_before_turn_terminal() {
             )
         })
         .expect("SubagentEvent::Spawned missing");
-    let completed_idx = control_events
+    let idle_idx = control_events
         .iter()
         .position(|ev| {
             matches!(
                 ev,
                 DriverEvent::Subagent {
-                    event: SubagentEvent::Completed { child_id, .. }
+                    event: SubagentEvent::Updated {
+                        child_id,
+                        lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                        ..
+                    }
                 } if child_id == "call_sub_duplex"
             )
         })
-        .expect("SubagentEvent::Completed missing");
+        .expect("SubagentEvent::Updated(Idle) missing");
     let terminal_idx = control_events
         .iter()
         .position(|ev| {
@@ -641,7 +693,7 @@ async fn agy_duplex_subagent_completes_on_end_turn_before_turn_terminal() {
             )
         })
         .expect("TurnTerminal missing");
-    assert!(spawned_idx < completed_idx && completed_idx < terminal_idx);
+    assert!(spawned_idx < idle_idx && idle_idx < terminal_idx);
 
     drop(session);
     let _ = tokio::time::timeout(Duration::from_millis(500), server).await;
@@ -1280,6 +1332,7 @@ fn claude_live_subagent_routes_task_progress_to_control_and_handles_missing_tool
                             child_id,
                             status_label,
                             active_tool,
+                            ..
                         }
                     } if child_id == "task_sub_1"
                         && status_label == "Reading hello.txt"
@@ -1611,4 +1664,227 @@ fn codex_collab_completion_does_not_duplicate_already_streamed_child_reply() {
         )),
         "child that never streamed directly must receive fallback collab AssistantSnapshot"
     );
+    // `wait(completed)` keeps reusable Codex collab threads alive in Idle standby until `close_agent`.
+    assert!(
+        collab_done_evs.iter().any(|(ctrl, ev)| *ctrl && matches!(
+            &ev.event,
+            DriverEvent::Subagent {
+                event: SubagentEvent::Updated {
+                    child_id,
+                    lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                    ..
+                }
+            } if child_id == "child-streamed"
+        )),
+        "Codex wait(completed) must keep reusable collab child idle instead of retiring it"
+    );
+    assert!(
+        !collab_done_evs.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::Subagent { event: SubagentEvent::Completed { .. } }
+        )),
+        "Codex wait(completed) must not prematurely emit SubagentEvent::Completed"
+    );
+
+    // Explicit `close_agent` retires the child cleanly.
+    let close_collab: CodexInboundFrame = serde_json::from_value(json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-root",
+            "turnId": "turn-root",
+            "item": {
+                "type": "collabAgentToolCall",
+                "id": "call-collab-close",
+                "tool": "close_agent",
+                "status": "completed",
+                "senderThreadId": "thread-root",
+                "receiverThreadIds": ["child-streamed"],
+                "agentsStates": {
+                    "child-streamed": { "status": "shutdown" }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let close_evs = normalize_codex_frame(&f, &mut state, &close_collab);
+    assert!(
+        close_evs.iter().any(|(ctrl, ev)| *ctrl && matches!(
+            &ev.event,
+            DriverEvent::Subagent { event: SubagentEvent::Completed { child_id, .. } } if child_id == "child-streamed"
+        )),
+        "Codex close_agent must retire the child with SubagentEvent::Completed"
+    );
+}
+
+#[test]
+fn agy_idle_subagent_wakes_on_send_message_and_one_shot_child_retires_on_turn_end() {
+    let mut state = AcpNormalizerState {
+        bound_session_id: Some("agy-wake".into()),
+        active_turn_id: Some("turn-1".into()),
+        is_antigravity: true,
+        ..Default::default()
+    };
+    let f = fence("agy-wake");
+    let send = |state: &mut AcpNormalizerState, update: Value| {
+        let frame = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "agy-wake", "update": update}
+        }))
+        .unwrap();
+        normalize_acp_frame(&f, state, &frame).events
+    };
+
+    // Launch reusable async child + receive launch ACK with conversationId.
+    send(
+        &mut state,
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "sub-async",
+            "name": "invoke_subagent", "status": "in_progress",
+            "rawInput": {"Role": "Scout", "TypeName": "research"}
+        }),
+    );
+    send(
+        &mut state,
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "sub-async",
+            "status": "completed", "rawOutput": {"conversationId": "conv-scout-1"}
+        }),
+    );
+
+    // Also launch an unacked/one-shot child (no launch ACK received before turn end).
+    send(
+        &mut state,
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "sub-oneshot",
+            "name": "task", "status": "in_progress",
+            "rawInput": {"subagent_type": "explore", "description": "One-shot helper"}
+        }),
+    );
+
+    let turn_end = drain_active_subagent_events(
+        &f,
+        &mut state,
+        EventOrigin::LiveTurn,
+        &TurnOutcome::Completed,
+        Utc::now(),
+    );
+    assert!(turn_end.iter().any(|(ctrl, ev)| *ctrl && matches!(
+        &ev.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Updated {
+                child_id,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
+        } if child_id == "sub-async"
+    )));
+    assert!(turn_end.iter().any(|(ctrl, ev)| *ctrl && matches!(
+        &ev.event,
+        DriverEvent::Subagent { event: SubagentEvent::Completed { child_id, .. } } if child_id == "sub-oneshot"
+    )));
+    assert!(state.active_subagents.contains_key("sub-async"));
+    assert!(!state.active_subagents.contains_key("sub-oneshot"));
+
+    // Next turn: lead calls send_message targeting `conv-scout-1` -> wakes child back to Running!
+    state.active_turn_id = Some("turn-2".into());
+    let wake_evs = send(
+        &mut state,
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call-msg-1",
+            "name": "send_message", "status": "in_progress",
+            "rawInput": {"Recipient": "conv-scout-1", "Message": "Check one more file"}
+        }),
+    );
+    assert!(wake_evs.iter().any(|(ctrl, ev)| *ctrl && matches!(
+        &ev.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Updated {
+                child_id,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Running),
+                ..
+            }
+        } if child_id == "sub-async"
+    )));
+    assert!(!state.active_subagents["sub-async"].is_idle);
+    assert_eq!(
+        state.subagent_wake_requests,
+        vec![("sub-async".to_string(), "turn-2".to_string())]
+    );
+}
+
+#[test]
+fn codex_idle_collab_children_evict_oldest_beyond_cap() {
+    let f = fence("seat-codex-idle-cap");
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("thread-root".to_string()),
+        ..Default::default()
+    };
+
+    let mut evicted_ids = Vec::new();
+    for idx in 0..18 {
+        let child_id = format!("thread-idle-{idx:02}");
+        let spawned: CodexInboundFrame = serde_json::from_value(json!({
+            "method": "thread/started",
+            "params": {
+                "thread": {
+                    "id": child_id,
+                    "source": {
+                        "subagent": {
+                            "thread_spawn": {
+                                "parent_thread_id": "thread-root"
+                            }
+                        }
+                    },
+                    "agentNickname": format!("Worker-{idx:02}"),
+                    "agentRole": "explorer"
+                }
+            }
+        }))
+        .unwrap();
+        normalize_codex_frame(&f, &mut state, &spawned);
+
+        let completed: CodexInboundFrame = serde_json::from_value(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-root",
+                "turnId": format!("turn-{idx:02}"),
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": format!("call-{idx:02}"),
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": "thread-root",
+                    "receiverThreadIds": [child_id],
+                    "agentsStates": {
+                        child_id.clone(): {
+                            "status": "completed",
+                            "message": "done"
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let evs = normalize_codex_frame(&f, &mut state, &completed);
+        for (is_ctrl, ev) in evs {
+            if is_ctrl {
+                if let DriverEvent::Subagent {
+                    event: SubagentEvent::Completed { child_id, .. },
+                } = ev.event
+                {
+                    evicted_ids.push(child_id);
+                }
+            }
+        }
+    }
+
+    assert_eq!(state.idle_collab_threads.len(), 16);
+    assert_eq!(
+        evicted_ids,
+        vec!["thread-idle-00".to_string(), "thread-idle-01".to_string()],
+        "oldest idle collab threads must be evicted once cap (16) is exceeded"
+    );
+    assert!(!state.is_known_lineage_thread("thread-idle-00"));
+    assert!(!state.is_known_lineage_thread("thread-idle-01"));
+    assert!(state.is_known_lineage_thread("thread-idle-17"));
 }

@@ -48,7 +48,6 @@ pub struct SetCompanionPassphraseResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CreatePairingChallengeResponse {
     pub challenge_id: String,
-    pub code: String,
     pub expires_at_ms: i64,
     pub pairing_url: String,
     pub scopes: Vec<String>,
@@ -508,7 +507,6 @@ pub async fn create_pairing_challenge(
         .map_err(|e| e.to_wire_rejection())?;
     Ok(CreatePairingChallengeResponse {
         challenge_id: ch.challenge_id,
-        code: ch.six_digit_code,
         expires_at_ms: ch.expires_at.timestamp_millis(),
         pairing_url,
         scopes: ch.authorized_scopes,

@@ -1026,6 +1026,16 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
         DriverEvent::TaskSummary { turn_id, text } => turn_id
             .len()
             .saturating_add(text.as_ref().map_or(0, String::len)),
+        DriverEvent::ChildPrompt {
+            turn_id,
+            child_id,
+            item_id,
+            text,
+        } => turn_id
+            .len()
+            .saturating_add(child_id.len())
+            .saturating_add(item_id.as_ref().map_or(0, String::len))
+            .saturating_add(text.len()),
         DriverEvent::AssistantSnapshot {
             turn_id,
             item_id,
@@ -1042,24 +1052,36 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
             tool_name,
             input,
             category,
+            parsed_command,
         } => turn_id
             .len()
             .saturating_add(child_id.as_ref().map_or(0, String::len))
             .saturating_add(tool_call_id.len())
             .saturating_add(tool_name.len())
             .saturating_add(category.as_ref().map_or(0, String::len))
-            .saturating_add(serde_json::to_string(input).map_or(256, |s| s.len())),
+            .saturating_add(serde_json::to_string(input).map_or(256, |s| s.len()))
+            .saturating_add(
+                parsed_command
+                    .as_ref()
+                    .map_or(0, |cmd| serde_json::to_string(cmd).map_or(128, |s| s.len())),
+            ),
         DriverEvent::ToolCompleted {
             turn_id,
             child_id,
             tool_call_id,
             output_summary,
+            parsed_output,
             ..
         } => turn_id
             .len()
             .saturating_add(child_id.as_ref().map_or(0, String::len))
             .saturating_add(tool_call_id.len())
-            .saturating_add(output_summary.as_ref().map_or(0, String::len)),
+            .saturating_add(output_summary.as_ref().map_or(0, String::len))
+            .saturating_add(
+                parsed_output
+                    .as_ref()
+                    .map_or(0, |out| serde_json::to_string(out).map_or(128, |s| s.len())),
+            ),
         DriverEvent::FileEdited {
             turn_id,
             path,

@@ -228,7 +228,10 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
     case "tool_call":
       return {
         ...base, kind: "tool_call", seatId, toolName: entry.toolName, title: entry.toolName,
-        input: entry.input, output: entry.output, ...(entry.category ? { category: entry.category } : {}),
+        input: entry.input, output: entry.output,
+        ...(entry.category ? { category: entry.category } : {}),
+        ...(entry.parsedCommand ? { parsedCommand: entry.parsedCommand } : {}),
+        ...(entry.parsedOutput ? { parsedOutput: entry.parsedOutput } : {}),
         status: entry.succeeded === true ? "succeeded" : entry.succeeded === false || turnStatus !== "streaming" ? "failed" : "running",
       };
     case "plan":

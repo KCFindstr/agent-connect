@@ -467,6 +467,7 @@ impl DriverSession for FakeSession {
                             turn_id: turn_id.clone(), child_id: None, tool_call_id: "tool-1".into(), tool_name: "Check".into(),
                             input: serde_json::json!({ "password": "hidden-password", "target": "workspace" }),
                             category: None,
+                            parsed_command: None,
                         }));
                         self.delta_tx.send(envelope(
                             child.clone(),
@@ -485,6 +486,7 @@ impl DriverSession for FakeSession {
                                 tool_call_id: "tool-1".into(),
                                 succeeded: true,
                                 output_summary: Some("Tool output ghp_test_secret".into()),
+                                parsed_output: None,
                             },
                         ));
                         self.delta_tx.send(envelope(

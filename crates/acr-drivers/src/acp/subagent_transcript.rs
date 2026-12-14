@@ -239,6 +239,7 @@ pub(crate) struct AgyTranscriptParserState {
     emitted_steps: HashSet<u64>,
     emitted_send_message_reports: HashSet<u64>,
     skipping_oversized_line: bool,
+    settled_idle: bool,
 }
 
 /// Parses one JSONL line from an Antigravity subagent `transcript.jsonl` into `DriverEvent`s.
@@ -276,8 +277,23 @@ pub(crate) fn parse_agy_transcript_line(
 
     match step_type {
         "SYSTEM_MESSAGE" | "USER_INPUT" => {
-            if step_id == 0 {
-                if let Some(raw) = obj.get("content").and_then(Value::as_str) {
+            state.settled_idle = false;
+            if let Some(raw) = obj.get("content").and_then(Value::as_str) {
+                if let Some(full_prompt) = extract_subagent_prompt_body(raw) {
+                    let mut text = String::new();
+                    crate::protocol::append_bounded_text(
+                        &mut text,
+                        &redact_sensitive_text(&full_prompt),
+                        MAX_ASSISTANT_TEXT_BYTES,
+                    );
+                    events.push(DriverEvent::ChildPrompt {
+                        turn_id: turn_id.to_owned(),
+                        child_id: child_id.to_owned(),
+                        item_id: Some(format!("step-{step_id}")),
+                        text,
+                    });
+                }
+                if step_id == 0 {
                     if let Some(brief) = extract_subagent_task_brief(raw) {
                         events.push(DriverEvent::TaskSummary {
                             turn_id: turn_id.to_owned(),
@@ -288,6 +304,7 @@ pub(crate) fn parse_agy_transcript_line(
             }
         }
         "PLANNER_RESPONSE" => {
+            let mut has_tool_calls = false;
             if let Some(thinking) = obj
                 .get("thinking")
                 .and_then(Value::as_str)
@@ -311,6 +328,7 @@ pub(crate) fn parse_agy_transcript_line(
 
             let mut send_message_text: Option<String> = None;
             if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+                has_tool_calls = !calls.is_empty();
                 for (call_idx, call) in calls.iter().enumerate() {
                     let Some(name) = call
                         .get("name")
@@ -339,13 +357,28 @@ pub(crate) fn parse_agy_transcript_line(
                     state
                         .pending_tools
                         .push_back((tool_call_id.clone(), name.to_owned()));
+                    let category = infer_agy_tool_category(name);
+                    let parsed_command = Some(
+                        crate::tool_parser::ToolCommandParser::parse_command(
+                            &crate::tool_parser::ACP_ANTIGRAVITY_TOOL_PARSER,
+                            &crate::tool_parser::ToolCommandContext {
+                                tool_name: name,
+                                native_name: Some(name),
+                                title: None,
+                                category: category.as_deref(),
+                                input: &decoded_args,
+                                locations: None,
+                            },
+                        ),
+                    );
                     events.push(DriverEvent::ToolStarted {
                         turn_id: turn_id.to_owned(),
                         child_id: Some(child_id.to_owned()),
                         tool_call_id,
                         tool_name: name.to_owned(),
                         input: decoded_args,
-                        category: infer_agy_tool_category(name),
+                        category,
+                        parsed_command,
                     });
                 }
             }
@@ -384,9 +417,21 @@ pub(crate) fn parse_agy_transcript_line(
                     });
                 }
             }
+            let step_in_progress = matches!(
+                obj.get("status").and_then(Value::as_str),
+                Some("RUNNING" | "IN_PROGRESS" | "PENDING")
+            );
+            let has_reply_content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            state.settled_idle =
+                !has_tool_calls && !step_in_progress && state.pending_tools.is_empty() && has_reply_content;
         }
         "GENERIC" => {
-            if let Some((tool_call_id, _tool_name)) = state.pending_tools.pop_front() {
+            state.settled_idle = false;
+            if let Some((tool_call_id, tool_name)) = state.pending_tools.pop_front() {
                 let raw = obj.get("content").and_then(Value::as_str).unwrap_or("");
                 let cleaned = strip_agy_step_timestamps(raw);
                 let mut summary = String::new();
@@ -401,16 +446,24 @@ pub(crate) fn parse_agy_transcript_line(
                     obj.get("status").and_then(Value::as_str),
                     Some("ERROR" | "FAILED" | "CANCELLED")
                 );
+                let output_summary = if summary.is_empty() {
+                    None
+                } else {
+                    Some(summary)
+                };
+                let parsed_output = crate::tool_parser::ToolCommandParser::parse_output(
+                    &crate::tool_parser::ACP_ANTIGRAVITY_TOOL_PARSER,
+                    &tool_name,
+                    None,
+                    output_summary.as_deref(),
+                );
                 events.push(DriverEvent::ToolCompleted {
                     turn_id: turn_id.to_owned(),
                     child_id: Some(child_id.to_owned()),
                     tool_call_id,
                     succeeded,
-                    output_summary: if summary.is_empty() {
-                        None
-                    } else {
-                        Some(summary)
-                    },
+                    output_summary,
+                    parsed_output,
                 });
             }
         }
@@ -463,7 +516,7 @@ fn strip_agy_step_timestamps(raw: &str) -> &str {
     rest.trim()
 }
 
-fn extract_subagent_task_brief(raw: &str) -> Option<String> {
+fn extract_subagent_prompt_body(raw: &str) -> Option<String> {
     let body = if let Some((_, after)) = raw.split_once("content=") {
         after
             .split_once("</SYSTEM_MESSAGE>")
@@ -472,6 +525,16 @@ fn extract_subagent_task_brief(raw: &str) -> Option<String> {
     } else {
         raw
     };
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn extract_subagent_task_brief(raw: &str) -> Option<String> {
+    let body = extract_subagent_prompt_body(raw)?;
     let first_line = body
         .lines()
         .map(str::trim)
@@ -789,6 +852,7 @@ struct ChildLaunchAck {
 struct RunningChildTailer {
     stop_tx: watch::Sender<bool>,
     ack_tx: watch::Sender<ChildLaunchAck>,
+    turn_tx: watch::Sender<String>,
     handle: JoinHandle<()>,
 }
 
@@ -842,6 +906,15 @@ impl AgySubagentTailerManager {
         }
     }
 
+    /// Updates an idle child tailer's active `turn_id` and nudges an immediate poll when
+    /// `send_message` wakes the child on a subsequent lead turn.
+    pub(crate) async fn wake_child(&self, child_id: &str, turn_id: &str) {
+        let guard = self.tailers.lock().await;
+        if let Some(tailer) = guard.get(child_id) {
+            let _ = tailer.turn_tx.send(turn_id.to_owned());
+        }
+    }
+
     /// Pre-seeds all historical subagent conversation IDs already present in a resumed parent's
     /// `transcript.jsonl` so future subagents can never mis-correlate to old history.
     pub(crate) async fn seed_existing_parent_launches(&self, parent_session_id: &str) {
@@ -892,6 +965,7 @@ impl AgySubagentTailerManager {
             ack_received: initial_conv_id.is_some(),
             authoritative_conversation_id: initial_conv_id.clone(),
         });
+        let (turn_tx, mut turn_rx) = watch::channel(req.turn_id.clone());
         let claimed = Arc::clone(&self.claimed_conv_ids);
         let ambiguous_fallback_ids = Arc::clone(&self.ambiguous_fallback_ids);
         let pending_requests = Arc::clone(&self.pending_requests);
@@ -1043,7 +1117,7 @@ impl AgySubagentTailerManager {
                 if let Some(ref cid) = conv_id {
                     if let Some(path) = safe_transcript_path(&brain_dir, cid) {
                         let read_child = req.child_id.clone();
-                        let read_turn = req.turn_id.clone();
+                        let read_turn = turn_rx.borrow().clone();
                         let mut parser_taken = std::mem::take(&mut parser);
                         let mut cur_offset = offset;
                         let res = tokio::task::spawn_blocking(move || {
@@ -1078,11 +1152,48 @@ impl AgySubagentTailerManager {
                             }
                             offset = next_offset;
                             parser = next_parser;
+                            let settled_idle_after_batch = !events.is_empty() && parser.settled_idle;
+                            if !events.is_empty() && !stopping && !settled_idle_after_batch {
+                                let woke_from_idle = {
+                                    let mut norm = normalizer.lock().await;
+                                    match norm.active_subagents.get_mut(&req.child_id) {
+                                        Some(active) if active.is_idle => {
+                                            active.is_idle = false;
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if woke_from_idle {
+                                    let wake_ev = FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Child {
+                                            child_id: req.child_id.clone(),
+                                            native_thread_id: Some(cid.clone()),
+                                        },
+                                        origin: EventOrigin::LiveTurn,
+                                        emitted_at: Utc::now(),
+                                        event: DriverEvent::Subagent {
+                                            event: crate::protocol::SubagentEvent::Updated {
+                                                child_id: req.child_id.clone(),
+                                                status_label: "Running".to_owned(),
+                                                active_tool: None,
+                                                lifecycle_state: Some(
+                                                    acr_core::domain::SubagentLifecycleState::Running,
+                                                ),
+                                            },
+                                        },
+                                    };
+                                    let _ = emit_fenced_event(&control_tx, &delta_tx, true, wake_ev)
+                                        .await;
+                                }
+                            }
                             for (emitted_at, event) in events {
                                 let is_control = matches!(
                                     event,
                                     DriverEvent::AssistantSnapshot { .. }
                                         | DriverEvent::TaskSummary { .. }
+                                        | DriverEvent::ChildPrompt { .. }
                                 );
                                 let envelope = FencedDriverEvent {
                                     fence: fence.clone(),
@@ -1105,6 +1216,41 @@ impl AgySubagentTailerManager {
                                     return;
                                 }
                             }
+                            if settled_idle_after_batch && !stopping {
+                                let transitioned_to_idle = {
+                                    let mut norm = normalizer.lock().await;
+                                    match norm.active_subagents.get_mut(&req.child_id) {
+                                        Some(active) if active.is_async_launch => {
+                                            active.is_idle = true;
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if transitioned_to_idle {
+                                    let idle_ev = FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Child {
+                                            child_id: req.child_id.clone(),
+                                            native_thread_id: Some(cid.clone()),
+                                        },
+                                        origin: EventOrigin::LiveTurn,
+                                        emitted_at: Utc::now(),
+                                        event: DriverEvent::Subagent {
+                                            event: crate::protocol::SubagentEvent::Updated {
+                                                child_id: req.child_id.clone(),
+                                                status_label: "Idle".to_owned(),
+                                                active_tool: None,
+                                                lifecycle_state: Some(
+                                                    acr_core::domain::SubagentLifecycleState::Idle,
+                                                ),
+                                            },
+                                        },
+                                    };
+                                    let _ = emit_fenced_event(&control_tx, &delta_tx, true, idle_ev)
+                                        .await;
+                                }
+                            }
                         }
                     }
                 }
@@ -1115,6 +1261,11 @@ impl AgySubagentTailerManager {
                 tokio::select! {
                     _ = interval.tick() => {}
                     changed = ack_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = turn_rx.changed() => {
                         if changed.is_err() {
                             break;
                         }
@@ -1142,6 +1293,7 @@ impl AgySubagentTailerManager {
             RunningChildTailer {
                 stop_tx,
                 ack_tx,
+                turn_tx,
                 handle,
             },
         );
@@ -1207,12 +1359,19 @@ mod tests {
     #[test]
     fn parses_agy_subagent_transcript_steps_and_unwraps_double_encoded_args() {
         let mut state = AgyTranscriptParserState::default();
-        let line0 = r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-13T19:22:59Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent content=Inspect attachment flow across clients.\n</SYSTEM_MESSAGE>"}"#;
+        let line0 = r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-13T19:22:59Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent content=Inspect attachment flow across clients.\nLine two with details.\n</SYSTEM_MESSAGE>"}"#;
         let (_, ev0) = parse_agy_transcript_line(line0, "child-1", "turn-1", &mut state);
         assert!(matches!(
             &ev0[..],
-            [DriverEvent::TaskSummary { text: Some(t), .. }] if t == "Inspect attachment flow across clients."
+            [
+                DriverEvent::ChildPrompt { child_id, item_id: Some(id), text, .. },
+                DriverEvent::TaskSummary { text: Some(brief), .. },
+            ] if child_id == "child-1"
+                && id == "step-0"
+                && text == "Inspect attachment flow across clients.\nLine two with details."
+                && brief == "Inspect attachment flow across clients."
         ));
+        assert!(!state.settled_idle);
 
         let line1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T19:23:00Z","thinking":"Checking tauriBridge first.","tool_calls":[{"name":"read_file","args":{"Path":"\"D:\\\\Project\\\\a.ts\"","StartLine":"1"}}]}"#;
         let (_, ev1) = parse_agy_transcript_line(line1, "child-1", "turn-1", &mut state);
@@ -1245,6 +1404,24 @@ mod tests {
             e,
             DriverEvent::AssistantSnapshot { text, .. } if text == "All three transports verified."
         )));
+        assert!(!state.settled_idle);
+
+        // Generic result for send_message + final text-only PLANNER_RESPONSE -> settled_idle = true.
+        let line4 = r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-13T19:23:06Z","content":"Message sent."}"#;
+        let _ = parse_agy_transcript_line(line4, "child-1", "turn-1", &mut state);
+        let line5 = r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T19:23:07Z","content":"Report sent to parent."}"#;
+        let _ = parse_agy_transcript_line(line5, "child-1", "turn-1", &mut state);
+        assert!(state.settled_idle);
+
+        // Follow-up wake message at step_index > 0 also emits a visible ChildPrompt and clears idle.
+        let line6 = r#"{"step_index":6,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-13T19:24:00Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent content=Check one more file please.\n</SYSTEM_MESSAGE>"}"#;
+        let (_, ev6) = parse_agy_transcript_line(line6, "child-1", "turn-2", &mut state);
+        assert!(matches!(
+            &ev6[..],
+            [DriverEvent::ChildPrompt { child_id, item_id: Some(id), text, .. }]
+                if child_id == "child-1" && id == "step-6" && text == "Check one more file please."
+        ));
+        assert!(!state.settled_idle);
     }
 
     #[test]

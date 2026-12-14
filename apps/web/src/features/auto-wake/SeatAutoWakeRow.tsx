@@ -8,7 +8,7 @@ import {
   type SeatRuntimeSnapshot,
 } from "@acr/shared-types";
 import type { ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
@@ -55,18 +55,34 @@ export function SeatAutoWakeRow({ seat, runtime, disabled }: SeatAutoWakeRowProp
   );
   const [customMinutes, setCustomMinutes] = useState(String(resolved.intervalMinutes ?? 45));
   const [promptOpen, setPromptOpen] = useState(override.prompt !== undefined);
+  const customInputRef = useRef<HTMLInputElement>(null);
+  const prevSeatIdRef = useRef(seat.seatId);
+  const prevIntervalRef = useRef<number | null | undefined>(override.intervalMinutes);
+  const prevPromptRef = useRef(override.prompt);
 
   useEffect(() => {
-    const isCustom =
-      override.intervalMinutes !== undefined &&
-      override.intervalMinutes !== null &&
-      !(AUTO_WAKE_PRESET_MINUTES as readonly number[]).includes(override.intervalMinutes);
-    setCustomMode(isCustom);
-    if (override.intervalMinutes !== undefined && override.intervalMinutes !== null) {
-      setCustomMinutes(String(override.intervalMinutes));
+    const seatChanged = prevSeatIdRef.current !== seat.seatId;
+    const intervalChanged = prevIntervalRef.current !== override.intervalMinutes;
+    const promptChanged = prevPromptRef.current !== override.prompt;
+    if (seatChanged || intervalChanged) {
+      prevIntervalRef.current = override.intervalMinutes;
+      const isCustom =
+        override.intervalMinutes !== undefined &&
+        override.intervalMinutes !== null &&
+        !(AUTO_WAKE_PRESET_MINUTES as readonly number[]).includes(override.intervalMinutes);
+      setCustomMode(isCustom);
+      if (override.intervalMinutes !== undefined && override.intervalMinutes !== null) {
+        setCustomMinutes(String(override.intervalMinutes));
+      } else if (seatChanged) {
+        setCustomMinutes(String(resolved.intervalMinutes ?? 45));
+      }
     }
-    setPromptOpen(override.prompt !== undefined);
-  }, [seat.seatId, override.intervalMinutes, override.prompt]);
+    if (seatChanged || promptChanged) {
+      prevPromptRef.current = override.prompt;
+      setPromptOpen(override.prompt !== undefined);
+    }
+    prevSeatIdRef.current = seat.seatId;
+  }, [seat.seatId, override.intervalMinutes, override.prompt, resolved.intervalMinutes]);
 
   const saveOverride = (next: Partial<AutoWakeOverride>): void => {
     const merged = cleanAutoWakeOverride({ ...override, ...next });
@@ -143,9 +159,14 @@ export function SeatAutoWakeRow({ seat, runtime, disabled }: SeatAutoWakeRowProp
             saveOverride({ intervalMinutes: null });
           } else if (next === CUSTOM) {
             setCustomMode(true);
-            const parsed = clampIntervalMinutes(Number(customMinutes) || 45);
-            setCustomMinutes(String(parsed));
-            saveOverride({ intervalMinutes: parsed });
+            const seed = clampIntervalMinutes(Number(customMinutes) || resolved.intervalMinutes || 45);
+            setCustomMinutes(String(seed));
+            if (typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => {
+                customInputRef.current?.focus();
+                customInputRef.current?.select();
+              });
+            }
           } else {
             setCustomMode(false);
             saveOverride({ intervalMinutes: Number(next) });
@@ -156,6 +177,7 @@ export function SeatAutoWakeRow({ seat, runtime, disabled }: SeatAutoWakeRowProp
       {customMode ? (
         <div className="flex items-center gap-1.5">
           <input
+            ref={customInputRef}
             type="number"
             min={AUTO_WAKE_MIN_INTERVAL_MINUTES}
             max={AUTO_WAKE_MAX_INTERVAL_MINUTES}

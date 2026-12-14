@@ -36,6 +36,7 @@ export const zhCNCampus = {
   "campus.overlay.mentioned": "被提及",
   "campus.overlay.inspect": "查看 {name}",
   "campus.overlay.subagent": "{nickname} · {role}",
+  "campus.overlay.subagentIdle": "{nickname} · {role}（待命休眠）",
   "campus.overlay.preview": "实时预览",
   "campus.projectTag.open": "打开 {name} 的项目对话",
   "campus.projectTag.seats": "活跃席位：{count}",

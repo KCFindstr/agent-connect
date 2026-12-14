@@ -46,6 +46,20 @@ pub(super) struct PinnedSessionHandle {
     pub cwd: String,
 }
 
+fn evict_one_subagent_if_full(subagents: &mut Vec<SubagentSummary>) {
+    if subagents.len() < MAX_SUBAGENTS_PER_SEAT {
+        return;
+    }
+    if let Some(idle_idx) = subagents
+        .iter()
+        .position(|s| s.lifecycle_state == acr_core::domain::SubagentLifecycleState::Idle)
+    {
+        subagents.remove(idle_idx);
+    } else if !subagents.is_empty() {
+        subagents.remove(0);
+    }
+}
+
 impl RuntimeManager {
     pub(super) async fn apply_background_task_started(
         &self,
@@ -252,10 +266,9 @@ impl RuntimeManager {
                         existing.status_label = "Running".to_owned();
                         existing.active_tool = None;
                         existing.pending_approval_count = pending_approval_count;
+                        existing.lifecycle_state = acr_core::domain::SubagentLifecycleState::Running;
                     } else {
-                        if runtime.subagents.len() >= MAX_SUBAGENTS_PER_SEAT {
-                            runtime.subagents.remove(0);
-                        }
+                        evict_one_subagent_if_full(&mut runtime.subagents);
                         runtime.subagents.push(SubagentSummary {
                             child_id: child_id.clone(),
                             parent_seat_id: seat_id.to_owned(),
@@ -270,6 +283,7 @@ impl RuntimeManager {
                             status_label: "Running".to_owned(),
                             active_tool: None,
                             pending_approval_count,
+                            lifecycle_state: acr_core::domain::SubagentLifecycleState::Running,
                         });
                     }
                     runtime.updated_at = Utc::now();
@@ -279,9 +293,21 @@ impl RuntimeManager {
                     child_id,
                     status_label,
                     active_tool,
+                    lifecycle_state,
                 } => {
                     let pending_approval_count =
                         pending_approval_count_for_child(&runtime.pending_approvals, child_id);
+                    let inferred_state = |fallback: acr_core::domain::SubagentLifecycleState| {
+                        lifecycle_state.unwrap_or_else(|| {
+                            if status_label.eq_ignore_ascii_case("idle") {
+                                acr_core::domain::SubagentLifecycleState::Idle
+                            } else if active_tool.is_some() {
+                                acr_core::domain::SubagentLifecycleState::Running
+                            } else {
+                                fallback
+                            }
+                        })
+                    };
                     if let Some(existing) = runtime
                         .subagents
                         .iter_mut()
@@ -290,10 +316,9 @@ impl RuntimeManager {
                         existing.status_label = status_label.clone();
                         existing.active_tool = active_tool.clone();
                         existing.pending_approval_count = pending_approval_count;
+                        existing.lifecycle_state = inferred_state(existing.lifecycle_state);
                     } else {
-                        if runtime.subagents.len() >= MAX_SUBAGENTS_PER_SEAT {
-                            runtime.subagents.remove(0);
-                        }
+                        evict_one_subagent_if_full(&mut runtime.subagents);
                         runtime.subagents.push(SubagentSummary {
                             child_id: child_id.clone(),
                             parent_seat_id: seat_id.to_owned(),
@@ -310,6 +335,9 @@ impl RuntimeManager {
                             status_label: status_label.clone(),
                             active_tool: active_tool.clone(),
                             pending_approval_count,
+                            lifecycle_state: inferred_state(
+                                acr_core::domain::SubagentLifecycleState::Running,
+                            ),
                         });
                     }
                     runtime.updated_at = Utc::now();
@@ -649,6 +677,9 @@ impl RuntimeManager {
         .await;
 
         let mut wake_chat: Option<(String, ChatCapture)> = None;
+        let mut child_chat: Option<ChatCapture> = None;
+        let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(120));
+        chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut idle_deadline: Option<tokio::time::Instant> =
             if self.should_keep_pinned(&seat_id).await {
                 None
@@ -703,13 +734,13 @@ impl RuntimeManager {
                                         _ = wait_for_channel_fault(&mut res.channels.fault) => break,
                                         delta = res.channels.deltas.recv(), if deltas_open => {
                                             match delta {
-                                                Some(ev) => self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await,
+                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await,
                                                 None => deltas_open = false,
                                             }
                                         }
                                         snap = res.channels.snapshots.recv(), if snapshots_open => {
                                             match snap {
-                                                Some(ev) => self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await,
+                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await,
                                                 None => snapshots_open = false,
                                             }
                                         }
@@ -774,16 +805,35 @@ impl RuntimeManager {
                                                 DriverEvent::Subagent { event } => {
                                                     self.apply_subagent_event(&seat_id, &event)
                                                         .await;
-                                                    if let (
-                                                        Some((_, chat)),
+                                                    match &event {
                                                         SubagentEvent::Spawned {
                                                             child_id,
                                                             nickname,
                                                             ..
-                                                        },
-                                                    ) = (wake_chat.as_mut(), &event)
-                                                    {
-                                                        chat.name_child(child_id, nickname);
+                                                        } => {
+                                                            if let Some((_, chat)) = wake_chat.as_mut() {
+                                                                chat.name_child(child_id, nickname);
+                                                            }
+                                                            if let Some(chat) = child_chat.as_mut() {
+                                                                chat.name_child(child_id, nickname);
+                                                            }
+                                                        }
+                                                        SubagentEvent::Updated {
+                                                            child_id,
+                                                            lifecycle_state:
+                                                                Some(acr_core::domain::SubagentLifecycleState::Idle),
+                                                            ..
+                                                        }
+                                                        | SubagentEvent::Completed { child_id, .. } => {
+                                                            if let Some(chat) = child_chat.as_mut() {
+                                                                chat.settle_child(
+                                                                    child_id,
+                                                                    acr_core::sqlite::chat::ChatTurnStatus::Completed,
+                                                                );
+                                                                chat.flush_live();
+                                                            }
+                                                        }
+                                                        _ => {}
                                                     }
                                                 }
                                                 DriverEvent::TurnTerminal { turn_id, outcome } => {
@@ -818,13 +868,40 @@ impl RuntimeManager {
                                                     }
                                                     break;
                                                 }
-                                                _ => {}
+                                                other => {
+                                                    let rebuilt = FencedDriverEvent {
+                                                        fence: envelope.fence,
+                                                        thread_scope: envelope.thread_scope,
+                                                        origin: envelope.origin,
+                                                        emitted_at: envelope.emitted_at,
+                                                        event: other,
+                                                    };
+                                                    if matches!(rebuilt.origin, EventOrigin::AutonomousWake)
+                                                        || (rebuilt.origin == EventOrigin::LiveTurn
+                                                            && matches!(
+                                                                rebuilt.thread_scope,
+                                                                ThreadScope::Child { .. }
+                                                            ))
+                                                    {
+                                                        self.ingest_pinned_chat(
+                                                            &res,
+                                                            &mut wake_chat,
+                                                            &mut child_chat,
+                                                            &live_turn_id,
+                                                            rebuilt,
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                             if handoff_ok {
+                                if let Some(chat) = child_chat.take() {
+                                    chat.finish_preserving_streaming().await;
+                                }
                                 let _ = reply.send(Some(res));
                                 return;
                             }
@@ -844,11 +921,19 @@ impl RuntimeManager {
                 _ = shutdown_rx.recv() => break,
                 _ = policy_stop.notified() => break,
                 _ = sleep_fut, if idle_deadline.is_some() => break,
+                _ = chat_tick.tick(), if wake_chat.is_some() || child_chat.is_some() => {
+                    if let Some((_, chat)) = wake_chat.as_mut() {
+                        chat.flush_live();
+                    }
+                    if let Some(chat) = child_chat.as_mut() {
+                        chat.flush_live();
+                    }
+                }
                 _ = wait_for_channel_fault(&mut res.channels.fault) => break,
                 delta = res.channels.deltas.recv(), if deltas_open => {
                     match delta {
                         Some(ev) => {
-                            self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await;
+                            self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await;
                         }
                         None => deltas_open = false,
                     }
@@ -856,7 +941,7 @@ impl RuntimeManager {
                 snap = res.channels.snapshots.recv(), if snapshots_open => {
                     match snap {
                         Some(ev) => {
-                            self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, ev).await;
+                            self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await;
                         }
                         None => snapshots_open = false,
                     }
@@ -938,6 +1023,9 @@ impl RuntimeManager {
                                     if let Some((_, chat)) = wake_chat.as_mut() {
                                         chat.name_child(child_id, nickname);
                                     }
+                                    if let Some(chat) = child_chat.as_mut() {
+                                        chat.name_child(child_id, nickname);
+                                    }
                                     record_and_broadcast_activity(
                                         &self.store,
                                         &self.events_tx,
@@ -949,10 +1037,33 @@ impl RuntimeManager {
                                     )
                                     .await;
                                 }
-                                SubagentEvent::Updated { .. } => {
+                                SubagentEvent::Updated {
+                                    child_id,
+                                    lifecycle_state,
+                                    ..
+                                } => {
                                     idle_deadline = None;
+                                    if matches!(
+                                        lifecycle_state,
+                                        Some(acr_core::domain::SubagentLifecycleState::Idle)
+                                    ) {
+                                        if let Some(chat) = child_chat.as_mut() {
+                                            chat.settle_child(
+                                                child_id,
+                                                acr_core::sqlite::chat::ChatTurnStatus::Completed,
+                                            );
+                                            chat.flush_live();
+                                        }
+                                    }
                                 }
-                                SubagentEvent::Completed { .. } => {
+                                SubagentEvent::Completed { child_id, .. } => {
+                                    if let Some(chat) = child_chat.as_mut() {
+                                        chat.settle_child(
+                                            child_id,
+                                            acr_core::sqlite::chat::ChatTurnStatus::Completed,
+                                        );
+                                        chat.flush_live();
+                                    }
                                     record_and_broadcast_activity(
                                         &self.store,
                                         &self.events_tx,
@@ -1071,8 +1182,18 @@ impl RuntimeManager {
                                 emitted_at: envelope.emitted_at,
                                 event: other,
                             };
-                            if matches!(rebuilt.origin, EventOrigin::AutonomousWake) {
-                                self.ingest_pinned_wake_chat(&res, &mut wake_chat, &live_turn_id, rebuilt).await;
+                            if matches!(rebuilt.origin, EventOrigin::AutonomousWake)
+                                || (rebuilt.origin == EventOrigin::LiveTurn
+                                    && matches!(rebuilt.thread_scope, ThreadScope::Child { .. }))
+                            {
+                                self.ingest_pinned_chat(
+                                    &res,
+                                    &mut wake_chat,
+                                    &mut child_chat,
+                                    &live_turn_id,
+                                    rebuilt,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1080,6 +1201,10 @@ impl RuntimeManager {
             }
         }
 
+        if let Some(chat) = child_chat.take() {
+            chat.finish(acr_core::sqlite::chat::ChatTurnStatus::Indeterminate, None)
+                .await;
+        }
         if let Some((wake_id, chat)) = wake_chat.take() {
             chat.finish(
                 acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
@@ -1106,13 +1231,61 @@ impl RuntimeManager {
         }
     }
 
-    async fn ingest_pinned_wake_chat(
+    async fn seed_child_names_from_seat(&self, seat_id: &str, chat: &mut ChatCapture) {
+        let map = self.seats.read().await;
+        if let Some(runtime) = map.get(seat_id) {
+            for sub in &runtime.subagents {
+                chat.name_child(&sub.child_id, &sub.nickname);
+            }
+        }
+    }
+
+    async fn ingest_pinned_chat(
         &self,
         res: &PinnedSessionResources,
         wake_chat: &mut Option<(String, ChatCapture)>,
+        child_chat: &mut Option<ChatCapture>,
         live_turn_id: &Arc<RwLock<Option<String>>>,
         envelope: FencedDriverEvent,
     ) {
+        let is_chat_event = matches!(
+            &envelope.event,
+            DriverEvent::AssistantDelta { .. }
+                | DriverEvent::AssistantSnapshot { .. }
+                | DriverEvent::Thinking { .. }
+                | DriverEvent::TurnActivity { .. }
+                | DriverEvent::TaskSummary { .. }
+                | DriverEvent::ChildPrompt { .. }
+                | DriverEvent::ToolStarted { .. }
+                | DriverEvent::ToolCompleted { .. }
+                | DriverEvent::DiffUpdated { .. }
+                | DriverEvent::FileEdited { .. }
+                | DriverEvent::PlanUpdated { .. }
+        );
+        if !is_chat_event {
+            return;
+        }
+        if envelope.origin == EventOrigin::LiveTurn
+            && matches!(envelope.thread_scope, ThreadScope::Child { .. })
+        {
+            if child_chat.is_none() {
+                let mut chat = ChatCapture::new_wake(
+                    self.store.clone(),
+                    self.events_tx.clone(),
+                    res.fence.clone(),
+                    &res.seat,
+                    format!("pinned-child-{}", Uuid::new_v4().simple()),
+                    &res.cwd,
+                );
+                self.seed_child_names_from_seat(&res.seat.seat_id, &mut chat)
+                    .await;
+                *child_chat = Some(chat);
+            }
+            if let Some(chat) = child_chat.as_mut() {
+                chat.ingest(envelope, None);
+            }
+            return;
+        }
         if envelope.origin != EventOrigin::AutonomousWake {
             return;
         }
@@ -1122,6 +1295,7 @@ impl RuntimeManager {
             | DriverEvent::Thinking { turn_id, .. }
             | DriverEvent::TurnActivity { turn_id, .. }
             | DriverEvent::TaskSummary { turn_id, .. }
+            | DriverEvent::ChildPrompt { turn_id, .. }
             | DriverEvent::ToolStarted { turn_id, .. }
             | DriverEvent::ToolCompleted { turn_id, .. }
             | DriverEvent::DiffUpdated { turn_id, .. }
@@ -1131,7 +1305,7 @@ impl RuntimeManager {
         };
         if wake_chat.is_none() {
             *live_turn_id.write().await = Some(turn_id.clone());
-            let chat = ChatCapture::new_wake(
+            let mut chat = ChatCapture::new_wake(
                 self.store.clone(),
                 self.events_tx.clone(),
                 res.fence.clone(),
@@ -1139,6 +1313,8 @@ impl RuntimeManager {
                 format!("wake-{}", Uuid::new_v4().simple()),
                 &res.cwd,
             );
+            self.seed_child_names_from_seat(&res.seat.seat_id, &mut chat)
+                .await;
             *wake_chat = Some((turn_id.clone(), chat));
             // Briefly show the character actively working while the autonomous wake runs.
             let mut map = self.seats.write().await;

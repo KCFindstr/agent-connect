@@ -307,13 +307,62 @@ export const isActivityEntry: Guard<ActivityWireEntry> = (v): v is ActivityWireE
 export const isActivityEntryList: Guard<ActivityWireEntry[]> = (v): v is ActivityWireEntry[] =>
   Array.isArray(v) && v.length <= 200 && v.every(isActivityEntry);
 
+function isToolField(v: unknown): boolean {
+  return isRecord(v) && isStr(v.key) && isStr(v.value);
+}
+
+function isParsedToolCommand(v: unknown): boolean {
+  if (!isRecord(v) || !isStr(v.kind)) return false;
+  switch (v.kind) {
+    case "file_read":
+      return (v.action === "read" || v.action === "list") && isStr(v.path);
+    case "file_edit":
+      return (v.action === "edit" || v.action === "write" || v.action === "delete" || v.action === "move") && isStr(v.path);
+    case "shell":
+      return isStr(v.command);
+    case "search":
+      return (v.scope === "workspace" || v.scope === "web" || v.scope === "glob") && isStr(v.query);
+    case "web_fetch":
+      return isStr(v.url);
+    case "mcp":
+      return isStr(v.server) && isStr(v.tool) && isBool(v.isWorld) && (v.args === undefined || (Array.isArray(v.args) && v.args.every(isToolField)));
+    case "subagent":
+      return v.action === "invoke" || v.action === "message" || v.action === "manage";
+    case "unknown":
+      return isStr(v.toolName);
+    default:
+      return false;
+  }
+}
+
+function isParsedToolOutput(v: unknown): boolean {
+  if (!isRecord(v) || !isStr(v.kind)) return false;
+  switch (v.kind) {
+    case "empty":
+      return true;
+    case "text":
+      return isStr(v.text) && (v.summary === undefined || isStr(v.summary));
+    case "structured":
+      return (
+        (v.summary === undefined || isStr(v.summary)) &&
+        (v.fields === undefined || (Array.isArray(v.fields) && v.fields.every(isToolField))) &&
+        (v.unwrappedFromString === undefined || isBool(v.unwrappedFromString))
+      );
+    default:
+      return false;
+  }
+}
+
 export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
   isRecord(v) && isNeStr(v.id) && isPos(v.seq) && isNeStr(v.seatId) && isNeStr(v.projectId) &&
   isNeStr(v.threadKey) && isNeStr(v.turnId) && isTime(v.createdAt) && isTime(v.updatedAt) &&
   isStr(v.turnStatus) && isBool(v.truncated) && (
     (v.kind === "user" && isStr(v.text)) ||
     (v.kind === "assistant" && isStr(v.text) && isStr(v.authorLabel)) ||
-    (v.kind === "tool_call" && isStr(v.toolName) && isStr(v.input) && (v.category === undefined || isStr(v.category))) ||
+    (v.kind === "tool_call" && isStr(v.toolName) && isStr(v.input) &&
+      (v.category === undefined || isStr(v.category)) &&
+      (v.parsedCommand === undefined || isParsedToolCommand(v.parsedCommand)) &&
+      (v.parsedOutput === undefined || isParsedToolOutput(v.parsedOutput))) ||
     (v.kind === "plan" && isStr(v.text)) ||
     (v.kind === "thinking" && isStr(v.text)) ||
     (v.kind === "status" && isStr(v.text)) ||

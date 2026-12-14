@@ -1,5 +1,13 @@
-import type { CampusSnapshot, OperationRecord, SeatRuntimeSnapshot } from "@acr/shared-types";
+import type { CampusSnapshot, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
+import {
+  SUBAGENT_ENTER_DURATION_S,
+  SUBAGENT_EXIT_DURATION_S,
+  SUBAGENT_REDUCED_FADE_S,
+  evaluateSubagentTransition,
+  isSubagentIdle,
+  subagentMood,
+} from "./CharacterLayer";
 import { buildOverlayItems } from "./overlayProjection";
 import { indexScene } from "./sceneModel";
 import type { CampusSceneState } from "./types";
@@ -175,5 +183,72 @@ export function runOverlayProjectionTests(): { passed: number } {
     "live accepted turn must populate hover activeSummary",
   );
 
-  return { passed: 2 };
+  // Group 3: Idle reusable subagents stay projected with `isIdle: true` and sleep mood (`idle_sleeping`),
+  // while active subagents run and approvals take priority.
+  const idleChild: SubagentSummary = {
+    childId: "child-idle-1",
+    parentSeatId: "seat-gpt-lead",
+    nickname: "Scout",
+    roleLabel: "research",
+    nativeThreadId: "conv-1",
+    interactionTier: "steer_via_lead",
+    depth: 1,
+    statusLabel: "Idle",
+    activeTool: null,
+    pendingApprovalCount: 0,
+    lifecycleState: "idle",
+  };
+  const activeChild: SubagentSummary = {
+    ...idleChild,
+    childId: "child-active-1",
+    nickname: "Builder",
+    statusLabel: "Running",
+    lifecycleState: "running",
+  };
+  const approvalChild: SubagentSummary = {
+    ...idleChild,
+    childId: "child-approval-1",
+    pendingApprovalCount: 1,
+  };
+  assert(isSubagentIdle(idleChild) === true, "idle child detected");
+  assert(subagentMood(idleChild) === "idle_sleeping", "idle subagent maps to idle_sleeping mood");
+  assert(subagentMood(activeChild) === "running_turn", "running subagent maps to running_turn mood");
+  assert(subagentMood(approvalChild) === "awaiting_approval", "pending approval overrides idle mood");
+
+  const subSnap = makeSnapshot({ subagents: [idleChild, activeChild] });
+  const subItems = buildOverlayItems(
+    indexScene(subSnap),
+    { snapshot: subSnap, selection: emptySelection(), activityHints: {} },
+    null,
+    null,
+    null,
+  );
+  const idleBadge = subItems.find((item) => item.kind === "subagent_badge" && item.childId === "child-idle-1");
+  const activeBadge = subItems.find((item) => item.kind === "subagent_badge" && item.childId === "child-active-1");
+  assert(idleBadge?.kind === "subagent_badge" && idleBadge.isIdle === true, "idle subagent badge carries isIdle=true");
+  assert(activeBadge?.kind === "subagent_badge" && activeBadge.isIdle === false, "active subagent badge carries isIdle=false");
+
+  // Group 4: Subagent spawn/despawn transitions animate smoothly and respect `reduceMotion`.
+  const enterStart = evaluateSubagentTransition({ phase: "entering", elapsedS: 0 }, false);
+  const enterEnd = evaluateSubagentTransition({ phase: "entering", elapsedS: SUBAGENT_ENTER_DURATION_S }, false);
+  assert(enterStart.scale < 0.5 && enterStart.alpha === 0 && !enterStart.done, "normal enter starts scaled down and transparent");
+  assert(Math.abs(enterEnd.scale - 1) < 1e-3 && enterEnd.alpha === 1 && enterEnd.done, "normal enter settles at scale 1, alpha 1");
+
+  const exitMid = evaluateSubagentTransition({ phase: "exiting", elapsedS: SUBAGENT_EXIT_DURATION_S * 0.5 }, false);
+  const exitEnd = evaluateSubagentTransition({ phase: "exiting", elapsedS: SUBAGENT_EXIT_DURATION_S }, false);
+  assert(exitMid.scale < 1 && exitMid.alpha < 1 && exitMid.liftUnits > 0 && !exitMid.done, "normal exit shrinks, fades, and lifts");
+  assert(exitEnd.alpha === 0 && exitEnd.done, "normal exit completes at alpha 0");
+
+  const reducedEnter = evaluateSubagentTransition({ phase: "entering", elapsedS: SUBAGENT_REDUCED_FADE_S * 0.5 }, true);
+  const reducedExitDone = evaluateSubagentTransition({ phase: "exiting", elapsedS: SUBAGENT_REDUCED_FADE_S }, true);
+  assert(
+    reducedEnter.scale === 1 && reducedEnter.liftUnits === 0 && reducedEnter.alpha > 0 && reducedEnter.alpha < 1,
+    "reduced motion enter fades opacity with constant scale 1 and zero lift",
+  );
+  assert(
+    reducedExitDone.scale === 1 && reducedExitDone.liftUnits === 0 && reducedExitDone.alpha === 0 && reducedExitDone.done,
+    "reduced motion exit finishes cleanly at alpha 0",
+  );
+
+  return { passed: 4 };
 }

@@ -266,6 +266,13 @@ pub enum WorkspacePathMode {
     Terminal,
 }
 
+#[derive(Debug, Clone)]
+struct DesktopFileTarget {
+    root: PathBuf,
+    rel_path: String,
+    enforce_remote_host_blocklist: bool,
+}
+
 fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
     let invalid = || {
         CoreError::rejected(
@@ -1918,11 +1925,24 @@ impl DaemonHandle {
                 CoreError::rejected(RejectionCode::InvalidInput, "workspace path is not Unicode")
             });
         }
-        let (root, path) = self
+        let target = self
             .resolve_desktop_file_target(principal, project_id, seat_id, rel_path)
             .await?;
+        let blocked_roots = if target.enforce_remote_host_blocklist {
+            self.remote_host_blocked_roots()
+        } else {
+            Vec::new()
+        };
         tokio::task::spawn_blocking(move || {
-            acr_core::artifact_fs::resolve_contained_workspace_path(&root, &path)
+            let resolved =
+                acr_core::artifact_fs::resolve_contained_workspace_path(&target.root, &target.rel_path)?;
+            if target.enforce_remote_host_blocklist {
+                acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
+                    Path::new(&resolved),
+                    &blocked_roots,
+                )?;
+            }
+            Ok(resolved)
         })
         .await
         .map_err(|err| CoreError::Storage(err.to_string()))?
@@ -2083,6 +2103,23 @@ impl DaemonHandle {
         Ok((blob.normalized_rel_path, mime, blob.bytes))
     }
 
+    fn remote_host_blocked_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for dir in [&self.config.data_dir, &self.config.blobs_dir] {
+            if !dir.as_os_str().is_empty() {
+                if let Ok(canon) = dir.canonicalize() {
+                    if !roots.contains(&canon) {
+                        roots.push(canon);
+                    }
+                }
+                if !roots.contains(dir) {
+                    roots.push(dir.clone());
+                }
+            }
+        }
+        roots
+    }
+
     /// Resolves file viewer targets. Raw reads for HTML subresources and project artifacts use the
     /// workspace root directly, so they cannot use this desktop-only absolute path branch.
     async fn resolve_desktop_file_target(
@@ -2091,7 +2128,7 @@ impl DaemonHandle {
         project_id: &ProjectId,
         seat_id: Option<&str>,
         path: &str,
-    ) -> CoreResult<(PathBuf, String)> {
+    ) -> CoreResult<DesktopFileTarget> {
         if !principal.has_desktop_authority() {
             return Err(CoreError::rejected(
                 RejectionCode::UnavailableOnRemote,
@@ -2102,46 +2139,48 @@ impl DaemonHandle {
             let root = self
                 .resolve_workspace_root(principal, project_id, seat_id)
                 .await?;
-            return Ok((root, path.to_owned()));
+            return Ok(DesktopFileTarget {
+                root,
+                rel_path: path.to_owned(),
+                enforce_remote_host_blocklist: false,
+            });
         }
 
-        // Remote PC grants (`companion:desktop`) are strictly confined to the bound project/seat
-        // workspace root so arbitrary host files outside the project cannot be read remotely.
+        // Remote PC grants (`companion:desktop`) can read regular local files outside the bound
+        // workspace under a strict canonical-path sensitive directory/file blocklist (while files
+        // inside the bound project/seat workspace remain accessible as normal workspace files).
         if principal.is_remote() {
             let root = self
                 .resolve_workspace_root(principal, project_id, seat_id)
-                .await?;
+                .await
+                .ok();
+            let blocked_roots = self.remote_host_blocked_roots();
             let path_owned = path.to_owned();
             return tokio::task::spawn_blocking(move || {
-                let canonical_root = root.canonicalize().map_err(|err| {
-                    CoreError::rejected(
-                        RejectionCode::NotFound,
-                        format!("could not locate workspace root: {err}"),
-                    )
-                })?;
-                let canonical_file = Path::new(&path_owned).canonicalize().map_err(|err| {
-                    CoreError::rejected(
-                        RejectionCode::NotFound,
-                        format!("could not locate workspace file: {err}"),
-                    )
-                })?;
-                let rel = canonical_file.strip_prefix(&canonical_root).map_err(|_| {
-                    CoreError::rejected(
-                        RejectionCode::Forbidden,
-                        "remote file access is confined to the project workspace",
-                    )
-                })?;
-                let rel_str = rel
-                    .to_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::rejected(
-                            RejectionCode::InvalidInput,
-                            "workspace file path must be valid UTF-8",
-                        )
-                    })?
-                    .replace('\\', "/");
-                Ok((root, rel_str))
+                let (parent, file_name) = local_file_root(&path_owned)?;
+                let canonical_file = parent.join(&file_name);
+                if let Some(ws_root) = root {
+                    if let Ok(canonical_root) = ws_root.canonicalize() {
+                        if let Ok(rel) = canonical_file.strip_prefix(&canonical_root) {
+                            if let Some(rel_str) = rel.to_str().filter(|s| !s.is_empty()) {
+                                return Ok(DesktopFileTarget {
+                                    root: ws_root,
+                                    rel_path: rel_str.replace('\\', "/"),
+                                    enforce_remote_host_blocklist: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
+                    &canonical_file,
+                    &blocked_roots,
+                )?;
+                Ok(DesktopFileTarget {
+                    root: parent,
+                    rel_path: file_name,
+                    enforce_remote_host_blocklist: true,
+                })
             })
             .await
             .map_err(|err| CoreError::Storage(err.to_string()))?;
@@ -2149,9 +2188,14 @@ impl DaemonHandle {
 
         self.require_local_host(principal, None)?;
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || local_file_root(&path))
+        let (root, rel_path) = tokio::task::spawn_blocking(move || local_file_root(&path))
             .await
-            .map_err(|err| CoreError::Storage(err.to_string()))?
+            .map_err(|err| CoreError::Storage(err.to_string()))??;
+        Ok(DesktopFileTarget {
+            root,
+            rel_path,
+            enforce_remote_host_blocklist: false,
+        })
     }
 
     /// Reads a workspace file or an explicit desktop file path into a text/binary `WorkspaceFileView`,
@@ -2164,17 +2208,56 @@ impl DaemonHandle {
         rel_path: &str,
         max_bytes: Option<u64>,
     ) -> CoreResult<WorkspaceFileView> {
-        let (root, file_path) = self
+        let target = self
             .resolve_desktop_file_target(principal, project_id, seat_id, rel_path)
             .await?;
+        let blocked_roots = if target.enforce_remote_host_blocklist {
+            self.remote_host_blocked_roots()
+        } else {
+            Vec::new()
+        };
+        let path_mime = resolve_artifact_mime_type(None, &target.rel_path, &[]);
+        let default_cap = if path_mime.starts_with("image/") && !is_text_artifact_mime(&path_mime) {
+            MAX_PINNED_ARTIFACT_BYTES
+        } else {
+            DEFAULT_WORKSPACE_FILE_BYTES
+        };
         let cap = max_bytes
-            .unwrap_or(DEFAULT_WORKSPACE_FILE_BYTES)
+            .unwrap_or(default_cap)
             .clamp(1, MAX_PINNED_ARTIFACT_BYTES);
-        let prefix = tokio::task::spawn_blocking(move || {
-            read_contained_workspace_prefix(&root, &file_path, cap)
-        })
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))??;
+        let read_prefix = |cap: u64,
+                           root: PathBuf,
+                           rel_path: String,
+                           enforce_blocklist: bool,
+                           blocked_roots: Vec<PathBuf>| async move {
+            tokio::task::spawn_blocking(move || {
+                if enforce_blocklist {
+                    acr_core::artifact_fs::read_contained_workspace_prefix_verified(
+                        &root,
+                        &rel_path,
+                        cap,
+                        |opened_path| {
+                            acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
+                                opened_path,
+                                &blocked_roots,
+                            )
+                        },
+                    )
+                } else {
+                    read_contained_workspace_prefix(&root, &rel_path, cap)
+                }
+            })
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        };
+        let mut prefix = read_prefix(
+            cap,
+            target.root.clone(),
+            target.rel_path.clone(),
+            target.enforce_remote_host_blocklist,
+            blocked_roots.clone(),
+        )
+        .await?;
         let sniff_bytes = if prefix.truncated {
             match std::str::from_utf8(&prefix.bytes) {
                 Ok(_) => prefix.bytes.as_slice(),
@@ -2184,7 +2267,24 @@ impl DaemonHandle {
         } else {
             prefix.bytes.as_slice()
         };
-        let mime = resolve_artifact_mime_type(None, &prefix.normalized_rel_path, sniff_bytes);
+        let mut mime = resolve_artifact_mime_type(None, &prefix.normalized_rel_path, sniff_bytes);
+        if max_bytes.is_none()
+            && cap < MAX_PINNED_ARTIFACT_BYTES
+            && prefix.truncated
+            && mime.starts_with("image/")
+            && !is_text_artifact_mime(&mime)
+            && u64::try_from(prefix.total_byte_size).unwrap_or(u64::MAX) <= MAX_PINNED_ARTIFACT_BYTES
+        {
+            prefix = read_prefix(
+                MAX_PINNED_ARTIFACT_BYTES,
+                target.root,
+                target.rel_path,
+                target.enforce_remote_host_blocklist,
+                blocked_roots,
+            )
+            .await?;
+            mime = resolve_artifact_mime_type(None, &prefix.normalized_rel_path, &prefix.bytes);
+        }
 
         if is_text_artifact_mime(&mime) {
             let decoded_text = match std::str::from_utf8(&prefix.bytes) {
@@ -3513,7 +3613,7 @@ mod secret_vault_tests {
         config.worktrees_dir = dir.join("worktrees");
         config.blobs_dir = dir.join("blobs");
 
-        let passphrase = "file-backed fixture passphrase";
+        let passphrase = "file-backed-fixture-passphrase-1";
         let daemon = DaemonHandle::bootstrap(config.clone()).await.unwrap();
         assert!(config.database_path.is_file());
         assert!(daemon.set_companion_passphrase(passphrase).unwrap());
@@ -4220,5 +4320,40 @@ mod acp_control_command_tests {
             mode_res,
             CommandInvokeResponse::GuildResult { message } if message == "Approval mode set to manual"
         ));
+    }
+
+    #[tokio::test]
+    async fn read_workspace_file_previews_images_above_default_text_cap() {
+        let outside_dir =
+            std::env::temp_dir().join(format!("acr-img-preview-ext-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let img_path = outside_dir.join("large-shot.png");
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.resize((DEFAULT_WORKSPACE_FILE_BYTES as usize) + 128 * 1024, 0x5A);
+        std::fs::write(&img_path, &png_bytes).unwrap();
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+
+        let view = daemon
+            .read_workspace_file(
+                &Principal::Desktop,
+                &"proj-starter-guild".to_string(),
+                None,
+                &img_path.to_string_lossy(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&outside_dir);
+
+        assert!(view.binary);
+        assert!(!view.truncated, "images up to 10 MiB must not truncate at text cap");
+        assert_eq!(view.mime_type, "image/png");
+        assert_eq!(view.byte_size as usize, png_bytes.len());
+        assert!(view.base64.is_some(), "image preview must include base64 payload");
     }
 }

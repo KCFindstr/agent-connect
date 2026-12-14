@@ -430,6 +430,8 @@ async fn thinking_activity_status_and_tool_categories_survive_a_reload() {
                 output: None,
                 succeeded: Some(true),
                 category: Some("read".into()),
+                parsed_command: None,
+                parsed_output: None,
             },
         ),
     ];

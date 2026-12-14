@@ -31,6 +31,7 @@ pub mod settings;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod store;
+pub mod tool_command;
 pub mod transcript;
 pub mod whiteboard;
 
