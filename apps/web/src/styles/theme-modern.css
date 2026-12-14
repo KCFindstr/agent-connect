@@ -1016,14 +1016,15 @@
   /* Bespoke effort tier (`persistent`) for Modern Studio light and dark moods */
   :root[data-guild-theme="modern"] .pcr-effort-persistent,
   :root[data-guild-theme="modern"] .pcr-badge.pcr-effort-persistent {
-    border-width: 1.5px;
     border-color: transparent;
-    background:
-      linear-gradient(var(--m3-card), var(--m3-card)) padding-box,
-      linear-gradient(120deg, #06b6d4, #6366f1, #d946ef, #f59e0b, #06b6d4) border-box;
-    background-size: 100% 100%, 260% 260%;
+    background: transparent;
     color: var(--color-ink);
     box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-badge.pcr-effort-persistent:not([aria-checked="true"])::before,
+  :root[data-guild-theme="modern"] .pcr-badge.pcr-effort-trigger-persistent::before {
+    inset: -1px;
+    padding: 1.5px;
   }
   :root[data-guild-theme="modern"] .pcr-effort-persistent[aria-checked="true"],
   :root[data-guild-theme="modern"] .pcr-badge.pcr-badge--solid.pcr-effort-persistent {
@@ -1040,28 +1041,21 @@
       0 0 12px -2px rgb(6 182 212 / 0.38);
   }
   :root[data-guild-theme="modern"] .pcr-badge.pcr-effort-trigger-persistent {
-    border-width: 1.5px;
     border-color: transparent;
-    background:
-      linear-gradient(var(--m3-card), var(--m3-card)) padding-box,
-      linear-gradient(120deg, #06b6d4, #6366f1, #d946ef, #f59e0b, #06b6d4) border-box;
-    background-size: 100% 100%, 240% 240%;
+    background: transparent;
     box-shadow: none;
   }
   :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-effort-persistent[aria-checked="false"],
   :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-badge.pcr-badge--outline.pcr-effort-persistent[aria-checked="false"] {
-    background:
-      linear-gradient(var(--m3-card), var(--m3-card)) padding-box,
-      linear-gradient(120deg, #22d3ee, #818cf8, #e879f9, #fbbf24, #22d3ee) border-box;
-    background-size: 100% 100%, 260% 260%;
+    border-color: transparent;
+    background: transparent;
     color: var(--color-ink);
     box-shadow: none;
   }
-  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-badge.pcr-badge--outline.pcr-effort-trigger-persistent {
-    background:
-      linear-gradient(var(--m3-card), var(--m3-card)) padding-box,
-      linear-gradient(120deg, #22d3ee, #818cf8, #e879f9, #fbbf24, #22d3ee) border-box;
-    background-size: 100% 100%, 240% 240%;
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-effort-persistent:not([aria-checked="true"])::before,
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-badge.pcr-effort-trigger-persistent::before {
+    background: linear-gradient(120deg, #22d3ee, #818cf8, #e879f9, #fbbf24, #22d3ee);
+    background-size: 260% 260%;
   }
 
   /* =========================================================================

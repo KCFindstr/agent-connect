@@ -1212,12 +1212,13 @@
   }
   :root[data-guild-theme="cyberpunk"] .pcr-effort-persistent:not(.pcr-badge) {
     border-color: transparent;
-    background:
-      linear-gradient(rgb(7 11 24 / 0.88), rgb(7 11 24 / 0.88)) padding-box,
-      linear-gradient(120deg, #22d3ee, #818cf8, #f472b6, #facc15, #22d3ee) border-box;
-    background-size: 100% 100%, 260% 260%;
+    background: transparent;
     color: var(--color-ink);
     box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-effort-persistent:not(.pcr-badge):not([aria-checked="true"])::before {
+    background: linear-gradient(120deg, #22d3ee, #818cf8, #f472b6, #facc15, #22d3ee);
+    background-size: 260% 260%;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-effort-persistent:not(.pcr-badge)[aria-checked="true"] {
     border-color: transparent;

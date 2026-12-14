@@ -457,7 +457,6 @@
   /* Bespoke effort tier pill for `persistent` (prismatic aurora). */
   .pcr-effort-chip {
     position: relative;
-    overflow: hidden;
     isolation: isolate;
     transition:
       transform 160ms var(--ease-pcr-spring),
@@ -472,14 +471,36 @@
   .pcr-effort-persistent,
   .pcr-badge.pcr-effort-persistent {
     border-color: transparent;
-    background:
-      linear-gradient(var(--color-parchment-elevated), var(--color-parchment-elevated)) padding-box,
-      linear-gradient(120deg, #06b6d4, #6366f1, #d946ef, #f59e0b, #06b6d4) border-box;
-    background-size: 100% 100%, 260% 260%;
+    background: transparent;
     color: var(--color-ink);
     text-shadow: none;
     box-shadow: none;
+  }
+  :root:not([data-guild-theme="cyberpunk"]) .pcr-effort-persistent:not([aria-checked="true"])::before,
+  .pcr-effort-persistent:not(.pcr-badge):not([aria-checked="true"])::before,
+  :root:not([data-guild-theme="cyberpunk"]) .pcr-effort-trigger-persistent::before {
+    content: "";
+    position: absolute;
+    inset: -1.5px;
+    border-radius: inherit;
+    padding: 1.5px;
+    background: linear-gradient(120deg, #06b6d4, #6366f1, #d946ef, #f59e0b, #06b6d4);
+    background-size: 260% 260%;
     animation: pcr-prism-flow 4.8s linear infinite;
+    -webkit-mask:
+      linear-gradient(#ffffff 0 0) content-box,
+      linear-gradient(#ffffff 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#ffffff 0 0) content-box,
+      linear-gradient(#ffffff 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+  :root:not([data-guild-theme="cyberpunk"]) .pcr-badge.pcr-effort-persistent:not([aria-checked="true"])::before,
+  :root:not([data-guild-theme="cyberpunk"]) .pcr-badge.pcr-effort-trigger-persistent::before {
+    inset: -2px;
+    padding: 2px;
   }
   .pcr-effort-persistent:hover:not(:disabled),
   .pcr-badge.pcr-effort-persistent:hover:not(:disabled) {
@@ -487,6 +508,7 @@
   }
   .pcr-effort-persistent[aria-checked="true"],
   .pcr-badge.pcr-badge--solid.pcr-effort-persistent {
+    overflow: hidden;
     border-color: transparent;
     background:
       linear-gradient(125deg, #0ea5e9 0%, #4f46e5 32%, #a21caf 66%, #e11d48 88%, #f59e0b 100%) padding-box,
@@ -527,13 +549,11 @@
 
   .pcr-effort-trigger-persistent,
   .pcr-badge.pcr-badge--outline.pcr-effort-trigger-persistent {
+    position: relative;
+    isolation: isolate;
     border-color: transparent;
-    background:
-      linear-gradient(var(--color-parchment-elevated), var(--color-parchment-elevated)) padding-box,
-      linear-gradient(120deg, #06b6d4, #6366f1, #d946ef, #f59e0b, #06b6d4) border-box;
-    background-size: 100% 100%, 240% 240%;
-    box-shadow: 0 0 8px -3px rgb(139 92 246 / 0.34);
-    animation: pcr-prism-flow 5.5s linear infinite;
+    background: transparent;
+    box-shadow: none;
   }
   .pcr-crest {
     flex: none;
