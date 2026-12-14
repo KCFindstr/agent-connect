@@ -2803,8 +2803,8 @@ fn normalize_item_started(
                         .get(rid)
                         .map(|s| s.status.clone())
                         .unwrap_or_else(|| collab.status.clone());
-                    let lifecycle_state = match collab.tool.as_str() {
-                        "spawn_agent" | "send_input" | "resume_agent" => {
+                    let lifecycle_state = match collab_tool_kind(&collab.tool) {
+                        Some("spawn_agent" | "send_input" | "resume_agent") => {
                             state.mark_collab_child_running(rid);
                             Some(acr_core::domain::SubagentLifecycleState::Running)
                         }
@@ -2882,6 +2882,142 @@ fn normalize_item_started(
             }
         }
         _ => {}
+    }
+}
+
+/// Maps a `collabAgentToolCall` tool name to its snake_case kind. Codex 0.167 reported
+/// `spawn_agent`/`close_agent`; Codex 26.12 app-server builds report `spawnAgent`/`closeAgent`.
+fn collab_tool_kind(tool: &str) -> Option<&'static str> {
+    let key: String = tool
+        .chars()
+        .filter(|c| *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    Some(match key.as_str() {
+        "spawnagent" => "spawn_agent",
+        "sendinput" => "send_input",
+        "resumeagent" => "resume_agent",
+        "closeagent" => "close_agent",
+        "wait" => "wait",
+        _ => return None,
+    })
+}
+
+/// Registers children created by a completed `spawnAgent` collab call. Codex 26.12 sends no
+/// child `thread/started` or `subAgentActivity` for them, so this is their only spawn signal.
+fn emit_collab_spawned_children(
+    fence: &SessionFence,
+    state: &mut CodexNormalizerState,
+    collab: &CollabAgentToolCallItem,
+    item: &Value,
+    turn_id: &str,
+    emitted_at: DateTime<Utc>,
+    out: &mut Vec<(bool, FencedDriverEvent)>,
+) {
+    if !state.is_known_lineage_thread(&collab.sender_thread_id) {
+        return;
+    }
+    let parent_child_id = (state.root_thread_id.as_deref()
+        != Some(collab.sender_thread_id.as_str()))
+    .then(|| collab.sender_thread_id.clone());
+    let model = crate::health::model_field(item.get("model"), 160);
+    let effort = crate::health::model_field(item.get("reasoningEffort"), 64);
+    let role_label = match (model.as_deref(), effort.as_deref()) {
+        (Some(m), Some(e)) => format!("{m} ({e})"),
+        (Some(m), None) => m.to_owned(),
+        _ => "subagent".to_owned(),
+    };
+    let prompt = collab
+        .prompt
+        .as_deref()
+        .map(redact_sensitive_text)
+        .filter(|s| !s.trim().is_empty());
+    let nickname = prompt
+        .as_deref()
+        .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
+        .map(|line| {
+            let mut short: String = line.chars().take(48).collect();
+            if line.chars().count() > 48 {
+                short.push('…');
+            }
+            short
+        })
+        .unwrap_or_else(|| "Codex Subagent".to_owned());
+    for rid in &collab.receiver_thread_ids {
+        let kids = state
+            .parent_to_children
+            .entry(collab.sender_thread_id.clone())
+            .or_default();
+        if !kids.iter().any(|k| k == rid) {
+            kids.push(rid.clone());
+        }
+        if let Some(m) = &model {
+            state.reported_thread_models.insert(rid.clone(), m.clone());
+        }
+        if state.spawned_subagent_threads.contains(rid) {
+            continue;
+        }
+        if state.spawned_subagent_threads.len() < MAX_SETTLED_TURNS {
+            state.spawned_subagent_threads.insert(rid.clone());
+        }
+        state.completed_subagent_threads.remove(rid);
+        state.mark_collab_child_running(rid);
+        let scope = ThreadScope::Child {
+            child_id: rid.clone(),
+            native_thread_id: Some(rid.clone()),
+        };
+        out.push((
+            true,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: scope.clone(),
+                origin: EventOrigin::LiveTurn,
+                emitted_at,
+                event: DriverEvent::Subagent {
+                    event: SubagentEvent::Spawned {
+                        child_id: rid.clone(),
+                        parent_child_id: parent_child_id.clone(),
+                        nickname: nickname.clone(),
+                        role_label: role_label.clone(),
+                        native_thread_id: Some(rid.clone()),
+                        address_handle: ChildAddressHandle::CodexThread {
+                            thread_id: rid.clone(),
+                        },
+                        interaction_tier: SubagentInteractionTier::DirectNativeThread,
+                        supported_actions: vec![
+                            SubagentAction::ApproveOrAnswer,
+                            SubagentAction::Cancel,
+                            SubagentAction::DirectChat,
+                            SubagentAction::DirectSteer,
+                        ],
+                        depth: if parent_child_id.is_some() { 2 } else { 1 },
+                    },
+                },
+            },
+        ));
+        if let Some(prompt) = prompt.as_deref() {
+            let mut bounded = String::new();
+            crate::protocol::append_bounded_text(
+                &mut bounded,
+                prompt,
+                crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+            );
+            out.push((
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: scope,
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::ChildPrompt {
+                        turn_id: turn_id.to_owned(),
+                        child_id: rid.clone(),
+                        item_id: Some(format!("codex-{}", collab.id)),
+                        text: bounded,
+                    },
+                },
+            ));
+        }
     }
 }
 
@@ -3158,15 +3294,28 @@ fn normalize_item_completed(
         }
         "collabAgentToolCall" => {
             if let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item.clone()) {
-                let closes_agent = collab.tool.eq_ignore_ascii_case("close_agent");
+                let tool_kind = collab_tool_kind(&collab.tool);
+                let closes_agent = tool_kind == Some("close_agent");
+                // Spawn/send/resume results snapshot the receiver at send time, which can still
+                // read `completed` from its previous run, so only `wait`/close settle a child.
+                let settles_children = !matches!(
+                    tool_kind,
+                    Some("spawn_agent" | "send_input" | "resume_agent")
+                );
+                if tool_kind == Some("spawn_agent") {
+                    emit_collab_spawned_children(
+                        fence, state, &collab, item, &turn_id, emitted_at, out,
+                    );
+                }
                 for (rid, astate) in &collab.agents_states {
                     let is_shutdown = closes_agent
                         || matches!(
                             astate.status.as_str(),
                             "shutdown" | "errored" | "not_found"
                         );
-                    let is_turn_idle =
-                        !is_shutdown && matches!(astate.status.as_str(), "completed" | "interrupted");
+                    let is_turn_idle = settles_children
+                        && !is_shutdown
+                        && matches!(astate.status.as_str(), "completed" | "interrupted");
                     if is_shutdown || is_turn_idle {
                         if let Some(msg) = astate
                             .message

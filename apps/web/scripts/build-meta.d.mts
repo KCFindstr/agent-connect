@@ -6,3 +6,4 @@ export interface BuildMeta {
 }
 
 export function readBuildMeta(): BuildMeta;
+export function readAssetVersions(): Record<string, string>;

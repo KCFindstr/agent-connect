@@ -2,7 +2,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-import { readBuildMeta } from "./scripts/build-meta.mjs";
+import { readAssetVersions, readBuildMeta } from "./scripts/build-meta.mjs";
 
 const { appVersion, gitCommit, gitCommitFull, gitCommitDate } = readBuildMeta();
 
@@ -10,6 +10,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   define: {
+    __ASSET_VERSIONS__: JSON.stringify(readAssetVersions()),
     __APP_VERSION__: JSON.stringify(appVersion),
     __GIT_COMMIT__: JSON.stringify(gitCommit),
     __GIT_COMMIT_FULL__: JSON.stringify(gitCommitFull),

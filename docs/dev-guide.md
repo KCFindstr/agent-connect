@@ -122,7 +122,7 @@ cargo test -p acr-desktop       # Includes `command_permissions` Tauri ACL parit
 pnpm package:desktop
 ```
 
-`tools/desktop/prepare-sidecar.mjs` compiles `acr` in `--release --locked` mode for the target triple (`TAURI_ENV_TARGET_TRIPLE` or host) and places `acr-<target-triple>[.exe]` where `tauri.bundle.conf.json` picks it up as an `externalBin`. The bundle overlay also includes the Companion web assets.
+`tools/desktop/package-desktop.mjs` runs `tools/desktop/prepare-sidecar.mjs` (compiling `acr` in `--release --locked` mode for the target triple and placing `acr-<target-triple>[.exe]` where `tauri.bundle.conf.json` picks it up as an `externalBin`) and builds the Tauri installer with the Companion web assets. If `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH` is unset locally, it automatically uses `~/.tauri/agent-connect.key` when its `.pub` matches `tauri.conf.json`, or falls back to building an unsigned local installer outside CI.
 
 ### Automated Release Pipeline (`.github/workflows/release.yml`)
 

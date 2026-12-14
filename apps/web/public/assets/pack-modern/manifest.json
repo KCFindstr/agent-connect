@@ -9,7 +9,7 @@
   },
   "stats": {
     "totalWebpCount": 80,
-    "totalBytes": 4259936,
+    "totalBytes": 4450772,
     "countsByCategory": {
       "tiles": 6,
       "furniture": 73,
@@ -209,8 +209,8 @@
         "file": "furniture/drawing_corner.webp",
         "width": 317,
         "height": 504,
-        "bytes": 57188,
-        "sha256": "d77916862518ff2d"
+        "bytes": 152606,
+        "sha256": "d95730e87dc3a7ac"
       },
       {
         "id": "drawing_corner_nw",
@@ -225,8 +225,8 @@
         "file": "furniture/drawing_corner_se.webp",
         "width": 317,
         "height": 504,
-        "bytes": 57188,
-        "sha256": "d77916862518ff2d"
+        "bytes": 152606,
+        "sha256": "d95730e87dc3a7ac"
       },
       {
         "id": "prop_aquarium",

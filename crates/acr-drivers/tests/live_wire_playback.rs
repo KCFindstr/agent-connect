@@ -1888,3 +1888,341 @@ fn codex_idle_collab_children_evict_oldest_beyond_cap() {
     assert!(!state.is_known_lineage_thread("thread-idle-01"));
     assert!(state.is_known_lineage_thread("thread-idle-17"));
 }
+
+/// Live `claude 2.1.346` trace (sanitized IDs): a background subagent with `accepts_messages`
+/// finishes, then `SendMessage` resumes it under the same `task_id` with a new `tool_use_id`
+/// while its handback frames still name the first `tool_use_id`.
+#[test]
+fn claude_resumable_subagent_parks_idle_on_completion_and_resumes_on_send_message() {
+    let mut state = ClaudeNormalizerState {
+        observed_session_id: Some("claude-resume-1".into()),
+        active_human_turn_uuid: Some("turn-resume-1".into()),
+        human_turn_started_on_wire: true,
+        ..Default::default()
+    };
+    let f = fence("claude-resume-1");
+    let mut run = |raw: Value| {
+        let frame: ClaudeInboundFrame = serde_json::from_value(raw).unwrap();
+        normalize_claude_frame(&f, &mut state, frame).unwrap()
+    };
+    let is_child = |ev: &acr_drivers::protocol::FencedDriverEvent| matches!(&ev.thread_scope, ThreadScope::Child { child_id, .. } if child_id == "task_r1");
+
+    run(json!({
+        "type": "assistant",
+        "session_id": "claude-resume-1",
+        "parent_tool_use_id": null,
+        "message": {
+            "id": "msg_lead_1",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_spawn_1",
+                "name": "Agent",
+                "input": {"description": "Reply with pong", "run_in_background": true}
+            }]
+        }
+    }));
+    let started = run(json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "task_r1",
+        "run_id": "run-1",
+        "tool_use_id": "toolu_spawn_1",
+        "description": "Reply with pong",
+        "subagent_type": "general-purpose",
+        "is_backgrounded": true,
+        "spawn_depth": 1,
+        "task_type": "local_agent",
+        "prompt": "Reply with exactly the word pong.",
+        "accepts_messages": true
+    }));
+    assert!(started.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::Subagent { event: SubagentEvent::Spawned { child_id, .. } } if child_id == "task_r1"
+    )));
+
+    let finished = run(json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task_r1",
+        "run_id": "run-1",
+        "tool_use_id": "toolu_spawn_1",
+        "status": "completed",
+        "summary": "Report delivered."
+    }));
+    assert!(
+        finished.iter().any(|(is_ctrl, ev)| *is_ctrl
+            && matches!(
+                &ev.event,
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Updated {
+                        child_id,
+                        lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                        ..
+                    }
+                } if child_id == "task_r1"
+            )),
+        "a completed resumable subagent must park as idle"
+    );
+    assert!(
+        !finished.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::Subagent {
+                event: SubagentEvent::Completed { .. }
+            }
+        )),
+        "a completed resumable subagent must stay on the roster"
+    );
+    assert!(finished.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::BackgroundTaskEnded { task_id, .. } if task_id == "task_r1"
+    )));
+
+    let resumed = run(json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "task_r1",
+        "run_id": "run-2",
+        "tool_use_id": "toolu_send_2",
+        "description": "Reply with pong",
+        "subagent_type": "general-purpose",
+        "is_backgrounded": true,
+        "spawn_depth": 1,
+        "task_type": "local_agent",
+        "prompt": "Reply with exactly the word ping.",
+        "accepts_messages": true
+    }));
+    assert!(
+        !resumed.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::Subagent {
+                event: SubagentEvent::Spawned { .. }
+            }
+        )),
+        "a resume must not spawn a second roster entry"
+    );
+    assert!(resumed.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Updated {
+                child_id,
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Running),
+                ..
+            }
+        } if child_id == "task_r1"
+    )));
+    assert!(resumed.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::ChildPrompt { child_id, text, item_id: Some(item), .. }
+            if child_id == "task_r1"
+                && text == "Reply with exactly the word ping."
+                && item == "resume-toolu_send_2"
+    )));
+
+    // The resumed run's handback still names the first spawn `tool_use_id`.
+    let handback = run(json!({
+        "type": "assistant",
+        "session_id": "claude-resume-1",
+        "parent_tool_use_id": "toolu_spawn_1",
+        "message": {
+            "id": "msg_child_2",
+            "content": [{"type": "text", "text": "ping"}]
+        }
+    }));
+    assert!(
+        !handback.is_empty() && handback.iter().all(|(_, ev)| is_child(&ev)),
+        "frames naming the first tool_use_id must route to the resumed child"
+    );
+
+    let refinished = run(json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task_r1",
+        "run_id": "run-2",
+        "tool_use_id": "toolu_send_2",
+        "status": "completed",
+        "summary": "Report delivered."
+    }));
+    assert!(refinished.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::Subagent {
+            event: SubagentEvent::Updated {
+                lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                ..
+            }
+        }
+    )));
+
+    let stopped = run(json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "task_r1",
+        "tool_use_id": "toolu_send_2",
+        "status": "killed",
+        "summary": "Stopped"
+    }));
+    assert!(stopped.iter().any(|(_, ev)| matches!(
+        &ev.event,
+        DriverEvent::Subagent { event: SubagentEvent::Completed { child_id, .. } } if child_id == "task_r1"
+    )));
+    assert!(state.known_subagents.is_empty());
+    assert!(state.idle_subagents.is_empty());
+    assert!(state.resumable_subagents.is_empty());
+}
+
+#[test]
+fn claude_idle_subagents_retire_oldest_beyond_cap() {
+    use acr_drivers::claude::wire::MAX_IDLE_CLAUDE_SUBAGENTS;
+    let mut state = ClaudeNormalizerState {
+        observed_session_id: Some("claude-cap-1".into()),
+        active_human_turn_uuid: Some("turn-cap-1".into()),
+        human_turn_started_on_wire: true,
+        ..Default::default()
+    };
+    let f = fence("claude-cap-1");
+    let mut retired = Vec::new();
+    for i in 0..=MAX_IDLE_CLAUDE_SUBAGENTS {
+        for raw in [
+            json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": format!("task_cap_{i:02}"),
+                "tool_use_id": format!("toolu_cap_{i:02}"),
+                "description": "Idle helper",
+                "is_backgrounded": true,
+                "task_type": "local_agent",
+                "accepts_messages": true
+            }),
+            json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": format!("task_cap_{i:02}"),
+                "tool_use_id": format!("toolu_cap_{i:02}"),
+                "status": "completed"
+            }),
+        ] {
+            let frame: ClaudeInboundFrame = serde_json::from_value(raw).unwrap();
+            for (_, ev) in normalize_claude_frame(&f, &mut state, frame).unwrap() {
+                if let DriverEvent::Subagent {
+                    event: SubagentEvent::Completed { child_id, .. },
+                } = ev.event
+                {
+                    retired.push(child_id);
+                }
+            }
+        }
+    }
+    assert_eq!(retired, vec!["task_cap_00".to_owned()]);
+    assert_eq!(state.idle_subagents.len(), MAX_IDLE_CLAUDE_SUBAGENTS);
+    assert!(!state.known_subagents.values().any(|id| id == "task_cap_00"));
+}
+
+/// Live Codex 26.1209 app-server trace (sanitized IDs): camelCase collab tools, no child
+/// `thread/started`, and a `sendInput` snapshot that still reads the previous run's `completed`.
+#[test]
+fn codex_camel_case_collab_tools_spawn_idle_wake_and_close_child() {
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("thread-root".into()),
+        ..Default::default()
+    };
+    let f = fence("thread-root");
+    let collab = |method: &str, tool: &str, receivers: Value, states: Value| {
+        json!({
+            "method": method,
+            "params": {
+                "threadId": "thread-root",
+                "turnId": "turn-root-1",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": format!("exec-{tool}"),
+                    "tool": tool,
+                    "status": if method == "item/started" { "inProgress" } else { "completed" },
+                    "senderThreadId": "thread-root",
+                    "receiverThreadIds": receivers,
+                    "prompt": if tool == "spawnAgent" { Some("Reply with exactly the word pong.") } else { None },
+                    "model": if tool == "spawnAgent" { "gpt-5.6-luna" } else { "" },
+                    "reasoningEffort": "low",
+                    "agentsStates": states
+                }
+            }
+        })
+    };
+    let mut subagent_events = |raw: Value| -> Vec<SubagentEvent> {
+        let frame: CodexInboundFrame = serde_json::from_value(raw).unwrap();
+        normalize_codex_frame(&f, &mut state, &frame)
+            .into_iter()
+            .filter_map(|(_, ev)| match ev.event {
+                DriverEvent::Subagent { event } => Some(event),
+                _ => None,
+            })
+            .collect()
+    };
+
+    subagent_events(collab("item/started", "spawnAgent", json!([]), json!({})));
+    let spawned = subagent_events(collab(
+        "item/completed",
+        "spawnAgent",
+        json!(["thread-kid"]),
+        json!({"thread-kid": {"status": "pendingInit", "message": null}}),
+    ));
+    assert!(
+        spawned.iter().any(|ev| matches!(
+            ev,
+            SubagentEvent::Spawned { child_id, nickname, role_label, .. }
+                if child_id == "thread-kid"
+                    && nickname == "Reply with exactly the word pong."
+                    && role_label == "gpt-5.6-luna (low)"
+        )),
+        "a completed spawnAgent must register the child: {spawned:?}"
+    );
+
+    let waited = subagent_events(collab(
+        "item/completed",
+        "wait",
+        json!(["thread-kid"]),
+        json!({"thread-kid": {"status": "completed", "message": "pong"}}),
+    ));
+    assert!(waited.iter().any(|ev| matches!(
+        ev,
+        SubagentEvent::Updated { lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle), .. }
+    )));
+
+    let woke = subagent_events(collab(
+        "item/started",
+        "sendInput",
+        json!(["thread-kid"]),
+        json!({}),
+    ));
+    assert!(woke.iter().any(|ev| matches!(
+        ev,
+        SubagentEvent::Updated { lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Running), .. }
+    )));
+    let sent = subagent_events(collab(
+        "item/completed",
+        "sendInput",
+        json!(["thread-kid"]),
+        json!({"thread-kid": {"status": "completed", "message": "pong"}}),
+    ));
+    assert!(
+        !sent.iter().any(|ev| matches!(
+            ev,
+            SubagentEvent::Updated { lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle), .. }
+                | SubagentEvent::Completed { .. }
+        )),
+        "a stale sendInput snapshot must not settle the woken child: {sent:?}"
+    );
+
+    let closed = subagent_events(collab(
+        "item/completed",
+        "closeAgent",
+        json!(["thread-kid"]),
+        json!({"thread-kid": {"status": "completed", "message": "ping"}}),
+    ));
+    assert!(
+        closed.iter().any(|ev| matches!(
+            ev,
+            SubagentEvent::Completed { child_id, .. } if child_id == "thread-kid"
+        )),
+        "closeAgent must retire the child even when its state reads completed: {closed:?}"
+    );
+    assert!(!state.is_known_lineage_thread("thread-kid"));
+}

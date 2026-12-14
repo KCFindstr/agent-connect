@@ -122,7 +122,7 @@ cargo test -p acr-desktop       # 包含 `command_permissions` Tauri ACL 权限�
 pnpm package:desktop
 ```
 
-`tools/desktop/prepare-sidecar.mjs` 会以 `--release --locked` 为目标平台三元组（`TAURI_ENV_TARGET_TRIPLE` 或当前宿主机）编译 `acr`，并复制到 `tauri.bundle.conf.json` 声明的 `externalBin` 位置。
+`tools/desktop/package-desktop.mjs` 会先调用 `tools/desktop/prepare-sidecar.mjs`（以 `--release --locked` 为目标平台三元组编译 `acr` 并复制到 `tauri.bundle.conf.json` 声明的 `externalBin` 位置），随后结合 Companion Web 静态资源构建 Tauri 安装包。本地未设置 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH` 时，若 `~/.tauri/agent-connect.key` 存在且与 `tauri.conf.json` 中的公钥匹配，会自动用于签署更新产物；在非 CI 环境下未找到密钥时则会回退为生成无更新签名的本地安装包。
 
 ### 自动化发布流水线（`.github/workflows/release.yml`）
 

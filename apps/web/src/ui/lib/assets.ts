@@ -27,15 +27,14 @@ const THEMED_ICON_PATHS: ReadonlySet<string> = new Set(["icons/icon_shield.webp"
  */
 export function packAssetUrl(relativePath: string, theme?: GuildTheme): string {
   const normalized = relativePath.replace(/^\/+/, "");
-  if (
+  const themed =
     theme &&
     (normalized.startsWith("tiles/") ||
       normalized.startsWith("furniture/") ||
-      THEMED_ICON_PATHS.has(normalized))
-  ) {
-    return `${packBaseUrlForTheme(theme)}/${normalized}`;
-  }
-  return `${PACK_BASE}/${normalized}`;
+      THEMED_ICON_PATHS.has(normalized));
+  const path = `${themed ? packIdForTheme(theme) : "pack-default"}/${normalized}`;
+  const version = __ASSET_VERSIONS__[path];
+  return `${ASSETS_BASE}/${path}${version ? `?v=${version}` : ""}`;
 }
 
 export type AssetIconName = "coin" | "snack" | "scone" | "quest" | "shield" | "crown" | "build";
@@ -59,7 +58,7 @@ export function iconSrc(name: AssetIconName, theme?: GuildTheme): string {
 }
 
 export function portraitSrc(family: PortraitFamily): string {
-  return `${PACK_BASE}/portraits/portrait_${family}.webp`;
+  return packAssetUrl(`portraits/portrait_${family}.webp`);
 }
 
 const FAMILY_MATCHERS: ReadonlyArray<readonly [PortraitFamily, RegExp]> = [

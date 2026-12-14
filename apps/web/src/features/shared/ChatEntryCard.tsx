@@ -227,8 +227,8 @@ function MessageView({
   );
 }
 
-function ToolCallView({ entry }: { entry: ChatToolCallEntry }): ReactElement {
-  return <ToolCallCard entry={entry} />;
+function ToolCallView({ entry, nested }: { entry: ChatToolCallEntry; nested: boolean }): ReactElement {
+  return <ToolCallCard entry={entry} compact={nested} />;
 }
 
 const PEER_SLOT = "\u0000";
@@ -433,6 +433,7 @@ export function WorkGroupCard({ entries, endedAt, live, summary = null, richCont
             richContext={richContext}
             endedAt={next ? next.createdAt : endedAt}
             live={live && index === entries.length - 1}
+            nested
           />
         );
       })}
@@ -464,6 +465,8 @@ export interface ChatEntryCardProps {
   live?: boolean;
   /** Hide the repeated author + timestamp header for consecutive messages from the same speaker. */
   hideHeader?: boolean;
+  /** Rendered inside a work group, so pills take the most compact style. */
+  nested?: boolean;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
 }
@@ -475,6 +478,7 @@ export function ChatEntryCard({
   endedAt = null,
   live = false,
   hideHeader = false,
+  nested = false,
   onRetryMessage,
   onEditResendMessage,
 }: ChatEntryCardProps): ReactElement {
@@ -502,7 +506,7 @@ export function ChatEntryCard({
         />
       );
     case "tool_call":
-      return <ToolCallView entry={entry} />;
+      return <ToolCallView entry={entry} nested={nested} />;
     case "diff":
       return <DiffView entry={entry} actions={actions} richContext={richContext} />;
     case "agent_exchange":

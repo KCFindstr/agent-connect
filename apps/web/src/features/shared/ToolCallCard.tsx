@@ -307,7 +307,8 @@ function RenderedOutputBlock({ output, t }: { output: ParsedToolOutput; t: Trans
   );
 }
 
-export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElement {
+/** `compact` is only for calls nested inside a work group; top-level calls use the standard pill. */
+export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEntry; compact?: boolean }): ReactElement {
   const { t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
 
@@ -451,7 +452,7 @@ export function ToolCallCard({ entry }: { entry: ChatToolCallEntry }): ReactElem
 
   return (
     <Collapsible
-      compact
+      compact={compact}
       header={
         <>
           {header.icon}

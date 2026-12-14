@@ -1,9 +1,22 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+// Match the pack manifest's SHA-256 prefix, even if a replacement predates a manifest refresh.
+export function readAssetVersions() {
+  const root = path.join(webDir, "public", "assets");
+  const versions = {};
+  for (const file of readdirSync(root, { recursive: true }).sort()) {
+    if (!file.endsWith(".webp")) continue;
+    const bytes = readFileSync(path.join(root, file));
+    versions[file.split(path.sep).join("/")] = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+  }
+  return versions;
+}
 
 function readGit(args) {
   try {

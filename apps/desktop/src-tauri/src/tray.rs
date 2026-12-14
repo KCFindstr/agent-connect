@@ -19,13 +19,7 @@ pub fn show_main_window(app: &AppHandle) {
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Show Guild Campus", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(
-        app,
-        "quit",
-        "Quit Agent Connect! Re: Code",
-        true,
-        None::<&str>,
-    )?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("acr-tray")

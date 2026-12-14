@@ -755,7 +755,9 @@ mod tests {
         assert_eq!(blocked.state, State::Blocked);
         assert_eq!(blocked.reason_code.as_deref(), Some("PATH_NOT_TRUSTED"));
 
-        std::fs::write(&version, "codex-cli 0.171.0").unwrap();
+        // Must be newer than `CODEX_PINNED_VERSION`: pinned-or-older banners skip the live
+        // handshake, so only a newer banner exercises the identity-keyed handshake cache.
+        std::fs::write(&version, "codex-cli 0.178.0").unwrap();
         std::fs::write(&status, r#"{"auth":"signed_in"}"#).unwrap();
         assert!(probe
             .qualify(&binary, || live(binary.clone()))

@@ -37,6 +37,8 @@ use crate::protocol::{
 };
 
 const MAX_ORPHAN_KEYS: usize = 16;
+/// Idle reusable Claude subagents kept on the roster before the oldest one is retired.
+pub const MAX_IDLE_CLAUDE_SUBAGENTS: usize = 16;
 const MAX_FRAMES_PER_ORPHAN: usize = 64;
 
 /// Maps Guild per-seat `ApprovalMode` to `claude.exe 2.1.330` `--permission-mode`.
@@ -237,6 +239,9 @@ pub enum ClaudeSystemEvent {
         spawn_depth: Option<u32>,
         task_type: Option<String>,
         prompt: Option<String>,
+        /// Claude Code 2.1+ marks subagents that `SendMessage` can resume after they finish.
+        #[serde(default)]
+        accepts_messages: bool,
     },
     TaskProgress {
         task_id: String,
@@ -1027,6 +1032,10 @@ pub struct ClaudeNormalizerState {
     pub pending_task_creates: HashSet<String>,
     pub last_settled_turn: Option<(String, TurnOutcome)>,
     pub known_subagents: HashMap<String, String>, // tool_use_id -> task_id
+    /// Subagent task ids that `SendMessage` can resume, so a `completed` run parks them as idle.
+    pub resumable_subagents: HashSet<String>,
+    /// Idle resumable subagents, oldest first, bounded by `MAX_IDLE_CLAUDE_SUBAGENTS`.
+    pub idle_subagents: std::collections::VecDeque<String>,
     pub background_tasks: HashSet<String>,
     pub pending_bg_tools: HashMap<String, (String, Value)>,
     pub orphan_child_frames: HashMap<String, Vec<ClaudeInboundFrame>>,
@@ -1701,6 +1710,7 @@ pub fn normalize_claude_frame(
                 spawn_depth,
                 task_type,
                 prompt,
+                accepts_messages,
             } => {
                 let bg_kind = claude_background_task_kind(task_type.as_deref(), is_backgrounded);
                 let is_non_agent_bg = matches!(
@@ -1739,52 +1749,15 @@ pub fn normalize_claude_frame(
                 }
                 if !is_non_agent_bg {
                     let key = tool_use_id.clone().unwrap_or_else(|| task_id.clone());
+                    // `SendMessage` resumes a finished subagent under the same `task_id` with a new
+                    // `tool_use_id`; its later frames may still name the first one, so keep both.
+                    let resumed = state.known_subagents.values().any(|id| id == &task_id);
+                    state.idle_subagents.retain(|id| id != &task_id);
                     state.known_subagents.insert(key.clone(), task_id.clone());
-                    // Honestly advertise `SteerViaLead` (`ParentRelayOnly`) until a native teammate
-                    // mailbox/attach transport is wired (`P1.6`).
-                    out.push((
-                        true,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Child {
-                                child_id: task_id.clone(),
-                                native_thread_id: None,
-                            },
-                            origin: state.current_origin(),
-                            emitted_at: now,
-                            event: DriverEvent::Subagent {
-                                event: SubagentEvent::Spawned {
-                                    child_id: task_id.clone(),
-                                    parent_child_id: None,
-                                    nickname: description
-                                        .unwrap_or_else(|| "Claude Subagent".into()),
-                                    role_label: subagent_type
-                                        .unwrap_or_else(|| "local_agent".into()),
-                                    native_thread_id: None,
-                                    address_handle: ChildAddressHandle::ParentRelayOnly {
-                                        tool_use_id: key.clone(),
-                                    },
-                                    interaction_tier: SubagentInteractionTier::SteerViaLead,
-                                    supported_actions: vec![
-                                        SubagentAction::ApproveOrAnswer,
-                                        SubagentAction::SteerViaLead,
-                                    ],
-                                    depth: spawn_depth.unwrap_or(1).min(u8::MAX as u32) as u8,
-                                },
-                            },
-                        },
-                    ));
-                    if let Some(prompt_text) = prompt
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let mut text = String::new();
-                        crate::protocol::append_bounded_text(
-                            &mut text,
-                            &redact_sensitive_text(prompt_text),
-                            crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
-                        );
+                    if accepts_messages {
+                        state.resumable_subagents.insert(task_id.clone());
+                    }
+                    if resumed {
                         out.push((
                             true,
                             FencedDriverEvent {
@@ -1795,14 +1768,109 @@ pub fn normalize_claude_frame(
                                 },
                                 origin: state.current_origin(),
                                 emitted_at: now,
-                                event: DriverEvent::ChildPrompt {
-                                    turn_id: state.current_turn_id(),
-                                    child_id: task_id.clone(),
-                                    item_id: Some("step-0".to_owned()),
-                                    text,
+                                event: DriverEvent::Subagent {
+                                    event: SubagentEvent::Updated {
+                                        child_id: task_id.clone(),
+                                        status_label: "Running".to_owned(),
+                                        active_tool: None,
+                                        lifecycle_state: Some(
+                                            acr_core::domain::SubagentLifecycleState::Running,
+                                        ),
+                                    },
                                 },
                             },
                         ));
+                        if let Some(prompt_text) =
+                            prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            let mut text = String::new();
+                            crate::protocol::append_bounded_text(
+                                &mut text,
+                                &redact_sensitive_text(prompt_text),
+                                crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+                            );
+                            out.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: task_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin: state.current_origin(),
+                                    emitted_at: now,
+                                    event: DriverEvent::ChildPrompt {
+                                        turn_id: state.current_turn_id(),
+                                        child_id: task_id.clone(),
+                                        item_id: Some(format!("resume-{key}")),
+                                        text,
+                                    },
+                                },
+                            ));
+                        }
+                    } else {
+                        // Honestly advertise `SteerViaLead` (`ParentRelayOnly`) until a native teammate
+                        // mailbox/attach transport is wired (`P1.6`).
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: task_id.clone(),
+                                    native_thread_id: None,
+                                },
+                                origin: state.current_origin(),
+                                emitted_at: now,
+                                event: DriverEvent::Subagent {
+                                    event: SubagentEvent::Spawned {
+                                        child_id: task_id.clone(),
+                                        parent_child_id: None,
+                                        nickname: description
+                                            .unwrap_or_else(|| "Claude Subagent".into()),
+                                        role_label: subagent_type
+                                            .unwrap_or_else(|| "local_agent".into()),
+                                        native_thread_id: None,
+                                        address_handle: ChildAddressHandle::ParentRelayOnly {
+                                            tool_use_id: key.clone(),
+                                        },
+                                        interaction_tier: SubagentInteractionTier::SteerViaLead,
+                                        supported_actions: vec![
+                                            SubagentAction::ApproveOrAnswer,
+                                            SubagentAction::SteerViaLead,
+                                        ],
+                                        depth: spawn_depth.unwrap_or(1).min(u8::MAX as u32) as u8,
+                                    },
+                                },
+                            },
+                        ));
+                        if let Some(prompt_text) =
+                            prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            let mut text = String::new();
+                            crate::protocol::append_bounded_text(
+                                &mut text,
+                                &redact_sensitive_text(prompt_text),
+                                crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+                            );
+                            out.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: task_id.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin: state.current_origin(),
+                                    emitted_at: now,
+                                    event: DriverEvent::ChildPrompt {
+                                        turn_id: state.current_turn_id(),
+                                        child_id: task_id.clone(),
+                                        item_id: Some("step-0".to_owned()),
+                                        text,
+                                    },
+                                },
+                            ));
+                        }
                     }
 
                     if let Some(buffered) = state.orphan_child_frames.remove(&key) {
@@ -1916,23 +1984,23 @@ pub fn normalize_claude_frame(
                         },
                     ));
                 }
-                let mut matched_tuid = tool_use_id;
-                let mut was_subagent = matched_tuid
+                let was_subagent = tool_use_id
                     .as_ref()
-                    .and_then(|tuid| state.known_subagents.remove(tuid))
-                    .is_some();
-                if !was_subagent {
-                    if let Some(found_tuid) = state
+                    .is_some_and(|tuid| state.known_subagents.contains_key(tuid))
+                    || state.known_subagents.values().any(|id| id == &task_id);
+                let matched_tuid = tool_use_id.or_else(|| {
+                    state
                         .known_subagents
                         .iter()
                         .find_map(|(k, v)| (v == &task_id).then(|| k.clone()))
-                    {
-                        state.known_subagents.remove(&found_tuid);
-                        if matched_tuid.is_none() {
-                            matched_tuid = Some(found_tuid);
-                        }
-                        was_subagent = true;
-                    }
+                });
+                // A resumable subagent that finished its run is parked as idle (like Codex collab
+                // threads and Antigravity async children) so the roster keeps it for `SendMessage`.
+                let park_idle = was_subagent
+                    && status.eq_ignore_ascii_case("completed")
+                    && state.resumable_subagents.contains(&task_id);
+                if !park_idle {
+                    forget_claude_subagent(state, &task_id);
                 }
                 if let Some(tuid) = matched_tuid {
                     if let Some(removed) = state.orphan_child_frames.remove(&tuid) {
@@ -1970,24 +2038,76 @@ pub fn normalize_claude_frame(
                             ));
                         }
                     }
-                    out.push((
-                        true,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Child {
-                                child_id: task_id.clone(),
-                                native_thread_id: None,
-                            },
-                            origin: state.current_origin(),
-                            emitted_at: now,
-                            event: DriverEvent::Subagent {
-                                event: SubagentEvent::Completed {
-                                    child_id: task_id,
-                                    summary: summary.or(Some(status)),
+                    if park_idle {
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: task_id.clone(),
+                                    native_thread_id: None,
+                                },
+                                origin: state.current_origin(),
+                                emitted_at: now,
+                                event: DriverEvent::Subagent {
+                                    event: SubagentEvent::Updated {
+                                        child_id: task_id.clone(),
+                                        status_label: "Idle".to_owned(),
+                                        active_tool: None,
+                                        lifecycle_state: Some(
+                                            acr_core::domain::SubagentLifecycleState::Idle,
+                                        ),
+                                    },
                                 },
                             },
-                        },
-                    ));
+                        ));
+                        state.idle_subagents.push_back(task_id);
+                        while state.idle_subagents.len() > MAX_IDLE_CLAUDE_SUBAGENTS {
+                            let Some(oldest) = state.idle_subagents.pop_front() else {
+                                break;
+                            };
+                            forget_claude_subagent(state, &oldest);
+                            out.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: oldest.clone(),
+                                        native_thread_id: None,
+                                    },
+                                    origin: state.current_origin(),
+                                    emitted_at: now,
+                                    event: DriverEvent::Subagent {
+                                        event: SubagentEvent::Completed {
+                                            child_id: oldest,
+                                            summary: Some(
+                                                "Retired oldest idle subagent".to_owned(),
+                                            ),
+                                        },
+                                    },
+                                },
+                            ));
+                        }
+                    } else {
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Child {
+                                    child_id: task_id.clone(),
+                                    native_thread_id: None,
+                                },
+                                origin: state.current_origin(),
+                                emitted_at: now,
+                                event: DriverEvent::Subagent {
+                                    event: SubagentEvent::Completed {
+                                        child_id: task_id,
+                                        summary: summary.or(Some(status)),
+                                    },
+                                },
+                            },
+                        ));
+                    }
                 }
             }
             ClaudeSystemEvent::TaskSummary { detail } => {
@@ -3075,6 +3195,13 @@ pub fn normalize_claude_frame(
     }
 
     Ok(out)
+}
+
+/// Drops every `tool_use_id` alias and idle/resumable record for a retired Claude subagent.
+fn forget_claude_subagent(state: &mut ClaudeNormalizerState, task_id: &str) {
+    state.known_subagents.retain(|_, id| id != task_id);
+    state.resumable_subagents.remove(task_id);
+    state.idle_subagents.retain(|id| id != task_id);
 }
 
 fn estimate_claude_frame_bytes(frame: &ClaudeInboundFrame) -> usize {
