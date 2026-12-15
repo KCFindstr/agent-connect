@@ -47,7 +47,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS is paused until someone can test it; add macos-latest back here.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -78,6 +79,12 @@ jobs:
         with:
           key: ci-${{ matrix.os }}
 
+      # The default temp path holds a short name (`RUNNER~1`), which the app's folder checks refuse.
+      - name: Use a long temp path on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Prepare frontendDist placeholder for Tauri check
         shell: bash
         run: |
@@ -85,19 +92,24 @@ jobs:
           test -f apps/web/dist/index.html || printf '<!doctype html><html></html>\n' > apps/web/dist/index.html
 
       - name: Check Rust workspace & tests
+        id: check
         run: cargo check --workspace --tests
 
       - name: Run acr-core unit & integration tests
-        run: cargo test -p acr-core --features sqlite
+        run: cargo test -p acr-core --features sqlite --no-fail-fast
 
       - name: Run acr-drivers unit & offline integration tests
-        run: cargo test -p acr-drivers
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p acr-drivers --no-fail-fast
 
       - name: Run acr-daemon unit & integration tests
-        run: cargo test -p acr-daemon
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p acr-daemon --no-fail-fast
 
       - name: Run acr-cli unit & integration tests
-        run: cargo test -p acr-cli
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p acr-cli --no-fail-fast
 
       - name: Run acr-desktop unit & integration tests
-        run: cargo test -p acr-desktop
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p acr-desktop --no-fail-fast

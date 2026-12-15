@@ -3294,9 +3294,11 @@ mod tests {
     #[tokio::test]
     async fn linux_repeated_spawn_and_terminate_leaves_no_zombies_under_self() {
         let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        let mut root_pids = Vec::new();
         for i in 0..4 {
             let (mut proc, helper_pid, helper_tok) =
                 spawn_unix_helper("root_exits_first", &format!("conn-linux-repeat-{i}")).await;
+            root_pids.push(proc.child.state.lock().unwrap().tracker.root_pid);
             let proof = proc
                 .tree_guard
                 .terminate_and_verify(&mut proc.child, None)
@@ -3310,12 +3312,13 @@ mod tests {
                 crate::process_identity::ProcessState::Running(helper_tok)
             );
         }
-        // Confirm no zombie direct children remain attached to our own PID.
+        // Confirm none of our roots remain as zombies. Other tests run in parallel in this process
+        // and may briefly own zombie children of their own.
         let batch = collect_posix_proc_snapshots().expect("read /proc");
         let zombies: Vec<i32> = batch
             .procs
             .into_iter()
-            .filter(|p| p.ppid == self_pid && p.is_zombie)
+            .filter(|p| p.ppid == self_pid && p.is_zombie && root_pids.contains(&p.pid))
             .map(|p| p.pid)
             .collect();
         assert!(

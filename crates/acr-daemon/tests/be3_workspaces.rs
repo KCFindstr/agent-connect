@@ -171,6 +171,23 @@ impl Fixture {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // The seat stays locked a moment longer, and cleanup skips a locked seat. A removal
+            // naming the wrong commit reports the lock and never removes anything.
+            let cwd = self.cwd(&op).await;
+            if let Some(worktree) = self
+                .worktrees()
+                .await
+                .into_iter()
+                .find(|worktree| worktree.display_path == cwd)
+            {
+                let mut probe = self.removal(&worktree);
+                probe.expected_head = Some("not-a-commit".into());
+                while code(self.daemon.remove_worktree(&LOCAL, probe.clone()).await)
+                    == RejectionCode::WriterLeaseHeld
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
         })
         .await
         .unwrap();

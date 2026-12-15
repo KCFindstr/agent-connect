@@ -1,7 +1,10 @@
 name: Release
 
-# Builds cross-platform desktop bundles (Windows, macOS arm64 + x64, Linux)
+# Builds cross-platform desktop bundles (Windows, Linux)
 # with the embedded `acr` CLI sidecar and publishes them to GitHub Releases.
+#
+# macOS is paused until someone can test it. To bring it back, restore the commented
+# build matrix entries and required updater targets, and the macOS release notes.
 #
 # Target repository: https://github.com/KCFindstr/agent-connect
 #
@@ -201,14 +204,14 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: windows-x86_64
             bundles: nsis
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: macos-aarch64
-            bundles: dmg,app
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: macos-x86_64
-            bundles: dmg,app
+          # - os: macos-latest
+          #   target: aarch64-apple-darwin
+          #   artifact: macos-aarch64
+          #   bundles: dmg,app
+          # - os: macos-latest
+          #   target: x86_64-apple-darwin
+          #   artifact: macos-x86_64
+          #   bundles: dmg,app
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
@@ -443,8 +446,8 @@ jobs:
 
             const requiredTargets = [
               "windows-x86_64",
-              "darwin-aarch64",
-              "darwin-x86_64",
+              // "darwin-aarch64",
+              // "darwin-x86_64",
               "linux-x86_64",
               "linux-x86_64-deb",
               "linux-x86_64-rpm",
@@ -506,7 +509,7 @@ jobs:
 
           > **Alpha Notice:** This is an unstable alpha release. Testing and feedback are welcome, but please avoid running important or production workflows on it.
 
-          Cross-platform desktop installers for Windows (\`.exe\`), macOS (Apple Silicon and Intel \`.dmg\`), and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`).
+          Cross-platform desktop installers for Windows (\`.exe\`) and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`).
 
           ### Downloads & Verification
 
@@ -521,7 +524,6 @@ jobs:
           ### First-Launch Note (Unsigned Alpha Builds)
 
           - **Windows:** If SmartScreen prompts on first launch, click **More info -> Run anyway**.
-          - **macOS:** If Gatekeeper blocks an unsigned build, open **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -cr "/Applications/Agent Connect ReCode.app"\`.
           EOF
 
           # Re-verify right before publishing that an existing remote tag still resolves to TARGET_SHA.

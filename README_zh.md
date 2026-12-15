@@ -88,11 +88,11 @@
 
 ### 方式一：直接拎包入驻（预编译安装包）
 
-1. 前往 **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** 领取对应系统（Windows、macOS 或 Linux）的最新入驻安装包（附 `SHA256SUMS.txt` 校验纹章）。
+1. 前往 **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** 领取对应系统（Windows 或 Linux）的最新入驻安装包（附 `SHA256SUMS.txt` 校验纹章）。
 2. 推门启动 **Agent Connect! Re: Code**，跟随 **入驻向导** 清点本机 CLI、铺下第一块项目地毯、迎接你的公会小队并搭上第一句话吧！
 
 > [!NOTE]
-> **未签名 Alpha 安装包首次启动说明**：早期 `0.1.x` 安装包暂未购买系统代码签名证书。**Windows** 若弹出 SmartScreen 提示，点击 **更多信息 -> 仍要运行** 即可；**macOS** 若被 Gatekeeper 拦截，可前往 **系统设置 -> 隐私与安全性 -> 仍要打开**，或执行 `xattr -cr "/Applications/Agent Connect ReCode.app"`。
+> **未签名 Alpha 安装包首次启动说明**：早期 `0.1.x` 安装包暂未购买系统代码签名证书。**Windows** 若弹出 SmartScreen 提示，点击 **更多信息 -> 仍要运行** 即可。暂未提供 macOS 安装包。
 
 ### 方式二：亲手筑造小屋（从源码启动）
 
