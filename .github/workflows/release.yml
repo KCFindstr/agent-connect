@@ -1,10 +1,10 @@
 name: Release
 
-# Builds cross-platform desktop bundles (Windows, Linux)
+# Builds cross-platform desktop bundles (Windows, macOS arm64 + x64, Linux)
 # with the embedded `acr` CLI sidecar and publishes them to GitHub Releases.
 #
-# macOS is paused until someone can test it. To bring it back, restore the commented
-# build matrix entries and required updater targets, and the macOS release notes.
+# macOS builds are experimental: nobody has tested them, so a failed macOS build
+# does not stop the Windows and Linux release.
 #
 # Target repository: https://github.com/KCFindstr/agent-connect
 #
@@ -204,19 +204,20 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: windows-x86_64
             bundles: nsis
-          # - os: macos-latest
-          #   target: aarch64-apple-darwin
-          #   artifact: macos-aarch64
-          #   bundles: dmg,app
-          # - os: macos-latest
-          #   target: x86_64-apple-darwin
-          #   artifact: macos-x86_64
-          #   bundles: dmg,app
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: macos-aarch64
+            bundles: dmg,app
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: macos-x86_64
+            bundles: dmg,app
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
             bundles: appimage,deb,rpm
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ startsWith(matrix.artifact, 'macos-') }}
     env:
       ACR_APP_VERSION: ${{ needs.prepare.outputs.version }}
       ACR_GIT_COMMIT: ${{ needs.prepare.outputs.commit_short }}
@@ -447,12 +448,13 @@ jobs:
 
             const requiredTargets = [
               "windows-x86_64",
-              // "darwin-aarch64",
-              // "darwin-x86_64",
               "linux-x86_64",
               "linux-x86_64-deb",
               "linux-x86_64-rpm",
             ];
+            for (const target of ["darwin-aarch64", "darwin-x86_64"]) {
+              if (!platforms[target]) console.log(`::warning::This release has no signed ${target} build.`);
+            }
             const missingTargets = requiredTargets.filter((target) => !platforms[target]);
             if (missingTargets.length > 0) {
               console.error(
@@ -510,7 +512,7 @@ jobs:
 
           > **Alpha Notice:** This is an unstable alpha release. Testing and feedback are welcome, but please avoid running important or production workflows on it.
 
-          Cross-platform desktop installers for Windows (\`.exe\`) and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`).
+          Cross-platform desktop installers for Windows (\`.exe\`), Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`), and macOS (Apple Silicon and Intel \`.dmg\`, experimental and untested).
 
           ### Downloads & Verification
 
@@ -525,6 +527,7 @@ jobs:
           ### First-Launch Note (Unsigned Alpha Builds)
 
           - **Windows:** If SmartScreen prompts on first launch, click **More info -> Run anyway**.
+          - **macOS (experimental):** If Gatekeeper blocks the app, open **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -cr "/Applications/Agent Connect ReCode.app"\`.
           EOF
 
           # Re-verify right before publishing that an existing remote tag still resolves to TARGET_SHA.

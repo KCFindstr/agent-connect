@@ -92,7 +92,7 @@ Ready to explore every mechanism and secret passage? Open the full **[Guild Mast
 2. Step inside **Agent Connect! Re: Code** and follow the **Move-In Wizard** to check your local CLIs, lay down your first project carpet, greet your party, and exchange your first hello!
 
 > [!NOTE]
-> **First Launch on Unsigned Alpha Builds:** Early `0.1.x` installers are not yet OS code-signed. On **Windows**, choose **More info -> Run anyway** if SmartScreen prompts. macOS installers are not available yet.
+> **First Launch on Unsigned Alpha Builds:** Early `0.1.x` installers are not yet OS code-signed. On **Windows**, choose **More info -> Run anyway** if SmartScreen prompts.
 
 ### Option 2: Raise the Timber Yourself (From Source)
 
