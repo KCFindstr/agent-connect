@@ -339,7 +339,8 @@ jobs:
             cp "$file" "${STAGING_DIR}/${safe_name}"
             echo "Staged (${ARTIFACT_LABEL}): ${safe_name}"
             COPIED=$((COPIED + 1))
-          done < <(find "$BUNDLE_DIR" -type f \( \
+          # Tauri leaves its AppImage build tools (linuxdeploy*) next to the bundles; do not publish them.
+          done < <(find "$BUNDLE_DIR" -type f ! -name "linuxdeploy*" \( \
             -name "*.exe" -o \
             -name "*.exe.sig" -o \
             -name "*.dmg" -o \
