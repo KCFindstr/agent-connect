@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Connection, Executor, Row, SqliteConnection, SqlitePool};
+use uuid::Uuid;
 
 use crate::artifact_fs::{
     file_identity_no_follow, is_symlink_or_reparse, reject_symlink_or_reparse_ancestors,
@@ -165,6 +166,9 @@ pub struct SqliteStore {
     pool: SqlitePool,
     disk_lease: Option<DiskLeaseSlot>,
     daemon_epoch: DaemonEpoch,
+    /// Stable, non-sensitive random UUID persisted in `daemon_meta['store_id']` identifying this
+    /// SQLite database across restarts and distinguishing different data directories / hosts.
+    store_id: String,
     canonical_database_path: Option<PathBuf>,
     database_file_identity: Option<FileIdentity>,
     /// Single-permit store-wide gate bounding detached deadline-aware startup writes to <= 1
@@ -290,20 +294,26 @@ impl SqliteStore {
             .as_deref()
             .and_then(|p| file_identity_no_follow(p).ok());
 
-        // Check existing schema version BEFORE applying any DDL (B1, P0-02).
-        match read_existing_schema_version(&pool).await? {
-            Some(ver) if ver > SCHEMA_VERSION => {
+        // Check existing schema state BEFORE applying any DDL (B1, P0-02).
+        match read_existing_schema_state(&pool).await? {
+            ExistingSchemaState::Version(ver) if ver > SCHEMA_VERSION => {
                 return Err(CoreError::Storage(format!(
                     "refusing incompatible rollback: database schema v{ver} > binary v{SCHEMA_VERSION}"
                 )));
             }
-            Some(ver) if ver == SCHEMA_VERSION => {}
-            Some(ver) => {
+            ExistingSchemaState::Version(ver) if ver == SCHEMA_VERSION => {
+                reconcile_v1_dev_schema(&pool, resolved_db_path.as_deref()).await?;
+            }
+            ExistingSchemaState::Version(ver) => {
+                apply_pending_migrations(&pool, resolved_db_path.as_deref(), ver, MIGRATIONS)
+                    .await?;
+            }
+            ExistingSchemaState::Corrupt(reason) => {
                 return Err(CoreError::Storage(format!(
-                    "unsupported legacy database schema v{ver}; expected v{SCHEMA_VERSION}"
+                    "corrupt SQLite database metadata ({reason}); refusing to re-initialize over existing tables"
                 )));
             }
-            None => {
+            ExistingSchemaState::Empty => {
                 let mut tx = pool.begin().await.map_err(|e| {
                     CoreError::Storage(format!("failed starting schema init tx: {e}"))
                 })?;
@@ -315,7 +325,9 @@ impl SqliteStore {
                             "failed to apply initial SQLite schema v{SCHEMA_VERSION}: {e}"
                         ))
                     })?;
+                record_migration_tx(&mut tx, 1, "0001_init", INITIAL_SCHEMA_SQL).await?;
                 persist_schema_version_tx(&mut tx, SCHEMA_VERSION).await?;
+                set_pragma_user_version_tx(&mut tx, SCHEMA_VERSION).await?;
                 tx.commit().await.map_err(|e| {
                     CoreError::Storage(format!(
                         "failed committing initial SQLite schema v{SCHEMA_VERSION}: {e}"
@@ -324,16 +336,17 @@ impl SqliteStore {
             }
         }
 
-        let daemon_epoch = if run_daemon_startup {
+        let (daemon_epoch, store_id) = if run_daemon_startup {
             verify_schema_and_advance_epoch(&pool).await?
         } else {
-            read_existing_daemon_epoch(&pool).await?
+            read_existing_daemon_epoch_and_store_id(&pool).await?
         };
 
         let store = Self {
             pool,
             disk_lease,
             daemon_epoch,
+            store_id,
             canonical_database_path: canonical_db,
             database_file_identity,
             startup_write_gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -357,6 +370,11 @@ impl SqliteStore {
 
     pub fn daemon_epoch(&self) -> DaemonEpoch {
         self.daemon_epoch
+    }
+
+    /// Stable, non-sensitive opaque ID persisted in `daemon_meta['store_id']`.
+    pub fn store_id(&self) -> &str {
+        &self.store_id
     }
 
     pub fn canonical_database_path(&self) -> Option<&Path> {
@@ -469,14 +487,15 @@ impl SqliteStore {
 
         for seat in &seed.seats {
             sqlx::query(
-                "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&seat.seat_id)
             .bind(&seat.project_id)
             .bind(&seat.preset_id)
             .bind(&seat.display_name)
             .bind(enum_str(&seat.harness)?)
+            .bind(&seat.driver_id)
             .bind(&seat.canonical_model_family)
             .bind(&seat.model_slug)
             .bind(enum_str(&seat.seat_role)?)
@@ -534,22 +553,145 @@ pub(crate) fn parse_rfc3339(raw: &str) -> CoreResult<DateTime<Utc>> {
         .map_err(|e| CoreError::Storage(format!("invalid RFC 3339 timestamp `{raw}`: {e}")))
 }
 
-async fn read_existing_schema_version(pool: &SqlitePool) -> CoreResult<Option<u32>> {
-    let table_exists: i64 = sqlx::query_scalar(
+#[derive(Clone, Copy)]
+struct MigrationStep {
+    version: u32,
+    name: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[MigrationStep] = &[MigrationStep {
+    version: 1,
+    name: "0001_init",
+    sql: INITIAL_SCHEMA_SQL,
+}];
+
+enum ExistingSchemaState {
+    Empty,
+    Version(u32),
+    Corrupt(String),
+}
+
+fn migration_checksum(sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(sql.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+async fn set_pragma_user_version_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    version: u32,
+) -> CoreResult<()> {
+    sqlx::raw_sql(&format!("PRAGMA user_version = {version};"))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed updating PRAGMA user_version: {e}")))?;
+    Ok(())
+}
+
+async fn read_pragma_user_version(pool: &SqlitePool) -> CoreResult<u32> {
+    let raw: i64 = sqlx::query_scalar("PRAGMA user_version;")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed reading PRAGMA user_version: {e}")))?;
+    u32::try_from(raw)
+        .map_err(|_| CoreError::Storage(format!("corrupt negative/overflow PRAGMA user_version {raw}")))
+}
+
+async fn record_migration_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    version: u32,
+    name: &str,
+    sql: &str,
+) -> CoreResult<()> {
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at, applied_at_ms)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(i64::from(version))
+    .bind(name)
+    .bind(migration_checksum(sql))
+    .bind(now.to_rfc3339())
+    .bind(now.timestamp_millis())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| CoreError::Storage(format!("failed recording schema migration v{version}: {e}")))?;
+    Ok(())
+}
+
+async fn upsert_reconciled_migration_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    version: u32,
+    name: &str,
+    checksum_input: &str,
+) -> CoreResult<()> {
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO schema_migrations (version, name, checksum, applied_at, applied_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(version) DO UPDATE SET
+             name = excluded.name,
+             checksum = excluded.checksum,
+             applied_at = excluded.applied_at,
+             applied_at_ms = excluded.applied_at_ms",
+    )
+    .bind(i64::from(version))
+    .bind(name)
+    .bind(migration_checksum(checksum_input))
+    .bind(now.to_rfc3339())
+    .bind(now.timestamp_millis())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| {
+        CoreError::Storage(format!(
+            "failed recording reconciled schema migration v{version}: {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSchemaState> {
+    let pragma_ver = read_pragma_user_version(pool).await?;
+    let user_table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if user_table_count == 0 {
+        if pragma_ver > SCHEMA_VERSION {
+            return Ok(ExistingSchemaState::Version(pragma_ver));
+        }
+        if pragma_ver > 0 {
+            return Ok(ExistingSchemaState::Corrupt(format!(
+                "empty database has unexpected PRAGMA user_version={pragma_ver}"
+            )));
+        }
+        return Ok(ExistingSchemaState::Empty);
+    }
+
+    let meta_exists: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'daemon_meta'",
     )
     .fetch_one(pool)
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
-    if table_exists == 0 {
-        return Ok(None);
+    if meta_exists == 0 {
+        if pragma_ver > SCHEMA_VERSION {
+            return Ok(ExistingSchemaState::Version(pragma_ver));
+        }
+        return Ok(ExistingSchemaState::Corrupt(
+            "missing daemon_meta table in non-empty database".into(),
+        ));
     }
 
     let row = sqlx::query("SELECT value FROM daemon_meta WHERE key = 'schema_version'")
         .fetch_optional(pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-    match row {
+    let meta_ver: u32 = match row {
         Some(r) => {
             let raw: String = r
                 .try_get("value")
@@ -557,10 +699,874 @@ async fn read_existing_schema_version(pool: &SqlitePool) -> CoreResult<Option<u3
             let v: u32 = raw.parse().map_err(|_| {
                 CoreError::Storage(format!("corrupt schema_version `{raw}` in daemon_meta"))
             })?;
-            Ok(Some(v))
+            if v == 0 {
+                return Ok(ExistingSchemaState::Corrupt(
+                    "invalid schema_version 0 in daemon_meta".into(),
+                ));
+            }
+            v
         }
-        None => Ok(None),
+        None => {
+            if pragma_ver > SCHEMA_VERSION {
+                return Ok(ExistingSchemaState::Version(pragma_ver));
+            }
+            return Ok(ExistingSchemaState::Corrupt(
+                "missing schema_version row in daemon_meta".into(),
+            ));
+        }
+    };
+
+    let mig_table_exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let max_mig_ver: Option<u32> = if mig_table_exists > 0 {
+        let (count, min_v, max_v): (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(version), MAX(version) FROM schema_migrations",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if count == 0 {
+            return Ok(ExistingSchemaState::Corrupt(
+                "schema_migrations table is empty in initialized database".into(),
+            ));
+        }
+        let min_v = min_v.unwrap_or(0);
+        let max_v = max_v.unwrap_or(0);
+        if min_v < 1 || max_v < 1 {
+            return Ok(ExistingSchemaState::Corrupt(format!(
+                "invalid version range ({min_v}..={max_v}) in schema_migrations"
+            )));
+        }
+        let parsed = u32::try_from(max_v).map_err(|_| {
+            CoreError::Storage(format!("overflow schema_migrations version {max_v}"))
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    // Guard against incompatible rollbacks across ALL three version sources BEFORE any write.
+    let highest_ver = meta_ver.max(pragma_ver).max(max_mig_ver.unwrap_or(0));
+    if highest_ver > SCHEMA_VERSION {
+        return Ok(ExistingSchemaState::Version(highest_ver));
     }
+
+    // Validate cross-source consistency. The ONLY allowed `PRAGMA user_version = 0` is a
+    // pre-0.1.0 legacy v1 database that predates both `PRAGMA user_version` and `schema_migrations`.
+    if let Some(mig_ver) = max_mig_ver {
+        if mig_ver != meta_ver || pragma_ver != meta_ver {
+            return Ok(ExistingSchemaState::Corrupt(format!(
+                "conflicting schema versions: daemon_meta=v{meta_ver}, PRAGMA user_version={pragma_ver}, schema_migrations=v{mig_ver}"
+            )));
+        }
+    } else {
+        let valid_legacy_v1_zero = meta_ver == 1 && pragma_ver == 0;
+        if !valid_legacy_v1_zero && pragma_ver != meta_ver {
+            return Ok(ExistingSchemaState::Corrupt(format!(
+                "conflicting schema versions: daemon_meta=v{meta_ver}, PRAGMA user_version={pragma_ver} without schema_migrations"
+            )));
+        }
+    }
+
+    Ok(ExistingSchemaState::Version(meta_ver))
+}
+
+async fn apply_pending_migrations(
+    pool: &SqlitePool,
+    db_path: Option<&Path>,
+    current_version: u32,
+    steps: &[MigrationStep],
+) -> CoreResult<()> {
+    let pending: Vec<MigrationStep> = steps
+        .iter()
+        .copied()
+        .filter(|step| step.version > current_version)
+        .collect();
+    let expected_target = steps.iter().map(|s| s.version).max().unwrap_or(SCHEMA_VERSION);
+    if pending.is_empty() || pending.last().map(|s| s.version) != Some(expected_target) {
+        return Err(CoreError::Storage(format!(
+            "unsupported legacy database schema v{current_version}; no migration path to v{expected_target}"
+        )));
+    }
+
+    if let Some(path) = db_path {
+        let backup_suffix = format!(
+            ".bak-v{current_version}-{}",
+            Utc::now().format("%Y%m%d%H%M%S")
+        );
+        let backup_path = append_db_suffix(path, &backup_suffix);
+        if !backup_path.exists() {
+            vacuum_into(pool, &backup_path).await?;
+        }
+    }
+
+    for step in pending {
+        let mut tx = pool.begin().await.map_err(|e| {
+            CoreError::Storage(format!("failed starting migration v{} tx: {e}", step.version))
+        })?;
+        sqlx::raw_sql(step.sql).execute(&mut *tx).await.map_err(|e| {
+            CoreError::Storage(format!(
+                "failed applying SQLite migration v{} ({}): {e}",
+                step.version, step.name
+            ))
+        })?;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL CHECK (version >= 1),
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
+            );",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        record_migration_tx(&mut tx, step.version, step.name, step.sql).await?;
+        persist_schema_version_tx(&mut tx, step.version).await?;
+        set_pragma_user_version_tx(&mut tx, step.version).await?;
+        tx.commit().await.map_err(|e| {
+            CoreError::Storage(format!(
+                "failed committing migration v{} ({}): {e}",
+                step.version, step.name
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+async fn table_exists(pool: &SqlitePool, table: &str) -> CoreResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(count > 0)
+}
+
+async fn table_sql(pool: &SqlitePool, table: &str) -> CoreResult<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+async fn trigger_sql(pool: &SqlitePool, name: &str) -> CoreResult<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+async fn index_exists(pool: &SqlitePool, name: &str) -> CoreResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(count > 0)
+}
+
+async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> CoreResult<bool> {
+    let rows = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
+        .fetch_all(pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(rows
+        .iter()
+        .any(|row| row.get::<String, _>("name") == column))
+}
+
+fn normalize_sql_ws(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut prev_space = false;
+    for ch in sql.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct V1CheckSpec {
+    id: &'static str,
+    table: &'static str,
+    ddl_needle: &'static str,
+    violation_where: &'static str,
+    new_violation_when: &'static str,
+}
+
+impl V1CheckSpec {
+    fn insert_trigger_name(&self) -> String {
+        format!("trg_v1_check_{}_ins", self.id)
+    }
+
+    fn update_trigger_name(&self) -> String {
+        format!("trg_v1_check_{}_upd", self.id)
+    }
+}
+
+/// All 11 CHECK constraints added across 9 tables when finalizing `0001_init.sql` for v0.1.0.
+/// Legacy v1 databases missing native table CHECK clauses receive equivalent BEFORE INSERT/UPDATE
+/// triggers after verifying zero historical rows violate the constraints.
+const V1_RECONCILE_CHECKS: &[V1CheckSpec] = &[
+    V1CheckSpec {
+        id: "projects_default_models",
+        table: "projects",
+        ddl_needle: "json_valid(default_models)",
+        violation_where: "NOT (json_valid(default_models) AND json_type(default_models) = 'object')",
+        new_violation_when: "NOT (json_valid(NEW.default_models) AND json_type(NEW.default_models) = 'object')",
+    },
+    V1CheckSpec {
+        id: "projects_auto_cleanup",
+        table: "projects",
+        ddl_needle: "auto_cleanup_worktrees_on_retire in (0, 1)",
+        violation_where: "auto_cleanup_worktrees_on_retire NOT IN (0, 1)",
+        new_violation_when: "NEW.auto_cleanup_worktrees_on_retire NOT IN (0, 1)",
+    },
+    V1CheckSpec {
+        id: "seat_creation_requests_draft_json",
+        table: "seat_creation_requests",
+        ddl_needle: "json_valid(draft_json)",
+        violation_where: "NOT json_valid(draft_json)",
+        new_violation_when: "NOT json_valid(NEW.draft_json)",
+    },
+    V1CheckSpec {
+        id: "seat_personas_persona_json",
+        table: "seat_personas",
+        ddl_needle: "json_valid(persona_json)",
+        violation_where: "persona_json IS NOT NULL AND NOT (json_valid(persona_json) AND json_type(persona_json) = 'object')",
+        new_violation_when: "NEW.persona_json IS NOT NULL AND NOT (json_valid(NEW.persona_json) AND json_type(NEW.persona_json) = 'object')",
+    },
+    V1CheckSpec {
+        id: "prompt_attachment_blobs_available",
+        table: "prompt_attachment_blobs",
+        ddl_needle: "available in (0, 1)",
+        violation_where: "available NOT IN (0, 1)",
+        new_violation_when: "NEW.available NOT IN (0, 1)",
+    },
+    V1CheckSpec {
+        id: "prompt_attachments_used",
+        table: "prompt_attachments",
+        ddl_needle: "used in (0, 1)",
+        violation_where: "used NOT IN (0, 1)",
+        new_violation_when: "NEW.used NOT IN (0, 1)",
+    },
+    V1CheckSpec {
+        id: "project_actions_steps_json",
+        table: "project_actions",
+        ddl_needle: "json_valid(steps_json)",
+        violation_where: "NOT json_valid(steps_json)",
+        new_violation_when: "NOT json_valid(NEW.steps_json)",
+    },
+    V1CheckSpec {
+        id: "project_actions_inputs_json",
+        table: "project_actions",
+        ddl_needle: "json_valid(inputs_json)",
+        violation_where: "NOT json_valid(inputs_json)",
+        new_violation_when: "NOT json_valid(NEW.inputs_json)",
+    },
+    V1CheckSpec {
+        id: "project_action_runs_operation_ids",
+        table: "project_action_runs",
+        ddl_needle: "json_valid(operation_ids)",
+        violation_where: "NOT json_valid(operation_ids)",
+        new_violation_when: "NOT json_valid(NEW.operation_ids)",
+    },
+    V1CheckSpec {
+        id: "approval_decisions_resolution_json",
+        table: "approval_decisions",
+        ddl_needle: "json_valid(resolution_json)",
+        violation_where: "resolution_json IS NOT NULL AND NOT json_valid(resolution_json)",
+        new_violation_when: "NEW.resolution_json IS NOT NULL AND NOT json_valid(NEW.resolution_json)",
+    },
+    V1CheckSpec {
+        id: "agent_inbox_event_pending",
+        table: "agent_inbox",
+        ddl_needle: "event_pending in (0, 1)",
+        violation_where: "event_pending NOT IN (0, 1)",
+        new_violation_when: "NEW.event_pending NOT IN (0, 1)",
+    },
+];
+
+const V1_REQUIRED_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_approvals_pending",
+        "CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approvals(decision_state, expires_at_ms) WHERE decision_state = 'pending';",
+    ),
+    (
+        "idx_chat_entries_streaming",
+        "CREATE INDEX IF NOT EXISTS idx_chat_entries_streaming ON chat_entries(daemon_epoch) WHERE status = 'streaming';",
+    ),
+    (
+        "idx_chat_entries_seat_seq",
+        "CREATE INDEX IF NOT EXISTS idx_chat_entries_seat_seq ON chat_entries(seat_id, seq);",
+    ),
+    (
+        "idx_seat_instances_desk",
+        "CREATE INDEX IF NOT EXISTS idx_seat_instances_desk ON seat_instances(seat_object_id) WHERE seat_object_id IS NOT NULL;",
+    ),
+    (
+        "idx_town_objects_project",
+        "CREATE INDEX IF NOT EXISTS idx_town_objects_project ON town_objects(project_id) WHERE project_id IS NOT NULL;",
+    ),
+    (
+        "idx_worktree_bindings_path",
+        "CREATE INDEX IF NOT EXISTS idx_worktree_bindings_path ON worktree_bindings(worktree_path);",
+    ),
+    (
+        "idx_operations_queued_all",
+        "CREATE INDEX IF NOT EXISTS idx_operations_queued_all ON operations(seat_id, queue_priority, created_at_ms) WHERE state = 'queued';",
+    ),
+    (
+        "idx_operations_root_causal",
+        "CREATE INDEX IF NOT EXISTS idx_operations_root_causal ON operations(root_causal_id);",
+    ),
+    (
+        "idx_operations_seat_session_started",
+        "CREATE INDEX IF NOT EXISTS idx_operations_seat_session_started ON operations(seat_id, harness_session_id, started_at_ms);",
+    ),
+    (
+        "idx_operations_steered_into",
+        "CREATE INDEX IF NOT EXISTS idx_operations_steered_into ON operations(steered_into_operation_id) WHERE steered_into_operation_id IS NOT NULL;",
+    ),
+    (
+        "idx_messages_seat",
+        "CREATE INDEX IF NOT EXISTS idx_messages_seat ON messages(seat_id);",
+    ),
+    (
+        "idx_tool_calls_seat",
+        "CREATE INDEX IF NOT EXISTS idx_tool_calls_seat ON tool_calls(seat_id);",
+    ),
+    (
+        "idx_whiteboard_tasks_project",
+        "CREATE INDEX IF NOT EXISTS idx_whiteboard_tasks_project ON whiteboard_tasks(project_id, created_at_ms ASC);",
+    ),
+    (
+        "idx_whiteboard_artifacts_project",
+        "CREATE INDEX IF NOT EXISTS idx_whiteboard_artifacts_project ON whiteboard_artifacts(project_id, created_at_ms DESC);",
+    ),
+    (
+        "idx_reward_events_family_created",
+        "CREATE INDEX IF NOT EXISTS idx_reward_events_family_created ON reward_events(canonical_model_family, created_at_ms DESC, reward_id DESC);",
+    ),
+];
+
+const V1_RECONCILED_MIGRATION_NAME: &str = "0001_init_reconciled";
+const V1_RECONCILED_CHECKSUM_SEED: &str = concat!(
+    "0001_init_reconciled:v0.1.0:",
+    "projects(default_models,auto_cleanup_worktrees_on_retire):",
+    "seat_creation_requests(draft_json):",
+    "seat_personas(persona_json):",
+    "prompt_attachment_blobs(available):",
+    "prompt_attachments(used):",
+    "project_actions(steps_json,inputs_json):",
+    "project_action_runs(operation_ids):",
+    "approval_decisions(resolution_json):",
+    "agent_inbox(event_pending):",
+    "custom_personas(deleted_at):seat_rewind_resume:driver_id:daemon_epoch"
+);
+
+struct V1ReconcilePlan {
+    needs_schema_migrations_table: bool,
+    needs_reconciled_migration_row: bool,
+    needs_custom_personas: bool,
+    needs_custom_personas_deleted_at: bool,
+    needs_driver_id_col: bool,
+    needs_seat_rewind_resume: bool,
+    has_legacy_claude_rewind: bool,
+    needs_rename_process_epoch: bool,
+    drop_messages_cli_version: bool,
+    drop_messages_mentions_json: bool,
+    drop_tool_calls_parent_tool_use_id: bool,
+    drop_whiteboard_artifacts_blob_path: bool,
+    has_legacy_agy_executable: bool,
+    needs_desk_trigger_update: bool,
+    has_legacy_activity_project_index: bool,
+    missing_indexes: Vec<(&'static str, &'static str)>,
+    missing_check_specs: Vec<&'static V1CheckSpec>,
+    needs_pragma_user_version: bool,
+}
+
+impl V1ReconcilePlan {
+    fn has_any_work(&self) -> bool {
+        self.needs_schema_migrations_table
+            || self.needs_reconciled_migration_row
+            || self.needs_custom_personas
+            || self.needs_custom_personas_deleted_at
+            || self.needs_driver_id_col
+            || self.needs_seat_rewind_resume
+            || self.has_legacy_claude_rewind
+            || self.needs_rename_process_epoch
+            || self.drop_messages_cli_version
+            || self.drop_messages_mentions_json
+            || self.drop_tool_calls_parent_tool_use_id
+            || self.drop_whiteboard_artifacts_blob_path
+            || self.has_legacy_agy_executable
+            || self.needs_desk_trigger_update
+            || self.has_legacy_activity_project_index
+            || !self.missing_indexes.is_empty()
+            || !self.missing_check_specs.is_empty()
+            || self.needs_pragma_user_version
+    }
+
+    /// True whenever reconciliation performs destructive column/table drops or schema-mutating DDL
+    /// that merits a pre-change online backup.
+    fn requires_backup(&self) -> bool {
+        self.has_legacy_claude_rewind
+            || self.needs_rename_process_epoch
+            || self.drop_messages_cli_version
+            || self.drop_messages_mentions_json
+            || self.drop_tool_calls_parent_tool_use_id
+            || self.drop_whiteboard_artifacts_blob_path
+            || self.has_legacy_agy_executable
+            || self.has_legacy_activity_project_index
+            || self.needs_custom_personas
+            || self.needs_custom_personas_deleted_at
+            || self.needs_driver_id_col
+            || self.needs_seat_rewind_resume
+            || !self.missing_check_specs.is_empty()
+    }
+}
+
+async fn inspect_v1_reconcile_plan(pool: &SqlitePool) -> CoreResult<V1ReconcilePlan> {
+    let has_schema_migrations = table_exists(pool, "schema_migrations").await?;
+    let needs_custom_personas = !table_exists(pool, "custom_personas").await?;
+    let needs_custom_personas_deleted_at =
+        !needs_custom_personas && !column_exists(pool, "custom_personas", "deleted_at").await?;
+    let needs_driver_id_col = !column_exists(pool, "seat_instances", "driver_id").await?;
+    let needs_seat_rewind_resume = !table_exists(pool, "seat_rewind_resume").await?;
+    let has_legacy_claude_rewind = table_exists(pool, "claude_rewind_resume").await?;
+    let needs_rename_process_epoch = column_exists(pool, "messages", "process_epoch").await?
+        && !column_exists(pool, "messages", "daemon_epoch").await?;
+    let drop_messages_cli_version = column_exists(pool, "messages", "cli_version").await?;
+    let drop_messages_mentions_json = column_exists(pool, "messages", "mentions_json").await?;
+    let drop_tool_calls_parent_tool_use_id =
+        column_exists(pool, "tool_calls", "parent_tool_use_id").await?;
+    let drop_whiteboard_artifacts_blob_path =
+        column_exists(pool, "whiteboard_artifacts", "blob_path").await?;
+
+    let legacy_agy_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM daemon_meta WHERE key = 'agy_executable'")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let has_legacy_agy_executable = legacy_agy_count > 0;
+
+    let desk_trigger = trigger_sql(pool, "trg_town_objects_desk_project_guard").await?;
+    let needs_desk_trigger_update = match desk_trigger {
+        None => true,
+        Some(sql) => normalize_sql_ws(&sql).contains("new.project_id is null"),
+    };
+
+    let has_legacy_activity_project_index = index_exists(pool, "activity_project_history").await?;
+
+    let mut missing_indexes = Vec::new();
+    for &(name, create_sql) in V1_REQUIRED_INDEXES {
+        if !index_exists(pool, name).await? {
+            missing_indexes.push((name, create_sql));
+        }
+    }
+
+    let mut missing_check_specs = Vec::new();
+    for spec in V1_RECONCILE_CHECKS {
+        let Some(raw_table_sql) = table_sql(pool, spec.table).await? else {
+            continue;
+        };
+        let norm = normalize_sql_ws(&raw_table_sql);
+        if norm.contains(spec.ddl_needle) {
+            continue;
+        }
+        let ins_ok = trigger_sql(pool, &spec.insert_trigger_name())
+            .await?
+            .is_some();
+        let upd_ok = trigger_sql(pool, &spec.update_trigger_name())
+            .await?
+            .is_some();
+        if !(ins_ok && upd_ok) {
+            missing_check_specs.push(spec);
+        }
+    }
+
+    let pragma_ver = read_pragma_user_version(pool).await?;
+    let needs_pragma_user_version = pragma_ver != SCHEMA_VERSION;
+
+    // A reconciled legacy DB must never masquerade under the fresh `0001_init` checksum.
+    let mut needs_reconciled_migration_row = !has_schema_migrations;
+    if has_schema_migrations {
+        let existing_v1: Option<(String, String)> =
+            sqlx::query_as("SELECT name, checksum FROM schema_migrations WHERE version = 1")
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let any_structural_legacy_delta = needs_custom_personas
+            || needs_custom_personas_deleted_at
+            || needs_driver_id_col
+            || needs_seat_rewind_resume
+            || has_legacy_claude_rewind
+            || needs_rename_process_epoch
+            || drop_messages_cli_version
+            || drop_messages_mentions_json
+            || drop_tool_calls_parent_tool_use_id
+            || drop_whiteboard_artifacts_blob_path
+            || has_legacy_agy_executable
+            || needs_desk_trigger_update
+            || has_legacy_activity_project_index
+            || !missing_indexes.is_empty()
+            || !missing_check_specs.is_empty();
+        if existing_v1.is_none() || any_structural_legacy_delta {
+            needs_reconciled_migration_row = true;
+        } else if let Some((name, checksum)) = existing_v1 {
+            if name == V1_RECONCILED_MIGRATION_NAME
+                && checksum != migration_checksum(V1_RECONCILED_CHECKSUM_SEED)
+            {
+                needs_reconciled_migration_row = true;
+            }
+        }
+    }
+
+    Ok(V1ReconcilePlan {
+        needs_schema_migrations_table: !has_schema_migrations,
+        needs_reconciled_migration_row,
+        needs_custom_personas,
+        needs_custom_personas_deleted_at,
+        needs_driver_id_col,
+        needs_seat_rewind_resume,
+        has_legacy_claude_rewind,
+        needs_rename_process_epoch,
+        drop_messages_cli_version,
+        drop_messages_mentions_json,
+        drop_tool_calls_parent_tool_use_id,
+        drop_whiteboard_artifacts_blob_path,
+        has_legacy_agy_executable,
+        needs_desk_trigger_update,
+        has_legacy_activity_project_index,
+        missing_indexes,
+        missing_check_specs,
+        needs_pragma_user_version,
+    })
+}
+
+/// Lightweight, idempotent self-check for pre-0.1.0 development v1 databases so existing local
+/// databases upgrade seamlessly without losing rows when `0001_init.sql` is finalized for v0.1.0.
+///
+/// - Fast read-only probe returns immediately with zero writes/backups on already-current v1 DBs.
+/// - Takes an online `VACUUM INTO` backup BEFORE applying destructive column/table DDL on disk.
+/// - Audits historical rows against all 11 newly tightened v1 CHECK constraints and fails cleanly
+///   (rolling back with zero dropped rows) if any historical violation is found.
+/// - Installs equivalent `BEFORE INSERT` / `BEFORE UPDATE` triggers on legacy tables lacking
+///   native table-level `CHECK` clauses, and records an honest `0001_init_reconciled` checksum.
+async fn reconcile_v1_dev_schema(pool: &SqlitePool, db_path: Option<&Path>) -> CoreResult<()> {
+    let plan = inspect_v1_reconcile_plan(pool).await?;
+    if !plan.has_any_work() {
+        return Ok(());
+    }
+
+    // Create a recoverable online backup BEFORE any destructive/structural DDL on disk.
+    if plan.requires_backup() {
+        if let Some(path) = db_path {
+            let suffix = format!(
+                ".bak-v1-reconcile-{}-{}",
+                Utc::now().format("%Y%m%d%H%M%S"),
+                &uuid::Uuid::new_v4().simple().to_string()[..6]
+            );
+            let backup_path = append_db_suffix(path, &suffix);
+            vacuum_into(pool, &backup_path).await?;
+        }
+    }
+
+    let mut tx = pool.begin().await.map_err(|e| {
+        CoreError::Storage(format!("failed starting v1 schema reconciliation tx: {e}"))
+    })?;
+
+    // Audit historical data BEFORE installing equivalent constraint triggers or dropping anything.
+    for spec in &plan.missing_check_specs {
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM \"{}\" WHERE {}",
+            spec.table, spec.violation_where
+        );
+        let violations: i64 = sqlx::query_scalar(&count_sql)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!(
+                    "failed auditing legacy rows in `{}` for constraint `{}`: {e}",
+                    spec.table, spec.id
+                ))
+            })?;
+        if violations > 0 {
+            return Err(CoreError::Storage(format!(
+                "refusing v1 schema reconciliation: table `{}` contains {violations} historical row(s) violating constraint `{}`; fix or restore from backup before upgrading",
+                spec.table, spec.id
+            )));
+        }
+    }
+
+    if plan.needs_schema_migrations_table {
+        sqlx::raw_sql(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL CHECK (version >= 1),
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
+            );",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.needs_custom_personas {
+        sqlx::raw_sql(
+            "CREATE TABLE custom_personas (
+                persona_id TEXT PRIMARY KEY NOT NULL,
+                family TEXT NOT NULL CHECK (length(trim(family)) > 0),
+                persona_json TEXT NOT NULL
+                    CHECK (json_valid(persona_json) AND json_type(persona_json) = 'object'),
+                revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            );",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.needs_custom_personas_deleted_at {
+        sqlx::raw_sql("ALTER TABLE custom_personas ADD COLUMN deleted_at TEXT;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.needs_driver_id_col {
+        sqlx::raw_sql("ALTER TABLE seat_instances ADD COLUMN driver_id TEXT;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.needs_seat_rewind_resume {
+        sqlx::raw_sql(
+            "CREATE TABLE seat_rewind_resume (
+                seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+                harness TEXT NOT NULL DEFAULT 'claude_code' CHECK (length(trim(harness)) > 0),
+                source_session TEXT NOT NULL,
+                resume_at TEXT,
+                fork_id TEXT NOT NULL
+            );",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.has_legacy_claude_rewind {
+        let src_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claude_rewind_resume")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        // Strict INSERT (never `OR IGNORE`) so invalid or conflicting rows fail cleanly instead
+        // of being silently dropped before `DROP TABLE claude_rewind_resume`.
+        let inserted = sqlx::query(
+            "INSERT INTO seat_rewind_resume (seat_id, harness, source_session, resume_at, fork_id)
+             SELECT seat_id, 'claude_code', source_session, resume_at, fork_id FROM claude_rewind_resume",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            CoreError::Storage(format!(
+                "refusing lossy claude_rewind_resume migration (would lose or conflict rows): {e}"
+            ))
+        })?
+        .rows_affected();
+        if i64::try_from(inserted).unwrap_or(-1) != src_count {
+            return Err(CoreError::Storage(format!(
+                "refusing lossy claude_rewind_resume migration: expected {src_count} rows, copied {inserted}"
+            )));
+        }
+        sqlx::raw_sql("DROP TABLE claude_rewind_resume;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.needs_rename_process_epoch {
+        sqlx::raw_sql("ALTER TABLE messages RENAME COLUMN process_epoch TO daemon_epoch;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+    if plan.drop_messages_cli_version {
+        sqlx::raw_sql("ALTER TABLE messages DROP COLUMN cli_version;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+    if plan.drop_messages_mentions_json {
+        sqlx::raw_sql("ALTER TABLE messages DROP COLUMN mentions_json;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+    if plan.drop_tool_calls_parent_tool_use_id {
+        sqlx::raw_sql("ALTER TABLE tool_calls DROP COLUMN parent_tool_use_id;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+    if plan.drop_whiteboard_artifacts_blob_path {
+        sqlx::raw_sql(
+            "DROP TRIGGER IF EXISTS trg_whiteboard_artifacts_immutable;
+             ALTER TABLE whiteboard_artifacts DROP COLUMN blob_path;
+             CREATE TRIGGER trg_whiteboard_artifacts_immutable
+             BEFORE UPDATE ON whiteboard_artifacts
+             WHEN NOT (
+                 OLD.pinned_by_seat_id IS NOT NULL AND NEW.pinned_by_seat_id IS NULL
+                 AND NEW.artifact_id = OLD.artifact_id
+                 AND NEW.project_id = OLD.project_id
+                 AND NEW.title = OLD.title
+                 AND NEW.sha256 = OLD.sha256
+                 AND NEW.byte_size = OLD.byte_size
+                 AND NEW.mime_type = OLD.mime_type
+                 AND NEW.provenance_kind = OLD.provenance_kind
+                 AND NEW.generated_producer IS OLD.generated_producer
+                 AND NEW.source_branch IS OLD.source_branch
+                 AND NEW.source_commit_sha IS OLD.source_commit_sha
+                 AND NEW.source_rel_path = OLD.source_rel_path
+                 AND NEW.created_at = OLD.created_at
+                 AND NEW.created_at_ms = OLD.created_at_ms
+             )
+             BEGIN
+                 SELECT RAISE(ABORT, 'whiteboard_artifacts rows are content-addressed and immutable');
+             END;",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.has_legacy_agy_executable {
+        // Rename legacy `agy_executable` meta key to `acp_executable` without losing configured path.
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO daemon_meta (key, value, updated_at, updated_at_ms)
+             SELECT 'acp_executable', value, updated_at, updated_at_ms
+             FROM daemon_meta WHERE key = 'agy_executable';
+             DELETE FROM daemon_meta WHERE key = 'agy_executable';",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.needs_desk_trigger_update {
+        sqlx::raw_sql(
+            "DROP TRIGGER IF EXISTS trg_town_objects_desk_project_guard;
+             CREATE TRIGGER trg_town_objects_desk_project_guard
+             BEFORE UPDATE OF project_id ON town_objects
+             WHEN EXISTS (
+                 SELECT 1 FROM seat_instances s
+                 WHERE s.seat_object_id = OLD.id
+                   AND NEW.project_id IS NOT NULL
+                   AND NEW.project_id != s.project_id
+             )
+             BEGIN
+                 SELECT RAISE(ABORT, 'cannot move a town_object referenced by seat_instances.seat_object_id to another project');
+             END;",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    if plan.has_legacy_activity_project_index {
+        sqlx::raw_sql("DROP INDEX IF EXISTS activity_project_history;")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    for &(_name, create_sql) in &plan.missing_indexes {
+        sqlx::raw_sql(create_sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+
+    // Install equivalent BEFORE INSERT/UPDATE constraint triggers for all 9 legacy tables.
+    for spec in &plan.missing_check_specs {
+        let ins_name = spec.insert_trigger_name();
+        let upd_name = spec.update_trigger_name();
+        let ddl = format!(
+            "CREATE TRIGGER IF NOT EXISTS \"{ins_name}\"
+             BEFORE INSERT ON \"{table}\"
+             WHEN {when}
+             BEGIN
+                 SELECT RAISE(ABORT, 'CHECK constraint failed: {id}');
+             END;
+             CREATE TRIGGER IF NOT EXISTS \"{upd_name}\"
+             BEFORE UPDATE ON \"{table}\"
+             WHEN {when}
+             BEGIN
+                 SELECT RAISE(ABORT, 'CHECK constraint failed: {id}');
+             END;",
+            table = spec.table,
+            when = spec.new_violation_when,
+            id = spec.id,
+        );
+        sqlx::raw_sql(&ddl)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!(
+                    "failed installing equivalent v1 constraint triggers for `{}`: {e}",
+                    spec.id
+                ))
+            })?;
+    }
+
+    if plan.needs_reconciled_migration_row {
+        upsert_reconciled_migration_tx(
+            &mut tx,
+            1,
+            V1_RECONCILED_MIGRATION_NAME,
+            V1_RECONCILED_CHECKSUM_SEED,
+        )
+        .await?;
+    }
+
+    if plan.needs_pragma_user_version {
+        set_pragma_user_version_tx(&mut tx, SCHEMA_VERSION).await?;
+    }
+
+    tx.commit().await.map_err(|e| {
+        CoreError::Storage(format!("failed committing v1 schema reconciliation tx: {e}"))
+    })?;
+    Ok(())
 }
 
 async fn persist_schema_version_tx(
@@ -596,7 +1602,7 @@ async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-async fn verify_schema_and_advance_epoch(pool: &SqlitePool) -> CoreResult<DaemonEpoch> {
+async fn verify_schema_and_advance_epoch(pool: &SqlitePool) -> CoreResult<(DaemonEpoch, String)> {
     let mut tx = pool
         .begin()
         .await
@@ -648,32 +1654,81 @@ async fn verify_schema_and_advance_epoch(pool: &SqlitePool) -> CoreResult<Daemon
         1
     };
 
+    let store_id = if let Some(row) =
+        sqlx::query("SELECT value FROM daemon_meta WHERE key = 'store_id'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+    {
+        let raw: String = row
+            .try_get("value")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            let generated = Uuid::new_v4().to_string();
+            sqlx::query(
+                "UPDATE daemon_meta SET value = ?, updated_at = ?, updated_at_ms = ? WHERE key = 'store_id'",
+            )
+            .bind(&generated)
+            .bind(&now_rfc)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            generated
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        let generated = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('store_id', ?, ?, ?)",
+        )
+        .bind(&generated)
+        .bind(&now_rfc)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        generated
+    };
+
     tx.commit()
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-    Ok(next_epoch)
+    Ok((next_epoch, store_id))
 }
 
-async fn read_existing_daemon_epoch(pool: &SqlitePool) -> CoreResult<DaemonEpoch> {
+async fn read_existing_daemon_epoch_and_store_id(
+    pool: &SqlitePool,
+) -> CoreResult<(DaemonEpoch, String)> {
     let row = sqlx::query("SELECT value FROM daemon_meta WHERE key = 'daemon_epoch'")
         .fetch_optional(pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-    let Some(row) = row else {
-        return Ok(0);
+    let epoch = if let Some(row) = row {
+        let raw: String = row
+            .try_get("value")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let epoch: i64 = raw.parse().map_err(|_| {
+            CoreError::Storage(format!("corrupt daemon_epoch `{raw}` in daemon_meta"))
+        })?;
+        if !(0..=MAX_SAFE_JS_INT).contains(&epoch) {
+            return Err(CoreError::Storage(
+                "daemon_epoch outside safe JS integer bound".into(),
+            ));
+        }
+        epoch
+    } else {
+        0
     };
-    let raw: String = row
-        .try_get("value")
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-    let epoch: i64 = raw
-        .parse()
-        .map_err(|_| CoreError::Storage(format!("corrupt daemon_epoch `{raw}` in daemon_meta")))?;
-    if !(0..=MAX_SAFE_JS_INT).contains(&epoch) {
-        return Err(CoreError::Storage(
-            "daemon_epoch outside safe JS integer bound".into(),
-        ));
-    }
-    Ok(epoch)
+    let store_id: String = sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'store_id'")
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .map(|s: String| s.trim().to_owned())
+        .unwrap_or_default();
+    Ok((epoch, store_id))
 }
 
 async fn open_disk_pool(
@@ -684,6 +1739,7 @@ async fn open_disk_pool(
     let connect_options = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(create_if_missing)
+        .busy_timeout(std::time::Duration::from_secs(5))
         .foreign_keys(false);
     let lease_slot = Arc::new(Mutex::new(Some(lease)));
     let pool_lease = Arc::clone(&lease_slot);
@@ -706,7 +1762,8 @@ async fn open_disk_pool(
                 conn.execute(
                     "PRAGMA synchronous = FULL; \
                      PRAGMA foreign_keys = ON; \
-                     PRAGMA recursive_triggers = ON;",
+                     PRAGMA recursive_triggers = ON; \
+                     PRAGMA wal_autocheckpoint = 1000;",
                 )
                 .await?;
                 Ok(())
@@ -739,5 +1796,625 @@ mod tests {
         let reacquired = DiskWriterLease::acquire(&db).unwrap();
         drop(reacquired);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_database_missing_schema_version_row_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("acr-db-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        {
+            let store = SqliteStore::open(&db, false).await.unwrap();
+            sqlx::query("DELETE FROM daemon_meta WHERE key = 'schema_version'")
+                .execute(store.pool())
+                .await
+                .unwrap();
+            store.close().await;
+        }
+
+        let err = SqliteStore::open(&db, false)
+            .await
+            .err()
+            .expect("database with user tables and missing schema_version must be rejected");
+        assert!(
+            err.to_string().contains("corrupt") || err.to_string().contains("schema_version"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_pre_0_1_0_v1_database_reconciles_losslessly_on_open() {
+        let dir = std::env::temp_dir().join(format!("acr-db-legacy-v1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        {
+            // Seed a clean v1 database, then mutate it backward to mimic a pre-0.1.0 dev database
+            // (legacy columns, `claude_rewind_resume`, `agy_executable`, missing `schema_migrations` / `custom_personas`).
+            let store = SqliteStore::open(&db, false).await.unwrap();
+            let now = Utc::now().to_rfc3339();
+            let now_ms = Utc::now().timestamp_millis();
+            store.seed_starter_campus_if_empty().await.unwrap();
+            sqlx::raw_sql(
+                "INSERT INTO messages (id, seat_id, turn_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
+                   VALUES ('msg-1', 'seat-claude-lead', 'turn-1', 1, 1, 'assistant', 'preserved reply', '2026-01-01T00:00:00Z', 1);
+                 DROP TABLE custom_personas;
+                 DROP TABLE schema_migrations;
+                 DROP TABLE seat_rewind_resume;
+                 CREATE TABLE claude_rewind_resume (
+                     seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+                     source_session TEXT NOT NULL,
+                     resume_at TEXT,
+                     fork_id TEXT NOT NULL
+                 );
+                 INSERT INTO claude_rewind_resume (seat_id, source_session, resume_at, fork_id)
+                   VALUES ('seat-claude-lead', 'sess-old', 'turn-3', 'fork-1');
+                 ALTER TABLE messages RENAME COLUMN daemon_epoch TO process_epoch;
+                 ALTER TABLE messages ADD COLUMN cli_version TEXT;
+                 ALTER TABLE messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE tool_calls ADD COLUMN parent_tool_use_id TEXT;
+                 DROP TRIGGER IF EXISTS trg_whiteboard_artifacts_immutable;
+                 ALTER TABLE whiteboard_artifacts ADD COLUMN blob_path TEXT NOT NULL DEFAULT '';
+                 DELETE FROM daemon_meta WHERE key = 'acp_executable';",
+            )
+            .execute(store.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('agy_executable', '/opt/agy', ?, ?)",
+            )
+            .bind(&now)
+            .bind(now_ms)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            sqlx::raw_sql("PRAGMA user_version = 0;")
+                .execute(store.pool())
+                .await
+                .unwrap();
+            store.close().await;
+        }
+
+        // Reopen: lightweight self-check must seamlessly migrate every legacy artifact losslessly.
+        let store = SqliteStore::open(&db, false).await.unwrap();
+        let user_version: i64 = sqlx::query_scalar("PRAGMA user_version;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(user_version, i64::from(SCHEMA_VERSION));
+
+        let msg: (String, i64) =
+            sqlx::query_as("SELECT content_md, daemon_epoch FROM messages WHERE id = 'msg-1'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(msg.0, "preserved reply");
+        assert_eq!(msg.1, 1);
+
+        let rewind: (String, String) = sqlx::query_as(
+            "SELECT harness, source_session FROM seat_rewind_resume WHERE seat_id = 'seat-claude-lead'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rewind, ("claude_code".to_string(), "sess-old".to_string()));
+
+        let acp_exec: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'acp_executable'")
+                .fetch_optional(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(acp_exec.as_deref(), Some("/opt/agy"));
+        let legacy_agy: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'agy_executable'")
+                .fetch_optional(store.pool())
+                .await
+                .unwrap();
+        assert!(legacy_agy.is_none());
+
+        let mig_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(mig_count, 1);
+
+        store.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sequential_migration_runner_applies_pending_versions_and_creates_disk_backup() {
+        let dir = std::env::temp_dir().join(format!("acr-db-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        let store = SqliteStore::open(&db, false).await.unwrap();
+
+        let steps = [
+            MigrationStep {
+                version: 1,
+                name: "0001_init",
+                sql: INITIAL_SCHEMA_SQL,
+            },
+            MigrationStep {
+                version: 2,
+                name: "0002_test_table",
+                sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+            },
+            MigrationStep {
+                version: 3,
+                name: "0003_test_seed",
+                sql: "INSERT INTO migration_probe (id, label) VALUES (1, 'upgraded');",
+            },
+        ];
+
+        apply_pending_migrations(store.pool(), Some(&db), 1, &steps)
+            .await
+            .unwrap();
+
+        let label: String = sqlx::query_scalar("SELECT label FROM migration_probe WHERE id = 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(label, "upgraded");
+
+        let user_version: i64 = sqlx::query_scalar("PRAGMA user_version;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(user_version, 3);
+
+        let recorded: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(recorded, vec![1, 2, 3]);
+
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".bak-v1-"));
+        assert!(has_backup, "pre-migration VACUUM INTO backup must be written");
+
+        store.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const REAL_HEAD_LEGACY_V1_SQL: &str = include_str!("fixtures/legacy_v1_head.sql");
+
+    async fn open_raw_sqlite_pool(db: &Path) -> SqlitePool {
+        let opts = SqliteConnectOptions::new()
+            .filename(db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap()
+    }
+
+    async fn create_real_head_legacy_db(db: &Path) {
+        let pool = open_raw_sqlite_pool(db).await;
+        sqlx::raw_sql(REAL_HEAD_LEGACY_V1_SQL)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES
+                 ('schema_version', '1', '2026-01-01T00:00:00Z', 1),
+                 ('daemon_epoch', '1', '2026-01-01T00:00:00Z', 1),
+                 ('agy_executable', '/opt/legacy-agy', '2026-01-01T00:00:00Z', 1);
+             INSERT INTO projects (id, name, accent_color, shape_glyph, created_at, created_at_ms)
+                 VALUES ('proj-legacy', 'Legacy Guild', '#3366ff', 'star', '2026-01-01T00:00:00Z', 1);
+             INSERT INTO seat_instances (
+                 seat_id, project_id, preset_id, display_name, harness, canonical_model_family,
+                 model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode
+             ) VALUES (
+                 'seat-legacy', 'proj-legacy', 'preset-claude', 'Claude', 'claude_code', 'claude',
+                 'claude-sonnet', 'lead', 'active', 'manual', 'living'
+             );
+             INSERT INTO harness_sessions (
+                 connection_id, seat_id, harness, cli_version, schema_hash, harness_session_id,
+                 canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms
+             ) VALUES (
+                 'conn-legacy', 'seat-legacy', 'claude_code', '1.0.0', 'hash-1', 'hs-legacy',
+                 '/tmp/legacy', 'untrusted', 1, 1, '2026-01-01T00:00:00Z', 1
+             );
+             INSERT INTO approvals (
+                 approval_id, connection_id, seat_id, daemon_epoch, conn_gen,
+                 native_request_id_kind, native_request_id_value, title, request_payload_json,
+                 canonical_payload, payload_byte_len, canonical_action_digest, risk_class,
+                 allowed_choices_json, created_at, created_at_ms
+             ) VALUES (
+                 'appr-legacy', 'conn-legacy', 'seat-legacy', 1, 1,
+                 'str', 'req-1', 'Approve', '{}', '{}', 2, 'digest-1', 'low',
+                 '[\"allow_once\"]', '2026-01-01T00:00:00Z', 1
+             );
+             INSERT INTO causal_roots (root_id, created_at, created_at_ms, project_id, activity_ms, turns)
+                 VALUES ('root-legacy', '2026-01-01T00:00:00Z', 1, 'proj-legacy', 1, 1);
+             INSERT INTO claude_rewind_resume (seat_id, source_session, resume_at, fork_id)
+                 VALUES ('seat-legacy', 'sess-legacy', 'turn-2', 'fork-legacy');
+             INSERT INTO messages (
+                 id, seat_id, turn_id, seq, process_epoch, cli_version, role, content_md,
+                 mentions_json, created_at, created_at_ms
+             ) VALUES (
+                 'msg-legacy-1', 'seat-legacy', 'turn-1', 1, 1, '1.0.0', 'assistant',
+                 'legacy preserved message', '[]', '2026-01-01T00:00:00Z', 1
+             );
+             INSERT INTO whiteboard_artifacts (
+                 artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind,
+                 source_branch, source_commit_sha, source_rel_path, blob_path, pinned_by_seat_id,
+                 created_at, created_at_ms
+             ) VALUES (
+                 'art-legacy-1', 'proj-legacy', 'Notes',
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                 4, 'text/plain', 'repository',
+                 'main', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'README.md',
+                 'blobs/aaaa', 'seat-legacy', '2026-01-01T00:00:00Z', 1
+             );
+             PRAGMA user_version = 0;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn real_head_legacy_v1_database_reconciles_with_equivalent_checks_backup_and_idempotent_reopen() {
+        let dir = std::env::temp_dir().join(format!("acr-db-real-head-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        create_real_head_legacy_db(&db).await;
+
+        let store = SqliteStore::open(&db, false).await.unwrap();
+
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        let user_version: i64 = sqlx::query_scalar("PRAGMA user_version;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(user_version, i64::from(SCHEMA_VERSION));
+
+        // Reconciled legacy DB records an honest `0001_init_reconciled` checksum, never masquerading
+        // as a fresh `0001_init` install.
+        let (mig_name, mig_checksum): (String, String) =
+            sqlx::query_as("SELECT name, checksum FROM schema_migrations WHERE version = 1")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(mig_name, V1_RECONCILED_MIGRATION_NAME);
+        assert_eq!(mig_checksum, migration_checksum(V1_RECONCILED_CHECKSUM_SEED));
+        assert_ne!(mig_checksum, migration_checksum(INITIAL_SCHEMA_SQL));
+
+        // Verify a single recoverable pre-reconcile backup was created and retains the old schema/rows.
+        let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .contains(".bak-v1-reconcile-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one pre-reconcile backup");
+        {
+            let backup_pool = open_raw_sqlite_pool(&backups[0]).await;
+            let old_row: (i64, String) = sqlx::query_as(
+                "SELECT process_epoch, cli_version FROM messages WHERE id = 'msg-legacy-1'",
+            )
+            .fetch_one(&backup_pool)
+            .await
+            .unwrap();
+            assert_eq!(old_row, (1, "1.0.0".to_string()));
+            let old_rewind: String = sqlx::query_scalar(
+                "SELECT source_session FROM claude_rewind_resume WHERE seat_id = 'seat-legacy'",
+            )
+            .fetch_one(&backup_pool)
+            .await
+            .unwrap();
+            assert_eq!(old_rewind, "sess-legacy");
+            backup_pool.close().await;
+        }
+
+        // Verify lossless data preservation after reconciliation.
+        let msg: (String, i64) = sqlx::query_as(
+            "SELECT content_md, daemon_epoch FROM messages WHERE id = 'msg-legacy-1'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(msg, ("legacy preserved message".to_string(), 1));
+        let rewind: (String, String) = sqlx::query_as(
+            "SELECT harness, source_session FROM seat_rewind_resume WHERE seat_id = 'seat-legacy'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rewind, ("claude_code".to_string(), "sess-legacy".to_string()));
+        let acp_exec: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'acp_executable'")
+                .fetch_optional(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(acp_exec.as_deref(), Some("/opt/legacy-agy"));
+
+        // Verify ALL 11 newly added CHECK constraints across all 9 tables are enforced equivalently.
+        // 1. projects.default_models (invalid JSON and non-object JSON array)
+        assert!(sqlx::raw_sql(
+            "INSERT INTO projects (id, name, accent_color, shape_glyph, default_models, created_at, created_at_ms)
+             VALUES ('p-bad-json', 'Bad', '#000', 'x', 'not-json', '2026-01-01T00:00:00Z', 1);"
+        ).execute(store.pool()).await.is_err());
+        assert!(sqlx::raw_sql(
+            "INSERT INTO projects (id, name, accent_color, shape_glyph, default_models, created_at, created_at_ms)
+             VALUES ('p-bad-arr', 'Bad', '#000', 'x', '[1,2]', '2026-01-01T00:00:00Z', 1);"
+        ).execute(store.pool()).await.is_err());
+
+        // 2. projects.auto_cleanup_worktrees_on_retire
+        assert!(sqlx::raw_sql(
+            "INSERT INTO projects (id, name, accent_color, shape_glyph, auto_cleanup_worktrees_on_retire, created_at, created_at_ms)
+             VALUES ('p-bad-bool', 'Bad', '#000', 'x', 2, '2026-01-01T00:00:00Z', 1);"
+        ).execute(store.pool()).await.is_err());
+
+        // 3. seat_creation_requests.draft_json
+        assert!(sqlx::raw_sql(
+            "INSERT INTO seat_creation_requests (client_request_id, draft_json, seat_id)
+             VALUES ('req-bad', '{bad', 'seat-legacy');"
+        ).execute(store.pool()).await.is_err());
+
+        // 4. seat_personas.persona_json
+        assert!(sqlx::raw_sql(
+            "INSERT INTO seat_personas (seat_id, persona_json, revision, updated_at)
+             VALUES ('seat-legacy', '[]', 1, '2026-01-01T00:00:00Z');"
+        ).execute(store.pool()).await.is_err());
+
+        // 5. prompt_attachment_blobs.available (both INSERT and UPDATE)
+        assert!(sqlx::raw_sql(
+            "INSERT INTO prompt_attachment_blobs (sha256, size_bytes, created_at_ms, available)
+             VALUES ('blob-bad', 10, 1, 2);"
+        ).execute(store.pool()).await.is_err());
+        sqlx::raw_sql(
+            "INSERT INTO prompt_attachment_blobs (sha256, size_bytes, created_at_ms, available)
+             VALUES ('blob-ok', 10, 1, 1);"
+        ).execute(store.pool()).await.unwrap();
+        assert!(sqlx::raw_sql(
+            "UPDATE prompt_attachment_blobs SET available = 2 WHERE sha256 = 'blob-ok';"
+        ).execute(store.pool()).await.is_err());
+
+        // 6. prompt_attachments.used
+        assert!(sqlx::raw_sql(
+            "INSERT INTO prompt_attachments (attachment_id, sha256, owner, name, mime, kind, created_at, created_at_ms, used)
+             VALUES ('att-bad', 'blob-ok', 'desktop', 'a.txt', 'text/plain', 'file', '2026-01-01T00:00:00Z', 1, 2);"
+        ).execute(store.pool()).await.is_err());
+
+        // 7 & 8. project_actions.steps_json and inputs_json
+        assert!(sqlx::raw_sql(
+            "INSERT INTO project_actions (id, project_id, name, steps_json, inputs_json, revision, position, created_at, updated_at)
+             VALUES ('act-bad-1', 'proj-legacy', 'Build', '{bad', '[]', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+        ).execute(store.pool()).await.is_err());
+        assert!(sqlx::raw_sql(
+            "INSERT INTO project_actions (id, project_id, name, steps_json, inputs_json, revision, position, created_at, updated_at)
+             VALUES ('act-bad-2', 'proj-legacy', 'Build', '[]', '{bad', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+        ).execute(store.pool()).await.is_err());
+        sqlx::raw_sql(
+            "INSERT INTO project_actions (id, project_id, name, steps_json, inputs_json, revision, position, created_at, updated_at)
+             VALUES ('act-ok', 'proj-legacy', 'Build', '[]', '[]', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+        ).execute(store.pool()).await.unwrap();
+
+        // 9. project_action_runs.operation_ids
+        assert!(sqlx::raw_sql(
+            "INSERT INTO project_action_runs (run_id, action_id, project_id, daemon_epoch, principal_id, state, started_at_ms, operation_ids)
+             VALUES ('run-bad', 'act-ok', 'proj-legacy', 1, 'desktop', 'succeeded', 1, '{bad');"
+        ).execute(store.pool()).await.is_err());
+
+        // 10. approval_decisions.resolution_json
+        assert!(sqlx::raw_sql(
+            "INSERT INTO approval_decisions (approval_id, principal_id, client_request_id, chosen_choice, resolution_json, decided_at, decided_at_ms)
+             VALUES ('appr-legacy', 'desktop', 'crid-1', 'allow_once', '{bad', '2026-01-01T00:00:00Z', 1);"
+        ).execute(store.pool()).await.is_err());
+
+        // 11. agent_inbox.event_pending
+        assert!(sqlx::raw_sql(
+            "INSERT INTO agent_inbox (id, target_seat_id, sender_name, kind, text, post_id, root_id, depth, created_at_ms, event_pending)
+             VALUES ('inb-bad', 'seat-legacy', 'Guild', 'mention', 'hi', 'post-1', 'root-legacy', 1, 1, 2);"
+        ).execute(store.pool()).await.is_err());
+
+        store.close().await;
+
+        // Second open must be completely idempotent and create NO additional backup file.
+        let store2 = SqliteStore::open(&db, false).await.unwrap();
+        store2.close().await;
+        let backups_after_reopen = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".bak-v1-reconcile-")
+            })
+            .count();
+        assert_eq!(
+            backups_after_reopen, 1,
+            "second open on reconciled database must not write another backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_database_with_invalid_historical_rows_is_rejected_without_dropping_rows() {
+        let dir = std::env::temp_dir().join(format!("acr-db-bad-hist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        create_real_head_legacy_db(&db).await;
+        {
+            let pool = open_raw_sqlite_pool(&db).await;
+            sqlx::raw_sql(
+                "INSERT INTO prompt_attachment_blobs (sha256, size_bytes, created_at_ms, available)
+                 VALUES ('bad-legacy-blob', 42, 1, 2);",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        let err = SqliteStore::open(&db, false)
+            .await
+            .err()
+            .expect("historical row violating v1 CHECK must abort reconciliation");
+        assert!(
+            err.to_string().contains("prompt_attachment_blobs"),
+            "unexpected error: {err}"
+        );
+
+        // Transaction rolled back cleanly: row is intact (never silently dropped) and user_version stays 0.
+        let pool = open_raw_sqlite_pool(&db).await;
+        let avail: i64 = sqlx::query_scalar(
+            "SELECT available FROM prompt_attachment_blobs WHERE sha256 = 'bad-legacy-blob'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(avail, 2);
+        let uv: i64 = sqlx::query_scalar("PRAGMA user_version;")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(uv, 0);
+        pool.close().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn future_or_conflicting_schema_version_metadata_refuses_writes_and_preserves_user_version() {
+        // Case A: PRAGMA user_version = 2 while daemon_meta says schema_version = 1.
+        let dir_a = std::env::temp_dir().join(format!("acr-db-fut-uv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        let db_a = dir_a.join("guild.sqlite");
+        {
+            let store = SqliteStore::open(&db_a, false).await.unwrap();
+            sqlx::raw_sql("PRAGMA user_version = 2;")
+                .execute(store.pool())
+                .await
+                .unwrap();
+            store.close().await;
+        }
+        let err_a = SqliteStore::open(&db_a, false)
+            .await
+            .err()
+            .expect("higher PRAGMA user_version must refuse rollback");
+        assert!(
+            err_a.to_string().contains("refusing incompatible rollback"),
+            "unexpected error: {err_a}"
+        );
+        {
+            let pool = open_raw_sqlite_pool(&db_a).await;
+            let uv: i64 = sqlx::query_scalar("PRAGMA user_version;")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(uv, 2, "must not overwrite higher PRAGMA user_version back to 1");
+            pool.close().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+
+        // Case B: schema_migrations records version = 2 while daemon_meta and user_version say 1.
+        let dir_b = std::env::temp_dir().join(format!("acr-db-fut-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let db_b = dir_b.join("guild.sqlite");
+        {
+            let store = SqliteStore::open(&db_b, false).await.unwrap();
+            sqlx::raw_sql(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at, applied_at_ms)
+                 VALUES (2, '0002_future', 'deadbeef', '2026-01-01T00:00:00Z', 1);",
+            )
+            .execute(store.pool())
+            .await
+            .unwrap();
+            store.close().await;
+        }
+        let err_b = SqliteStore::open(&db_b, false)
+            .await
+            .err()
+            .expect("higher schema_migrations version must refuse rollback");
+        assert!(
+            err_b.to_string().contains("refusing incompatible rollback"),
+            "unexpected error: {err_b}"
+        );
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        // Case C: Conflicting PRAGMA user_version = 0 when schema_migrations already records v1.
+        let dir_c = std::env::temp_dir().join(format!("acr-db-conflict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let db_c = dir_c.join("guild.sqlite");
+        {
+            let store = SqliteStore::open(&db_c, false).await.unwrap();
+            sqlx::raw_sql("PRAGMA user_version = 0;")
+                .execute(store.pool())
+                .await
+                .unwrap();
+            store.close().await;
+        }
+        let err_c = SqliteStore::open(&db_c, false)
+            .await
+            .err()
+            .expect("contradictory user_version=0 with schema_migrations v1 must fail closed");
+        assert!(
+            err_c.to_string().contains("conflicting schema versions"),
+            "unexpected error: {err_c}"
+        );
+        {
+            let pool = open_raw_sqlite_pool(&db_c).await;
+            let uv: i64 = sqlx::query_scalar("PRAGMA user_version;")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(uv, 0, "conflicting metadata must be rejected without writing user_version");
+            pool.close().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[tokio::test]
+    async fn fresh_v1_database_reopen_keeps_0001_init_checksum_and_writes_no_reconcile_backup() {
+        let dir = std::env::temp_dir().join(format!("acr-db-fresh-v1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+
+        {
+            let store = SqliteStore::open(&db, false).await.unwrap();
+            store.close().await;
+        }
+        let store = SqliteStore::open(&db, false).await.unwrap();
+        let (mig_name, mig_checksum): (String, String) =
+            sqlx::query_as("SELECT name, checksum FROM schema_migrations WHERE version = 1")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(mig_name, "0001_init");
+        assert_eq!(mig_checksum, migration_checksum(INITIAL_SCHEMA_SQL));
+        store.close().await;
+
+        let backup_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".bak-v1-reconcile-")
+            })
+            .count();
+        assert_eq!(backup_count, 0, "clean v1 reopen must not write any reconcile backup");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

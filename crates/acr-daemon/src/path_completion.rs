@@ -178,6 +178,24 @@ fn is_blocked_network_or_device_prefix(raw: &str) -> bool {
 
 /// Completes host paths with structured directory/file metadata and empty-prefix root bootstrap.
 pub fn complete_rich(prefix: &str, mode: PathCompleteMode) -> HostPathCompletionResponse {
+    complete_rich_inner(prefix, mode, None)
+}
+
+/// Completes host paths for a Remote PC (`companion:desktop`) principal while filtering out
+/// sensitive directories and files covered by the remote host blocklist (including `data_dir`).
+pub fn complete_rich_for_remote(
+    prefix: &str,
+    mode: PathCompleteMode,
+    blocked_roots: &[PathBuf],
+) -> HostPathCompletionResponse {
+    complete_rich_inner(prefix, mode, Some(blocked_roots))
+}
+
+fn complete_rich_inner(
+    prefix: &str,
+    mode: PathCompleteMode,
+    remote_blocked_roots: Option<&[PathBuf]>,
+) -> HostPathCompletionResponse {
     let separator = std::path::MAIN_SEPARATOR.to_string();
     let home_dir = host_home_dir();
     if prefix.len() > MAX_PATH_BYTES
@@ -238,6 +256,21 @@ pub fn complete_rich(prefix: &str, mode: PathCompleteMode) -> HostPathCompletion
             entries: Vec::new(),
         };
     }
+    if let Some(blocked_roots) = remote_blocked_roots {
+        let canon_dir = directory.canonicalize().unwrap_or_else(|_| directory.clone());
+        if acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
+            &canon_dir,
+            blocked_roots,
+        )
+        .is_err()
+        {
+            return HostPathCompletionResponse {
+                separator,
+                home_dir,
+                entries: Vec::new(),
+            };
+        }
+    }
     let Ok(read_entries) = std::fs::read_dir(&directory) else {
         return HostPathCompletionResponse {
             separator,
@@ -267,6 +300,16 @@ pub fn complete_rich(prefix: &str, mode: PathCompleteMode) -> HostPathCompletion
             continue;
         }
         let full_path = entry.path();
+        if let Some(blocked_roots) = remote_blocked_roots {
+            if acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
+                &full_path,
+                blocked_roots,
+            )
+            .is_err()
+            {
+                continue;
+            }
+        }
         let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
             continue;
         };

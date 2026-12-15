@@ -595,6 +595,31 @@ export function createTauriClient(): DaemonClient {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("set_seat_persona", { seatId, expectedRevision, persona, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
+    listCustomPersonas: () => invokeFenced("list_custom_personas", NO_ARGS),
+    saveCustomPersona: async (persona, expectedRevision) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced(
+        "save_custom_persona",
+        {
+          persona,
+          expectedDaemonEpoch,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        },
+        expectedDaemonEpoch,
+      );
+    },
+    deleteCustomPersona: async (personaId, expectedRevision) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced(
+        "delete_custom_persona",
+        {
+          personaId,
+          expectedDaemonEpoch,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        },
+        expectedDaemonEpoch,
+      );
+    },
     pickDirectory: () => invokeFenced("pick_directory", NO_ARGS),
     listSeatPresets: () => invokeFenced("list_seat_presets", NO_ARGS),
     createSeatPreset: async (draft) => {
@@ -772,7 +797,7 @@ export function createTauriClient(): DaemonClient {
       return {
         ...page,
         items: page.items.map((row) =>
-          row.decidedBy === "cli_reviewer"
+          row.decidedBy && row.decidedBy.kind === "cli_reviewer"
             ? { ...row, decidedBy: null, reviewedByCli: true as const }
             : { ...row, decidedBy: row.decidedBy },
         ),

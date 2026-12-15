@@ -40,10 +40,16 @@ fn default_true() -> bool {
     true
 }
 
+fn default_guild_settings_schema_v1() -> u32 {
+    1
+}
+
 /// User-configurable Guild settings persisted in SQLite `daemon_meta` (`guild_settings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuildSettings {
+    #[serde(default = "default_guild_settings_schema_v1")]
+    pub schema_version: u32,
     #[serde(default = "default_guild_locale")]
     pub locale: String,
     #[serde(default)]
@@ -95,6 +101,7 @@ pub struct GuildSettings {
 impl Default for GuildSettings {
     fn default() -> Self {
         Self {
+            schema_version: default_guild_settings_schema_v1(),
             locale: "en".to_string(),
             reduce_motion: false,
             creative_unlock_all: false,
@@ -117,10 +124,11 @@ impl Default for GuildSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RugSize {
+    #[serde(default)]
     pub w: u32,
+    #[serde(default)]
     pub h: u32,
 }
 
@@ -189,8 +197,8 @@ pub struct BuildUndoEntry {
 pub const CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION: u32 = 1;
 pub const ALLOWED_LAYOUT_TILE_KINDS: &[&str] =
     &["tile_wood", "tile_stone", "tile_accent", "rug_pod"];
-pub const LAYOUT_COORD_MIN: i32 = -32;
-pub const LAYOUT_COORD_MAX: i32 = 64;
+pub const LAYOUT_COORD_MIN: i32 = -512;
+pub const LAYOUT_COORD_MAX: i32 = 512;
 pub const MAX_LAYOUT_TILES: usize = 4_096;
 pub const MAX_LAYOUT_DECOR: usize = 256;
 /// Hard byte cap enforced before deserializing campus layout JSON across CLI, daemon IPC, and web.
@@ -273,6 +281,118 @@ fn max_width_exported_at() -> chrono::DateTime<chrono::Utc> {
         .to_utc()
 }
 
+fn default_decor_kind() -> StationKind {
+    StationKind::Decor
+}
+
+fn deserialize_layout_exported_at<'de, D>(
+    deserializer: D,
+) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(chrono::Utc::now()),
+        Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
+            .map(|dt| dt.to_utc())
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn deserialize_layout_decor<'de, D>(deserializer: D) -> Result<Vec<TownObject>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PortableDecor {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default = "default_decor_kind")]
+        kind: StationKind,
+        asset_id: String,
+        gx: i32,
+        gz: i32,
+        rot: u8,
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
+        metadata: Map<String, Value>,
+    }
+
+    let raw = Vec::<PortableDecor>::deserialize(deserializer)?;
+    let mut used_ids: std::collections::HashSet<String> = raw
+        .iter()
+        .filter_map(|item| item.id.as_deref())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seq = 1usize;
+    for item in raw {
+        let id = match item.id {
+            Some(explicit) if !explicit.is_empty() => explicit,
+            _ => {
+                let mut candidate = format!("decor-import-{seq}");
+                seq += 1;
+                while !used_ids.insert(candidate.clone()) {
+                    candidate = format!("decor-import-{seq}");
+                    seq += 1;
+                }
+                candidate
+            }
+        };
+        out.push(TownObject {
+            id,
+            kind: item.kind,
+            asset_id: item.asset_id,
+            gx: item.gx,
+            gz: item.gz,
+            rot: item.rot,
+            project_id: item.project_id,
+            metadata: item.metadata,
+        });
+    }
+    Ok(out)
+}
+
+fn serialize_layout_decor<S>(decor: &[TownObject], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PortableDecorOut<'a> {
+        id: &'a str,
+        kind: StationKind,
+        asset_id: &'a str,
+        gx: i32,
+        gz: i32,
+        rot: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_id: &'a Option<ProjectId>,
+        #[serde(skip_serializing_if = "Map::is_empty")]
+        metadata: &'a Map<String, Value>,
+    }
+
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(decor.len()))?;
+    for obj in decor {
+        seq.serialize_element(&PortableDecorOut {
+            id: &obj.id,
+            kind: obj.kind,
+            asset_id: &obj.asset_id,
+            gx: obj.gx,
+            gz: obj.gz,
+            rot: obj.rot,
+            project_id: &obj.project_id,
+            metadata: &obj.metadata,
+        })?;
+    }
+    seq.end()
+}
+
 /// Checks that `layout` fits within `MAX_LAYOUT_IMPORT_BYTES` (reserving 1 byte for the trailing
 /// newline AND budgeting for worst-case RFC 3339 `exportedAt` width).
 pub fn ensure_layout_within_export_budget(layout: &CampusLayoutExport) -> CoreResult<()> {
@@ -282,6 +402,7 @@ pub fn ensure_layout_within_export_budget(layout: &CampusLayoutExport) -> CoreRe
         schema_version: u32,
         exported_at: chrono::DateTime<chrono::Utc>,
         tiles: &'a [TownTile],
+        #[serde(serialize_with = "serialize_layout_decor")]
         decor: &'a [TownObject],
     }
 
@@ -298,8 +419,16 @@ pub fn ensure_layout_within_export_budget(layout: &CampusLayoutExport) -> CoreRe
 #[serde(rename_all = "camelCase")]
 pub struct CampusLayoutExport {
     pub schema_version: u32,
+    #[serde(
+        default = "chrono::Utc::now",
+        deserialize_with = "deserialize_layout_exported_at"
+    )]
     pub exported_at: chrono::DateTime<chrono::Utc>,
     pub tiles: Vec<TownTile>,
+    #[serde(
+        serialize_with = "serialize_layout_decor",
+        deserialize_with = "deserialize_layout_decor"
+    )]
     pub decor: Vec<TownObject>,
 }
 
@@ -380,7 +509,7 @@ pub struct StarterCampusSeed {
 }
 
 impl StarterCampusSeed {
-    /// Builds the default sunlit Guildhouse starter layout matching `assets/pack-default/` IDs.
+    /// Builds the default sunlit Guildhouse starter layout matching `assets/pack-fantasy/` IDs.
     pub fn build() -> Self {
         let now = chrono::Utc::now();
         let mut tiles = Vec::new();
@@ -616,6 +745,7 @@ impl StarterCampusSeed {
                 preset_id: "preset-claude".to_string(),
                 display_name: "Claude".to_string(),
                 harness: HarnessKind::ClaudeCode,
+                driver_id: Some("claude-code".to_string()),
                 canonical_model_family: "claude".to_string(),
                 model_slug: String::new(),
                 effort: None,
@@ -637,6 +767,7 @@ impl StarterCampusSeed {
                 preset_id: "preset-gpt".to_string(),
                 display_name: "GPT".to_string(),
                 harness: HarnessKind::Codex,
+                driver_id: Some("codex".to_string()),
                 canonical_model_family: "gpt".to_string(),
                 model_slug: String::new(),
                 effort: None,
@@ -658,6 +789,7 @@ impl StarterCampusSeed {
                 preset_id: "preset-gemini".to_string(),
                 display_name: "Gemini".to_string(),
                 harness: HarnessKind::Acp,
+                driver_id: Some("acp-antigravity".to_string()),
                 canonical_model_family: "gemini".to_string(),
                 model_slug: String::new(),
                 effort: None,
@@ -681,5 +813,36 @@ impl StarterCampusSeed {
             presets,
             seats,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn campus_layout_export_accepts_web_minimal_json_and_omits_empty_fields() {
+        let web_json = serde_json::json!({
+            "schemaVersion": 1,
+            "exportedAt": "",
+            "tiles": [
+                { "gx": -512, "gz": 0, "tileKind": "tile_wood" },
+                { "gx": 512, "gz": 0, "tileKind": "tile_stone" }
+            ],
+            "decor": [
+                { "assetId": "prop_plant", "gx": 0, "gz": 0, "rot": 2 }
+            ]
+        });
+        let parsed: CampusLayoutExport = serde_json::from_value(web_json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.decor.len(), 1);
+        assert_eq!(parsed.decor[0].kind, StationKind::Decor);
+        assert_eq!(parsed.decor[0].project_id, None);
+        assert!(parsed.decor[0].id.starts_with("decor-import-"));
+
+        let encoded = serde_json::to_value(&parsed).unwrap();
+        assert!(encoded["tiles"][0].get("variant").is_none());
+        assert!(encoded["decor"][0].get("projectId").is_none());
+        assert!(encoded["decor"][0].get("metadata").is_none());
     }
 }

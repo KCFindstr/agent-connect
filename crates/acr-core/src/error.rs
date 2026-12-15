@@ -17,8 +17,6 @@ pub enum RejectionCode {
     WorkFocusedMode,
     CrossProjectDenied,
     UntrustedWorkspace,
-    #[serde(rename = "workspace_untrusted")]
-    WorkspaceUntrusted,
     WorkspaceUnreadable,
     CodexProjectConfigActive,
     ApprovalModeDowngraded,
@@ -26,17 +24,11 @@ pub enum RejectionCode {
     OwnWriterLeaseHeld,
     WorktreeLimit,
     QueueFull,
-    #[serde(rename = "attachment_too_large")]
     AttachmentTooLarge,
-    #[serde(rename = "too_many_attachments")]
     TooManyAttachments,
-    #[serde(rename = "attachment_unreadable")]
     AttachmentUnreadable,
-    #[serde(rename = "attachment_store_full")]
     AttachmentStoreFull,
-    #[serde(rename = "files_not_steerable")]
     FilesNotSteerable,
-    #[serde(rename = "command_not_steerable")]
     CommandNotSteerable,
     RevisionConflict,
     InvalidPersona,
@@ -51,9 +43,7 @@ pub enum RejectionCode {
     InvalidCliVersion,
     HandshakeFailed,
     HarnessSignedOut,
-    #[serde(rename = "model_not_available")]
     UnsupportedModel,
-    #[serde(rename = "indeterminate")]
     Indeterminate,
     Unauthorized,
     Forbidden,

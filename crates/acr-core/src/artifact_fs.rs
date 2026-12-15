@@ -130,6 +130,12 @@ pub fn check_remote_host_file_allowed_with_context(
         (false, &segments[..])
     };
 
+    // Reject Windows NTFS Alternate Data Streams (`C:\path\file.txt:stream`) or any stray colon
+    // after the leading drive segment.
+    if after_drive.iter().any(|seg| seg.contains(':')) {
+        return Err(blocked("NTFS alternate data stream or device colon"));
+    }
+
     // 1. OS-level system credential / registry / secret paths.
     const BLOCKED_UNIX_PREFIXES: &[&[&str]] = &[
         &["etc", "shadow"],
@@ -138,6 +144,13 @@ pub fn check_remote_host_file_allowed_with_context(
         &["etc", "sudoers.d"],
         &["etc", "ssl", "private"],
         &["etc", "security"],
+        &["private", "etc", "shadow"],
+        &["private", "etc", "sudoers"],
+        &["private", "etc", "sudoers.d"],
+        &["private", "etc", "ssl", "private"],
+        &["private", "etc", "security"],
+        &["private", "var", "root"],
+        &["var", "root"],
         &["root", ".ssh"],
         &["root", ".gnupg"],
         &["root", ".aws"],
@@ -157,12 +170,8 @@ pub fn check_remote_host_file_allowed_with_context(
                 return Err(blocked("system credential path"));
             }
         }
-        if after_drive.first() == Some(&"proc")
-            && after_drive
-                .get(2)
-                .is_some_and(|leaf| matches!(*leaf, "environ" | "mem" | "maps" | "root"))
-        {
-            return Err(blocked("process memory/environment"));
+        if matches!(after_drive.first(), Some(&"proc") | Some(&"sys")) {
+            return Err(blocked("kernel procfs/sysfs pseudo-filesystem"));
         }
     } else {
         for prefix in BLOCKED_WIN_PREFIXES {
@@ -188,10 +197,12 @@ pub fn check_remote_host_file_allowed_with_context(
         &[".kube"],
         &[".azure"],
         &[".gcloud"],
+        &[".cloudflared"],
         &[".config", "gcloud"],
         &["appdata", "roaming", "gcloud"],
         &[".docker"],
         &[".config", "gh"],
+        &[".config", "git", "credentials"],
         &["appdata", "roaming", "github cli"],
         &["appdata", "local", "github cli"],
         &[".cargo", "credentials"],
@@ -207,8 +218,18 @@ pub fn check_remote_host_file_allowed_with_context(
         &[".m2", "settings-security.xml"],
         &[".gradle", "gradle.properties"],
         &[".vault-token"],
+        &[".claude.json"],
+        &[".claude", "settings.json"],
+        &[".codex", "config.toml"],
+        &[".gemini", "settings.json"],
         &[".config", "opencode", "auth.json"],
         &[".local", "share", "opencode", "auth.json"],
+        // Shell startup scripts that frequently export API keys.
+        &[".bashrc"],
+        &[".bash_profile"],
+        &[".zshrc"],
+        &[".zprofile"],
+        &[".profile"],
         // Password managers & OS keyrings/keychains.
         &[".password-store"],
         &[".1password"],
@@ -344,6 +365,12 @@ pub fn check_remote_host_file_allowed_with_context(
         const BLOCKED_EXTENSIONS: &[&str] = &[
             ".p12",
             ".pfx",
+            ".pem",
+            ".key",
+            ".pkcs8",
+            ".age",
+            ".tfstate",
+            ".tfstate.backup",
             ".kdbx",
             ".keychain",
             ".keychain-db",
@@ -370,6 +397,79 @@ pub fn check_remote_host_file_allowed_with_context(
     }
 
     Ok(())
+}
+
+/// Validates that a canonicalized directory is safe to bind as a project `repoPath`, rejecting:
+/// - Filesystem roots (`/` or `C:\`)
+/// - User home directory itself (`$HOME` / `%USERPROFILE%`)
+/// - ACR's `data_dir` / `blobs_dir` or any ancestor/descendant of them (preventing a Remote PC
+///   user from binding `~/` or `data_dir` as a project to bypass the host file blocklist!)
+/// - Any sensitive directory covered by the remote host blocklist.
+pub fn check_project_repo_root_allowed(
+    canonical_repo: &Path,
+    extra_blocked_roots: &[PathBuf],
+) -> CoreResult<()> {
+    let mut homes = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let canon = p.canonicalize().unwrap_or(p);
+                if !homes.contains(&canon) {
+                    homes.push(canon);
+                }
+            }
+        }
+    }
+    check_project_repo_root_allowed_with_context(canonical_repo, &homes, extra_blocked_roots)
+}
+
+pub fn check_project_repo_root_allowed_with_context(
+    canonical_repo: &Path,
+    home_dirs: &[PathBuf],
+    extra_blocked_roots: &[PathBuf],
+) -> CoreResult<()> {
+    let normalized = normalize_blocklist_path(canonical_repo)?;
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let after_drive: &[&str] = if segments.first().is_some_and(|s| {
+        s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+    }) {
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+    if after_drive.is_empty() {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "cannot bind a filesystem root as a project folder",
+        ));
+    }
+    for home in home_dirs {
+        if let Ok(home_norm) = normalize_blocklist_path(home) {
+            let home_segs: Vec<&str> = home_norm.split('/').filter(|s| !s.is_empty()).collect();
+            if !home_segs.is_empty() && segments == home_segs {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    "cannot bind the user home directory itself as a project folder",
+                ));
+            }
+        }
+    }
+    for root in extra_blocked_roots {
+        if let Ok(root_norm) = normalize_blocklist_path(root) {
+            let root_segs: Vec<&str> = root_norm.split('/').filter(|s| !s.is_empty()).collect();
+            if !root_segs.is_empty()
+                && (segments.starts_with(&root_segs) || root_segs.starts_with(&segments))
+            {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    "project folder cannot overlap the Agent Connect data directory",
+                ));
+            }
+        }
+    }
+    check_remote_host_file_allowed_with_context(canonical_repo, home_dirs, extra_blocked_roots)
 }
 
 fn normalize_blocklist_path(path: &Path) -> CoreResult<String> {
@@ -3919,8 +4019,24 @@ mod tests {
             "/home/alice/.ssh/known_hosts",
             "/Users/bob/Library/Keychains/login.keychain-db",
             "/etc/shadow",
+            "/private/etc/shadow",
+            "/var/root/.ssh/id_rsa",
             "/proc/1/environ",
+            "/proc/self/cmdline",
+            "/sys/class/dmi/id/product_uuid",
+            "/home/alice/.claude.json",
+            "/home/alice/.claude/settings.json",
+            "/home/alice/.codex/config.toml",
+            "/home/alice/.gemini/settings.json",
+            "/home/alice/.cloudflared/cert.pem",
+            "/home/alice/.config/git/credentials",
+            "/home/alice/.bashrc",
+            "/home/alice/.zshrc",
             r"D:\Scratch\id_rsa",
+            r"D:\Scratch\server.pem",
+            r"D:\Scratch\private.key",
+            r"D:\Scratch\terraform.tfstate",
+            r"D:\Scratch\notes.txt:secret",
             r"D:\Scratch\.git-credentials",
             r"D:\Scratch\secrets.kdbx",
             r"D:\Scratch\cert.pfx",

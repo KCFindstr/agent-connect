@@ -15,6 +15,8 @@ export {
   withResolvedUserTitle,
 } from "./personaModel";
 export { usePersonaStore } from "./personaStore";
+export type { RemoveCustomOptions, SaveCustomOptions } from "./personaStore";
+export type { CustomPersonaConflictInfo } from "./customPersonaSync";
 export { usePersonaSync } from "./usePersonaSync";
 export { usePersonaVoice } from "./usePersonaVoice";
 export { PERSONA_LINE_KINDS, PERSONA_STRENGTHS } from "./types";

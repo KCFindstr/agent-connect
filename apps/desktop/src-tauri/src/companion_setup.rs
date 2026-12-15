@@ -142,7 +142,11 @@ pub async fn save_companion_setup(
         } else {
             saved.origin.clone()
         };
-        let config = ListenerConfig { enabled, origin };
+        let config = ListenerConfig {
+            enabled,
+            origin,
+            ..ListenerConfig::default()
+        };
         if *saved != config {
             save_listener_config(&setup.path, &config)?;
             *saved = config;
@@ -185,6 +189,7 @@ mod tests {
         let setting = ListenerConfig {
             enabled: true,
             origin: Some(origin.into()),
+            ..ListenerConfig::default()
         };
         save_listener_config(&listener_config_path(&root), &setting).unwrap();
         let mut setup = CompanionSetup::load(&mut config, web_dir);
@@ -200,7 +205,7 @@ mod tests {
         assert!(setup.can_pair(), "{:?}", setup.startup_error);
         assert!(!setup.view(&setting, &daemon).password_configured);
         daemon
-            .set_companion_passphrase("test pairing phrase")
+            .set_companion_passphrase("test pairing phrase 42")
             .unwrap();
         let view = setup.view(&setting, &daemon);
         assert!(view.password_configured);
@@ -208,9 +213,13 @@ mod tests {
         let (challenge, link) = daemon
             .create_companion_pairing_challenge(vec!["companion:read".into()], None)
             .unwrap();
+        let pairing_code = challenge
+            .pairing_code
+            .as_deref()
+            .expect("restricted pairing challenge must include a one-time pairing code");
         assert_eq!(
             link,
-            format!("{origin}/pair?challenge={}", challenge.challenge_id)
+            format!("{origin}/pair?challenge={}&code={pairing_code}", challenge.challenge_id)
         );
         setup.saved.lock().unwrap().enabled = false;
         assert!(!setup.can_pair());

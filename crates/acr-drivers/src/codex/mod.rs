@@ -4276,7 +4276,7 @@ mod probe_regressions {
                 .current_dir(&cwd)
                 .env_clear()
                 .kill_on_drop(true);
-            for name in ["SystemRoot", "PATH", "WINDIR", "COMSPEC"] {
+            for name in ["SystemRoot", "SystemDrive", "ProgramData", "PATH", "WINDIR", "COMSPEC"] {
                 if let Some(value) = std::env::var_os(name) {
                     command.env(name, value);
                 }

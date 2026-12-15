@@ -204,7 +204,7 @@ async fn untrusted_projects_only_accept_manual_and_revocation_discards_the_defau
         let error = set(&daemon, &DESKTOP, Some(mode)).await.unwrap_err();
         assert_eq!(
             error.to_wire_rejection().code,
-            RejectionCode::WorkspaceUntrusted
+            RejectionCode::UntrustedWorkspace
         );
     }
     assert_eq!(

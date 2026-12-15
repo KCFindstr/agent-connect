@@ -45,6 +45,7 @@ import { hasDesktopProjectChanges, assertValidProjectName, assertValidProjectPat
 import { newClientRequestId, randomId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
+import { getSnapshotFetchStartedSeq, tagSnapshotFetchStartedSeq } from "./snapshotOrder";
 import type { ApprovalDeliveryOutcome, ConnectionState, DaemonClient, ListActivityOptions, TransportCapabilities } from "./types";
 import type { Guard } from "./wireGuards";
 import {
@@ -55,6 +56,9 @@ import {
   isArtifactMentionList,
   isBuildUndoEntry,
   isCompletionCandidateList,
+  isCustomPersona,
+  isCustomPersonaList,
+  isDeleteCustomPersonaResponse,
   isFileDiff,
   isGitActionResult,
   isGitBranchList,
@@ -269,6 +273,8 @@ export function createCompanionClient(): DaemonClient {
   /** Monotonic socket generation: callbacks from retired sockets are strictly ignored (P1 #1). */
   let socketGen = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastWebAssetHash: string | null = null;
   let attempt = 0;
   let disposed = false;
   let unauthorized = false;
@@ -339,16 +345,18 @@ export function createCompanionClient(): DaemonClient {
   /** Highest confirmed `policyRevision` seen per project within `lastSnapshotEpoch`. */
   const highestProjectRevision = new Map<ProjectId, number>();
 
-  const resetEpochCache = (): void => {
+  const resetEpochCache = (preserveCapabilities = false): void => {
     highestProjectRevision.clear();
     lastSnapshot = null;
     lastSnapshotEpoch = null;
     policy = null;
-    quotaHistoryAvailable = false;
-    seatModelAvailable = false;
-    projectApprovalModeAvailable = false;
-    desktopAccessAvailable = false;
-    keepAwakeAvailable = false;
+    if (!preserveCapabilities) {
+      quotaHistoryAvailable = false;
+      seatModelAvailable = false;
+      projectApprovalModeAvailable = false;
+      desktopAccessAvailable = false;
+      keepAwakeAvailable = false;
+    }
   };
 
   /** Invalidate refresher + caches and clear scoped store state immediately (P1 #1). */
@@ -367,7 +375,7 @@ export function createCompanionClient(): DaemonClient {
       acceptedEpochFloor = Math.max(acceptedEpochFloor ?? 0, nextEpoch);
     }
     refresher.invalidate(acceptedEpochFloor);
-    resetEpochCache();
+    resetEpochCache(transientDisconnect && !credentialChanged);
     emitter.emit(
       credentialChanged
         ? { kind: "scope_reset", credentialChanged: true }
@@ -389,7 +397,13 @@ export function createCompanionClient(): DaemonClient {
     validate: Guard<RouteResponse<R>>,
     expectedDaemonEpoch?: number,
   ): Promise<{ status: number; body: RouteResponse<R> }> {
-    const method = route.startsWith("GET ") ? "GET" : "POST";
+    const method: "GET" | "POST" | "PUT" | "DELETE" = route.startsWith("GET ")
+      ? "GET"
+      : route.startsWith("PUT ")
+        ? "PUT"
+        : route.startsWith("DELETE ")
+          ? "DELETE"
+          : "POST";
     const template = route.slice(method.length + 1);
     const { params, body, query } = args;
     const basePath = resolvePath(template, params);
@@ -473,6 +487,13 @@ export function createCompanionClient(): DaemonClient {
       return incoming;
     });
     const fenced: CampusSnapshot = { ...adapted, projects: mergedProjects };
+    const fetchSeq = getSnapshotFetchStartedSeq(accepted);
+    if (fetchSeq !== undefined) {
+      tagSnapshotFetchStartedSeq(fenced, fetchSeq);
+      if (Array.isArray(fenced.customPersonas)) {
+        tagSnapshotFetchStartedSeq(fenced.customPersonas, fetchSeq);
+      }
+    }
     lastSnapshot = fenced;
     policy = raw.remoteApprovalPolicy ?? null;
     accepted.publishedScope = scopeGen;
@@ -560,13 +581,33 @@ export function createCompanionClient(): DaemonClient {
     refreshSetupState: () => refreshSetupState("setup"),
   };
 
+  const WS_HEARTBEAT_TIMEOUT_MS = 70_000;
+
   const clearTimer = (): void => {
     if (reconnectTimer !== null) clearTimeout(reconnectTimer);
     reconnectTimer = null;
   };
 
+  const clearHeartbeatTimer = (): void => {
+    if (heartbeatTimer !== null) clearTimeout(heartbeatTimer);
+    heartbeatTimer = null;
+  };
+
+  const armHeartbeatWatchdog = (ws: WebSocket, mySocketGen: number): void => {
+    clearHeartbeatTimer();
+    heartbeatTimer = setTimeout(() => {
+      if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
+      console.warn("[companion] WebSocket heartbeat timed out; reconnecting");
+      retireSocket();
+      invalidateScope(null, false, false, true);
+      needsActivityReconcile = true;
+      scheduleReconnect();
+    }, WS_HEARTBEAT_TIMEOUT_MS);
+  };
+
   const retireSocket = (): void => {
     socketGen += 1;
+    clearHeartbeatTimer();
     const current = socket;
     socket = null;
     if (current) {
@@ -611,6 +652,15 @@ export function createCompanionClient(): DaemonClient {
           return;
         }
         stable();
+        if (frame.webAssetHash) {
+          if (lastWebAssetHash !== null && lastWebAssetHash !== frame.webAssetHash) {
+            console.info("[companion] host web assets updated; reload when convenient", {
+              previous: lastWebAssetHash,
+              current: frame.webAssetHash,
+            });
+          }
+          lastWebAssetHash = frame.webAssetHash;
+        }
         if (epochStatus === "newer" || (floor !== null && frame.daemonEpoch > floor)) {
           invalidateScope(frame.daemonEpoch);
         } else if (floor === null) {
@@ -778,8 +828,10 @@ export function createCompanionClient(): DaemonClient {
     }
     socket = ws;
     let greeted = false;
+    armHeartbeatWatchdog(ws, mySocketGen);
     ws.onmessage = (message: MessageEvent<unknown>) => {
       if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
+      armHeartbeatWatchdog(ws, mySocketGen);
       const rawFrame = typeof message.data === "string" ? safeJson(message.data) : undefined;
       if (!isCompanionWsFrame(rawFrame)) {
         console.warn("[companion] dropped a malformed WebSocket frame");
@@ -795,6 +847,7 @@ export function createCompanionClient(): DaemonClient {
     };
     ws.onclose = () => {
       if (socket !== ws || mySocketGen !== socketGen) return;
+      clearHeartbeatTimer();
       socket = null;
       if (disposed || unauthorized) return;
       // Clear cached scoped policy until the reconnected session confirms a fresh snapshot, while preserving Activity baseline across same-epoch reconnects (P1-1).
@@ -868,6 +921,27 @@ export function createCompanionClient(): DaemonClient {
     }
     return body;
   };
+
+  const wakeAndReconnect = (): void => {
+    if (disposed || unauthorized || !shouldMaintainSocket) return;
+    if (socket === null) {
+      attempt = 0;
+      clearTimer();
+      connect();
+    }
+  };
+  const onVisibilityChange = (): void => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      wakeAndReconnect();
+    }
+  };
+  const onOnline = (): void => wakeAndReconnect();
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("online", onOnline);
+  }
 
   const readHistory = async <R extends Route>(
     route: R, args: CallArgs<R>, guard: Guard<RouteResponse<R>>,
@@ -1156,6 +1230,39 @@ export function createCompanionClient(): DaemonClient {
             isSeatPersonaRecord,
           )
         : unsupported(TRANSPORT, "Personas"),
+    listCustomPersonas: () =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/custom-personas", {}, isCustomPersonaList)
+        : unsupported(TRANSPORT, "Custom personas"),
+    saveCustomPersona: (persona, expectedRevision) =>
+      desktopAccessAvailable
+        ? send(
+            "PUT /api/v1/custom-personas",
+            {
+              body: {
+                persona,
+                expectedDaemonEpoch: queueEpoch(),
+                ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              },
+            },
+            isCustomPersona,
+          )
+        : unsupported(TRANSPORT, "Custom personas"),
+    deleteCustomPersona: async (personaId, expectedRevision) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Custom personas");
+      const res = await send(
+        "DELETE /api/v1/custom-personas/:personaId",
+        {
+          params: { personaId },
+          query: historySearch({
+            expectedDaemonEpoch: queueEpoch(),
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          }),
+        },
+        isDeleteCustomPersonaResponse,
+      );
+      return res.deleted;
+    },
     pickDirectory: () => unsupported(TRANSPORT, "Folder dialog"),
     removeWorktree: (request) =>
       desktopAccessAvailable
@@ -1477,7 +1584,7 @@ export function createCompanionClient(): DaemonClient {
       return {
         ...page,
         items: page.items.map((row) =>
-          row.decidedBy === "cli_reviewer"
+          row.decidedBy && row.decidedBy.kind === "cli_reviewer"
             ? { ...row, decidedBy: null, reviewedByCli: true as const }
             : { ...row, decidedBy: row.decidedBy },
         ),
@@ -1655,6 +1762,13 @@ export function createCompanionClient(): DaemonClient {
       disposed = true;
       shouldMaintainSocket = false;
       clearTimer();
+      clearHeartbeatTimer();
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("online", onOnline);
+      }
       stopUnauthorizedWatch();
       stopCredentialWatch();
       retireSocket();

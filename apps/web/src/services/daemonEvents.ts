@@ -53,6 +53,7 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
       }
       return;
     case "campus_updated":
+    case "custom_personas_updated":
     case "seat_runtime_updated":
     case "approval_requested":
     case "approval_resolved":
@@ -120,6 +121,7 @@ export function fencedEventEpoch(event: DaemonEvent): number | null {
     case "settings_updated":
     case "setup_state_updated":
     case "devices_updated":
+    case "custom_personas_updated":
     case "seat_speech_bubble":
     case "seat_emote":
     case "seat_move_requested":

@@ -546,7 +546,7 @@ export function createConnectionActions(
         confirmedEpoch: snapshot.daemonEpoch,
         approvalPayloads,
         pendingSubmitByThread,
-        ...(scopeChanged || epochChanged
+        ...(epochChanged || (scopeChanged && !sameTransientReconnect)
           ? {
               whiteboardsByProject: {},
               ledgers: null,
@@ -556,7 +556,12 @@ export function createConnectionActions(
               companionDevices: [],
               savingProjectCounts: {},
             }
-          : {}),
+          : sameTransientReconnect
+            ? {
+                confirmedSettings: null,
+                savingProjectCounts: {},
+              }
+            : {}),
         orphanedProjects: shown.projects.filter((pod) => pod.orphanedAt !== null),
         ...policyPatch,
       };
@@ -663,6 +668,23 @@ export function createConnectionActions(
         const hasActiveRun = activeHydrationRunId !== null && activeHydrationClient === client;
         const nextCaps = Object.freeze({ ...client.capabilities });
         setDesktopBreakpointMode(nextCaps.desktopAuthority);
+        // Transient same-credential disconnect (e.g. proxy idle timeout or brief network blip):
+        // fail-closed on confirmed epoch & remote approval policy while keeping rendered snapshot,
+        // whiteboards, drafts, and hydration state mounted so the UI never flashes/resets (#6).
+        if (event.transientDisconnect && !event.credentialChanged && get().snapshot !== null) {
+          set((state) => ({
+            sessionGen: nextGen,
+            capabilities: nextCaps,
+            confirmedEpoch: null,
+            remoteApprovalPolicy: null,
+            requireStepUpForHighRisk: null,
+            confirmedSettings: null,
+            pendingSubmitByThread: {},
+            chatByThread: markSendingAsUnknown(state.chatByThread),
+          }));
+          wakeHydrationWaiters();
+          return;
+        }
         set((state) => ({
           sessionGen: nextGen,
           capabilities: nextCaps,
@@ -905,7 +927,7 @@ export function createConnectionActions(
         pushToast({
           tone: "warning",
           title: translateCurrent("approvalMode.turnStopped", { name: findSeat(get().snapshot, event.seatId)?.displayName ?? event.seatId }),
-          message: translateCurrent(event.reason === "workspace_untrusted" ? "approvalMode.turnStopped.untrusted" : "approvalMode.turnStopped.stricter"),
+          message: translateCurrent(event.reason === "UNTRUSTED_WORKSPACE" ? "approvalMode.turnStopped.untrusted" : "approvalMode.turnStopped.stricter"),
         });
         return;
       case "connection":

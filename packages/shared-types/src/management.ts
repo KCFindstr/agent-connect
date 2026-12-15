@@ -78,6 +78,7 @@ export interface SeatRelocationRequest {
   targetProjectId: ProjectId;
   targetObjectId: ObjectId | null;
   strategy: SeatRelocationStrategy;
+  expectedDaemonEpoch?: DaemonEpoch;
 }
 
 export type WorkspaceTrustEntryKind = "hooks" | "mcp_servers" | "instruction_file" | "skill" | "plugin" | "permission" | "command";

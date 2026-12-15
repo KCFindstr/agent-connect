@@ -46,3 +46,7 @@ desktop.ini
 *.swo
 tmp/
 .tmp/
+
+# Local-only promotional video toolkit & stray Windows literal %SystemDrive% artifacts
+tools/promo-film/
+%SystemDrive%/

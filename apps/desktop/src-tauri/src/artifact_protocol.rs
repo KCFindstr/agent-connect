@@ -34,6 +34,11 @@ use std::sync::{Arc, Mutex};
 
 use acr_core::artifact_fs::MAX_PINNED_ARTIFACT_BYTES;
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
+pub(crate) use acr_core::html_artifact::{
+    detect_external_urls, is_html_mime, is_valid_ws_scope_token, sanitize_inline_frame_options,
+    validate_frame_token, validate_workspace_rel_segment, InlineHtmlFrameOptions,
+    MAX_INLINE_HTML_BYTES,
+};
 use acr_core::ids::{validate_single_component_id, ProjectId, SeatId};
 use acr_core::policy::Principal;
 use acr_core::whiteboard::ArtifactProvenance;
@@ -47,9 +52,6 @@ pub(crate) const ARTIFACT_PROTOCOL_SCHEME: &str = "acr-artifact";
 
 /// Maximum number of inline HTML previews kept in the bounded LRU store.
 pub(crate) const MAX_INLINE_HTML_PREVIEWS: usize = 32;
-
-/// Maximum UTF-8 byte length of a single inline HTML preview entry (256 KiB).
-pub(crate) const MAX_INLINE_HTML_BYTES: usize = 256 * 1024;
 
 /// Maximum number of explicit per-artifact external HTTPS consents kept in LRU memory.
 pub(crate) const MAX_ARTIFACT_EXTERNAL_CONSENTS: usize = 128;
@@ -344,17 +346,6 @@ pub(crate) enum ArtifactRoute {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InlineHtmlFrameOptions {
-    height_token: String,
-    color: String,
-    color_scheme: String,
-    font_family: String,
-    font_size: String,
-    font_weight: String,
-    line_height: String,
-}
-
 pub(crate) fn html_artifact_http_csp(allow_external: bool) -> &'static str {
     if allow_external {
         HTML_ARTIFACT_HTTP_CSP_EXTERNAL
@@ -380,59 +371,6 @@ pub(crate) fn inline_preview_url(preview_id: &str) -> String {
     {
         format!("{ARTIFACT_PROTOCOL_SCHEME}://localhost/_inline/{preview_id}")
     }
-}
-
-/// Conservatively detects external `https://`, `http://`, or protocol-relative resource URLs in
-/// HTML so untrusted projects can offer the 1-click "Load external HTTPS assets" chip.
-/// Standard W3C XML namespace URIs (e.g. `http://www.w3.org/2000/svg`) are ignored because
-/// browsers never perform network requests for namespace identifiers.
-pub(crate) fn detect_external_urls(html: &str) -> bool {
-    const SAFE_XML_NAMESPACES: &[&str] = &[
-        "http://www.w3.org/2000/svg",
-        "http://www.w3.org/1999/xhtml",
-        "http://www.w3.org/1999/xlink",
-        "http://www.w3.org/2000/xmlns/",
-    ];
-
-    let lower = html.to_ascii_lowercase();
-    for needle in ["https://", "http://"] {
-        let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find(needle) {
-            let idx = search_from + rel;
-            let tail = &lower[idx..];
-            let is_xml_ns = SAFE_XML_NAMESPACES.iter().any(|ns| {
-                if let Some(after) = tail.strip_prefix(ns) {
-                    after.is_empty()
-                        || after.starts_with('"')
-                        || after.starts_with('\'')
-                        || after.starts_with('>')
-                        || after.as_bytes()[0].is_ascii_whitespace()
-                } else {
-                    false
-                }
-            });
-            if !is_xml_ns {
-                return true;
-            }
-            search_from = idx + needle.len();
-        }
-    }
-
-    for proto_rel in [
-        "src=\"//",
-        "src='//",
-        "href=\"//",
-        "href='//",
-        "url(//",
-        "url(\"//",
-        "url('//",
-    ] {
-        if lower.contains(proto_rel) {
-            return true;
-        }
-    }
-
-    false
 }
 
 fn plain_response(status: StatusCode, body: &str) -> Response<Vec<u8>> {
@@ -467,35 +405,6 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn encode_uri_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(segment.len());
-    for &b in segment.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn validate_frame_token(raw: &str) -> Option<String> {
-    if !(8..=64).contains(&raw.len()) {
-        return None;
-    }
-    if raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(raw.to_owned())
-    } else {
-        None
-    }
-}
-
 fn extract_protocol_origin(parsed: &tauri::Url) -> Option<String> {
     match (parsed.scheme(), parsed.host_str()) {
         (scheme, Some("localhost")) if scheme == ARTIFACT_PROTOCOL_SCHEME => {
@@ -522,69 +431,35 @@ fn parse_escape_token_query(parsed: &tauri::Url) -> Option<Option<String>> {
     Some(escape_token)
 }
 
-fn safe_css_value(raw: &str, max_len: usize, allowed: impl Fn(u8) -> bool) -> Option<String> {
-    (!raw.is_empty() && raw.len() <= max_len && raw.bytes().all(allowed)).then(|| raw.to_owned())
-}
-
 fn parse_inline_frame_query(parsed: &tauri::Url) -> Option<Option<InlineHtmlFrameOptions>> {
-    let mut height_token = None;
-    let mut color = None;
-    let mut color_scheme = None;
-    let mut font_family = None;
-    let mut font_size = None;
-    let mut font_weight = None;
-    let mut line_height = None;
-    let size_char = |b: u8| b.is_ascii_digit() || b".px".contains(&b);
-    let weight_char = |b: u8| b.is_ascii_digit() || b == b'.';
+    let mut height_token: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut color_scheme: Option<String> = None;
+    let mut font_family: Option<String> = None;
+    let mut font_size: Option<String> = None;
+    let mut font_weight: Option<String> = None;
+    let mut line_height: Option<String> = None;
     for (key, value) in parsed.query_pairs() {
         match key.as_ref() {
             "heightToken" => height_token = Some(validate_frame_token(&value)?),
-            "color" => {
-                color = safe_css_value(&value, 128, |b| {
-                    b.is_ascii_alphanumeric() || b" #.,%()+/-".contains(&b)
-                });
-            }
-            "colorScheme" => {
-                color_scheme = match value.as_ref() {
-                    "dark" => Some("dark".to_owned()),
-                    "light" => Some("light".to_owned()),
-                    _ => None,
-                };
-            }
-            "fontFamily" => {
-                font_family = safe_css_value(&value, 256, |b| {
-                    b.is_ascii_alphanumeric() || b" ,\"'-".contains(&b)
-                });
-            }
-            "fontSize" => font_size = safe_css_value(&value, 24, size_char),
-            "fontWeight" => font_weight = safe_css_value(&value, 12, weight_char),
-            "lineHeight" => line_height = safe_css_value(&value, 24, size_char),
+            "color" => color = Some(value.into_owned()),
+            "colorScheme" => color_scheme = Some(value.into_owned()),
+            "fontFamily" => font_family = Some(value.into_owned()),
+            "fontSize" => font_size = Some(value.into_owned()),
+            "fontWeight" => font_weight = Some(value.into_owned()),
+            "lineHeight" => line_height = Some(value.into_owned()),
             _ => {}
         }
     }
-    Some(height_token.map(|height_token| InlineHtmlFrameOptions {
-        height_token,
-        color: color.unwrap_or_else(|| "CanvasText".to_owned()),
-        color_scheme: color_scheme.unwrap_or_else(|| "light".to_owned()),
-        font_family: font_family.unwrap_or_else(|| "system-ui".to_owned()),
-        font_size: font_size.unwrap_or_else(|| "13px".to_owned()),
-        font_weight: font_weight.unwrap_or_else(|| "400".to_owned()),
-        line_height: line_height.unwrap_or_else(|| "1.45".to_owned()),
-    }))
-}
-
-fn validate_workspace_rel_segment(decoded: &str) -> bool {
-    !decoded.is_empty()
-        && decoded != "."
-        && decoded != ".."
-        && !decoded.contains('/')
-        && !decoded.contains('\\')
-        && !decoded.contains('\0')
-        && !decoded.contains(':')
-}
-
-fn is_valid_ws_scope_token(token: &str) -> bool {
-    token.starts_with("ws_") && validate_single_component_id("scope_token", token).is_ok()
+    Some(sanitize_inline_frame_options(
+        height_token.as_deref(),
+        color.as_deref(),
+        color_scheme.as_deref(),
+        font_family.as_deref(),
+        font_size.as_deref(),
+        font_weight.as_deref(),
+        line_height.as_deref(),
+    ))
 }
 
 pub(crate) fn parse_protocol_uri(uri_str: &str) -> Option<ArtifactRoute> {
@@ -707,150 +582,8 @@ pub(crate) fn build_workspace_base_href(
     scope_token: &str,
     source_rel_path: Option<&str>,
 ) -> Option<String> {
-    if !is_valid_ws_scope_token(scope_token) {
-        return None;
-    }
-
-    let mut href = format!("{origin}/_ws/{}/", encode_uri_segment(scope_token));
-
-    if let Some(rel_path) = source_rel_path {
-        let normalized = rel_path.replace('\\', "/");
-        let raw_parts: Vec<&str> = normalized.split('/').collect();
-        if raw_parts.is_empty() {
-            return None;
-        }
-        // Validate all parts including the filename so suspicious paths never emit a `<base>`.
-        let mut clean_parts = Vec::with_capacity(raw_parts.len());
-        for (idx, part) in raw_parts.iter().enumerate() {
-            if *part == "." && idx == 0 {
-                continue;
-            }
-            if !validate_workspace_rel_segment(part) {
-                return None;
-            }
-            clean_parts.push(*part);
-        }
-        if clean_parts.len() > 1 {
-            for dir in &clean_parts[..clean_parts.len() - 1] {
-                href.push_str(&encode_uri_segment(dir));
-                href.push('/');
-            }
-        }
-    }
-
-    Some(href)
-}
-
-fn is_html_mime(raw_mime: &str) -> bool {
-    let normalized = raw_mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    normalized == "text/html" || normalized == "application/xhtml+xml"
-}
-
-fn skip_ws_and_comments(html: &str, start: usize) -> usize {
-    let bytes = html.as_bytes();
-    let mut pos = start;
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if html[pos..].starts_with("<!--") {
-            let after_open = pos + 4;
-            let tail = &html[after_open..];
-            // Handle HTML5 abrupt comment closes (`<!-->`, `<!--->`) as well as standard `-->`
-            // and incorrectly-closed-comment `--!>`.
-            if tail.starts_with('>') {
-                pos = after_open + 1;
-                continue;
-            }
-            if tail.starts_with("->") {
-                pos = after_open + 2;
-                continue;
-            }
-            let end_std = tail.find("-->").map(|offset| after_open + offset + 3);
-            let end_bang = tail.find("--!>").map(|offset| after_open + offset + 4);
-            match (end_std, end_bang) {
-                (Some(a), Some(b)) => pos = a.min(b),
-                (Some(a), None) => pos = a,
-                (None, Some(b)) => pos = b,
-                (None, None) => return bytes.len(),
-            }
-            continue;
-        }
-        break;
-    }
-    pos
-}
-
-fn match_opening_tag_end(html: &str, start: usize, tag_name: &str) -> Option<usize> {
-    let prefix_len = 1 + tag_name.len();
-    let tail = html.get(start..)?;
-    if tail.len() < prefix_len || !tail.starts_with('<') {
-        return None;
-    }
-    if !tail.get(1..prefix_len)?.eq_ignore_ascii_case(tag_name) {
-        return None;
-    }
-    let after_name = *tail.as_bytes().get(prefix_len)?;
-    if after_name != b'>' && after_name != b'/' && !after_name.is_ascii_whitespace() {
-        return None;
-    }
-    let mut quote: Option<u8> = None;
-    for (idx, &b) in tail.as_bytes()[prefix_len..].iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(start + prefix_len + idx + 1);
-        }
-    }
-    None
-}
-
-fn build_head_injection(
-    allow_external: bool,
-    base_href: Option<&str>,
-    escape_token: Option<&str>,
-    inline: Option<&InlineHtmlFrameOptions>,
-) -> String {
-    let meta_csp = html_artifact_meta_csp(allow_external);
-    let mut injected =
-        format!(r#"<meta http-equiv="Content-Security-Policy" content="{meta_csp}">"#);
-    if let Some(InlineHtmlFrameOptions {
-        height_token,
-        color,
-        color_scheme,
-        font_family,
-        font_size,
-        font_weight,
-        line_height,
-    }) = inline
-    {
-        let reporter = include_str!("../../../web/src/features/shared/artifactHeightReporter.js");
-        injected.push_str(&format!(
-            "<meta name=\"color-scheme\" content=\"{color_scheme}\">\
-             <style>:where(html,body){{margin:0;padding:0;height:auto;color-scheme:{color_scheme};background:transparent;\
-             color:{color};font-family:{font_family};font-size:{font_size};font-weight:{font_weight};line-height:{line_height};-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}}\
-             :where(html){{overflow-y:auto;}}:where(body){{display:flow-root;}}:where(p){{margin:0;}}</style>\
-             <script data-height-token=\"{height_token}\">{reporter}</script>"
-        ));
-    }
-    if let Some(href) = base_href {
-        injected.push_str(&format!(r#"<base href="{href}">"#));
-    }
-    if let Some(token) = escape_token {
-        injected.push_str(&format!(
-            r#"<script>(function(){{window.addEventListener("keydown",function(e){{if(e.key==="Escape"&&!e.defaultPrevented&&!e.isComposing){{e.preventDefault();window.parent.postMessage({{type:"acr:artifact-escape",token:"{token}"}},"*");}}}},true);}})();</script>"#
-        ));
-    }
-    injected
+    let ws_prefix = format!("{}/_ws", origin.trim_end_matches('/'));
+    acr_core::html_artifact::build_scoped_base_href(&ws_prefix, scope_token, source_rel_path)
 }
 
 pub(crate) fn prepare_html_artifact_document(
@@ -860,60 +593,12 @@ pub(crate) fn prepare_html_artifact_document(
     escape_token: Option<&str>,
     inline: Option<&InlineHtmlFrameOptions>,
 ) -> String {
-    let clean = raw_html.strip_prefix('\u{FEFF}').unwrap_or(raw_html);
-    let injected = build_head_injection(allow_external, base_href, escape_token, inline);
-
-    let mut pos = skip_ws_and_comments(clean, 0);
-    let mut after_doctype: Option<usize> = None;
-    if clean
-        .get(pos..pos + 9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<!doctype"))
-    {
-        if let Some(offset) = clean[pos + 9..].find('>') {
-            let close_end = pos + 9 + offset + 1;
-            after_doctype = Some(close_end);
-            pos = skip_ws_and_comments(clean, close_end);
-        }
-    }
-
-    if let Some(after_html) = match_opening_tag_end(clean, pos, "html") {
-        let head_pos = skip_ws_and_comments(clean, after_html);
-        if let Some(after_head) = match_opening_tag_end(clean, head_pos, "head") {
-            return format!(
-                "{}{}{}",
-                &clean[..after_head],
-                injected,
-                &clean[after_head..]
-            );
-        }
-        return format!(
-            "{}<head>{}</head>{}",
-            &clean[..after_html],
-            injected,
-            &clean[after_html..]
-        );
-    }
-
-    if let Some(after_head) = match_opening_tag_end(clean, pos, "head") {
-        return format!(
-            "{}{}{}",
-            &clean[..after_head],
-            injected,
-            &clean[after_head..]
-        );
-    }
-
-    if let Some(doctype_end) = after_doctype {
-        return format!(
-            "{}<head>{}</head>{}",
-            &clean[..doctype_end],
-            injected,
-            &clean[doctype_end..]
-        );
-    }
-
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\">{injected}</head><body>{clean}</body></html>"
+    acr_core::html_artifact::prepare_html_artifact_document(
+        raw_html,
+        html_artifact_meta_csp(allow_external),
+        base_href,
+        escape_token,
+        inline,
     )
 }
 

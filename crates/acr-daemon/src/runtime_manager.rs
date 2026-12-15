@@ -617,7 +617,7 @@ impl RuntimeManager {
                 self.signal_policy_stop(
                     &handle.fence,
                     &handle.policy_stop,
-                    RejectionCode::WorkspaceUntrusted,
+                    RejectionCode::UntrustedWorkspace,
                 );
             }
         }
@@ -1946,7 +1946,7 @@ impl RuntimeManager {
                     self.settle_pre_send_rejection(
                         &op.op_id,
                         "project folder identity changed",
-                        RejectionCode::WorkspaceUntrusted,
+                        RejectionCode::UntrustedWorkspace,
                     )
                     .await;
                     return;
@@ -2057,7 +2057,7 @@ impl RuntimeManager {
                     self.settle_pre_send_rejection(
                         &op.op_id,
                         "Skill trust changed before dispatch",
-                        RejectionCode::WorkspaceUntrusted,
+                        RejectionCode::UntrustedWorkspace,
                     )
                     .await;
                     return;
@@ -2128,7 +2128,7 @@ impl RuntimeManager {
                     self.settle_pre_send_rejection(
                         &op.op_id,
                         "Skill trust changed before dispatch",
-                        RejectionCode::WorkspaceUntrusted,
+                        RejectionCode::UntrustedWorkspace,
                     )
                     .await;
                     return;
@@ -2210,7 +2210,7 @@ impl RuntimeManager {
                             self.settle_pre_send_rejection(
                                 &op.op_id,
                                 "Project trust changed since the fork. Restore the previous trust setting or add a new agent.",
-                                RejectionCode::WorkspaceUntrusted,
+                                RejectionCode::UntrustedWorkspace,
                             )
                             .await;
                             return;
@@ -3603,7 +3603,12 @@ impl RuntimeManager {
                                     persona_delivery,
                                 )
                                 .await;
-                                if record_locale {
+                                let session_id_rotated =
+                                    conversation.as_deref() != resumed_session.as_deref();
+                                if record_locale
+                                    || (known_locale.as_deref() == Some(canonical_locale)
+                                        && session_id_rotated)
+                                {
                                     if let Some(session_id) = conversation.as_deref() {
                                         if let Err(err) = self
                                             .store
@@ -4744,19 +4749,28 @@ impl RuntimeManager {
             seat.harness.asks_questions() != acr_core::domain::AsksQuestions::Native
         });
         let cfg_path = run_dir.join(format!("mcp-{}-{}.json", seat_id, conn_gen));
+        let mut mcp_env = serde_json::json!({
+            "ACR_SEAT_ID": seat_id,
+            "ACR_CONNECTION_ID": connection_id,
+            "ACR_MCP_BOOTSTRAP_NONCE": nonce.expose_secret(),
+            "ACR_DAEMON_EPOCH": daemon_epoch.to_string(),
+            "ACR_CONN_GEN": conn_gen.to_string(),
+            "ACR_MCP_FALLBACK_QUESTIONS": if fallback_questions { "1" } else { "0" }
+        });
+        if let Some(data_dir_str) = run_dir.parent().and_then(|p| p.to_str()) {
+            if let Some(obj) = mcp_env.as_object_mut() {
+                obj.insert(
+                    "ACR_DATA_DIR".to_string(),
+                    serde_json::Value::String(data_dir_str.to_string()),
+                );
+            }
+        }
         let payload = serde_json::json!({
             "mcpServers": {
                 "acr_world": {
                     "command": bin_str,
                     "args": ["mcp", "serve", "--seat-id", seat_id],
-                    "env": {
-                        "ACR_SEAT_ID": seat_id,
-                        "ACR_CONNECTION_ID": connection_id,
-                        "ACR_MCP_BOOTSTRAP_NONCE": nonce.expose_secret(),
-                        "ACR_DAEMON_EPOCH": daemon_epoch.to_string(),
-                        "ACR_CONN_GEN": conn_gen.to_string(),
-                        "ACR_MCP_FALLBACK_QUESTIONS": if fallback_questions { "1" } else { "0" }
-                    }
+                    "env": mcp_env
                 }
             }
         });

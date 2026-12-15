@@ -40,6 +40,25 @@ struct JsonRpcError {
     error: JsonRpcErrorObj,
 }
 
+const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_MCP_VERSION: &str = "2025-06-18";
+
+fn negotiate_protocol_version(requested: &str) -> &'static str {
+    let trimmed = requested.trim();
+    if let Some(matched) = SUPPORTED_MCP_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v == trimmed)
+    {
+        return matched;
+    }
+    DEFAULT_MCP_VERSION
+}
+
+fn supports_structured_content(protocol_version: &str) -> bool {
+    protocol_version >= "2025-06-18"
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LifecycleState {
     Uninitialized,
@@ -49,19 +68,19 @@ enum LifecycleState {
 
 pub async fn run_stdio_mcp_shim(
     expected_seat_id: Option<String>,
+    bootstrap_nonce: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = DaemonConfig::default();
     let mut ipc_client: Option<LocalIpcClientStream> = None;
 
-    // Consume one-time bootstrap nonce strictly from MCP server env block if provided (G8).
+    // Consume one-time bootstrap nonce captured before multi-threaded Tokio startup (G8).
     // Fail closed if `run/daemon.pid` is missing/invalid - NEVER send bootstrap nonce to an
     // unverified server PID (P0-08).
     let expected_pid = std::fs::read_to_string(config.data_dir.join("run").join("daemon.pid"))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&p| p > 0);
-    let nonce_opt = std::env::var("ACR_MCP_BOOTSTRAP_NONCE").ok();
-    std::env::remove_var("ACR_MCP_BOOTSTRAP_NONCE");
+    let nonce_opt = bootstrap_nonce;
     if let (Some(nonce), Some(daemon_pid)) = (nonce_opt, expected_pid) {
         if let Ok((client, peer)) =
             connect_seat_mcp_client_verified(&config.ipc_endpoint, &nonce, daemon_pid).await
@@ -82,6 +101,7 @@ pub async fn run_stdio_mcp_shim(
     let mut stdout = io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut state = LifecycleState::Uninitialized;
+    let mut negotiated_protocol: &'static str = "2024-11-05";
     let mut frozen_manifest = frozen_world_tool_manifest();
     if ipc_client.is_none() || std::env::var("ACR_MCP_FALLBACK_QUESTIONS").as_deref() != Ok("1") {
         frozen_manifest
@@ -184,7 +204,7 @@ pub async fn run_stdio_mcp_shim(
             {
                 let params_valid = match obj.get("params") {
                     None => true,
-                    Some(Value::Object(m)) => m.is_empty(),
+                    Some(Value::Object(m)) => m.keys().all(|k| k == "_meta"),
                     Some(_) => false,
                 };
                 if params_valid {
@@ -231,10 +251,11 @@ pub async fn run_stdio_mcp_shim(
                     .await?;
                     continue;
                 };
-                let valid_proto = init_params
+                let requested_proto = init_params
                     .get("protocolVersion")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let valid_caps = init_params
                     .get("capabilities")
                     .and_then(Value::as_object)
@@ -248,25 +269,35 @@ pub async fn run_stdio_mcp_shim(
                             .is_some_and(|s| !s.trim().is_empty())
                             && ci
                                 .get("version")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| !s.trim().is_empty())
+                                .is_none_or(|v| v.is_string() || v.is_null())
                     });
-                if !valid_proto || !valid_caps || !valid_client {
+                let Some(requested_proto) = requested_proto else {
                     write_error(
                         &mut stdout,
                         req_id,
                         -32602,
-                        "initialize requires string params.protocolVersion, object params.capabilities, and non-empty params.clientInfo.{name,version}".into(),
+                        "initialize requires string params.protocolVersion, object params.capabilities, and non-empty params.clientInfo.name".into(),
+                    )
+                    .await?;
+                    continue;
+                };
+                if !valid_caps || !valid_client {
+                    write_error(
+                        &mut stdout,
+                        req_id,
+                        -32602,
+                        "initialize requires string params.protocolVersion, object params.capabilities, and non-empty params.clientInfo.name".into(),
                     )
                     .await?;
                     continue;
                 }
+                negotiated_protocol = negotiate_protocol_version(requested_proto);
                 state = LifecycleState::AwaitingInitialized;
                 write_success(
                     &mut stdout,
                     req_id,
                     json!({
-                        "protocolVersion": "2024-11-05",
+                        "protocolVersion": negotiated_protocol,
                         "serverInfo": {
                             "name": "acr_world",
                             "version": env!("CARGO_PKG_VERSION")
@@ -363,16 +394,22 @@ pub async fn run_stdio_mcp_shim(
                             }) = serde_json::from_str::<SeatMcpMessage>(&reply_line)
                             {
                                 if request_id == expected_req_id {
-                                    write_success(
-                                        &mut stdout,
-                                        req_id,
-                                        json!({
-                                            "content": [{ "type": "text", "text": text_content }],
-                                            "structuredContent": structured_content,
-                                            "isError": denied
-                                        }),
-                                    )
-                                    .await?;
+                                    let mut payload = Map::new();
+                                    payload.insert(
+                                        "content".to_string(),
+                                        json!([{ "type": "text", "text": text_content }]),
+                                    );
+                                    if supports_structured_content(negotiated_protocol) {
+                                        if let Some(structured) = structured_content {
+                                            payload.insert(
+                                                "structuredContent".to_string(),
+                                                Value::Object(structured),
+                                            );
+                                        }
+                                    }
+                                    payload.insert("isError".to_string(), Value::Bool(denied));
+                                    write_success(&mut stdout, req_id, Value::Object(payload))
+                                        .await?;
                                     continue;
                                 }
                             }
@@ -388,16 +425,16 @@ pub async fn run_stdio_mcp_shim(
                     "reason": "daemon_ipc_not_bound",
                     "retry_hint": "ensure_agent_connect_daemon_running"
                 });
-                write_success(
-                    &mut stdout,
-                    req_id,
-                    json!({
-                        "content": [{ "type": "text", "text": denial.to_string() }],
-                        "structuredContent": denial,
-                        "isError": true
-                    }),
-                )
-                .await?;
+                let mut payload = Map::new();
+                payload.insert(
+                    "content".to_string(),
+                    json!([{ "type": "text", "text": denial.to_string() }]),
+                );
+                if supports_structured_content(negotiated_protocol) {
+                    payload.insert("structuredContent".to_string(), denial);
+                }
+                payload.insert("isError".to_string(), Value::Bool(true));
+                write_success(&mut stdout, req_id, Value::Object(payload)).await?;
             }
             "ping" => {
                 write_success(&mut stdout, req_id, json!({})).await?;
@@ -480,4 +517,31 @@ async fn write_error(
     stdout.write_all(encoded.as_bytes()).await?;
     stdout.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_shim_default_config_matches_daemon_explicit_data_dir_endpoint() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("ACR_DATA_DIR");
+
+        let custom_dir = std::env::temp_dir().join("acr-mcp-shim-parity-test");
+        let daemon_cfg = DaemonConfig::for_data_dir(custom_dir.clone());
+
+        // `runtime_manager` writes the daemon's `data_dir` into `ACR_DATA_DIR` for `acr mcp serve`.
+        std::env::set_var("ACR_DATA_DIR", &custom_dir);
+        let shim_cfg = DaemonConfig::default();
+
+        assert_eq!(shim_cfg.data_dir, daemon_cfg.data_dir);
+        assert_eq!(shim_cfg.ipc_endpoint, daemon_cfg.ipc_endpoint);
+
+        match prev {
+            Some(val) => std::env::set_var("ACR_DATA_DIR", val),
+            None => std::env::remove_var("ACR_DATA_DIR"),
+        }
+    }
 }

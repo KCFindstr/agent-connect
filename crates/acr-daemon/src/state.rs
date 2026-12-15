@@ -368,7 +368,7 @@ impl DaemonHandle {
                 #[cfg(test)]
                 panic!("daemon unit tests must select the memory secret vault");
                 #[cfg(not(test))]
-                Arc::new(KeyringSecretVault::new())
+                Arc::new(KeyringSecretVault::for_data_dir(&config.data_dir))
             }
             SecretVaultKind::OsKeychainOrFile => {
                 #[cfg(test)]
@@ -377,12 +377,12 @@ impl DaemonHandle {
                 Arc::new(KeyringOrFileSecretVault::in_data_dir(&config.data_dir))
             }
         };
-        let companion_auth = Arc::new(DefaultCompanionAuthService::new(
+        let companion_auth = Arc::new(DefaultCompanionAuthService::try_new(
             store.clone(),
             vault,
             config.companion.transport_mode,
             config.companion.cloudflare_access_aud.clone(),
-        ));
+        )?);
         let ws_registry = Arc::new(DeviceWsRegistry::new());
 
         // Populate initial command catalogs for every seeded/active seat (cached CLI catalog if
@@ -690,7 +690,7 @@ impl DaemonHandle {
                 })?;
             if skill && current_trust != catalog.native_trust {
                 return Err(CoreError::rejected(
-                    RejectionCode::WorkspaceUntrusted,
+                    RejectionCode::UntrustedWorkspace,
                     "Skill provenance is unavailable in this trust profile",
                 ));
             }
@@ -1615,11 +1615,19 @@ impl DaemonHandle {
         let ch = self
             .companion_auth
             .create_pairing_challenge_with_scopes(ttl_secs.unwrap_or(180), effective_scopes)?;
-        let pairing_url = format!(
-            "{}/pair?challenge={}",
-            base_origin.trim_end_matches('/'),
-            ch.challenge_id
-        );
+        let pairing_url = match ch.pairing_code.as_deref() {
+            Some(code) => format!(
+                "{}/pair?challenge={}&code={}",
+                base_origin.trim_end_matches('/'),
+                ch.challenge_id,
+                code
+            ),
+            None => format!(
+                "{}/pair?challenge={}",
+                base_origin.trim_end_matches('/'),
+                ch.challenge_id
+            ),
+        };
         Ok((ch, pairing_url))
     }
 
@@ -1647,6 +1655,23 @@ impl DaemonHandle {
         &self,
         request: CreateProjectPodRequest,
     ) -> CoreResult<ProjectPod> {
+        let trimmed_repo = request.draft.repo_path.trim();
+        if !trimmed_repo.is_empty() {
+            let repo_buf = PathBuf::from(trimmed_repo);
+            let blocked_roots = self.remote_host_blocked_roots();
+            tokio::task::spawn_blocking(move || {
+                let normalized_input =
+                    acr_core::artifact_fs::normalize_windows_verbatim_prefix(&repo_buf)?;
+                let canon = normalized_input
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| acr_core::artifact_fs::normalize_windows_verbatim_prefix(&p).ok())
+                    .unwrap_or(normalized_input);
+                acr_core::artifact_fs::check_project_repo_root_allowed(&canon, &blocked_roots)
+            })
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))??;
+        }
         let (pod, created) = self.store.found_project(&request).await?;
         if created {
             let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
@@ -1681,6 +1706,27 @@ impl DaemonHandle {
         principal: &Principal,
         request: UpdateProjectRequest,
     ) -> CoreResult<(ProjectPod, Option<acr_core::domain::ProjectRugBounds>)> {
+        if let Some(Some(ref raw_repo)) = request.repo_path {
+            let trimmed_repo = raw_repo.trim();
+            if !trimmed_repo.is_empty() {
+                let repo_buf = PathBuf::from(trimmed_repo);
+                let blocked_roots = self.remote_host_blocked_roots();
+                tokio::task::spawn_blocking(move || {
+                    let normalized_input =
+                        acr_core::artifact_fs::normalize_windows_verbatim_prefix(&repo_buf)?;
+                    let canon = normalized_input
+                        .canonicalize()
+                        .ok()
+                        .and_then(|p| {
+                            acr_core::artifact_fs::normalize_windows_verbatim_prefix(&p).ok()
+                        })
+                        .unwrap_or(normalized_input);
+                    acr_core::artifact_fs::check_project_repo_root_allowed(&canon, &blocked_roots)
+                })
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))??;
+            }
+        }
         let project_id = request.project_id.clone();
         let _policy = self.runtime.lock_project_policy(&project_id).await;
         let first = self.store.update_project(principal, &request).await;
@@ -2103,7 +2149,7 @@ impl DaemonHandle {
         Ok((blob.normalized_rel_path, mime, blob.bytes))
     }
 
-    fn remote_host_blocked_roots(&self) -> Vec<PathBuf> {
+    pub(crate) fn remote_host_blocked_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         for dir in [&self.config.data_dir, &self.config.blobs_dir] {
             if !dir.as_os_str().is_empty() {
@@ -2163,6 +2209,23 @@ impl DaemonHandle {
                     if let Ok(canonical_root) = ws_root.canonicalize() {
                         if let Ok(rel) = canonical_file.strip_prefix(&canonical_root) {
                             if let Some(rel_str) = rel.to_str().filter(|s| !s.is_empty()) {
+                                // Defense-in-depth: even inside a bound workspace, a remote
+                                // principal must never read ACR's own data/blobs roots.
+                                let in_acr_root = blocked_roots.iter().any(|blocked| {
+                                    canonical_file.starts_with(blocked)
+                                        || canonical_file
+                                            .to_string_lossy()
+                                            .to_ascii_lowercase()
+                                            .starts_with(
+                                                &blocked.to_string_lossy().to_ascii_lowercase(),
+                                            )
+                                });
+                                if in_acr_root {
+                                    return Err(CoreError::rejected(
+                                        RejectionCode::Forbidden,
+                                        "remote host file access blocked for application data directory",
+                                    ));
+                                }
                                 return Ok(DesktopFileTarget {
                                     root: ws_root,
                                     rel_path: rel_str.replace('\\', "/"),
@@ -3307,8 +3370,19 @@ impl DaemonHandle {
 
         self.scheduler.stop_admission().await;
         let _ = self.events_tx.send(DaemonEvent::DaemonDraining);
+        // Cancel any active harness OAuth/sign-in child processes and shut down pinned sessions.
+        {
+            let sign_ins = {
+                let mut guard = self.harness_sign_ins.lock().await;
+                std::mem::take(&mut *guard)
+            };
+            for (_, entry) in sign_ins {
+                let _ = entry.cancel_tx.send(true);
+            }
+        }
         // Persist uncertainty on any live in-flight operations BEFORE signaling/aborting tasks (P1-17).
         self.runtime.persist_shutdown_uncertainty().await;
+        self.runtime.shutdown_all_pinned_sessions().await;
         let _ = self.shutdown_tx.send(());
         let tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut guard = self.background_tasks.lock().await;
@@ -3391,21 +3465,50 @@ pub fn write_atomic_owner_file(dest: &std::path::Path, content: &str) -> CoreRes
     ));
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Foundation::GENERIC_WRITE;
+            use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+            opts.access_mode(GENERIC_WRITE | WRITE_DAC);
+        }
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| CoreError::Storage(format!("failed creating temp file: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| CoreError::Storage(format!("failed chmod 0600 temp file: {e}")))?;
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    CoreError::Storage(format!("failed chmod 0600 temp file: {e}"))
+                })?;
         }
-        f.write_all(content.as_bytes())
-            .map_err(|e| CoreError::Storage(format!("failed writing temp file: {e}")))?;
-        f.sync_all()
-            .map_err(|e| CoreError::Storage(format!("failed syncing temp file: {e}")))?;
+        #[cfg(windows)]
+        {
+            if let Err(err) = apply_windows_owner_only_file_dacl(&f) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+        if let Err(e) = f.write_all(content.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CoreError::Storage(format!("failed writing temp file: {e}")));
+        }
+        if let Err(e) = f.sync_all() {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CoreError::Storage(format!("failed syncing temp file: {e}")));
+        }
     }
 
     #[cfg(windows)]
@@ -3449,6 +3552,86 @@ pub fn write_atomic_owner_file(dest: &std::path::Path, content: &str) -> CoreRes
                 dest.display()
             )));
         }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_windows_owner_only_file_dacl(file: &std::fs::File) -> CoreResult<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let sid = crate::ipc_transport::windows_pipe::current_user_sid_string()?;
+    let sddl = format!("D:P(A;;FA;;;{sid})");
+    let wide_sddl: Vec<u16> = OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd_ptr: *mut core::ffi::c_void = ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd_ptr.is_null() {
+        return Err(CoreError::Storage(
+            "failed to build owner-only file security descriptor".into(),
+        ));
+    }
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl_ptr: *mut ACL = ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    let dacl_ok = unsafe {
+        GetSecurityDescriptorDacl(
+            sd_ptr,
+            &mut dacl_present,
+            &mut dacl_ptr,
+            &mut dacl_defaulted,
+        )
+    };
+    let status = if dacl_ok != 0 && dacl_present != 0 && !dacl_ptr.is_null() {
+        unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl_ptr,
+                ptr::null_mut(),
+            )
+        }
+    } else {
+        u32::MAX
+    };
+    unsafe {
+        LocalFree(sd_ptr);
+    }
+    if dacl_ok == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+        return Err(CoreError::Storage(
+            "failed to extract owner-only DACL for file".into(),
+        ));
+    }
+    if status != ERROR_SUCCESS {
+        return Err(CoreError::Storage(format!(
+            "SetSecurityInfo failed applying owner-only DACL (win32 error {status})"
+        )));
     }
     Ok(())
 }

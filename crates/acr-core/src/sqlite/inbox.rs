@@ -179,6 +179,7 @@ pub(super) async fn inbox_has_room(conn: &mut SqliteConnection, target: &str) ->
 }
 
 pub(super) struct NewInboxMessage<'a> {
+    pub epoch: crate::ids::DaemonEpoch,
     pub project: &'a str,
     pub sender: Option<&'a str>,
     pub name: &'a str,
@@ -235,8 +236,148 @@ impl NewInboxMessage<'_> {
         for item in &added {
             note_seat(conn, self.root, &item.target_seat_id).await?;
         }
+        persist_exchange_chat_entries_tx(conn, self.epoch, &added).await?;
         Ok(added)
     }
+}
+
+async fn active_seat_harness_session_tx(
+    conn: &mut SqliteConnection,
+    seat_id: &str,
+) -> CoreResult<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT harness_session_id FROM harness_sessions
+         WHERE seat_id = ? AND closed_at IS NULL AND harness_session_id IS NOT NULL
+         ORDER BY created_at_ms DESC LIMIT 1",
+    )
+    .bind(seat_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(storage)
+}
+
+async fn persist_exchange_chat_entries_tx(
+    conn: &mut SqliteConnection,
+    epoch: crate::ids::DaemonEpoch,
+    items: &[InboxItem],
+) -> CoreResult<()> {
+    use super::chat::{
+        bounded_chat_text, write_chat_entry_with_session, ChatContent, ChatEntry, ChatTurnStatus,
+        CHAT_TEXT_BYTES,
+    };
+
+    for item in items {
+        let (safe_text, truncated) = bounded_chat_text(&item.text, CHAT_TEXT_BYTES);
+        if safe_text.trim().is_empty() {
+            continue;
+        }
+        let mode = match item.kind {
+            InboxKind::Ask => "ask",
+            InboxKind::Answer => "answer",
+            InboxKind::Handoff => "handoff",
+            InboxKind::Notify | InboxKind::Mention => "notify",
+        }
+        .to_owned();
+        let target_meta: Option<(String, String)> = sqlx::query_as(
+            "SELECT project_id, display_name FROM seat_instances WHERE seat_id = ?",
+        )
+        .bind(&item.target_seat_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(storage)?;
+        let Some((target_project_id, target_display_name)) = target_meta else {
+            continue;
+        };
+
+        let op_id = format!("xchg:{}", item.id);
+        let from_seat_id = item
+            .from_seat_id
+            .clone()
+            .unwrap_or_else(|| "human".to_owned());
+
+        // Sender's outgoing exchange card (`direction = "to"`).
+        if let Some(sender_id) = item.from_seat_id.as_deref() {
+            let sender_project: Option<String> = sqlx::query_scalar(
+                "SELECT project_id FROM seat_instances WHERE seat_id = ?",
+            )
+            .bind(sender_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(storage)?;
+            if let Some(sender_project_id) = sender_project {
+                let sender_session = active_seat_harness_session_tx(conn, sender_id).await?;
+                let to_entry = ChatEntry {
+                    id: format!("xchg:{}:to", item.id),
+                    seq: 0,
+                    seat_id: sender_id.to_owned(),
+                    project_id: sender_project_id,
+                    thread_key: sender_id.to_owned(),
+                    turn_id: op_id.clone(),
+                    created_at: item.created_at,
+                    updated_at: item.created_at,
+                    rewound_at: None,
+                    turn_status: ChatTurnStatus::Completed,
+                    truncated,
+                    attachments: Vec::new(),
+                    content: ChatContent::AgentExchange {
+                        direction: "to".to_owned(),
+                        from_seat_id: sender_id.to_owned(),
+                        to_seat_id: item.target_seat_id.clone(),
+                        peer_label: target_display_name.clone(),
+                        mode: mode.clone(),
+                        text: safe_text.clone(),
+                    },
+                };
+                write_chat_entry_with_session(
+                    conn,
+                    &op_id,
+                    epoch,
+                    sender_session.as_deref(),
+                    &to_entry,
+                )
+                .await?;
+            }
+        }
+
+        // Recipient's incoming exchange card (`direction = "from"`).
+        let target_session = active_seat_harness_session_tx(conn, &item.target_seat_id).await?;
+        let sender_label = if item.sender_name.trim().is_empty() {
+            "Guild Master".to_owned()
+        } else {
+            item.sender_name.clone()
+        };
+        let from_entry = ChatEntry {
+            id: format!("xchg:{}:from", item.id),
+            seq: 0,
+            seat_id: item.target_seat_id.clone(),
+            project_id: target_project_id,
+            thread_key: item.target_seat_id.clone(),
+            turn_id: op_id.clone(),
+            created_at: item.created_at,
+            updated_at: item.created_at,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated,
+            attachments: Vec::new(),
+            content: ChatContent::AgentExchange {
+                direction: "from".to_owned(),
+                from_seat_id,
+                to_seat_id: item.target_seat_id.clone(),
+                peer_label: sender_label,
+                mode,
+                text: safe_text,
+            },
+        };
+        write_chat_entry_with_session(
+            conn,
+            &op_id,
+            epoch,
+            target_session.as_deref(),
+            &from_entry,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn inbox_item(row: &sqlx::sqlite::SqliteRow) -> CoreResult<InboxItem> {

@@ -140,7 +140,6 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "include_screenshot": { "type": "boolean" },
                     "scope": { "type": "string", "enum": ["project", "campus"] },
                     "radius": { "type": "integer", "minimum": 4, "maximum": 32 }
                 }
@@ -210,8 +209,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                 "properties": {
                     "to_seat_id": { "type": "string" },
                     "message": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["notify", "ask", "handoff", "answer"] },
-                    "root_id": { "type": "string" }
+                    "mode": { "type": "string", "enum": ["notify", "ask", "handoff", "answer"] }
                 },
                 "required": ["to_seat_id", "message", "mode"]
             }),
@@ -222,8 +220,8 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             json!({ "type": "object", "properties": {
                 "question": { "type": "string", "maxLength": 480 },
                 "options": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 120 } },
-                "multiSelect": { "type": "boolean" },
-                "allowFreeform": { "type": "boolean" }
+                "multi_select": { "type": "boolean" },
+                "allow_freeform": { "type": "boolean" }
             }, "required": ["question"], "additionalProperties": false }),
         ),
         tool_def(
@@ -265,8 +263,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "message": { "type": "string" },
-                    "mention_seat_ids": { "type": "array", "items": { "type": "string" } },
-                    "root_id": { "type": "string" }
+                    "mention_seat_ids": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["message"]
             }),
@@ -367,7 +364,12 @@ fn parse_world_question(
     if args.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "question" | "options" | "multiSelect" | "allowFreeform"
+            "question"
+                | "options"
+                | "multi_select"
+                | "allow_freeform"
+                | "multiSelect"
+                | "allowFreeform"
         )
     }) {
         return None;
@@ -391,9 +393,13 @@ fn parse_world_question(
             });
         }
     }
-    let bool_arg = |name, fallback| args.get(name).map_or(Some(fallback), Value::as_bool);
-    let multi_select = bool_arg("multiSelect", false)?;
-    let allow_freeform = bool_arg("allowFreeform", options.is_empty())?;
+    let bool_arg = |primary, alias, fallback| {
+        args.get(primary)
+            .or_else(|| args.get(alias))
+            .map_or(Some(fallback), Value::as_bool)
+    };
+    let multi_select = bool_arg("multi_select", "multiSelect", false)?;
+    let allow_freeform = bool_arg("allow_freeform", "allowFreeform", options.is_empty())?;
     if options.is_empty() && !allow_freeform {
         return None;
     }
@@ -1004,8 +1010,9 @@ impl WorldToolHandler {
                         .await?
                         .scope_agents_to_projects
                 {
-                    return Ok(McpToolOutcome::plain(
-                        "Messages can only be sent within the same project.",
+                    return Ok(McpToolOutcome::denied(
+                        "cross_project_denied",
+                        "messages_can_only_be_sent_within_same_project",
                     ));
                 }
                 let written = if cross_project {
@@ -1034,9 +1041,11 @@ impl WorldToolHandler {
                         )
                         .await
                 };
-                let post = match written {
-                    Ok(Some((post, _))) => post,
-                    Ok(None) => return Ok(McpToolOutcome::plain("inbox full, try again later")),
+                let (post, items) = match written {
+                    Ok(Some((post, items))) => (post, items),
+                    Ok(None) => {
+                        return Ok(McpToolOutcome::denied("inbox_full", "try_again_later"));
+                    }
                     Err(acr_core::error::CoreError::Rejected {
                         code: acr_core::error::RejectionCode::Forbidden,
                         ..
@@ -1050,8 +1059,9 @@ impl WorldToolHandler {
                         code: acr_core::error::RejectionCode::CrossProjectDenied,
                         ..
                     }) => {
-                        return Ok(McpToolOutcome::plain(
-                            "Messages can only be sent within the same project.",
+                        return Ok(McpToolOutcome::denied(
+                            "cross_project_denied",
+                            "messages_can_only_be_sent_within_same_project",
                         ));
                     }
                     Err(acr_core::error::CoreError::NotFound(_)) if cross_project => {
@@ -1073,9 +1083,11 @@ impl WorldToolHandler {
                         target: format!("seat:{}", target.seat_id),
                     });
                 }
+                let inbox_id = items.first().map(|item| item.id.as_str());
                 Ok(McpToolOutcome::ok(json!({
                     "delivered": false,
                     "deliveryPostId": post.post_id,
+                    "inboxId": inbox_id,
                     "toSeatId": target.seat_id,
                     "crossProject": cross_project,
                     "mode": mode,
@@ -1718,7 +1730,7 @@ impl WorldToolHandler {
                             )
                             .await?
                         else {
-                            return Ok(McpToolOutcome::plain("inbox full, try again later"));
+                            return Ok(McpToolOutcome::denied("inbox_full", "try_again_later"));
                         };
                         self.notify_inbox();
                         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
@@ -1863,9 +1875,21 @@ impl WorldToolHandler {
                                     "call_board_list_tasks_for_valid_task_id",
                                 ),
                             ),
+                            Err(acr_core::error::CoreError::Rejected { code, .. })
+                                if matches!(
+                                    code,
+                                    acr_core::error::RejectionCode::Conflict
+                                        | acr_core::error::RejectionCode::RevisionConflict
+                                ) =>
+                            {
+                                Ok(McpToolOutcome::denied(
+                                    "version_conflict",
+                                    "re_read_board_tasks_and_retry",
+                                ))
+                            }
                             Err(_) => Ok(McpToolOutcome::denied(
-                                "version_conflict",
-                                "re_read_board_tasks_and_retry",
+                                "storage_error",
+                                "retry_later",
                             )),
                         }
                     }
@@ -2012,9 +2036,21 @@ impl WorldToolHandler {
                             {
                                 Ok(McpToolOutcome::denied("invalid_arguments", &message))
                             }
+                            Err(acr_core::error::CoreError::Rejected { code, .. })
+                                if matches!(
+                                    code,
+                                    acr_core::error::RejectionCode::Conflict
+                                        | acr_core::error::RejectionCode::RevisionConflict
+                                ) =>
+                            {
+                                Ok(McpToolOutcome::denied(
+                                    "version_conflict",
+                                    "re_read_board_tasks_and_retry",
+                                ))
+                            }
                             Err(_) => Ok(McpToolOutcome::denied(
-                                "version_conflict",
-                                "re_read_board_tasks_and_retry",
+                                "storage_error",
+                                "retry_later",
                             )),
                         }
                     }

@@ -354,7 +354,8 @@ export function loadPersistedUi(): PersistedUi {
 function savePersistedUi(state: PersistedUi): void {
   try {
     if (typeof window === "undefined") return;
-    const payload: PersistedUi = {
+    const payload: PersistedUi & { v: 1 } = {
+      v: 1,
       guildTheme: state.guildTheme,
       lightingMood: state.lightingMood,
       lightingAuto: state.lightingAuto,

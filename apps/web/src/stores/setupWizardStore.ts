@@ -26,7 +26,8 @@ export interface SetupTestRun {
   lastText?: string;
 }
 
-const SETUP_TEST_STORAGE_KEY = "acr:setup-test-runs:v1";
+const SETUP_TEST_STORAGE_KEY = "acr.setup.testRuns.v1";
+const LEGACY_SETUP_TEST_STORAGE_KEY = "acr:setup-test-runs:v1";
 const VALID_TEST_PHASES = new Set<string>([
   "sending",
   "queued",
@@ -56,7 +57,9 @@ function loadPersistedTestRuns(): { testRun: SetupTestRun | null; testRunsBySeat
     if (typeof window === "undefined" || !window.localStorage) {
       return { testRun: null, testRunsBySeat: {} };
     }
-    const raw = window.localStorage.getItem(SETUP_TEST_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(SETUP_TEST_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_SETUP_TEST_STORAGE_KEY);
     if (!raw) return { testRun: null, testRunsBySeat: {} };
     const parsed = JSON.parse(raw) as { testRun?: unknown; testRunsBySeat?: unknown };
     const bySeat: Record<SeatId, SetupTestRun> = {};
@@ -78,9 +81,11 @@ function savePersistedTestRuns(testRun: SetupTestRun | null, testRunsBySeat: Rea
     if (typeof window === "undefined" || !window.localStorage) return;
     if (testRun === null && Object.keys(testRunsBySeat).length === 0) {
       window.localStorage.removeItem(SETUP_TEST_STORAGE_KEY);
+      window.localStorage.removeItem(LEGACY_SETUP_TEST_STORAGE_KEY);
       return;
     }
     window.localStorage.setItem(SETUP_TEST_STORAGE_KEY, JSON.stringify({ testRun, testRunsBySeat }));
+    window.localStorage.removeItem(LEGACY_SETUP_TEST_STORAGE_KEY);
   } catch {
     // Ignore storage quota / private mode failures.
   }

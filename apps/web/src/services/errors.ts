@@ -19,7 +19,6 @@ const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {
   WORK_FOCUSED_MODE: true,
   CROSS_PROJECT_DENIED: true,
   UNTRUSTED_WORKSPACE: true,
-  workspace_untrusted: true,
   CODEX_PROJECT_CONFIG_ACTIVE: true,
   APPROVAL_MODE_DOWNGRADED: true,
   WORKSPACE_UNREADABLE: true,
@@ -27,12 +26,12 @@ const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {
   OWN_WRITER_LEASE_HELD: true,
   WORKTREE_LIMIT: true,
   QUEUE_FULL: true,
-  attachment_too_large: true,
-  too_many_attachments: true,
-  attachment_unreadable: true,
-  attachment_store_full: true,
-  files_not_steerable: true,
-  command_not_steerable: true,
+  ATTACHMENT_TOO_LARGE: true,
+  TOO_MANY_ATTACHMENTS: true,
+  ATTACHMENT_UNREADABLE: true,
+  ATTACHMENT_STORE_FULL: true,
+  FILES_NOT_STEERABLE: true,
+  COMMAND_NOT_STEERABLE: true,
   INVALID_STATE_TRANSITION: true,
   INVALID_INPUT: true,
   IDEMPOTENCY_CONFLICT: true,
@@ -44,8 +43,7 @@ const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {
   HANDSHAKE_FAILED: true,
   HARNESS_SIGNED_OUT: true,
   UNSUPPORTED_MODEL: true,
-  model_not_available: true,
-  indeterminate: true,
+  INDETERMINATE: true,
   UNAUTHORIZED: true,
   FORBIDDEN: true,
   SERVICE_UNAVAILABLE: true,
@@ -96,7 +94,7 @@ export function unsupported(transport: string, operation: string): Promise<never
 }
 
 /** Codes whose own sentence beats the daemon's detail in every language. */
-const EXPLAINED_CODES: ReadonlySet<RejectionCode> = new Set(["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "model_not_available", "UNSUPPORTED_MODEL", "files_not_steerable", "command_not_steerable"]);
+const EXPLAINED_CODES: ReadonlySet<RejectionCode> = new Set(["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "UNSUPPORTED_MODEL", "FILES_NOT_STEERABLE", "COMMAND_NOT_STEERABLE"]);
 
 /**
  * A message the app wrote is shown as is. The daemon's is English: shown as is in English, and as the
@@ -104,7 +102,11 @@ const EXPLAINED_CODES: ReadonlySet<RejectionCode> = new Set(["WORKTREE_LIMIT", "
  */
 export function rejectionMessage(rejection: CoreRejection, agent = translateCurrent("history.agent")): string {
   const { code, message } = rejection;
-  if (rejection instanceof DaemonClientError && !rejection.fromDaemon) return message;
-  if (!EXPLAINED_CODES.has(code) && useLocaleStore.getState().locale === "en") return message;
+  const locale = useLocaleStore.getState().locale;
+  if (rejection instanceof DaemonClientError && !rejection.fromDaemon) {
+    if (locale === "en" || !isRejectionCode(code)) return message;
+    return translateCurrent(`errors.code.${code}`, { agent });
+  }
+  if (!EXPLAINED_CODES.has(code) && locale === "en") return message;
   return translateCurrent(`errors.code.${code}`, { agent });
 }

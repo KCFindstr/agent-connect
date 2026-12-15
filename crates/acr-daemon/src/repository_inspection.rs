@@ -218,8 +218,10 @@ fn git_command(exe: &Path, scratch: &Path) -> tokio::process::Command {
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", system_root);
+        for key in ["SystemRoot", "SystemDrive", "ProgramData"] {
+            if let Some(val) = std::env::var_os(key) {
+                command.env(key, val);
+            }
         }
         command.creation_flags(0x08000000);
     }

@@ -82,7 +82,7 @@ impl SqliteStore {
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         if inserted.rows_affected() == 0 {
             return Err(CoreError::rejected(
-                RejectionCode::WorkspaceUntrusted,
+                RejectionCode::UntrustedWorkspace,
                 "approval admission closed after workspace trust changed",
             ));
         }
@@ -1008,6 +1008,7 @@ impl SqliteStore {
                 super::inbox::insert_human_root(&mut tx, &root, &project, principal, &text, now)
                     .await?;
                 let queued = super::inbox::NewInboxMessage {
+                    epoch: self.daemon_epoch,
                     project: &project,
                     sender: None,
                     name: "Human",

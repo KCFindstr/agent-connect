@@ -3,8 +3,8 @@
  * Structural validation of the JSON packs lives in unit tests instead of runtime parsers.
  */
 import cyberpunkFurnitureJson from "../../../../assets/pack-cyberpunk/furniture.json";
-import defaultFurnitureJson from "../../../../assets/pack-default/furniture.json";
-import defaultRigsJson from "../../../../assets/pack-default/rigs.json";
+import defaultFurnitureJson from "../../../../assets/pack-fantasy/furniture.json";
+import defaultRigsJson from "../../../../assets/pack-fantasy/rigs.json";
 import modernFurnitureJson from "../../../../assets/pack-modern/furniture.json";
 import { DEFAULT_GUILD_THEME } from "../ui";
 import type {

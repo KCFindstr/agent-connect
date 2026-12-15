@@ -11,6 +11,14 @@ CREATE TABLE daemon_meta (
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
 );
 
+CREATE TABLE schema_migrations (
+    version INTEGER PRIMARY KEY NOT NULL CHECK (version >= 1),
+    name TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
+);
+
 CREATE TABLE daemon_runs (
     daemon_epoch INTEGER PRIMARY KEY NOT NULL CHECK (daemon_epoch >= 1),
     pid INTEGER NOT NULL CHECK (pid >= 1),
@@ -48,11 +56,13 @@ CREATE TABLE projects (
     agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
     use_worktrees INTEGER NOT NULL DEFAULT 0 CHECK (use_worktrees IN (0, 1)),
-    default_models TEXT NOT NULL DEFAULT '{}',
+    default_models TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(default_models) AND json_type(default_models) = 'object'),
     custom_instructions_md TEXT,
     worktree_base_branch TEXT,
     worktree_branch_prefix TEXT,
-    auto_cleanup_worktrees_on_retire INTEGER NOT NULL DEFAULT 0,
+    auto_cleanup_worktrees_on_retire INTEGER NOT NULL DEFAULT 0
+        CHECK (auto_cleanup_worktrees_on_retire IN (0, 1)),
     default_autonomy_mode TEXT,
     wake_debounce_seconds INTEGER,
     max_concurrent_turns INTEGER,
@@ -125,6 +135,7 @@ CREATE TABLE seat_instances (
     preset_id TEXT NOT NULL REFERENCES agent_presets(id) ON DELETE RESTRICT,
     display_name TEXT NOT NULL,
     harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+    driver_id TEXT,
     canonical_model_family TEXT NOT NULL,
     model_slug TEXT NOT NULL,
     effort TEXT,
@@ -146,15 +157,27 @@ CREATE TABLE seat_instances (
 
 CREATE TABLE seat_creation_requests (
     client_request_id TEXT PRIMARY KEY NOT NULL,
-    draft_json TEXT NOT NULL,
+    draft_json TEXT NOT NULL CHECK (json_valid(draft_json)),
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE
 );
 
 CREATE TABLE seat_personas (
     seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    persona_json TEXT,
+    persona_json TEXT
+        CHECK (persona_json IS NULL OR (json_valid(persona_json) AND json_type(persona_json) = 'object')),
     revision INTEGER NOT NULL CHECK (revision >= 1),
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE custom_personas (
+    persona_id TEXT PRIMARY KEY NOT NULL,
+    family TEXT NOT NULL CHECK (length(trim(family)) > 0),
+    persona_json TEXT NOT NULL
+        CHECK (json_valid(persona_json) AND json_type(persona_json) = 'object'),
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
 );
 
 CREATE TABLE persona_deliveries (
@@ -238,8 +261,9 @@ CREATE TABLE workspace_trust_files (
     PRIMARY KEY (project_id, relative_path)
 );
 
-CREATE TABLE claude_rewind_resume (
+CREATE TABLE seat_rewind_resume (
     seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    harness TEXT NOT NULL DEFAULT 'claude_code' CHECK (length(trim(harness)) > 0),
     source_session TEXT NOT NULL,
     resume_at TEXT,
     fork_id TEXT NOT NULL
@@ -323,7 +347,7 @@ CREATE TABLE prompt_attachment_blobs (
     sha256 TEXT PRIMARY KEY NOT NULL,
     size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
     created_at_ms INTEGER NOT NULL,
-    available INTEGER NOT NULL DEFAULT 1
+    available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1))
 );
 
 CREATE TABLE prompt_attachments (
@@ -337,7 +361,7 @@ CREATE TABLE prompt_attachments (
     height INTEGER,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    used INTEGER NOT NULL DEFAULT 0
+    used INTEGER NOT NULL DEFAULT 0 CHECK (used IN (0, 1))
 );
 
 CREATE TABLE operation_attachments (
@@ -372,11 +396,9 @@ CREATE TABLE messages (
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     turn_id TEXT,
     seq INTEGER NOT NULL CHECK (seq >= 0),
-    process_epoch INTEGER NOT NULL CHECK (process_epoch >= 1),
-    cli_version TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 1),
     role TEXT NOT NULL,
     content_md TEXT NOT NULL,
-    mentions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(mentions_json)),
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
 );
@@ -385,7 +407,6 @@ CREATE TABLE tool_calls (
     tool_call_id TEXT PRIMARY KEY NOT NULL,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     turn_id TEXT,
-    parent_tool_use_id TEXT,
     tool_name TEXT NOT NULL,
     status TEXT NOT NULL,
     input_json TEXT NOT NULL CHECK (json_valid(input_json)),
@@ -418,8 +439,8 @@ CREATE TABLE project_actions (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     icon TEXT,
-    steps_json TEXT NOT NULL,
-    inputs_json TEXT NOT NULL,
+    steps_json TEXT NOT NULL CHECK (json_valid(steps_json)),
+    inputs_json TEXT NOT NULL CHECK (json_valid(inputs_json)),
     revision INTEGER NOT NULL CHECK (revision > 0),
     position INTEGER NOT NULL CHECK (position >= 0),
     created_at TEXT NOT NULL,
@@ -435,7 +456,7 @@ CREATE TABLE project_action_runs (
     state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed', 'stopped', 'interrupted')),
     started_at_ms INTEGER NOT NULL,
     ended_at TEXT,
-    operation_ids TEXT NOT NULL DEFAULT '[]'
+    operation_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(operation_ids))
 );
 
 -- =============================================================================
@@ -508,7 +529,7 @@ CREATE TABLE approval_decisions (
     client_request_id TEXT NOT NULL,
     chosen_choice TEXT NOT NULL,
     chosen_option_id TEXT,
-    resolution_json TEXT,
+    resolution_json TEXT CHECK (resolution_json IS NULL OR json_valid(resolution_json)),
     decided_at TEXT NOT NULL,
     decided_at_ms INTEGER NOT NULL CHECK (decided_at_ms >= 0),
     resolution_digest TEXT,
@@ -541,7 +562,7 @@ CREATE TABLE agent_inbox (
     drop_reason TEXT,
     wait_reason TEXT NOT NULL DEFAULT 'debounce',
     next_start_ms INTEGER,
-    event_pending INTEGER NOT NULL DEFAULT 1,
+    event_pending INTEGER NOT NULL DEFAULT 1 CHECK (event_pending IN (0, 1)),
     steer_rejected INTEGER NOT NULL DEFAULT 0 CHECK (steer_rejected IN (0, 1)),
     UNIQUE (post_id, target_seat_id)
 );
@@ -644,7 +665,6 @@ CREATE TABLE whiteboard_artifacts (
     source_branch TEXT,
     source_commit_sha TEXT,
     source_rel_path TEXT NOT NULL,
-    blob_path TEXT NOT NULL,
     pinned_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
@@ -771,7 +791,6 @@ CREATE TABLE activity_log (
 -- =============================================================================
 
 CREATE INDEX activity_kind_history ON activity_log(kind);
-CREATE INDEX activity_project_history ON activity_log(project_id);
 CREATE INDEX activity_seat_history ON activity_log(seat_id);
 CREATE INDEX activity_turn_search_order ON activity_log(created_at_ms, id) WHERE kind = 'turn_completed';
 CREATE INDEX idx_activity_log_created_at ON activity_log(created_at_ms DESC, created_at DESC);
@@ -782,9 +801,12 @@ CREATE INDEX approvals_connection_turn ON approvals(connection_id, turn_id, chil
 CREATE INDEX approvals_history ON approvals(created_at_ms, approval_id);
 CREATE INDEX approvals_project_history ON approvals(project_id, created_at_ms, approval_id);
 CREATE INDEX approvals_seat_history ON approvals(seat_id, created_at_ms, approval_id);
+CREATE INDEX idx_approvals_pending ON approvals(decision_state, expires_at_ms) WHERE decision_state = 'pending';
 CREATE INDEX idx_approvals_pending_seat ON approvals(seat_id, decision_state, expires_at_ms);
 
 CREATE INDEX chat_operation_history ON chat_entries(operation_id, seq);
+CREATE INDEX idx_chat_entries_streaming ON chat_entries(daemon_epoch) WHERE status = 'streaming';
+CREATE INDEX idx_chat_entries_seat_seq ON chat_entries(seat_id, seq);
 CREATE INDEX idx_chat_seat ON chat_entries(seat_id, project_id);
 CREATE INDEX idx_chat_thread_seq ON chat_entries(thread_key, seq DESC);
 
@@ -792,9 +814,12 @@ CREATE INDEX harness_native_history ON harness_sessions(seat_id, harness_session
 
 CREATE INDEX idx_active_seats_by_project ON seat_instances(project_id)
     WHERE lifecycle_state = 'active';
+CREATE INDEX idx_seat_instances_desk ON seat_instances(seat_object_id) WHERE seat_object_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_unique_active_lead_per_family_project
     ON seat_instances(project_id, canonical_model_family)
     WHERE seat_role = 'lead' AND lifecycle_state = 'active';
+CREATE INDEX idx_town_objects_project ON town_objects(project_id) WHERE project_id IS NOT NULL;
+CREATE INDEX idx_worktree_bindings_path ON worktree_bindings(worktree_path);
 
 CREATE INDEX idx_causal_roots_origin ON causal_roots(origin_root_id, project_id) WHERE origin_root_id IS NOT NULL;
 CREATE INDEX idx_chain_activity ON causal_roots(activity_ms DESC, root_id DESC);
@@ -807,7 +832,13 @@ CREATE INDEX inbox_search_order ON agent_inbox(created_at_ms, id) WHERE kind <> 
 
 CREATE INDEX idx_managed_worktrees_project ON managed_worktrees(project_id, removed_at);
 
+CREATE INDEX idx_operations_queued_all ON operations(seat_id, queue_priority, created_at_ms)
+    WHERE state = 'queued';
 CREATE INDEX idx_operations_reconcile ON operations(daemon_epoch, state);
+CREATE INDEX idx_operations_root_causal ON operations(root_causal_id);
+CREATE INDEX idx_operations_seat_session_started ON operations(seat_id, harness_session_id, started_at_ms);
+CREATE INDEX idx_operations_steered_into ON operations(steered_into_operation_id)
+    WHERE steered_into_operation_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_unique_live_operation_per_seat_thread
     ON operations(seat_id, target_thread_key)
     WHERE state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate');
@@ -824,12 +855,18 @@ CREATE INDEX idx_project_action_runs_history ON project_action_runs(action_id, s
 CREATE UNIQUE INDEX idx_project_action_single_run ON project_action_runs(action_id) WHERE state = 'running';
 CREATE INDEX idx_project_actions_order ON project_actions(project_id, position, id);
 
+CREATE INDEX idx_messages_seat ON messages(seat_id);
 CREATE INDEX messages_search_order ON messages(created_at_ms, id) WHERE role IN ('user', 'assistant');
+CREATE INDEX idx_tool_calls_seat ON tool_calls(seat_id);
 
 CREATE INDEX prompt_attachment_digests ON prompt_attachments(sha256);
 CREATE INDEX prompt_attachment_refs ON operation_attachments(attachment_id);
 
+CREATE INDEX idx_whiteboard_tasks_project ON whiteboard_tasks(project_id, created_at_ms ASC);
 CREATE INDEX quests_search_order ON whiteboard_tasks(updated_at_ms, task_id);
+CREATE INDEX idx_whiteboard_artifacts_project ON whiteboard_artifacts(project_id, created_at_ms DESC);
+
+CREATE INDEX idx_reward_events_family_created ON reward_events(canonical_model_family, created_at_ms DESC, reward_id DESC);
 
 CREATE INDEX quota_history_retention ON quota_history(observed_at_ms, history_id);
 CREATE INDEX quota_window_history ON quota_history(provider, account_id, limit_bucket, observed_at_ms, history_id);
@@ -1091,7 +1128,8 @@ BEFORE UPDATE OF project_id ON town_objects
 WHEN EXISTS (
     SELECT 1 FROM seat_instances s
     WHERE s.seat_object_id = OLD.id
-      AND (NEW.project_id IS NULL OR NEW.project_id != s.project_id)
+      AND NEW.project_id IS NOT NULL
+      AND NEW.project_id != s.project_id
 )
 BEGIN
     SELECT RAISE(ABORT, 'cannot move a town_object referenced by seat_instances.seat_object_id to another project');
@@ -1133,7 +1171,6 @@ WHEN NOT (
     AND NEW.source_branch IS OLD.source_branch
     AND NEW.source_commit_sha IS OLD.source_commit_sha
     AND NEW.source_rel_path = OLD.source_rel_path
-    AND NEW.blob_path = OLD.blob_path
     AND NEW.created_at = OLD.created_at
     AND NEW.created_at_ms = OLD.created_at_ms
 )

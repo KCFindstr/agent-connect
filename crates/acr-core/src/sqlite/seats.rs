@@ -101,7 +101,7 @@ pub(crate) async fn list_seats_tx(
     conn: &mut sqlx::SqliteConnection,
 ) -> CoreResult<Vec<SeatInstance>> {
     let rows = sqlx::query(
-        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
+        "SELECT seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
          FROM seat_instances ORDER BY rowid",
     )
     .fetch_all(&mut *conn)
@@ -120,7 +120,7 @@ pub(super) async fn get_seat_tx(
     seat_id: &str,
 ) -> CoreResult<SeatInstance> {
     let r = sqlx::query(
-            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
+            "SELECT seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
              FROM seat_instances WHERE seat_id = ?",
         )
         .bind(seat_id)
@@ -147,6 +147,7 @@ fn row_to_seat(r: &sqlx::sqlite::SqliteRow) -> CoreResult<SeatInstance> {
         preset_id: r.get("preset_id"),
         display_name: r.get("display_name"),
         harness: parse_enum(&harness_raw)?,
+        driver_id: r.get("driver_id"),
         canonical_model_family: r.get("canonical_model_family"),
         model_slug: r.get("model_slug"),
         effort: r.get("effort"),
@@ -172,7 +173,7 @@ fn seat_storage_error(e: sqlx::Error) -> CoreError {
 pub(super) fn require_mode_trust(profile: TrustProfile, mode: ApprovalMode) -> CoreResult<()> {
     if profile == TrustProfile::Untrusted && mode != ApprovalMode::Manual {
         return Err(CoreError::rejected(
-            RejectionCode::WorkspaceUntrusted,
+            RejectionCode::UntrustedWorkspace,
             "untrusted workspace requires manual approval mode",
         ));
     }
@@ -375,14 +376,15 @@ pub(super) async fn insert_seat_tx(
         .await?;
     }
     sqlx::query(
-            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&seat.seat_id)
         .bind(&seat.project_id)
         .bind(&seat.preset_id)
         .bind(&seat.display_name)
         .bind(enum_str(&seat.harness)?)
+        .bind(&seat.driver_id)
         .bind(&seat.canonical_model_family)
         .bind(&seat.model_slug)
         .bind(&seat.effort)
@@ -624,7 +626,7 @@ impl SqliteStore {
         let mut seats = Vec::new();
         if let Some(mode) = mode {
             let rows = sqlx::query(
-                "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
+                "SELECT seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep, auto_wake_json
                  FROM seat_instances WHERE project_id = ? AND lifecycle_state = 'active' ORDER BY seat_id",
             )
             .bind(project_id)

@@ -124,6 +124,16 @@ export type ChatWireEntry = ChatWireEntryBase & (
   | { kind: "status"; text: string }
   /** System marker for an automated scheduled check-in turn. */
   | { kind: "scheduled_wake"; promptKey?: BuiltinWakePrompt | null }
+  /** Persisted inter-agent or Guild Master peer exchange card shown in both seat timelines. */
+  | {
+      kind: "agent_exchange";
+      direction: "to" | "from";
+      fromSeatId: SeatId;
+      toSeatId: SeatId;
+      peerLabel: string;
+      mode: "ask" | "handoff" | "answer" | "notify";
+      text: string;
+    }
 );
 
 /** Native turn phases: context compaction and API retries. */

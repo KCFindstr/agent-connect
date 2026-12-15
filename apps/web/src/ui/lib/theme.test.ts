@@ -218,14 +218,14 @@ export function runThemeTests(): { passed: number } {
 
   // 3. packIdForTheme and packBaseUrlForTheme mapping.
   assert(packIdForTheme("modern") === "pack-modern", "modern maps to pack-modern");
-  assert(packIdForTheme("fantasy") === "pack-default", "fantasy maps to pack-default");
+  assert(packIdForTheme("fantasy") === "pack-fantasy", "fantasy maps to pack-fantasy");
   assert(packIdForTheme("cyberpunk") === "pack-cyberpunk", "cyberpunk maps to pack-cyberpunk");
   assert(packBaseUrlForTheme("modern").endsWith("/assets/pack-modern"), "modern base URL ends with /assets/pack-modern");
   assert(packBaseUrlForTheme("fantasy") === PACK_BASE_URL, "fantasy base URL matches PACK_BASE_URL");
   assert(packBaseUrlForTheme("cyberpunk").endsWith("/assets/pack-cyberpunk"), "cyberpunk base URL ends with /assets/pack-cyberpunk");
   passed += 1;
 
-  // 4. packAssetUrl routes tiles/ and furniture/ per theme, and keeps characters/portraits/icons on pack-default.
+  // 4. packAssetUrl routes tiles/ and furniture/ per theme, and keeps characters/portraits/icons on pack-fantasy.
   const versioned = (url: string, path: string) =>
     url.startsWith(path) && /^\?v=[a-f0-9]{16}$/.test(url.slice(path.length));
   assert(
@@ -242,23 +242,23 @@ export function runThemeTests(): { passed: number } {
   );
   assert(
     versioned(packAssetUrl("furniture/desk_front.webp", "fantasy"), `${PACK_BASE_URL}/furniture/desk_front.webp`),
-    "furniture routes to pack-default for fantasy theme",
+    "furniture routes to pack-fantasy for fantasy theme",
   );
   assert(
     versioned(packAssetUrl("tiles/rug_pod.webp"), `${PACK_BASE_URL}/tiles/rug_pod.webp`),
-    "unthemed tiles default to pack-default",
+    "unthemed tiles default to pack-fantasy",
   );
   assert(
     versioned(packAssetUrl("characters/gemini/head.webp", "modern"), `${PACK_BASE_URL}/characters/gemini/head.webp`),
-    "characters always stay on pack-default even under modern theme",
+    "characters always stay on pack-fantasy even under modern theme",
   );
   assert(
     versioned(packAssetUrl("portraits/portrait_claude.webp", "cyberpunk"), `${PACK_BASE_URL}/portraits/portrait_claude.webp`),
-    "portraits always stay on pack-default even under cyberpunk theme",
+    "portraits always stay on pack-fantasy even under cyberpunk theme",
   );
   assert(
     versioned(packAssetUrl("icons/icon_coin.webp", "modern"), `${PACK_BASE_URL}/icons/icon_coin.webp`),
-    "icons always stay on pack-default even under modern theme",
+    "icons always stay on pack-fantasy even under modern theme",
   );
   passed += 1;
 

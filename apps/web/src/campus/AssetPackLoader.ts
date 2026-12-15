@@ -52,13 +52,13 @@ interface TextureRequest {
   file: string;
   width: number;
   height: number;
-  /** True for shared rig art, which always lives in `pack-default`. */
+  /** True for shared rig art, which always lives in `pack-fantasy`. */
   defaultPackOnly?: boolean;
   /** True for linear-premultiplied character rig/overlay WebPs rendered with `characterMaterials`. */
   characterArt?: boolean;
 }
 
-/** Resolve ordered fetch URLs for a pack asset (shared rigs route straight to `pack-default`). */
+/** Resolve ordered fetch URLs for a pack asset (shared rigs route straight to `pack-fantasy`). */
 export function resolveAssetCandidates(file: string, theme: GuildTheme, defaultPackOnly = false): string[] {
   const defaultUrl = packAssetUrl(file);
   if (defaultPackOnly) return [defaultUrl];

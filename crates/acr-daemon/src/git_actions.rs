@@ -128,6 +128,18 @@ async fn exec_git_bytes(
             &format!("core.hooksPath={DISABLED_HOOKS_PATH}"),
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
         ]);
     }
     command

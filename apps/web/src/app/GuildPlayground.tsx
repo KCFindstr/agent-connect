@@ -17,8 +17,9 @@ import { GuildWorkbench } from "../features/workbench/GuildWorkbench";
 import { isWorkbenchOccluding, isWorkbenchVisible, workbenchRightInsetPx } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchSeatId } from "../features/workbench/workbenchSelectors";
 import { getActiveFocusScope, isEditableElement, isImeComposing, useFocusScopeStore, useViewport } from "../hooks";
+import { translateCurrent } from "../i18n";
 import { useCanvasRightInset, useGuildStore, useUiStore } from "../stores";
-import { pushToast } from "../ui";
+import { PanelErrorBoundary, pushToast } from "../ui";
 import { useCampusCallbacks } from "./useCampusCallbacks";
 
 function isTypingTarget(element: Element | null): boolean {
@@ -117,8 +118,8 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       if (!liveSnapshot?.seats.some((seat) => seat.seatId === seatId)) {
         pushToast({
           tone: "warning",
-          title: "Guild Activity",
-          message: "That companion is no longer active.",
+          title: translateCurrent("activity.title"),
+          message: translateCurrent("activity.toast.seatInactive"),
         });
         return;
       }
@@ -134,8 +135,8 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       if (!liveSnapshot?.projects.some((pod) => pod.id === projectId)) {
         pushToast({
           tone: "warning",
-          title: "Guild Activity",
-          message: "That project pod is no longer active.",
+          title: translateCurrent("activity.title"),
+          message: translateCurrent("activity.toast.projectInactive"),
         });
         return;
       }
@@ -199,33 +200,37 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
     <main className="fixed inset-0 overflow-clip">
       {/* CampusCanvas owns `position: relative`; the wrapper supplies the full-bleed box. */}
       <div className="absolute inset-0">
-        <CampusCanvas
-          ref={canvasRef}
-          className="size-full"
-          sceneState={sceneState}
-          guildTheme={guildTheme}
-          lightingMood={lightingMood}
-          reduceMotion={reduceMotionOverride ?? undefined}
-          graphicsQuality={graphicsQuality}
-          buildMode={buildMode}
-          mentionTarget={mentionTarget}
-          rightInsetPx={rightInset}
-          occluded={workbenchOccludesCampus}
-          hoverTipDelayMs={hoverTipDelayMs}
-          walkOnDrop={import.meta.env.DEV && devWalkOnDrop}
-          callbacks={callbacks}
-        />
+        <PanelErrorBoundary name="campus_canvas">
+          <CampusCanvas
+            ref={canvasRef}
+            className="size-full"
+            sceneState={sceneState}
+            guildTheme={guildTheme}
+            lightingMood={lightingMood}
+            reduceMotion={reduceMotionOverride ?? undefined}
+            graphicsQuality={graphicsQuality}
+            buildMode={buildMode}
+            mentionTarget={mentionTarget}
+            rightInsetPx={rightInset}
+            occluded={workbenchOccludesCampus}
+            hoverTipDelayMs={hoverTipDelayMs}
+            walkOnDrop={import.meta.env.DEV && devWalkOnDrop}
+            callbacks={callbacks}
+          />
+        </PanelErrorBoundary>
       </div>
       <GuildHudOverlay
         canvasRef={canvasRef}
         campusReady={campusReady}
       />
       {zenMode ? null : (
-        <GuildWorkbench
-          onFocusSeat={handleFocusActivitySeat}
-          onFocusCampusSeat={handleFocusCampusSeat}
-          onFocusProject={handleFocusActivityProject}
-        />
+        <PanelErrorBoundary name="workbench">
+          <GuildWorkbench
+            onFocusSeat={handleFocusActivitySeat}
+            onFocusCampusSeat={handleFocusCampusSeat}
+            onFocusProject={handleFocusActivityProject}
+          />
+        </PanelErrorBoundary>
       )}
       <SeatContextMenu />
       <ProjectContextMenu />

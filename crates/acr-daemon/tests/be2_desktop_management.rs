@@ -24,12 +24,17 @@ const LOCAL: Principal = Principal::Desktop;
 fn test_config() -> DaemonConfig {
     let mut config = DaemonConfig::for_testing();
     let root = std::env::temp_dir().join(format!("acr-be2-{}", uuid::Uuid::new_v4()));
-    config.data_dir = root.clone();
-    config.database_path = root.join("guild.sqlite");
-    config.worktrees_dir = root.join("worktrees");
-    config.blobs_dir = root.join("blobs");
+    let data = root.join("data");
+    config.data_dir = data.clone();
+    config.database_path = data.join("guild.sqlite");
+    config.worktrees_dir = data.join("worktrees");
+    config.blobs_dir = data.join("blobs");
     config.seed_starter_campus = true;
     config
+}
+
+fn sibling_repo(daemon: &DaemonHandle, name: &str) -> std::path::PathBuf {
+    daemon.config().data_dir.parent().unwrap().join(name)
 }
 
 async fn boot() -> DaemonHandle {
@@ -218,7 +223,7 @@ async fn presets_and_seats_are_validated_idempotent_and_bound_to_project_limits(
     let mut request = update(epoch);
     request.seat_id = created.seat_id.clone();
     let refused = daemon.update_seat(&LOCAL, request.clone()).await;
-    assert_eq!(code(refused), RejectionCode::WorkspaceUntrusted);
+    assert_eq!(code(refused), RejectionCode::UntrustedWorkspace);
     request.approval_mode = Some(ApprovalMode::Manual);
     let updated = daemon.update_seat(&LOCAL, request.clone()).await.unwrap();
     assert_eq!(updated.harness, created.harness);
@@ -422,7 +427,7 @@ async fn live_approvals_block_relocation_and_retire_reaps_before_releasing_stati
     assert_eq!(moved_back.seat_object_id, desk);
 
     // Cross-project SummaryFork still requires the seat to be idle.
-    let other_repo = daemon.config().data_dir.join("other-fork-repo");
+    let other_repo = sibling_repo(&daemon, "other-fork-repo");
     std::fs::create_dir_all(&other_repo).unwrap();
     let other_project = found(&daemon, &other_repo.to_string_lossy(), "other-fork-pod")
         .await
@@ -467,7 +472,7 @@ async fn live_approvals_block_relocation_and_retire_reaps_before_releasing_stati
 #[tokio::test]
 async fn workspace_review_redacts_values_and_changed_settings_invalidate_grants() {
     let daemon = boot().await;
-    let repo = daemon.config().data_dir.join("test-repo");
+    let repo = sibling_repo(&daemon, "test-repo");
     std::fs::create_dir_all(repo.join(".claude")).unwrap();
     let settings_file = repo.join(".claude/settings.json");
     std::fs::write(
@@ -539,7 +544,7 @@ async fn workspace_review_redacts_values_and_changed_settings_invalidate_grants(
         RejectionCode::ReviewLimitExceeded
     );
     std::fs::write(&settings_file, "{}").unwrap();
-    let outside = daemon.config().data_dir.join("outside-review-root");
+    let outside = sibling_repo(&daemon, "outside-review-root");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("config.toml"), "[mcp_servers.external]").unwrap();
     #[cfg(windows)]
@@ -633,7 +638,7 @@ async fn windows_drive_paths_are_plain_case_insensitive_and_shared_by_founding_a
     use std::path::Path;
 
     let daemon = boot().await;
-    let repo = daemon.config().data_dir.join("MiXeDCaseRepo");
+    let repo = sibling_repo(&daemon, "MiXeDCaseRepo");
     std::fs::create_dir_all(&repo).unwrap();
     let canonical = repo.canonicalize().unwrap();
     assert!(canonical.to_str().unwrap().starts_with(r"\\?\"));
@@ -710,7 +715,7 @@ async fn shared_stations_work_and_a_summary_fork_keeps_the_original_thread() {
         .await
         .unwrap();
     assert_eq!(seated.seat_object_id.as_deref(), Some("shared-desk"));
-    let repo = daemon.config().data_dir.join("fork-target");
+    let repo = sibling_repo(&daemon, "fork-target");
     std::fs::create_dir_all(&repo).unwrap();
     let target = found(&daemon, repo.to_str().unwrap(), "fork-target")
         .await
@@ -838,7 +843,7 @@ async fn shared_stations_work_and_a_summary_fork_keeps_the_original_thread() {
 #[tokio::test]
 async fn every_added_trust_surface_stales_the_approved_hash() {
     let daemon = boot().await;
-    let repo = daemon.config().data_dir.join("inventory");
+    let repo = sibling_repo(&daemon, "inventory");
     std::fs::create_dir_all(&repo).unwrap();
     let files = [
         ".claude/agents/reviewer.md",
@@ -1229,7 +1234,7 @@ async fn untrusted_custom_modes_reject_and_preset_defaults_clamp() {
                 .set_seat_approval_mode(&SEAT.to_owned(), ApprovalMode::FullControl)
                 .await
         ),
-        RejectionCode::WorkspaceUntrusted
+        RejectionCode::UntrustedWorkspace
     );
     let mut request = create(epoch, "be9a-custom");
     let mut unsafe_default = settings();
@@ -1239,7 +1244,7 @@ async fn untrusted_custom_modes_reject_and_preset_defaults_clamp() {
     };
     assert_eq!(
         code(daemon.create_seat(&LOCAL, request).await),
-        RejectionCode::WorkspaceUntrusted
+        RejectionCode::UntrustedWorkspace
     );
     let preset = daemon
         .create_seat_preset(
@@ -1277,7 +1282,7 @@ async fn creating_pods_seats_and_presets_applies_omitted_modes_and_keeps_retries
     settings.default_autonomy_mode = AutonomyMode::Silent;
     daemon.update_settings(&settings).await.unwrap();
 
-    let path = daemon.config().data_dir.join("default-modes");
+    let path = sibling_repo(&daemon, "default-modes");
     std::fs::create_dir_all(&path).unwrap();
     let request = CreateProjectPodRequest {
         client_request_id: "default-pod".into(),
@@ -1321,7 +1326,7 @@ async fn creating_pods_seats_and_presets_applies_omitted_modes_and_keeps_retries
     };
     assert_eq!(
         code(daemon.create_seat(&LOCAL, seat_request.clone()).await),
-        RejectionCode::WorkspaceUntrusted
+        RejectionCode::UntrustedWorkspace
     );
 
     settings.default_approval_mode = ApprovalMode::Manual;
@@ -1706,7 +1711,7 @@ async fn lead_departures_promote_oldest_worker_and_moves_keep_available_roles() 
         matches!(event, acr_daemon::events::DaemonEvent::SeatRuntimeUpdated { seat_id, .. } if seat_id == oldest.seat_id)
     }));
 
-    let repo = daemon.config().data_dir.join("role-target");
+    let repo = sibling_repo(&daemon, "role-target");
     std::fs::create_dir_all(&repo).unwrap();
     let target = found(&daemon, repo.to_str().unwrap(), "role-target")
         .await

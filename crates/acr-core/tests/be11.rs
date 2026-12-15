@@ -298,7 +298,7 @@ async fn carpet_rotation_extent_overlap_and_sizes_are_checked() {
     let store = seeded().await;
     let size = json!({"w":32,"h":1});
     store
-        .apply_build_edit(move_edit(RUG, 64, 33, 1, size.clone()))
+        .apply_build_edit(move_edit(RUG, 512, 481, 1, size.clone()))
         .await
         .unwrap();
     assert_eq!(metadata(&store, RUG).await["w"], 32);
@@ -306,7 +306,7 @@ async fn carpet_rotation_extent_overlap_and_sizes_are_checked() {
     assert_eq!(
         reject(
             store
-                .apply_build_edit(move_edit(RUG, 64, 34, 1, size.clone()))
+                .apply_build_edit(move_edit(RUG, 512, 482, 1, size.clone()))
                 .await
         ),
         RejectionCode::InvalidInput
@@ -342,7 +342,7 @@ async fn carpet_rotation_extent_overlap_and_sizes_are_checked() {
     assert_eq!(
         reject(
             store
-                .apply_build_edit(carpet("overlap", 63, 62, json!({})))
+                .apply_build_edit(carpet("overlap", 511, 510, json!({})))
                 .await
         ),
         RejectionCode::InvalidInput
@@ -423,7 +423,7 @@ fn starter_bell_is_on_the_carpet_and_has_a_free_footprint() {
         rug.metadata["h"].as_i64().unwrap() as i32
     ));
     let furniture: Value =
-        serde_json::from_str(include_str!("../../../assets/pack-default/furniture.json")).unwrap();
+        serde_json::from_str(include_str!("../../../assets/pack-fantasy/furniture.json")).unwrap();
     for object in seed
         .objects
         .iter()

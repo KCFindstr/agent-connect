@@ -71,7 +71,7 @@ pub const OPENCODE_ACP_SCHEMA_HASH: &str = "acp-v1-opencode-0.1";
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle timeout for an in-flight ACP `session/prompt` turn: resets on every inbound JSON-RPC 2.0
 /// frame and human approval resolution, and stays alive while a human approval is pending.
-const ACP_LEAD_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const ACP_LEAD_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const ACP_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACP_LOAD_REPLAY_SETTLE: Duration = Duration::from_millis(120);
 
@@ -593,11 +593,17 @@ impl GenericAcpDriver {
                     }
                     EventPublisherMsg::OrderedEvents { events, done } => {
                         for (is_ctrl, ev) in events {
+                            let is_turn_terminal =
+                                matches!(ev.event, DriverEvent::TurnTerminal { .. });
                             if let Err(err) =
                                 emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
                             {
                                 let _ = done.send(false);
-                                let reason = format!("ACP control publisher faulted: {err}");
+                                let reason = if is_turn_terminal {
+                                    format!("ACP TurnTerminal control publisher faulted: {err}")
+                                } else {
+                                    format!("ACP control publisher faulted: {err}")
+                                };
                                 pub_queue_task.mark_faulted();
                                 let _ = pub_startup_done.send(true);
                                 let _ = pub_reader_cancel.send(true);
@@ -3498,9 +3504,19 @@ pub fn load_mcp_servers_for_acp(mcp_config_path: Option<&str>) -> DriverResult<V
 }
 
 fn is_agy_initialize(init: &AcpInitializeResult) -> bool {
-    init.agent_info
-        .as_ref()
-        .is_some_and(|info| matches!(info.name.trim(), "Antigravity ACP Server" | "Antigravity"))
+    init.supports_agy_system_prompt_append()
+        || init.agent_info.as_ref().is_some_and(|info| {
+            matches!(
+                info.name.trim().to_ascii_lowercase().as_str(),
+                "antigravity"
+                    | "antigravity acp server"
+                    | "antigravity cli"
+                    | "antigravity-cli"
+                    | "antigravity-acp"
+                    | "agy"
+                    | "agy-acp"
+            )
+        })
 }
 
 /// A session that opens does not prove an account: the agent may open one before sign-in. Only a

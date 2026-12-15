@@ -95,6 +95,52 @@ export interface AttachmentOptions {
   onMentions: (paths: readonly string[]) => void;
 }
 
+/**
+ * Active DOM-mounted browser file picker kept alive with a strong reference until the user
+ * picks files or cancels. iPadOS / iOS WebKit frequently drops `change` events or refuses to open
+ * the picker for detached `document.createElement("input")` nodes or `display: none` inputs.
+ */
+let activeBrowserFilePicker: { input: HTMLInputElement; cleanup: () => void } | null = null;
+
+function openBrowserFilePicker(onPicked: (files: File[]) => void): void {
+  activeBrowserFilePicker?.cleanup();
+  const input = document.createElement("input");
+  input.type = "file";
+  input.multiple = true;
+  input.tabIndex = -1;
+  input.setAttribute("aria-hidden", "true");
+  Object.assign(input.style, {
+    position: "fixed",
+    left: "-9999px",
+    top: "0",
+    width: "1px",
+    height: "1px",
+    opacity: "0",
+    pointerEvents: "none",
+  });
+
+  let cleaned = false;
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    input.removeEventListener("change", handleChange);
+    input.removeEventListener("cancel", cleanup);
+    if (activeBrowserFilePicker?.input === input) activeBrowserFilePicker = null;
+    input.remove();
+  };
+  const handleChange = (): void => {
+    const picked = [...(input.files ?? [])];
+    cleanup();
+    if (picked.length > 0) onPicked(picked);
+  };
+
+  input.addEventListener("change", handleChange, { once: true });
+  input.addEventListener("cancel", cleanup, { once: true });
+  document.body.appendChild(input);
+  activeBrowserFilePicker = { input, cleanup };
+  input.click();
+}
+
 export function useAttachments(enabled: boolean, draft: string, { target, onMentions }: AttachmentOptions): Attachments {
   const supported = useGuildStore((state) => state.capabilities.promptAttachments) && enabled;
   const nativeDrops = useGuildStore((state) => state.capabilities.promptDropPaths);
@@ -126,7 +172,11 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
           .then((buffer) => getClient().addPromptAttachment({ name: file.name, bytes: new Uint8Array(buffer) }))
           .then(
             (attachment) => settleDraftFileUpload(draft, key, { ok: true, attachment }, discard),
-            (error: unknown) => settleDraftFileUpload(draft, key, { ok: false, errorMessage: toDaemonClientError(error).message }, discard),
+            (error: unknown) => {
+              const message = toDaemonClientError(error).message;
+              settleDraftFileUpload(draft, key, { ok: false, errorMessage: message }, discard);
+              pushToast({ tone: "danger", title: translateCurrent("composer.files.addFailed"), message: `${file.name}: ${message}` });
+            },
           );
       }
     },
@@ -178,11 +228,7 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
   const pick = useCallback((): void => {
     if (!supported) return;
     if (mode === "companion") {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.multiple = true;
-      input.addEventListener("change", () => add([...(input.files ?? [])]), { once: true });
-      input.click();
+      openBrowserFilePicker(add);
       return;
     }
     void getClient()

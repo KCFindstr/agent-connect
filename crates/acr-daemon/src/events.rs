@@ -176,6 +176,9 @@ pub enum DaemonEvent {
     DevicesUpdated {
         daemon_epoch: DaemonEpoch,
     },
+    CustomPersonasUpdated {
+        daemon_epoch: DaemonEpoch,
+    },
     DaemonDraining,
 }
 

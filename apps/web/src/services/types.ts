@@ -18,6 +18,7 @@ export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-
 import type {
   ActivityWireEntry,
   CoreRejection,
+  CustomPersona,
   HarnessKind,
   HarnessHealth,
   HarnessSignInCommand,
@@ -510,6 +511,9 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   removeWorktree(request: Omit<RemoveWorktreeRequest, "expectedDaemonEpoch">): Promise<RemoveWorktreeOutcome>;
   /** `expectedRevision` is 0 before the first one; `null` takes the persona off. */
   setSeatPersona(seatId: SeatId, expectedRevision: number, persona: SeatPersona | null): Promise<SeatPersonaRecord>;
+  listCustomPersonas?(): Promise<CustomPersona[]>;
+  saveCustomPersona?(persona: CustomPersona, expectedRevision?: number): Promise<CustomPersona>;
+  deleteCustomPersona?(personaId: string, expectedRevision?: number): Promise<boolean>;
   /** `null` when the user closes the dialog. */
   pickDirectory(): Promise<string | null>;
   listSeatPresets(): Promise<SeatPreset[]>;

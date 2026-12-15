@@ -715,7 +715,7 @@ async fn read_bounded_ipc_line<R: AsyncBufReadExt + Unpin>(
 }
 
 #[cfg(windows)]
-mod windows_pipe {
+pub(crate) mod windows_pipe {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -936,7 +936,7 @@ mod windows_pipe {
         }
     }
 
-    fn build_current_user_only_sddl() -> CoreResult<String> {
+    pub(crate) fn current_user_sid_string() -> CoreResult<String> {
         let mut token: HANDLE = ptr::null_mut();
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
         if ok == 0 || token.is_null() {
@@ -995,6 +995,11 @@ mod windows_pipe {
         unsafe {
             LocalFree(sid_wstr as *mut core::ffi::c_void);
         }
+        Ok(sid_string)
+    }
+
+    fn build_current_user_only_sddl() -> CoreResult<String> {
+        let sid_string = current_user_sid_string()?;
 
         // Protected DACL granting Generic Read + Write (`0x0012019F` = GRGW, required for Windows
         // multi-instance CreateNamedPipeW by the daemon while stripping WRITE_DAC / WRITE_OWNER / DELETE;

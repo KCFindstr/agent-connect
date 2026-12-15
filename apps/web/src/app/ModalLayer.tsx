@@ -7,7 +7,8 @@ import type { ReactElement } from "react";
 import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 
 import { loadProjectActionsModal } from "../features/actions";
-import { ProjectSetupModal, ProjectStorageDrawer } from "../features/build-mode";
+import { ProjectSetupModal } from "../features/build-mode/ProjectSetupModal";
+import { ProjectStorageDrawer } from "../features/build-mode/ProjectStorageDrawer";
 import { goToPocketTab } from "../features/companion";
 import { SeatMoveConfirmModal } from "../features/drag-guard";
 import type { CanvasActions } from "../features/palette";

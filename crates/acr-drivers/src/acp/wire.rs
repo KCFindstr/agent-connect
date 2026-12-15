@@ -1007,68 +1007,7 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
     if !acr_core::ids::is_preapproved_world_tool(tool) {
         return None;
     }
-    let known: &[&str] = match tool {
-        "world_speak" => &["text", "emotion"],
-        "world_emote" => &["emote"],
-        "world_move_to" => &["target"],
-        "world_look" => &["include_screenshot", "scope", "radius"],
-        "world_list_agents" => &["scope"],
-        "world_recent_events" => &["scope", "after_seq", "limit"],
-        "world_get_my_stats" | "world_get_leaderboard" | "world_get_self" => &[],
-        "board_read" => &["cursor", "limit"],
-        "board_list_tasks" => &["status", "include_archived"],
-        "board_post" => &["message", "mention_seat_ids", "root_id"],
-        "board_create_task" => &["title", "description_md", "assigned_seat_id"],
-        "board_claim_task" => &["task_id", "expected_version"],
-        "board_update_task" => &[
-            "task_id",
-            "status",
-            "title",
-            "description_md",
-            "assigned_seat_id",
-            "expected_version",
-        ],
-        "board_pin_artifact" => &[
-            "title",
-            "rel_path",
-            "content",
-            "content_base64",
-            "filename",
-            "mime_type",
-        ],
-        "board_list_artifacts" => &["limit"],
-        "board_read_artifact" => &["artifact_id", "start_line", "end_line", "max_bytes"],
-        "world_message_agent" => &["to_seat_id", "message", "mode", "root_id"],
-        "world_ask_user" => &["question", "options", "multiSelect", "allowFreeform"],
-        _ => &[],
-    };
-    let is_json_int = |v: &Value| {
-        v.as_i64().is_some()
-            || v.as_f64()
-                .is_some_and(|f| f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
-    };
-    let fits = match arguments {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(arguments)) => arguments.iter().all(|(key, value)| {
-            let key = key.as_str();
-            match key {
-                "toolAction" | "toolSummary" => value.is_null() || value.is_string(),
-                _ if !known.contains(&key) => false,
-                _ if value.is_null() => true,
-                "include_screenshot" | "include_archived" | "multiSelect" | "allowFreeform" => {
-                    value.is_boolean()
-                }
-                "cursor" | "expected_version" | "after_seq" | "limit" | "radius" | "start_line"
-                | "end_line" | "max_bytes" => is_json_int(value),
-                "mention_seat_ids" | "options" => value
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(Value::is_string)),
-                _ => value.is_string(),
-            }
-        }),
-        Some(_) => false,
-    };
-    if !fits {
+    if !acr_core::ids::validate_world_tool_arguments(tool, arguments) {
         return None;
     }
     let mut once = params

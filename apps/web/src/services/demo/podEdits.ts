@@ -278,7 +278,7 @@ export function acceptDemoProjectSettingsChange(world: DemoWorld, projectId: str
   const project = world.snapshot.projects.find((entry) => entry.id === projectId);
   if (!project) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
   if (reviewedDemoTrust(project) !== "user_trusted") {
-    throw new DaemonClientError("workspace_untrusted", "A trusted project folder is required");
+    throw new DaemonClientError("UNTRUSTED_WORKSPACE", "A trusted project folder is required");
   }
   if (project.projectSettings?.state !== "changed" || project.projectSettings.currentHash !== expectedHash) {
     throw new DaemonClientError("STALE_TRUST_HASH", "Project settings changed during review");

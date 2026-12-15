@@ -198,6 +198,7 @@ export const enSettings = {
   "settings.companion.pairing.tier.pocket": "Pocket Companion",
   "settings.companion.pairing.tier.desktop": "Remote PC (Full Dev)",
   "settings.companion.pairing.tier.pocketHint": "Lightweight view for phones and tablets: redacted tool output, subject to the remote approval policy below.",
+  "settings.companion.pairing.pocketOneTimeHint": "Generate a single-use QR code or link for phones and tablets. No host passphrase required; the paired device stays signed in across refreshes and respects the remote approval policy below.",
   "settings.companion.pairing.tier.desktopHint": "Full desktop app parity in a remote browser (projects, files, diffs, Git, CLI setup, and approvals). Only Companion device and passphrase administration stays local-only.",
   "settings.companion.pairing.desktopWarning": "Remote PC grants host-level control: a paired browser can run host programs via CLI paths or project actions, auto-approve agents, and read any folder by creating a project there. Only pair computers you fully trust.",
   "settings.companion.pairing.desktopHttpWarning": "This listener uses plain HTTP (unencrypted). Only pair Remote PC on a trusted private network, or place it behind an HTTPS proxy/VPN.",

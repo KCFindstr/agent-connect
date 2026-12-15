@@ -102,21 +102,46 @@ pub fn verify_vendor_artifact_identity(
     acp_vendor_hint: Option<&str>,
     resolved: &ResolvedBinary,
 ) -> DriverResult<()> {
-    let expected_stem = match harness {
-        HarnessKind::Codex => "codex",
-        HarnessKind::ClaudeCode => "claude",
-        HarnessKind::Acp => acp_vendor_hint.unwrap_or("agy"),
-        HarnessKind::Byok => return Ok(()),
-    };
     let stem = resolved
         .canonical_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if !stem.eq_ignore_ascii_case(expected_stem) {
-        return Err(DriverError::VerificationFailed(format!(
-            "resolved executable stem `{stem}` does not match expected vendor binary `{expected_stem}`"
-        )));
+    match harness {
+        HarnessKind::Codex => {
+            if !stem.eq_ignore_ascii_case("codex") {
+                return Err(DriverError::VerificationFailed(format!(
+                    "resolved executable stem `{stem}` does not match expected vendor binary `codex`"
+                )));
+            }
+        }
+        HarnessKind::ClaudeCode => {
+            if !stem.eq_ignore_ascii_case("claude") {
+                return Err(DriverError::VerificationFailed(format!(
+                    "resolved executable stem `{stem}` does not match expected vendor binary `claude`"
+                )));
+            }
+        }
+        HarnessKind::Acp => {
+            let allowed: &[&str] = match acp_vendor_hint.filter(|h| !h.trim().is_empty()) {
+                Some(hint) => {
+                    if !stem.eq_ignore_ascii_case(hint) {
+                        return Err(DriverError::VerificationFailed(format!(
+                            "resolved executable stem `{stem}` does not match expected vendor binary `{hint}`"
+                        )));
+                    }
+                    return Ok(());
+                }
+                None => &["agy", "gemini", "opencode"],
+            };
+            if !allowed.iter().any(|bin| stem.eq_ignore_ascii_case(bin)) {
+                return Err(DriverError::VerificationFailed(format!(
+                    "resolved executable stem `{stem}` does not match any supported ACP vendor binary ({})",
+                    allowed.join(", ")
+                )));
+            }
+        }
+        HarnessKind::Byok => return Ok(()),
     }
     Ok(())
 }
@@ -180,6 +205,25 @@ pub fn validate_executable(path: &Path) -> DriverResult<ResolvedBinary> {
             "canonical executable `{}` is not a regular file",
             canonical_path.display()
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&canonical_path)
+            .map_err(|err| {
+                DriverError::BinaryUnavailable(format!(
+                    "failed inspecting permissions for `{}`: {err}",
+                    canonical_path.display()
+                ))
+            })?
+            .permissions()
+            .mode();
+        if mode & 0o111 == 0 {
+            return Err(DriverError::BinaryUnavailable(format!(
+                "executable `{}` does not have execute permission bits set",
+                canonical_path.display()
+            )));
+        }
     }
     Ok(ResolvedBinary {
         path: canonical_path.clone(),
@@ -344,9 +388,27 @@ pub fn search_path(name: &str) -> Option<PathBuf> {
         .unwrap_or_default();
 
     if let Ok(profile) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let local_bin = PathBuf::from(profile).join(".local").join("bin");
-        if local_bin.is_absolute() && !dirs.iter().any(|d| d == &local_bin) {
-            dirs.push(local_bin);
+        let home_path = PathBuf::from(profile);
+        for extra in [
+            home_path.join(".local").join("bin"),
+            home_path.join(".cargo").join("bin"),
+            home_path.join(".bun").join("bin"),
+            home_path.join(".volta").join("bin"),
+            home_path.join(".npm-global").join("bin"),
+        ] {
+            if extra.is_absolute() && !dirs.iter().any(|d| d == &extra) {
+                dirs.push(extra);
+            }
+        }
+    }
+    // macOS GUI apps launched from Finder/Dock inherit a minimal PATH (`/usr/bin:/bin:...`)
+    // that omits Homebrew and common user-installed CLI prefixes.
+    #[cfg(target_os = "macos")]
+    {
+        for sys_dir in [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")] {
+            if !dirs.iter().any(|d| d == &sys_dir) {
+                dirs.push(sys_dir);
+            }
         }
     }
 
@@ -368,7 +430,20 @@ pub fn search_path(name: &str) -> Option<PathBuf> {
         {
             let candidate = dir.join(name);
             if candidate.is_file() {
-                return Some(candidate);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if std::fs::metadata(&candidate)
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                    {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(candidate);
+                }
             }
         }
     }

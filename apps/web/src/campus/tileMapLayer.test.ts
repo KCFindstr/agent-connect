@@ -34,7 +34,7 @@ const RAISE_DEG_BOUNDS: Readonly<Partial<Record<RigArmVariantKey, readonly [numb
 
 function validateStaticAssetPacks(): void {
   // Validate bundled rigs.json: all 3 characters, finite dims/scales, acyclic sockets, unit deform axes, and cup/arm variants.
-  assert(BUNDLED_RIGS.packId === "pack-default", "rigs.json packId is pack-default");
+  assert(BUNDLED_RIGS.packId === "pack-fantasy", "rigs.json packId is pack-fantasy");
   assert(BUNDLED_RIGS.kinematics.walkCurves.pyCurve.length >= 2, "pyCurve has >= 2 keyframes");
   assert(BUNDLED_RIGS.kinematics.walkCurves.squashCurve.length >= 2, "squashCurve has >= 2 keyframes");
   assert(BUNDLED_RIGS.kinematics.walkCurves.legCurveDeg.length >= 2, "legCurveDeg has >= 2 keyframes");

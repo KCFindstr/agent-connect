@@ -8,10 +8,10 @@
 
 > *"Welcome back, Guild Master! Fresh quests are pinned to the board, tea is brewing, and the whole party is already at their desks!"*
 
-No need to wander across a dozen lonely black terminal tabs anymore! Push open the oak doors and welcome your local **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** companions under one cozy 3D **Guildhouse** roof. Inside, your party works side by side at neighboring desks, claims quests from the Guild Whiteboard, trades cross-desk code reviews, and summons miniature chibi helpers to scout files and run test suites—while a local Rust heart quietly tends the hearth and wards underneath.
+No need to wander across a dozen lonely black terminal tabs anymore! Push open the oak doors and welcome your local **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** companions under one cozy 3D **Guildhouse** roof. Inside, your party works side by side at neighboring desks, claims quests from the Guild Whiteboard, trades cross-desk code reviews, and summons miniature chibi helpers to scout files and run test suites, while a local Rust heart quietly tends the hearth and wards underneath.
 
 > [!WARNING]
-> **Guild Renovation Notice (Unstable Alpha):** This Guildhouse is still in early alpha construction—furnishings, mechanisms, and pact protocols are evolving rapidly. Guild Masters are warmly invited to move in, explore, and drop feedback into the suggestion box (Issues), though life-or-death production quests are best kept elsewhere for now.
+> **Guild Renovation Notice (Unstable Alpha):** This Guildhouse is still in early alpha construction: furnishings, mechanisms, and pact protocols are evolving rapidly. Guild Masters are warmly invited to move in, explore, and drop feedback into the suggestion box (Issues), though life-or-death production quests are best kept elsewhere for now.
 
 ![Sunlit Fantasy Guildhouse: Afternoon sunlight streaming across oak desks while the AI party codes together](./docs/images/en-theme-fantasy.png)
 
@@ -25,12 +25,12 @@ Inside the Guildhouse, every Git repository or local folder unfurls its own **Pr
 
 - **Claude-chan (Tome-Carrying Amber Saintess)**
   > *"By the rules, a proper greeting first, Guild Master… Tea is warm. Let me read through the architecture carefully and handle every step in good order."*
-  A gentle, rule-bound mainstay you can always count on—excelling at deep architectural review, careful reasoning, and edge-case protection, complete with native file checkpoints and conversation rewind.
+  A gentle, rule-bound mainstay you can always count on, excelling at deep architectural review, careful reasoning, and edge-case protection, complete with native file checkpoints and conversation rewind.
 - **White Dragon · GPT / Codex (Cool Silver-White Dragon Senior)**
-  > *"…You're here. Iced coffee is ready. Leave the builds and test suites to me—I'll call you when it's clean. …Eyes on the diff, hands off the horns."*
+  > *"…You're here. Iced coffee is ready. Leave the builds and test suites to me; I'll call you when it's clean. …Eyes on the diff, hands off the horns."*
   The composed veteran big sister of the hall, armed with granular sandbox approvals and directly steerable collab subagent threads for tough builds and gnarly bugs.
 - **Hagemi · Gemini / Antigravity (`agy`, Zero-Gravity Heterochromia Catgirl)**
-  > *"Morning! Hovering at full energy and extremely ready—giant logs or UI screenshots, toss them here, nya!"*
+  > *"Morning! Hovering at full energy and extremely ready: giant logs or UI screenshots, toss them here, nya!"*
   A lively zero-gravity multimodal catgirl who shines at visual debugging, brisk UI polish, creative brushwork, and reusable clone subagents.
 - **Miniature Helpers on Duty!**
   Whenever a desk lead dispatches a side quest to scout files or verify tests, miniature chibi helpers pop into the hall with a soft entrance shimmer. Click any helper to watch her errand, live musings, and actions unfold; once finished, she curls up for a quiet nap (`Zzz`) ready to be roused by your next whisper until formally dismissed.
@@ -77,7 +77,7 @@ Warm tea and lively chatter aside, the Guildhouse runs on strict pacts and prote
 - **Warded New Grounds (Untrusted by Default):** Every newly laid project carpet starts under an **Untrusted · Manual** ward that seals off repository hooks, MCP configs, and custom permission files (leaving the Guild Master's own global user configs untouched). Once you inspect and grant your seal of trust, unlock `Auto Workspace`, `Smart`, or single-desk `Full Control` in the 6-tab **Project Showcase**, and spin up isolated **Git Worktree** stations whenever companions work in parallel.
 - **Party Strip 5h / 7d Stamina Rings:** Every active companion's portrait on the bottom party bar wears a glowing outer ring showing the tighter remaining share across her 5-hour and 7-day quota windows; hover to unfurl her themed namecard with model, live status, and remaining quota down to 2 decimals.
 - **Watch Bells & Distinct Personalities (Auto-Wake & Personas):** Set watch bells for companions to wake on schedule and patrol a project, or visit the Persona Studio to pick and tailor each companion's self-title, form of address, and speaking manner; no matter how playfully or sharp-tongued a companion talks, the Guild's permission wards and approval gates never budge an inch.
-- **Wayfarer's Scrying Crystal (Optional Pocket Companion & Remote PC):** Sealed off by default. When opened for journeys away from your desk, connect over trusted LAN HTTP or your own HTTPS reverse proxy using an Argon2id-sealed passphrase (8+ letters and numbers), complete with **Keep me signed in** and permanent high-contrast pass QR codes (`Pocket Companion` for mobile check-ins vs full `Remote PC`). Out-of-workspace host reads on Remote PC are guarded by a strict canonical forbidden-path roster, and headless garrison mode (`acr-daemon` + `acr companion`) is ready out of the box.
+- **Wayfarer's Scrying Crystal (Optional Pocket Companion & Remote PC):** Sealed off by default. When opened for journeys away from your desk, connect over trusted LAN HTTP or your own HTTPS reverse proxy: **Pocket Companion** pairs restricted mobile devices via single-use QR/link codes issued on the desktop (no global passphrase needed, stays signed in across reloads), while full **Remote PC** signs in with an Argon2id-sealed strong passphrase (8+ mixed letters and numbers) and optional **Keep me signed in**. Out-of-workspace host reads on Remote PC are guarded by a strict canonical forbidden-path roster, and headless garrison mode (`acr-daemon` + `acr companion`) is ready out of the box.
 - **Guild Courier Auto-Renovations (Signed Native Updates):** The courier verifies `latest.json` scrolls on GitHub Releases with Tauri's `minisign` seal, prepares renovation bundles quietly in the background, and tucks away the SQLite WAL ledger and daemon state safely before reopening the doors.
 
 Ready to explore every mechanism and secret passage? Open the full **[Guild Master's Handbook (User Guide)](./docs/user-guide.md)**!
@@ -90,6 +90,9 @@ Ready to explore every mechanism and secret passage? Open the full **[Guild Mast
 
 1. Claim the latest installer for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** (sealed checksums in `SHA256SUMS.txt`).
 2. Step inside **Agent Connect! Re: Code** and follow the **Move-In Wizard** to check your local CLIs, lay down your first project carpet, greet your party, and exchange your first hello!
+
+> [!NOTE]
+> **First Launch on Unsigned Alpha Builds:** Early `0.1.x` installers are not yet OS code-signed. On **Windows**, choose **More info -> Run anyway** if SmartScreen prompts. On **macOS**, open **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -cr "/Applications/Agent Connect ReCode.app"`.
 
 ### Option 2: Raise the Timber Yourself (From Source)
 

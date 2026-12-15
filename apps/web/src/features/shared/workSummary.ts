@@ -128,10 +128,235 @@ export function isSuppressedPeerMessageToolCall(entry: ChatEntry): boolean {
   return false;
 }
 
-export function countWork(entries: readonly ChatEntry[]): WorkCounts {
+interface PeerToolMeta {
+  readonly inboxId: string | null;
+  readonly toSeatId: string | null;
+  readonly message: string | null;
+  readonly mode: string | null;
+}
+
+function readStringField(rec: Record<string, unknown>, ...keys: string[]): string | null {
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function parseJsonRecord(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function unwrapMcpOutputRecord(raw: string | null | undefined): Record<string, unknown> | null {
+  const direct = parseJsonRecord(raw);
+  if (!direct) return null;
+  if (typeof direct.inboxId === "string" || typeof direct.inbox_id === "string" || typeof direct.toSeatId === "string") {
+    return direct;
+  }
+  if (typeof direct.structuredContent === "object" && direct.structuredContent !== null && !Array.isArray(direct.structuredContent)) {
+    return direct.structuredContent as Record<string, unknown>;
+  }
+  if (Array.isArray(direct.content)) {
+    for (const part of direct.content) {
+      if (typeof part === "object" && part !== null && typeof (part as Record<string, unknown>).text === "string") {
+        const inner = parseJsonRecord((part as Record<string, unknown>).text as string);
+        if (inner) return inner;
+      }
+    }
+  }
+  return direct;
+}
+
+function extractPeerMessageMeta(entry: ChatToolCallEntry): PeerToolMeta {
+  let inboxId: string | null = null;
+  let toSeatId: string | null = null;
+  let message: string | null = null;
+  let mode: string | null = null;
+
+  if (entry.parsedOutput?.kind === "structured" && entry.parsedOutput.fields) {
+    for (const field of entry.parsedOutput.fields) {
+      const val = field.value.trim();
+      if (!val) continue;
+      if (!inboxId && (field.key === "inboxId" || field.key === "inbox_id")) inboxId = val;
+      if (!toSeatId && (field.key === "toSeatId" || field.key === "to_seat_id")) toSeatId = val;
+      if (!mode && field.key === "mode") mode = val;
+    }
+  }
+  const outRec = unwrapMcpOutputRecord(entry.output);
+  if (outRec) {
+    inboxId ??= readStringField(outRec, "inboxId", "inbox_id");
+    toSeatId ??= readStringField(outRec, "toSeatId", "to_seat_id");
+    mode ??= readStringField(outRec, "mode");
+  }
+
+  if (entry.parsedCommand?.kind === "mcp" && entry.parsedCommand.args) {
+    for (const field of entry.parsedCommand.args) {
+      const val = field.value.trim();
+      if (!val) continue;
+      if (!toSeatId && (field.key === "to_seat_id" || field.key === "toSeatId")) toSeatId = val;
+      if (!message && field.key === "message") message = val;
+      if (!mode && field.key === "mode") mode = val;
+    }
+  }
+  const inRec = parseJsonRecord(entry.input);
+  if (inRec) {
+    const nested = inRec.Arguments ?? inRec.arguments;
+    const argRec = typeof nested === "object" && nested !== null && !Array.isArray(nested)
+      ? (nested as Record<string, unknown>)
+      : inRec;
+    toSeatId ??= readStringField(argRec, "to_seat_id", "toSeatId");
+    message ??= readStringField(argRec, "message");
+    mode ??= readStringField(argRec, "mode");
+  }
+
+  return { inboxId, toSeatId, message, mode };
+}
+
+function extractExchangeInboxId(exchangeId: string): string | null {
+  if (exchangeId.startsWith("xchg:") && exchangeId.endsWith(":to")) {
+    const inner = exchangeId.slice("xchg:".length, -":to".length).trim();
+    return inner.length > 0 ? inner : null;
+  }
+  return null;
+}
+
+function normalizePeerBody(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+const PEER_TEXT_TRUNCATION_SUFFIX = "[truncated]";
+
+function peerMessageTextMatches(toolMessage: string, exchangeText: string): boolean {
+  const a = normalizePeerBody(toolMessage);
+  const b = normalizePeerBody(exchangeText);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (b.endsWith(PEER_TEXT_TRUNCATION_SUFFIX)) {
+    const prefix = b.slice(0, -PEER_TEXT_TRUNCATION_SUFFIX.length).trim();
+    if (prefix.length >= 16 && a.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+const PEER_EXCHANGE_FALLBACK_WINDOW_MS = 30_000;
+
+/**
+ * Returns the IDs of `world_message_agent` tool calls that should be hidden in `entries`:
+ * - In-flight (`running`) calls stay quiet so live sends never flash duplicate pills.
+ * - Failed calls are never suppressed.
+ * - Completed (`succeeded`) calls are matched strictly one-to-one against outgoing `agent_exchange`
+ *   cards:
+ *   1. Prefer stable message correlation ID (`inboxId` <-> `xchg:<inboxId>:to`).
+ *   2. Without an ID, match ONLY when recipient, message body, optional mode, and a tight timestamp
+ *      window all match AND the pairing is strictly unique (1-to-1). When uncertain or ambiguous,
+ *      keep the historical tool call visible rather than hiding real history.
+ */
+export function suppressedPeerMessageToolIds(entries: readonly ChatEntry[]): ReadonlySet<string> {
+  interface OutgoingExchange {
+    readonly index: number;
+    readonly inboxId: string | null;
+    readonly toSeatId: string;
+    readonly mode: string;
+    readonly text: string;
+    readonly timeMs: number;
+  }
+  const outgoingExchanges: OutgoingExchange[] = [];
+  for (const entry of entries) {
+    if (entry.kind === "agent_exchange" && entry.direction === "to") {
+      outgoingExchanges.push({
+        index: outgoingExchanges.length,
+        inboxId: extractExchangeInboxId(entry.id),
+        toSeatId: entry.toSeatId,
+        mode: entry.mode,
+        text: entry.text,
+        timeMs: Date.parse(entry.createdAt),
+      });
+    }
+  }
+
+  const suppressed = new Set<string>();
+  const consumedExchanges = new Set<number>();
+  const fallbackTools: Array<{ entry: ChatToolCallEntry; meta: PeerToolMeta; timeMs: number }> = [];
+
+  for (const entry of entries) {
+    if (entry.kind !== "tool_call" || !isSuppressedPeerMessageToolCall(entry)) continue;
+    if (entry.status === "running") {
+      suppressed.add(entry.id);
+      continue;
+    }
+    if (outgoingExchanges.length === 0) continue;
+
+    const meta = extractPeerMessageMeta(entry);
+    if (meta.inboxId !== null) {
+      // Phase 1: Deterministic 1-to-1 match by stable `inboxId`. Never fall back on explicit ID mismatch.
+      const exact = outgoingExchanges.find(
+        (ex) => !consumedExchanges.has(ex.index) && ex.inboxId === meta.inboxId,
+      );
+      if (exact) {
+        consumedExchanges.add(exact.index);
+        suppressed.add(entry.id);
+      }
+      continue;
+    }
+
+    fallbackTools.push({ entry, meta, timeMs: Date.parse(entry.createdAt) });
+  }
+
+  // Phase 2: Strict 1-to-1 fallback only when recipient + body + tight timestamp uniquely identify one card.
+  if (fallbackTools.length > 0) {
+    const candidatesByTool = new Map<string, number[]>();
+    const candidatesByExchange = new Map<number, string[]>();
+
+    for (const item of fallbackTools) {
+      const { toSeatId, message, mode } = item.meta;
+      if (toSeatId === null || message === null || !Number.isFinite(item.timeMs)) continue;
+      const matches: number[] = [];
+      for (const ex of outgoingExchanges) {
+        if (consumedExchanges.has(ex.index)) continue;
+        if (ex.toSeatId !== toSeatId) continue;
+        if (mode !== null && ex.mode !== mode) continue;
+        if (!Number.isFinite(ex.timeMs) || Math.abs(ex.timeMs - item.timeMs) > PEER_EXCHANGE_FALLBACK_WINDOW_MS) {
+          continue;
+        }
+        if (!peerMessageTextMatches(message, ex.text)) continue;
+        matches.push(ex.index);
+      }
+      if (matches.length > 0) {
+        candidatesByTool.set(item.entry.id, matches);
+        for (const exIndex of matches) {
+          const list = candidatesByExchange.get(exIndex) ?? [];
+          list.push(item.entry.id);
+          candidatesByExchange.set(exIndex, list);
+        }
+      }
+    }
+
+    for (const [toolId, exMatches] of candidatesByTool) {
+      if (exMatches.length !== 1) continue;
+      const exIndex = exMatches[0]!;
+      const toolMatches = candidatesByExchange.get(exIndex);
+      if (toolMatches && toolMatches.length === 1 && !consumedExchanges.has(exIndex)) {
+        consumedExchanges.add(exIndex);
+        suppressed.add(toolId);
+      }
+    }
+  }
+
+  return suppressed;
+}
+
+export function countWork(entries: readonly ChatEntry[], suppressedIds?: ReadonlySet<string>): WorkCounts {
   const counts: WorkCounts = {};
   for (const entry of entries) {
-    if (entry.kind !== "tool_call" || isSuppressedPeerMessageToolCall(entry)) continue;
+    if (entry.kind !== "tool_call") continue;
+    if (suppressedIds ? suppressedIds.has(entry.id) : isSuppressedPeerMessageToolCall(entry)) continue;
     const category = toolCategory(entry);
     counts[category] = (counts[category] ?? 0) + 1;
   }
@@ -184,8 +409,8 @@ export type LiveStatus =
   | { kind: "working"; counts: WorkCounts; lead: WorkCategory; since: string }
   | { kind: "writing"; since: string };
 
-function isActiveTimelineEntry(entry: ChatEntry): boolean {
-  return entry.kind !== "status" && !isNonActiveUserEntry(entry) && !isSuppressedPeerMessageToolCall(entry);
+function isActiveTimelineEntry(entry: ChatEntry, suppressedIds: ReadonlySet<string>): boolean {
+  return entry.kind !== "status" && !isNonActiveUserEntry(entry) && !suppressedIds.has(entry.id);
 }
 
 /**
@@ -193,14 +418,15 @@ function isActiveTimelineEntry(entry: ChatEntry): boolean {
  * CLI's own summary wins over the derived one, except for compaction and retries it reports itself.
  */
 export function liveStatus(all: readonly ChatEntry[], summary?: string | null): LiveStatus | null {
-  const entries = all.filter(isActiveTimelineEntry);
-  const derived = derivedStatus(entries);
+  const suppressedIds = suppressedPeerMessageToolIds(all);
+  const entries = all.filter((entry) => isActiveTimelineEntry(entry, suppressedIds));
+  const derived = derivedStatus(entries, suppressedIds);
   if (!derived || derived.kind === "compacting" || derived.kind === "retrying") return derived;
   const native = summary === undefined ? nativeSummary(all, entries.at(-1)?.turnId) : summary;
   return native ? { kind: "native", text: native, since: derived.since } : derived;
 }
 
-function derivedStatus(entries: readonly ChatEntry[]): LiveStatus | null {
+function derivedStatus(entries: readonly ChatEntry[], suppressedIds: ReadonlySet<string>): LiveStatus | null {
   const last = entries.at(-1);
   if (!last || last.turnStatus !== "streaming" || last.turnId === undefined) return null;
   if (last.kind === "message" && last.author === "human") return null;
@@ -226,7 +452,7 @@ function derivedStatus(entries: readonly ChatEntry[]): LiveStatus | null {
   const tools = run.filter((entry): entry is ChatToolCallEntry => entry.kind === "tool_call");
   const active = tools.filter((entry) => entry.status === "running").at(-1) ?? tools.at(-1);
   if (!active) return { kind: "writing", since: last.createdAt };
-  return { kind: "working", counts: countWork(run), lead: toolCategory(active), since: run[0]?.createdAt ?? last.createdAt };
+  return { kind: "working", counts: countWork(run, suppressedIds), lead: toolCategory(active), since: run[0]?.createdAt ?? last.createdAt };
 }
 
 export function liveStatusText(status: LiveStatus, t: Translate): string {
@@ -285,7 +511,8 @@ export function liveBubble(all: readonly ChatEntry[], t: Translate): SeatActivit
   const status = liveStatus(all);
   if (!status) return null;
   if (status.kind === "compacting" || status.kind === "retrying") return { text: liveStatusText(status, t) };
-  const entries = all.filter(isActiveTimelineEntry);
+  const suppressedIds = suppressedPeerMessageToolIds(all);
+  const entries = all.filter((entry) => isActiveTimelineEntry(entry, suppressedIds));
   const turnId = entries.at(-1)?.turnId;
   const turn = entries.filter((entry) => entry.turnId === turnId);
   const tool = turn.filter((entry): entry is ChatToolCallEntry => entry.kind === "tool_call" && entry.status === "running").at(-1);
@@ -361,6 +588,7 @@ function hasInlineLiveIndicator(
   all: readonly ChatEntry[],
   lastActiveIndex: number,
   lastActive: ChatEntry,
+  suppressedIds: ReadonlySet<string>,
 ): boolean {
   if (lastActive.turnStatus !== "streaming") return false;
   if (lastActive.kind === "thinking") return true;
@@ -371,7 +599,7 @@ function hasInlineLiveIndicator(
     // WorkGroupCard whose header already shows the pulsing live status and elapsed timer.
     for (let i = lastActiveIndex - 1; i >= 0; i -= 1) {
       const prev = all[i];
-      if (!prev || prev.kind === "status" || isSuppressedPeerMessageToolCall(prev)) continue;
+      if (!prev || prev.kind === "status" || suppressedIds.has(prev.id)) continue;
       return isWorkEntry(prev) && prev.turnId === lastActive.turnId;
     }
     return false;
@@ -395,12 +623,13 @@ export function pendingTurnSince(
   pendingSubmittedAt?: string | null,
 ): string | null {
   if (runtime && runtime.pendingApprovals.length > 0) return null;
+  const suppressedIds = suppressedPeerMessageToolIds(all);
   let lastRaw: ChatEntry | undefined;
   let lastActive: ChatEntry | undefined;
   let lastActiveIndex = -1;
   for (let i = all.length - 1; i >= 0; i -= 1) {
     const candidate = all[i];
-    if (!candidate || candidate.kind === "status" || isSuppressedPeerMessageToolCall(candidate)) continue;
+    if (!candidate || candidate.kind === "status" || suppressedIds.has(candidate.id)) continue;
     if (lastRaw === undefined) lastRaw = candidate;
     if (!isNonActiveUserEntry(candidate)) {
       lastActive = candidate;
@@ -408,7 +637,7 @@ export function pendingTurnSince(
       break;
     }
   }
-  if (lastActive && hasInlineLiveIndicator(all, lastActiveIndex, lastActive)) {
+  if (lastActive && hasInlineLiveIndicator(all, lastActiveIndex, lastActive, suppressedIds)) {
     return null;
   }
   const op = runtime?.activeOperation ?? null;
@@ -490,9 +719,10 @@ export type TimelineItem =
  * which is when thinking or work stopped; `live` marks the still-running tail of a streaming turn.
  */
 export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatEntry) => string): TimelineItem[] {
-  // The CLI's own live summary only feeds the live status line; delivered `world_message_agent`
-  // calls already render as inter-agent exchange cards and should not appear as duplicate MCP pills.
-  const entries = all.filter((entry) => entry.kind !== "status" && !isSuppressedPeerMessageToolCall(entry));
+  // The CLI's own live summary only feeds the live status line; `world_message_agent` calls are
+  // suppressed when a matching outgoing `agent_exchange` card is present (or while still running).
+  const suppressedIds = suppressedPeerMessageToolIds(all);
+  const entries = all.filter((entry) => entry.kind !== "status" && !suppressedIds.has(entry.id));
   // Trailing non-active human prompts (queued/canceled/failed/unconfirmed) never took over the
   // running turn and must not mark its active tail as finished.
   let activeEnd = entries.length;

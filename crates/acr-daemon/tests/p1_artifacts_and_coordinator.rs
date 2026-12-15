@@ -88,6 +88,7 @@ async fn create_second_project_and_seat(daemon: &DaemonHandle, repo_path: Option
             preset_id: "preset-claude".into(),
             display_name: "Beta Lead".into(),
             harness: HarnessKind::ClaudeCode,
+            driver_id: None,
             canonical_model_family: "claude-sonnet".into(),
             model_slug: "claude-sonnet-4-5".into(),
             effort: None,

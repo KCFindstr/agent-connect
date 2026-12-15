@@ -13,18 +13,26 @@ use crate::prompt_templates::normalize_locale;
 
 const ID_CHARS: usize = 64;
 const NAME_CHARS: usize = 40;
+const ARCHETYPE_CHARS: usize = 90;
 const ADDRESS_CHARS: usize = 24;
 const VOICE_CHARS: usize = 1200;
 const EXAMPLES: usize = 7;
 const EXAMPLE_CHARS: usize = 120;
+const FAMILY_CHARS: usize = 32;
+pub const MAX_CUSTOM_PERSONAS: usize = 36;
 /// The most a rendered persona section may take in an agent's instructions.
 pub const MAX_SECTION_BYTES: usize = 6000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn default_persona_schema_v1() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersonaStrength {
     Off,
     Subtle,
+    #[default]
     Normal,
     Full,
 }
@@ -41,9 +49,10 @@ impl PersonaStrength {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LocalizedText {
+    #[serde(default)]
     pub en: String,
+    #[serde(default)]
     pub zh: String,
 }
 
@@ -61,22 +70,145 @@ impl LocalizedText {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PersonaExamples {
+    #[serde(default)]
     pub en: Vec<String>,
+    #[serde(default)]
     pub zh: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SeatPersona {
+    #[serde(default = "default_persona_schema_v1")]
+    pub schema_version: u32,
+    #[serde(default)]
     pub persona_id: String,
+    #[serde(default)]
     pub strength: PersonaStrength,
+    #[serde(default)]
     pub name: LocalizedText,
+    #[serde(default)]
     pub self_name: LocalizedText,
+    #[serde(default)]
     pub user_title: LocalizedText,
+    #[serde(default)]
     pub voice: LocalizedText,
+    #[serde(default)]
     pub examples: PersonaExamples,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPersonaLines {
+    #[serde(default)]
+    pub greet: LocalizedText,
+    #[serde(default)]
+    pub start: LocalizedText,
+    #[serde(default)]
+    pub approval: LocalizedText,
+    #[serde(default)]
+    pub done: LocalizedText,
+    #[serde(default)]
+    pub error: LocalizedText,
+    #[serde(default)]
+    pub sleep: LocalizedText,
+    #[serde(default)]
+    pub idle: LocalizedText,
+}
+
+/// User-authored reusable persona persisted in SQLite `custom_personas` so backups of
+/// `~/.agent-connect` preserve the entire custom persona library across browsers/profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPersona {
+    #[serde(default = "default_persona_schema_v1")]
+    pub schema_version: u32,
+    pub id: String,
+    pub family: String,
+    #[serde(default)]
+    pub built_in: bool,
+    #[serde(default)]
+    pub name: LocalizedText,
+    #[serde(default)]
+    pub archetype: LocalizedText,
+    #[serde(default)]
+    pub self_name: LocalizedText,
+    #[serde(default)]
+    pub user_title: LocalizedText,
+    #[serde(default)]
+    pub voice: LocalizedText,
+    #[serde(default)]
+    pub accent: String,
+    #[serde(default)]
+    pub lines: CustomPersonaLines,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+}
+
+pub fn is_valid_custom_persona_id(id: &str) -> bool {
+    let id = id.trim();
+    id.starts_with("custom.")
+        && id.len() >= "custom.".len() + 4
+        && id.len() <= "custom.".len() + 48
+        && id["custom.".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+impl CustomPersona {
+    pub fn cleaned(&self) -> CoreResult<Self> {
+        let id = self.id.trim();
+        if !is_valid_custom_persona_id(id) {
+            return Err(invalid("custom persona id must match custom.<slug>"));
+        }
+        let family = self.family.trim().to_ascii_lowercase();
+        let valid_family = !family.is_empty()
+            && family.len() <= FAMILY_CHARS
+            && family
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !valid_family {
+            return Err(invalid("custom persona family is not valid"));
+        }
+        let name = clean_text(&self.name, NAME_CHARS, false)?;
+        if name.is_empty() {
+            return Err(invalid("a custom persona needs a name"));
+        }
+        let accent = {
+            let trimmed = self.accent.trim();
+            let valid_hex = trimmed.len() == 7
+                && trimmed.starts_with('#')
+                && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            if valid_hex {
+                trimmed.to_ascii_lowercase()
+            } else {
+                "#c99342".to_owned()
+            }
+        };
+        Ok(Self {
+            schema_version: default_persona_schema_v1(),
+            id: id.to_owned(),
+            family,
+            built_in: false,
+            name,
+            archetype: clean_text(&self.archetype, ARCHETYPE_CHARS, false)?,
+            self_name: clean_text(&self.self_name, ADDRESS_CHARS, false)?,
+            user_title: clean_text(&self.user_title, ADDRESS_CHARS, false)?,
+            voice: clean_text(&self.voice, VOICE_CHARS, true)?,
+            accent,
+            lines: CustomPersonaLines {
+                greet: clean_text(&self.lines.greet, EXAMPLE_CHARS, false)?,
+                start: clean_text(&self.lines.start, EXAMPLE_CHARS, false)?,
+                approval: clean_text(&self.lines.approval, EXAMPLE_CHARS, false)?,
+                done: clean_text(&self.lines.done, EXAMPLE_CHARS, false)?,
+                error: clean_text(&self.lines.error, EXAMPLE_CHARS, false)?,
+                sleep: clean_text(&self.lines.sleep, EXAMPLE_CHARS, false)?,
+                idle: clean_text(&self.lines.idle, EXAMPLE_CHARS, false)?,
+            },
+            revision: None,
+        })
+    }
 }
 
 /// What a seat wears now. `persona` is null after it was taken off; the revision keeps counting.
@@ -171,6 +303,7 @@ impl SeatPersona {
             return Err(invalid("the persona id is not valid"));
         }
         let persona = Self {
+            schema_version: default_persona_schema_v1(),
             persona_id: self.persona_id.clone(),
             strength: self.strength,
             name: clean_text(&self.name, NAME_CHARS, false)?,
@@ -385,6 +518,7 @@ mod tests {
 
     fn persona(strength: PersonaStrength) -> SeatPersona {
         SeatPersona {
+            schema_version: 1,
             persona_id: "custom.test-1".into(),
             strength,
             name: text("Mika", "米卡"),

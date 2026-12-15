@@ -839,13 +839,13 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     assert(!paintedKeys.has("1,1"), "void-crossing stroke (0,0)->void(0,2)->(2,2) never paints interior walkable chord (1,1)");
     assert(!paintedKeys.has("0,2") && !paintedKeys.has("1,2"), "void cells are never painted");
 
-    assert(BUNDLED_FURNITURE_BY_THEME.fantasy.packId === "pack-default", "fantasy resolves bundled pack-default");
+    assert(BUNDLED_FURNITURE_BY_THEME.fantasy.packId === "pack-fantasy", "fantasy resolves bundled pack-fantasy");
     assert(BUNDLED_FURNITURE_BY_THEME.modern.packId === "pack-modern", "modern resolves bundled pack-modern");
     assert(BUNDLED_FURNITURE_BY_THEME.cyberpunk.packId === "pack-cyberpunk", "cyberpunk resolves bundled pack-cyberpunk");
     const defaultOnlyCandidates = resolveAssetCandidates("furniture/prop_sofa_se.webp", "modern", true);
     assert(
-      defaultOnlyCandidates.length === 1 && (defaultOnlyCandidates[0]?.includes("pack-default") ?? false),
-      "defaultPackOnly resolves art strictly from pack-default",
+      defaultOnlyCandidates.length === 1 && (defaultOnlyCandidates[0]?.includes("pack-fantasy") ?? false),
+      "defaultPackOnly resolves art strictly from pack-fantasy",
     );
     passed += 1;
   }

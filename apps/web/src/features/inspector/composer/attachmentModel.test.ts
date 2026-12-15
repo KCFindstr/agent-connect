@@ -71,8 +71,8 @@ export function runAttachmentModelTests(): { passed: number } {
   assert(back !== null && translate("en", back).includes("kept next in queue") && translate("zh-CN", back).includes("下一轮次"), "requeue has a clear notice");
   assert(queueOutcomeNotice("updated") === null && queueOutcomeNotice("steered") === null, "routine outcomes stay quiet");
   assert(
-    translate("en", "errors.code.command_not_steerable").includes("Slash commands") &&
-      translate("zh-CN", "errors.code.command_not_steerable").includes("斜杠命令"),
+    translate("en", "errors.code.COMMAND_NOT_STEERABLE").includes("Slash commands") &&
+      translate("zh-CN", "errors.code.COMMAND_NOT_STEERABLE").includes("斜杠命令"),
     "slash-command steer rejection has clear localized text",
   );
   passed += 1;

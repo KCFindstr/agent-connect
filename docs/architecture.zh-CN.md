@@ -211,7 +211,7 @@
 
 - **状态分层**：`apps/web/src/stores/` 下的模块化 Zustand Store，分别管理守护进程状态与操作、持久化界面偏好（`acr.ui`）、动态/健康/更新状态以及弹窗流程。
 - **传输适配层（`apps/web/src/services/`）**：统一类型化客户端接口对接三种适配器：**Tauri 桌面端**（类型化 IPC）、**远程随行 / 远程电脑**（经认证 HTTP + 只读 WebSocket 与运行时守卫 `wireGuards.ts`）以及 **演示沙盒**（纯浏览器本地模拟，支撑 `pnpm dev:web`）。
-- **3D 公会小屋引擎（`apps/web/src/campus/`）**：Three.js 等距正交渲染器，支持四向家具贴图（`SE`、`SW`、`NW`、`NE`）、分层骨骼动画器（`RigAnimator`）、模块化主题美术包（`pack-default`、`pack-modern`、`pack-cyberpunk`）、动态光照氛围、建造模式虚影预览、WebGL `maxTextureSize` 像素倍率上限保护以及自适应 GPU 帧率节流（高画质 / 均衡 / GPU 节能）。
+- **3D 公会小屋引擎（`apps/web/src/campus/`）**：Three.js 等距正交渲染器，支持四向家具贴图（`SE`、`SW`、`NW`、`NE`）、分层骨骼动画器（`RigAnimator`）、模块化主题美术包（`pack-fantasy`、`pack-modern`、`pack-cyberpunk`）、动态光照氛围、建造模式虚影预览、WebGL `maxTextureSize` 像素倍率上限保护以及自适应 GPU 帧率节流（高画质 / 均衡 / GPU 节能）。
 - **公会工作台与产物预览**：`GuildWorkbench`（`apps/web/src/features/workbench/`）提供停靠或全屏多标签工作区（借助 `PanelResizeHandle` 最多拆分为 4 列可调宽分栏，配常驻活动栏，集成对话、项目对话、公会白板、差异/文件/图片审阅与内嵌/独立标签产物查看器）。HTML 产物在桌面端经 `acr-artifact://` 渲染，在浏览器与远程随行环境中回退至严格沙盒化的 `srcDoc` iframe（`sandbox="allow-scripts"`、`referrerPolicy="no-referrer"`、纵深 `<meta>` CSP、支持「渲染预览 / 源代码」切换）。
 
 ---

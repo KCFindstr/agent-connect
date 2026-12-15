@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to **Agent Connect! Re: Code** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-15
+
+Initial public alpha release of **Agent Connect! Re: Code**.
+
+### Added
+
+- **3D Guildhouse Campus & Build Mode:** Isometric Three.js Guildhouse renderer with three complete art packs (`pack-fantasy`, `pack-modern`, `pack-cyberpunk`), dynamic lighting moods, layered character rigs, animated subagent helpers (including reusable idle/sleeping state), interactive Build Mode with 4-direction rotation, presets, undo/redo, and `schemaVersion: 1` JSON layout import/export.
+- **Multi-CLI Orchestration Drivers:** Native Rust drivers for **Claude Code**, **OpenAI Codex CLI**, and **Antigravity (`agy`) / ACP** with mid-turn steering, live plan/task checklists, native conversation/checkpoint rewind, semantic tool-command capsules, and 5-hour / 7-day quota indicators.
+- **Guild Workbench & Whiteboard:** Multi-column docked/fullscreen workbench (up to 4 split panes, MRU tab history, per-tab scroll preservation), 3-column Guild Whiteboard (Comms Feed, multi-select Quest Board, sandboxed Pinned Artifacts with `acr-artifact://` isolation), line/region diff reviews, peer `ask`/`handoff` collaboration over `acr_world` MCP, and scheduled auto-wakes.
+- **Persona Studio & Persistence:** Customizable companion personas persisted in SQLite (`custom_personas`), SQLite WAL storage with `PRAGMA user_version` schema management, and automated `reconcile_v1_dev_schema` self-check.
+- **Optional Remote Companion & Remote PC:** Built-in LAN/reverse-proxy Companion server (disabled by default) featuring single-use QR/link pairing codes for restricted Pocket Companion sessions, Argon2id strong-passphrase sign-in for full Remote PC access, WebSocket heartbeat keepalive with flicker-free reconnect, and canonical sensitive-path blocklist enforcement.
+- **Cross-Platform Desktop & Auto-Updater:** Tauri v2 desktop app (`com.rabimimi.acr`) for Windows, macOS (arm64/x64), and Linux with embedded `acr` sidecar, owner-only credential file permissions, OS process-tree isolation, and minisign-verified in-app updates.

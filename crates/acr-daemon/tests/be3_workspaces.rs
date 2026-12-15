@@ -1207,7 +1207,7 @@ async fn git_file_mentions_use_only_safe_repository_metadata_and_refuse_replacem
     std::fs::create_dir(&repo).unwrap();
     assert_eq!(
         code(fx.daemon.search_project_files(&LOCAL, request()).await),
-        RejectionCode::WorkspaceUntrusted
+        RejectionCode::UntrustedWorkspace
     );
     fx.daemon.graceful_shutdown().await.unwrap();
 }

@@ -34,13 +34,17 @@ use crate::transport::emit_fenced_event;
 
 use super::wire::{redact_json_value, AcpNormalizerState};
 
-const MAX_TRANSCRIPT_READ_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PARENT_DISCOVERY_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_LINE_BYTES: usize = 256 * 1024;
-const MAX_TOOL_OUTPUT_BYTES: usize = 4096;
+const MAX_TRANSCRIPT_READ_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PARENT_DISCOVERY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_ACTIVE_TAILERS: usize = 64;
 const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const LAUNCH_FRESHNESS_SKEW_SECS: i64 = 5;
+// Allow up to 3 minutes of skew between parent transcript launch timestamps and ACP tool_call
+// timestamps so parallel subagent batches (where `agy` writes parent GENERIC lines while later
+// siblings are still being dispatched) never miss transcript correlation.
+const LAUNCH_FRESHNESS_BACKWARD_SKEW_SECS: i64 = 180;
+const LAUNCH_FRESHNESS_FORWARD_SKEW_SECS: i64 = 30;
 
 /// Metadata for an active Antigravity subagent whose transcript should be tailed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,10 +601,14 @@ pub(crate) fn discover_subagent_launches_in_parent(
                                         let role = args
                                             .get("Role")
                                             .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
                                             .map(str::to_owned);
                                         let prompt = args
                                             .get("Prompt")
                                             .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
                                             .map(str::to_owned);
                                         pending.push_back((role, prompt));
                                     } else {
@@ -665,28 +673,34 @@ fn launch_matches_request(
     let Some(created_at) = launch.created_at else {
         return false;
     };
-    let min_created_at = req_spawned_at - chrono::Duration::seconds(LAUNCH_FRESHNESS_SKEW_SECS);
+    let min_created_at =
+        req_spawned_at - chrono::Duration::seconds(LAUNCH_FRESHNESS_BACKWARD_SKEW_SECS);
     if created_at < min_created_at {
         return false;
     }
     if let Some(finished_at) = req_finished_at {
-        let max_created_at = finished_at + chrono::Duration::seconds(LAUNCH_FRESHNESS_SKEW_SECS);
+        let max_created_at =
+            finished_at + chrono::Duration::seconds(LAUNCH_FRESHNESS_FORWARD_SKEW_SECS);
         if created_at > max_created_at {
             return false;
         }
     }
-    if let Some(p) = req_prompt {
-        if launch.prompt.as_deref() != Some(p) {
+    let norm_launch_prompt = launch.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let norm_launch_role = launch.role.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let norm_req_prompt = req_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let norm_req_role = req_role.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(p) = norm_req_prompt {
+        if norm_launch_prompt != Some(p) {
             return false;
         }
-        if let Some(r) = req_role {
-            if launch.role.as_deref() != Some(r) {
+        if let Some(r) = norm_req_role {
+            if norm_launch_role != Some(r) {
                 return false;
             }
         }
         true
-    } else if let Some(r) = req_role {
-        launch.role.as_deref() == Some(r)
+    } else if let Some(r) = norm_req_role {
+        norm_launch_role == Some(r)
     } else {
         false
     }
@@ -2037,5 +2051,58 @@ mod tests {
             DriverEvent::AssistantSnapshot { text, .. } if text == "Recovered cleanly after oversized line."
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_subagent_batch_correlates_beyond_five_second_dispatch_skew_and_trims_prompt() {
+        let now = Utc::now();
+        let spawned_at = now + chrono::Duration::seconds(22);
+        let ids: Vec<String> = (0..5).map(|_| Uuid::new_v4().to_string()).collect();
+        let launches: Vec<DiscoveredParentLaunch> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| DiscoveredParentLaunch {
+                role: Some(format!("Auditor {}", idx + 1)),
+                prompt: Some(format!("  Audit slice #{idx} thoroughly  \n")),
+                conversation_id: id.clone(),
+                created_at: Some(now + chrono::Duration::seconds(idx as i64)),
+            })
+            .collect();
+        let mut claimed = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        let mut pending = HashMap::new();
+        for idx in 0..5 {
+            pending.insert(
+                format!("child-{idx}"),
+                PendingChildRequest {
+                    turn_id: "turn-parallel".into(),
+                    role: Some(format!("Auditor {}", idx + 1)),
+                    prompt: Some(format!("Audit slice #{idx} thoroughly")),
+                    spawned_at,
+                    finished_at: None,
+                    resolved: false,
+                },
+            );
+        }
+        for idx in 0..5 {
+            let cid = format!("child-{idx}");
+            let matched = match_unambiguous_parent_launch(
+                &launches,
+                &claimed,
+                &mut ambiguous,
+                &cid,
+                "turn-parallel",
+                Some(&format!("Auditor {}", idx + 1)),
+                Some(&format!("Audit slice #{idx} thoroughly")),
+                spawned_at,
+                &pending,
+            );
+            assert_eq!(
+                matched.as_deref(),
+                Some(ids[idx].as_str()),
+                "parallel child #{idx} with 22s dispatch skew must still correlate cleanly"
+            );
+            claimed.insert(ids[idx].clone());
+        }
     }
 }

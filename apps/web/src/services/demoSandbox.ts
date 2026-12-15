@@ -551,6 +551,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     workspaceFileRead: false,
   };
   const generatedArtifacts = new Map<string, { projectId: ProjectId; mime: string; bytes: Uint8Array }>();
+  const customPersonaTombstones = new Set<string>();
   const checkQuestWrite = (desktopOnly = false): void => {
     if (preview === "read" || (desktopOnly && preview === "write")) {
       throw new DaemonClientError("FORBIDDEN", translateCurrent("demo.quests.writeRequired"));
@@ -726,7 +727,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     const provider = health.find((entry) => entry.harness === seat.harness);
     if (provider?.models.length && seat.modelSlug && !provider.models.some((entry) => entry.id === seat.modelSlug)) {
       emitter.emit({ kind: "harness_launch_rejected", daemonEpoch: world.snapshot.daemonEpoch, seatId,
-        rejection: { code: "model_not_available", message: "The CLI rejected model " + seat.modelSlug + "." } });
+        rejection: { code: "UNSUPPORTED_MODEL", message: "The CLI rejected model " + seat.modelSlug + "." } });
       publishPrompt(request, operationId, attachments, operationId, "failed");
       settleOperation(operationId, false);
       return;
@@ -1006,7 +1007,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         const seat = requireSeat(ctx, seatId);
         const pod = world.snapshot.projects.find((project) => project.id === seat.projectId);
         if (approvalMode !== "manual" && (!pod?.trusted || seat.trustProfile !== "user_trusted")) {
-          throw new DaemonClientError("workspace_untrusted", "Untrusted workspaces require Manual approval mode");
+          throw new DaemonClientError("UNTRUSTED_WORKSPACE", "Untrusted workspaces require Manual approval mode");
         }
         world.snapshot = patchSeat(world.snapshot, seat.seatId, { approvalMode });
         scheduler.emitSnapshot();
@@ -1089,16 +1090,16 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       if (!queued) return { outcome: "already_started" } as const;
       const seatId = queued.record.seatId;
       if (queued.record.text === "demo: queue indeterminate") {
-        throw new DaemonClientError("indeterminate", translateCurrent("demo.queue.indeterminate"));
+        throw new DaemonClientError("INDETERMINATE", translateCurrent("demo.queue.indeterminate"));
       }
       if (queued.record.isCommand && findRuntime(seatId)?.activeOperation) {
         throw new DaemonClientError(
-          "command_not_steerable",
+          "COMMAND_NOT_STEERABLE",
           "Slash commands cannot be steered into a running turn and will run on the next turn",
         );
       }
       if (queued.record.attachments.length && !findRuntime(seatId)?.promptOptions?.steer.files) {
-        throw new DaemonClientError("files_not_steerable", "This seat cannot steer a prompt with files");
+        throw new DaemonClientError("FILES_NOT_STEERABLE", "This seat cannot steer a prompt with files");
       }
       setStopped(seatId, false);
       const active = findRuntime(seatId)?.activeOperation;
@@ -1349,6 +1350,45 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       world.snapshot = { ...world.snapshot, seatPersonas: { ...worn, [seatId]: record } };
       scheduler.emitSnapshot();
       return record;
+    }),
+    listCustomPersonas: () => respond(() => cloneOut(world.snapshot.customPersonas ?? [])),
+    saveCustomPersona: (persona, expectedRevision) => respond(() => {
+      const clean = cloneOut(persona);
+      if (customPersonaTombstones.has(clean.id)) {
+        throw new DaemonClientError("REVISION_CONFLICT", "This custom persona was already deleted");
+      }
+      const list = [...(world.snapshot.customPersonas ?? [])];
+      const idx = list.findIndex((item) => item.id === clean.id);
+      const currentRev = idx >= 0 ? (list[idx]!.revision ?? 1) : 0;
+      if (expectedRevision !== undefined && expectedRevision !== currentRev) {
+        throw new DaemonClientError("REVISION_CONFLICT", "The custom persona was changed meanwhile");
+      }
+      const saved = { ...clean, revision: currentRev + 1 };
+      if (idx >= 0) list[idx] = saved;
+      else list.push(saved);
+      world.snapshot = { ...world.snapshot, customPersonas: list };
+      scheduler.emitSnapshot();
+      return cloneOut(saved);
+    }),
+    deleteCustomPersona: (personaId, expectedRevision) => respond(() => {
+      if (customPersonaTombstones.has(personaId)) return false;
+      const before = world.snapshot.customPersonas ?? [];
+      const existing = before.find((item) => item.id === personaId);
+      if (!existing) {
+        if (/^custom\.[a-z0-9-]{4,48}$/.test(personaId)) {
+          customPersonaTombstones.add(personaId);
+        }
+        return false;
+      }
+      const currentRev = existing.revision ?? 1;
+      if (expectedRevision !== undefined && expectedRevision !== currentRev) {
+        throw new DaemonClientError("REVISION_CONFLICT", "The custom persona was changed before deletion");
+      }
+      const after = before.filter((item) => item.id !== personaId);
+      customPersonaTombstones.add(personaId);
+      world.snapshot = { ...world.snapshot, customPersonas: after };
+      scheduler.emitSnapshot();
+      return true;
     }),
     pickDirectory: () => unsupported("Demo Sandbox", "Folder dialog"),
     listSeatPresets: () => respond(management.listPresets),

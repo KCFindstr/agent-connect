@@ -15,7 +15,7 @@ import type {
   SetupStatePatch,
 } from "./harnessHealth";
 import type { HarnessKind, ModelDefaults } from "./domain";
-import type { CompanionSeatPersona, HealthProblem, SeatPersona, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
+import type { CompanionSeatPersona, CustomPersona, HealthProblem, SeatPersona, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
 import type { ModelChange, PromptOptions } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
@@ -114,6 +114,8 @@ import type {
 export interface CampusSnapshot {
   daemonEpoch: DaemonEpoch;
   schemaVersion: number;
+  /** Stable, non-sensitive opaque ID persisted inside this SQLite database (`daemon_meta['store_id']`). */
+  storeId?: string;
   tiles: TownTile[];
   objects: TownObject[];
   projects: ProjectPod[];
@@ -123,6 +125,8 @@ export interface CampusSnapshot {
   projectWorkspaces?: ProjectWorkspaceSummary[];
   /** The persona each seat wears. */
   seatPersonas?: Record<SeatId, SeatPersonaRecord>;
+  /** Reusable user-authored custom personas stored in SQLite. */
+  customPersonas?: CustomPersona[];
   /** Empty when everything works. */
   healthProblems?: HealthProblem[];
   generatedAt: IsoTimestamp;
@@ -183,6 +187,8 @@ export interface CompanionSeatSummary extends SeatInstance {
 /** Scope-filtered Remote Companion snapshot mirroring `CompanionCampusSnapshot` (P1-13). */
 export interface CompanionCampusSnapshot {
   daemonEpoch: DaemonEpoch;
+  /** Stable, non-sensitive opaque ID persisted inside this SQLite database (`daemon_meta['store_id']`). */
+  storeId?: string;
   projects: CompanionProjectSummary[];
   seats: CompanionSeatSummary[];
   pendingApprovals: CompanionPendingApprovalSummary[];
@@ -259,6 +265,8 @@ export interface CreatePairingChallengeResponse {
   expiresAtMs: number;
   pairingUrl: string;
   scopes: string[];
+  /** Independent single-use pairing code issued for restricted (non-desktop) device pairing. */
+  pairingCode?: string | null;
 }
 
 /** Live turn interruption payload & response shared by Tauri IPC and Companion HTTP (FE-P0-07). */
@@ -277,6 +285,9 @@ export interface InterruptTurnResponse {
 export interface CompanionHealthResponse {
   status: "ok";
   daemonEpoch: DaemonEpoch;
+  apiVersion?: number;
+  daemonVersion?: string;
+  webAssetHash?: string | null;
 }
 
 /** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
@@ -335,12 +346,13 @@ export type DaemonEvent =
     }
   | { kind: "approval_resolved"; approvalId: ApprovalId; seatId: SeatId }
   | { kind: "seat_notice"; daemonEpoch: DaemonEpoch; seatId: SeatId; projectId: ProjectId; code: SeatNoticeCode; details: Record<string, string | string[]> }
-  | { kind: "turn_policy_interrupted"; daemonEpoch: DaemonEpoch; seatId: SeatId; connectionId: ConnectionId; reason: "workspace_untrusted" | "APPROVAL_MODE_DOWNGRADED" }
+  | { kind: "turn_policy_interrupted"; daemonEpoch: DaemonEpoch; seatId: SeatId; connectionId: ConnectionId; reason: "UNTRUSTED_WORKSPACE" | "APPROVAL_MODE_DOWNGRADED" }
   | { kind: "whiteboard_updated"; projectId: ProjectId }
   | { kind: "ledger_updated"; ledger: string }
   | { kind: "settings_updated"; daemonEpoch: DaemonEpoch }
   | { kind: "setup_state_updated"; daemonEpoch: DaemonEpoch }
   | { kind: "devices_updated"; daemonEpoch: DaemonEpoch }
+  | { kind: "custom_personas_updated"; daemonEpoch: DaemonEpoch }
   | { kind: "daemon_draining" };
 
 /** Complete Project Pod Whiteboard modal snapshot mirroring `acr_daemon::WhiteboardSnapshot`. */
@@ -438,6 +450,7 @@ export interface BuildUndoEntry {
 export interface EnrollDeviceRequest {
   passphrase: string;
   challengeId?: string;
+  pairingCode?: string;
   deviceLabel: string;
   scopes?: string[];
   rememberMe?: boolean;
@@ -489,10 +502,16 @@ export interface AwardRewardRequest {
 
 /** Read-only Companion WebSocket server-push frames (`/api/v1/ws`, P0-7 camelCase, P1-02). */
 export type CompanionWsEvent =
-  | { kind: "hello"; daemonEpoch: DaemonEpoch }
+  | {
+      kind: "hello";
+      daemonEpoch: DaemonEpoch;
+      apiVersion?: number;
+      daemonVersion?: string;
+      webAssetHash?: string | null;
+    }
   | { kind: "daemon_event"; event: DaemonEvent }
   | { kind: "snapshot_refresh" }
-  | { kind: "heartbeat" };
+  | { kind: "heartbeat"; ts?: number };
 
 export type DesktopNotificationKind =
   | "approval" | "question" | "turn_finished" | "turn_failed" | "cli_limit" | "long_chain" | "mention";
@@ -597,6 +616,10 @@ export interface TauriIpcContract {
   open_workspace_path: { args: { projectId: ProjectId; seatId?: SeatId; relPath: string; mode: WorkspacePathMode }; result: void };
   remove_worktree: { args: { request: RemoveWorktreeRequest }; result: RemoveWorktreeOutcome };
   set_seat_persona: { args: SetSeatPersonaArgs; result: SeatPersonaRecord };
+  list_custom_personas: { args: Record<string, never>; result: CustomPersona[] };
+  save_custom_persona: { args: { persona: CustomPersona; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: CustomPersona };
+  delete_custom_persona: { args: { personaId: string; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: boolean };
+  log_frontend_event: { args: { level: string; message: string; context?: string | null }; result: void };
   pick_directory: { args: Record<string, never>; result: string | null };
   list_seat_presets: { args: Record<string, never>; result: SeatPreset[] };
   create_seat_preset: { args: { draft: CreateSeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; result: SeatPreset };
@@ -622,7 +645,7 @@ export interface TauriIpcContract {
     result: string[];
   };
   pin_generated_artifact: {
-    args: { projectId: ProjectId; title: string; content: string; filename: string; mimeType?: string };
+    args: { projectId: ProjectId; seatId?: SeatId; title: string; content: string; filename: string; mimeType?: string };
     result: WhiteboardArtifact;
   };
   pin_uploaded_artifact: {
@@ -739,6 +762,7 @@ export interface TauriIpcContract {
     args: {
       projectId: ProjectId;
       taskIds: TaskId[];
+      authorLabel?: string | null;
     };
     result: SendWhiteboardTasksResult;
   };
@@ -954,7 +978,7 @@ export interface CompanionHttpContract {
     response: void;
   };
   "POST /api/v1/projects/:projectId/whiteboard/tasks/send": {
-    request: { taskIds: TaskId[] };
+    request: { taskIds: TaskId[]; authorLabel?: string | null };
     response: SendWhiteboardTasksResult;
   };
   "POST /api/v1/rewards": {
@@ -1003,6 +1027,15 @@ export interface CompanionHttpContract {
   "POST /api/v1/seats/:seatId/persona": {
     request: { expectedRevision: number; persona: SeatPersona | null; expectedDaemonEpoch: DaemonEpoch };
     response: SeatPersonaRecord;
+  };
+  "GET /api/v1/custom-personas": { response: CustomPersona[] };
+  "PUT /api/v1/custom-personas": {
+    request: { persona: CustomPersona; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number };
+    response: CustomPersona;
+  };
+  /** Query params: `expectedDaemonEpoch` (required) and optional `expectedRevision`. */
+  "DELETE /api/v1/custom-personas/:personaId": {
+    response: { deleted: boolean };
   };
   "GET /api/v1/projects/:projectId/retired-seats": { response: SeatInstance[] };
   "GET /api/v1/seat-presets": { response: SeatPreset[] };

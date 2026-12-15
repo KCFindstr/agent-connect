@@ -1,6 +1,6 @@
-# Agent auto wakes (design draft)
+# Agent auto wakes
 
-Status: draft for review. Not built.
+Status: Implemented in v0.1.0 (`crates/acr-core/src/auto_wake.rs`, `crates/acr-daemon/src/runtime_manager/inbox.rs`, `apps/web/src/features/settings/AutoWakeSettingsBlock.tsx`).
 
 ## Goal
 

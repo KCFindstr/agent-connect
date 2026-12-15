@@ -39,3 +39,6 @@ tauri-plugin-updater = "2"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
 windows = "0.62.2"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -17,7 +17,7 @@ Usage examples:
   python slice_and_pack.py single portrait.png out_dir/portrait_gemini.webp --max-dim 512
   python slice_and_pack.py strips out_dir/desk_front.webp --tiles-w 2 --tiles-h 1
   python slice_and_pack.py qa-sheet out_dir qa_contact.png --cols 4
-  python slice_and_pack.py manifest pack-default/
+  python slice_and_pack.py manifest pack-fantasy/
 """
 
 from __future__ import annotations
@@ -416,7 +416,7 @@ def render_qa_sheet(
 
 
 def build_pack_manifest(pack_dir: Path) -> Dict[str, Any]:
-    """Scan a pack directory and generate pack-default/manifest.json with dimensions & SHA-256."""
+    """Scan a pack directory and generate pack-fantasy/manifest.json with dimensions & SHA-256."""
     categories = ["characters", "tiles", "furniture", "portraits", "icons"]
     assets: Dict[str, List[Dict[str, Any]]] = {}
     total_files = 0

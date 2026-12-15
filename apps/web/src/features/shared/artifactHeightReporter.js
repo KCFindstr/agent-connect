@@ -12,9 +12,17 @@
     window.parent.postMessage({ type: "acr:artifact-height", token, height }, "*");
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
-    new ResizeObserver(report).observe(document.body);
+  function start() {
+    if (document.body && typeof ResizeObserver === "function") {
+      new ResizeObserver(report).observe(document.body);
+    }
     report();
-  }, { once: true });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
   window.addEventListener("load", report, { once: true });
 })();

@@ -75,25 +75,36 @@ enum McpAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    match cli.command {
-        TopCommand::Doctor {
-            json,
-            checkpoint,
-            data_dir,
-            db,
-        } => cli_commands::handle_doctor(json, checkpoint, data_dir, db).await?,
-        TopCommand::Layout { action } => cli_commands::handle_layout(action).await?,
-        TopCommand::Mcp {
-            action: McpAction::Serve { seat_id },
-        } => mcp_shim::run_stdio_mcp_shim(seat_id).await?,
-        TopCommand::World { action } => cli_commands::handle_world(action).await?,
-        TopCommand::Board { action } => cli_commands::handle_board(action).await?,
-        TopCommand::Stats { action } => cli_commands::handle_stats(action).await?,
-        TopCommand::Daemon { action } => cli_commands::handle_daemon(action).await?,
-        TopCommand::Companion { action } => cli_commands::handle_companion(action).await?,
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Capture and scrub the single-use MCP bootstrap nonce BEFORE spawning Tokio's multi-threaded
+    // runtime so `remove_var` executes strictly single-threaded (avoids Unix env mutation UB).
+    let mcp_bootstrap_nonce = std::env::var("ACR_MCP_BOOTSTRAP_NONCE").ok();
+    if mcp_bootstrap_nonce.is_some() {
+        std::env::remove_var("ACR_MCP_BOOTSTRAP_NONCE");
     }
-    Ok(())
+
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        match cli.command {
+            TopCommand::Doctor {
+                json,
+                checkpoint,
+                data_dir,
+                db,
+            } => cli_commands::handle_doctor(json, checkpoint, data_dir, db).await?,
+            TopCommand::Layout { action } => cli_commands::handle_layout(action).await?,
+            TopCommand::Mcp {
+                action: McpAction::Serve { seat_id },
+            } => mcp_shim::run_stdio_mcp_shim(seat_id, mcp_bootstrap_nonce).await?,
+            TopCommand::World { action } => cli_commands::handle_world(action).await?,
+            TopCommand::Board { action } => cli_commands::handle_board(action).await?,
+            TopCommand::Stats { action } => cli_commands::handle_stats(action).await?,
+            TopCommand::Daemon { action } => cli_commands::handle_daemon(action).await?,
+            TopCommand::Companion { action } => cli_commands::handle_companion(action).await?,
+        }
+        Ok(())
+    })
 }

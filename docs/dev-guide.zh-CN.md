@@ -29,7 +29,7 @@ agent-connect/
 │   ├── desktop/src-tauri/   # Tauri v2 桌面外壳、命令 ACL 权限、系统托盘、隔离预览 WebView
 │   └── web/                 # Vite + React 19 + Tailwind CSS + Zustand + Three.js 前端应用
 ├── assets/
-│   ├── pack-default/        # 核心角色骨骼、头像、图标与奇幻公会场景（CC BY-NC-SA 4.0）
+│   ├── pack-fantasy/        # 核心角色骨骼、头像、图标与奇幻公会场景（CC BY-NC-SA 4.0）
 │   ├── pack-modern/         # 现代工作室 3D 场景美术包（CC BY-NC-SA 4.0）
 │   └── pack-cyberpunk/      # 赛博霓虹阁楼 3D 场景美术包（CC BY-NC-SA 4.0）
 ├── crates/
@@ -128,7 +128,8 @@ pnpm package:desktop
 
 项目通过 GitHub Actions 自动化构建与发布桌面安装包，工作流顶层权限为最小化的 `permissions: contents: read`（仅 `publish` 任务提升至 `contents: write`）：
 
-- **发版前版本号与标签一致性校验**：打标签前需同步更新 `Cargo.toml`（`[workspace.package].version`）、`apps/desktop/src-tauri/tauri.conf.json`、`apps/web/package.json` 及根目录 `package.json` 的版本号。若任一清单版本与标签不一致，或远端已存在的同名标签指向其他提交，`prepare` 阶段会立即失败终止。
+- **发版前版本号与标签一致性校验**：打标签前需同步更新 `Cargo.toml`（`[workspace.package].version`）、`apps/desktop/src-tauri/tauri.conf.json`、`apps/web/package.json`、`packages/shared-types/package.json` 及根目录 `package.json` 的版本号。若任一清单版本与标签不一致，或远端已存在的同名标签指向其他提交，`prepare` 阶段会立即失败终止。
+- **持续集成流水线（`.github/workflows/ci.yml`）**：对 `main` 的推送与 Pull Request 会自动运行 `pnpm typecheck`、`pnpm test:web`、`pnpm build:web` 以及 Rust 工作区校验（`cargo check --workspace --tests` 及 `acr-core`、`acr-drivers`、`acr-daemon` 单元测试）。
 - **触发方式**：推送符合 SemVer 规范的 `v*` 标签（例如 `v0.2.0` 或 `v0.2.0-rc.1`），或在 GitHub Actions 页面通过 **`workflow_dispatch`** 手动触发（支持可选参数 `tag`、`prerelease`、`draft`、`build_only`）。
 - **构建演练**：在默认分支上运行 **Release** 并勾选 `build_only`，会将安装包上传为本次工作流产物并预热 pnpm 与 Rust 缓存，同时跳过 GitHub Releases 发布。
 - **多平台构建、签名与发布**：编译 `@acr/web`，运行 `node tools/desktop/prepare-sidecar.mjs <target>` 打包 `acr` 侧车，构建 **Windows x64**（多语言 NSIS `.exe`）、**macOS arm64 + x64**（`.dmg` 安装镜像及 `.app.tar.gz` 自动更新包）与 **Linux x64**（`.AppImage`、`.deb`、`.rpm`）安装包（`productName: "Agent Connect ReCode"`），使用 `TAURI_SIGNING_PRIVATE_KEY` 对更新产物执行 minisign 签名并生成 `latest.json`，随后运行 `node tools/desktop/verify-updater-manifest.mjs release-assets apps/desktop/src-tauri/tauri.conf.json` 校验所有平台签名与签名版本号，生成 `SHA256SUMS.txt` 并通过 `gh release` 发布。无系统代码签名构建可直接使用，可选的 Apple 公证与 Windows 签名密钥说明见 `.github/workflows/release.yml`。

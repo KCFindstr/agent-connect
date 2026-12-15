@@ -9,12 +9,14 @@ dependencies = [
  "acr-core",
  "acr-daemon",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -49,6 +51,7 @@ dependencies = [
  "hex",
  "hmac",
  "keyring",
+ "libc",
  "rsa",
  "serde",
  "serde_json",
@@ -74,6 +77,7 @@ dependencies = [
  "acr-core",
  "acr-daemon",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "tauri",

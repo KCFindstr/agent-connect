@@ -317,7 +317,7 @@ impl DaemonHandle {
                 if let Some(worktree) = self.store().seat_managed_worktree(seat_id, &bound).await? {
                     if !self.worktrees().is_intact(&worktree) {
                         return Err(CoreError::rejected(
-                            RejectionCode::WorkspaceUntrusted,
+                            RejectionCode::UntrustedWorkspace,
                             "Seat worktree identity changed",
                         ));
                     }
@@ -545,7 +545,7 @@ fn rank_catalog(
     let (tiers, mut truncated) = catalog_candidates(catalog, query, start);
     if crate::workspaces::project_directory_identity(root)? != catalog.identity {
         return Err(CoreError::rejected(
-            RejectionCode::WorkspaceUntrusted,
+            RejectionCode::UntrustedWorkspace,
             "Workspace directory identity changed",
         ));
     }

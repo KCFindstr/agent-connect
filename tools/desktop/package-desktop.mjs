@@ -125,9 +125,29 @@ if (!hasExplicitKey) {
   }
 }
 
+const PINNED_TAURI_CLI_PACKAGE = "@tauri-apps/cli@2.13.1";
 tauriArgs.push(...extraTauriArgs);
+
+function hasCargoTauri() {
+  try {
+    execFileSync("cargo", ["tauri", "--version"], { cwd: tauriDir, env, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 try {
-  execFileSync("cargo", tauriArgs, { cwd: tauriDir, env, stdio: "inherit" });
+  if (hasCargoTauri()) {
+    execFileSync("cargo", tauriArgs, { cwd: tauriDir, env, stdio: "inherit" });
+  } else {
+    const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+    execFileSync(pnpmCmd, ["dlx", "--package", PINNED_TAURI_CLI_PACKAGE, ...tauriArgs], {
+      cwd: tauriDir,
+      env,
+      stdio: "inherit",
+    });
+  }
 } catch (err) {
   process.exit(typeof err?.status === "number" ? err.status : 1);
 }

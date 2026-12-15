@@ -100,10 +100,6 @@ export function parsePersistedChimeConfig(raw: string | null): ChimeConfig {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainRecord(parsed)) return { ...DEFAULT_CONFIG };
-    const keys = Object.keys(parsed);
-    if (keys.length !== 2 || !keys.every((key) => key === "muted" || key === "volume")) {
-      return { ...DEFAULT_CONFIG };
-    }
     const { muted, volume } = parsed;
     if (typeof muted !== "boolean") return { ...DEFAULT_CONFIG };
     if (typeof volume !== "number" || !Number.isFinite(volume) || volume < 0 || volume > 1) {

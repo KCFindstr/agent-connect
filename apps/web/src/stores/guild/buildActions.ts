@@ -7,8 +7,7 @@ import type { AxialRotation, CampusSnapshot, TownObject } from "@acr/shared-type
 import type { BuildPlacementPreview } from "../../campus/types";
 import { cellKey, nextRot } from "../../campus/IsoMath";
 import { type AllowedFloorTileKind, catalogItemFor, isAllowedFloorTileKind } from "../../features/build-mode/buildCatalog";
-import { MAX_LAYOUT_TILES } from "../../features/build-mode/layoutTransfer";
-import { MAX_LAYOUT_BATCH_EDITS } from "../../features/build-mode/roomPresets";
+import { MAX_LAYOUT_BATCH_EDITS, MAX_LAYOUT_TILES } from "../../features/build-mode/layoutLimits";
 import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
 import { DaemonClientError, assertValidProjectName, isProjectAnchorKind, randomId, toDaemonClientError } from "../../services";

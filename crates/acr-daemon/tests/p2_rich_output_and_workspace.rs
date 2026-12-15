@@ -95,6 +95,7 @@ async fn seed_project_and_seat(
             preset_id: "preset-claude".into(),
             display_name: "Builder Agent".into(),
             harness: HarnessKind::ClaudeCode,
+            driver_id: None,
             canonical_model_family: "claude-sonnet".into(),
             model_slug: "claude-sonnet-4-5".into(),
             effort: None,

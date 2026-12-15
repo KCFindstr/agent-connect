@@ -98,7 +98,7 @@ export function launchRejectionText(rejection: CoreRejection, agent?: string): s
     return translateCurrent("harness.launch.OWN_WRITER_LEASE_HELD", { agent });
   }
   if (rejection.code === "OWN_WRITER_LEASE_HELD") return rejection.message;
-  if (rejection.code === "WORKSPACE_UNREADABLE" || rejection.code === "UNSUPPORTED_MODEL" || rejection.code === "model_not_available") {
+  if (rejection.code === "WORKSPACE_UNREADABLE" || rejection.code === "UNSUPPORTED_MODEL") {
     return rejectionMessage(rejection, agent);
   }
   const key = `harness.launch.${rejection.code}`;

@@ -138,6 +138,12 @@ impl DaemonHandle {
             ));
         }
         let project = self.store().get_project(&request.tree.project_id).await?;
+        if !project.trusted {
+            return Err(CoreError::rejected(
+                RejectionCode::UntrustedWorkspace,
+                "Trust this workspace before running Git actions.",
+            ));
+        }
         crate::git_actions::run_git_action_with_trust(folder, request.action, project.trusted)
             .await
     }

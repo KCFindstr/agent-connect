@@ -253,6 +253,7 @@ export interface SeatInstance {
   presetId: PresetId;
   displayName: string;
   harness: HarnessKind;
+  driverId?: string | null;
   canonicalModelFamily: string;
   modelSlug: string;
   effort?: string | null;

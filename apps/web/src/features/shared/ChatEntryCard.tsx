@@ -401,9 +401,13 @@ function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactE
  * One collapsed row for a stretch of tool calls (and the thinking between them). Closed, it reads
  * like "Read 3 files, ran 2 commands"; while the turn runs it shows what is happening now.
  */
+const NO_SUPPRESSED_TOOL_IDS: ReadonlySet<string> = new Set();
+
 export function WorkGroupCard({ entries, endedAt, live, summary = null, richContext }: { entries: readonly WorkEntry[]; endedAt: string | null; live: boolean; summary?: string | null; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
-  const counts = countWork(entries);
+  // `entries` were already filtered by `timelineItems`, so any retained legacy peer-message tool
+  // calls should be counted normally instead of producing an empty group header.
+  const counts = countWork(entries, NO_SUPPRESSED_TOOL_IDS);
   const status = live ? liveStatus(entries, summary) : null;
   const failed = entries.filter((entry) => entry.kind === "tool_call" && entry.status === "failed").length;
   const first = entries[0];

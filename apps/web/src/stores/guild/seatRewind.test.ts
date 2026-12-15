@@ -1,6 +1,7 @@
 /** Store and demo behavioral tests for `seat_rewound` chat pruning and authoritative reconciliation. */
 import type { ChatEntry, ChatThreads, DaemonClient, DaemonClientEvent } from "../../services";
-import { agentMessage, createDemoSandboxClient, humanMessage } from "../../services";
+import { agentMessage, humanMessage } from "../../services";
+import { createDemoSandboxClient } from "../../services/demoSandbox";
 import { SEAT_CLAUDE, SEAT_GPT } from "../../services/demo/constants";
 import { createDemoHistory } from "../../services/demo/history";
 import { createDemoReview } from "../../services/demo/review";
@@ -313,8 +314,10 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
       // Simulate Companion transient disconnect while Desktop performs undos, then reconnect snapshot.
       useGuildStore.getState().applyClientEvent({ kind: "scope_reset", transientDisconnect: true });
       assert(
-        useGuildStore.getState().hydration === "loading",
-        "transient disconnect enters loading until secondary hydration finishes",
+        useGuildStore.getState().hydration === "ready" &&
+          useGuildStore.getState().snapshot !== null &&
+          useGuildStore.getState().confirmedEpoch === null,
+        "transient disconnect keeps UI mounted without flashing while fail-closing confirmedEpoch",
       );
       useGuildStore.getState().applyClientEvent({
         kind: "snapshot",
@@ -322,7 +325,12 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
         reconcileActivity: true,
       });
       await waitUntil(
-        () => useGuildStore.getState().hydration === "ready",
+        () =>
+          useGuildStore.getState().confirmedEpoch === 5 &&
+          useGuildStore.getState().confirmedSettings !== null &&
+          Object.keys(useGuildStore.getState().whiteboardsByProject).length >= demoSnapshot.projects.length &&
+          !(SEAT_GPT in useGuildStore.getState().chatByThread) &&
+          (useGuildStore.getState().chatByThread[SEAT_CLAUDE] ?? []).length === 2,
         "Companion reconnect secondary hydration",
       );
 

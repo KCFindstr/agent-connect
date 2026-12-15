@@ -7,11 +7,11 @@ import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { chatEntryKey, isNonActiveUserEntry } from "../../services/chatHistory";
-import { CountBubble, cx } from "../../ui";
+import { CountBubble, PanelErrorBoundary, cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { LiveElapsed, LiveLabel } from "./WorkViews";
-import { isSuppressedPeerMessageToolCall, shouldHideMessageHeader, timelineItems } from "./workSummary";
+import { shouldHideMessageHeader, suppressedPeerMessageToolIds, timelineItems } from "./workSummary";
 
 export interface ChatTimelineProps {
   entries: readonly ChatEntry[];
@@ -133,9 +133,10 @@ export function ChatTimeline({
   const last = entries.at(-1);
   const lastId = last ? chatEntryKey(last) : null;
   const visibleTailId = useMemo(() => {
+    const suppressedIds = suppressedPeerMessageToolIds(entries);
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (entry && entry.kind !== "status" && !isNonActiveUserEntry(entry) && !isSuppressedPeerMessageToolCall(entry)) {
+      if (entry && entry.kind !== "status" && !isNonActiveUserEntry(entry) && !suppressedIds.has(entry.id)) {
         return chatEntryKey(entry);
       }
     }
@@ -490,19 +491,22 @@ export function ChatTimeline({
         ) : (
           items.map((item, index) =>
             item.kind === "work" ? (
-              <WorkGroupCard key={item.key} entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+              <PanelErrorBoundary key={item.key} name="chat_entry" compact>
+                <WorkGroupCard entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+              </PanelErrorBoundary>
             ) : (
-              <ChatEntryCard
-                key={chatEntryKey(item.entry)}
-                entry={item.entry}
-                actions={renderActions?.(item.entry)}
-                richContext={richContext}
-                endedAt={item.endedAt}
-                live={item.live}
-                hideHeader={shouldHideMessageHeader(items, index)}
-                onRetryMessage={onRetryMessage}
-                onEditResendMessage={onEditResendMessage}
-              />
+              <PanelErrorBoundary key={chatEntryKey(item.entry)} name="chat_entry" compact>
+                <ChatEntryCard
+                  entry={item.entry}
+                  actions={renderActions?.(item.entry)}
+                  richContext={richContext}
+                  endedAt={item.endedAt}
+                  live={item.live}
+                  hideHeader={shouldHideMessageHeader(items, index)}
+                  onRetryMessage={onRetryMessage}
+                  onEditResendMessage={onEditResendMessage}
+                />
+              </PanelErrorBoundary>
             ),
           )
         )}

@@ -16,7 +16,7 @@ use crate::tool_command::{ParsedToolCommand, ParsedToolOutput};
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
-pub const CHAT_TEXT_BYTES: usize = 16 * 1024;
+pub const CHAT_TEXT_BYTES: usize = 512 * 1024;
 pub const CHAT_IDENTIFIER_BYTES: usize = 256;
 pub const CHAT_THREAD_KEY_BYTES: usize = 1024;
 
@@ -80,7 +80,7 @@ impl ChatUserDelivery {
             OperationState::Failed => {
                 if has_started {
                     Self::Delivered
-                } else if error_code == Some("indeterminate") {
+                } else if matches!(error_code, Some("INDETERMINATE" | "indeterminate")) {
                     Self::Unknown
                 } else {
                     Self::Failed
@@ -149,6 +149,16 @@ pub enum ChatContent {
     ScheduledWake {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
+    },
+    /// Persisted inter-agent or Guild Master peer exchange card shown in both sender ("to")
+    /// and recipient ("from") seat timelines across reloads and remote Companion sessions.
+    AgentExchange {
+        direction: String,
+        from_seat_id: String,
+        to_seat_id: String,
+        peer_label: String,
+        mode: String,
+        text: String,
     },
 }
 
@@ -339,6 +349,10 @@ pub(super) async fn write_chat_entry_with_session(
             let body = serde_json::to_string(&entry.content)?;
             write_message(conn, epoch, seq, entry, "scheduled_wake", &body).await?;
         }
+        ChatContent::AgentExchange { .. } => {
+            let body = serde_json::to_string(&entry.content)?;
+            write_message(conn, epoch, seq, entry, "agent_exchange", &body).await?;
+        }
         ChatContent::ToolCall {
             tool_name,
             input,
@@ -463,8 +477,8 @@ async fn write_message(
     text: &str,
 ) -> CoreResult<()> {
     sqlx::query(
-        "INSERT INTO messages (id, seat_id, turn_id, seq, process_epoch, cli_version, role, content_md, created_at, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+        "INSERT INTO messages (id, seat_id, turn_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET content_md = excluded.content_md",
     )
     .bind(&entry.id).bind(&entry.seat_id).bind(&entry.turn_id).bind(seq).bind(epoch)
@@ -500,7 +514,7 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
             let error_code: Option<String> = row.try_get("error_code").map_err(storage)?;
             if let Some(state) = operation_state {
                 turn_status = if state == OperationState::Failed
-                    && error_code.as_deref() == Some("indeterminate")
+                    && matches!(error_code.as_deref(), Some("INDETERMINATE" | "indeterminate"))
                 {
                     ChatTurnStatus::Indeterminate
                 } else {
@@ -571,6 +585,12 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .ok()
                 .filter(|content| matches!(content, ChatContent::ScheduledWake { .. }))
                 .ok_or_else(|| CoreError::Storage("invalid scheduled wake chat entry".into()))?
+        }
+        Some("agent_exchange") => {
+            serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
+                .ok()
+                .filter(|content| matches!(content, ChatContent::AgentExchange { .. }))
+                .ok_or_else(|| CoreError::Storage("invalid agent exchange chat entry".into()))?
         }
         None => {
             let meta: ChatEntryMetadata = row
@@ -914,12 +934,16 @@ impl SqliteStore {
             }
         };
         let chat_select = &*CHAT_SELECT;
-        let visibility = "c.seq < ?2
+        let exchange_visibility = agent_exchange_visibility_sql("?4", "?5", false);
+        let visibility = format!(
+            "c.seq < ?2
             AND (?3 = 0 OR s.project_id = c.project_id)
             AND (json_array_length(?4) = 0 OR c.project_id IN (SELECT value FROM json_each(?4)))
             AND (json_array_length(?5) = 0 OR c.seat_id IN (SELECT value FROM json_each(?5)))
+            AND {exchange_visibility}
             AND COALESCE(o.rewound_conversation, 0) = 0
-            AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0";
+            AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0"
+        );
         let query = if request.thread_key.is_some() {
             // Direct index seek for pagination and export. Filter before counting the page.
             format!(
@@ -932,6 +956,7 @@ impl SqliteStore {
                     SELECT c.seq, ROW_NUMBER() OVER (PARTITION BY c.thread_key ORDER BY c.seq DESC) AS pos
                     FROM chat_entries c
                     JOIN seat_instances s ON s.seat_id = c.seat_id
+                    LEFT JOIN messages m ON m.id = c.id
                     LEFT JOIN operations o ON o.op_id = c.operation_id
                     WHERE ?1 IS NULL AND {visibility}
                 )
@@ -1037,7 +1062,8 @@ impl SqliteStore {
                 ChatContent::Thinking { text } => TranscriptItem::ReasoningSummary { text },
                 ChatContent::Activity { .. }
                 | ChatContent::Status { .. }
-                | ChatContent::ScheduledWake { .. } => continue,
+                | ChatContent::ScheduledWake { .. }
+                | ChatContent::AgentExchange { .. } => continue,
                 ChatContent::Diff { summary } => TranscriptItem::FileChange {
                     path: None,
                     summary: None,
@@ -1093,14 +1119,17 @@ impl SqliteStore {
             .transpose()?;
         let seats = seats.map(|ids| serde_json::to_string(&ids)).transpose()?;
         let chat_select = &*CHAT_SELECT;
+        let exchange_visibility = agent_exchange_visibility_sql("?3", "?4", true);
         let sql = format!(
             "WITH visible AS NOT MATERIALIZED (
                 SELECT c.seq, c.id FROM chat_entries c
                 JOIN seat_instances s ON s.seat_id = c.seat_id
+                LEFT JOIN messages m ON m.id = c.id
                 LEFT JOIN operations o ON o.op_id = c.operation_id
                 WHERE c.thread_key = ?1 AND (NOT ?2 OR s.project_id = c.project_id)
                   AND (?3 IS NULL OR c.project_id IN (SELECT value FROM json_each(?3)))
                   AND (?4 IS NULL OR c.seat_id IN (SELECT value FROM json_each(?4)))
+                  AND {exchange_visibility}
                   AND COALESCE(o.rewound_conversation, 0) = 0
                   AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0
              ), hit AS (SELECT seq FROM visible WHERE id = ?5),
@@ -1124,6 +1153,57 @@ impl SqliteStore {
             entries: rows.iter().map(decode_entry).collect::<CoreResult<_>>()?,
         })
     }
+}
+
+/// Shared SQL visibility predicate for persisted `agent_exchange` rows so paginated chat history,
+/// `chat_history_around` windows, and live `AgentMessageSent` events enforce the exact same
+/// both-endpoints authorization semantics before `LIMIT` / cursor counting.
+fn agent_exchange_visibility_sql(
+    projects_param: &str,
+    seats_param: &str,
+    null_means_unscoped: bool,
+) -> String {
+    let proj_unscoped = if null_means_unscoped {
+        format!("{projects_param} IS NULL")
+    } else {
+        format!("json_array_length({projects_param}) = 0")
+    };
+    let seat_unscoped = if null_means_unscoped {
+        format!("{seats_param} IS NULL")
+    } else {
+        format!("json_array_length({seats_param}) = 0")
+    };
+    format!(
+        "(m.role IS NULL OR m.role != 'agent_exchange' OR (
+            ({proj_unscoped} AND {seat_unscoped})
+            OR (
+                json_valid(m.content_md)
+                AND typeof(json_extract(m.content_md, '$.toSeatId')) = 'text'
+                AND json_extract(m.content_md, '$.toSeatId') != ''
+                AND ({seat_unscoped} OR json_extract(m.content_md, '$.toSeatId') IN (SELECT value FROM json_each({seats_param})))
+                AND ({proj_unscoped} OR EXISTS (
+                    SELECT 1 FROM seat_instances peer_to
+                    WHERE peer_to.seat_id = json_extract(m.content_md, '$.toSeatId')
+                      AND peer_to.project_id IN (SELECT value FROM json_each({projects_param}))
+                ))
+                AND (
+                    (json_extract(m.content_md, '$.fromSeatId') = 'human'
+                     AND json_extract(m.content_md, '$.direction') = 'from')
+                    OR (
+                        typeof(json_extract(m.content_md, '$.fromSeatId')) = 'text'
+                        AND json_extract(m.content_md, '$.fromSeatId') != ''
+                        AND json_extract(m.content_md, '$.fromSeatId') != 'human'
+                        AND ({seat_unscoped} OR json_extract(m.content_md, '$.fromSeatId') IN (SELECT value FROM json_each({seats_param})))
+                        AND ({proj_unscoped} OR EXISTS (
+                            SELECT 1 FROM seat_instances peer_from
+                            WHERE peer_from.seat_id = json_extract(m.content_md, '$.fromSeatId')
+                              AND peer_from.project_id IN (SELECT value FROM json_each({projects_param}))
+                        ))
+                    )
+                )
+            )
+        ))"
+    )
 }
 
 #[cfg(test)]
@@ -1168,7 +1248,7 @@ mod tests {
             ChatUserDelivery::from_operation_with_error(
                 OperationState::Failed,
                 false,
-                Some("indeterminate"),
+                Some("INDETERMINATE"),
             ),
             ChatUserDelivery::Unknown
         );

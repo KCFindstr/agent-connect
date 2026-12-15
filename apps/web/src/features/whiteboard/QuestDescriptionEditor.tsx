@@ -623,7 +623,7 @@ export function QuestDescriptionEditor({
           tabIndex={-1}
           aria-hidden="true"
           onChange={handleFileInputChange}
-          className="hidden"
+          className="sr-only"
         />
         {uploading ? (
           <span role="status" className="ms-1 text-[11px] font-semibold text-sky-deep">

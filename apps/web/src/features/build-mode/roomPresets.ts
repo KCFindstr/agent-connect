@@ -50,7 +50,8 @@ export interface LayoutDiffPlan {
   requiredEditCount: number;
 }
 
-export const MAX_LAYOUT_BATCH_EDITS = 256;
+import { MAX_LAYOUT_BATCH_EDITS } from "./layoutLimits";
+export { MAX_LAYOUT_BATCH_EDITS };
 
 export const ROOM_PRESETS: readonly RoomPresetMeta[] = [
   {

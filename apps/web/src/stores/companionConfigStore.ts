@@ -14,6 +14,7 @@ import type { GuildDataState } from "./guild/types";
 export interface PairingChallenge {
   challengeId: string;
   pairingUrl: string;
+  pairingCode?: string | null;
   scopes: string[];
   /** Epoch milliseconds. */
   expiresAt: number;
@@ -129,19 +130,22 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
     startPairing: async (tier) => {
       const { setup, pairingBusy, pairingTier, pairing } = get();
       const effectiveTier = tier ?? pairingTier;
-      if (pairingBusy || !setup.activeOrigin || setup.restartNeeded || !setup.passwordConfigured) return;
+      const needsPassphrase = effectiveTier === "desktop";
+      if (pairingBusy || !setup.activeOrigin || setup.restartNeeded || (needsPassphrase && !setup.passwordConfigured)) return;
       if (pairing) cancelServerChallenge(pairing);
       set({ pairingBusy: true, pairingTier: effectiveTier });
       try {
         const scopes = effectiveTier === "desktop" ? DESKTOP_PAIRING_SCOPES : POCKET_PAIRING_SCOPES;
         const challenge = await useGuildStore.getState().createPairingChallenge(scopes);
         if (challenge) {
+          const demoCode = "DEMO-1234-5678-ABCD";
           set({
             pairing: {
               challengeId: challenge.challengeId,
               pairingUrl: useGuildStore.getState().transportMode === "demo"
-                ? `${setup.activeOrigin}/pair?challenge=${encodeURIComponent(challenge.challengeId)}`
+                ? `${setup.activeOrigin}/pair?challenge=${encodeURIComponent(challenge.challengeId)}&code=${encodeURIComponent(demoCode)}`
                 : challenge.pairingUrl,
+              pairingCode: useGuildStore.getState().transportMode === "demo" ? demoCode : (challenge.pairingCode ?? null),
               scopes: challenge.scopes,
               expiresAt: challenge.expiresAtMs,
             },

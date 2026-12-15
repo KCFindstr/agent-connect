@@ -46,7 +46,7 @@ use self::sse::{parse_vendor_sse_event, ByokVendor, SseFrameParser};
 pub const BYOK_SCHEMA_HASH: &str = "byok-rest-sse-v1";
 const BYOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BYOK_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(45);
-const BYOK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const BYOK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Injected secret lookup abstraction (wired to OS Keychain in `acr-daemon`).
 ///

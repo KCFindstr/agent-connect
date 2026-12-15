@@ -4,8 +4,8 @@ import { packIdForTheme } from "./theme";
 /** Root of served asset packs under `apps/web/public/assets/`. */
 const ASSETS_BASE = `${import.meta.env.BASE_URL}assets`;
 
-/** Default art-pack path served from `apps/web/public/assets/pack-default/`. */
-const PACK_BASE = `${ASSETS_BASE}/pack-default`;
+/** Default art-pack path served from `apps/web/public/assets/pack-fantasy/`. */
+const PACK_BASE = `${ASSETS_BASE}/pack-fantasy`;
 
 /** Absolute URL of the default pack root (no trailing slash). */
 export const PACK_BASE_URL: string = PACK_BASE;
@@ -22,8 +22,8 @@ const THEMED_ICON_PATHS: ReadonlySet<string> = new Set(["icons/icon_shield.webp"
  * Resolve a pack-relative file (e.g. `characters/gemini/head.webp` or `furniture/desk_front.webp`)
  * to its served URL. When `theme` is supplied, `tiles/`, `furniture/`, and theme-overridden crest
  * icons (`icons/icon_shield.webp`) resolve against that theme's scene pack
- * (`pack-modern` / `pack-default` / `pack-cyberpunk`), while shared `characters/`, `portraits/`,
- * and remaining `icons/` resolve against `pack-default`.
+ * (`pack-modern` / `pack-fantasy` / `pack-cyberpunk`), while shared `characters/`, `portraits/`,
+ * and remaining `icons/` resolve against `pack-fantasy`.
  */
 export function packAssetUrl(relativePath: string, theme?: GuildTheme): string {
   const normalized = relativePath.replace(/^\/+/, "");
@@ -32,7 +32,7 @@ export function packAssetUrl(relativePath: string, theme?: GuildTheme): string {
     (normalized.startsWith("tiles/") ||
       normalized.startsWith("furniture/") ||
       THEMED_ICON_PATHS.has(normalized));
-  const path = `${themed ? packIdForTheme(theme) : "pack-default"}/${normalized}`;
+  const path = `${themed ? packIdForTheme(theme) : "pack-fantasy"}/${normalized}`;
   const version = __ASSET_VERSIONS__[path];
   return `${ASSETS_BASE}/${path}${version ? `?v=${version}` : ""}`;
 }

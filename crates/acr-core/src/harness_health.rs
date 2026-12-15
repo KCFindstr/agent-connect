@@ -309,11 +309,29 @@ pub struct HarnessSignInResult {
     pub health: Vec<HarnessHealth>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_setup_schema_v1() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupState {
+    #[serde(default = "default_setup_schema_v1")]
+    pub schema_version: u32,
+    #[serde(default)]
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub last_step: Option<String>,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self {
+            schema_version: default_setup_schema_v1(),
+            completed_at: None,
+            last_step: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -1,11 +1,11 @@
 /** Persona studio: browse this character's personas, preview her lines, and edit, import or export your own. */
 import type { SeatInstance } from "@acr/shared-types";
-import { Check, ClipboardCopy, Copy, Import, Pencil, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, ClipboardCopy, Copy, Import, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import type { Persona } from "../../persona";
+import type { CustomPersonaConflictInfo, Persona, SaveCustomOptions } from "../../persona";
 import {
   DEFAULT_PERSONA_ID,
   PERSONA_LIMITS,
@@ -33,6 +33,14 @@ function newCustomId(): string {
   return `custom.${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+interface FrozenDraftBaseline {
+  readonly scopeKey: string | null;
+  readonly personaId: string;
+  /** `number` when known at open time; `null` when opened from cache before first snapshot. */
+  readonly baseRevision: number | null;
+  readonly isNew: boolean;
+}
+
 const TEXTAREA =
   "min-h-[7rem] w-full resize-y rounded-xl border-2 border-gold bg-parchment-elevated px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-muted focus-visible:ring-[3px] focus-visible:ring-sky/40";
 
@@ -40,12 +48,18 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   const { t, locale } = useI18n();
   const importId = useId();
   const customs = usePersonaStore((state) => state.customs);
+  const activeScopeKey = usePersonaStore((state) => state.activeScopeKey);
+  const hasAuthoritativeSnapshot = usePersonaStore((state) => state.hasAuthoritativeSnapshot);
+  const serverRevisions = usePersonaStore((state) => state.serverRevisions);
+  const conflicts = usePersonaStore((state) => state.conflicts);
   const assign = usePersonaStore((state) => state.assign);
   const saveCustom = usePersonaStore((state) => state.saveCustom);
   const removeCustom = usePersonaStore((state) => state.removeCustom);
+  const discardCustomConflict = usePersonaStore((state) => state.discardCustomConflict);
   const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName ?? "");
   const [selectedId, setSelectedId] = useState(current.id);
   const [draft, setDraft] = useState<Persona | null>(null);
+  const [draftBaseline, setDraftBaseline] = useState<FrozenDraftBaseline | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [importText, setImportText] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -53,11 +67,25 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   const personas = personasForFamily(current.family, customs);
   const selected = personas.find((p) => p.id === selectedId) ?? current;
   const resolvedSelected = withResolvedUserTitle(selected, preferredUserName);
+  const selectedConflict: CustomPersonaConflictInfo | undefined = Object.hasOwn(conflicts, selected.id)
+    ? conflicts[selected.id]
+    : undefined;
+  const orphanedFamilyConflicts = Object.values(conflicts).filter(
+    (entry) =>
+      !personas.some((p) => p.id === entry.personaId) &&
+      entry.localDraft?.family === current.family,
+  );
+
+  const currentRevisionFor = (personaId: string): number | null => {
+    if (Object.hasOwn(serverRevisions, personaId)) return serverRevisions[personaId]!;
+    return hasAuthoritativeSnapshot ? 0 : null;
+  };
 
   useEffect(() => {
     if (!open) return;
     setSelectedId(current.id);
     setDraft(null);
+    setDraftBaseline(null);
     setConfirmDelete(false);
     setImportText(null);
     setImportError(null);
@@ -67,12 +95,43 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   const choose = (id: string): void => {
     setSelectedId(id);
     setDraft(null);
+    setDraftBaseline(null);
     setConfirmDelete(false);
     setImportText(null);
   };
 
-  const store = (persona: Persona): boolean => {
-    if (!saveCustom(persona)) {
+  const beginEditExisting = (persona: Persona): void => {
+    setDraft(persona);
+    setDraftBaseline({
+      scopeKey: activeScopeKey,
+      personaId: persona.id,
+      baseRevision: currentRevisionFor(persona.id),
+      isNew: false,
+    });
+  };
+
+  const beginCreateDraft = (persona: Persona): void => {
+    setDraft(persona);
+    setDraftBaseline({
+      scopeKey: activeScopeKey,
+      personaId: persona.id,
+      baseRevision: 0,
+      isNew: true,
+    });
+  };
+
+  const store = (persona: Persona, options?: SaveCustomOptions): boolean => {
+    const scopeMismatch =
+      options?.scopeKey !== undefined &&
+      options.scopeKey !== null &&
+      activeScopeKey !== null &&
+      options.scopeKey !== activeScopeKey;
+    if (scopeMismatch) {
+      // Surface the conflict toast without touching the active DB or discarding the editor draft!
+      saveCustom(persona, options);
+      return false;
+    }
+    if (!saveCustom(persona, options)) {
       pushToast({ tone: "warning", title: t("persona.studio.full", { max: PERSONA_LIMITS.customs }) });
       return false;
     }
@@ -80,9 +139,40 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     return true;
   };
 
-  const save = (): void => {
+  const save = (forceOverwrite = false): void => {
     const clean = draft ? parseCustomPersona(draft) : null;
-    if (clean) store(clean);
+    if (!clean) return;
+    const options: SaveCustomOptions = forceOverwrite
+      ? { scopeKey: activeScopeKey, forceOverwrite: true }
+      : {
+          ...(draftBaseline ? { scopeKey: draftBaseline.scopeKey, baseRevision: draftBaseline.baseRevision } : {}),
+        };
+    store(clean, options);
+  };
+
+  const saveDraftAsCopy = (source: Persona, discardSourceConflictId?: string): void => {
+    const clean = parseCustomPersona({ ...source, id: newCustomId() });
+    if (!clean) return;
+    if (store(clean, { scopeKey: activeScopeKey, baseRevision: 0 }) && discardSourceConflictId) {
+      discardCustomConflict(discardSourceConflictId);
+    }
+  };
+
+  const reloadDraftFromServer = (): void => {
+    if (!draftBaseline) return;
+    const latest = customs.find((p) => p.id === draftBaseline.personaId);
+    if (!latest) {
+      setDraft(null);
+      setDraftBaseline(null);
+      return;
+    }
+    setDraft(latest);
+    setDraftBaseline({
+      scopeKey: activeScopeKey,
+      personaId: latest.id,
+      baseRevision: currentRevisionFor(latest.id),
+      isNew: false,
+    });
   };
 
   const applyImport = (): void => {
@@ -95,20 +185,50 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     const parsed = typeof raw === "object" && raw !== null ? parseCustomPersona({ ...raw, id: newCustomId() }) : null;
     if (!parsed) setImportError(t("persona.studio.importError"));
     else if (parsed.family !== current.family) setImportError(t("persona.studio.importFamily"));
-    else store(parsed);
+    else store(parsed, { scopeKey: activeScopeKey, baseRevision: 0 });
   };
+
+  const draftLiveServerPersona = draftBaseline ? (customs.find((p) => p.id === draftBaseline.personaId) ?? null) : null;
+  const draftLiveServerRev = draftBaseline && Object.hasOwn(serverRevisions, draftBaseline.personaId)
+    ? serverRevisions[draftBaseline.personaId]
+    : undefined;
+  const draftDrift: "scope_changed" | "updated" | "deleted" | null = (() => {
+    if (!draft || !draftBaseline || draftBaseline.isNew) return null;
+    if (draftBaseline.scopeKey !== null && activeScopeKey !== null && draftBaseline.scopeKey !== activeScopeKey) {
+      return "scope_changed";
+    }
+    if (hasAuthoritativeSnapshot) {
+      if (draftBaseline.baseRevision === null && draftLiveServerRev !== undefined) return "updated";
+      if (draftBaseline.baseRevision !== null) {
+        if (draftLiveServerRev !== undefined && draftLiveServerRev !== draftBaseline.baseRevision) return "updated";
+        if (draftLiveServerRev === undefined && draftBaseline.baseRevision > 0) return "deleted";
+      }
+    }
+    return null;
+  })();
 
   const inUse = selected.id === current.id;
   const draftValid = draft !== null && parseCustomPersona(draft) !== null;
 
   const footer = draft ? (
     <div className="flex flex-wrap justify-end gap-2">
-      <GuildButton size="sm" variant="ghost" onClick={() => setDraft(null)}>
+      <GuildButton size="sm" variant="ghost" onClick={() => { setDraft(null); setDraftBaseline(null); }}>
         {t("persona.studio.discard")}
       </GuildButton>
-      <GuildButton size="sm" variant="gold" leadingIcon={<Check />} disabled={!draftValid} onClick={save}>
-        {t("common.save")}
-      </GuildButton>
+      {draftDrift === "updated" ? (
+        <GuildButton size="sm" variant="sky" leadingIcon={<RefreshCw />} onClick={reloadDraftFromServer}>
+          {t("persona.studio.conflictReloadServer")}
+        </GuildButton>
+      ) : null}
+      {(draftDrift === "deleted" || draftDrift === "scope_changed") && draftValid && draft ? (
+        <GuildButton size="sm" variant="gold" leadingIcon={<Copy />} onClick={() => saveDraftAsCopy(draft, draftDrift === "deleted" ? draftBaseline?.personaId : undefined)}>
+          {t("persona.studio.conflictSaveAsCopy")}
+        </GuildButton>
+      ) : (
+        <GuildButton size="sm" variant="gold" leadingIcon={<Check />} disabled={!draftValid} onClick={() => save(false)}>
+          {t("common.save")}
+        </GuildButton>
+      )}
     </div>
   ) : (
     <div className="flex flex-wrap justify-end gap-2">
@@ -120,12 +240,12 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
           size="sm"
           variant="sky"
           leadingIcon={<Copy />}
-          onClick={() => setDraft(duplicatePersona(selected, newCustomId(), { en: "(copy)", zh: "（副本）" }, preferredUserName))}
+          onClick={() => beginCreateDraft(duplicatePersona(selected, newCustomId(), { en: "(copy)", zh: "（副本）" }, preferredUserName))}
         >
           {t("persona.studio.duplicate")}
         </GuildButton>
       ) : (
-        <GuildButton size="sm" variant="sky" leadingIcon={<Pencil />} onClick={() => setDraft(selected)}>
+        <GuildButton size="sm" variant="sky" leadingIcon={<Pencil />} onClick={() => beginEditExisting(selected)}>
           {t("persona.studio.edit")}
         </GuildButton>
       )}
@@ -164,6 +284,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                   {persona.id === current.id ? <GuildBadge size="sm" tone="mint">{t("persona.studio.inUse")}</GuildBadge> : null}
                   {persona.id === DEFAULT_PERSONA_ID[persona.family] ? <GuildBadge size="sm" tone="gold">{t("persona.studio.default")}</GuildBadge> : null}
                   {persona.builtIn ? null : <GuildBadge size="sm" tone="sky">{t("persona.studio.custom")}</GuildBadge>}
+                  {Object.hasOwn(conflicts, persona.id) ? <GuildBadge size="sm" tone="rose">{t("persona.studio.conflictBadge")}</GuildBadge> : null}
                 </span>
               </button>
             );
@@ -191,9 +312,137 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
         </nav>
 
         {draft ? (
-          <PersonaEditor draft={draft} onChange={setDraft} />
+          <div className="flex min-w-0 flex-col gap-3">
+            {draftDrift !== null ? (
+              <div role="alert" className="flex flex-col gap-2 rounded-2xl border-2 border-rose bg-rose/10 p-3">
+                <p className="pcr-display flex items-center gap-1.5 text-[13.5px] text-rose-deep">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  {draftDrift === "deleted"
+                    ? t("persona.studio.conflictDeletedTitle")
+                    : draftDrift === "scope_changed"
+                      ? t("persona.studio.conflictScopeChangedTitle")
+                      : t("persona.studio.conflictUpdatedTitle")}
+                </p>
+                <p className="text-[12.5px] leading-snug text-ink-soft">
+                  {draftDrift === "deleted"
+                    ? t("persona.studio.conflictDeletedBody")
+                    : draftDrift === "scope_changed"
+                      ? t("persona.studio.conflictScopeChangedBody")
+                      : t("persona.studio.conflictUpdatedBody")}
+                </p>
+                {draftDrift === "updated" && draftLiveServerPersona ? (
+                  <p className="rounded-xl bg-parchment-elevated px-2.5 py-1.5 text-[12px] text-ink-soft">
+                    <strong className="text-ink">{t("persona.studio.conflictServerPreview")}: </strong>
+                    {pickText(draftLiveServerPersona.name, locale)} ({pickText(draftLiveServerPersona.voice, locale) || t("common.empty")})
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  {draftDrift === "updated" ? (
+                    <>
+                      <GuildButton size="xs" variant="sky" leadingIcon={<RefreshCw />} onClick={reloadDraftFromServer}>
+                        {t("persona.studio.conflictReloadServer")}
+                      </GuildButton>
+                      <GuildButton size="xs" variant="rose" disabled={!draftValid} onClick={() => save(true)}>
+                        {t("persona.studio.conflictOverwriteServer")}
+                      </GuildButton>
+                    </>
+                  ) : null}
+                  {draftValid ? (
+                    <GuildButton size="xs" variant="gold" leadingIcon={<Copy />} onClick={() => saveDraftAsCopy(draft, draftDrift === "scope_changed" ? undefined : draftBaseline?.personaId)}>
+                      {t("persona.studio.conflictSaveAsCopy")}
+                    </GuildButton>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+            <PersonaEditor draft={draft} onChange={setDraft} />
+          </div>
         ) : (
           <article className="flex min-w-0 flex-col gap-3">
+            {selectedConflict ? (
+              <div role="alert" className="flex flex-col gap-2 rounded-2xl border-2 border-rose bg-rose/10 p-3">
+                <p className="pcr-display flex items-center gap-1.5 text-[13.5px] text-rose-deep">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  {t("persona.studio.conflictBannerTitle")}
+                </p>
+                <p className="text-[12.5px] leading-snug text-ink-soft">
+                  {t("persona.studio.conflictBannerBody")}
+                </p>
+                {selectedConflict.localDraft ? (
+                  <p className="rounded-xl bg-parchment-elevated px-2.5 py-1.5 text-[12px] text-ink-soft">
+                    <strong className="text-ink">{t("persona.studio.conflictLocalDraft")}: </strong>
+                    {pickText(selectedConflict.localDraft.name, locale)} ({pickText(selectedConflict.localDraft.voice, locale) || t("common.empty")})
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  <GuildButton size="xs" variant="sky" onClick={() => discardCustomConflict(selectedConflict.personaId)}>
+                    {t("persona.studio.conflictKeepServer")}
+                  </GuildButton>
+                  {selectedConflict.localDraft ? (
+                    <>
+                      <GuildButton
+                        size="xs"
+                        variant="ghost"
+                        leadingIcon={<Pencil />}
+                        onClick={() => {
+                          setDraft(selectedConflict.localDraft!);
+                          setDraftBaseline({
+                            scopeKey: selectedConflict.scopeKey,
+                            personaId: selectedConflict.personaId,
+                            baseRevision: selectedConflict.baseRevision ?? null,
+                            isNew: false,
+                          });
+                        }}
+                      >
+                        {t("persona.studio.conflictEditDraft")}
+                      </GuildButton>
+                      <GuildButton
+                        size="xs"
+                        variant="rose"
+                        onClick={() => store(selectedConflict.localDraft!, { scopeKey: activeScopeKey, forceOverwrite: true })}
+                      >
+                        {t("persona.studio.conflictOverwriteServer")}
+                      </GuildButton>
+                      <GuildButton
+                        size="xs"
+                        variant="gold"
+                        leadingIcon={<Copy />}
+                        onClick={() => saveDraftAsCopy(selectedConflict.localDraft!, selectedConflict.personaId)}
+                      >
+                        {t("persona.studio.conflictSaveAsCopy")}
+                      </GuildButton>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+            {orphanedFamilyConflicts.map((orphan) => (
+              <div key={orphan.personaId} role="alert" className="flex flex-col gap-2 rounded-2xl border-2 border-rose bg-rose/10 p-3">
+                <p className="pcr-display flex items-center gap-1.5 text-[13.5px] text-rose-deep">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  {t("persona.studio.conflictDeletedTitle")}
+                </p>
+                <p className="text-[12.5px] leading-snug text-ink-soft">
+                  {t("persona.studio.conflictDeletedBody")}
+                </p>
+                {orphan.localDraft ? (
+                  <p className="rounded-xl bg-parchment-elevated px-2.5 py-1.5 text-[12px] text-ink-soft">
+                    <strong className="text-ink">{t("persona.studio.conflictLocalDraft")}: </strong>
+                    {pickText(orphan.localDraft.name, locale)} ({pickText(orphan.localDraft.voice, locale) || t("common.empty")})
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  {orphan.localDraft ? (
+                    <GuildButton size="xs" variant="gold" leadingIcon={<Copy />} onClick={() => saveDraftAsCopy(orphan.localDraft!, orphan.personaId)}>
+                      {t("persona.studio.conflictSaveAsCopy")}
+                    </GuildButton>
+                  ) : null}
+                  <GuildButton size="xs" variant="ghost" onClick={() => discardCustomConflict(orphan.personaId)}>
+                    {t("persona.studio.discard")}
+                  </GuildButton>
+                </div>
+              </div>
+            ))}
             <header className="flex items-start gap-3">
               <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} size="lg" showCrown={false} />
               <div className="flex min-w-0 flex-col gap-1">
@@ -231,7 +480,17 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                 <p className="pcr-display text-[14px] text-rose-deep">{t("persona.studio.deleteConfirm", { name: pickText(selected.name, locale) })}</p>
                 <p className="mt-1 text-[12.5px] text-ink-soft">{t("persona.studio.deleteBody")}</p>
                 <div className="mt-2 flex flex-wrap gap-2">
-                  <GuildButton size="sm" variant="rose" onClick={() => { removeCustom(selected.id); choose(selected.id === current.id ? DEFAULT_PERSONA_ID[current.family] : current.id); }}>
+                  <GuildButton
+                    size="sm"
+                    variant="rose"
+                    onClick={() => {
+                      removeCustom(selected.id, {
+                        scopeKey: activeScopeKey,
+                        baseRevision: currentRevisionFor(selected.id),
+                      });
+                      choose(selected.id === current.id ? DEFAULT_PERSONA_ID[current.family] : current.id);
+                    }}
+                  >
                     {t("persona.studio.delete")}
                   </GuildButton>
                   <GuildButton size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>

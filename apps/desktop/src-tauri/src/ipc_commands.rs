@@ -51,6 +51,8 @@ pub struct CreatePairingChallengeResponse {
     pub expires_at_ms: i64,
     pub pairing_url: String,
     pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -510,6 +512,7 @@ pub async fn create_pairing_challenge(
         expires_at_ms: ch.expires_at.timestamp_millis(),
         pairing_url,
         scopes: ch.authorized_scopes,
+        pairing_code: ch.pairing_code,
     })
 }
 
@@ -1071,6 +1074,52 @@ pub async fn set_seat_persona(
             expected_revision,
             persona,
             expected_daemon_epoch,
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_custom_personas(
+    daemon: State<'_, DaemonHandle>,
+) -> Result<Vec<acr_core::persona::CustomPersona>, CoreRejection> {
+    daemon
+        .list_custom_personas(&Principal::Desktop)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn save_custom_persona(
+    daemon: State<'_, DaemonHandle>,
+    persona: acr_core::persona::CustomPersona,
+    expected_daemon_epoch: DaemonEpoch,
+    expected_revision: Option<i64>,
+) -> Result<acr_core::persona::CustomPersona, CoreRejection> {
+    daemon
+        .save_custom_persona(
+            &Principal::Desktop,
+            persona,
+            expected_daemon_epoch,
+            expected_revision,
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn delete_custom_persona(
+    daemon: State<'_, DaemonHandle>,
+    persona_id: String,
+    expected_daemon_epoch: DaemonEpoch,
+    expected_revision: Option<i64>,
+) -> Result<bool, CoreRejection> {
+    daemon
+        .delete_custom_persona(
+            &Principal::Desktop,
+            &persona_id,
+            expected_daemon_epoch,
+            expected_revision,
         )
         .await
         .map_err(|e| e.to_wire_rejection())

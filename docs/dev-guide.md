@@ -29,7 +29,7 @@ agent-connect/
 │   ├── desktop/src-tauri/   # Tauri v2 desktop shell, ACL permissions, tray, preview WebView
 │   └── web/                 # Vite + React 19 + Tailwind CSS + Zustand + Three.js frontend
 ├── assets/
-│   ├── pack-default/        # Core character rigs, portraits, UI icons, fantasy hall (CC BY-NC-SA 4.0)
+│   ├── pack-fantasy/        # Core character rigs, portraits, UI icons, fantasy hall (CC BY-NC-SA 4.0)
 │   ├── pack-modern/         # Modern Studio 3D scene pack (CC BY-NC-SA 4.0)
 │   └── pack-cyberpunk/      # Cyberpunk Loft 3D scene pack (CC BY-NC-SA 4.0)
 ├── crates/
@@ -128,7 +128,8 @@ pnpm package:desktop
 
 Releases are automated via GitHub Actions with workflow-level `permissions: contents: read` (only the `publish` job elevates to `contents: write`):
 
-- **Version Bump & Tag Integrity Checks:** Before tagging a release, bump the version in `Cargo.toml` (`[workspace.package].version`), `apps/desktop/src-tauri/tauri.conf.json`, `apps/web/package.json`, and root `package.json`. The `prepare` job fails fast if any manifest disagrees with the release tag or if an existing remote tag points to a different commit.
+- **Version Bump & Tag Integrity Checks:** Before tagging a release, bump the version in `Cargo.toml` (`[workspace.package].version`), `apps/desktop/src-tauri/tauri.conf.json`, `apps/web/package.json`, `packages/shared-types/package.json`, and root `package.json`. The `prepare` job fails fast if any manifest disagrees with the release tag or if an existing remote tag points to a different commit.
+- **Continuous Integration (`.github/workflows/ci.yml`):** Pull requests and pushes to `main` automatically run `pnpm typecheck`, `pnpm test:web`, `pnpm build:web`, and Rust workspace checks (`cargo check --workspace --tests` plus `acr-core`, `acr-drivers`, and `acr-daemon` tests).
 - **Triggers:** Pushing a SemVer tag matching `v*` (for example `v0.2.0` or `v0.2.0-rc.1`) or triggering the workflow manually via **`workflow_dispatch`** (supporting optional `tag`, `prerelease`, `draft`, and `build_only` inputs).
 - **Build Rehearsal:** Run **Release** on the default branch with `build_only` selected to upload installers as workflow artifacts and warm pnpm/Rust caches without publishing to GitHub Releases.
 - **Build, Signing & Publish Matrix:** Builds `@acr/web`, runs `node tools/desktop/prepare-sidecar.mjs <target>`, builds Tauri bundles across **Windows x64** (multi-language NSIS `.exe`), **macOS arm64 + x64** (`.dmg` installers plus `.app.tar.gz` updater bundles), and **Linux x64** (`.AppImage`, `.deb`, `.rpm`) with `productName: "Agent Connect ReCode"`, signs updater artifacts with `TAURI_SIGNING_PRIVATE_KEY` (minisign), generates `latest.json`, verifies every platform signature and signed version against the embedded public key via `node tools/desktop/verify-updater-manifest.mjs release-assets apps/desktop/src-tauri/tauri.conf.json`, generates `SHA256SUMS.txt`, and publishes via `gh release`. Unsigned OS code-signing builds work out of the box; optional Apple notarization and Windows signing secrets are documented in `.github/workflows/release.yml`.

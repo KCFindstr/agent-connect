@@ -295,9 +295,9 @@ impl SqliteStore {
         let mut tx = self.pool().begin().await.map_err(storage)?;
         let now = Utc::now().to_rfc3339();
         if let Some(resume) = resume {
-            sqlx::query("INSERT INTO claude_rewind_resume (seat_id, source_session, resume_at, fork_id)
-                VALUES (?, ?, ?, ?) ON CONFLICT(seat_id) DO UPDATE SET
-                source_session = excluded.source_session, resume_at = excluded.resume_at, fork_id = excluded.fork_id")
+            sqlx::query("INSERT INTO seat_rewind_resume (seat_id, harness, source_session, resume_at, fork_id)
+                VALUES (?, 'claude_code', ?, ?, ?) ON CONFLICT(seat_id) DO UPDATE SET
+                harness = excluded.harness, source_session = excluded.source_session, resume_at = excluded.resume_at, fork_id = excluded.fork_id")
                 .bind(seat_id).bind(&resume.source_session).bind(&resume.resume_at).bind(&resume.fork_id)
                 .execute(&mut *tx).await.map_err(storage)?;
         }
@@ -415,7 +415,7 @@ impl SqliteStore {
         seat_id: &str,
     ) -> CoreResult<Option<ClaudeRewindResume>> {
         let row = sqlx::query(
-            "SELECT source_session, resume_at, fork_id FROM claude_rewind_resume WHERE seat_id = ?",
+            "SELECT source_session, resume_at, fork_id FROM seat_rewind_resume WHERE seat_id = ? AND harness = 'claude_code'",
         )
         .bind(seat_id)
         .fetch_optional(self.pool())
@@ -430,7 +430,7 @@ impl SqliteStore {
 
     pub async fn finish_claude_rewind(&self, seat_id: &str, session_id: &str) -> CoreResult<()> {
         sqlx::query(
-            "DELETE FROM claude_rewind_resume WHERE seat_id = ? AND source_session <> ?
+            "DELETE FROM seat_rewind_resume WHERE seat_id = ? AND harness = 'claude_code' AND source_session <> ?
             AND (resume_at IS NULL OR fork_id = ?)",
         )
         .bind(seat_id)

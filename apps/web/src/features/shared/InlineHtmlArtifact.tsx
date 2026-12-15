@@ -90,7 +90,9 @@ function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef }: HtmlF
     ? new URLSearchParams({ heightToken: inline.heightToken, ...inline.theme }).toString()
     : escapeToken ? `escapeToken=${encodeURIComponent(escapeToken)}` : "";
   const src = url && params ? `${url}${url.includes("?") ? "&" : "?"}${params}` : url;
-  const frameKey = src ? `url:${handle?.previewId ?? src}:${handle?.externalAllowed ? "1" : "0"}` : "srcdoc";
+  const frameKey = src
+    ? `url:${handle?.previewId ?? src}:${handle?.externalAllowed ? "1" : "0"}`
+    : `srcdoc:${inline?.heightToken ?? escapeToken ?? ""}`;
   return (
     <iframe
       key={frameKey}

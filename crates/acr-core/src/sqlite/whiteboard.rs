@@ -221,6 +221,7 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         let items = super::inbox::NewInboxMessage {
+            epoch: self.daemon_epoch,
             project: &target_project,
             sender: Some(sender_seat_id.as_str()),
             name: author_label,
@@ -390,6 +391,7 @@ impl SqliteStore {
         let pending = match (delivery, root_causal_id) {
             (Some(kind), Some(root)) => {
                 super::inbox::NewInboxMessage {
+                    epoch: self.daemon_epoch,
                     project: project_id,
                     sender: author_seat_id.map(String::as_str),
                     name: author_label,
@@ -1538,7 +1540,7 @@ impl SqliteStore {
         Ok(project_id)
     }
 
-    /// Persists an immutable SHA-256 content-addressed artifact record (omitting internal `blob_path` from DTO, P1-9).
+    /// Persists an immutable SHA-256 content-addressed artifact record.
     #[allow(clippy::too_many_arguments)]
     pub async fn pin_whiteboard_artifact(
         &self,
@@ -1548,7 +1550,7 @@ impl SqliteStore {
         byte_size: i64,
         mime_type: &str,
         provenance: ArtifactProvenance,
-        internal_blob_path: &str,
+        _internal_blob_path: &str,
         pinned_by_seat_id: Option<&SeatId>,
     ) -> CoreResult<WhiteboardArtifact> {
         self.pin_whiteboard_artifact_authorized(
@@ -1559,7 +1561,7 @@ impl SqliteStore {
             byte_size,
             mime_type,
             provenance,
-            internal_blob_path,
+            _internal_blob_path,
             pinned_by_seat_id,
         )
         .await
@@ -1577,7 +1579,7 @@ impl SqliteStore {
         byte_size: i64,
         mime_type: &str,
         provenance: ArtifactProvenance,
-        internal_blob_path: &str,
+        _internal_blob_path: &str,
         pinned_by_seat_id: Option<&SeatId>,
     ) -> CoreResult<WhiteboardArtifact> {
         let now = Utc::now();
@@ -1628,8 +1630,8 @@ impl SqliteStore {
         }
 
         sqlx::query(
-            "INSERT INTO whiteboard_artifacts (artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, blob_path, pinned_by_seat_id, created_at, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO whiteboard_artifacts (artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&artifact_id)
         .bind(project_id)
@@ -1642,7 +1644,6 @@ impl SqliteStore {
         .bind(&branch)
         .bind(&commit_sha)
         .bind(&rel_path)
-        .bind(internal_blob_path)
         .bind(pinned_by_seat_id)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())

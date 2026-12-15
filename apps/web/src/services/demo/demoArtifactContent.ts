@@ -250,7 +250,7 @@ export async function readDemoArtifact(
   if (!entry) throw new DaemonClientError("NOT_FOUND", "Artifact not found");
   const text = (locale === "zh-CN" ? TEXT_BY_ID_ZH.get(artifactId) : undefined) ?? TEXT_BY_ID.get(artifactId);
   if (text !== undefined) return { mime: entry.mimeType, bytes: new TextEncoder().encode(text) };
-  const response = await fetch("/assets/pack-default/icons/icon_shield.webp");
+  const response = await fetch("/assets/pack-fantasy/icons/icon_shield.webp");
   if (!response.ok) throw new DaemonClientError("NOT_FOUND", "Artifact not found");
   return { mime: entry.mimeType, bytes: new Uint8Array(await response.arrayBuffer()) };
 }

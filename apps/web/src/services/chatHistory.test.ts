@@ -121,6 +121,22 @@ export function runChatHistoryTests(): number {
     "turn error entry projects as system author with full CLI error text",
   );
 
+  const interruptedNotice: ChatWireEntry = {
+    ...assistant,
+    id: "interrupted-op-1",
+    seq: 5,
+    turnStatus: "indeterminate",
+    text: "Halfway reply",
+    truncated: true,
+  };
+  const interruptedUi = chatEntryForUi(interruptedNotice);
+  check(
+    interruptedUi.kind === "message" &&
+      interruptedUi.text.includes("Halfway reply") &&
+      interruptedUi.text.includes("Response interrupted before completion"),
+    "indeterminate truncated assistant reply uses interrupted notice instead of generic truncation",
+  );
+
   const attachment: PromptAttachment = {
     attachmentId: "attachment-1", name: "notes.txt", mime: "text/plain", kind: "text",
     sizeBytes: 4, width: null, height: null, available: true, createdAt: time,

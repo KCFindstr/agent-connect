@@ -9,6 +9,7 @@
 import type { CampusSnapshot, DaemonEpoch } from "@acr/shared-types";
 
 import { DaemonClientError } from "./errors";
+import { nextSnapshotOrderSeq, tagSnapshotFetchStartedSeq } from "./snapshotOrder";
 
 export interface EpochTagged {
   daemonEpoch: DaemonEpoch;
@@ -73,6 +74,7 @@ export function createSnapshotRefresher<T extends EpochTagged = CampusSnapshot>(
     const myScope = scopeGen;
     requestGen += 1;
     const gen = requestGen;
+    const fetchStartedSeq = nextSnapshotOrderSeq();
     const promise = fetch()
       .then(
         (snapshot) => {
@@ -87,6 +89,11 @@ export function createSnapshotRefresher<T extends EpochTagged = CampusSnapshot>(
             );
           }
           if (accept(myScope, gen, snapshot)) {
+            tagSnapshotFetchStartedSeq(snapshot, fetchStartedSeq);
+            const rawCustoms = (snapshot as { customPersonas?: unknown }).customPersonas;
+            if (Array.isArray(rawCustoms)) {
+              tagSnapshotFetchStartedSeq(rawCustoms, fetchStartedSeq);
+            }
             publish(snapshot);
             return snapshot;
           }

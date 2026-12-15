@@ -63,6 +63,15 @@ fn built_in(harness: HarnessKind) -> CoreResult<&'static str> {
     }
 }
 
+fn default_driver_id_for_harness(harness: HarnessKind) -> Option<String> {
+    match harness {
+        HarnessKind::Codex => Some("codex".to_owned()),
+        HarnessKind::ClaudeCode => Some("claude-code".to_owned()),
+        HarnessKind::Acp => Some("acp-antigravity".to_owned()),
+        HarnessKind::Byok => Some("byok".to_owned()),
+    }
+}
+
 fn validate_name(value: &str) -> CoreResult<&str> {
     let name = value.trim();
     if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
@@ -471,6 +480,7 @@ impl SqliteStore {
             preset_id,
             display_name: name.to_owned(),
             harness: settings.harness,
+            driver_id: default_driver_id_for_harness(settings.harness),
             canonical_model_family: settings.family.to_ascii_lowercase(),
             model_slug: settings.model_id,
             effort: settings.effort,
@@ -1044,7 +1054,7 @@ impl SqliteStore {
         .rows_affected();
         if updated != 1 {
             return Err(CoreError::rejected(
-                RejectionCode::WorkspaceUntrusted,
+                RejectionCode::UntrustedWorkspace,
                 "Project folder identity changed",
             ));
         }

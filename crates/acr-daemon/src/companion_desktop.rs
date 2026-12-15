@@ -24,7 +24,7 @@ use acr_core::management::{
     CreateSeatPresetDraft, CreateSeatRequest, ForkSeatRequest, ProjectTrustInspection,
     RestoreSeatRequest, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest,
 };
-use acr_core::persona::{SeatPersona, SeatPersonaRecord};
+use acr_core::persona::{CustomPersona, SeatPersona, SeatPersonaRecord};
 use acr_core::policy::Principal;
 use acr_core::project_actions::{ProjectAction, SaveProjectAction};
 use acr_core::review::{
@@ -41,7 +41,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -171,6 +171,14 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
         .route(
             "/api/v1/seats/{seat_id}/persona",
             post(set_seat_persona_handler),
+        )
+        .route(
+            "/api/v1/custom-personas",
+            get(list_custom_personas_handler).put(save_custom_persona_handler),
+        )
+        .route(
+            "/api/v1/custom-personas/{persona_id}",
+            delete(delete_custom_persona_handler),
         )
         .route(
             "/api/v1/projects/{project_id}/retired-seats",
@@ -333,8 +341,13 @@ async fn complete_host_path_handler(
             "invalid path completion query parameters",
         ))
     })?;
+    let blocked_roots = state.daemon.remote_host_blocked_roots();
     let result = tokio::task::spawn_blocking(move || {
-        crate::path_completion::complete_rich(&query.prefix, query.mode)
+        crate::path_completion::complete_rich_for_remote(
+            &query.prefix,
+            query.mode,
+            &blocked_roots,
+        )
     })
     .await
     .map_err(|err| map_error_response(CoreError::Storage(err.to_string())))?;
@@ -353,6 +366,21 @@ async fn inspect_repository_handler(
     Json(body): Json<InspectRepoBody>,
 ) -> Result<Json<RepositoryInspection>, DesktopHttpErr> {
     let _principal = authenticate_desktop_write(&state, &headers).await?;
+    let path_buf = std::path::PathBuf::from(body.path.trim());
+    let blocked_roots = state.daemon.remote_host_blocked_roots();
+    tokio::task::spawn_blocking(move || {
+        let normalized_input =
+            acr_core::artifact_fs::normalize_windows_verbatim_prefix(&path_buf)?;
+        let canon = normalized_input
+            .canonicalize()
+            .ok()
+            .and_then(|p| acr_core::artifact_fs::normalize_windows_verbatim_prefix(&p).ok())
+            .unwrap_or(normalized_input);
+        acr_core::artifact_fs::check_project_repo_root_allowed(&canon, &blocked_roots)
+    })
+    .await
+    .map_err(|err| map_error_response(CoreError::Storage(err.to_string())))?
+    .map_err(map_error_response)?;
     crate::repository_inspection::inspect_repository(&body.path)
         .await
         .map(Json)
@@ -782,6 +810,75 @@ async fn set_seat_persona_handler(
         .await
         .map(Json)
         .map_err(map_error_response)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCustomPersonaBody {
+    persona: CustomPersona,
+    expected_daemon_epoch: DaemonEpoch,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteCustomPersonaQuery {
+    expected_daemon_epoch: DaemonEpoch,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+}
+
+async fn list_custom_personas_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CustomPersona>>, DesktopHttpErr> {
+    let principal = authenticate_desktop_read(&state, &headers).await?;
+    state
+        .daemon
+        .list_custom_personas(&principal)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn save_custom_persona_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<SaveCustomPersonaBody>,
+) -> Result<Json<CustomPersona>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .save_custom_persona(
+            &principal,
+            body.persona,
+            body.expected_daemon_epoch,
+            body.expected_revision,
+        )
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn delete_custom_persona_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(persona_id): Path<String>,
+    Query(query): Query<DeleteCustomPersonaQuery>,
+) -> Result<Json<serde_json::Value>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    let deleted = state
+        .daemon
+        .delete_custom_persona(
+            &principal,
+            &persona_id,
+            query.expected_daemon_epoch,
+            query.expected_revision,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 async fn list_retired_seats_handler(
@@ -1307,6 +1404,14 @@ async fn artifact_frame_handler(
     Path(rest): Path<String>,
     query: Result<Query<ArtifactFrameHttpQuery>, QueryRejection>,
 ) -> Result<Response<axum::body::Body>, DesktopHttpErr> {
+    // Sandboxed HTML frames (`sandbox allow-scripts`) run in an opaque `null` origin and do not
+    // send `SameSite=Strict` cookies on subresource loads. Route `/_ws/<scopeToken>/*` through
+    // the high-entropy short-lived server scope token + live device revocation check instead.
+    if rest.trim_start_matches('/').starts_with("_ws/") {
+        return Ok(
+            crate::artifact_preview::serve_remote_workspace_subresource(&state.daemon, &rest).await,
+        );
+    }
     let principal = authenticate_desktop_read(&state, &headers).await?;
     let q = query.map(|Query(q)| q).unwrap_or_default();
     let frame_query = InlineFrameQuery {
@@ -1323,6 +1428,7 @@ async fn artifact_frame_handler(
         crate::artifact_preview::serve_remote_artifact_frame(
             &state.daemon,
             &principal,
+            &state.allowed_origin,
             &rest,
             &frame_query,
         )

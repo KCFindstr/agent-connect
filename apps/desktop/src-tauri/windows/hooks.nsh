@@ -14,7 +14,8 @@
     ${EndIf}
     RmDir /r "$PROFILE\.agent-connect"
     RmDir /r "$LOCALAPPDATA\agent-connect"
+    RmDir /r "$LOCALAPPDATA\com.rabimimi.acr"
     RmDir /r "$LOCALAPPDATA\dev.agentconnect.recode"
-    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "cmdkey /list | Select-String -Pattern 'dev\.agentconnect\.recode' | ForEach-Object { if ($$_.Line -match 'LegacyGeneric:target=(.+)$$') { cmdkey /delete:$$Matches[1].Trim() | Out-Null } elseif ($$_.Line -match '([^\s=]*dev\.agentconnect\.recode[^\s]*)') { cmdkey /delete:$$Matches[1].Trim() | Out-Null } }"`
+    nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "cmdkey /list | Select-String -Pattern '(com\.rabimimi\.acr|dev\.agentconnect\.recode)' | ForEach-Object { if ($$_.Line -match 'LegacyGeneric:target=(.+)$$') { cmdkey /delete:$$Matches[1].Trim() | Out-Null } elseif ($$_.Line -match '([^\s=]*(com\.rabimimi\.acr|dev\.agentconnect\.recode)[^\s]*)') { cmdkey /delete:$$Matches[1].Trim() | Out-Null } }"`
   ${EndIf}
 !macroend

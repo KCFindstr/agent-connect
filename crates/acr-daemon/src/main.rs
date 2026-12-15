@@ -38,15 +38,15 @@ struct DaemonCli {
     #[arg(long)]
     companion_disable: bool,
 
-    /// Cloudflare Access Audience (AUD) tag when hosting behind a Cloudflare Access Named Tunnel.
-    #[arg(long)]
+    /// Hidden legacy Cloudflare Access AUD flag (not enabled in v0.1.0).
+    #[arg(long, hide = true)]
     cloudflare_aud: Option<String>,
 
     /// Optional built web frontend directory (`apps/web/dist`) to serve.
     #[arg(long)]
     web_dist: Option<PathBuf>,
 
-    /// Optional asset packs root directory (`assets/`, containing `pack-default/`, `pack-modern/`, `pack-cyberpunk/`).
+    /// Optional asset packs root directory (`assets/`, containing `pack-fantasy/`, `pack-modern/`, `pack-cyberpunk/`).
     #[arg(long)]
     assets_dir: Option<PathBuf>,
 
@@ -118,8 +118,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "acr-daemon running; awaiting shutdown signal"
     );
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await?;
     tracing::info!("shutdown signal received; draining acr-daemon cleanly");
     handle.graceful_shutdown().await?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }

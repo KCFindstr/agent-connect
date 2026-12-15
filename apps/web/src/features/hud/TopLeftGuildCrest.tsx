@@ -1,5 +1,5 @@
 /** Compact Guild Crest pill: guild name, live transport mode, Guild Coins treasury, active seats. */
-import { Users } from "lucide-react";
+import { RefreshCw, Users } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
@@ -23,10 +23,13 @@ export function TopLeftGuildCrest(): ReactElement {
   const { compact } = useFormatters();
   const transportMode = useGuildStore((state) => state.transportMode);
   const connectionState = useGuildStore((state) => state.connectionState);
+  const hydration = useGuildStore((state) => state.hydration);
+  const rehydrate = useGuildStore((state) => state.rehydrate);
   const setStatsOpen = useUiStore((state) => state.setStatsOpen);
   const coins = useGuildCoins();
   const seats = useActiveSeatCounts();
-  const tone = connectionState === "connected" ? MODE_TONE[transportMode] : CONNECTION_TONE[connectionState];
+  const showRetry = connectionState === "offline" || hydration === "error";
+  const tone = hydration === "error" ? "rose" : connectionState === "connected" ? MODE_TONE[transportMode] : CONNECTION_TONE[connectionState];
   const modeHint = transportMode === "demo" ? `${t(`hud.daemon.${connectionState}`)} · ${t("hud.mode.demoHint")}` : t(`hud.daemon.${connectionState}`);
 
   return (
@@ -56,6 +59,17 @@ export function TopLeftGuildCrest(): ReactElement {
           <span className="min-w-0 truncate">{t(`hud.mode.${transportMode}`)}</span>
         </GuildBadge>
       </GuildTooltip>
+      {showRetry ? (
+        <GuildButton
+          size="xs"
+          variant="rose"
+          leadingIcon={<RefreshCw size={12} />}
+          onClick={() => void rehydrate()}
+          className="shrink-0"
+        >
+          {t("panel.retry")}
+        </GuildButton>
+      ) : null}
       <GuildTooltip content={t("hud.openTreasury")} side="bottom">
         <GuildButton
           size="xs"

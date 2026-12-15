@@ -13,6 +13,10 @@ pub const MAX_ARTIFACT_MENTIONS: usize = 10;
 pub const MAX_ATTRIBUTED_BLOCKS: usize = 32;
 pub const MAX_ATTRIBUTED_BLOCK_BYTES: usize = 16 * 1024;
 pub const MAX_ATTRIBUTED_TOTAL_BYTES: usize = 64 * 1024;
+/// Standard Companion read-only action scope.
+pub const COMPANION_READ_SCOPE: &str = "companion:read";
+/// Standard Companion mutating action scope (subject to remote approval policy).
+pub const COMPANION_WRITE_SCOPE: &str = "companion:write";
 /// Scope granting full remote-PC dev workflow authority over the Companion transport
 /// (while Companion security administration remains strictly local-host-only).
 pub const COMPANION_DESKTOP_SCOPE: &str = "companion:desktop";
@@ -28,16 +32,128 @@ pub fn scopes_grant_desktop_authority(scopes: &[String]) -> bool {
 
 /// True when `scopes` satisfies a Companion action scope (`companion:read`, `companion:write`,
 /// or `companion:desktop`). Unrestricted `companion:desktop` implies both `companion:read` and
-/// `companion:write`.
+/// `companion:write`. Legacy `companion:*` covers only read/write and NEVER implies desktop authority.
 pub fn scopes_permit_action(scopes: &[String], required_action: &str) -> bool {
-    if scopes
-        .iter()
-        .any(|s| s == required_action || s == "companion:*")
-    {
+    if scopes.iter().any(|s| s == required_action) {
         return true;
     }
-    matches!(required_action, "companion:read" | "companion:write")
-        && scopes_grant_desktop_authority(scopes)
+    if matches!(
+        required_action,
+        COMPANION_READ_SCOPE | COMPANION_WRITE_SCOPE
+    ) {
+        if scopes.iter().any(|s| s == "companion:*") {
+            return true;
+        }
+        if scopes_grant_desktop_authority(scopes) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `scope` is a valid non-wildcard `project:<id>` or `seat:<id>` resource restriction.
+pub fn is_valid_resource_scope(scope: &str) -> bool {
+    let Some(id) = scope
+        .strip_prefix("project:")
+        .or_else(|| scope.strip_prefix("seat:"))
+    else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains('*')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// True when `scope` is one of the explicit restricted Companion actions (`companion:read` or `companion:write`).
+pub fn is_restricted_action_scope(scope: &str) -> bool {
+    matches!(scope, COMPANION_READ_SCOPE | COMPANION_WRITE_SCOPE)
+}
+
+/// True when `scope` is an explicit known Companion pairing action (never wildcards like `companion:*`).
+pub fn is_known_pairing_action_scope(scope: &str) -> bool {
+    matches!(
+        scope,
+        COMPANION_READ_SCOPE | COMPANION_WRITE_SCOPE | COMPANION_DESKTOP_SCOPE
+    )
+}
+
+/// Validates and deduplicates pairing scopes, rejecting wildcards (`companion:*`, `*`), unknown
+/// actions, malformed resource scopes, empty action sets, and `companion:desktop` combined with
+/// `project:` / `seat:` restrictions.
+pub fn validate_pairing_scopes(scopes: &[String]) -> crate::error::CoreResult<Vec<String>> {
+    let mut normalized = Vec::with_capacity(scopes.len());
+    let mut has_action = false;
+    let mut has_desktop = false;
+    let mut has_resource = false;
+
+    for raw in scopes {
+        let scope = raw.trim();
+        if scope.is_empty() || scope.contains('*') {
+            return Err(crate::error::CoreError::rejected(
+                crate::error::RejectionCode::InvalidInput,
+                format!("wildcard or empty pairing scope `{raw}` is not allowed"),
+            ));
+        }
+        if is_known_pairing_action_scope(scope) {
+            has_action = true;
+            if scope == COMPANION_DESKTOP_SCOPE {
+                has_desktop = true;
+            }
+        } else if is_valid_resource_scope(scope) {
+            has_resource = true;
+        } else {
+            return Err(crate::error::CoreError::rejected(
+                crate::error::RejectionCode::InvalidInput,
+                format!("unknown or invalid pairing scope `{raw}`"),
+            ));
+        }
+        if !normalized.iter().any(|s| s == scope) {
+            normalized.push(scope.to_owned());
+        }
+    }
+
+    if !has_action {
+        return Err(crate::error::CoreError::rejected(
+            crate::error::RejectionCode::InvalidInput,
+            "pairing scopes must include at least one explicit Companion action",
+        ));
+    }
+    if has_desktop && has_resource {
+        return Err(crate::error::CoreError::rejected(
+            crate::error::RejectionCode::InvalidInput,
+            "companion:desktop scope cannot be combined with project: or seat: restrictions",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Enforces the hard invariant for passwordless one-time restricted pairing codes:
+/// only explicit restricted actions (`companion:read` / `companion:write`) plus optional valid
+/// `project:` / `seat:` resource scopes, and NEVER desktop authority.
+pub fn assert_restricted_pairing_scopes(scopes: &[String]) -> crate::error::CoreResult<()> {
+    let mut has_action = false;
+    for raw in scopes {
+        let scope = raw.trim();
+        if is_restricted_action_scope(scope) {
+            has_action = true;
+        } else if !is_valid_resource_scope(scope) {
+            return Err(crate::error::CoreError::rejected(
+                crate::error::RejectionCode::PolicyDenied,
+                format!("scope `{raw}` is not permitted for a restricted one-time pairing code"),
+            ));
+        }
+    }
+    if !has_action
+        || scopes_grant_desktop_authority(scopes)
+        || scopes_permit_action(scopes, COMPANION_DESKTOP_SCOPE)
+    {
+        return Err(crate::error::CoreError::rejected(
+            crate::error::RejectionCode::PolicyDenied,
+            "restricted one-time pairing code cannot grant desktop authority",
+        ));
+    }
+    Ok(())
 }
 use crate::runtime::{
     ApprovalChoice, ApprovalRiskClass, PendingRequestPayload, PendingRequestResolution,

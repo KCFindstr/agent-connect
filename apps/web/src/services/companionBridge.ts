@@ -20,9 +20,9 @@ import { isCompanionHealth, isEnrollResponse } from "./wireGuards";
 
 /** Header verified by `CompanionAuthService::verify_mutation_origin_and_csrf` (`x-acr-csrf`). */
 export const COMPANION_CSRF_HEADER = "X-ACR-CSRF";
-const PROBE_TIMEOUT_MS = 1200;
+const PROBE_TIMEOUT_MS = 4500;
 
-export type HttpMethod = "GET" | "POST";
+export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 
 // ── Session-bound memory (never persisted) ──────────────────────────────────
 

@@ -56,8 +56,25 @@ mod tests {
 
     #[test]
     fn companion_ws_event_serializes_camel_case_fields() {
-        let v = serde_json::to_value(CompanionWsEvent::Hello { daemon_epoch: 7 }).unwrap();
-        assert_eq!(v, json!({ "kind": "hello", "daemonEpoch": 7 }));
+        let v = serde_json::to_value(CompanionWsEvent::Hello {
+            daemon_epoch: 7,
+            api_version: 1,
+            daemon_version: "0.1.0".into(),
+            web_asset_hash: Some("deadbeef".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "kind": "hello",
+                "daemonEpoch": 7,
+                "apiVersion": 1,
+                "daemonVersion": "0.1.0",
+                "webAssetHash": "deadbeef"
+            })
+        );
+        let hb = serde_json::to_value(CompanionWsEvent::Heartbeat { ts: 12345 }).unwrap();
+        assert_eq!(hb, json!({ "kind": "heartbeat", "ts": 12345 }));
     }
 
     #[test]
@@ -79,10 +96,27 @@ mod tests {
                 !description.trim().is_empty(),
                 "empty description in {name}"
             );
-            let schema_str = serde_json::to_string(t.get("inputSchema").unwrap()).unwrap();
+            let schema = t.get("inputSchema").unwrap();
+            let schema_str = serde_json::to_string(schema).unwrap();
             assert!(!schema_str.contains("$ref"), "disallowed $ref in {name}");
             assert!(!schema_str.contains("anyOf"), "disallowed anyOf in {name}");
             assert!(!schema_str.contains("oneOf"), "disallowed oneOf in {name}");
+            let props = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .unwrap();
+            let spec = acr_core::ids::world_tool_arg_spec(name);
+            assert_eq!(
+                props.len(),
+                spec.len(),
+                "manifest properties drifted from acr_core::ids::world_tool_arg_spec for {name}"
+            );
+            for (prop_name, _) in props {
+                assert!(
+                    spec.iter().any(|(spec_name, _)| spec_name == prop_name),
+                    "manifest property `{prop_name}` missing from world_tool_arg_spec for {name}"
+                );
+            }
         }
     }
 }

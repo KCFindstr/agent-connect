@@ -344,6 +344,10 @@ pub struct PairingChallenge {
     pub challenge_id: String,
     pub authorized_scopes: Vec<String>,
     pub expires_at: DateTime<Utc>,
+    /// Independent single-use redemption code issued ONLY for restricted (non-desktop) devices so
+    /// Pocket / scoped companions can enroll without knowing the host's full-access passphrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
 }
 
 impl std::fmt::Debug for PairingChallenge {
@@ -352,8 +356,31 @@ impl std::fmt::Debug for PairingChallenge {
             .field("challenge_id", &self.challenge_id)
             .field("authorized_scopes", &self.authorized_scopes)
             .field("expires_at", &self.expires_at)
+            .field(
+                "pairing_code",
+                &self.pairing_code.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
+}
+
+fn generate_restricted_pairing_code() -> String {
+    let raw = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    format!(
+        "{}-{}-{}-{}",
+        &raw[0..4],
+        &raw[4..8],
+        &raw[8..12],
+        &raw[12..16]
+    )
+    .to_ascii_uppercase()
+}
+
+fn normalize_pairing_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// Issued Companion browser/mobile session credentials (redacted Debug, P1-14).
@@ -408,13 +435,44 @@ pub struct DefaultCompanionAuthService {
 }
 
 impl DefaultCompanionAuthService {
+    pub fn try_new(
+        store: SqliteStore,
+        vault: Arc<dyn SecretVault>,
+        transport_mode: CompanionTransportMode,
+        cloudflare_access_aud: Option<String>,
+    ) -> CoreResult<Self> {
+        let signing_key = load_or_create_signing_key(vault.as_ref())?;
+        Ok(Self {
+            store,
+            vault,
+            transport_mode,
+            cloudflare_access_aud,
+            cloudflare_verifier: RwLock::new(None),
+            signing_key,
+            pairing_challenges: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            // Bound concurrent Argon2id hashes to prevent CPU/RAM exhaustion (P1-12).
+            argon2_permits: Arc::new(Semaphore::new(4)),
+        })
+    }
+
     pub fn new(
         store: SqliteStore,
         vault: Arc<dyn SecretVault>,
         transport_mode: CompanionTransportMode,
         cloudflare_access_aud: Option<String>,
     ) -> Self {
-        let signing_key = load_or_create_signing_key(vault.as_ref());
+        let signing_key = match load_or_create_signing_key(vault.as_ref()) {
+            Ok(key) => key,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed persisting Companion session signing key; falling back to volatile key"
+                );
+                format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into_bytes()
+            }
+        };
         Self {
             store,
             vault,
@@ -617,23 +675,23 @@ impl DefaultCompanionAuthService {
         ttl_seconds: i64,
         authorized_scopes: Vec<String>,
     ) -> CoreResult<PairingChallenge> {
-        let has_desktop = authorized_scopes
-            .iter()
-            .any(|s| s == acr_core::policy::COMPANION_DESKTOP_SCOPE);
-        if has_desktop
-            && authorized_scopes
-                .iter()
-                .any(|s| s.starts_with("project:") || s.starts_with("seat:"))
-        {
-            return Err(CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "companion:desktop scope cannot be combined with project: or seat: restrictions",
-            ));
-        }
+        let authorized_scopes = acr_core::policy::validate_pairing_scopes(&authorized_scopes)?;
+        let has_desktop = acr_core::policy::scopes_grant_desktop_authority(&authorized_scopes)
+            || acr_core::policy::scopes_permit_action(
+                &authorized_scopes,
+                acr_core::policy::COMPANION_DESKTOP_SCOPE,
+            );
+        let pairing_code = if has_desktop {
+            None
+        } else {
+            acr_core::policy::assert_restricted_pairing_scopes(&authorized_scopes)?;
+            Some(generate_restricted_pairing_code())
+        };
         let challenge = PairingChallenge {
             challenge_id: Uuid::new_v4().to_string(),
             authorized_scopes,
             expires_at: Utc::now() + ChronoDuration::seconds(ttl_seconds.clamp(30, 600)),
+            pairing_code,
         };
         let mut guard = self
             .pairing_challenges
@@ -670,49 +728,138 @@ impl DefaultCompanionAuthService {
         requested_scopes: Vec<String>,
         remember_me: bool,
     ) -> CoreResult<IssuedCompanionSession> {
-        self.verify_passphrase_async(client_key, passphrase).await?;
+        self.enroll_and_issue_session_with_code(
+            client_key,
+            passphrase,
+            challenge_id,
+            None,
+            device_label,
+            requested_scopes,
+            remember_me,
+        )
+        .await
+    }
 
-        let authorized_scopes: Vec<String> = match challenge_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(cid) => {
+    /// Completes per-device sign-in via either:
+    /// 1. Restricted one-time `challenge_id` + `pairing_code` (no passphrase required; issues a
+    ///    persistent session so restricted devices stay signed in across page refreshes), OR
+    /// 2. Host Argon2id `passphrase` (optionally scoped by `challenge_id`, or granting full
+    ///    `companion:desktop` authority when `challenge_id` is omitted and the passphrase meets
+    ///    the 8+ alphanumeric strength requirement).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enroll_and_issue_session_with_code(
+        &self,
+        client_key: &str,
+        passphrase: &str,
+        challenge_id: Option<&str>,
+        pairing_code: Option<&str>,
+        device_label: &str,
+        requested_scopes: Vec<String>,
+        remember_me: bool,
+    ) -> CoreResult<IssuedCompanionSession> {
+        let trimmed_cid = challenge_id.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_code = pairing_code.map(str::trim).filter(|s| !s.is_empty());
+        let enrolled_via_one_time_code = trimmed_cid.is_some() && trimmed_code.is_some();
+
+        let (authorized_scopes, effective_remember_me): (Vec<String>, bool) =
+            if let (Some(cid), Some(submitted_code)) = (trimmed_cid, trimmed_code) {
+                self.check_backoff(client_key)?;
                 let consumed = {
                     let mut guard = self
                         .pairing_challenges
                         .lock()
                         .map_err(|_| CoreError::Storage("pairing mutex poisoned".into()))?;
-                    guard.remove(cid)
-                }
-                .ok_or_else(|| {
-                    CoreError::rejected(
-                        RejectionCode::Conflict,
-                        "pairing link invalid or already used",
+                    let Some(existing) = guard.get(cid) else {
+                        drop(guard);
+                        self.record_failure(client_key);
+                        return Err(CoreError::rejected(
+                            RejectionCode::Conflict,
+                            "pairing link invalid or already used",
+                        ));
+                    };
+                    if existing.expires_at < Utc::now() {
+                        guard.remove(cid);
+                        return Err(CoreError::rejected(
+                            RejectionCode::Conflict,
+                            "pairing link expired",
+                        ));
+                    }
+                    if acr_core::policy::assert_restricted_pairing_scopes(
+                        &existing.authorized_scopes,
                     )
-                })?;
+                    .is_err()
+                    {
+                        return Err(CoreError::rejected(
+                            RejectionCode::PolicyDenied,
+                            "Remote PC sign-in requires the host passphrase",
+                        ));
+                    }
+                    let Some(expected_code) = existing.pairing_code.as_deref() else {
+                        return Err(CoreError::rejected(
+                            RejectionCode::PolicyDenied,
+                            "this pairing link requires the host passphrase",
+                        ));
+                    };
+                    let norm_expected = normalize_pairing_code(expected_code);
+                    let norm_submitted = normalize_pairing_code(submitted_code);
+                    let matched = norm_expected.len() == norm_submitted.len()
+                        && bool::from(norm_expected.as_bytes().ct_eq(norm_submitted.as_bytes()));
+                    if !matched {
+                        drop(guard);
+                        self.record_failure(client_key);
+                        return Err(CoreError::rejected(
+                            RejectionCode::Unauthorized,
+                            "invalid one-time pairing code",
+                        ));
+                    }
+                    guard.remove(cid).expect("verified challenge present")
+                };
+                self.clear_backoff(client_key);
+                // Restricted devices enrolled via one-time code always receive a persistent
+                // session so page reloads / mobile PWA restarts never drop login.
+                (consumed.authorized_scopes, true)
+            } else {
+                self.verify_passphrase_async(client_key, passphrase).await?;
+                let scopes = match trimmed_cid {
+                    Some(cid) => {
+                        let consumed = {
+                            let mut guard = self
+                                .pairing_challenges
+                                .lock()
+                                .map_err(|_| CoreError::Storage("pairing mutex poisoned".into()))?;
+                            guard.remove(cid)
+                        }
+                        .ok_or_else(|| {
+                            CoreError::rejected(
+                                RejectionCode::Conflict,
+                                "pairing link invalid or already used",
+                            )
+                        })?;
 
-                if consumed.expires_at < Utc::now() {
-                    return Err(CoreError::rejected(
-                        RejectionCode::Conflict,
-                        "pairing link expired",
-                    ));
-                }
-                consumed.authorized_scopes
-            }
-            None => {
-                // Direct passphrase-only sign-in grants `companion:desktop` authority; refuse
-                // legacy weak passphrases stored before the 8+ alphanumeric rule until rotated
-                // on the desktop host (or signed in via a desktop-issued pairing link).
-                if Self::validate_passphrase_strength(passphrase).is_err() {
-                    return Err(CoreError::rejected(
-                        RejectionCode::PolicyDenied,
-                        "direct passphrase sign-in requires at least 8 characters with both letters and numbers; update your passphrase on the desktop app or use a pairing link",
-                    ));
-                }
-                vec![
-                    "companion:read".to_string(),
-                    "companion:write".to_string(),
-                    acr_core::policy::COMPANION_DESKTOP_SCOPE.to_string(),
-                ]
-            }
-        };
+                        if consumed.expires_at < Utc::now() {
+                            return Err(CoreError::rejected(
+                                RejectionCode::Conflict,
+                                "pairing link expired",
+                            ));
+                        }
+                        consumed.authorized_scopes
+                    }
+                    None => {
+                        if Self::validate_passphrase_strength(passphrase).is_err() {
+                            return Err(CoreError::rejected(
+                                RejectionCode::PolicyDenied,
+                                "direct passphrase sign-in requires at least 8 characters with both letters and numbers; update your passphrase on the desktop app or use a pairing link",
+                            ));
+                        }
+                        vec![
+                            "companion:read".to_string(),
+                            "companion:write".to_string(),
+                            acr_core::policy::COMPANION_DESKTOP_SCOPE.to_string(),
+                        ]
+                    }
+                };
+                (scopes, remember_me)
+            };
 
         // Preserve mandatory desktop resource restrictions (`project:<id>`, `seat:<id>`)
         // independently of requested action scopes - an enrolling client can narrow actions or
@@ -742,7 +889,20 @@ impl DefaultCompanionAuthService {
             let mut req_seats: Vec<String> = Vec::new();
 
             for req in requested_scopes {
+                let req = req.trim().to_owned();
+                if req.is_empty() || req.contains('*') {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!("wildcard or empty requested scope `{req}` is not allowed"),
+                    ));
+                }
                 if req.starts_with("project:") {
+                    if !acr_core::policy::is_valid_resource_scope(&req) {
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!("invalid requested project scope `{req}`"),
+                        ));
+                    }
                     if !auth_projects.is_empty() && !auth_projects.iter().any(|p| *p == req) {
                         return Err(CoreError::rejected(
                             RejectionCode::Forbidden,
@@ -753,6 +913,12 @@ impl DefaultCompanionAuthService {
                         req_projects.push(req);
                     }
                 } else if req.starts_with("seat:") {
+                    if !acr_core::policy::is_valid_resource_scope(&req) {
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!("invalid requested seat scope `{req}`"),
+                        ));
+                    }
                     if !auth_seats.is_empty() && !auth_seats.iter().any(|s| *s == req) {
                         return Err(CoreError::rejected(
                             RejectionCode::Forbidden,
@@ -762,16 +928,19 @@ impl DefaultCompanionAuthService {
                     if !req_seats.contains(&req) {
                         req_seats.push(req);
                     }
-                } else if auth_actions
-                    .iter()
-                    .any(|a| *a == req || *a == "companion:*")
-                {
+                } else if !acr_core::policy::is_known_pairing_action_scope(&req) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!("unknown requested action scope `{req}`"),
+                    ));
+                } else if auth_actions.iter().any(|a| *a == req) {
                     if !eff_actions.contains(&req) {
                         eff_actions.push(req);
                     }
                 }
-                // Extra unauthorized action scopes are narrowed out by intersection; if zero
-                // authorized actions remain, enrollment is rejected below.
+                // Extra unauthorized known action scopes (e.g. requesting write on a read-only link)
+                // are narrowed out by exact intersection; if zero authorized actions remain,
+                // enrollment is rejected below.
             }
 
             if eff_actions.is_empty() {
@@ -803,6 +972,13 @@ impl DefaultCompanionAuthService {
             combined
         };
 
+        // Final persistence invariant: never store wildcards or unknown actions, and a passwordless
+        // restricted one-time pairing code can NEVER yield desktop authority.
+        let effective_scopes = acr_core::policy::validate_pairing_scopes(&effective_scopes)?;
+        if enrolled_via_one_time_code {
+            acr_core::policy::assert_restricted_pairing_scopes(&effective_scopes)?;
+        }
+
         let device_id = format!("dev-{}", Uuid::new_v4().simple());
         self.store
             .enroll_device(&device_id, device_label, &effective_scopes)
@@ -813,7 +989,7 @@ impl DefaultCompanionAuthService {
         } else {
             STANDARD_SESSION_TTL_HOURS
         };
-        if remember_me {
+        if effective_remember_me {
             self.issue_persisted_session_for_device(&device_id, ChronoDuration::hours(ttl_hours))
                 .await
         } else {
@@ -1098,19 +1274,27 @@ impl DefaultCompanionAuthService {
     }
 }
 
-fn load_or_create_signing_key(vault: &dyn SecretVault) -> Vec<u8> {
-    if let Ok(Some(existing)) = vault.get_secret(VAULT_SESSION_SIGNING_KEY) {
+fn load_or_create_signing_key(vault: &dyn SecretVault) -> CoreResult<Vec<u8>> {
+    if let Some(existing) = vault.get_secret(VAULT_SESSION_SIGNING_KEY)? {
         let bytes = existing.expose_secret().as_bytes();
         if bytes.len() >= 32 {
-            return bytes.to_vec();
+            return Ok(bytes.to_vec());
         }
     }
     let key_seed = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let _ = vault.set_secret(
-        VAULT_SESSION_SIGNING_KEY,
-        &RedactedSecret::new(key_seed.clone()),
-    );
-    key_seed.into_bytes()
+    vault
+        .set_secret(
+            VAULT_SESSION_SIGNING_KEY,
+            &RedactedSecret::new(key_seed.clone()),
+        )
+        .map_err(|err| {
+            tracing::error!(
+                error = %err,
+                "failed persisting Companion session signing key to secret vault"
+            );
+            err
+        })?;
+    Ok(key_seed.into_bytes())
 }
 
 fn hash_session_id(session_id: &str) -> String {
@@ -1314,5 +1498,251 @@ mod passphrase_tests {
             .await
             .expect("strong passphrase unlocks direct sign-in");
         assert!(!direct.device_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restricted_device_enrolls_with_one_time_code_without_passphrase_and_persists() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        let vault: Arc<dyn SecretVault> = Arc::new(MemorySecretVault::new());
+        let auth = DefaultCompanionAuthService::try_new(
+            store.clone(),
+            vault,
+            CompanionTransportMode::LanHttp,
+            None,
+        )
+        .unwrap();
+
+        // Restricted challenge carries an independent one-time pairing code even before any passphrase is set.
+        let ch = auth
+            .create_pairing_challenge_with_scopes(
+                180,
+                vec!["companion:read".into(), "project:proj-1".into()],
+            )
+            .unwrap();
+        let code = ch
+            .pairing_code
+            .clone()
+            .expect("restricted challenge must issue an independent one-time code");
+
+        // Wrong code is rejected, triggers rate-limit backoff, and does NOT consume the challenge.
+        let bad = auth
+            .enroll_and_issue_session_with_code(
+                "client-restricted-bad",
+                "",
+                Some(&ch.challenge_id),
+                Some("0000-0000-0000-0000"),
+                "Phone",
+                vec![],
+                false,
+            )
+            .await
+            .expect_err("wrong one-time code must be rejected");
+        assert_eq!(bad.to_wire_rejection().code, RejectionCode::Unauthorized);
+
+        // Correct code succeeds with empty passphrase and ALWAYS issues a persistent session.
+        let issued = auth
+            .enroll_and_issue_session_with_code(
+                "client-restricted-valid",
+                "",
+                Some(&ch.challenge_id),
+                Some(&code),
+                "Phone",
+                vec![],
+                false,
+            )
+            .await
+            .expect("valid one-time code should enroll restricted device without passphrase");
+        assert!(
+            issued.persistent,
+            "restricted device enrolled via one-time code must stay signed in across refreshes"
+        );
+
+        // Reusing the same challenge/code fails (single-use).
+        let replay = auth
+            .enroll_and_issue_session_with_code(
+                "client-restricted",
+                "",
+                Some(&ch.challenge_id),
+                Some(&code),
+                "Phone 2",
+                vec![],
+                true,
+            )
+            .await
+            .expect_err("reused one-time code must fail");
+        assert_eq!(replay.to_wire_rejection().code, RejectionCode::Conflict);
+
+        // Desktop-authority challenges NEVER emit a passwordless code.
+        let desktop_ch = auth
+            .create_pairing_challenge_with_scopes(
+                180,
+                vec![
+                    "companion:read".into(),
+                    "companion:write".into(),
+                    acr_core::policy::COMPANION_DESKTOP_SCOPE.into(),
+                ],
+            )
+            .unwrap();
+        assert!(desktop_ch.pairing_code.is_none());
+    }
+
+    #[tokio::test]
+    async fn pairing_scope_matrix_rejects_wildcards_unknown_actions_and_desktop_escalation() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        let vault: Arc<dyn SecretVault> = Arc::new(MemorySecretVault::new());
+        let auth = DefaultCompanionAuthService::try_new(
+            store.clone(),
+            vault,
+            CompanionTransportMode::LanHttp,
+            None,
+        )
+        .unwrap();
+
+        // 1. Policy check: legacy `companion:*` must NEVER imply desktop authority.
+        assert!(!acr_core::policy::scopes_grant_desktop_authority(&[
+            "companion:*".into()
+        ]));
+        assert!(!acr_core::policy::scopes_permit_action(
+            &["companion:*".into()],
+            acr_core::policy::COMPANION_DESKTOP_SCOPE
+        ));
+
+        // 2. Issuance rejects wildcards, unknown actions, empty action sets, malformed resources,
+        //    and `companion:desktop` combined with project/seat restrictions.
+        let invalid_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["companion:*".into()],
+            vec!["*".into()],
+            vec!["companion:admin".into()],
+            vec!["companion:read".into(), "companion:*".into()],
+            vec!["companion:read".into(), "companion:root".into()],
+            vec!["project:proj-1".into()],
+            vec!["companion:read".into(), "project:".into()],
+            vec!["companion:read".into(), "project:*".into()],
+            vec!["companion:read".into(), "seat:bad seat".into()],
+            vec![
+                acr_core::policy::COMPANION_DESKTOP_SCOPE.into(),
+                "project:proj-1".into(),
+            ],
+            vec![
+                acr_core::policy::COMPANION_DESKTOP_SCOPE.into(),
+                "seat:seat-1".into(),
+            ],
+        ];
+        for bad_scopes in invalid_sets {
+            let err = auth
+                .create_pairing_challenge_with_scopes(180, bad_scopes.clone())
+                .expect_err(&format!("invalid scope set {bad_scopes:?} must be rejected"));
+            assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+        }
+
+        // 3. Redemption rejects wildcard or unknown requested scopes.
+        let ch = auth
+            .create_pairing_challenge_with_scopes(
+                180,
+                vec!["companion:read".into(), "companion:write".into()],
+            )
+            .unwrap();
+        let code = ch.pairing_code.clone().unwrap();
+
+        let wildcard_req = auth
+            .enroll_and_issue_session_with_code(
+                "matrix-wildcard",
+                "",
+                Some(&ch.challenge_id),
+                Some(&code),
+                "Phone",
+                vec!["companion:*".into()],
+                true,
+            )
+            .await
+            .expect_err("wildcard requested scope must be rejected");
+        assert_eq!(wildcard_req.to_wire_rejection().code, RejectionCode::Forbidden);
+
+        // Fresh restricted challenge: requesting only `companion:desktop` yields zero intersection -> Forbidden.
+        let ch2 = auth
+            .create_pairing_challenge_with_scopes(180, vec!["companion:read".into()])
+            .unwrap();
+        let code2 = ch2.pairing_code.clone().unwrap();
+        let desktop_only_req = auth
+            .enroll_and_issue_session_with_code(
+                "matrix-desktop-only",
+                "",
+                Some(&ch2.challenge_id),
+                Some(&code2),
+                "Phone",
+                vec![acr_core::policy::COMPANION_DESKTOP_SCOPE.into()],
+                true,
+            )
+            .await
+            .expect_err("restricted code cannot escalate to companion:desktop");
+        assert_eq!(
+            desktop_only_req.to_wire_rejection().code,
+            RejectionCode::Forbidden
+        );
+
+        // Fresh restricted challenge: requesting `[companion:read, companion:desktop]` narrows strictly
+        // to `[companion:read]` and NEVER persists desktop authority.
+        let ch3 = auth
+            .create_pairing_challenge_with_scopes(180, vec!["companion:read".into()])
+            .unwrap();
+        let code3 = ch3.pairing_code.clone().unwrap();
+        let narrowed = auth
+            .enroll_and_issue_session_with_code(
+                "matrix-narrow",
+                "",
+                Some(&ch3.challenge_id),
+                Some(&code3),
+                "Phone",
+                vec![
+                    "companion:read".into(),
+                    acr_core::policy::COMPANION_DESKTOP_SCOPE.into(),
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        let devices = store.list_devices().await.unwrap();
+        let grant = devices
+            .into_iter()
+            .find(|d| d.device_id == narrowed.device_id)
+            .expect("enrolled device persisted");
+        assert_eq!(grant.scopes, vec!["companion:read".to_string()]);
+        assert!(!acr_core::policy::scopes_grant_desktop_authority(&grant.scopes));
+
+        // 4. Defense-in-depth: even if a forged wildcard challenge existed in memory, one-time code
+        //    redemption refuses it before persistence.
+        {
+            let mut guard = auth.pairing_challenges.lock().unwrap();
+            guard.insert(
+                "forged-wildcard-challenge".into(),
+                PairingChallenge {
+                    challenge_id: "forged-wildcard-challenge".into(),
+                    authorized_scopes: vec!["companion:*".into()],
+                    expires_at: Utc::now() + ChronoDuration::seconds(180),
+                    pairing_code: Some("ABCD-EFGH-JKLM-NPQR".into()),
+                },
+            );
+        }
+        let forged_err = auth
+            .enroll_and_issue_session_with_code(
+                "matrix-forged",
+                "",
+                Some("forged-wildcard-challenge"),
+                Some("ABCD-EFGH-JKLM-NPQR"),
+                "Attacker",
+                vec![acr_core::policy::COMPANION_DESKTOP_SCOPE.into()],
+                true,
+            )
+            .await
+            .expect_err("forged wildcard challenge must be refused on one-time redemption");
+        assert_eq!(
+            forged_err.to_wire_rejection().code,
+            RejectionCode::PolicyDenied
+        );
     }
 }

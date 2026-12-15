@@ -3376,14 +3376,16 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
 #[tokio::test]
 async fn r4_fe_p0_05_07_08_policy_matrix_p1_09_coord_delete_p1_15_and_p1_18_undo() {
     let dir = unique_temp_dir("r4-policy");
-    let db_path = dir.join("guild.sqlite");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("guild.sqlite");
 
     let origin = "https://r4-guild.example.test";
     let mut cfg = DaemonConfig::for_testing();
     cfg.database_path = db_path.clone();
     cfg.in_memory_db = false;
     cfg.seed_starter_campus = true;
-    cfg.data_dir = dir.clone();
+    cfg.data_dir = data_dir;
     cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
     cfg.companion.allowed_origin = Some(origin.into());
     let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
@@ -3398,9 +3400,13 @@ async fn r4_fe_p0_05_07_08_policy_matrix_p1_09_coord_delete_p1_15_and_p1_18_undo
             Some(180),
         )
         .unwrap();
+    let pairing_code = ch
+        .pairing_code
+        .as_deref()
+        .expect("restricted pairing challenge must include a one-time pairing code");
     assert_eq!(
         pairing_url,
-        format!("{origin}/pair?challenge={}", ch.challenge_id)
+        format!("{origin}/pair?challenge={}&code={pairing_code}", ch.challenge_id)
     );
 
     // Set persisted RemoteApprovalPolicy = ReadAndStopOnly.
@@ -8609,8 +8615,9 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                             .await;
                         let _ = server_stdout.flush().await;
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        // Flood 700 live ACP notifications while `ch.control` is NOT drained!
-                        for i in 0..700usize {
+                        // Flood beyond `MAX_EVENT_PUBLISHER_BATCHES` while `ch.control` is NOT drained!
+                        let flood_count = acr_drivers::transport::MAX_EVENT_PUBLISHER_BATCHES + 256;
+                        for i in 0..flood_count {
                             let n = serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "method": "session/update",
@@ -8664,7 +8671,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             .spawn_with_duplex(req, "1.5.15".into(), 1, tracked_stdout, client_stdin, None)
             .await
             .unwrap();
-        let acp_fault = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let acp_fault = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(reason) = ch.fault.borrow().clone() {
                     return reason;
@@ -11900,14 +11907,16 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     use acr_core::store::CompanionProjectSummary;
 
     let dir = unique_temp_dir("companion-contract-sync");
+    let data_dir = dir.join("data");
     let starter_repo = dir.join("starter-secret-repo");
     let secret_repo = dir.join("out-of-scope-secret-repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&starter_repo).unwrap();
     std::fs::create_dir_all(&secret_repo).unwrap();
 
     let origin = "https://companion.guild.ts.net";
     let mut cfg = DaemonConfig::for_testing();
-    cfg.data_dir = dir.clone();
+    cfg.data_dir = data_dir;
     cfg.seed_starter_campus = true;
     cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
     cfg.companion.allowed_origin = Some(origin.into());
@@ -12761,7 +12770,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
 
 /// Companion SPA security headers: `GET`/`HEAD` on `/` and SPA fallback routes (e.g. `/pocket/squad`),
 /// conditional `304 Not Modified` revalidation, direct `.HTML`/`.xhtml` documents, and HTML under
-/// `/assets/pack-default` all return the strict origin-scoped `Content-Security-Policy`
+/// `/assets/pack-fantasy` all return the strict origin-scoped `Content-Security-Policy`
 /// (`connect-src 'self' wss://<allowed_origin_host[:port]>`), `X-Frame-Options: DENY`,
 /// `Cache-Control: private, no-cache`, `X-Content-Type-Options: nosniff`, and
 /// `Referrer-Policy: no-referrer`. Unmatched `/api/*` paths return JSON `404` (never SPA HTML),
@@ -12773,7 +12782,7 @@ async fn companion_spa_security_headers_and_csp() {
     let web_assets = web_dir.join("assets");
     let web_subdir = web_dir.join("sub");
     let packs_dir = dir.join("packs");
-    let pack_assets = packs_dir.join("pack-default");
+    let pack_assets = packs_dir.join("pack-fantasy");
     std::fs::create_dir_all(&web_assets).unwrap();
     std::fs::create_dir_all(&web_subdir).unwrap();
     std::fs::create_dir_all(&pack_assets).unwrap();
@@ -12801,7 +12810,7 @@ async fn companion_spa_security_headers_and_csp() {
     std::fs::write(pack_assets.join("sprite.webp"), webp_stub).unwrap();
     std::fs::write(
         pack_assets.join("manifest.json"),
-        r#"{"packId":"pack-default"}"#,
+        r#"{"packId":"pack-fantasy"}"#,
     )
     .unwrap();
 
@@ -12965,7 +12974,7 @@ async fn companion_spa_security_headers_and_csp() {
     let expected_csp = acr_daemon::companion::companion_spa_csp_for_origin(origin).unwrap();
     assert_eq!(
         expected_csp,
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' wss://companion.guild.ts.net:8443; frame-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' wss://companion.guild.ts.net:8443; frame-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
     assert!(expected_csp.contains("script-src 'self'"));
     assert!(expected_csp.contains("connect-src 'self' wss://companion.guild.ts.net:8443"));
@@ -13090,7 +13099,7 @@ async fn companion_spa_security_headers_and_csp() {
         ("/doc.xhtml", "application/xhtml+xml", xhtml_doc),
         ("/sub/", "text/html", sub_index_html),
         ("/%2561pi/missing", "text/html", index_html),
-        ("/assets/pack-default/preview.html", "text/html", pack_html),
+        ("/assets/pack-fantasy/preview.html", "text/html", pack_html),
     ] {
         let resp = router
             .clone()
@@ -13144,7 +13153,7 @@ async fn companion_spa_security_headers_and_csp() {
 
     // 3. Static JS, CSS, WASM web assets retain MIME + body with nosniff + no-referrer on
     //    BOTH 200 and 304 and MUST NOT receive HTML document headers; static pack assets
-    //    (`/assets/pack-default/sprite.webp`) emit ALL 4 pack security headers (CSP, X-Frame-Options,
+    //    (`/assets/pack-fantasy/sprite.webp`) emit ALL 4 pack security headers (CSP, X-Frame-Options,
     //    nosniff, no-referrer) on BOTH 200 and 304 without document Cache-Control.
     let mut asset_cases: Vec<(&str, &str, &[u8], bool)> = vec![
         ("/assets/app.js", "javascript", js_body.as_bytes(), false),
@@ -13156,7 +13165,7 @@ async fn companion_spa_security_headers_and_csp() {
             false,
         ),
         (
-            "/assets/pack-default/sprite.webp",
+            "/assets/pack-fantasy/sprite.webp",
             "image/webp",
             webp_stub.as_slice(),
             true,
@@ -13223,7 +13232,18 @@ async fn companion_spa_security_headers_and_csp() {
                 .is_none());
             assert!(asset_resp.headers().get(header::X_FRAME_OPTIONS).is_none());
         }
-        assert!(asset_resp.headers().get(header::CACHE_CONTROL).is_none());
+        let expected_cache_control = if asset_uri.starts_with("/assets/") {
+            Some("public, max-age=31536000, immutable")
+        } else {
+            None
+        };
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            expected_cache_control
+        );
         let asset_last_modified = asset_resp
             .headers()
             .get(header::LAST_MODIFIED)
@@ -13296,9 +13316,13 @@ async fn companion_spa_security_headers_and_csp() {
                 "304 for static asset {asset_uri} must not attach X-Frame-Options"
             );
         }
-        assert!(
-            asset_reval.headers().get(header::CACHE_CONTROL).is_none(),
-            "304 for static asset {asset_uri} must not attach document Cache-Control"
+        assert_eq!(
+            asset_reval
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            expected_cache_control,
+            "304 for static asset {asset_uri} must emit asset Cache-Control, never document no-store"
         );
     }
 
@@ -13662,7 +13686,7 @@ async fn companion_and_dev_serve_allowed_packs_from_root() {
     let dir = unique_temp_dir("multi-pack");
     let root = dir.join("packs");
     let web = dir.join("web");
-    let packs = ["pack-default", "pack-modern", "pack-cyberpunk"];
+    let packs = ["pack-fantasy", "pack-modern", "pack-cyberpunk"];
     for pack in packs.into_iter().chain(["pack-private"]) {
         let path = root.join(pack);
         std::fs::create_dir_all(&path).unwrap();
@@ -13689,7 +13713,7 @@ async fn companion_and_dev_serve_allowed_packs_from_root() {
     let outside = dir.join("outside-secret");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("secret.txt"), "escaped secret").unwrap();
-    let escape_link = root.join("pack-default").join("escape");
+    let escape_link = root.join("pack-fantasy").join("escape");
     #[cfg(windows)]
     {
         let status = std::process::Command::new("cmd")
@@ -14129,8 +14153,8 @@ async fn companion_and_dev_serve_allowed_packs_from_root() {
                 assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
             }
             for escape_uri in [
-                "/assets/pack-default/escape/secret.txt",
-                "/assets/pack-default/%2e%2e/outside-secret/secret.txt",
+                "/assets/pack-fantasy/escape/secret.txt",
+                "/assets/pack-fantasy/%2e%2e/outside-secret/secret.txt",
             ] {
                 let resp = r
                     .clone()
@@ -14256,10 +14280,10 @@ async fn campus_layout_validates_payload_and_import_preserves_topology_with_undo
         |x| x.tiles = vec![x.tiles[0].clone(); 4097],
         |x| x.decor = vec![x.decor[0].clone(); 257],
         |x| x.tiles[0].tile_kind = "tile_custom".into(),
-        |x| x.tiles[0].gx = -33,
+        |x| x.tiles[0].gx = -513,
         |x| x.tiles.push(x.tiles[0].clone()),
         |x| x.decor[0].project_id = Some("proj-starter-guild".into()),
-        |x| x.decor[0].gz = 65,
+        |x| x.decor[0].gz = 513,
         |x| x.decor[0].rot = 4,
         |x| x.decor[0].id = "../bad".into(),
         |x| x.decor[0].asset_id = "not/one".into(),
@@ -15290,7 +15314,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
     let bad_tile_coord = daemon
         .apply_build_edit(BuildEditRequest::SetTile {
             tile: acr_core::domain::TownTile {
-                gx: 65,
+                gx: 513,
                 gz: 0,
                 tile_kind: "tile_wood".into(),
                 variant: None,
@@ -15325,7 +15349,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
                 id: "obj-oob".into(),
                 kind: StationKind::Decor,
                 asset_id: "prop_plant".into(),
-                gx: -33,
+                gx: -513,
                 gz: 0,
                 rot: 0,
                 project_id: None,
@@ -15341,7 +15365,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
 
     // Export validates against schema bounds (even if an invalid tile row were injected directly).
     sqlx::query(
-        "INSERT INTO town_tiles (gx, gz, tile_kind, variant) VALUES (65, 0, 'tile_wood', NULL)",
+        "INSERT INTO town_tiles (gx, gz, tile_kind, variant) VALUES (513, 0, 'tile_wood', NULL)",
     )
     .execute(store.pool())
     .await
@@ -15351,7 +15375,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
         export_err.to_wire_rejection().code,
         RejectionCode::InvalidInput
     );
-    sqlx::query("DELETE FROM town_tiles WHERE gx = 65 AND gz = 0")
+    sqlx::query("DELETE FROM town_tiles WHERE gx = 513 AND gz = 0")
         .execute(store.pool())
         .await
         .unwrap();

@@ -200,6 +200,7 @@ export const zhCNSettings = {
   "settings.companion.pairing.tier.pocket": "口袋随行",
   "settings.companion.pairing.tier.desktop": "远程电脑 (完整开发)",
   "settings.companion.pairing.tier.pocketHint": "手机与平板轻量模式：工具输出脱敏，并受下方的远程审批策略限制。",
+  "settings.companion.pairing.pocketOneTimeHint": "为手机或平板生成一次性配对二维码或链接，无需输入宿主机访问口令，配对后刷新页面仍保持登录，并受下方的远程审批策略限制。",
   "settings.companion.pairing.tier.desktopHint": "在远程电脑浏览器获得完整桌面端开发体验（项目、文件、差异、Git、CLI 配置与审批）。仅远程随行设备与口令管理限定在本机操作。",
   "settings.companion.pairing.desktopWarning": "远程电脑模式授予宿主机级别的控制权：已配对浏览器可通过 CLI 路径或项目操作运行本机程序、自动批准代理操作，并可通过新建项目读取宿主机任意目录。仅与完全信任的电脑配对。",
   "settings.companion.pairing.desktopHttpWarning": "当前监听使用明文 HTTP（未加密）。请仅在完全可信的局域网内配对远程电脑，或改用 HTTPS 反向代理 / VPN。",

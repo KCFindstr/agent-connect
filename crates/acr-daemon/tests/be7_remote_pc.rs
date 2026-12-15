@@ -1205,3 +1205,262 @@ async fn remote_pc_can_raise_seat_and_project_approval_modes_while_pocket_cannot
     drop(daemon);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn remote_pc_custom_persona_cas_and_tombstone_delete_query_round_trip() {
+    let root = unique_temp_dir("custom-persona-cas");
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = root.join("data");
+    cfg.worktrees_dir = root.join("worktrees");
+    cfg.blobs_dir = root.join("blobs");
+    cfg.seed_starter_campus = false;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttp;
+    cfg.companion.allowed_origin = Some(TEST_ORIGIN.to_owned());
+    cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
+
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let passphrase = "remote-pc-cas-passphrase-1";
+    daemon.set_companion_passphrase(passphrase).unwrap();
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    let (_dev_id, cookie, csrf) = enroll_device(
+        &daemon,
+        &router,
+        "Remote PC CAS",
+        vec![COMPANION_DESKTOP_SCOPE.into()],
+        passphrase,
+    )
+    .await;
+    let epoch = daemon.daemon_epoch();
+
+    let make_persona = |voice: &str| {
+        json!({
+            "schemaVersion": 1,
+            "id": "custom.remote-cas-1",
+            "family": "gemini",
+            "builtIn": false,
+            "name": { "en": "Remote Scout", "zh": "远程斥候" },
+            "archetype": { "en": "Scout", "zh": "斥候" },
+            "selfName": { "en": "I", "zh": "本喵" },
+            "userTitle": { "en": "Captain", "zh": "队长" },
+            "voice": { "en": voice, "zh": voice },
+            "accent": "#8b5cf6",
+            "lines": {
+                "greet": { "en": "", "zh": "" },
+                "start": { "en": "", "zh": "" },
+                "approval": { "en": "", "zh": "" },
+                "done": { "en": "", "zh": "" },
+                "error": { "en": "", "zh": "" },
+                "sleep": { "en": "", "zh": "" },
+                "idle": { "en": "", "zh": "" }
+            }
+        })
+    };
+
+    // 1. Create with expectedRevision=0 succeeds at revision 1.
+    let create_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::PUT, "/api/v1/custom-personas")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "persona": make_persona("v1"),
+                        "expectedDaemonEpoch": epoch,
+                        "expectedRevision": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created = read_json(create_resp).await;
+    assert_eq!(created["revision"], json!(1));
+
+    // 2. Update with expectedRevision=1 succeeds at revision 2.
+    let update_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::PUT, "/api/v1/custom-personas")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "persona": make_persona("v2"),
+                        "expectedDaemonEpoch": epoch,
+                        "expectedRevision": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), StatusCode::OK);
+    let updated = read_json(update_resp).await;
+    assert_eq!(updated["revision"], json!(2));
+
+    // 3. Stale update with expectedRevision=1 returns 409 REVISION_CONFLICT.
+    let stale_put = router
+        .clone()
+        .oneshot(
+            req_for(Method::PUT, "/api/v1/custom-personas")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "persona": make_persona("stale-v1"),
+                        "expectedDaemonEpoch": epoch,
+                        "expectedRevision": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
+    assert_eq!(read_json(stale_put).await["code"], json!("REVISION_CONFLICT"));
+
+    // 4. Stale DELETE query with expectedRevision=1 returns 409 REVISION_CONFLICT.
+    let stale_del = router
+        .clone()
+        .oneshot(
+            req_for(
+                Method::DELETE,
+                &format!(
+                    "/api/v1/custom-personas/custom.remote-cas-1?expectedDaemonEpoch={epoch}&expectedRevision=1"
+                ),
+            )
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, TEST_ORIGIN)
+            .header("x-acr-csrf", &csrf)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_del.status(), StatusCode::CONFLICT);
+    assert_eq!(read_json(stale_del).await["code"], json!("REVISION_CONFLICT"));
+
+    // 5. Matching DELETE query with expectedRevision=2 tombstones the persona.
+    let ok_del = router
+        .clone()
+        .oneshot(
+            req_for(
+                Method::DELETE,
+                &format!(
+                    "/api/v1/custom-personas/custom.remote-cas-1?expectedDaemonEpoch={epoch}&expectedRevision=2"
+                ),
+            )
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, TEST_ORIGIN)
+            .header("x-acr-csrf", &csrf)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_del.status(), StatusCode::OK);
+    assert_eq!(read_json(ok_del).await["deleted"], json!(true));
+
+    // 6. Late PUT after deletion must fail with 409 REVISION_CONFLICT and never resurrect it.
+    let late_put = router
+        .clone()
+        .oneshot(
+            req_for(Method::PUT, "/api/v1/custom-personas")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "persona": make_persona("resurrect-attempt"),
+                        "expectedDaemonEpoch": epoch,
+                        "expectedRevision": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late_put.status(), StatusCode::CONFLICT);
+    assert_eq!(read_json(late_put).await["code"], json!("REVISION_CONFLICT"));
+
+    let list_resp = router
+        .clone()
+        .oneshot(
+            req_for(Method::GET, "/api/v1/custom-personas")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    assert_eq!(read_json(list_resp).await, json!([]));
+
+    // 7. Empty-DB DELETE ahead of an in-flight create records a tombstone and blocks late PUT(0).
+    let pre_del = router
+        .clone()
+        .oneshot(
+            req_for(
+                Method::DELETE,
+                &format!(
+                    "/api/v1/custom-personas/custom.remote-inflight?expectedDaemonEpoch={epoch}&expectedRevision=0"
+                ),
+            )
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, TEST_ORIGIN)
+            .header("x-acr-csrf", &csrf)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_del.status(), StatusCode::OK);
+    assert_eq!(read_json(pre_del).await["deleted"], json!(false));
+
+    let mut late_create_body = make_persona("late-create");
+    late_create_body["id"] = json!("custom.remote-inflight");
+    let late_create = router
+        .clone()
+        .oneshot(
+            req_for(Method::PUT, "/api/v1/custom-personas")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "persona": late_create_body,
+                        "expectedDaemonEpoch": epoch,
+                        "expectedRevision": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late_create.status(), StatusCode::CONFLICT);
+    assert_eq!(read_json(late_create).await["code"], json!("REVISION_CONFLICT"));
+
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -16,6 +16,7 @@ pub mod domain;
 pub mod error;
 pub mod harness_health;
 pub mod history;
+pub mod html_artifact;
 pub mod ids;
 pub mod inbox;
 pub mod ledgers;

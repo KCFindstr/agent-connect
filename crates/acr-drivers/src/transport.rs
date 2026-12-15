@@ -33,19 +33,22 @@ use crate::ndjson::{read_ndjson_line, NdjsonRead, MAX_NDJSON_LINE_BYTES};
 use crate::protocol::{DriverError, DriverEvent, DriverResult, EventOrigin, FencedDriverEvent};
 
 /// Maximum time the reader waits for a control-channel consumer before declaring backpressure fault.
-pub const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum time a single outbound frame write + flush may take before faulting the writer (`P1.1`).
-pub const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum outbound queued frames in the dedicated writer channel.
-const OUTBOUND_WRITE_QUEUE_CAP: usize = 256;
+const OUTBOUND_WRITE_QUEUE_CAP: usize = 2048;
 
-/// Aggregate byte budget across all queued outbound frames (`16 MiB`, `P1.4`).
-pub const MAX_OUTBOUND_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// Aggregate byte budget across all queued outbound frames (`64 MiB`, `P1.4`).
+pub const MAX_OUTBOUND_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-session retained inbound byte budget across staged/orphan buffers (`4 MiB`, `P1.4`).
+/// Per-session retained inbound byte budget across pre-bind / command-catalog buffers (`4 MiB`, `P1.4`).
 pub const MAX_RETAINED_INBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+/// Live in-flight event publisher byte budget for long-running turns (`64 MiB`).
+pub const MAX_LIVE_PUBLISHER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum concurrent in-flight correlated RPC waiters (`P1.4`).
 const MAX_PENDING_RPCS: usize = 256;
@@ -1284,7 +1287,7 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
 }
 
 /// Maximum queued live batches in `BoundedEventPublisher` (shared by Claude & ACP adapters, R9 P1 #4).
-pub const MAX_EVENT_PUBLISHER_BATCHES: usize = 512;
+pub const MAX_EVENT_PUBLISHER_BATCHES: usize = 16_384;
 
 pub enum EventPublisherMsg {
     StartupFlush(Vec<(bool, FencedDriverEvent)>),
@@ -1386,10 +1389,10 @@ impl BoundedEventPublisher {
             return Err(TryPushBatchErr::AlreadyFaulted);
         }
         if g.live_batches >= MAX_EVENT_PUBLISHER_BATCHES
-            || g.live_bytes.saturating_add(approx_bytes) > MAX_RETAINED_INBOUND_BYTES
+            || g.live_bytes.saturating_add(approx_bytes) > MAX_LIVE_PUBLISHER_BYTES
         {
             let reason = format!(
-                "driver event publisher queue exceeded budget ({MAX_EVENT_PUBLISHER_BATCHES} batches / {MAX_RETAINED_INBOUND_BYTES} bytes)"
+                "driver event publisher queue exceeded budget ({MAX_EVENT_PUBLISHER_BATCHES} batches / {MAX_LIVE_PUBLISHER_BYTES} bytes)"
             );
             g.faulted = true;
             g.queue

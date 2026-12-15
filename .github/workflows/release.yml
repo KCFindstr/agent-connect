@@ -14,6 +14,7 @@ name: Release
 #   - Cargo.toml ([workspace.package].version)
 #   - apps/desktop/src-tauri/tauri.conf.json (version)
 #   - apps/web/package.json (version)
+#   - packages/shared-types/package.json (version)
 #   - package.json (version)
 #
 # Optional code signing (unsigned releases work out of the box):
@@ -75,6 +76,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify updater signing secret is configured
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY//[[:space:]]/}" ]; then
+            echo "::error::Repository secret TAURI_SIGNING_PRIVATE_KEY is missing or empty. Configure it before running the Release workflow so signed updater manifests (latest.json) can be verified."
+            exit 1
+          fi
+
       - name: Resolve release metadata
         id: meta
         shell: bash
@@ -122,7 +134,7 @@ jobs:
           COMMIT_SHORT="$(git rev-parse --short HEAD)"
           COMMIT_DATE="$(git show -s --format=%cs HEAD)"
 
-          # Verify all 4 release manifests match the tag version exactly so compiled binaries,
+          # Verify all 5 release manifests match the tag version exactly so compiled binaries,
           # installers, frontend metadata, and updater checks never drift into a permanent prompt.
           VERSION="$VERSION" TAG_NAME="$TAG_NAME" node -e '
             const fs = require("node:fs");
@@ -130,6 +142,7 @@ jobs:
             const tauriVer = JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version;
             const rootPkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
             const webPkgVer = JSON.parse(fs.readFileSync("apps/web/package.json", "utf8")).version;
+            const sharedPkgVer = JSON.parse(fs.readFileSync("packages/shared-types/package.json", "utf8")).version;
             const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
             const wsSection = cargoToml.match(/\[workspace\.package\][\s\S]*?(?:\n\[|$)/);
             const cargoMatch = wsSection && wsSection[0].match(/^\s*version\s*=\s*"([^"]+)"/m);
@@ -138,6 +151,7 @@ jobs:
               ["Cargo.toml ([workspace.package].version)", cargoVer],
               ["apps/desktop/src-tauri/tauri.conf.json", tauriVer],
               ["apps/web/package.json", webPkgVer],
+              ["packages/shared-types/package.json", sharedPkgVer],
               ["package.json", rootPkgVer],
             ];
             const mismatches = checks.filter(([, actual]) => actual !== expected);
@@ -268,7 +282,7 @@ jobs:
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          # Optional: set TAURI_SIGNING_PRIVATE_KEY_PASSWORD secret if your signing key uses a passphrase.
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Optional macOS signing secrets (uncomment after adding them in GitHub repository settings):
           # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -278,7 +292,7 @@ jobs:
           # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          pnpm dlx --package @tauri-apps/cli@2 tauri build \
+          pnpm dlx --package @tauri-apps/cli@2.13.1 tauri build \
             --target "$TAURI_ENV_TARGET_TRIPLE" \
             --bundles "$TAURI_BUNDLES" \
             --config tauri.bundle.conf.json

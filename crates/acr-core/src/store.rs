@@ -19,6 +19,9 @@ pub const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql")
 pub struct CampusSnapshot {
     pub daemon_epoch: DaemonEpoch,
     pub schema_version: u32,
+    /// Stable, non-sensitive opaque ID persisted inside this SQLite database (`daemon_meta['store_id']`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
     pub tiles: Vec<TownTile>,
     pub objects: Vec<TownObject>,
     pub projects: Vec<ProjectPod>,
@@ -28,6 +31,9 @@ pub struct CampusSnapshot {
     pub project_workspaces: Vec<ProjectWorkspaceSummary>,
     #[serde(default)]
     pub seat_personas: crate::persona::SeatPersonaMap,
+    /// User-authored custom persona library persisted in SQLite (`custom_personas`).
+    #[serde(default)]
+    pub custom_personas: Vec<crate::persona::CustomPersona>,
     /// Filled in by the daemon. Empty when everything works.
     #[serde(default)]
     pub health_problems: Vec<HealthProblem>,
@@ -162,6 +168,9 @@ pub struct CompanionSeatWorkspace {
 #[serde(rename_all = "camelCase")]
 pub struct CompanionCampusSnapshot {
     pub daemon_epoch: DaemonEpoch,
+    /// Stable, non-sensitive opaque ID persisted inside this SQLite database (`daemon_meta['store_id']`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
     pub projects: Vec<CompanionProjectSummary>,
     pub seats: Vec<CompanionSeatSummary>,
     pub pending_approvals: Vec<CompanionPendingApprovalSummary>,

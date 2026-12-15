@@ -20,18 +20,23 @@ pub enum ActionTarget {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ActionStep {
     pub target: ActionTarget,
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
     pub wait_for_previous: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ActionInput {
+    #[serde(default)]
     pub key: String,
+    #[serde(default)]
     pub label: String,
+    #[serde(default)]
     pub default_value: String,
 }
 
@@ -60,7 +65,7 @@ pub enum ActionRunState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ActionRun {
     pub run_id: String,
     pub action_id: String,

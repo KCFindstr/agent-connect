@@ -195,7 +195,7 @@ fn parse_canonical_https_origin(allowed_origin: &str) -> CoreResult<(String, Str
 
 fn companion_spa_csp(connect_src: &str) -> String {
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src {connect_src}; frame-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src {connect_src}; frame-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -244,12 +244,19 @@ pub fn companion_spa_csp_for_origin(allowed_origin: &str) -> CoreResult<String> 
     parse_canonical_https_origin(allowed_origin).map(|(_, csp)| csp)
 }
 
+/// Current Companion HTTP/WS wire contract major version.
+pub const COMPANION_API_VERSION: u32 = 1;
+
 /// Response body for `/api/v1/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthResponse {
     pub status: &'static str,
     pub daemon_epoch: i64,
+    pub api_version: u32,
+    pub daemon_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_asset_hash: Option<String>,
 }
 
 fn default_remember_me() -> bool {
@@ -260,9 +267,12 @@ fn default_remember_me() -> bool {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollDeviceRequest {
+    #[serde(default)]
     pub passphrase: String,
     #[serde(default)]
     pub challenge_id: Option<String>,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
     pub device_label: String,
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -275,6 +285,10 @@ impl std::fmt::Debug for EnrollDeviceRequest {
         f.debug_struct("EnrollDeviceRequest")
             .field("passphrase", &"[REDACTED]")
             .field("challenge_id", &self.challenge_id)
+            .field(
+                "pairing_code",
+                &self.pairing_code.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("device_label", &self.device_label)
             .field("scopes", &self.scopes)
             .field("remember_me", &self.remember_me)
@@ -436,10 +450,20 @@ pub struct AwardRewardRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum CompanionWsEvent {
-    Hello { daemon_epoch: i64 },
-    DaemonEvent { event: DaemonEvent },
+    Hello {
+        daemon_epoch: i64,
+        api_version: u32,
+        daemon_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        web_asset_hash: Option<String>,
+    },
+    DaemonEvent {
+        event: DaemonEvent,
+    },
     SnapshotRefresh,
-    Heartbeat,
+    Heartbeat {
+        ts: i64,
+    },
 }
 
 /// Authentication & session verification authority required to mount Companion routes (P0-4, P0-06).
@@ -561,6 +585,28 @@ async fn event_permitted_for_scope_live(
     event_permitted_for_scope_live_with_access(store, event, proj_allow, seat_allow, false).await
 }
 
+async fn agent_exchange_endpoints_permitted(
+    store: &acr_core::sqlite::SqliteStore,
+    from_seat_id: Option<&str>,
+    to_seat_id: &str,
+    proj_allow: Option<&[String]>,
+    seat_allow: Option<&[String]>,
+) -> bool {
+    if proj_allow.is_none() && seat_allow.is_none() {
+        return true;
+    }
+    let mut visible = true;
+    for seat_id in from_seat_id.into_iter().chain(std::iter::once(to_seat_id)) {
+        visible &= seat_allow.is_none_or(|allowed| allowed.iter().any(|s| s == seat_id))
+            && match (proj_allow, store.get_seat(seat_id).await) {
+                (None, _) => true,
+                (Some(allowed), Ok(seat)) => allowed.iter().any(|p| p == &seat.project_id),
+                (Some(_), Err(_)) => false,
+            };
+    }
+    visible
+}
+
 async fn event_permitted_for_scope_live_with_access(
     store: &acr_core::sqlite::SqliteStore,
     event: &DaemonEvent,
@@ -574,6 +620,11 @@ async fn event_permitted_for_scope_live_with_access(
             DaemonEvent::HarnessHealthUpdated { .. }
                 | DaemonEvent::HarnessSignInUpdated { .. }
                 | DaemonEvent::HarnessLaunchRejected { .. }
+                | DaemonEvent::SetupStateUpdated { .. }
+                | DaemonEvent::DevicesUpdated { .. }
+                | DaemonEvent::TurnChangesUpdated { .. }
+                | DaemonEvent::SeatRewound { .. }
+                | DaemonEvent::CustomPersonasUpdated { .. }
         )
     {
         return false;
@@ -582,7 +633,7 @@ async fn event_permitted_for_scope_live_with_access(
         let Some(first) = entries.first() else {
             return false;
         };
-        return entries
+        let host_ok = entries
             .iter()
             .all(|entry| entry.seat_id == first.seat_id && entry.project_id == first.project_id)
             && proj_allow.is_none_or(|allowed| allowed.contains(&first.project_id))
@@ -591,6 +642,35 @@ async fn event_permitted_for_scope_live_with_access(
                 .get_seat(&first.seat_id)
                 .await
                 .is_ok_and(|seat| seat.project_id == first.project_id);
+        if !host_ok {
+            return false;
+        }
+        for entry in entries {
+            if let acr_core::sqlite::chat::ChatContent::AgentExchange {
+                direction,
+                from_seat_id,
+                to_seat_id,
+                ..
+            } = &entry.content
+            {
+                let sender = if from_seat_id == "human" {
+                    if direction != "from" {
+                        return false;
+                    }
+                    None
+                } else {
+                    Some(from_seat_id.as_str())
+                };
+                if !agent_exchange_endpoints_permitted(
+                    store, sender, to_seat_id, proj_allow, seat_allow,
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     let chain_project = match event {
         DaemonEvent::CausalChainUpdated { chain, .. } => Some(&chain.project_id),
@@ -641,16 +721,14 @@ async fn event_permitted_for_scope_live_with_access(
             to_seat_id,
             ..
         } => {
-            let mut visible = true;
-            for seat_id in from_seat_id.iter().chain(std::iter::once(to_seat_id)) {
-                visible &= seat_allow.is_none_or(|allowed| allowed.iter().any(|s| s == seat_id))
-                    && match (proj_allow, store.get_seat(seat_id).await) {
-                        (None, _) => true,
-                        (Some(allowed), Ok(seat)) => allowed.iter().any(|p| p == &seat.project_id),
-                        (Some(_), Err(_)) => false,
-                    };
-            }
-            visible
+            agent_exchange_endpoints_permitted(
+                store,
+                from_seat_id.as_deref(),
+                to_seat_id,
+                proj_allow,
+                seat_allow,
+            )
+            .await
         }
         DaemonEvent::PromptQueueUpdated { seat_id, .. }
         | DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
@@ -677,7 +755,20 @@ async fn event_permitted_for_scope_live_with_access(
             }
         }
         DaemonEvent::ProjectActionRunUpdated { run, .. } => {
-            proj_allow.is_none_or(|allowed| allowed.contains(&run.project_id))
+            if !proj_allow.is_none_or(|allowed| allowed.contains(&run.project_id)) {
+                return false;
+            }
+            if let Some(allowed_seats) = seat_allow {
+                match store.list_seats().await {
+                    Ok(seats) => seats.iter().any(|s| {
+                        s.project_id == run.project_id
+                            && allowed_seats.iter().any(|id| id == &s.seat_id)
+                    }),
+                    Err(_) => false,
+                }
+            } else {
+                true
+            }
         }
         DaemonEvent::ProjectActionsUpdated { project_id, .. }
         | DaemonEvent::WhiteboardUpdated { project_id } => {
@@ -701,9 +792,11 @@ async fn event_permitted_for_scope_live_with_access(
         DaemonEvent::ChatUpsert { .. }
         | DaemonEvent::CampusUpdated { .. }
         | DaemonEvent::LedgerUpdated { .. }
-        | DaemonEvent::SettingsUpdated { .. }
         | DaemonEvent::DaemonDraining => true,
-        DaemonEvent::SetupStateUpdated { .. } => desktop_access,
+        DaemonEvent::SettingsUpdated { .. } => proj_allow.is_none() && seat_allow.is_none(),
+        DaemonEvent::SetupStateUpdated { .. } | DaemonEvent::CustomPersonasUpdated { .. } => {
+            desktop_access && proj_allow.is_none() && seat_allow.is_none()
+        }
         DaemonEvent::DevicesUpdated { .. } => false,
         DaemonEvent::CommandCatalogUpdated { seat_id, .. } => {
             seat_allow.is_none_or(|allowed| allowed.contains(seat_id))
@@ -754,6 +847,7 @@ impl DeviceWsRegistry {
 
 const MAX_COMPANION_WS_CONNECTIONS: usize = 32;
 const MAX_WS_PINGS_PER_WINDOW: u32 = 30;
+const COMPANION_WS_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
 
 #[derive(Clone)]
 pub(crate) struct CompanionState {
@@ -762,8 +856,16 @@ pub(crate) struct CompanionState {
     pub(crate) allowed_origin: String,
     lan_authority: Option<String>,
     spa_csp: HeaderValue,
+    web_asset_hash: Option<String>,
     ws_registry: Arc<DeviceWsRegistry>,
     ws_conn_permits: Arc<tokio::sync::Semaphore>,
+}
+
+fn compute_web_asset_hash(static_web: Option<&FsPath>) -> Option<String> {
+    let web_dir = static_web?;
+    let bytes = std::fs::read(web_dir.join("index.html")).ok()?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    Some(digest[..16].to_owned())
 }
 
 /// Extension attached to responses that represent an HTML/XHTML document or the SPA fallback
@@ -1040,6 +1142,7 @@ async fn companion_security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let req_path = req.uri().path().to_owned();
     let mut response = next.run(req).await;
     let attach_document_headers = is_document_content_type(response.headers())
         || response
@@ -1047,9 +1150,18 @@ async fn companion_security_headers_middleware(
             .get::<CompanionDocumentResponse>()
             .is_some();
 
+    let epoch = state.daemon.daemon_epoch();
+    let status = response.status();
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if req_path.starts_with("/api/v1/") {
+        if let Ok(hv) = HeaderValue::from_str(&epoch.to_string()) {
+            headers
+                .entry(HeaderName::from_static("x-acr-daemon-epoch"))
+                .or_insert(hv);
+        }
+    }
     if attach_document_headers {
         // Preserve route-specific stricter document policies (e.g. sandboxed `/api/v1/artifact-frame`
         // responses that set `sandbox allow-scripts` + `X-Frame-Options: SAMEORIGIN`).
@@ -1062,6 +1174,16 @@ async fn companion_security_headers_middleware(
         headers
             .entry(CACHE_CONTROL)
             .or_insert_with(|| HeaderValue::from_static("private, no-cache"));
+    } else if matches!(status, StatusCode::OK | StatusCode::NOT_MODIFIED) {
+        if req_path == "/theme-init.js" {
+            headers
+                .entry(CACHE_CONTROL)
+                .or_insert_with(|| HeaderValue::from_static("no-cache"));
+        } else if req_path.starts_with("/assets/") || req_path.starts_with("/bundles/") {
+            headers
+                .entry(CACHE_CONTROL)
+                .or_insert_with(|| HeaderValue::from_static("public, max-age=31536000, immutable"));
+        }
     }
     response
 }
@@ -1115,7 +1237,7 @@ async fn companion_ingress_guard_middleware(
     next.run(req).await
 }
 
-const ALLOWED_ASSET_PACKS: &[&str] = &["pack-default", "pack-modern", "pack-cyberpunk"];
+const ALLOWED_ASSET_PACKS: &[&str] = &["pack-fantasy", "pack-modern", "pack-cyberpunk"];
 const MAX_PACK_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 const DEV_STATIC_CSP: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:;";
 
@@ -1732,7 +1854,8 @@ fn asset_path(path: &str) -> Option<String> {
     let mut segments = decoded
         .split(['/', '\\'])
         .filter(|segment| !segment.is_empty() && *segment != ".");
-    if normalize_route_segment(segments.next()?) == "assets" {
+    let first = normalize_route_segment(segments.next()?);
+    if first == "assets" || first == "bundles" {
         return Some(segments.next().unwrap_or_default().to_owned());
     }
     None
@@ -1787,6 +1910,7 @@ pub fn build_companion_router(
 
     let static_web = daemon.config().static_web_dir.clone();
     let static_assets = daemon.config().static_assets_dir.clone();
+    let web_asset_hash = compute_web_asset_hash(static_web.as_deref());
 
     let state = CompanionState {
         daemon,
@@ -1794,6 +1918,7 @@ pub fn build_companion_router(
         allowed_origin,
         lan_authority,
         spa_csp,
+        web_asset_hash,
         ws_registry,
         ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COMPANION_WS_CONNECTIONS)),
     };
@@ -2377,7 +2502,6 @@ pub(crate) fn map_error_response(err: CoreError) -> (StatusCode, Json<CoreReject
         | RejectionCode::UnavailableOnRemote
         | RejectionCode::CrossProjectDenied
         | RejectionCode::UntrustedWorkspace
-        | RejectionCode::WorkspaceUntrusted
         | RejectionCode::CodexProjectConfigActive => StatusCode::FORBIDDEN,
         RejectionCode::NotFound => StatusCode::NOT_FOUND,
         RejectionCode::InvalidInput
@@ -2403,6 +2527,9 @@ async fn health_handler(
     Ok(Json(HealthResponse {
         status: "ok",
         daemon_epoch: state.daemon.daemon_epoch(),
+        api_version: COMPANION_API_VERSION,
+        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+        web_asset_hash: state.web_asset_hash.clone(),
     }))
 }
 
@@ -2425,10 +2552,11 @@ async fn enroll_device_handler(
     let issued = state
         .daemon
         .companion_auth()
-        .enroll_and_issue_session(
+        .enroll_and_issue_session_with_code(
             &client_key,
             &body.passphrase,
             body.challenge_id.as_deref(),
+            body.pairing_code.as_deref(),
             &body.device_label,
             body.scopes,
             body.remember_me,
@@ -3749,11 +3877,6 @@ async fn post_whiteboard_handler(
         .await
         .map_err(map_error_response)?;
     state
-        .auth
-        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
-        .await
-        .map_err(map_error_response)?;
-    state
         .daemon
         .verify_remote_principal_active(&principal)
         .await
@@ -3790,11 +3913,6 @@ async fn create_task_handler(
         .await
         .map_err(map_error_response)?;
     require_project_scope_live(&state.daemon, &principal, &project_id)
-        .await
-        .map_err(map_error_response)?;
-    state
-        .auth
-        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
         .await
         .map_err(map_error_response)?;
     let task = state
@@ -4203,6 +4321,7 @@ async fn ws_readonly_handler(
     let shutdown_rx = state.daemon.subscribe_shutdown();
     let events_rx = state.daemon.subscribe_events();
     let daemon_epoch = state.daemon.daemon_epoch();
+    let web_asset_hash = state.web_asset_hash.clone();
 
     Ok(ws
         .max_frame_size(MAX_COMPANION_WS_FRAME_BYTES)
@@ -4211,6 +4330,7 @@ async fn ws_readonly_handler(
             handle_readonly_ws(
                 socket,
                 daemon_epoch,
+                web_asset_hash,
                 store,
                 events_rx,
                 Some(revoke_rx),
@@ -4229,6 +4349,7 @@ async fn ws_readonly_handler(
 async fn handle_readonly_ws(
     mut socket: WebSocket,
     daemon_epoch: i64,
+    web_asset_hash: Option<String>,
     store: acr_core::sqlite::SqliteStore,
     mut events_rx: broadcast::Receiver<DaemonEvent>,
     mut revoke_rx: Option<broadcast::Receiver<()>>,
@@ -4253,7 +4374,12 @@ async fn handle_readonly_ws(
     };
     tokio::pin!(expiry_sleep);
 
-    let hello = CompanionWsEvent::Hello { daemon_epoch };
+    let hello = CompanionWsEvent::Hello {
+        daemon_epoch,
+        api_version: COMPANION_API_VERSION,
+        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+        web_asset_hash,
+    };
     if let Ok(payload) = serde_json::to_string(&hello) {
         let hello_ok = tokio::select! {
             biased;
@@ -4274,6 +4400,10 @@ async fn handle_readonly_ws(
             return;
         }
     }
+
+    let mut heartbeat = tokio::time::interval(COMPANION_WS_HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
 
     let mut ping_window_start = std::time::Instant::now();
     let mut pings_in_window: u32 = 0;
@@ -4309,6 +4439,32 @@ async fn handle_readonly_ws(
                     socket.send(Message::Close(None)),
                 ).await;
                 break;
+            }
+            _ = heartbeat.tick() => {
+                let ts = chrono::Utc::now().timestamp_millis();
+                if let Ok(payload) = serde_json::to_string(&CompanionWsEvent::Heartbeat { ts }) {
+                    let hb_ok = tokio::select! {
+                        biased;
+                        _ = &mut expiry_sleep => false,
+                        _ = async {
+                            match revoke_rx.as_mut() {
+                                Some(rx) => { let _ = rx.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => false,
+                        _ = shutdown_rx.recv() => false,
+                        res = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            async {
+                                socket.send(Message::Text(payload.into())).await?;
+                                socket.send(Message::Ping(Vec::new().into())).await
+                            },
+                        ) => matches!(res, Ok(Ok(()))),
+                    };
+                    if !hb_ok {
+                        break;
+                    }
+                }
             }
             ev = events_rx.recv() => {
                 let payload_opt = match ev {
@@ -4427,6 +4583,9 @@ async fn dev_health_handler(
     Ok(Json(HealthResponse {
         status: "ok",
         daemon_epoch: state.daemon.daemon_epoch(),
+        api_version: COMPANION_API_VERSION,
+        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+        web_asset_hash: None,
     }))
 }
 
@@ -4758,6 +4917,7 @@ async fn dev_ws_handler(
             handle_readonly_ws(
                 socket,
                 epoch,
+                None,
                 store,
                 events_rx,
                 None,
@@ -4826,7 +4986,7 @@ mod asset_pack_tests {
     fn symlinked_pack_dirs_are_skipped() {
         let root = std::env::temp_dir().join(format!("acr-packs-{}", uuid::Uuid::new_v4()));
         let packs = root.join("packs");
-        let default = packs.join("pack-default");
+        let default = packs.join("pack-fantasy");
         std::fs::create_dir_all(&default).unwrap();
         std::fs::write(default.join("manifest.json"), "{}").unwrap();
         std::fs::create_dir(packs.join("pack-modern")).unwrap();
@@ -4836,7 +4996,7 @@ mod asset_pack_tests {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert_eq!(packs_ids, ["pack-default", "pack-modern"]);
+        assert_eq!(packs_ids, ["pack-fantasy", "pack-modern"]);
         // Pointing directly at a pack directory without `<packs_root>/pack-*` children mounts nothing.
         assert!(resolve_static_asset_pack_mounts(&default).is_empty());
         let missing = root.join("pending");
@@ -4844,7 +5004,7 @@ mod asset_pack_tests {
 
         let bad_packs = root.join("bad-packs");
         std::fs::create_dir_all(&bad_packs).unwrap();
-        std::os::unix::fs::symlink(root.join("outside"), bad_packs.join("pack-default")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), bad_packs.join("pack-fantasy")).unwrap();
         std::fs::create_dir(bad_packs.join("pack-modern")).unwrap();
         let bad_ids: Vec<_> = resolve_static_asset_pack_mounts(&bad_packs)
             .into_iter()
@@ -4868,7 +5028,7 @@ mod static_asset_normalization_tests {
         let web_dist = root.join("apps").join("web").join("dist");
         let furniture_dir = web_dist
             .join("assets")
-            .join("pack-default")
+            .join("pack-fantasy")
             .join("furniture");
         std::fs::create_dir_all(&nested_cwd).unwrap();
         std::fs::create_dir_all(&furniture_dir).unwrap();
@@ -4891,7 +5051,7 @@ mod static_asset_normalization_tests {
         .unwrap();
 
         let req = axum::http::Request::builder()
-            .uri("/assets/pack-default/furniture/desk_front.webp")
+            .uri("/assets/pack-fantasy/furniture/desk_front.webp")
             .header(HOST, "192.168.1.20:41732")
             .body(axum::body::Body::empty())
             .unwrap();
@@ -4930,7 +5090,7 @@ mod static_asset_normalization_tests {
             )
             .unwrap();
             let req = axum::http::Request::builder()
-                .uri("/assets/pack-default/furniture/desk_front.webp")
+                .uri("/assets/pack-fantasy/furniture/desk_front.webp")
                 .header(HOST, "192.168.1.20:41732")
                 .body(axum::body::Body::empty())
                 .unwrap();
@@ -5063,6 +5223,492 @@ mod chat_scope_tests {
                     ..
                 } if input.is_empty()
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_exchange_history_window_and_live_permissions_match_exactly() {
+        use acr_core::history::ChatHistoryAroundQuery;
+        use acr_core::inbox::InboxKind;
+        use acr_core::sqlite::chat::{
+            ChatContent, ChatEntry, ChatHistoryRequest, ChatTurnStatus,
+        };
+        use acr_core::sqlite::SqliteStore;
+
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let epoch = store.daemon_epoch();
+        let now = chrono::Utc::now();
+
+        // Starter campus provides proj-starter-guild with seat-claude-lead and seat-gpt-lead.
+        // Add a second project (proj-beta) and seat (seat-beta-1) to test cross-project parity.
+        let now_rfc = now.to_rfc3339();
+        let now_ms = now.timestamp_millis();
+        sqlx::query(
+            "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, agent_wakes, use_worktrees, policy_revision, created_at, created_at_ms)
+             VALUES ('proj-beta', 'Beta', '#22aa88', 'cube', 'guild_swarm', 1, 0, 1, ?, ?)",
+        )
+        .bind(&now_rfc)
+        .bind(now_ms)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug)
+             SELECT 'seat-beta-1', 'proj-beta', preset_id, 'Beta Lead', harness, canonical_model_family, model_slug
+             FROM seat_instances WHERE seat_id = 'seat-claude-lead'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let proj_a = "proj-starter-guild";
+        let seat_a1 = "seat-claude-lead";
+        let seat_a2 = "seat-gpt-lead";
+        let seat_b1 = "seat-beta-1";
+
+        let make_note = |id: &str, seat: &str, project: &str, text: &str| ChatEntry {
+            id: id.into(),
+            seq: 0,
+            seat_id: seat.into(),
+            project_id: project.into(),
+            thread_key: seat.into(),
+            turn_id: format!("turn-{id}"),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::Assistant {
+                text: text.into(),
+                author_label: seat.into(),
+            },
+        };
+
+        // 1. Before-marker normal message on seat_a1
+        let mut before_batch = [make_note("msg-before", seat_a1, proj_a, "before")];
+        store
+            .write_chat_batch("op-before", &mut before_batch)
+            .await
+            .unwrap();
+
+        // 2. Same-project peer exchange on seat_a1 -> seat_a2
+        let same_proj_inbox_id = "inbox-same-proj";
+        let same_proj_to_id = format!("xchg:{same_proj_inbox_id}:to");
+        let mut same_batch = [ChatEntry {
+            id: same_proj_to_id.clone(),
+            seq: 0,
+            seat_id: seat_a1.into(),
+            project_id: proj_a.into(),
+            thread_key: seat_a1.into(),
+            turn_id: format!("xchg:{same_proj_inbox_id}"),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::AgentExchange {
+                direction: "to".into(),
+                from_seat_id: seat_a1.into(),
+                to_seat_id: seat_a2.into(),
+                peer_label: "GPT".into(),
+                mode: "ask".into(),
+                text: "same-project secret".into(),
+            },
+        }];
+        store
+            .write_chat_batch(&format!("xchg:{same_proj_inbox_id}"), &mut same_batch)
+            .await
+            .unwrap();
+
+        // 3. Cross-project peer exchange on seat_a1 (proj_a) -> seat_b1 (proj_b)
+        let cross_proj_inbox_id = "inbox-cross-proj";
+        let cross_proj_to_id = format!("xchg:{cross_proj_inbox_id}:to");
+        let mut cross_batch = [ChatEntry {
+            id: cross_proj_to_id.clone(),
+            seq: 0,
+            seat_id: seat_a1.into(),
+            project_id: proj_a.into(),
+            thread_key: seat_a1.into(),
+            turn_id: format!("xchg:{cross_proj_inbox_id}"),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            attachments: Vec::new(),
+            content: ChatContent::AgentExchange {
+                direction: "to".into(),
+                from_seat_id: seat_a1.into(),
+                to_seat_id: seat_b1.into(),
+                peer_label: "Beta Lead".into(),
+                mode: "handoff".into(),
+                text: "cross-project secret".into(),
+            },
+        }];
+        store
+            .write_chat_batch(&format!("xchg:{cross_proj_inbox_id}"), &mut cross_batch)
+            .await
+            .unwrap();
+
+        // 4. Legitimate human sender -> seat_a1 persisted through the real inbox enqueue path
+        let (_, human_items) = store
+            .post_inbox_board_message(
+                &Principal::Desktop,
+                &proj_a.into(),
+                "Guild Master",
+                "@seat-claude-lead human note",
+                &[seat_a1.into()],
+                InboxKind::Handoff,
+            )
+            .await
+            .unwrap()
+            .expect("human whiteboard handoff");
+        let human_inbox_id = human_items[0].id.clone();
+        let human_from_id = format!("xchg:{human_inbox_id}:from");
+
+        // 5. After-marker normal message on seat_a1
+        let mut after_batch = [make_note("msg-after", seat_a1, proj_a, "after")];
+        store
+            .write_chat_batch("op-after", &mut after_batch)
+            .await
+            .unwrap();
+
+        async fn enroll_scoped(store: &SqliteStore, id: &str, scopes: &[&str]) -> Principal {
+            let scope_vec: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+            store
+                .enroll_device(&id.into(), id, &scope_vec)
+                .await
+                .unwrap();
+            Principal::RemoteDevice {
+                device_id: id.into(),
+                scopes: scope_vec,
+            }
+        }
+
+        let desktop = Principal::Desktop;
+        let full_remote = enroll_scoped(&store, "dev-full", &["companion:read"]).await;
+        let one_seat = enroll_scoped(
+            &store,
+            "dev-one-seat",
+            &[
+                "companion:read",
+                "project:proj-starter-guild",
+                "seat:seat-claude-lead",
+            ],
+        )
+        .await;
+        let both_seats = enroll_scoped(
+            &store,
+            "dev-both-seats",
+            &[
+                "companion:read",
+                "project:proj-starter-guild",
+                "seat:seat-claude-lead",
+                "seat:seat-gpt-lead",
+            ],
+        )
+        .await;
+        let proj_a_only = enroll_scoped(
+            &store,
+            "dev-proj-a",
+            &["companion:read", "project:proj-starter-guild"],
+        )
+        .await;
+        let both_projs = enroll_scoped(
+            &store,
+            "dev-both-projs",
+            &[
+                "companion:read",
+                "project:proj-starter-guild",
+                "project:proj-beta",
+            ],
+        )
+        .await;
+        let other_seat = enroll_scoped(
+            &store,
+            "dev-other-seat",
+            &[
+                "companion:read",
+                "project:proj-starter-guild",
+                "seat:seat-gpt-lead",
+            ],
+        )
+        .await;
+
+        let make_live_event = |from: Option<&str>, to: &str, inbox_id: &str| {
+            DaemonEvent::AgentMessageSent {
+                daemon_epoch: epoch,
+                from_seat_id: from.map(Into::into),
+                to_seat_id: to.into(),
+                mode: InboxKind::Ask,
+                preview: "p".into(),
+                text: Some("t".into()),
+                inbox_id: Some(inbox_id.into()),
+                inbox_state: Some(acr_core::inbox::InboxState::Pending),
+                root_id: Some("root".into()),
+            }
+        };
+
+        let same_live = make_live_event(Some(seat_a1), seat_a2, same_proj_inbox_id);
+        let cross_live = make_live_event(Some(seat_a1), seat_b1, cross_proj_inbox_id);
+        let human_live = make_live_event(None, seat_a1, &human_inbox_id);
+
+        let same_upsert = DaemonEvent::ChatUpsert {
+            daemon_epoch: epoch,
+            thread_key: seat_a1.into(),
+            entries: vec![same_batch[0].clone()],
+        };
+        let cross_upsert = DaemonEvent::ChatUpsert {
+            daemon_epoch: epoch,
+            thread_key: seat_a1.into(),
+            entries: vec![cross_batch[0].clone()],
+        };
+
+        let check_matrix = |principal: Principal,
+                            expect_same: bool,
+                            expect_cross: bool,
+                            expect_human: bool,
+                            label: &'static str| {
+            let store = &store;
+            let same_proj_to_id = same_proj_to_id.clone();
+            let cross_proj_to_id = cross_proj_to_id.clone();
+            let human_from_id = human_from_id.clone();
+            let same_live = same_live.clone();
+            let cross_live = cross_live.clone();
+            let human_live = human_live.clone();
+            let same_upsert = same_upsert.clone();
+            let cross_upsert = cross_upsert.clone();
+            async move {
+                let (proj_allow, seat_allow) = principal.resource_scopes();
+                // 1. Live AgentMessageSent & ChatUpsert parity
+                assert_eq!(
+                    event_permitted_for_scope_live(
+                        store,
+                        &same_live,
+                        proj_allow.as_deref(),
+                        seat_allow.as_deref(),
+                    )
+                    .await,
+                    expect_same,
+                    "{label}: live same-project mismatch"
+                );
+                assert_eq!(
+                    event_permitted_for_scope_live(
+                        store,
+                        &same_upsert,
+                        proj_allow.as_deref(),
+                        seat_allow.as_deref(),
+                    )
+                    .await,
+                    expect_same,
+                    "{label}: live chat_upsert same-project mismatch"
+                );
+                assert_eq!(
+                    event_permitted_for_scope_live(
+                        store,
+                        &cross_live,
+                        proj_allow.as_deref(),
+                        seat_allow.as_deref(),
+                    )
+                    .await,
+                    expect_cross,
+                    "{label}: live cross-project mismatch"
+                );
+                assert_eq!(
+                    event_permitted_for_scope_live(
+                        store,
+                        &cross_upsert,
+                        proj_allow.as_deref(),
+                        seat_allow.as_deref(),
+                    )
+                    .await,
+                    expect_cross,
+                    "{label}: live chat_upsert cross-project mismatch"
+                );
+                assert_eq!(
+                    event_permitted_for_scope_live(
+                        store,
+                        &human_live,
+                        proj_allow.as_deref(),
+                        seat_allow.as_deref(),
+                    )
+                    .await,
+                    expect_human,
+                    "{label}: live human mismatch"
+                );
+
+                // 2. Paginated single-thread history
+                let page = store
+                    .chat_history(
+                        &principal,
+                        ChatHistoryRequest {
+                            expected_daemon_epoch: epoch,
+                            thread_key: Some(seat_a1.into()),
+                            before_seq: None,
+                            limit: Some(20),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let ids: Vec<&str> = page
+                    .threads
+                    .iter()
+                    .flat_map(|t| t.entries.iter().map(|e| e.id.as_str()))
+                    .collect();
+                assert_eq!(
+                    ids.contains(&same_proj_to_id.as_str()),
+                    expect_same,
+                    "{label}: thread history same-project mismatch (ids={ids:?})"
+                );
+                assert_eq!(
+                    ids.contains(&cross_proj_to_id.as_str()),
+                    expect_cross,
+                    "{label}: thread history cross-project mismatch (ids={ids:?})"
+                );
+                assert_eq!(
+                    ids.contains(&human_from_id.as_str()),
+                    expect_human,
+                    "{label}: thread history human mismatch (ids={ids:?})"
+                );
+
+                // 3. Multi-thread overview history (thread_key = None)
+                let all_page = store
+                    .chat_history(
+                        &principal,
+                        ChatHistoryRequest {
+                            expected_daemon_epoch: epoch,
+                            thread_key: None,
+                            before_seq: None,
+                            limit: Some(20),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let all_ids: Vec<&str> = all_page
+                    .threads
+                    .iter()
+                    .flat_map(|t| t.entries.iter().map(|e| e.id.as_str()))
+                    .collect();
+                assert_eq!(
+                    all_ids.contains(&same_proj_to_id.as_str()),
+                    expect_same,
+                    "{label}: multi-thread history same-project mismatch"
+                );
+                assert_eq!(
+                    all_ids.contains(&cross_proj_to_id.as_str()),
+                    expect_cross,
+                    "{label}: multi-thread history cross-project mismatch"
+                );
+                assert_eq!(
+                    all_ids.contains(&human_from_id.as_str()),
+                    expect_human,
+                    "{label}: multi-thread history human mismatch"
+                );
+
+                // 4. chat_history_around direct anchor probe for each exchange
+                for (entry_id, expected, name) in [
+                    (&same_proj_to_id, expect_same, "same-project"),
+                    (&cross_proj_to_id, expect_cross, "cross-project"),
+                    (&human_from_id, expect_human, "human"),
+                ] {
+                    let around = store
+                        .chat_history_around(
+                            &principal,
+                            epoch,
+                            &ChatHistoryAroundQuery {
+                                thread_key: seat_a1.into(),
+                                entry_id: entry_id.clone(),
+                                before: 5,
+                                after: 5,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let found = around.entries.iter().any(|e| &e.id == entry_id);
+                    assert_eq!(found, expected, "{label}: around anchor {name} mismatch");
+                }
+            }
+        };
+
+        check_matrix(desktop, true, true, true, "desktop").await;
+        check_matrix(full_remote, true, true, true, "full_remote").await;
+        check_matrix(one_seat.clone(), false, false, true, "one_seat").await;
+        check_matrix(both_seats, true, false, true, "both_seats").await;
+        check_matrix(proj_a_only, true, false, true, "proj_a_only").await;
+        check_matrix(both_projs, true, true, true, "both_projs").await;
+        check_matrix(other_seat, false, false, false, "other_seat").await;
+
+        // 5. Verify filtering happens BEFORE LIMIT / cursor counting on one_seat:
+        // Visible entries on seat_a1 for one_seat are ONLY: [msg-before, human_from_id, msg-after].
+        let tight_page = store
+            .chat_history(
+                &one_seat,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: Some(seat_a1.into()),
+                    before_seq: None,
+                    limit: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+        let first_ids: Vec<&str> = tight_page.threads[0]
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            first_ids,
+            vec![human_from_id.as_str(), "msg-after"],
+            "unauthorized exchanges must be filtered BEFORE LIMIT so page size stays full"
+        );
+        let cursor = tight_page.threads[0]
+            .next_cursor
+            .expect("must return cursor for remaining msg-before");
+        let page2 = store
+            .chat_history(
+                &one_seat,
+                ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: Some(seat_a1.into()),
+                    before_seq: Some(cursor),
+                    limit: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+        let second_ids: Vec<&str> = page2.threads[0]
+            .entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(second_ids, vec!["msg-before"]);
+        assert!(page2.threads[0].next_cursor.is_none());
+
+        // 6. Verify chat_history_around before/after window skips hidden exchanges before LIMIT:
+        let window = store
+            .chat_history_around(
+                &one_seat,
+                epoch,
+                &ChatHistoryAroundQuery {
+                    thread_key: seat_a1.into(),
+                    entry_id: "msg-after".into(),
+                    before: 2,
+                    after: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let win_ids: Vec<&str> = window.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            win_ids,
+            vec!["msg-before", human_from_id.as_str(), "msg-after"],
+            "around window must skip unauthorized exchanges before applying before-limit"
         );
     }
 }
@@ -5244,11 +5890,13 @@ async fn add_attachment_handler(
             ),
         )
     })?;
-    if headers
+    let content_type_ok = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        != Some("application/octet-stream")
-    {
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/octet-stream"));
+    if !content_type_ok {
         return Err(map_error_response(unreadable()));
     }
     let name = headers

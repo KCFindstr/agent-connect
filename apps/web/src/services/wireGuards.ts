@@ -146,6 +146,7 @@ const isPendingSummary = (v: unknown): boolean =>
 
 export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (v): v is CompanionCampusSnapshot =>
   isRecord(v) && isCount(v.daemonEpoch) && isStr(v.generatedAt) &&
+  (v.storeId === undefined || isStr(v.storeId)) &&
   Array.isArray(v.projects) && v.projects.every(isCompanionProjectSummary) &&
   Array.isArray(v.seats) && v.seats.every(isCompanionSeat) &&
   Array.isArray(v.pendingApprovals) && v.pendingApprovals.every(isPendingSummary) &&
@@ -153,7 +154,15 @@ export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (v): v is Com
   (v.requireStepUpForHighRisk === undefined || isBool(v.requireStepUpForHighRisk)) &&
   (v.desktopAccess === undefined || isBool(v.desktopAccess)) &&
   (v.keepAwakeAvailable === undefined || isBool(v.keepAwakeAvailable)) &&
-  (v.fullSnapshot === undefined || (isRecord(v.fullSnapshot) && isCount(v.fullSnapshot.daemonEpoch) && Array.isArray(v.fullSnapshot.projects) && Array.isArray(v.fullSnapshot.seats) && Array.isArray(v.fullSnapshot.runtimes)));
+  (v.fullSnapshot === undefined || (
+    isRecord(v.fullSnapshot) &&
+    isCount(v.fullSnapshot.daemonEpoch) &&
+    Array.isArray(v.fullSnapshot.tiles) &&
+    Array.isArray(v.fullSnapshot.objects) &&
+    Array.isArray(v.fullSnapshot.projects) &&
+    Array.isArray(v.fullSnapshot.seats) &&
+    Array.isArray(v.fullSnapshot.runtimes)
+  ));
 
 export const isAdmissionAck: Guard<OperationAdmissionAck> = (v): v is OperationAdmissionAck =>
   isRecord(v) && isBool(v.accepted) && isBool(v.deduplicated) && isStr(v.operationId) &&
@@ -276,7 +285,7 @@ export const isWhiteboardPostsPage: Guard<WhiteboardPostsPage> = (v): v is White
 export const isWhiteboardSnapshot: Guard<WhiteboardSnapshot> = (v): v is WhiteboardSnapshot =>
   isRecord(v) && isNeStr(v.projectId) && isBool(v.hasPhysicalWhiteboard) &&
   arrayOf(isWhiteboardPost)(v.guildPosts) && arrayOf(isWhiteboardPost)(v.nativeProjectionPosts) &&
-  arrayOf(isWhiteboardTask)(v.tasks) && Array.isArray(v.artifacts);
+  arrayOf(isWhiteboardTask)(v.tasks) && arrayOf(isWhiteboardArtifact)(v.artifacts);
 
 export const isRewardEvent: Guard<RewardEvent> = (v): v is RewardEvent =>
   isRecord(v) && isNeStr(v.rewardId) && isNeStr(v.seatId) && isNum(v.amount) && isStr(v.snackType) && isStr(v.createdAt);
@@ -371,6 +380,11 @@ export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
     (v.kind === "activity" && (v.activity === "compacting" || v.activity === "compacted" || v.activity === "retrying") &&
       (v.attempt === undefined || isCount(v.attempt)) && (v.maxAttempts === undefined || isCount(v.maxAttempts))) ||
     (v.kind === "scheduled_wake" && (v.promptKey === undefined || v.promptKey === null || isStr(v.promptKey))) ||
+    (v.kind === "agent_exchange" &&
+      (v.direction === "to" || v.direction === "from") &&
+      isNeStr(v.fromSeatId) && isNeStr(v.toSeatId) && isStr(v.peerLabel) &&
+      (v.mode === "ask" || v.mode === "handoff" || v.mode === "answer" || v.mode === "notify") &&
+      isStr(v.text)) ||
     (v.kind === "diff" && isStr(v.summary))
   );
 
@@ -450,7 +464,8 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
     case "agent_message_sent": return isPos(v.daemonEpoch) && isOptStr(v.fromSeatId) && isNeStr(v.toSeatId) && isStr(v.mode) && isStr(v.preview) && (v.text === undefined || isStr(v.text));
     case "seat_notice": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.projectId) && seatNoticeCode(v.code) !== null && isRecord(v.details);
     case "turn_policy_interrupted": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.connectionId) &&
-      (v.reason === "workspace_untrusted" || v.reason === "APPROVAL_MODE_DOWNGRADED");
+      (v.reason === "UNTRUSTED_WORKSPACE" || v.reason === "APPROVAL_MODE_DOWNGRADED");
+    case "custom_personas_updated": return isPos(v.daemonEpoch);
     case "harness_health_updated": return isPos(v.daemonEpoch) && Array.isArray(v.health);
     case "harness_sign_in_updated":
       return isPos(v.daemonEpoch) && isNeStr(v.harness) && (v.phase === "starting" || v.phase === "waiting_for_browser" || v.phase === "finished");
@@ -463,9 +478,13 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
 export const isCompanionWsFrame: Guard<CompanionWsEvent> = (v): v is CompanionWsEvent => {
   if (!isRecord(v) || !isStr(v.kind)) return false;
   switch (v.kind) {
-    case "hello": return isCount(v.daemonEpoch);
-    case "snapshot_refresh":
-    case "heartbeat": return true;
+    case "hello":
+      return isCount(v.daemonEpoch)
+        && (v.apiVersion === undefined || isPos(v.apiVersion))
+        && (v.daemonVersion === undefined || isStr(v.daemonVersion))
+        && (v.webAssetHash === undefined || v.webAssetHash === null || isStr(v.webAssetHash));
+    case "snapshot_refresh": return true;
+    case "heartbeat": return v.ts === undefined || isCount(v.ts);
     case "daemon_event": return isDaemonEvent(v.event);
     default: return false;
   }
@@ -557,7 +576,7 @@ export const isOptPlainString: Guard<string | null> = (v): v is string | null =>
 export const isOptHarnessSignInCommand: Guard<import("@acr/shared-types").HarnessSignInCommand | null> = (
   v,
 ): v is import("@acr/shared-types").HarnessSignInCommand | null =>
-  v === null || v === "codex login" || v === "claude auth login" || v === "agy acp --login";
+  v === null || (isNeStr(v) && v.length <= 160 && !/[\r\n\0]/.test(v));
 
 export const isTurnRow: Guard<import("@acr/shared-types").TurnRow> = (v): v is import("@acr/shared-types").TurnRow =>
   isRecord(v) && isNeStr(v.opId) && isNeStr(v.seatId) && isStr(v.state);
@@ -586,3 +605,15 @@ export const isHarnessSignInResult: Guard<import("@acr/shared-types").HarnessSig
 
 export const isSetupState: Guard<import("@acr/shared-types").SetupState> = (v): v is import("@acr/shared-types").SetupState =>
   isRecord(v) && (v.completedAt === null || isStr(v.completedAt)) && (v.lastStep === null || isStr(v.lastStep));
+
+export const isCustomPersona: Guard<import("@acr/shared-types").CustomPersona> = (v): v is import("@acr/shared-types").CustomPersona =>
+  isRecord(v)
+  && isNeStr(v.id)
+  && isNeStr(v.family)
+  && isRecord(v.name)
+  && (v.revision === undefined || (typeof v.revision === "number" && Number.isSafeInteger(v.revision) && v.revision >= 1));
+
+export const isCustomPersonaList: Guard<import("@acr/shared-types").CustomPersona[]> = arrayOf(isCustomPersona);
+
+export const isDeleteCustomPersonaResponse: Guard<{ deleted: boolean }> = (v): v is { deleted: boolean } =>
+  isRecord(v) && isBool(v.deleted);

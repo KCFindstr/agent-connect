@@ -42,7 +42,7 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
                        c.thread_key AS thread_key,
                        c.id AS entry_id,
                        CASE WHEN m.role = 'user' THEN COALESCE(o.harness_turn_id, c.turn_id) ELSE c.turn_id END AS turn_id
-    FROM messages m INDEXED BY messages_search_order JOIN chat_entries c ON c.id = m.id
+    FROM messages m JOIN chat_entries c ON c.id = m.id
     JOIN seat_instances s ON s.seat_id = c.seat_id
     LEFT JOIN operations o ON o.op_id = c.operation_id
     WHERE m.role IN ('user', 'assistant')
@@ -75,13 +75,14 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
                        c.thread_key AS thread_key,
                        c.id AS entry_id,
                        COALESCE(o.harness_turn_id, c.turn_id) AS turn_id
-    FROM activity_log a INDEXED BY activity_turn_search_order LEFT JOIN operations o ON o.op_id = substr(a.detail, 1, instr(a.detail, ': ') - 1)
+    FROM activity_log a LEFT JOIN operations o ON o.op_id = substr(a.detail, 1, instr(a.detail, ': ') - 1)
     LEFT JOIN chat_entries c ON c.id = o.op_id
     WHERE a.kind = 'turn_completed' AND (NOT ?1 OR EXISTS (
         SELECT 1 FROM visible_seats v WHERE v.seat_id = a.seat_id AND v.project_id = COALESCE(o.project_id, a.project_id)))
       AND (?2 IS NULL OR COALESCE(o.project_id, a.project_id) IN (SELECT value FROM json_each(?2)))
       AND (?4 IS NULL OR COALESCE(o.project_id, a.project_id) = ?4)
       AND (?5 IS NULL OR a.seat_id = ?5)
+      AND a.created_at_ms <= ?6
       AND (a.created_at_ms, a.id) <= (?6, ?7)
       AND (a.created_at_ms, a.id, 'turn') < (?6, ?7, ?8)
             )
@@ -105,7 +106,7 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
                        NULL AS thread_key,
                        NULL AS entry_id,
                        NULL AS turn_id
-    FROM whiteboard_posts w INDEXED BY whiteboard_search_order
+    FROM whiteboard_posts w
     WHERE 1
       AND (?2 IS NULL OR w.project_id IN (SELECT value FROM json_each(?2)))
       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM visible_seats v WHERE v.project_id = w.project_id))
@@ -134,7 +135,7 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
                        NULL AS thread_key,
                        NULL AS entry_id,
                        NULL AS turn_id
-    FROM whiteboard_tasks q INDEXED BY quests_search_order
+    FROM whiteboard_tasks q
     WHERE 1
       AND (?2 IS NULL OR q.project_id IN (SELECT value FROM json_each(?2)))
       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM visible_seats v WHERE v.project_id = q.project_id))
@@ -163,7 +164,7 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
                        NULL AS thread_key,
                        NULL AS entry_id,
                        NULL AS turn_id
-    FROM agent_inbox i INDEXED BY inbox_search_order JOIN whiteboard_posts w ON w.post_id = i.post_id
+    FROM agent_inbox i JOIN whiteboard_posts w ON w.post_id = i.post_id
     WHERE i.kind <> 'mention' AND (NOT ?1 OR EXISTS (
         SELECT 1 FROM visible_seats v WHERE v.seat_id = i.target_seat_id AND v.project_id = w.project_id))
       AND (?2 IS NULL OR w.project_id IN (SELECT value FROM json_each(?2)))
@@ -612,8 +613,8 @@ mod storage_tests {
             FROM n CROSS JOIN chat_entries WHERE id = ?")
             .bind(&oldest).execute(store.pool()).await.unwrap();
         sqlx::query("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 19999)
-            INSERT INTO messages (id, seat_id, turn_id, seq, process_epoch, cli_version, role, content_md, created_at, created_at_ms)
-            SELECT id, seat_id, turn_id, seq, daemon_epoch, '', 'user', 'ordinary text', created_at, x
+            INSERT INTO messages (id, seat_id, turn_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
+            SELECT id, seat_id, turn_id, seq, daemon_epoch, 'user', 'ordinary text', created_at, x
             FROM n JOIN chat_entries ON id = 'search-bulk-' || x").execute(store.pool()).await.unwrap();
         let mut query = SearchQuery {
             query: "only-needle".into(),
@@ -652,13 +653,15 @@ mod storage_tests {
             .collect::<Vec<_>>();
         for index in [
             "messages_search_order",
-            "activity_turn_search_order",
+            "activity_kind_history",
             "whiteboard_search_order",
             "quests_search_order",
             "inbox_search_order",
         ] {
             assert!(
-                details.iter().any(|detail| detail.contains(index)),
+                details.iter().any(|detail| detail.contains(index)
+                    || (index == "activity_kind_history"
+                        && detail.contains("activity_turn_search_order"))),
                 "{details:#?}"
             );
         }

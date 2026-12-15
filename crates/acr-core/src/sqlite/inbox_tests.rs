@@ -60,6 +60,7 @@ async fn message(
 ) -> Vec<InboxItem> {
     let mut tx = store.pool().begin().await.unwrap();
     let items = NewInboxMessage {
+        epoch: store.daemon_epoch(),
         project: POD,
         sender: from,
         name: "Peer",
@@ -704,7 +705,7 @@ async fn cli_review_history_is_fenced_and_deduplicated() {
         .unwrap();
     assert_eq!(page.items.len(), 1);
     let row = serde_json::to_value(&page.items[0]).unwrap();
-    assert_eq!(row["decidedBy"], "cli_reviewer");
+    assert_eq!(row["decidedBy"], serde_json::json!({ "kind": "cli_reviewer" }));
     assert_eq!(row["chosen"], "reject_once");
     assert!(store.list_pending_approvals(None).await.unwrap().is_empty());
 }
@@ -1232,4 +1233,97 @@ async fn queued_slash_command_reports_is_command_and_rejects_live_steer() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
+    use crate::sqlite::chat::{ChatContent, ChatHistoryRequest};
+
+    let store = store().await;
+    let items = message(
+        &store,
+        Some(A),
+        &[B],
+        "post-peer-persist-1",
+        InboxKind::Ask,
+        "Please review the v0.1.0 diff",
+        10,
+    )
+    .await;
+    assert_eq!(items.len(), 1);
+    let inbox_id = &items[0].id;
+
+    // Sender thread contains persisted outgoing exchange card.
+    let sender_page = store
+        .chat_history(
+            &Principal::Desktop,
+            ChatHistoryRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                thread_key: Some(A.into()),
+                before_seq: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+    let outgoing = sender_page.threads[0]
+        .entries
+        .iter()
+        .find(|e| e.id == format!("xchg:{inbox_id}:to"))
+        .expect("sender chat history must persist outgoing agent_exchange");
+    match &outgoing.content {
+        ChatContent::AgentExchange {
+            direction,
+            from_seat_id,
+            to_seat_id,
+            peer_label,
+            mode,
+            text,
+        } => {
+            assert_eq!(direction, "to");
+            assert_eq!(from_seat_id, A);
+            assert_eq!(to_seat_id, B);
+            assert!(!peer_label.is_empty());
+            assert_eq!(mode, "ask");
+            assert_eq!(text, "Please review the v0.1.0 diff");
+        }
+        other => panic!("expected AgentExchange, got {other:?}"),
+    }
+
+    // Recipient thread contains persisted incoming exchange card.
+    let recv_page = store
+        .chat_history(
+            &Principal::Desktop,
+            ChatHistoryRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                thread_key: Some(B.into()),
+                before_seq: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+    let incoming = recv_page.threads[0]
+        .entries
+        .iter()
+        .find(|e| e.id == format!("xchg:{inbox_id}:from"))
+        .expect("recipient chat history must persist incoming agent_exchange");
+    match &incoming.content {
+        ChatContent::AgentExchange {
+            direction,
+            from_seat_id,
+            to_seat_id,
+            peer_label,
+            mode,
+            text,
+        } => {
+            assert_eq!(direction, "from");
+            assert_eq!(from_seat_id, A);
+            assert_eq!(to_seat_id, B);
+            assert_eq!(peer_label, "Peer");
+            assert_eq!(mode, "ask");
+            assert_eq!(text, "Please review the v0.1.0 diff");
+        }
+        other => panic!("expected AgentExchange, got {other:?}"),
+    }
 }

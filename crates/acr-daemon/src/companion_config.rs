@@ -18,10 +18,31 @@ pub const COMPANION_DEFAULT_PORT: u16 = 41732;
 pub const COMPANION_PROXY_BIND: &str = "127.0.0.1:41732";
 pub const COMPANION_LISTENER_FILE: &str = "companion-listener.json";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub const LISTENER_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_listener_schema_version() -> u32 {
+    LISTENER_CONFIG_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ListenerConfig {
+    #[serde(default = "default_listener_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub origin: Option<String>,
+}
+
+impl Default for ListenerConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: LISTENER_CONFIG_SCHEMA_VERSION,
+            enabled: false,
+            origin: None,
+        }
+    }
 }
 
 /// Optional CLI overrides applied on top of `<data_dir>/companion-listener.json` for headless runs.
@@ -180,13 +201,16 @@ pub fn configure_headless_companion(
         return Ok(None);
     }
 
-    if let Some(aud) = overrides
+    if overrides
         .cloudflare_aud
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .is_some_and(|v| !v.is_empty())
     {
-        config.companion.cloudflare_access_aud = Some(aud.to_owned());
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "--cloudflare-aud is not enabled in this release; host behind an HTTPS reverse proxy using --companion-origin instead",
+        ));
     }
 
     if overrides.origin.is_some() && overrides.lan.is_some() {
@@ -199,6 +223,7 @@ pub fn configure_headless_companion(
     let effective = if let Some(origin) = &overrides.origin {
         let canonical = canonical_companion_origin(origin)?;
         ListenerConfig {
+            schema_version: LISTENER_CONFIG_SCHEMA_VERSION,
             enabled: true,
             origin: Some(canonical),
         }
@@ -208,6 +233,7 @@ pub fn configure_headless_companion(
             None => None,
         };
         ListenerConfig {
+            schema_version: LISTENER_CONFIG_SCHEMA_VERSION,
             enabled: true,
             origin,
         }
@@ -233,6 +259,16 @@ pub fn configure_headless_companion(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if config.companion.transport_mode == CompanionTransportMode::LanHttps {
+            if let Ok(addr) = bind.parse::<SocketAddr>() {
+                if !addr.ip().is_loopback() {
+                    tracing::warn!(
+                        bind = %addr,
+                        "LanHttps reverse-proxy mode is bound to a non-loopback interface; keep Companion bound to 127.0.0.1 unless isolated on a trusted tunnel interface"
+                    );
+                }
+            }
+        }
         listener = None;
         config.companion.bind_address = Some(bind.to_owned());
     }
@@ -264,7 +300,7 @@ pub fn discover_static_web_dir() -> Option<PathBuf> {
         .find(|dir| dir.join("index.html").is_file())
 }
 
-/// Auto-discovers the asset packs root (`assets/`, containing `pack-default/`, `pack-modern/`,
+/// Auto-discovers the asset packs root (`assets/`, containing `pack-fantasy/`, `pack-modern/`,
 /// `pack-cyberpunk/`) next to the executable or in a dev checkout.
 pub fn discover_static_assets_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -285,7 +321,7 @@ pub fn discover_static_assets_dir() -> Option<PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("pack-default").is_dir())
+        .find(|dir| dir.join("pack-fantasy").is_dir())
 }
 
 pub fn reserve_lan_listener(ip: Ipv4Addr, port: Option<u16>) -> CoreResult<TcpListener> {

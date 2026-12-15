@@ -14,7 +14,7 @@ use tauri::WebviewWindow;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
-const LOG_DIR_NAME: &str = "agent-connect-logs";
+const LOG_DIR_NAME: &str = "logs";
 const LOG_FILE_NAME: &str = "acr-desktop.log";
 const PREV_LOG_FILE_NAME: &str = "acr-desktop.prev.log";
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -23,14 +23,28 @@ const MAX_FRONTEND_TEXT: usize = 1024;
 static INIT_ONCE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 pub(crate) fn log_dir() -> PathBuf {
-    std::env::temp_dir().join(LOG_DIR_NAME)
+    acr_daemon::DaemonConfig::default().data_dir.join(LOG_DIR_NAME)
 }
 
 fn ensure_owner_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "log directory must not be a symlink",
+            ));
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "log directory is not owned by the current user",
+            ));
+        }
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     Ok(())
@@ -47,7 +61,7 @@ fn open_log_file(path: &Path, truncate: bool) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     opts.open(path)
 }
@@ -115,14 +129,16 @@ struct RotatingWriterGuard {
 
 impl Write for RotatingWriterGuard {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let redacted = acr_core::redaction::redact_sensitive_text(&text);
+        let bytes = redacted.as_bytes();
         if self.tee_stderr {
-            let _ = io::stderr().write_all(buf);
+            let _ = io::stderr().write_all(bytes);
         }
         if let Ok(mut state) = self.state.lock() {
-            state.write_bytes(buf)
-        } else {
-            Ok(buf.len())
+            let _ = state.write_bytes(bytes)?;
         }
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

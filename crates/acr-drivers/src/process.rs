@@ -13,9 +13,13 @@
 //!   without allowing breakaway escape!) BEFORE calling `ResumeThread(pi.hThread)`. Captures Win32
 //!   `last_os_error()` before closing any handle. Verifies `ActiveProcesses == 0` before certifying
 //!   `verified_dead = true`.
-//! - **POSIX Process-Group Containment (`P0.2`):** Launches with `process_group(0)` (`setpgid`),
-//!   terminates the entire process group via `kill(-pgid, SIGKILL)`, and certifies death via
-//!   `kill(-pgid, 0) == -1 && errno == ESRCH` (portable across macOS and Linux!).
+//! - **POSIX Best-Effort Process-Tree Cleanup & Fail-Closed Fence (`P0.2`):** Launches with
+//!   `process_group(0)` (`setpgid`) plus a per-tree `ACR_PROCESS_TREE_TOKEN` env marker. Terminates
+//!   the active PGID while root is pinned plus provably attributed descendants, reaps the root
+//!   without a global `PR_SET_CHILD_SUBREAPER`, and retires tracking so recycled PIDs/PGIDs are
+//!   never signaled. Because plain POSIX without kernel containment cannot rule out an env-cleared
+//!   `setsid()`+reparented helper, `verified_dead` remains `false` unless kernel-enforced
+//!   containment proves an empty tree with complete observation.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -43,6 +47,10 @@ const BASE_ENV_ALLOWLIST: &[&str] = &[
     "PATHEXT",
     "SYSTEMROOT",
     "SystemRoot",
+    "SYSTEMDRIVE",
+    "SystemDrive",
+    "PROGRAMDATA",
+    "ProgramData",
     "WINDIR",
     "COMSPEC",
     "HOME",
@@ -53,18 +61,29 @@ const BASE_ENV_ALLOWLIST: &[&str] = &[
     "LOCALAPPDATA",
     "TEMP",
     "TMP",
+    "TMPDIR",
     "LANG",
     "LC_ALL",
     "TERM",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
     "UV_CACHE_DIR",
     "PNPM_HOME",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 ];
 
 /// Strict positive allowlist of per-seat override env keys accepted into CLI child processes (`P0.7`).
@@ -83,6 +102,10 @@ const OVERRIDE_ENV_ALLOWLIST: &[&str] = &[
     "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
     "CODEX_HOME",
 ];
+
+/// Per-tree high-entropy environment marker injected into POSIX supervised process trees so
+/// escaped/reparented descendants remain attributable to their exact seat without global subreapers.
+pub const PROCESS_TREE_TOKEN_ENV: &str = "ACR_PROCESS_TREE_TOKEN";
 
 /// Turns off Antigravity's (`agy`) background auto-updater in every CLI child the app launches.
 /// At most once per 15 minutes, the first `agy` run spawns a detached updater that relaunches
@@ -317,14 +340,766 @@ pub async fn join_and_snapshot_stderr(
     (stderr_ring.snapshot_redacted(), reached_eof)
 }
 
+/// Identity of a POSIX descendant process tracked for PID-reuse-safe termination proof.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PosixDescendant {
+    pid: i32,
+    start_token: String,
+}
+
+/// Outcome of probing a same-user process's environment for `ACR_PROCESS_TREE_TOKEN`.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TreeTokenProbe {
+    /// Environment was read and carried this exact tree token.
+    Matched(String),
+    /// Environment was read and did not carry our tree token.
+    Other,
+    /// Same-user alive process whose environment could not be read (e.g. `EACCES`/`EPERM`).
+    Unreadable,
+    /// Different UID, zombie, or otherwise outside our verifiable process-tree domain.
+    NotApplicable,
+}
+
+/// Cross-platform snapshot of one POSIX process table entry used by the pure tree classifier.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PosixProcSnapshot {
+    pid: i32,
+    ppid: i32,
+    pgrp: i32,
+    start_token: String,
+    is_zombie: bool,
+    token_probe: TreeTokenProbe,
+}
+
+/// Complete batch returned by a POSIX process-table scan.
+/// Separates probe/enumeration failures (`observation_complete = false`) from a genuinely empty tree.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PosixProcSnapshotBatch {
+    procs: Vec<PosixProcSnapshot>,
+    observation_complete: bool,
+}
+
+/// Whether the spawned process tree runs inside an unbreakable OS kernel containment boundary
+/// (cannot be escaped by `env_clear()` + `setsid()` + reparenting) or only best-effort POSIX
+/// PGID/environment supervision.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PosixContainmentAuthority {
+    /// Kernel-enforced containment boundary capable of proving zero surviving descendants.
+    #[allow(dead_code)]
+    KernelEnforced,
+    /// Best-effort PGID + `ACR_PROCESS_TREE_TOKEN` supervision; can clean up provably attributed
+    /// descendants and retire safely without PID/PGID reuse hazards, but MUST withhold
+    /// `verified_dead = true` so write leases stay fenced against env-cleared escaped helpers.
+    BestEffortPosix,
+}
+
+/// Explicit teardown verdict separating proven kernel death, best-effort retirement without strong
+/// proof, incomplete observation, and still-alive members.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PosixTeardownVerdict {
+    /// Kernel-enforced containment proved zero surviving processes with complete observation.
+    VerifiedDead,
+    /// Root is reaped and all provably attributed descendants are gone under complete observation,
+    /// so tracking is retired to prevent recycled PID/PGID signaling, while `verified_dead` stays
+    /// `false` because plain POSIX lacks kernel-enforced containment.
+    BestEffortRetiredUnverifiable,
+    /// Process-table probe failed, a post-root same-user process was unreadable, or PGID/tracked
+    /// identity state was incomplete; neither verified dead nor retired.
+    ObservationIncomplete,
+    /// Root is still unreaped or attributed members / zombies remain alive.
+    MembersStillAlive,
+}
+
+/// Returns `true` iff `proc_start` is strictly earlier than `root_start` under the platform's
+/// monotonic/wall start token encoding (Linux `u64` jiffies or macOS `sec.usec`).
+/// Processes started strictly before our root spawned cannot be descendants of this tree (e.g.
+/// long-lived `ssh-agent` with `PR_SET_DUMPABLE=0`). Returns `false` conservatively if unparseable.
+#[cfg(any(not(windows), test))]
+fn started_before_root(proc_start: &str, root_start: &str) -> bool {
+    if let (Ok(p), Ok(r)) = (proc_start.parse::<u64>(), root_start.parse::<u64>()) {
+        return p < r;
+    }
+    if let (Some((ps, pu)), Some((rs, ru))) =
+        (proc_start.split_once('.'), root_start.split_once('.'))
+    {
+        if let (Ok(ps), Ok(pu), Ok(rs), Ok(ru)) = (
+            ps.parse::<u64>(),
+            pu.parse::<u64>(),
+            rs.parse::<u64>(),
+            ru.parse::<u64>(),
+        ) {
+            return (ps, pu) < (rs, ru);
+        }
+    }
+    false
+}
+
+/// Pure, monotonic POSIX process-tree tracker state (shared by Linux/macOS runtime and cross-platform tests).
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone)]
+struct PosixTreeTracker {
+    /// Containment strength of this tree; `verified_dead` can ONLY latch under `KernelEnforced`.
+    containment: PosixContainmentAuthority,
+    /// Active PGID while the root process is still pinned (unreaped) by us; permanently `0` once
+    /// the root is reaped so a recycled PGID can NEVER be signaled or used to claim new members.
+    active_pgid: i32,
+    root_pid: i32,
+    root_start_token: Option<String>,
+    tree_token: String,
+    root_reaped: bool,
+    /// Set `true` ONLY when we verified (while root was still pinned and occupying `active_pgid`)
+    /// that observation was complete and no other member remained in `active_pgid`.
+    pgid_verified_empty_before_reap: bool,
+    tracked_descendants: Vec<PosixDescendant>,
+    /// Monotonic retirement latch: once `true` (either `VerifiedDead` or
+    /// `BestEffortRetiredUnverifiable`), Drop/retire/terminate NEVER scan or signal again.
+    teardown_retired: bool,
+    /// Monotonic irreversible proof latch: `true` ONLY when kernel-enforced containment proved
+    /// zero processes remain with complete observation.
+    verified_dead: bool,
+}
+
+/// Result of classifying a POSIX process snapshot against one seat's `PosixTreeTracker`.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PosixScanClassification {
+    /// Confirmed alive members of this tree (excluding the already-zombie root itself).
+    alive_members: Vec<PosixDescendant>,
+    /// Confirmed non-root zombie members still occupying `active_pgid` while root is pinned.
+    zombie_group_members: usize,
+    /// `true` ONLY when every process-table entry was enumerated and probed without non-`ESRCH`
+    /// errors AND no post-root same-user process had an unreadable environment.
+    observation_complete: bool,
+}
+
+#[cfg(any(not(windows), test))]
+impl PosixTreeTracker {
+    fn new(
+        root_pid: i32,
+        root_start_token: Option<String>,
+        tree_token: String,
+        containment: PosixContainmentAuthority,
+    ) -> Self {
+        Self {
+            containment,
+            active_pgid: if root_pid > 0 { root_pid } else { 0 },
+            root_pid,
+            root_start_token,
+            tree_token,
+            root_reaped: false,
+            pgid_verified_empty_before_reap: false,
+            tracked_descendants: Vec::new(),
+            teardown_retired: false,
+            verified_dead: false,
+        }
+    }
+
+    fn is_retired(&self) -> bool {
+        self.verified_dead || self.teardown_retired
+    }
+
+    /// Classifies `batch` using ONLY provable attribution rules:
+    /// - Never claims new members by bare PGID once `root_reaped == true` (`active_pgid == 0`).
+    /// - Never claims a recycled PID whose `start_token` differs from the recorded identity.
+    /// - Attributes escaped/reparented descendants via exact `ACR_PROCESS_TREE_TOKEN` match,
+    ///   never touching another seat's token.
+    /// - Propagates `batch.observation_complete` and flags unreadable post-root same-user alive
+    ///   processes so callers NEVER mistake incomplete observation for a confirmed empty tree.
+    fn classify_snapshot(
+        &mut self,
+        self_pid: i32,
+        batch: &PosixProcSnapshotBatch,
+    ) -> PosixScanClassification {
+        use std::collections::{HashMap, HashSet};
+
+        if self.is_retired() {
+            return PosixScanClassification {
+                alive_members: Vec::new(),
+                zombie_group_members: 0,
+                observation_complete: true,
+            };
+        }
+
+        let procs = &batch.procs;
+        let mut by_pid: HashMap<i32, &PosixProcSnapshot> = HashMap::with_capacity(procs.len());
+        let mut by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
+        for proc in procs {
+            if proc.pid <= 0 || proc.pid == self_pid {
+                continue;
+            }
+            by_pid.insert(proc.pid, proc);
+            if !proc.is_zombie {
+                by_ppid.entry(proc.ppid).or_default().push(proc.pid);
+            }
+        }
+
+        let is_pinned_root = |proc: &PosixProcSnapshot| -> bool {
+            !self.root_reaped
+                && self.root_pid > 0
+                && proc.pid == self.root_pid
+                && self
+                    .root_start_token
+                    .as_deref()
+                    .is_some_and(|tok| tok == proc.start_token)
+        };
+
+        let mut queue: VecDeque<i32> = VecDeque::new();
+        let mut visited: HashSet<i32> = HashSet::new();
+        let mut zombie_group_members = 0usize;
+        let mut observation_complete = batch.observation_complete;
+
+        // 1. Pinned root itself (matched by exact `(root_pid, root_start_token)`).
+        if !self.root_reaped && self.root_pid > 0 && self.root_pid != self_pid {
+            if let Some(root_proc) = by_pid.get(&self.root_pid) {
+                if is_pinned_root(root_proc) && visited.insert(root_proc.pid) {
+                    queue.push_back(root_proc.pid);
+                }
+            }
+        }
+
+        // 2. Active PGID members ONLY while root is still pinned (unreaped) so PGID cannot be recycled.
+        if !self.root_reaped && self.active_pgid > 0 {
+            for proc in procs {
+                if proc.pid <= 0 || proc.pid == self_pid || is_pinned_root(proc) {
+                    continue;
+                }
+                if proc.pgrp == self.active_pgid {
+                    if proc.is_zombie {
+                        zombie_group_members += 1;
+                    } else if visited.insert(proc.pid) {
+                        queue.push_back(proc.pid);
+                    }
+                }
+            }
+        }
+
+        // 3. Previously tracked descendants verified by exact `(pid, start_token)` (PID-reuse safe).
+        for tracked in &self.tracked_descendants {
+            if let Some(proc) = by_pid.get(&tracked.pid) {
+                if !proc.is_zombie
+                    && proc.start_token == tracked.start_token
+                    && visited.insert(proc.pid)
+                {
+                    queue.push_back(proc.pid);
+                }
+            }
+        }
+
+        // 4. Exact per-tree environment token matches (catches `setsid`/reparented escapees that kept env).
+        for proc in procs {
+            if proc.pid <= 0 || proc.pid == self_pid || proc.is_zombie {
+                continue;
+            }
+            match &proc.token_probe {
+                TreeTokenProbe::Matched(tok) if tok == &self.tree_token => {
+                    if visited.insert(proc.pid) {
+                        queue.push_back(proc.pid);
+                    }
+                }
+                TreeTokenProbe::Unreadable => {
+                    let predates_root = self
+                        .root_start_token
+                        .as_deref()
+                        .is_some_and(|root_tok| started_before_root(&proc.start_token, root_tok));
+                    if !predates_root {
+                        observation_complete = false;
+                    }
+                }
+                TreeTokenProbe::Matched(_)
+                | TreeTokenProbe::Other
+                | TreeTokenProbe::NotApplicable => {}
+            }
+        }
+
+        // 5. BFS children of confirmed members ONLY (never crossing into another seat's tree token).
+        let mut alive_members = Vec::new();
+        while let Some(pid) = queue.pop_front() {
+            let Some(proc) = by_pid.get(&pid) else {
+                continue;
+            };
+            if !proc.is_zombie {
+                let desc = PosixDescendant {
+                    pid: proc.pid,
+                    start_token: proc.start_token.clone(),
+                };
+                if !is_pinned_root(proc) && !self.tracked_descendants.contains(&desc) {
+                    self.tracked_descendants.push(desc.clone());
+                }
+                alive_members.push(desc);
+            }
+            if let Some(children) = by_ppid.get(&pid) {
+                for &child_pid in children {
+                    let Some(child_proc) = by_pid.get(&child_pid) else {
+                        continue;
+                    };
+                    if matches!(
+                        &child_proc.token_probe,
+                        TreeTokenProbe::Matched(other) if other != &self.tree_token
+                    ) {
+                        continue;
+                    }
+                    if visited.insert(child_pid) {
+                        queue.push_back(child_pid);
+                    }
+                }
+            }
+        }
+
+        PosixScanClassification {
+            alive_members,
+            zombie_group_members,
+            observation_complete,
+        }
+    }
+
+    /// Marks the root as reaped and permanently clears `active_pgid = 0` so future paths can
+    /// NEVER signal or scan by the recycled PGID.
+    fn mark_root_reaped(&mut self) {
+        self.root_reaped = true;
+        self.active_pgid = 0;
+    }
+
+    /// Evaluates teardown status while strictly separating:
+    /// - `VerifiedDead`: ONLY under `KernelEnforced` containment with `kernel_containment_empty`
+    ///   and complete observation.
+    /// - `BestEffortRetiredUnverifiable`: plain POSIX cleanup completed cleanly; retires tracking
+    ///   (`teardown_retired = true`, `active_pgid = 0`) while keeping `verified_dead = false` so
+    ///   write leases stay fenced against env-cleared + `setsid()` + reparented helpers.
+    /// - `ObservationIncomplete` / `MembersStillAlive`: keeps `verified_dead = false` and does not
+    ///   retire.
+    fn evaluate_teardown(
+        &mut self,
+        classification: &PosixScanClassification,
+        all_tracked_confirmed_dead: bool,
+        kernel_containment_empty: bool,
+    ) -> PosixTeardownVerdict {
+        if self.verified_dead {
+            return PosixTeardownVerdict::VerifiedDead;
+        }
+        if self.teardown_retired {
+            return PosixTeardownVerdict::BestEffortRetiredUnverifiable;
+        }
+        if !self.root_reaped
+            || !classification.alive_members.is_empty()
+            || classification.zombie_group_members > 0
+        {
+            return PosixTeardownVerdict::MembersStillAlive;
+        }
+        if !all_tracked_confirmed_dead
+            || self.root_start_token.is_none()
+            || !self.pgid_verified_empty_before_reap
+            || !classification.observation_complete
+        {
+            return PosixTeardownVerdict::ObservationIncomplete;
+        }
+        match self.containment {
+            PosixContainmentAuthority::KernelEnforced => {
+                if !kernel_containment_empty {
+                    return PosixTeardownVerdict::MembersStillAlive;
+                }
+                self.verified_dead = true;
+                self.teardown_retired = true;
+                self.active_pgid = 0;
+                PosixTeardownVerdict::VerifiedDead
+            }
+            PosixContainmentAuthority::BestEffortPosix => {
+                self.teardown_retired = true;
+                self.active_pgid = 0;
+                PosixTeardownVerdict::BestEffortRetiredUnverifiable
+            }
+        }
+    }
+}
+
 /// Shared POSIX child & PGID state serialized under ONE short-lived mutex (`R14 P1 #1`):
-/// Because `kill(-pgid, SIGKILL)`, `pgid = 0`, and `child.try_wait()` all execute under this
-/// same mutex (never held across `.await`), `ProcessTreeGuard::drop` and `wait_status()` can
-/// NEVER race PGID retirement against root PID reaping!
+/// Because `kill(-active_pgid, SIGKILL)`, `active_pgid = 0`, and `child.try_wait()` all execute
+/// under this same mutex (never held across `.await`), `ProcessTreeGuard::drop` and `wait_status()`
+/// can NEVER race PGID retirement against root PID reaping, and `verified_dead` is irreversible.
 #[cfg(not(windows))]
 struct PosixChildState {
     child: Option<std::process::Child>,
-    pgid: i32,
+    tracker: PosixTreeTracker,
+}
+
+/// Parses `(state, ppid, pgrp, starttime)` from a Linux `/proc/<pid>/stat` line.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_fields(raw: &str) -> Option<(char, i32, i32, String)> {
+    let close_paren = raw.rfind(')')?;
+    let rest = raw[close_paren + 1..].trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    // Fields consumed so far after `)`: state (0), ppid (1), pgrp (2).
+    // `starttime` is field 22 overall, which is index 19 after `)` => 16 more hops (`nth(16)`).
+    let starttime = fields.nth(16)?;
+    starttime.parse::<u64>().ok()?;
+    Some((state, ppid, pgrp, starttime.to_owned()))
+}
+
+/// Parses the effective UID from Linux `/proc/<pid>/status` (`Uid:\treal\teffective\tsaved\tfs`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_status_euid(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let _real = cols.next()?;
+            let effective = cols.next()?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Extracts `ACR_PROCESS_TREE_TOKEN` from a NUL-separated POSIX environment buffer (`/proc/<pid>/environ`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_nul_env_tree_token(buf: &[u8]) -> Option<String> {
+    let prefix = format!("{PROCESS_TREE_TOKEN_ENV}=");
+    let prefix_bytes = prefix.as_bytes();
+    for entry in buf.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(prefix_bytes) {
+            if !val.is_empty() {
+                return std::str::from_utf8(val).ok().map(ToOwned::to_owned);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `ACR_PROCESS_TREE_TOKEN` from a macOS `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` buffer.
+/// Returns `Err(())` when the buffer is malformed/truncated so callers mark the probe `Unreadable`
+/// instead of misclassifying a truncated buffer as a clean env without token.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2_tree_token(buf: &[u8]) -> Result<Option<String>, ()> {
+    if buf.len() < 4 {
+        return Err(());
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return Err(());
+    }
+    let mut pos = 4usize;
+    // Skip executable path NUL-terminated string.
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    if pos >= buf.len() {
+        return Err(());
+    }
+    // Skip NUL padding bytes between exec_path and argv[0].
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    // Skip `argc` NUL-terminated argv strings.
+    for _ in 0..argc {
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= buf.len() {
+            return Err(());
+        }
+        pos += 1;
+    }
+    // Remaining NUL-terminated entries until an empty entry are envp (`KEY=VALUE`).
+    let prefix = format!("{PROCESS_TREE_TOKEN_ENV}=");
+    let prefix_bytes = prefix.as_bytes();
+    while pos < buf.len() {
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        if pos == start {
+            break;
+        }
+        let entry = &buf[start..pos];
+        if let Some(val) = entry.strip_prefix(prefix_bytes) {
+            if !val.is_empty() {
+                return std::str::from_utf8(val)
+                    .map(|s| Some(s.to_owned()))
+                    .map_err(|_| ());
+            }
+        }
+        if pos < buf.len() {
+            pos += 1;
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn is_process_gone_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_posix_proc_snapshots() -> Option<PosixProcSnapshotBatch> {
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    let self_euid = unsafe { libc::geteuid() };
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut out = Vec::new();
+    let mut observation_complete = true;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            observation_complete = false;
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&p| p > 0 && p != self_pid)
+        else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let raw_stat = match std::fs::read_to_string(proc_dir.join("stat")) {
+            Ok(raw) => raw,
+            Err(err) if is_process_gone_io_error(&err) => continue,
+            Err(_) => {
+                observation_complete = false;
+                continue;
+            }
+        };
+        let Some((state, ppid, pgrp, starttime)) = parse_linux_proc_stat_fields(&raw_stat) else {
+            observation_complete = false;
+            continue;
+        };
+        let is_zombie = matches!(state, 'Z' | 'X' | 'x');
+        let token_probe = if is_zombie {
+            TreeTokenProbe::NotApplicable
+        } else {
+            let raw_status = match std::fs::read_to_string(proc_dir.join("status")) {
+                Ok(raw) => raw,
+                Err(err) if is_process_gone_io_error(&err) => continue,
+                Err(_) => {
+                    observation_complete = false;
+                    continue;
+                }
+            };
+            let Some(uid) = parse_linux_status_euid(&raw_status) else {
+                observation_complete = false;
+                continue;
+            };
+            if uid != self_euid {
+                TreeTokenProbe::NotApplicable
+            } else {
+                match std::fs::read(proc_dir.join("environ")) {
+                    Ok(bytes) => match parse_nul_env_tree_token(&bytes) {
+                        Some(tok) => TreeTokenProbe::Matched(tok),
+                        None => TreeTokenProbe::Other,
+                    },
+                    Err(err) if is_process_gone_io_error(&err) => continue,
+                    Err(_) => TreeTokenProbe::Unreadable,
+                }
+            }
+        };
+        out.push(PosixProcSnapshot {
+            pid,
+            ppid,
+            pgrp,
+            start_token: starttime,
+            is_zombie,
+            token_probe,
+        });
+    }
+    Some(PosixProcSnapshotBatch {
+        procs: out,
+        observation_complete,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn collect_posix_proc_snapshots() -> Option<PosixProcSnapshotBatch> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    const SZOMB: u32 = 5;
+
+    extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    let self_euid = unsafe { libc::geteuid() };
+    let initial_count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if initial_count <= 0 {
+        return None;
+    }
+    let mut cap = (initial_count as usize).saturating_add(128);
+    let mut pids = vec![0i32; cap];
+    let mut filled = 0usize;
+    let mut observation_complete = true;
+    let mut fit_in_buffer = false;
+    for _ in 0..3 {
+        let bytes = i32::try_from(cap.saturating_mul(size_of::<i32>())).ok()?;
+        let rc = unsafe { proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), bytes) };
+        if rc < 0 {
+            return None;
+        }
+        filled = (rc as usize).min(cap);
+        if filled < cap {
+            fit_in_buffer = true;
+            break;
+        }
+        cap = cap.saturating_mul(2);
+        pids.resize(cap, 0);
+    }
+    if !fit_in_buffer {
+        observation_complete = false;
+    }
+
+    let expected_size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let mut out = Vec::new();
+    for &pid in &pids[..filled] {
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let written = unsafe {
+            proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<c_void>(),
+                expected_size,
+            )
+        };
+        if written < expected_size {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if written == 0 && matches!(err, Some(libc::ESRCH) | Some(libc::ENOENT)) {
+                continue;
+            }
+            observation_complete = false;
+            continue;
+        }
+        let is_zombie = info.pbi_status == SZOMB;
+        let token_probe = if is_zombie || info.pbi_uid != self_euid {
+            TreeTokenProbe::NotApplicable
+        } else {
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+            let mut arg_size: libc::size_t = 0;
+            let probe_rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    std::ptr::null_mut(),
+                    &mut arg_size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if probe_rc != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if matches!(err, Some(libc::ESRCH) | Some(libc::ENOENT)) {
+                    continue;
+                }
+                TreeTokenProbe::Unreadable
+            } else if arg_size == 0 || arg_size > 1024 * 1024 {
+                TreeTokenProbe::Unreadable
+            } else {
+                let mut buf = vec![0u8; arg_size];
+                let read_rc = unsafe {
+                    libc::sysctl(
+                        mib.as_mut_ptr(),
+                        mib.len() as libc::c_uint,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        &mut arg_size,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if read_rc != 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if matches!(err, Some(libc::ESRCH) | Some(libc::ENOENT)) {
+                        continue;
+                    }
+                    TreeTokenProbe::Unreadable
+                } else {
+                    buf.truncate(arg_size);
+                    match parse_macos_procargs2_tree_token(&buf) {
+                        Ok(Some(tok)) => TreeTokenProbe::Matched(tok),
+                        Ok(None) => TreeTokenProbe::Other,
+                        Err(()) => TreeTokenProbe::Unreadable,
+                    }
+                }
+            }
+        };
+        let ppid = info.pbi_ppid as i32;
+        let pgrp = info.pbi_pgid as i32;
+        let start_token = format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec);
+        out.push(PosixProcSnapshot {
+            pid,
+            ppid,
+            pgrp,
+            start_token,
+            is_zombie,
+            token_probe,
+        });
+    }
+    Some(PosixProcSnapshotBatch {
+        procs: out,
+        observation_complete,
+    })
+}
+
+#[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
+fn collect_posix_proc_snapshots() -> Option<PosixProcSnapshotBatch> {
+    None
+}
+
+#[cfg(not(windows))]
+fn posix_descendant_still_alive(desc: &PosixDescendant) -> Option<bool> {
+    let Ok(pid_u32) = u32::try_from(desc.pid) else {
+        return Some(false);
+    };
+    match crate::process_identity::process_state(pid_u32) {
+        crate::process_identity::ProcessState::Gone => Some(false),
+        crate::process_identity::ProcessState::Running(token) => Some(token == desc.start_token),
+        crate::process_identity::ProcessState::Unknown => None,
+    }
+}
+
+/// Scans and kills ONLY provably attributed alive members of this tree.
+/// - No-op once `st.tracker.verified_dead == true` (irreversible terminal latch).
+/// - Never signals a member whose identity is uncertain (`Unknown`) or recycled (`token` mismatch).
+#[cfg(not(windows))]
+fn scan_and_kill_verified_members_locked(
+    st: &mut PosixChildState,
+) -> Option<PosixScanClassification> {
+    if st.tracker.is_retired() {
+        return Some(PosixScanClassification {
+            alive_members: Vec::new(),
+            zombie_group_members: 0,
+            observation_complete: true,
+        });
+    }
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    let batch = collect_posix_proc_snapshots()?;
+    let classification = st.tracker.classify_snapshot(self_pid, &batch);
+    for desc in &classification.alive_members {
+        if desc.pid > 0
+            && desc.pid != self_pid
+            && posix_descendant_still_alive(desc) == Some(true)
+        {
+            unsafe {
+                libc::kill(desc.pid, libc::SIGKILL);
+            }
+        }
+    }
+    Some(classification)
 }
 
 /// Owned child process handle (Arc-retained Win32 `HANDLE` on Windows so blocking waits can NEVER
@@ -402,22 +1177,31 @@ fn posix_reaper_tx() -> DriverResult<&'static std::sync::mpsc::Sender<PosixReapJ
     res.as_ref().map_err(|e| DriverError::Transport(e.clone()))
 }
 
-/// Retires `st.pgid` and delivers `SIGKILL` to `-pgid` WHILE holding `PosixChildState` lock so no
-/// concurrent `try_wait()` can reap the root PID before `kill(-pgid, SIGKILL)` completes (`R14 P1 #1`).
+/// Signals an active (unreaped, unverified) POSIX tree while holding `PosixChildState`.
+/// - Strictly no-op once `st.tracker.verified_dead == true` (irreversible terminal latch).
+/// - Sends `kill(-active_pgid, SIGKILL)` ONLY while `!st.tracker.root_reaped && active_pgid > 0`
+///   so a recycled PGID can NEVER be signaled after root reaping.
 #[cfg(not(windows))]
-fn retire_pgid_locked(st: &mut PosixChildState) -> i32 {
-    let p = st.pgid;
-    if p > 0 {
-        st.pgid = 0;
+fn signal_active_tree_locked(st: &mut PosixChildState) -> Option<PosixScanClassification> {
+    if st.tracker.is_retired() {
+        return Some(PosixScanClassification {
+            alive_members: Vec::new(),
+            zombie_group_members: 0,
+            observation_complete: true,
+        });
+    }
+    let classification = scan_and_kill_verified_members_locked(st);
+    if !st.tracker.root_reaped && st.tracker.active_pgid > 0 {
+        let pgid = st.tracker.active_pgid;
         unsafe {
-            libc::kill(-p, libc::SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    p
+    classification
 }
 
 /// Non-blocking POSIX child kill & reaper handoff (`R12/R13/R14 P1 #1`):
-/// Called AFTER `retire_pgid_locked` has already signaled `-pgid` and retired `pgid = 0`.
+/// Called AFTER active PGID/descendant signaling has retired PGID ownership.
 /// Delivers root `SIGKILL`, runs ONE non-blocking `try_wait()` (ZERO sleeping on caller/Tokio
 /// worker!), and hands any still-unreaped child to the pre-initialized persistent reaper.
 #[cfg(not(windows))]
@@ -444,8 +1228,15 @@ impl Drop for SupervisedChild {
     fn drop(&mut self) {
         let taken = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            retire_pgid_locked(&mut st);
-            st.child.take()
+            if st.tracker.is_retired() {
+                return;
+            }
+            let _ = signal_active_tree_locked(&mut st);
+            let child = st.child.take();
+            if child.is_some() {
+                st.tracker.active_pgid = 0;
+            }
+            child
         };
         if let Some(child) = taken {
             handoff_posix_child_to_reaper(child, self.reaper, None);
@@ -507,8 +1298,9 @@ impl SupervisedChild {
         #[cfg(not(windows))]
         {
             // R11/R13/R14 P1 #1: Cancellation-safe non-reaping `libc::waitid(..., WNOWAIT)`
-            // polling with PGID retirement, `-pgid` `SIGKILL`, and `try_wait()` ALL strictly
-            // serialized under ONE short-lived `PosixChildState` mutex (never held across `.await`)!
+            // polling. While the exited root stays pinned (occupying `active_pgid`), drain and
+            // kill any remaining PGID or `ACR_PROCESS_TREE_TOKEN` descendants before reaping root.
+            let mut drain_deadline: Option<std::time::Instant> = None;
             loop {
                 let (status, fallback_reap) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -518,25 +1310,42 @@ impl SupervisedChild {
                     match posix_peek_exited_nowait(pid) {
                         Ok(false) => (None, None),
                         Ok(true) => {
-                            // Root is exited & pinned (unreaped): retire PGID + signal group FIRST
-                            // under the SAME lock before `try_wait()` releases the root PID!
-                            retire_pgid_locked(&mut st);
-                            let Some(child) = st.child.as_mut() else {
-                                return false;
-                            };
-                            match child.try_wait() {
-                                Ok(Some(s)) => {
-                                    st.child = None;
-                                    (Some(s.success()), None)
+                            let classification = signal_active_tree_locked(&mut st);
+                            let tree_empty_while_pinned = classification.as_ref().is_some_and(|c| {
+                                c.alive_members.is_empty()
+                                    && c.zombie_group_members == 0
+                                    && c.observation_complete
+                            });
+                            let deadline = *drain_deadline.get_or_insert_with(|| {
+                                std::time::Instant::now() + std::time::Duration::from_millis(500)
+                            });
+                            if !tree_empty_while_pinned && std::time::Instant::now() < deadline {
+                                (None, None)
+                            } else {
+                                if tree_empty_while_pinned {
+                                    st.tracker.pgid_verified_empty_before_reap = true;
                                 }
-                                Ok(None) => (None, None),
-                                Err(err)
-                                    if err.kind() == std::io::ErrorKind::Interrupted
-                                        || err.kind() == std::io::ErrorKind::WouldBlock =>
-                                {
-                                    (None, None)
+                                let Some(child) = st.child.as_mut() else {
+                                    return false;
+                                };
+                                match child.try_wait() {
+                                    Ok(Some(s)) => {
+                                        st.child = None;
+                                        st.tracker.mark_root_reaped();
+                                        (Some(s.success()), None)
+                                    }
+                                    Ok(None) => (None, None),
+                                    Err(err)
+                                        if err.kind() == std::io::ErrorKind::Interrupted
+                                            || err.kind() == std::io::ErrorKind::WouldBlock =>
+                                    {
+                                        (None, None)
+                                    }
+                                    Err(_) => {
+                                        st.tracker.active_pgid = 0;
+                                        (Some(false), st.child.take())
+                                    }
                                 }
-                                Err(_) => (Some(false), st.child.take()),
                             }
                         }
                         Err(err)
@@ -546,7 +1355,8 @@ impl SupervisedChild {
                             (None, None)
                         }
                         Err(_) => {
-                            retire_pgid_locked(&mut st);
+                            let _ = signal_active_tree_locked(&mut st);
+                            st.tracker.active_pgid = 0;
                             (Some(false), st.child.take())
                         }
                     }
@@ -569,7 +1379,7 @@ pub struct ProcessTreeGuard {
     process_tree_id: Option<String>,
     #[cfg(windows)]
     job: WindowsJobObject,
-    /// Shared with `SupervisedChild` under ONE mutex so PGID retirement + `kill(-pgid, SIGKILL)`
+    /// Shared with `SupervisedChild` under ONE mutex so PGID retirement + `kill(-active_pgid, SIGKILL)`
     /// can NEVER race root PID reaping (`P0.2`, `R14 P1 #1`).
     #[cfg(not(windows))]
     state: Arc<std::sync::Mutex<PosixChildState>>,
@@ -579,7 +1389,11 @@ pub struct ProcessTreeGuard {
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        retire_pgid_locked(&mut st);
+        if st.tracker.is_retired() {
+            return;
+        }
+        let _ = signal_active_tree_locked(&mut st);
+        st.tracker.active_pgid = 0;
     }
 }
 
@@ -637,38 +1451,157 @@ impl ProcessTreeGuard {
         }
         #[cfg(not(windows))]
         {
-            // Serialize PGID retirement, `-pgid` `SIGKILL`, and child extraction under ONE shared
-            // mutex (`P0.2`, `R13/R14 P1 #1/#2`), then hand ownership to the pre-initialized
-            // persistent POSIX reaper and bound async wait on `done_rx` (ZERO `spawn_blocking`)!
-            let (pgid, taken_child) = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let p = retire_pgid_locked(&mut st);
-                let c = st.child.take();
-                (p, c)
-            };
-            if let Some(c) = taken_child {
-                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                handoff_posix_child_to_reaper(c, child.reaper, Some(done_tx));
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), done_rx).await;
+            // Fast irreversible short-circuit: once retired (either proven dead or best-effort
+            // retired without kernel containment), never scan or signal again.
+            {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.tracker.is_retired() {
+                    return ProcessTreeTerminationProof {
+                        connection_id: self.connection_id.clone(),
+                        fence,
+                        process_tree_id: self.process_tree_id.clone(),
+                        verified_dead: st.tracker.verified_dead,
+                        verified_at: Utc::now(),
+                    };
+                }
             }
-            if pgid > 0 {
-                for _ in 0..20 {
-                    let rc = unsafe { libc::kill(-pgid, 0) };
-                    let err = std::io::Error::last_os_error();
-                    if rc != 0 && err.raw_os_error() == Some(libc::ESRCH) {
+
+            // Phase 1: While the root process is STILL pinned (unreaped), `active_pgid` cannot be
+            // recycled by the OS. Kill the root, `-active_pgid`, and all provably attributed
+            // descendants (`ACR_PROCESS_TREE_TOKEN` / parent chain) and verify the group empties
+            // BEFORE releasing the root PID via `try_wait()` / reaper.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                for _ in 0..40 {
+                    let ready_to_reap = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.tracker.root_reaped || st.child.is_none() {
+                            true
+                        } else {
+                            if let Some(c) = st.child.as_mut() {
+                                let _ = c.kill();
+                            }
+                            let classification = signal_active_tree_locked(&mut st);
+                            let root_pid_u32 = st.child.as_ref().map(std::process::Child::id);
+                            let root_exited = root_pid_u32
+                                .and_then(|p| posix_peek_exited_nowait(p).ok())
+                                .unwrap_or(false);
+                            let all_tracked_dead = st
+                                .tracker
+                                .tracked_descendants
+                                .iter()
+                                .all(|d| posix_descendant_still_alive(d) == Some(false));
+                            let empty_while_pinned = root_exited
+                                && all_tracked_dead
+                                && classification.as_ref().is_some_and(|c| {
+                                    c.alive_members.is_empty()
+                                        && c.zombie_group_members == 0
+                                        && c.observation_complete
+                                });
+                            if empty_while_pinned {
+                                st.tracker.pgid_verified_empty_before_reap = true;
+                            }
+                            empty_while_pinned
+                        }
+                    };
+                    if ready_to_reap {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
             }
-            // Conservative whole-tree proof (`P0.2`): POSIX process-group absence (`ESRCH`)
-            // cannot rule out a descendant that escaped via `setsid()`/`setpgid()`. Without
-            // cgroup/Job containment, withhold whole-tree proof so the writer lease stays fenced.
+
+            // Phase 2: Reap the root child (handing off to persistent reaper if needed) and
+            // permanently clear `active_pgid = 0` so no recycled PGID is ever touched afterwards.
+            let taken_child = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = signal_active_tree_locked(&mut st);
+                let taken = st.child.take();
+                if taken.is_some() {
+                    st.tracker.active_pgid = 0;
+                }
+                taken
+            };
+            if let Some(c) = taken_child {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                handoff_posix_child_to_reaper(c, child.reaper, Some(done_tx));
+                let reaped_ok = tokio::time::timeout(std::time::Duration::from_secs(3), done_rx)
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or(false);
+                if reaped_ok {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tracker.mark_root_reaped();
+                }
+            }
+
+            // Phase 3: Post-reap cleanup strictly without bare-PGID signaling. Only tracked
+            // `(pid, start_token)` identities and exact `ACR_PROCESS_TREE_TOKEN` matches are
+            // checked/killed; uncertain (`Unknown`) or recycled identities are NEVER signaled.
+            // Plain POSIX (`BestEffortPosix`) retires tracking once provably attributed members
+            // are gone, while keeping `verified_dead = false` because env-cleared + `setsid()` +
+            // reparented helpers cannot be ruled out without kernel-enforced containment.
+            let mut verified_dead = false;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+                for _ in 0..20 {
+                    let verdict = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.tracker.verified_dead {
+                            PosixTeardownVerdict::VerifiedDead
+                        } else if st.tracker.teardown_retired {
+                            PosixTeardownVerdict::BestEffortRetiredUnverifiable
+                        } else if !st.tracker.root_reaped {
+                            PosixTeardownVerdict::MembersStillAlive
+                        } else {
+                            let classification = scan_and_kill_verified_members_locked(&mut st);
+                            let mut all_tracked_dead = true;
+                            for desc in &st.tracker.tracked_descendants {
+                                match posix_descendant_still_alive(desc) {
+                                    Some(false) => {}
+                                    Some(true) => {
+                                        all_tracked_dead = false;
+                                        if desc.pid > 0 && desc.pid != self_pid {
+                                            unsafe {
+                                                libc::kill(desc.pid, libc::SIGKILL);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        // Identity uncertain: DO NOT signal, keep fence closed.
+                                        all_tracked_dead = false;
+                                    }
+                                }
+                            }
+                            match classification.as_ref() {
+                                Some(c) => st.tracker.evaluate_teardown(c, all_tracked_dead, false),
+                                None => PosixTeardownVerdict::ObservationIncomplete,
+                            }
+                        }
+                    };
+                    match verdict {
+                        PosixTeardownVerdict::VerifiedDead => {
+                            verified_dead = true;
+                            break;
+                        }
+                        PosixTeardownVerdict::BestEffortRetiredUnverifiable => {
+                            verified_dead = false;
+                            break;
+                        }
+                        PosixTeardownVerdict::ObservationIncomplete
+                        | PosixTeardownVerdict::MembersStillAlive => {}
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+
             ProcessTreeTerminationProof {
                 connection_id: self.connection_id.clone(),
                 fence,
                 process_tree_id: self.process_tree_id.clone(),
-                verified_dead: false,
+                verified_dead,
                 verified_at: Utc::now(),
             }
         }
@@ -683,9 +1616,39 @@ impl ProcessTreeGuard {
                 .map(|n| n == 0)
                 .unwrap_or(false)
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // Without cgroup/Job containment, POSIX cannot certify whole-tree death (`P0.2`).
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.tracker.verified_dead {
+                return true;
+            }
+            if st.tracker.teardown_retired {
+                return false;
+            }
+            if !st.tracker.root_reaped || !st.tracker.pgid_verified_empty_before_reap {
+                return false;
+            }
+            let all_tracked_dead = st
+                .tracker
+                .tracked_descendants
+                .iter()
+                .all(|d| posix_descendant_still_alive(d) == Some(false));
+            if !all_tracked_dead {
+                return false;
+            }
+            let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+            let Some(batch) = collect_posix_proc_snapshots() else {
+                return false;
+            };
+            let classification = st.tracker.classify_snapshot(self_pid, &batch);
+            matches!(
+                st.tracker
+                    .evaluate_teardown(&classification, all_tracked_dead, false),
+                PosixTeardownVerdict::VerifiedDead
+            )
+        }
+        #[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
+        {
             false
         }
     }
@@ -767,7 +1730,13 @@ fn spawn_with_env(
         // R12 P1 #1: Initialize the persistent POSIX reaper thread BEFORE spawning any child so
         // failure returns a clean pre-spawn `Transport` error and post-spawn abort/Drop never
         // needs a fallible thread spawn or synchronous sleep!
+        // Note: We deliberately do NOT enable process-wide `PR_SET_CHILD_SUBREAPER` so each
+        // supervised tree stays isolated and unrelated child processes are never hijacked/zombified.
         let reaper = posix_reaper_tx()?;
+
+        let tree_token = format!("acr-tree-{}", uuid::Uuid::new_v4().simple());
+        let mut child_env = sanitized_env;
+        child_env.insert(PROCESS_TREE_TOKEN_ENV.to_string(), tree_token.clone());
 
         // R10 P1 #1: Spawn via `std::process::Command` FIRST so OS child creation is separated
         // from fallible Tokio async pipe conversion. Any error after `spawn()` cleans up the
@@ -776,7 +1745,7 @@ fn spawn_with_env(
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(sanitized_env)
+            .envs(child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -791,7 +1760,12 @@ fn spawn_with_env(
                 cwd.display()
             ))
         })?;
-        let pid = i32::try_from(std_child.id()).ok();
+        let pid_u32 = std_child.id();
+        let pid = i32::try_from(pid_u32).ok();
+        let root_start_token = match crate::process_identity::process_state(pid_u32) {
+            crate::process_identity::ProcessState::Running(token) => Some(token),
+            _ => None,
+        };
         let abort_post_spawn = |child: std::process::Child, reason: String| -> DriverError {
             if let Some(p) = pid {
                 if p > 0 {
@@ -865,11 +1839,16 @@ fn spawn_with_env(
         let (stderr_ring, stderr_task) = spawn_stderr_drainer(stderr);
         let shared_state = Arc::new(std::sync::Mutex::new(PosixChildState {
             child: Some(std_child),
-            pgid: pid.unwrap_or(0),
+            tracker: PosixTreeTracker::new(
+                pid.unwrap_or(0),
+                root_start_token,
+                tree_token.clone(),
+                PosixContainmentAuthority::BestEffortPosix,
+            ),
         }));
         let tree_guard = ProcessTreeGuard {
             connection_id,
-            process_tree_id: pid.map(|p| format!("posix-pgid-{p}")),
+            process_tree_id: pid.map(|p| format!("posix-tree-{p}-{tree_token}")),
             state: Arc::clone(&shared_state),
         };
         Ok(SupervisedStdioProcess {
@@ -1733,5 +2712,546 @@ mod tests {
         assert!(snap.contains("[REDACTED]"));
         let dbg = format!("{ring:?}");
         assert!(!dbg.contains("auth failed"));
+    }
+
+    #[test]
+    fn linux_proc_stat_field_parser_extracts_state_ppid_pgrp_and_starttime() {
+        let sample = "1234 (my (child) proc) S 100 1200 1200 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 555666777 1024 10";
+        assert_eq!(
+            parse_linux_proc_stat_fields(sample),
+            Some(('S', 100, 1200, "555666777".to_string()))
+        );
+        assert_eq!(
+            parse_linux_status_euid("Name:\tsleep\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n"),
+            Some(1000)
+        );
+        let env_buf = b"PATH=/usr/bin\0ACR_PROCESS_TREE_TOKEN=acr-tree-abc123\0HOME=/tmp\0";
+        assert_eq!(
+            parse_nul_env_tree_token(env_buf).as_deref(),
+            Some("acr-tree-abc123")
+        );
+        assert_eq!(parse_nul_env_tree_token(b"OTHER=1\0"), None);
+
+        // macOS KERN_PROCARGS2 binary layout: i32 argc + exec_path\0 + padding\0 + argv[0..argc] + envp\0\0
+        let mut procargs2 = Vec::new();
+        procargs2.extend_from_slice(&2i32.to_ne_bytes());
+        procargs2.extend_from_slice(b"/usr/bin/helper\0\0\0");
+        procargs2.extend_from_slice(b"helper\0--flag\0");
+        procargs2.extend_from_slice(b"FOO=bar\0ACR_PROCESS_TREE_TOKEN=acr-tree-mac99\0\0");
+        assert_eq!(
+            parse_macos_procargs2_tree_token(&procargs2),
+            Ok(Some("acr-tree-mac99".to_owned()))
+        );
+        // Clean envp without token returns Ok(None), while truncated/malformed buffer returns Err(()).
+        let mut clean_no_token = Vec::new();
+        clean_no_token.extend_from_slice(&1i32.to_ne_bytes());
+        clean_no_token.extend_from_slice(b"/usr/bin/helper\0helper\0FOO=bar\0\0");
+        assert_eq!(parse_macos_procargs2_tree_token(&clean_no_token), Ok(None));
+        assert_eq!(parse_macos_procargs2_tree_token(&[1, 0, 0]), Err(()));
+        let mut truncated_argv = Vec::new();
+        truncated_argv.extend_from_slice(&3i32.to_ne_bytes());
+        truncated_argv.extend_from_slice(b"/usr/bin/helper\0only-one-arg\0");
+        assert_eq!(parse_macos_procargs2_tree_token(&truncated_argv), Err(()));
+    }
+
+    #[test]
+    fn posix_tree_tracker_attributes_escaped_reparented_descendants_and_isolates_parallel_seats() {
+        let mut seat_a = PosixTreeTracker::new(
+            1000,
+            Some("100".into()),
+            "acr-tree-a".into(),
+            PosixContainmentAuthority::BestEffortPosix,
+        );
+        let mut seat_b = PosixTreeTracker::new(
+            2000,
+            Some("200".into()),
+            "acr-tree-b".into(),
+            PosixContainmentAuthority::BestEffortPosix,
+        );
+
+        let batch = PosixProcSnapshotBatch {
+            procs: vec![
+                PosixProcSnapshot {
+                    pid: 1000,
+                    ppid: 10,
+                    pgrp: 1000,
+                    start_token: "100".into(),
+                    is_zombie: true,
+                    token_probe: TreeTokenProbe::NotApplicable,
+                },
+                PosixProcSnapshot {
+                    pid: 1500,
+                    ppid: 1,
+                    pgrp: 1500,
+                    start_token: "150".into(),
+                    is_zombie: false,
+                    token_probe: TreeTokenProbe::Matched("acr-tree-a".into()),
+                },
+                PosixProcSnapshot {
+                    pid: 2000,
+                    ppid: 10,
+                    pgrp: 2000,
+                    start_token: "200".into(),
+                    is_zombie: false,
+                    token_probe: TreeTokenProbe::Matched("acr-tree-b".into()),
+                },
+                PosixProcSnapshot {
+                    pid: 2500,
+                    ppid: 1,
+                    pgrp: 2500,
+                    start_token: "250".into(),
+                    is_zombie: false,
+                    token_probe: TreeTokenProbe::Matched("acr-tree-b".into()),
+                },
+            ],
+            observation_complete: true,
+        };
+
+        let scan_a = seat_a.classify_snapshot(10, &batch);
+        assert_eq!(
+            scan_a.alive_members,
+            vec![PosixDescendant {
+                pid: 1500,
+                start_token: "150".into()
+            }],
+            "Seat A MUST detect its setsid/reparented descendant and NEVER touch Seat B"
+        );
+        assert_eq!(
+            seat_a.evaluate_teardown(&scan_a, false, false),
+            PosixTeardownVerdict::MembersStillAlive
+        );
+
+        // Seat B still sees only its own root + descendant.
+        let scan_b = seat_b.classify_snapshot(10, &batch);
+        let b_pids: Vec<i32> = scan_b.alive_members.iter().map(|d| d.pid).collect();
+        assert_eq!(b_pids, vec![2000, 2500]);
+    }
+
+    #[test]
+    fn posix_tree_tracker_withholds_verified_dead_without_kernel_containment_for_env_cleared_helper()
+    {
+        // Regression for env-cleared + setsid + reparented helper:
+        // A legitimate subprocess launched with a stripped environment (no ACR_PROCESS_TREE_TOKEN)
+        // that changed PGID and was reparented to PID 1 before the first scan produces `TreeTokenProbe::Other`
+        // and looks identical to an empty tree. Under `BestEffortPosix`, teardown MUST retire safely
+        // (zero recycled PID/PGID signals) while keeping `verified_dead == false` so the write lease
+        // fence stays closed!
+        let mut tracker = PosixTreeTracker::new(
+            3000,
+            Some("300".into()),
+            "acr-tree-c".into(),
+            PosixContainmentAuthority::BestEffortPosix,
+        );
+
+        let initial = PosixProcSnapshotBatch {
+            procs: vec![
+                PosixProcSnapshot {
+                    pid: 3000,
+                    ppid: 10,
+                    pgrp: 3000,
+                    start_token: "300".into(),
+                    is_zombie: true,
+                    token_probe: TreeTokenProbe::NotApplicable,
+                },
+                // Env-cleared, setsid, reparented helper spawned by root 3000:
+                PosixProcSnapshot {
+                    pid: 3777,
+                    ppid: 1,
+                    pgrp: 3777,
+                    start_token: "305".into(),
+                    is_zombie: false,
+                    token_probe: TreeTokenProbe::Other,
+                },
+            ],
+            observation_complete: true,
+        };
+        let c1 = tracker.classify_snapshot(10, &initial);
+        assert!(c1.alive_members.is_empty());
+        assert!(c1.observation_complete);
+        tracker.pgid_verified_empty_before_reap = true;
+        tracker.mark_root_reaped();
+        assert_eq!(tracker.active_pgid, 0);
+
+        // Even with OS recycling old PGID 3000 + old PID, recycled processes are never claimed,
+        // AND `BestEffortPosix` MUST NOT return `VerifiedDead`.
+        let recycled_os = PosixProcSnapshotBatch {
+            procs: vec![
+                PosixProcSnapshot {
+                    pid: 3000,
+                    ppid: 99,
+                    pgrp: 3000,
+                    start_token: "99999".into(),
+                    is_zombie: false,
+                    token_probe: TreeTokenProbe::Other,
+                },
+                PosixProcSnapshot {
+                    pid: 3777,
+                    ppid: 1,
+                    pgrp: 3777,
+                    start_token: "305".into(),
+                    is_zombie: false,
+                    token_probe: TreeTokenProbe::Other,
+                },
+            ],
+            observation_complete: true,
+        };
+        let c2 = tracker.classify_snapshot(10, &recycled_os);
+        assert!(c2.alive_members.is_empty());
+        assert_eq!(
+            tracker.evaluate_teardown(&c2, true, false),
+            PosixTeardownVerdict::BestEffortRetiredUnverifiable
+        );
+        assert!(
+            !tracker.verified_dead,
+            "BestEffortPosix MUST withhold verified_dead so write leases stay fenced against env-cleared helpers"
+        );
+        assert!(
+            tracker.is_retired(),
+            "BestEffortPosix still retires cleanly so Drop/retries never re-signal recycled PGID/PIDs"
+        );
+
+        // Irreversible retirement: subsequent scans return empty and stay BestEffortRetiredUnverifiable.
+        let c3 = tracker.classify_snapshot(10, &initial);
+        assert!(c3.alive_members.is_empty());
+        assert_eq!(
+            tracker.evaluate_teardown(&c3, false, false),
+            PosixTeardownVerdict::BestEffortRetiredUnverifiable
+        );
+        assert!(!tracker.verified_dead);
+    }
+
+    #[test]
+    fn posix_tree_tracker_separates_incomplete_observation_from_kernel_verified_exit() {
+        // Under KernelEnforced containment, incomplete process-table observation (e.g. stat/status/
+        // proc_pidinfo probe failure or unreadable post-root env) MUST report ObservationIncomplete
+        // and keep verified_dead = false; ONLY complete observation + empty kernel containment
+        // latches irreversible VerifiedDead.
+        let mut tracker = PosixTreeTracker::new(
+            4000,
+            Some("400".into()),
+            "acr-tree-d".into(),
+            PosixContainmentAuthority::KernelEnforced,
+        );
+        tracker.pgid_verified_empty_before_reap = true;
+        tracker.mark_root_reaped();
+
+        // 1. Incomplete proc-table scan (e.g. /proc/<pid>/stat or proc_pidinfo probe failure).
+        let incomplete_scan = PosixProcSnapshotBatch {
+            procs: Vec::new(),
+            observation_complete: false,
+        };
+        let c_incomplete = tracker.classify_snapshot(10, &incomplete_scan);
+        assert!(!c_incomplete.observation_complete);
+        assert_eq!(
+            tracker.evaluate_teardown(&c_incomplete, true, true),
+            PosixTeardownVerdict::ObservationIncomplete
+        );
+        assert!(!tracker.verified_dead);
+        assert!(!tracker.is_retired());
+
+        // 2. Pre-existing unreadable daemon (started before root) does NOT poison observation.
+        let pre_existing_daemon = PosixProcSnapshotBatch {
+            procs: vec![PosixProcSnapshot {
+                pid: 120,
+                ppid: 1,
+                pgrp: 120,
+                start_token: "10".into(),
+                is_zombie: false,
+                token_probe: TreeTokenProbe::Unreadable,
+            }],
+            observation_complete: true,
+        };
+        let c_pre = tracker.classify_snapshot(10, &pre_existing_daemon);
+        assert!(c_pre.observation_complete);
+
+        // 3. Post-root unreadable same-user process poisons observation -> ObservationIncomplete.
+        let post_root_unreadable = PosixProcSnapshotBatch {
+            procs: vec![PosixProcSnapshot {
+                pid: 4500,
+                ppid: 1,
+                pgrp: 4500,
+                start_token: "450".into(),
+                is_zombie: false,
+                token_probe: TreeTokenProbe::Unreadable,
+            }],
+            observation_complete: true,
+        };
+        let c_unreadable = tracker.classify_snapshot(10, &post_root_unreadable);
+        assert!(!c_unreadable.observation_complete);
+        assert_eq!(
+            tracker.evaluate_teardown(&c_unreadable, true, true),
+            PosixTeardownVerdict::ObservationIncomplete
+        );
+        assert!(!tracker.verified_dead);
+
+        // 4. Kernel containment reports members still inside -> MembersStillAlive even if /proc scan is empty.
+        let clean_empty = PosixProcSnapshotBatch {
+            procs: Vec::new(),
+            observation_complete: true,
+        };
+        let c_clean = tracker.classify_snapshot(10, &clean_empty);
+        assert_eq!(
+            tracker.evaluate_teardown(&c_clean, true, false),
+            PosixTeardownVerdict::MembersStillAlive
+        );
+        assert!(!tracker.verified_dead);
+
+        // 5. Complete observation + kernel containment confirms empty -> irreversible VerifiedDead.
+        assert_eq!(
+            tracker.evaluate_teardown(&c_clean, true, true),
+            PosixTeardownVerdict::VerifiedDead
+        );
+        assert!(tracker.verified_dead);
+        assert!(tracker.is_retired());
+
+        // 6. Missing pre-reap PGID verification keeps verdict ObservationIncomplete even under KernelEnforced.
+        let mut tracker_no_pgid = PosixTreeTracker::new(
+            5000,
+            Some("500".into()),
+            "acr-tree-e".into(),
+            PosixContainmentAuthority::KernelEnforced,
+        );
+        tracker_no_pgid.mark_root_reaped();
+        let cb = tracker_no_pgid.classify_snapshot(10, &clean_empty);
+        assert_eq!(
+            tracker_no_pgid.evaluate_teardown(&cb, true, true),
+            PosixTeardownVerdict::ObservationIncomplete
+        );
+        assert!(!tracker_no_pgid.verified_dead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_helper_entry() {
+        // Helper entry point re-executed by the Unix process-tree tests below.
+        // No-op during normal `cargo test` runs when `ACR_UNIX_TREE_TEST_MODE` is absent.
+        let Ok(mode) = std::env::var("ACR_UNIX_TREE_TEST_MODE") else {
+            return;
+        };
+        use std::io::Write;
+        if mode == "env_cleared_setsid_orphan" {
+            // Spawn a real subprocess with a cleared environment (`env_clear()`, no
+            // `ACR_PROCESS_TREE_TOKEN`), detached via `setsid()`, while root exits immediately.
+            let exe = std::env::current_exe().expect("current test binary");
+            let mut cmd = std::process::Command::new(exe);
+            cmd.env_clear()
+                .env("ACR_UNIX_TREE_TEST_MODE", "env_cleared_grandchild")
+                .args([
+                    "--exact",
+                    "process::tests::unix_helper_entry",
+                    "--nocapture",
+                ])
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let _ = cmd.spawn().expect("spawn env-cleared grandchild");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::process::exit(0);
+        }
+        if mode == "env_cleared_grandchild" {
+            let my_pid = std::process::id();
+            let token = match crate::process_identity::process_state(my_pid) {
+                crate::process_identity::ProcessState::Running(t) => t,
+                _ => "unknown".into(),
+            };
+            let _ = writeln!(std::io::stdout(), "READY {my_pid} {token}");
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::process::exit(0);
+        }
+        let root_exits_first = mode == "root_exits_first";
+        let child_pid = unsafe { libc::fork() };
+        assert!(child_pid >= 0, "fork failed");
+        if child_pid == 0 {
+            // Detached grandchild in a new session & PGID, keeping inherited `ACR_PROCESS_TREE_TOKEN`.
+            unsafe {
+                libc::setsid();
+            }
+            let my_pid = std::process::id();
+            let token = match crate::process_identity::process_state(my_pid) {
+                crate::process_identity::ProcessState::Running(t) => t,
+                _ => "unknown".into(),
+            };
+            let _ = writeln!(std::io::stdout(), "READY {my_pid} {token}");
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::process::exit(0);
+        } else if root_exits_first {
+            // Root exits immediately after spawning detached child so child is reparented to PID 1.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::process::exit(0);
+        } else {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::process::exit(0);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn spawn_unix_helper(mode: &str, conn_id: &str) -> (SupervisedStdioProcess, u32, String) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let exe = std::env::current_exe().expect("current test binary");
+        let cwd = std::env::temp_dir();
+        let mut env = build_sanitized_env(4500, &BTreeMap::new());
+        env.insert("ACR_UNIX_TREE_TEST_MODE".into(), mode.into());
+        let mut proc = spawn_with_env(
+            conn_id.into(),
+            &exe,
+            &[
+                "--exact".into(),
+                "process::tests::unix_helper_entry".into(),
+                "--nocapture".into(),
+            ],
+            &cwd,
+            env,
+        )
+        .expect("spawn native unix test helper");
+        let mut reader = BufReader::new(proc.stdout);
+        let mut line = String::new();
+        let (helper_pid, helper_token) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).await.expect("read helper stdout");
+                    assert!(n > 0, "helper closed stdout before READY handshake");
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("READY ") {
+                        let mut parts = rest.split_whitespace();
+                        let pid: u32 = parts.next().unwrap().parse().unwrap();
+                        let tok = parts.next().unwrap().to_owned();
+                        return (pid, tok);
+                    }
+                }
+            },
+        )
+        .await
+        .expect("helper READY handshake timeout");
+        proc.stdout = reader.into_inner();
+        (proc, helper_pid, helper_token)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn unix_process_tree_guard_kills_setsid_helper_when_root_exits_first_and_isolates_parallel_seat() {
+        // Seat A: root exits immediately, leaving a setsid + reparented helper alive.
+        let (mut seat_a, helper_a_pid, helper_a_tok) =
+            spawn_unix_helper("root_exits_first", "conn-unix-a").await;
+        // Seat B: parallel seat with its own setsid helper.
+        let (mut seat_b, helper_b_pid, helper_b_tok) =
+            spawn_unix_helper("root_stays_alive", "conn-unix-b").await;
+
+        // Independently verify BOTH detached helpers are genuinely alive right now.
+        assert_eq!(
+            crate::process_identity::process_state(helper_a_pid),
+            crate::process_identity::ProcessState::Running(helper_a_tok.clone())
+        );
+        assert_eq!(
+            crate::process_identity::process_state(helper_b_pid),
+            crate::process_identity::ProcessState::Running(helper_b_tok.clone())
+        );
+
+        // Let Seat A's root exit naturally first.
+        let exited_ok = seat_a.child.wait_status().await;
+        assert!(exited_ok, "Seat A root should exit cleanly with status 0");
+
+        let proof_a = seat_a
+            .tree_guard
+            .terminate_and_verify(&mut seat_a.child, None)
+            .await;
+        assert!(
+            !proof_a.verified_dead,
+            "plain POSIX without kernel containment must withhold verified_dead"
+        );
+        assert!(!seat_a.tree_guard.verify_process_tree_dead());
+
+        // Independent check: Seat A's token-bearing detached helper MUST be Gone, while Seat B's MUST remain alive!
+        assert_ne!(
+            crate::process_identity::process_state(helper_a_pid),
+            crate::process_identity::ProcessState::Running(helper_a_tok)
+        );
+        assert_eq!(
+            crate::process_identity::process_state(helper_b_pid),
+            crate::process_identity::ProcessState::Running(helper_b_tok.clone())
+        );
+
+        // Now terminate Seat B and independently verify its helper is also Gone.
+        let proof_b = seat_b
+            .tree_guard
+            .terminate_and_verify(&mut seat_b.child, None)
+            .await;
+        assert!(!proof_b.verified_dead);
+        assert_ne!(
+            crate::process_identity::process_state(helper_b_pid),
+            crate::process_identity::ProcessState::Running(helper_b_tok)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn unix_env_cleared_setsid_helper_keeps_verified_dead_fenced() {
+        let (mut proc, helper_pid, helper_tok) =
+            spawn_unix_helper("env_cleared_setsid_orphan", "conn-unix-envclear").await;
+        assert_eq!(
+            crate::process_identity::process_state(helper_pid),
+            crate::process_identity::ProcessState::Running(helper_tok.clone())
+        );
+
+        let _ = proc.child.wait_status().await;
+        let proof = proc
+            .tree_guard
+            .terminate_and_verify(&mut proc.child, None)
+            .await;
+        // Because the helper stripped its environment and escaped PGID before scan, plain POSIX
+        // cannot prove the tree is dead; the fence MUST stay closed (`verified_dead == false`).
+        assert!(!proof.verified_dead);
+        assert!(!proc.tree_guard.verify_process_tree_dead());
+
+        // Clean up the test helper directly by its verified PID/token so the test leaves no orphan.
+        if crate::process_identity::process_state(helper_pid)
+            == crate::process_identity::ProcessState::Running(helper_tok)
+        {
+            unsafe {
+                libc::kill(helper_pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_repeated_spawn_and_terminate_leaves_no_zombies_under_self() {
+        let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        for i in 0..4 {
+            let (mut proc, helper_pid, helper_tok) =
+                spawn_unix_helper("root_exits_first", &format!("conn-linux-repeat-{i}")).await;
+            let proof = proc
+                .tree_guard
+                .terminate_and_verify(&mut proc.child, None)
+                .await;
+            assert!(!proof.verified_dead);
+            assert_ne!(
+                crate::process_identity::process_state(helper_pid),
+                crate::process_identity::ProcessState::Running(helper_tok)
+            );
+        }
+        // Confirm no zombie direct children remain attached to our own PID.
+        let batch = collect_posix_proc_snapshots().expect("read /proc");
+        let zombies: Vec<i32> = batch
+            .procs
+            .into_iter()
+            .filter(|p| p.ppid == self_pid && p.is_zombie)
+            .map(|p| p.pid)
+            .collect();
+        assert!(
+            zombies.is_empty(),
+            "repeated Unix tree cycles must not accumulate zombie children: {zombies:?}"
+        );
     }
 }

@@ -524,7 +524,6 @@ export function runAmbientAudioTests(): { passed: number } {
         '{"muted":false,"volume":1.5}',
         '{"muted":false,"volume":-0.1}',
         '{"muted":false,"volume":null}',
-        '{"muted":false,"volume":0.5,"extra":true}',
         '[{"muted":false,"volume":0.5}]',
         "not-json",
       ];
@@ -534,6 +533,8 @@ export function runAmbientAudioTests(): { passed: number } {
       }
       const validParsed = parsePersistedChimeConfig('{"muted":false,"volume":0.6}');
       assert(validParsed.muted === false && validParsed.volume === 0.6, "valid chime config accepted");
+      const forwardCompat = parsePersistedChimeConfig('{"muted":false,"volume":0.5,"v":2}');
+      assert(forwardCompat.muted === false && forwardCompat.volume === 0.5, "forward-compatible extra keys preserved without resetting chime config");
 
       mockStorage.storage.setItem("acr.chimes", '{"muted":false,"volume":"bad"}');
       const reloaded = reloadChimeConfig();

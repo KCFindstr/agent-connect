@@ -8,9 +8,15 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use acr_core::artifact_fs::MAX_PINNED_ARTIFACT_BYTES;
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
+use acr_core::html_artifact::{
+    build_scoped_base_href, detect_external_urls, is_html_mime, is_valid_ws_scope_token,
+    prepare_html_artifact_document, sanitize_inline_frame_options, validate_frame_token,
+    validate_workspace_rel_segment, MAX_INLINE_HTML_BYTES,
+};
 use acr_core::ids::{validate_single_component_id, ProjectId, SeatId};
 use acr_core::policy::Principal;
 use acr_core::whiteboard::ArtifactProvenance;
@@ -22,19 +28,28 @@ use uuid::Uuid;
 use crate::state::DaemonHandle;
 
 pub const MAX_INLINE_HTML_PREVIEWS: usize = 32;
-pub const MAX_INLINE_HTML_BYTES: usize = 256 * 1024;
 pub const MAX_ARTIFACT_EXTERNAL_CONSENTS: usize = 128;
 pub const MAX_WORKSPACE_SCOPE_TOKENS: usize = 128;
+/// Maximum lifetime of an opaque `_ws/<scopeToken>` subresource token minted for an HTML frame.
+pub const WORKSPACE_SCOPE_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// Defense-in-depth `<meta>` CSP: omits `sandbox` and `frame-ancestors`, which browsers ignore in
-/// `<meta>` tags and log warnings for; the HTTP response header below enforces both.
-const REMOTE_HTML_META_CSP_OFFLINE: &str = "default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' data: blob: 'self'; img-src data: blob: 'self'; font-src data: blob: 'self'; media-src data: blob: 'self'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'";
-const REMOTE_HTML_META_CSP_EXTERNAL: &str = "default-src 'none'; script-src 'unsafe-inline' https: 'self'; style-src 'unsafe-inline' https: data: blob: 'self'; img-src data: blob: https: 'self'; font-src data: blob: https: 'self'; media-src data: blob: https: 'self'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'";
-/// Authoritative HTTP response CSP: keeps `sandbox allow-scripts` (opaque origin even if opened as
-/// a top-level tab) and `frame-ancestors 'self'`.
-const REMOTE_HTML_HTTP_CSP_OFFLINE: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' data: blob: 'self'; img-src data: blob: 'self'; font-src data: blob: 'self'; media-src data: blob: 'self'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
-const REMOTE_HTML_HTTP_CSP_EXTERNAL: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https: 'self'; style-src 'unsafe-inline' https: data: blob: 'self'; img-src data: blob: https: 'self'; font-src data: blob: https: 'self'; media-src data: blob: https: 'self'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
 const REMOTE_WS_ASSET_CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'";
+
+/// Builds the defense-in-depth `<meta>` CSP and authoritative HTTP CSP for Remote PC HTML frames.
+///
+/// Sandboxed frames (`sandbox allow-scripts`) run in an opaque `null` origin, so `'self'` does NOT
+/// match same-origin workspace subresources; scoping explicitly to `{allowed_origin}/api/v1/artifact-frame/_ws/`
+/// allows only confined workspace assets while keeping all API routes and other origins blocked.
+fn remote_html_csps(allowed_origin: &str, allow_external: bool) -> (String, String) {
+    let origin = allowed_origin.trim_end_matches('/');
+    let ws_src = format!("{origin}/api/v1/artifact-frame/_ws/");
+    let ext = if allow_external { " https:" } else { "" };
+    let meta = format!(
+        "default-src 'none'; script-src 'unsafe-inline'{ext} {ws_src}; style-src 'unsafe-inline'{ext} data: blob: {ws_src}; img-src data: blob:{ext} {ws_src}; font-src data: blob:{ext} {ws_src}; media-src data: blob:{ext} {ws_src}; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri {ws_src}"
+    );
+    let http = format!("sandbox allow-scripts; {meta}; frame-ancestors 'self'");
+    (meta, http)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,9 +69,11 @@ struct InlineHtmlPreviewEntry {
 }
 
 #[derive(Debug, Clone)]
-struct WorkspaceScopeBinding {
-    project_id: ProjectId,
-    seat_id: Option<SeatId>,
+pub struct WorkspaceScopeBinding {
+    pub project_id: ProjectId,
+    pub seat_id: Option<SeatId>,
+    pub principal: Principal,
+    pub expires_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -198,12 +215,14 @@ impl InlineHtmlPreviewStore {
         &self,
         project_id: ProjectId,
         seat_id: Option<SeatId>,
+        principal: Principal,
     ) -> CoreResult<String> {
         validate_single_component_id("project_id", &project_id)?;
         if let Some(ref sid) = seat_id {
             validate_single_component_id("seat_id", sid)?;
         }
         let token = format!("ws_{}", Uuid::new_v4().simple());
+        let expires_at = Instant::now() + WORKSPACE_SCOPE_TOKEN_TTL;
         let mut guard = self
             .inner
             .lock()
@@ -221,64 +240,32 @@ impl InlineHtmlPreviewStore {
             WorkspaceScopeBinding {
                 project_id,
                 seat_id,
+                principal,
+                expires_at,
             },
         );
         Ok(token)
     }
 
-    fn resolve_workspace_scope_token(&self, token: &str) -> Option<(ProjectId, Option<SeatId>)> {
+    pub fn resolve_workspace_scope_binding(&self, token: &str) -> Option<WorkspaceScopeBinding> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let binding = guard.scope_entries.get(token)?.clone();
+        if Instant::now() >= binding.expires_at {
+            guard.scope_entries.remove(token);
+            if let Some(pos) = guard.scope_order.iter().position(|t| t == token) {
+                guard.scope_order.remove(pos);
+            }
+            return None;
+        }
         if let Some(pos) = guard.scope_order.iter().position(|t| t == token) {
             guard.scope_order.remove(pos);
         }
         guard.scope_order.push_back(token.to_owned());
-        Some((binding.project_id, binding.seat_id))
+        Some(binding)
     }
-}
-
-pub fn detect_external_urls(html: &str) -> bool {
-    const SAFE_XML_NS: &[&str] = &[
-        "http://www.w3.org/2000/svg",
-        "http://www.w3.org/1999/xhtml",
-        "http://www.w3.org/1999/xlink",
-        "http://www.w3.org/2000/xmlns/",
-    ];
-    let lower = html.to_ascii_lowercase();
-    for needle in ["https://", "http://"] {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(needle) {
-            let idx = from + rel;
-            let tail = &lower[idx..];
-            let is_ns = SAFE_XML_NS.iter().any(|ns| {
-                tail.strip_prefix(ns).is_some_and(|after| {
-                    after.is_empty()
-                        || after.starts_with('"')
-                        || after.starts_with('\'')
-                        || after.starts_with('>')
-                        || after.as_bytes()[0].is_ascii_whitespace()
-                })
-            });
-            if !is_ns {
-                return true;
-            }
-            from = idx + needle.len();
-        }
-    }
-    [
-        "src=\"//",
-        "src='//",
-        "href=\"//",
-        "href='//",
-        "url(//",
-        "url(\"//",
-        "url('//",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
 }
 
 fn plain_response(status: StatusCode, body: &str) -> Response<axum::body::Body> {
@@ -292,83 +279,14 @@ fn plain_response(status: StatusCode, body: &str) -> Response<axum::body::Body> 
         .unwrap_or_else(|_| Response::new(axum::body::Body::empty()))
 }
 
-fn validate_frame_token(raw: &str) -> Option<String> {
-    ((8..=64).contains(&raw.len())
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-    .then(|| raw.to_owned())
-}
-
-fn safe_css_value(raw: &str, max_len: usize, allowed: impl Fn(u8) -> bool) -> Option<String> {
-    (!raw.is_empty() && raw.len() <= max_len && raw.bytes().all(allowed)).then(|| raw.to_owned())
-}
-
-fn validate_rel_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && !seg.contains('/')
-        && !seg.contains('\\')
-        && !seg.contains('\0')
-        && !seg.contains(':')
-}
-
-fn encode_uri_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(segment.len());
-    for &b in segment.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn build_remote_base_href(scope_token: &str, source_rel_path: Option<&str>) -> Option<String> {
-    if !scope_token.starts_with("ws_")
-        || validate_single_component_id("scope_token", scope_token).is_err()
-    {
-        return None;
-    }
-    let mut href = format!(
-        "/api/v1/artifact-frame/_ws/{}/",
-        encode_uri_segment(scope_token)
-    );
-    if let Some(rel_path) = source_rel_path {
-        let normalized = rel_path.replace('\\', "/");
-        let mut clean = Vec::new();
-        for (idx, part) in normalized.split('/').enumerate() {
-            if part == "." && idx == 0 {
-                continue;
-            }
-            if !validate_rel_segment(part) {
-                return None;
-            }
-            clean.push(part);
-        }
-        if clean.len() > 1 {
-            for dir in &clean[..clean.len() - 1] {
-                href.push_str(&encode_uri_segment(dir));
-                href.push('/');
-            }
-        }
-    }
-    Some(href)
-}
-
-fn is_html_mime(raw_mime: &str) -> bool {
-    let norm = raw_mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    norm == "text/html" || norm == "application/xhtml+xml"
+fn build_remote_base_href(
+    allowed_origin: &str,
+    scope_token: &str,
+    source_rel_path: Option<&str>,
+) -> Option<String> {
+    let origin = allowed_origin.trim_end_matches('/');
+    let ws_prefix = format!("{origin}/api/v1/artifact-frame/_ws");
+    build_scoped_base_href(&ws_prefix, scope_token, source_rel_path)
 }
 
 #[derive(Debug, Clone)]
@@ -383,108 +301,11 @@ pub struct InlineFrameQuery {
     pub line_height: Option<String>,
 }
 
-fn prepare_remote_html(
-    raw_html: &str,
-    allow_external: bool,
-    base_href: Option<&str>,
-    query: &InlineFrameQuery,
-) -> String {
-    let clean = raw_html.strip_prefix('\u{FEFF}').unwrap_or(raw_html);
-    let csp = if allow_external {
-        REMOTE_HTML_META_CSP_EXTERNAL
-    } else {
-        REMOTE_HTML_META_CSP_OFFLINE
-    };
-    let mut injected = format!(r#"<meta http-equiv="Content-Security-Policy" content="{csp}">"#);
-    if let Some(height_token) = query
-        .height_token
-        .as_deref()
-        .and_then(validate_frame_token)
-    {
-        let color = query
-            .color
-            .as_deref()
-            .and_then(|v| {
-                safe_css_value(v, 128, |b| {
-                    b.is_ascii_alphanumeric() || b" #.,%()+/-".contains(&b)
-                })
-            })
-            .unwrap_or_else(|| "CanvasText".to_owned());
-        let color_scheme = match query.color_scheme.as_deref() {
-            Some("dark") => "dark",
-            _ => "light",
-        };
-        let font_family = query
-            .font_family
-            .as_deref()
-            .and_then(|v| {
-                safe_css_value(v, 256, |b| {
-                    b.is_ascii_alphanumeric() || b" ,\"'-".contains(&b)
-                })
-            })
-            .unwrap_or_else(|| "system-ui".to_owned());
-        let size_char = |b: u8| b.is_ascii_digit() || b".px".contains(&b);
-        let weight_char = |b: u8| b.is_ascii_digit() || b == b'.';
-        let font_size = query
-            .font_size
-            .as_deref()
-            .and_then(|v| safe_css_value(v, 24, size_char))
-            .unwrap_or_else(|| "13px".to_owned());
-        let font_weight = query
-            .font_weight
-            .as_deref()
-            .and_then(|v| safe_css_value(v, 12, weight_char))
-            .unwrap_or_else(|| "400".to_owned());
-        let line_height = query
-            .line_height
-            .as_deref()
-            .and_then(|v| safe_css_value(v, 24, size_char))
-            .unwrap_or_else(|| "1.45".to_owned());
-        let reporter =
-            include_str!("../../../apps/web/src/features/shared/artifactHeightReporter.js");
-        injected.push_str(&format!(
-            "<meta name=\"color-scheme\" content=\"{color_scheme}\">\
-             <style>:where(html,body){{margin:0;padding:0;height:auto;color-scheme:{color_scheme};background:transparent;\
-             color:{color};font-family:{font_family};font-size:{font_size};font-weight:{font_weight};line-height:{line_height};-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}}\
-             :where(html){{overflow-y:auto;}}:where(body){{display:flow-root;}}:where(p){{margin:0;}}</style>\
-             <script data-height-token=\"{height_token}\">{reporter}</script>"
-        ));
-    }
-    if let Some(href) = base_href {
-        injected.push_str(&format!(r#"<base href="{href}">"#));
-    }
-    if let Some(token) = query
-        .escape_token
-        .as_deref()
-        .and_then(validate_frame_token)
-    {
-        injected.push_str(&format!(
-            r#"<script>(function(){{window.addEventListener("keydown",function(e){{if(e.key==="Escape"&&!e.defaultPrevented&&!e.isComposing){{e.preventDefault();window.parent.postMessage({{type:"acr:artifact-escape",token:"{token}"}},"*");}}}},true);}})();</script>"#
-        ));
-    }
-
-    let lower = clean.to_ascii_lowercase();
-    if let Some(head_idx) = lower.find("<head") {
-        if let Some(close_rel) = clean[head_idx..].find('>') {
-            let insert_at = head_idx + close_rel + 1;
-            return format!("{}{}{}", &clean[..insert_at], injected, &clean[insert_at..]);
-        }
-    }
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\">{injected}</head><body>{clean}</body></html>"
-    )
-}
-
-fn html_response(html: String, allow_external: bool) -> Response<axum::body::Body> {
-    let csp = if allow_external {
-        REMOTE_HTML_HTTP_CSP_EXTERNAL
-    } else {
-        REMOTE_HTML_HTTP_CSP_OFFLINE
-    };
+fn html_response(html: String, http_csp: &str) -> Response<axum::body::Body> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CONTENT_SECURITY_POLICY, csp)
+        .header(header::CONTENT_SECURITY_POLICY, http_csp)
         .header(header::X_FRAME_OPTIONS, "SAMEORIGIN")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
@@ -493,9 +314,82 @@ fn html_response(html: String, allow_external: bool) -> Response<axum::body::Bod
         .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "response error"))
 }
 
+/// Serves confined workspace subresources (`/_ws/<scopeToken>/<relPath...>`) authenticated strictly
+/// by the high-entropy short-lived server scope token and live revocation verification of the
+/// originating Remote PC device principal (so sandboxed opaque-origin iframes can load images/CSS
+/// without sending `SameSite=Strict` cookies).
+pub async fn serve_remote_workspace_subresource(
+    daemon: &DaemonHandle,
+    raw_rest: &str,
+) -> Response<axum::body::Body> {
+    if raw_rest.contains('\\') || raw_rest.contains('\0') {
+        return plain_response(StatusCode::BAD_REQUEST, "invalid artifact path");
+    }
+    let trimmed = raw_rest.trim_start_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() < 3 || segments[0] != "_ws" || segments.iter().any(|s| s.is_empty()) {
+        return plain_response(StatusCode::BAD_REQUEST, "invalid workspace asset path");
+    }
+    let token = segments[1];
+    if !is_valid_ws_scope_token(token) {
+        return plain_response(StatusCode::FORBIDDEN, "invalid workspace scope token");
+    }
+    if !segments[2..]
+        .iter()
+        .all(|seg| validate_workspace_rel_segment(seg))
+    {
+        return plain_response(StatusCode::BAD_REQUEST, "invalid relative asset path");
+    }
+    let Some(binding) = daemon
+        .artifact_previews()
+        .resolve_workspace_scope_binding(token)
+    else {
+        return plain_response(StatusCode::FORBIDDEN, "expired workspace scope token");
+    };
+    if daemon
+        .verify_remote_principal_active(&binding.principal)
+        .await
+        .is_err()
+    {
+        return plain_response(StatusCode::FORBIDDEN, "remote device session revoked");
+    }
+    let rel_path = segments[2..].join("/");
+    let (_norm_path, mime, bytes) = match daemon
+        .read_workspace_file_bytes(
+            &binding.principal,
+            &binding.project_id,
+            binding.seat_id.as_deref(),
+            &rel_path,
+            Some(MAX_PINNED_ARTIFACT_BYTES),
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(_) => return plain_response(StatusCode::NOT_FOUND, "workspace asset not found"),
+    };
+    if is_html_mime(&mime) {
+        return plain_response(
+            StatusCode::FORBIDDEN,
+            "HTML documents cannot be served as workspace subresources",
+        );
+    }
+    let content_type = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_SECURITY_POLICY, REMOTE_WS_ASSET_CSP)
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "response error"))
+}
+
 pub async fn serve_remote_artifact_frame(
     daemon: &DaemonHandle,
     principal: &Principal,
+    allowed_origin: &str,
     raw_rest: &str,
     query: &InlineFrameQuery,
 ) -> Response<axum::body::Body> {
@@ -508,6 +402,19 @@ pub async fn serve_remote_artifact_frame(
         return plain_response(StatusCode::BAD_REQUEST, "invalid artifact path");
     }
     let store = daemon.artifact_previews();
+    let escape_token = query
+        .escape_token
+        .as_deref()
+        .and_then(validate_frame_token);
+    let inline_opts = sanitize_inline_frame_options(
+        query.height_token.as_deref(),
+        query.color.as_deref(),
+        query.color_scheme.as_deref(),
+        query.font_family.as_deref(),
+        query.font_size.as_deref(),
+        query.font_weight.as_deref(),
+        query.line_height.as_deref(),
+    );
 
     match segments[0] {
         "_inline" => {
@@ -526,61 +433,24 @@ pub async fn serve_remote_artifact_frame(
             };
             let allow_external = trusted || entry.allow_external;
             let base_href = store
-                .mint_workspace_scope_token(entry.project_id.clone(), entry.seat_id.clone())
-                .ok()
-                .and_then(|token| build_remote_base_href(&token, None));
-            let html = prepare_remote_html(&entry.html, allow_external, base_href.as_deref(), query);
-            html_response(html, allow_external)
-        }
-        "_ws" => {
-            if segments.len() < 3 {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid workspace asset path");
-            }
-            let token = segments[1];
-            if !token.starts_with("ws_") || validate_single_component_id("scope_token", token).is_err()
-            {
-                return plain_response(StatusCode::FORBIDDEN, "invalid workspace scope token");
-            }
-            if !segments[2..].iter().all(|seg| validate_rel_segment(seg)) {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid relative asset path");
-            }
-            let Some((project_id, seat_id)) = store.resolve_workspace_scope_token(token) else {
-                return plain_response(StatusCode::FORBIDDEN, "expired workspace scope token");
-            };
-            let rel_path = segments[2..].join("/");
-            let (_norm_path, mime, bytes) = match daemon
-                .read_workspace_file_bytes(
-                    principal,
-                    &project_id,
-                    seat_id.as_deref(),
-                    &rel_path,
-                    Some(MAX_PINNED_ARTIFACT_BYTES),
+                .mint_workspace_scope_token(
+                    entry.project_id.clone(),
+                    entry.seat_id.clone(),
+                    principal.clone(),
                 )
-                .await
-            {
-                Ok(res) => res,
-                Err(_) => return plain_response(StatusCode::NOT_FOUND, "workspace asset not found"),
-            };
-            if is_html_mime(&mime) {
-                return plain_response(
-                    StatusCode::FORBIDDEN,
-                    "HTML documents cannot be served as workspace subresources",
-                );
-            }
-            let content_type = HeaderValue::from_str(&mime)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .header(header::REFERRER_POLICY, "no-referrer")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header(header::CONTENT_SECURITY_POLICY, REMOTE_WS_ASSET_CSP)
-                .body(axum::body::Body::from(bytes))
-                .unwrap_or_else(|_| {
-                    plain_response(StatusCode::INTERNAL_SERVER_ERROR, "response error")
-                })
+                .ok()
+                .and_then(|token| build_remote_base_href(allowed_origin, &token, None));
+            let (meta_csp, http_csp) = remote_html_csps(allowed_origin, allow_external);
+            let html = prepare_html_artifact_document(
+                &entry.html,
+                &meta_csp,
+                base_href.as_deref(),
+                escape_token.as_deref(),
+                inline_opts.as_ref(),
+            );
+            html_response(html, &http_csp)
         }
+        "_ws" => serve_remote_workspace_subresource(daemon, raw_rest).await,
         _ => {
             if segments.len() != 2 {
                 return plain_response(StatusCode::BAD_REQUEST, "invalid artifact path");
@@ -620,11 +490,19 @@ pub async fn serve_remote_artifact_frame(
                 .mint_workspace_scope_token(
                     artifact_meta.project_id.clone(),
                     artifact_meta.pinned_by_seat_id.clone(),
+                    principal.clone(),
                 )
                 .ok()
-                .and_then(|token| build_remote_base_href(&token, source_rel));
-            let html = prepare_remote_html(&raw_html, allow_external, base_href.as_deref(), query);
-            html_response(html, allow_external)
+                .and_then(|token| build_remote_base_href(allowed_origin, &token, source_rel));
+            let (meta_csp, http_csp) = remote_html_csps(allowed_origin, allow_external);
+            let html = prepare_html_artifact_document(
+                &raw_html,
+                &meta_csp,
+                base_href.as_deref(),
+                escape_token.as_deref(),
+                None,
+            );
+            html_response(html, &http_csp)
         }
     }
 }

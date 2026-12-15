@@ -37,9 +37,25 @@ export function isScrollableElement(el: HTMLElement): boolean {
   return oy === "auto" || oy === "scroll" || ox === "auto" || ox === "scroll";
 }
 
+const SCROLLABLE_SELECTOR = "[data-scroll-id], .pcr-scroll";
+
 function collectScrollables(root: HTMLElement): Array<{ id: string; el: HTMLElement }> {
   const result: Array<{ id: string; el: HTMLElement }> = [];
   let autoIndex = 0;
+  // Fast path: collect explicitly marked or `.pcr-scroll` containers without triggering full-tree `getComputedStyle`.
+  if (typeof root.querySelectorAll === "function") {
+    const tagged = root.querySelectorAll(SCROLLABLE_SELECTOR);
+    if (tagged.length > 0) {
+      for (let i = 0; i < tagged.length; i += 1) {
+        const el = tagged[i];
+        if (!(el instanceof HTMLElement)) continue;
+        const explicit = el.getAttribute("data-scroll-id");
+        const id = explicit && explicit.length > 0 ? explicit : `auto:${autoIndex++}`;
+        result.push({ id, el });
+      }
+      return result;
+    }
+  }
   const walk = (node: HTMLElement): void => {
     for (let i = 0; i < node.children.length; i += 1) {
       const child = node.children[i];
@@ -427,26 +443,41 @@ export function useWorkbenchScrollPreservation(
       }
     };
 
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => {
+    let rafId: number | null = null;
+    const scheduleObservedRefresh = (): void => {
+      if (typeof requestAnimationFrame !== "function") {
+        attachResizeObservers();
         restoreNewlyVisibleSubScrollers();
         restoreVisible();
         ensureExpiryTimer();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        attachResizeObservers();
+        restoreNewlyVisibleSubScrollers();
+        restoreVisible();
+        ensureExpiryTimer();
+      });
+    };
+
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        scheduleObservedRefresh();
       });
       attachResizeObservers();
     }
 
     if (typeof MutationObserver !== "undefined") {
       mutationObserver = new MutationObserver(() => {
-        attachResizeObservers();
-        restoreNewlyVisibleSubScrollers();
-        restoreVisible();
-        ensureExpiryTimer();
+        scheduleObservedRefresh();
       });
       mutationObserver.observe(root, { childList: true, subtree: true });
     }
 
     return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
       if (expiryTimer !== null) clearTimeout(expiryTimer);
       mutationObserver?.disconnect();
       resizeObserver?.disconnect();

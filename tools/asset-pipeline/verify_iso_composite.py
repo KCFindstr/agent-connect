@@ -2,7 +2,7 @@
 """
 Agent Connect: Re:Code - Programmatic 2:1 Isometric Composite Visual QA
 
-Composites actual packed assets from `assets/pack-default/` using the exact
+Composites actual packed assets from `assets/pack-fantasy/` using the exact
 Guildhouse Campus 2:1 projection math (tileWidthPx=128, tileHeightPx=64,
 artScale=128/416) and `furniture.json` + `rigs.json` metadata onto a single
 high-resolution verification PNG:
@@ -15,8 +15,8 @@ high-resolution verification PNG:
     `drawing_corner` (SE + NW), and `quest_bell` (SE + NW) on the 2:1 grid
 
 Usage:
-  python verify_iso_composite.py --pack assets/pack-default --out qa_iso_composite.png
-  python verify_iso_composite.py --pack assets/pack-default --out sheet.webp --pose-sheet
+  python verify_iso_composite.py --pack assets/pack-fantasy --out qa_iso_composite.png
+  python verify_iso_composite.py --pack assets/pack-fantasy --out sheet.webp --pose-sheet
     (Phase 0-4 rig calibration sheet: 3 characters x 7 poses incl. back arms and the open-palm wave,
      the 26-patch eye-expression strip, and numeric gates; exits 1 if any gate fails)
 """

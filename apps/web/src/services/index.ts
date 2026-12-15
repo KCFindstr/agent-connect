@@ -36,7 +36,6 @@ export {
   isWorkspacePathList,
 } from "./wireGuards";
 export { isAllowedExternalUrl, openExternalUrl } from "./externalLinks";
-export { createDemoSandboxClient } from "./demoSandbox";
 export { NO_TRANSPORT_CAPABILITIES } from "./capabilities";
 
 export { configureChimes, getChimeConfig, playChime } from "./audioChimes";

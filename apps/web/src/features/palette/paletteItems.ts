@@ -32,7 +32,7 @@ import { configureAmbient, getAmbientConfig, syncAmbientScene } from "../../serv
 import { liveSeats, selectLocale, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
 import { LIGHTING_MOODS } from "../../ui";
-import { beginProjectCarpetPlacement } from "../build-mode";
+import { beginProjectCarpetPlacement } from "../build-mode/projectFounding";
 import { rankMatches } from "../shared/fuzzy";
 
 export type PaletteGroup = "actions" | "seats" | "subagents" | "pods";

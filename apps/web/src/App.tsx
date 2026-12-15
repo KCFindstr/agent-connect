@@ -22,13 +22,16 @@ import { useWindowFullscreen } from "./features/settings/windowFullscreen";
 import { useAutoUpdateCheck } from "./features/updates/useAutoUpdateCheck";
 import { workbenchRightInsetPx } from "./features/workbench/workbenchChrome";
 import { isDesktopViewport, useViewport } from "./hooks";
-import { DesignSystemPreview } from "./preview/DesignSystemPreview";
 import { usePersonaSync } from "./persona";
 import { INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, useGuildStore, useUiStore } from "./stores";
-import { GuildToastStack, RewardBurstOverlay } from "./ui";
+import { GuildToastStack, PanelErrorBoundary, RewardBurstOverlay } from "./ui";
 import { clampRightDrawerWidth } from "./ui/lib/drawerBounds";
 
-const SHOW_DESIGN_PREVIEW = new URLSearchParams(window.location.search).has("design");
+const SHOW_DESIGN_PREVIEW =
+  Boolean(import.meta.env?.DEV) && new URLSearchParams(window.location.search).has("design");
+const DesignSystemPreview = lazy(() =>
+  import("./preview/DesignSystemPreview").then(({ DesignSystemPreview }) => ({ default: DesignSystemPreview })),
+);
 const GuildPlayground = lazy(() => import("./app/GuildPlayground").then(({ GuildPlayground }) => ({ default: GuildPlayground })));
 const PocketCompanionShell = lazy(() => import("./features/companion/PocketCompanionShell")
   .then(({ PocketCompanionShell }) => ({ default: PocketCompanionShell })));
@@ -89,9 +92,17 @@ function GuildApp(): ReactElement {
   return (
     <>
       <Suspense fallback={null}>
-        {showPocketCompanion ? <PocketCompanionShell /> : <GuildPlayground canvasRef={canvasRef} />}
+        {showPocketCompanion ? (
+          <PanelErrorBoundary name="pocket_companion">
+            <PocketCompanionShell />
+          </PanelErrorBoundary>
+        ) : (
+          <GuildPlayground canvasRef={canvasRef} />
+        )}
       </Suspense>
-      <ModalLayer canvas={canvas} campus={!showPocketCompanion} />
+      <PanelErrorBoundary name="modals">
+        <ModalLayer canvas={canvas} campus={!showPocketCompanion} />
+      </PanelErrorBoundary>
       {lockPreview && transportMode !== "companion" ? <CompanionUnlockGate /> : null}
     </>
   );
@@ -162,7 +173,13 @@ export function App(): ReactElement {
 
   return (
     <AppErrorBoundary>
-      {SHOW_DESIGN_PREVIEW ? <DesignSystemPreview /> : <GuildApp />}
+      {SHOW_DESIGN_PREVIEW ? (
+        <Suspense fallback={null}>
+          <DesignSystemPreview />
+        </Suspense>
+      ) : (
+        <GuildApp />
+      )}
       <GuildToastStack />
       <RewardBurstOverlay />
     </AppErrorBoundary>

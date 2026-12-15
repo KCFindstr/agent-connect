@@ -1,6 +1,7 @@
 /** Formats chat timeline entries as Markdown, loads full paginated threads, and downloads `.md` files. */
 import type { ChatEntry, ChatMessageEntry, ChatThreadKey, ChatThreads } from "../../services";
 import { chatEntryKey, compareChatEntries, reconcileChatEntry } from "../../services/chatHistory";
+import { downloadText } from "./download";
 
 export const DEFAULT_EXPORT_PAGE_LIMIT = 64;
 
@@ -230,17 +231,5 @@ export function buildExportFilename(title: string, now: Date = new Date()): stri
 
 /** Downloads a Markdown string as a UTF-8 `.md` file in the browser. */
 export function downloadMarkdownFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.style.display = "none";
-  document.body.appendChild(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    URL.revokeObjectURL(url);
-  }
+  downloadText(content, filename, "text/markdown");
 }

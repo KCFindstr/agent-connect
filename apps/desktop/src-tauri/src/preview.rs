@@ -8,6 +8,7 @@
 //!    (`on_new_window`), AND isolates storage via BOTH `incognito(true)` and a dedicated ephemeral
 //!    `data_directory` (defending against WebView2 private-mode fallback, F1).
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use acr_core::error::{CoreError, CoreRejection, RejectionCode};
@@ -17,6 +18,21 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 const PREVIEW_LABEL_PREFIX: &str = "preview-";
 static PREVIEW_LAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn preview_cache_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("cache").join("preview-isolated")
+}
+
+/// Best-effort cleanup of ephemeral isolated preview WebView profiles under `<data_dir>/cache`.
+pub(crate) fn cleanup_stale_preview_dirs(data_dir: &Path) {
+    let root = preview_cache_root(data_dir);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
 
 /// Opens (or recreates) an isolated secondary preview WebView bound to a daemon-registered origin.
 #[tauri::command]
@@ -81,12 +97,11 @@ pub async fn open_preview_webview(
         })?;
     }
 
-    // Fresh per-launch private profile directory (defends against WebView2 profile reuse, P1-01).
+    // Fresh per-launch private profile directory inside `<data_dir>/cache` (owner-private, never `/tmp`).
     let launch_seq = PREVIEW_LAUNCH_SEQ.fetch_add(1, Ordering::SeqCst);
-    let isolated_data_dir = std::env::temp_dir()
-        .join("acr-preview-isolated")
+    let isolated_data_dir = preview_cache_root(&daemon.config().data_dir)
         .join(format!("{preview_id}-{}-{launch_seq}", std::process::id()));
-    std::fs::create_dir_all(&isolated_data_dir).map_err(|err| {
+    acr_core::artifact_fs::ensure_owner_dir(&isolated_data_dir).map_err(|err| {
         CoreError::rejected(
             RejectionCode::ServiceUnavailable,
             format!("failed to create isolated preview storage directory: {err}"),

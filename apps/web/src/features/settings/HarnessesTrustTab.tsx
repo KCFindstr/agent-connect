@@ -1,6 +1,6 @@
-/** CLI health and setup, per-project Workspace Trust controls, and the opt-in `world_look` screenshot policy. */
+/** CLI health and setup, and per-project Workspace Trust controls. */
 import type { HarnessKind, ProjectPod, SeatInstance, TrustProfile } from "@acr/shared-types";
-import { Camera, PlugZap, ShieldAlert, ShieldCheck, WandSparkles } from "lucide-react";
+import { PlugZap, ShieldAlert, ShieldCheck, WandSparkles } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
 
@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import { findRuntime, liveSeats, useGuildStore, useUiStore } from "../../stores";
 import { useSetupWizard } from "../../stores/setupWizardStore";
 import { useTrustReview } from "../../stores/trustReviewStore";
-import { GuildBadge, GuildButton, GuildToggle, PodShapeGlyph, ShapeGlyph, cx } from "../../ui";
+import { GuildBadge, GuildButton, PodShapeGlyph, ShapeGlyph, cx } from "../../ui";
 import { HarnessHealthList, MANAGED_HARNESSES } from "../harness";
 import { isProjectTrusted } from "../shared/projectTrust";
 import { SettingsSection } from "./SettingsSection";
@@ -49,12 +49,8 @@ function TrustRow({ trust, count }: { trust: TrustProfile; count: number }): Rea
 export function HarnessesTrustTab(): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
-  const allowWorldLook = useGuildStore((state) => state.settings?.allowWorldLookScreenshots ?? false);
-  const hasSettings = useGuildStore((state) => state.settings !== null);
-  const canEditSettings = useGuildStore((state) => state.capabilities.settingsEdit);
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
   const canSetUp = useGuildStore((state) => state.capabilities.setupState);
-  const updateSettings = useGuildStore((state) => state.updateSettings);
   const revokeProjectTrust = useGuildStore((state) => state.revokeProjectTrust);
   const openTrustReview = useTrustReview((state) => state.open);
   const [busyPodId, setBusyPodId] = useState<string | null>(null);
@@ -124,16 +120,6 @@ export function HarnessesTrustTab(): ReactElement {
         </ul>
       </SettingsSection>
       <ThisComputerSection />
-      <SettingsSection title={t("settings.worldLook")} icon={<Camera size={16} />}>
-        <GuildToggle
-          tone="lavender"
-          checked={allowWorldLook}
-          disabled={!hasSettings || !canEditSettings}
-          onChange={(allow) => void updateSettings({ allowWorldLookScreenshots: allow })}
-          label={allowWorldLook ? t("settings.worldLook.on") : t("settings.worldLook.off")}
-          description={t("settings.worldLook.description")}
-        />
-      </SettingsSection>
     </div>
   );
 }

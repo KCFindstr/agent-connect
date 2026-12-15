@@ -16,7 +16,7 @@ import { clips } from "./clips.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "..", "..");
-const pack = join(root, "assets", "pack-default");
+const pack = join(root, "assets", "pack-fantasy");
 const out = join(here, "out");
 const characters = process.argv[2] || "gemini,claude,gpt";
 const only = process.argv[3];

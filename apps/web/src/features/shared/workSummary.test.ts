@@ -2,7 +2,7 @@ import { translate } from "../../i18n/translate";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry, ChatToolCallEntry } from "../../services";
 import { chatEntryForUi } from "../../services/chatHistory";
-import { countWork, describeWork, isSuppressedPeerMessageToolCall, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, shouldHideMessageHeader, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
+import { countWork, describeWork, isSuppressedPeerMessageToolCall, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, shouldHideMessageHeader, suppressedPeerMessageToolIds, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
 
 const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
 const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
@@ -15,7 +15,7 @@ let nextId = 0;
 const base = (turnId: string, second: number, turnStatus: "streaming" | "completed" = "streaming") => ({
   id: `e${(nextId += 1)}`, createdAt: at(second), turnId, turnStatus, seatId: "seat",
 });
-const tool = (toolName: string, second: number, status: ChatToolCallEntry["status"] = "succeeded", input = "{}", turnId = "t1"): ChatEntry => ({
+const tool = (toolName: string, second: number, status: ChatToolCallEntry["status"] = "succeeded", input = "{}", turnId = "t1"): ChatToolCallEntry => ({
   ...base(turnId, second), kind: "tool_call", toolName, title: toolName, input, output: null, status,
 });
 const thinking = (text: string, second: number, turnId = "t1"): ChatEntry => ({
@@ -288,12 +288,21 @@ export function runWorkSummaryTests(): { passed: number } {
   expect(!shouldHideMessageHeader(grouped, 4), "same agent after >5 minutes shows header again");
   expect(!shouldHideMessageHeader(grouped, 5), "different speaker shows header");
 
-  // Delivered/running `world_message_agent` calls are suppressed from the timeline because the
-  // dedicated `agent_exchange` card already shows the peer message; failed calls stay visible.
-  const peerMcpSucceeded = tool("mcp__acr_world__world_message_agent", 20, "succeeded", '{"to_seat_id":"seat-c","message":"hi"}', "t5");
-  const peerMcpLegacyAgy = tool("call_mcp_tool", 21, "succeeded", '{"ServerName":"acr_world","ToolName":"world_message_agent","Arguments":{"to_seat_id":"seat-c","message":"hi"}}', "t5");
+  // Delivered/running `world_message_agent` calls are suppressed strictly 1-to-1 when paired with
+  // a matching outgoing `agent_exchange` card (preferring stable `inboxId`); failed or unmatched
+  // historical calls stay visible.
+  const peerMcpWithId: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 20, "succeeded", '{"to_seat_id":"seat-c","message":"first","mode":"ask"}', "t5"),
+    id: "peer-with-id",
+    output: '{"inboxId":"inbox-1","toSeatId":"seat-c","mode":"ask"}',
+  };
+  const peerMcpLegacyAgy: ChatToolCallEntry = {
+    ...tool("call_mcp_tool", 21, "succeeded", '{"ServerName":"acr_world","ToolName":"world_message_agent","Arguments":{"to_seat_id":"seat-c","message":"second","mode":"notify"}}', "t5"),
+    id: "peer-legacy-agy",
+  };
   const peerMcpParsed: ChatToolCallEntry = {
     ...base("t5", 22),
+    id: "peer-running",
     kind: "tool_call",
     toolName: "world_message_agent",
     title: "world_message_agent",
@@ -303,18 +312,85 @@ export function runWorkSummaryTests(): { passed: number } {
     parsedCommand: { kind: "mcp", server: "acr_world", tool: "world_message_agent", isWorld: true, args: [] },
   };
   const peerMcpFailed = tool("acr_world.world_message_agent", 23, "failed", '{"to_seat_id":"missing"}', "t5");
-  expect(isSuppressedPeerMessageToolCall(peerMcpSucceeded), "succeeded Claude MCP peer message is suppressed");
-  expect(isSuppressedPeerMessageToolCall(peerMcpLegacyAgy), "legacy Antigravity call_mcp_tool peer message is suppressed");
-  expect(isSuppressedPeerMessageToolCall(peerMcpParsed), "parsed world_message_agent call is suppressed");
+  expect(isSuppressedPeerMessageToolCall(peerMcpWithId), "succeeded Claude MCP peer message is eligible for dedupe");
+  expect(isSuppressedPeerMessageToolCall(peerMcpLegacyAgy), "legacy Antigravity call_mcp_tool peer message is eligible for dedupe");
+  expect(isSuppressedPeerMessageToolCall(peerMcpParsed), "running world_message_agent call is suppressed");
   expect(!isSuppressedPeerMessageToolCall(peerMcpFailed), "failed peer message stays visible so errors are not hidden");
-  const peerExchange: ChatEntry = {
-    id: "xchg-1", createdAt: at(20), kind: "agent_exchange", direction: "to",
-    fromSeatId: "seat", toSeatId: "seat-c", peerLabel: "Claude", mode: "notify", text: "hi",
+  const peerExchange1: ChatEntry = {
+    id: "xchg:inbox-1:to", createdAt: at(20), kind: "agent_exchange", direction: "to",
+    fromSeatId: "seat", toSeatId: "seat-c", peerLabel: "Claude", mode: "ask", text: "first",
   };
-  const peerTimeline = timelineItems([peerExchange, peerMcpSucceeded, peerMcpLegacyAgy, peerMcpParsed, peerMcpFailed], (entry) => entry.id);
-  expect(peerTimeline.length === 2, "suppressed peer MCP calls do not render alongside the exchange card");
-  expect(peerTimeline[0]?.kind === "entry" && peerTimeline[0].entry.id === "xchg-1", "exchange card stays visible");
-  expect(peerTimeline[1]?.kind === "entry" && peerTimeline[1].entry.id === peerMcpFailed.id, "failed peer MCP call stays visible");
-  expect(Object.keys(countWork([peerMcpSucceeded, peerMcpLegacyAgy])).length === 0, "suppressed peer MCP calls do not inflate tool counts");
+  const peerExchange2: ChatEntry = {
+    id: "xchg-legacy-2", createdAt: at(21), kind: "agent_exchange", direction: "to",
+    fromSeatId: "seat", toSeatId: "seat-c", peerLabel: "Claude", mode: "notify", text: "second",
+  };
+  const peerTimeline = timelineItems(
+    [peerExchange1, peerMcpWithId, peerExchange2, peerMcpLegacyAgy, peerMcpParsed, peerMcpFailed],
+    (entry) => entry.id,
+  );
+  expect(peerTimeline.length === 3, "matched peer MCP calls and running call do not render alongside their exchange cards");
+  expect(peerTimeline[0]?.kind === "entry" && peerTimeline[0].entry.id === "xchg:inbox-1:to", "first exchange card stays visible");
+  expect(peerTimeline[1]?.kind === "entry" && peerTimeline[1].entry.id === "xchg-legacy-2", "second exchange card stays visible");
+  expect(peerTimeline[2]?.kind === "entry" && peerTimeline[2].entry.id === peerMcpFailed.id, "failed peer MCP call stays visible");
+
+  // Regression for P2 #6: two succeeded calls to the SAME seat 60s apart with different bodies,
+  // where only the second has an outgoing exchange card -> ONLY the second is suppressed!
+  const earlierUnmatched: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 100, "succeeded", '{"to_seat_id":"seat-c","message":"older note A","mode":"notify"}', "t6"),
+    id: "peer-earlier-a",
+  };
+  const laterMatched: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 160, "succeeded", '{"to_seat_id":"seat-c","message":"newer note B","mode":"notify"}', "t7"),
+    id: "peer-later-b",
+  };
+  const laterExchange: ChatEntry = {
+    id: "xchg-later-b", createdAt: at(160), kind: "agent_exchange", direction: "to",
+    fromSeatId: "seat", toSeatId: "seat-c", peerLabel: "Claude", mode: "notify", text: "newer note B",
+  };
+  const suppressedSameSeat = suppressedPeerMessageToolIds([earlierUnmatched, laterMatched, laterExchange]);
+  expect(!suppressedSameSeat.has("peer-earlier-a"), "earlier unmatched call to same seat MUST stay visible");
+  expect(suppressedSameSeat.has("peer-later-b"), "matching later call is suppressed 1-to-1");
+
+  // Unparseable target seat (no inboxId, empty input) MUST NOT match an arbitrary outgoing exchange card.
+  const unknownTargetCall: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 160, "succeeded", "{}", "t8"),
+    id: "peer-unknown-target",
+  };
+  expect(
+    !suppressedPeerMessageToolIds([unknownTargetCall, laterExchange]).has("peer-unknown-target"),
+    "call without resolvable target or inboxId must not be suppressed by an arbitrary exchange card",
+  );
+
+  // Explicit inboxId mismatch MUST NOT fall back to heuristic suppression.
+  const wrongIdCall: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 160, "succeeded", '{"to_seat_id":"seat-c","message":"newer note B","mode":"notify"}', "t9"),
+    id: "peer-wrong-id",
+    output: '{"inboxId":"inbox-different"}',
+  };
+  expect(
+    !suppressedPeerMessageToolIds([wrongIdCall, laterExchange]).has("peer-wrong-id"),
+    "call whose inboxId does not match any exchange card stays visible",
+  );
+
+  // Ambiguous duplicate fallback (two identical no-ID calls competing for a single card) keeps history visible.
+  const dupA: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 200, "succeeded", '{"to_seat_id":"seat-c","message":"ping","mode":"notify"}', "t10"),
+    id: "peer-dup-a",
+  };
+  const dupB: ChatToolCallEntry = {
+    ...tool("mcp__acr_world__world_message_agent", 202, "succeeded", '{"to_seat_id":"seat-c","message":"ping","mode":"notify"}', "t10"),
+    id: "peer-dup-b",
+  };
+  const singlePingCard: ChatEntry = {
+    id: "xchg-ping", createdAt: at(201), kind: "agent_exchange", direction: "to",
+    fromSeatId: "seat", toSeatId: "seat-c", peerLabel: "Claude", mode: "notify", text: "ping",
+  };
+  const ambiguous = suppressedPeerMessageToolIds([dupA, dupB, singlePingCard]);
+  expect(!ambiguous.has("peer-dup-a") && !ambiguous.has("peer-dup-b"), "ambiguous 2-to-1 fallback preserves history instead of guessing");
+
+  // Legacy history without persisted `agent_exchange` cards keeps settled `world_message_agent` visible.
+  const legacyPeerTimeline = timelineItems([peerMcpWithId, peerMcpLegacyAgy], (entry) => entry.id);
+  expect(legacyPeerTimeline.length === 1 && legacyPeerTimeline[0]?.kind === "work", "legacy peer MCP calls stay visible when no exchange card exists");
+  expect(Object.keys(countWork([peerMcpWithId, peerMcpLegacyAgy])).length === 0, "suppressed peer MCP calls do not inflate tool counts");
   return { passed: 10 };
 }

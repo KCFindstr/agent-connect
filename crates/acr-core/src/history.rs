@@ -275,7 +275,7 @@ pub enum ApprovalHistoryDecider {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CliReviewer {
     CliReviewer,
 }

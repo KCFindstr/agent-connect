@@ -58,7 +58,7 @@ function entry(
 
 /** Some themes use a different object for the same layout slot. */
 export function catalogLabelKey(item: BuildCatalogItem, packId: string): TranslationKey {
-  if (packId === "pack-default" && item.assetId === "prop_arcade") return "build.item.guildHarp";
+  if (packId === "pack-fantasy" && item.assetId === "prop_arcade") return "build.item.guildHarp";
   if (packId === "pack-cyberpunk" && item.assetId === "prop_coffee_bar") return "build.item.ramenBar";
   return item.labelKey;
 }

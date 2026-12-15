@@ -60,7 +60,7 @@ pub enum DaemonAction {
         companion_bind: Option<String>,
         #[arg(long)]
         companion_disable: bool,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         cloudflare_aud: Option<String>,
         #[arg(long)]
         web_dist: Option<PathBuf>,
@@ -422,7 +422,19 @@ pub async fn handle_daemon(action: DaemonAction) -> Result<(), Box<dyn std::erro
                 let http = serve_dev_http(handle.clone(), addr).await?;
                 handle.track_background_task(http).await;
             }
-            tokio::signal::ctrl_c().await?;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut term = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => { res?; }
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await?;
+            }
             handle.graceful_shutdown().await?;
         }
     }
@@ -518,12 +530,14 @@ pub async fn handle_companion(action: CompanionAction) -> Result<(), Box<dyn std
                 ListenerConfig {
                     enabled: false,
                     origin: prev.origin,
+                    ..ListenerConfig::default()
                 }
             } else if let Some(raw_origin) = origin {
                 let normalized = normalize_saved_origin(&raw_origin)?;
                 ListenerConfig {
                     enabled: true,
                     origin: Some(normalized),
+                    ..ListenerConfig::default()
                 }
             } else {
                 let raw_lan = lan.unwrap_or_default();
@@ -535,6 +549,7 @@ pub async fn handle_companion(action: CompanionAction) -> Result<(), Box<dyn std
                 ListenerConfig {
                     enabled: true,
                     origin: normalized,
+                    ..ListenerConfig::default()
                 }
             };
             save_listener_config(&path, &next)?;
@@ -676,9 +691,84 @@ fn read_passphrase_from_reader(
 fn read_passphrase_from_stdin() -> Result<String, CoreError> {
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
+    let _echo_guard = if is_tty {
+        Some(disable_tty_echo())
+    } else {
+        None
+    };
     let mut lock = stdin.lock();
     let mut stderr = io::stderr();
-    read_passphrase_from_reader(&mut lock, is_tty, &mut stderr)
+    let result = read_passphrase_from_reader(&mut lock, is_tty, &mut stderr);
+    if is_tty {
+        let _ = writeln!(stderr);
+    }
+    result
+}
+
+struct TtyEchoGuard {
+    #[cfg(unix)]
+    original: Option<libc::termios>,
+    #[cfg(windows)]
+    handle: Option<windows_sys::Win32::Foundation::HANDLE>,
+    #[cfg(windows)]
+    original_mode: u32,
+}
+
+impl Drop for TtyEchoGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(orig) = self.original.take() {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &orig);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleMode(h, self.original_mode);
+            }
+        }
+    }
+}
+
+fn disable_tty_echo() -> TtyEchoGuard {
+    #[cfg(unix)]
+    {
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut term) } == 0 {
+            let orig = term;
+            term.c_lflag &= !libc::ECHO;
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term) } == 0 {
+                return TtyEchoGuard {
+                    original: Some(orig),
+                };
+            }
+        }
+        TtyEchoGuard { original: None }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let mut mode: u32 = 0;
+            if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+                if unsafe { SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) } != 0 {
+                    return TtyEchoGuard {
+                        handle: Some(handle),
+                        original_mode: mode,
+                    };
+                }
+            }
+        }
+        TtyEchoGuard {
+            handle: None,
+            original_mode: 0,
+        }
+    }
 }
 
 async fn query_daemon_as_local_user(

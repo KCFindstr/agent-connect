@@ -39,7 +39,7 @@ impl BuiltinWakePrompt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum AutoWakePrompt {
     Builtin { key: BuiltinWakePrompt },
     Custom { text: String },

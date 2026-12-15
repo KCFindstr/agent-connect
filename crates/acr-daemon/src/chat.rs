@@ -20,11 +20,11 @@ use uuid::Uuid;
 
 use crate::events::DaemonEvent;
 
-const MAX_ENTRIES: usize = 256;
-const MAX_EVICTED_BACKLOG: usize = 4096;
-const MAX_ITEMS: usize = 32;
-const MAX_EARLY_EVENTS: usize = 512;
-const MAX_EARLY_BYTES: usize = 512 * 1024;
+const MAX_ENTRIES: usize = 4096;
+const MAX_EVICTED_BACKLOG: usize = 65_536;
+const MAX_ITEMS: usize = 512;
+const MAX_EARLY_EVENTS: usize = 8192;
+const MAX_EARLY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum EntryKey {

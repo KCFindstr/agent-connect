@@ -52,29 +52,135 @@ pub fn process_state(pid: u32) -> ProcessState {
     }
 }
 
-/// Only Windows ends every agent process together with this app, so nothing is concluded elsewhere.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn process_state(pid: u32) -> ProcessState {
+    let path = format!("/proc/{pid}/stat");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ProcessState::Gone,
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return ProcessState::Gone,
+        Err(_) => return ProcessState::Unknown,
+    };
+    parse_linux_proc_stat(&raw)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat(raw: &str) -> ProcessState {
+    // Field 2 (`comm`) is wrapped in parentheses and may contain spaces or nested parentheses;
+    // anchoring at the LAST `)` skips `pid (comm)` unambiguously per `proc(5)`.
+    let Some(close_paren) = raw.rfind(')') else {
+        return ProcessState::Unknown;
+    };
+    let rest = raw[close_paren + 1..].trim_start();
+    let mut fields = rest.split_whitespace();
+    let Some(state) = fields.next() else {
+        return ProcessState::Unknown;
+    };
+    // Zombie (`Z`) or dead (`X`/`x`) processes are no longer executing user code.
+    if matches!(state, "Z" | "X" | "x") {
+        return ProcessState::Gone;
+    }
+    // After `state` (field 3), `starttime` is field 22 (19th token after `state`, 0-based index 18).
+    let Some(starttime) = fields.nth(18) else {
+        return ProcessState::Unknown;
+    };
+    if starttime.parse::<u64>().is_err() {
+        return ProcessState::Unknown;
+    }
+    ProcessState::Running(starttime.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_state(pid: u32) -> ProcessState {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    const SZOMB: u32 = 5;
+
+    extern "C" {
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+        return ProcessState::Gone;
+    };
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let written = unsafe {
+        proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<c_void>(),
+            expected,
+        )
+    };
+    if written <= 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            ProcessState::Gone
+        } else {
+            ProcessState::Unknown
+        };
+    }
+    if written < expected {
+        return ProcessState::Unknown;
+    }
+    if info.pbi_status == SZOMB {
+        return ProcessState::Gone;
+    }
+    ProcessState::Running(format!(
+        "{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn process_state(_pid: u32) -> ProcessState {
     ProcessState::Unknown
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn linux_proc_stat_parser_handles_parens_in_comm_and_zombies() {
+        let running = "4242 (node (v22)) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 1024 10";
+        assert_eq!(
+            parse_linux_proc_stat(running),
+            ProcessState::Running("987654321".to_string())
+        );
+
+        let zombie = "4242 (defunct) Z 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 1024 10";
+        assert_eq!(parse_linux_proc_stat(zombie), ProcessState::Gone);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_running_process_has_a_stable_start_and_an_ended_one_is_gone() {
         let own = process_state(std::process::id());
         assert!(matches!(own, ProcessState::Running(_)));
         assert_eq!(own, process_state(std::process::id()));
 
+        #[cfg(windows)]
         let mut child = std::process::Command::new("cmd")
             .args(["/C", "exit 0"])
             .spawn()
             .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        // The handle is still open, so the number cannot have been used again.
         assert_eq!(process_state(pid), ProcessState::Gone);
     }
 }

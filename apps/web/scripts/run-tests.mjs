@@ -225,7 +225,7 @@ try {
   console.log(`PASS rugResize.test.ts (${rugResizeRes.passed} groups)`);
 
   const personaMod = await server.ssrLoadModule("/src/persona/persona.test.ts");
-  const personaRes = personaMod.runPersonaTests();
+  const personaRes = await personaMod.runPersonaTests();
   console.log(`PASS persona.test.ts (${personaRes.passed} groups)`);
 
   const artifactMod = await server.ssrLoadModule("/src/features/shared/artifactPreview.test.tsx");

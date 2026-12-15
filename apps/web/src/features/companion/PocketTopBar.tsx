@@ -1,5 +1,5 @@
 /** Compact Pocket HUD: Guild Crest, Guild Coins, session action, and the globe language picker. */
-import { LockKeyhole, LogOut } from "lucide-react";
+import { LockKeyhole, LogOut, RefreshCw } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
@@ -14,6 +14,9 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
   const coins = useGuildCoins();
   const transportMode = useGuildStore((state) => state.transportMode);
   const connectionState = useGuildStore((state) => state.connectionState);
+  const hydration = useGuildStore((state) => state.hydration);
+  const rehydrate = useGuildStore((state) => state.rehydrate);
+  const showRetry = connectionState === "offline" || hydration === "error";
   const setStatsOpen = useUiStore((state) => state.setStatsOpen);
 
   return (
@@ -21,14 +24,21 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
       <GuildAssetIcon name="shield" size={30} alt="" />
       <div className="min-w-0 flex-1">
         <p className="pcr-display truncate text-[14px] leading-tight text-ink">{t("hud.guildName")}</p>
-        <GuildBadge
-          size="sm"
-          tone={connectionState === "connected" ? "mint" : connectionState === "reconnecting" ? "gold" : "rose"}
-          shape="circle"
-          title={t(`hud.daemon.${connectionState}`)}
-        >
-          {t(`hud.mode.${transportMode}`)}
-        </GuildBadge>
+        <div className="flex items-center gap-1.5">
+          <GuildBadge
+            size="sm"
+            tone={hydration === "error" ? "rose" : connectionState === "connected" ? "mint" : connectionState === "reconnecting" ? "gold" : "rose"}
+            shape="circle"
+            title={t(`hud.daemon.${connectionState}`)}
+          >
+            {t(`hud.mode.${transportMode}`)}
+          </GuildBadge>
+          {showRetry ? (
+            <GuildButton size="xs" variant="rose" leadingIcon={<RefreshCw size={12} />} onClick={() => void rehydrate()}>
+              {t("panel.retry")}
+            </GuildButton>
+          ) : null}
+        </div>
       </div>
       <GuildButton size="sm" variant="ghost" leadingIcon={<GuildAssetIcon name="coin" size={16} />} aria-label={`${t("hud.guildCoins")}: ${coins}`} onClick={() => setStatsOpen(true, "careers")} className="pcr-tabular">
         {compact(coins)}

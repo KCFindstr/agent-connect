@@ -12,7 +12,7 @@ fn executable_key(harness: HarnessKind) -> CoreResult<&'static str> {
     match harness {
         HarnessKind::Codex => Ok("codex_executable"),
         HarnessKind::ClaudeCode => Ok("claude_executable"),
-        HarnessKind::Acp => Ok("agy_executable"),
+        HarnessKind::Acp => Ok("acp_executable"),
         HarnessKind::Byok => Err(CoreError::rejected(
             RejectionCode::InvalidInput,
             "this harness does not use a CLI executable",
@@ -30,8 +30,18 @@ fn decode(saved: Option<String>) -> CoreResult<SetupState> {
 
 impl SqliteStore {
     pub async fn harness_executable(&self, harness: HarnessKind) -> CoreResult<Option<String>> {
-        sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = ?")
-            .bind(executable_key(harness)?)
+        let key = executable_key(harness)?;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if current.is_some() || harness != HarnessKind::Acp {
+            return Ok(current);
+        }
+        // Fallback for pre-0.1.0 databases before `agy_executable` was renamed to `acp_executable`.
+        sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'agy_executable'")
             .fetch_optional(&self.pool)
             .await
             .map_err(|err| CoreError::Storage(err.to_string()))
@@ -57,6 +67,11 @@ impl SqliteStore {
                 .await
         };
         result.map_err(|err| CoreError::Storage(err.to_string()))?;
+        if harness == HarnessKind::Acp {
+            let _ = sqlx::query("DELETE FROM daemon_meta WHERE key = 'agy_executable'")
+                .execute(&self.pool)
+                .await;
+        }
         Ok(())
     }
 

@@ -70,6 +70,120 @@ pub fn is_preapproved_world_tool(tool_name: &str) -> bool {
     PREAPPROVED_WORLD_TOOL_NAMES.contains(&tool_name)
 }
 
+/// Parameter value type contract shared between `acr_world` MCP manifest & ACP preapproval verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldToolArgKind {
+    String,
+    Bool,
+    Integer,
+    StringArray,
+}
+
+/// Canonical `(argument_name, type)` specification for every frozen `acr_world` MCP tool.
+pub fn world_tool_arg_spec(tool_name: &str) -> &'static [(&'static str, WorldToolArgKind)] {
+    use WorldToolArgKind::{Bool, Integer, String, StringArray};
+    match tool_name {
+        "world_get_self" | "world_get_my_stats" | "world_get_leaderboard" => &[],
+        "world_look" => &[("scope", String), ("radius", Integer)],
+        "world_list_agents" => &[("scope", String)],
+        "world_speak" => &[("text", String), ("emotion", String)],
+        "world_emote" => &[("emote", String)],
+        "world_move_to" => &[("target", String)],
+        "world_recent_events" => &[("scope", String), ("after_seq", Integer), ("limit", Integer)],
+        "world_message_agent" => &[("to_seat_id", String), ("message", String), ("mode", String)],
+        "world_ask_user" => &[
+            ("question", String),
+            ("options", StringArray),
+            ("multi_select", Bool),
+            ("allow_freeform", Bool),
+        ],
+        "board_read" => &[("cursor", Integer), ("limit", Integer)],
+        "board_list_tasks" => &[("status", String), ("include_archived", Bool)],
+        "board_post" => &[("message", String), ("mention_seat_ids", StringArray)],
+        "board_create_task" => &[
+            ("title", String),
+            ("description_md", String),
+            ("assigned_seat_id", String),
+        ],
+        "board_claim_task" => &[("task_id", String), ("expected_version", Integer)],
+        "board_update_task" => &[
+            ("task_id", String),
+            ("status", String),
+            ("title", String),
+            ("description_md", String),
+            ("assigned_seat_id", String),
+            ("expected_version", Integer),
+        ],
+        "board_pin_artifact" => &[
+            ("title", String),
+            ("rel_path", String),
+            ("content", String),
+            ("content_base64", String),
+            ("filename", String),
+            ("mime_type", String),
+        ],
+        "board_list_artifacts" => &[("limit", Integer)],
+        "board_read_artifact" => &[
+            ("artifact_id", String),
+            ("start_line", Integer),
+            ("end_line", Integer),
+            ("max_bytes", Integer),
+        ],
+        _ => &[],
+    }
+}
+
+/// Resolves the expected [`WorldToolArgKind`] for `arg_name` on `tool_name`, including legacy
+/// camelCase/compat aliases accepted harmlessly at call time.
+pub fn world_tool_accepted_arg_kind(tool_name: &str, arg_name: &str) -> Option<WorldToolArgKind> {
+    if let Some((_, kind)) = world_tool_arg_spec(tool_name)
+        .iter()
+        .find(|(name, _)| *name == arg_name)
+    {
+        return Some(*kind);
+    }
+    match (tool_name, arg_name) {
+        ("world_ask_user", "multiSelect" | "allowFreeform") => Some(WorldToolArgKind::Bool),
+        ("world_look", "include_screenshot") => Some(WorldToolArgKind::Bool),
+        ("world_message_agent" | "board_post", "root_id") => Some(WorldToolArgKind::String),
+        _ => None,
+    }
+}
+
+/// Validates a JSON arguments payload against the single-source `acr_world` tool contract.
+pub fn validate_world_tool_arguments(tool_name: &str, arguments: Option<&serde_json::Value>) -> bool {
+    let is_json_int = |v: &serde_json::Value| {
+        v.as_i64().is_some()
+            || v.as_f64().is_some_and(|f| {
+                f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0
+            })
+    };
+    match arguments {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Object(map)) => map.iter().all(|(key, value)| {
+            let key = key.as_str();
+            if matches!(key, "toolAction" | "toolSummary") {
+                return value.is_null() || value.is_string();
+            }
+            let Some(kind) = world_tool_accepted_arg_kind(tool_name, key) else {
+                return false;
+            };
+            if value.is_null() {
+                return true;
+            }
+            match kind {
+                WorldToolArgKind::String => value.is_string(),
+                WorldToolArgKind::Bool => value.is_boolean(),
+                WorldToolArgKind::Integer => is_json_int(value),
+                WorldToolArgKind::StringArray => value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
+            }
+        }),
+        Some(_) => false,
+    }
+}
+
 /// Maximum exact integer representable in JavaScript IEEE-754 doubles (`2^53 - 1`).
 pub const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
 

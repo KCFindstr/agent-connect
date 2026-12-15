@@ -30,10 +30,11 @@ const PROJECT: &str = "proj-starter-guild";
 fn test_config() -> DaemonConfig {
     let mut config = DaemonConfig::for_testing();
     let root = std::env::temp_dir().join(format!("acr-be1-{}", Uuid::new_v4()));
-    config.data_dir = root.clone();
-    config.database_path = root.join("guild.sqlite");
-    config.worktrees_dir = root.join("worktrees");
-    config.blobs_dir = root.join("blobs");
+    let data = root.join("data");
+    config.data_dir = data.clone();
+    config.database_path = data.join("guild.sqlite");
+    config.worktrees_dir = data.join("worktrees");
+    config.blobs_dir = data.join("blobs");
     config.seed_starter_campus = true;
     config.companion.transport_mode = CompanionTransportMode::LanHttps;
     config.companion.allowed_origin = Some("https://chat.example.test".into());
@@ -461,7 +462,7 @@ async fn thinking_activity_status_and_tool_categories_survive_a_reload() {
 #[tokio::test]
 async fn create_and_abandon_project_pod_validate_and_preserve_two_step_founding() {
     let config = test_config();
-    let repo = config.data_dir.join("repository");
+    let repo = config.data_dir.parent().unwrap().join("repository");
     std::fs::create_dir_all(&repo).unwrap();
     let daemon = DaemonHandle::bootstrap(config).await.unwrap();
     let epoch = daemon.daemon_epoch();

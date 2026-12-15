@@ -468,6 +468,7 @@ impl SqliteStore {
                     .is_none_or(|allowed| allowed.contains(target))
             });
             super::inbox::NewInboxMessage {
+                epoch: self.daemon_epoch,
                 project: &target_project_id,
                 sender: None,
                 name: "Guild Master",
@@ -658,7 +659,7 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         sqlx::query(
-            "UPDATE operations SET state = 'failed', error_code = 'indeterminate',
+            "UPDATE operations SET state = 'failed', error_code = 'INDETERMINATE',
                      terminal_at = ?, terminal_at_ms = ?
                      WHERE state = 'queued' AND queue_claimed_epoch < ?",
         )

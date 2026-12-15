@@ -169,7 +169,7 @@ export interface ProviderUsageQuery {
 }
 
 export type ApprovalHistoryWireRow = Omit<ApprovalHistoryRow, "decidedBy" | "reviewedByCli"> & {
-  decidedBy: HistoryPrincipal | "cli_reviewer" | null;
+  decidedBy: HistoryPrincipal | { kind: "cli_reviewer" } | null;
 };
 
 export type SearchKind = "chat" | "turn" | "whiteboard" | "quest" | "message";

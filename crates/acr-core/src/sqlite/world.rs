@@ -246,6 +246,7 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
             "That folder path could not be resolved.",
         )
     })?;
+    crate::artifact_fs::check_project_repo_root_allowed(&canonical, &[])?;
     let plain = canonical
         .to_str()
         .filter(|p| p.len() <= 4096)
@@ -3288,6 +3289,7 @@ impl SqliteStore {
         let projects = list_projects_tx(&mut *tx).await?;
         let seats = super::seats::list_seats_tx(&mut *tx).await?;
         let seat_personas = super::personas::list_personas_tx(&mut tx).await?;
+        let custom_personas = super::personas::list_custom_personas_tx(&mut tx).await?;
         let counters = collect_workspace_counters_tx(&mut *tx).await?;
         tx.commit()
             .await
@@ -3298,6 +3300,7 @@ impl SqliteStore {
         Ok(CampusSnapshot {
             daemon_epoch: self.daemon_epoch,
             schema_version: SCHEMA_VERSION,
+            store_id: (!self.store_id.is_empty()).then(|| self.store_id.clone()),
             tiles,
             objects,
             projects,
@@ -3305,6 +3308,7 @@ impl SqliteStore {
             runtimes,
             project_workspaces,
             seat_personas,
+            custom_personas,
             health_problems: Vec::new(),
             generated_at: Utc::now(),
         })
@@ -3505,6 +3509,7 @@ impl SqliteStore {
 
         Ok(CompanionCampusSnapshot {
             daemon_epoch: self.daemon_epoch,
+            store_id: (!self.store_id.is_empty()).then(|| self.store_id.clone()),
             projects,
             seats: companion_seats,
             pending_approvals,

@@ -61,7 +61,7 @@ function assert(condition: boolean, message: string): asserts condition {
 
 const PACKS: ReadonlyArray<readonly [string, FurnitureManifest]> = [
   ["pack-modern", BUNDLED_FURNITURE_BY_THEME.modern],
-  ["pack-default", BUNDLED_FURNITURE_BY_THEME.fantasy],
+  ["pack-fantasy", BUNDLED_FURNITURE_BY_THEME.fantasy],
   ["pack-cyberpunk", BUNDLED_FURNITURE_BY_THEME.cyberpunk],
 ];
 const ROOM = { minGx: 0, minGz: 0, maxGx: 14, maxGz: 12 };
@@ -598,18 +598,18 @@ export function runDepthOrdering3dTests(): { passed: number } {
   assert(behindDrawerSeal === null, "lead horizontally behind Inspector drawer hides approval seal");
   passed += 1;
 
-  // 12. Shared rig assets on scene-only themes resolve directly to pack-default (P2-3).
+  // 12. Shared rig assets on scene-only themes resolve directly to pack-fantasy (P2-3).
   const modernRigUrls = resolveAssetCandidates("characters/gemini/front/head.webp", "modern", true);
   assert(
-    modernRigUrls.length === 1 && (modernRigUrls[0]?.includes("/pack-default/characters/gemini/front/head.webp") ?? false),
+    modernRigUrls.length === 1 && (modernRigUrls[0]?.includes("/pack-fantasy/characters/gemini/front/head.webp") ?? false),
     `modern shared rig skips absent theme URL (got ${modernRigUrls.join(", ")})`,
   );
   const cyberSceneUrls = resolveAssetCandidates("furniture/desk.webp", "cyberpunk", false);
   assert(
     cyberSceneUrls.length === 2 &&
       (cyberSceneUrls[0]?.includes("/pack-cyberpunk/furniture/desk.webp") ?? false) &&
-      (cyberSceneUrls[1]?.includes("/pack-default/furniture/desk.webp") ?? false),
-    "theme scene asset still checks active theme pack before pack-default fallback",
+      (cyberSceneUrls[1]?.includes("/pack-fantasy/furniture/desk.webp") ?? false),
+    "theme scene asset still checks active theme pack before pack-fantasy fallback",
   );
   passed += 1;
 

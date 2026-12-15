@@ -15,8 +15,8 @@ export function demoAttachmentSupport(harness: HarnessKind): AttachmentSupport {
 
 export function createDemoAttachments(inUse: (id: string) => boolean) {
   const files = new Map<string, { attachment: PromptAttachment; bytes: Uint8Array }>();
-  const unreadable = () => new DaemonClientError("attachment_unreadable", "Attachment could not be read");
-  const large = () => new DaemonClientError("attachment_too_large", "Attachment exceeds the byte limit");
+  const unreadable = () => new DaemonClientError("ATTACHMENT_UNREADABLE", "Attachment could not be read");
+  const large = () => new DaemonClientError("ATTACHMENT_TOO_LARGE", "Attachment exceeds the byte limit");
   const get = (id: string) => {
     const file = files.get(id);
     if (!file) throw unreadable();
@@ -73,7 +73,7 @@ export function createDemoAttachments(inUse: (id: string) => boolean) {
       return attachment;
     },
     resolve(ids: readonly string[]): PromptAttachment[] {
-      if (ids.length > 20) throw new DaemonClientError("too_many_attachments", "A prompt may include at most 20 files");
+      if (ids.length > 20) throw new DaemonClientError("TOO_MANY_ATTACHMENTS", "A prompt may include at most 20 files");
       if (new Set(ids).size !== ids.length) throw new DaemonClientError("INVALID_INPUT", "Duplicate attachment ID");
       const attachments = ids.map((id) => get(id).attachment);
       if (attachments.reduce((size, file) => size + file.sizeBytes, 0) > 100 * 1024 * 1024) throw large();

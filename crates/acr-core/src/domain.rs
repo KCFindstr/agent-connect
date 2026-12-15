@@ -198,6 +198,7 @@ pub struct TownTile {
     pub gx: i32,
     pub gz: i32,
     pub tile_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
 }
 
@@ -225,9 +226,10 @@ fn default_agent_turn_rate() -> Option<u32> {
 }
 
 /// The model and thinking level a CLI's new agents start with. An empty model leaves it to the CLI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelDefault {
+    #[serde(default)]
     pub model_id: String,
     #[serde(default)]
     pub effort: Option<String>,
@@ -488,6 +490,10 @@ pub struct SeatInstance {
     pub preset_id: PresetId,
     pub display_name: String,
     pub harness: HarnessKind,
+    /// Optional explicit driver identifier (e.g. `acp-antigravity`, `acp-gemini-cli`) reserved for
+    /// multi-vendor harnesses so future ACP additions never break persisted `harness` columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_id: Option<String>,
     pub canonical_model_family: String,
     pub model_slug: String,
     #[serde(default)]

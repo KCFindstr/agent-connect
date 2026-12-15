@@ -172,7 +172,7 @@ export function runSetupTests(): { passed: number } {
   useHarnessHealth.getState().reset();
   useHarnessHealth.getState().reject("s1", { code: "UNSUPPORTED_MODEL", message: "raw" });
   const expected = "GPT can't use this model. Choose another in the agent's model menu.";
-  for (const code of ["UNSUPPORTED_MODEL", "model_not_available"] as const) {
+  for (const code of ["UNSUPPORTED_MODEL"] as const) {
     const rejection = { code, message: "raw" };
     assert(rejectionMessage(rejection, "GPT") === expected && launchRejectionText(rejection, "GPT") === expected, "the seat notice and transport errors name the agent");
   }

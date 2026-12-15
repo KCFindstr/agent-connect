@@ -149,6 +149,7 @@ fn version_text(version: &SemVer) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VersionRelation {
     Pinned,
+    CompatiblePatch,
     Newer,
     Older,
     Unknown,
@@ -186,11 +187,17 @@ fn classify_version(
         return VersionRelation::Pinned;
     }
     if version.cmp(&pinned).is_eq() {
-        if let (Some(current), Some(tested)) = (version.prerelease, pinned.prerelease) {
-            if prerelease_cmp(&current, &tested).is_lt() {
+        if let (Some(current), Some(tested)) =
+            (version.prerelease.as_deref(), pinned.prerelease.as_deref())
+        {
+            if prerelease_cmp(current, tested).is_lt() {
                 return VersionRelation::Older;
             }
         }
+    }
+    if version.major == pinned.major && version.minor == pinned.minor && version.prerelease.is_none()
+    {
+        return VersionRelation::CompatiblePatch;
     }
     VersionRelation::Newer
 }
@@ -351,7 +358,9 @@ impl HarnessProbe<'_> {
                     finish(health, State::SignedOut, Some("HARNESS_SIGNED_OUT"))
                 } else {
                     match relation {
-                        VersionRelation::Pinned => finish(health, State::Ready, None),
+                        VersionRelation::Pinned | VersionRelation::CompatiblePatch => {
+                            finish(health, State::Ready, None)
+                        }
                         VersionRelation::Newer => finish(health, State::UntestedVersion, None),
                         VersionRelation::Older => {
                             finish(health, State::Outdated, Some("BELOW_MINIMUM"))
@@ -629,6 +638,10 @@ mod tests {
         );
         assert_eq!(
             classify_version(&policy, driver.manifest(), Some("2.1.347 (Claude Code)")),
+            VersionRelation::CompatiblePatch
+        );
+        assert_eq!(
+            classify_version(&policy, driver.manifest(), Some("2.2.0 (Claude Code)")),
             VersionRelation::Newer
         );
     }
@@ -696,6 +709,12 @@ mod tests {
         for (banner, reply, state, reason) in [
             (
                 "codex-cli 0.177.1",
+                r#"{"auth":"signed_in"}"#,
+                State::Ready,
+                None,
+            ),
+            (
+                "codex-cli 0.177.9",
                 r#"{"auth":"signed_in"}"#,
                 State::Ready,
                 None,

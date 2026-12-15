@@ -266,6 +266,7 @@ fn both(text: &str) -> LocalizedText {
 
 fn persona(voice: &str) -> SeatPersona {
     SeatPersona {
+        schema_version: 1,
         persona_id: "custom.mika".into(),
         strength: PersonaStrength::Full,
         name: both("Mika"),
@@ -1440,7 +1441,7 @@ async fn unavailable_folder_keeps_trust_but_replacement_revokes_it() {
         .is_some());
 
     std::fs::create_dir(&folder).unwrap();
-    dispatch_rejection(daemon, "replaced-trusted-folder", "workspace_untrusted").await;
+    dispatch_rejection(daemon, "replaced-trusted-folder", "UNTRUSTED_WORKSPACE").await;
     assert!(daemon
         .store()
         .get_project(&PROJECT.to_owned())
@@ -2022,10 +2023,8 @@ async fn peer_messages_cross_projects_only_when_the_guild_allows_it() {
     let refused = fixture
         .tool_as(CLAUDE, &connection, "world_message_agent", message.clone())
         .await;
-    assert_eq!(
-        refused.text_content,
-        "Messages can only be sent within the same project."
-    );
+    assert!(refused.denied, "cross-project refusal must set denied=true");
+    assert_eq!(refused.reason.as_deref(), Some("cross_project_denied"));
 
     fixture.scope_agents(false).await;
     let mut posts = Vec::new();

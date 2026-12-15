@@ -112,7 +112,7 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
       seat.approvalMode = explicitMode ?? demoProjectSeatMode(pod, seat.smartApproval) ??
         (seat.trustProfile === "untrusted" && source.kind === "preset" ? "manual" : settings.approvalMode);
       if (seat.trustProfile === "untrusted" && seat.approvalMode !== "manual") {
-        throw new DaemonClientError("workspace_untrusted", "Untrusted workspaces require Manual approval mode");
+        throw new DaemonClientError("UNTRUSTED_WORKSPACE", "Untrusted workspaces require Manual approval mode");
       }
       const runtime = freshRuntime(world.snapshot.runtimes[0], seat.seatId);
       world.snapshot = { ...world.snapshot, seats: [...world.snapshot.seats, seat],
@@ -126,7 +126,7 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
       if (!project) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
       const trusted = reviewedDemoTrust(project) === "user_trusted";
       if (!trusted && mode !== null && mode !== "manual") {
-        throw new DaemonClientError("workspace_untrusted", "Untrusted workspaces require Manual approval mode");
+        throw new DaemonClientError("UNTRUSTED_WORKSPACE", "Untrusted workspaces require Manual approval mode");
       }
       if (remote) {
         const current = project.defaultApprovalMode ?? "manual";

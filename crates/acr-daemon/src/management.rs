@@ -444,6 +444,52 @@ impl DaemonHandle {
         Ok(record)
     }
 
+    pub async fn list_custom_personas(
+        &self,
+        principal: &Principal,
+    ) -> CoreResult<Vec<acr_core::persona::CustomPersona>> {
+        self.require_desktop(principal, None)?;
+        self.store().list_custom_personas().await
+    }
+
+    pub async fn save_custom_persona(
+        &self,
+        principal: &Principal,
+        persona: acr_core::persona::CustomPersona,
+        epoch: DaemonEpoch,
+        expected_revision: Option<i64>,
+    ) -> CoreResult<acr_core::persona::CustomPersona> {
+        self.require_desktop(principal, Some(epoch))?;
+        let saved = self
+            .store()
+            .save_custom_persona_checked(&persona, expected_revision)
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::CustomPersonasUpdated {
+            daemon_epoch: self.daemon_epoch(),
+        });
+        Ok(saved)
+    }
+
+    pub async fn delete_custom_persona(
+        &self,
+        principal: &Principal,
+        persona_id: &str,
+        epoch: DaemonEpoch,
+        expected_revision: Option<i64>,
+    ) -> CoreResult<bool> {
+        self.require_desktop(principal, Some(epoch))?;
+        let deleted = self
+            .store()
+            .delete_custom_persona_checked(persona_id, expected_revision)
+            .await?;
+        if deleted {
+            let _ = self.events_tx.send(DaemonEvent::CustomPersonasUpdated {
+                daemon_epoch: self.daemon_epoch(),
+            });
+        }
+        Ok(deleted)
+    }
+
     pub async fn retire_seat(
         &self,
         principal: &Principal,
@@ -807,7 +853,7 @@ impl DaemonHandle {
             })
             .ok_or_else(|| {
                 CoreError::rejected(
-                    RejectionCode::WorkspaceUntrusted,
+                    RejectionCode::UntrustedWorkspace,
                     "a trusted project folder is required",
                 )
             })?;
@@ -818,7 +864,7 @@ impl DaemonHandle {
             .await?
         {
             return Err(CoreError::rejected(
-                RejectionCode::WorkspaceUntrusted,
+                RejectionCode::UntrustedWorkspace,
                 "project folder identity changed",
             ));
         }
@@ -975,6 +1021,7 @@ mod fork_seat_tests {
                 &source_seat_id,
                 0,
                 Some(&SeatPersona {
+                    schema_version: 1,
                     persona_id: "arch-1".into(),
                     strength: acr_core::persona::PersonaStrength::Normal,
                     name: acr_core::persona::LocalizedText {

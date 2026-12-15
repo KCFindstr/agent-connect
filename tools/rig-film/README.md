@@ -1,7 +1,7 @@
 # Rig film
 
 Short clips of every character animation, drawn by the app's own `RigAnimator` from the art in
-`assets/pack-default`. Use it to check a rig or art change before running the whole app.
+`assets/pack-fantasy`. Use it to check a rig or art change before running the whole app.
 
 ```sh
 node tools/rig-film/render.mjs                    # all clips, Gemini, Claude and GPT side by side

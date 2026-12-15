@@ -44,6 +44,9 @@ export type { GuildCloseButtonProps } from "./GuildCloseButton";
 export { GuildDrawer } from "./GuildDrawer";
 export type { DrawerPlacement, GuildDrawerProps } from "./GuildDrawer";
 
+export { PanelErrorBoundary } from "./PanelErrorBoundary";
+export type { PanelErrorBoundaryProps } from "./PanelErrorBoundary";
+
 export { PanelResizeHandle } from "./PanelResizeHandle";
 export type { PanelResizeHandleProps, PanelResizeVariant } from "./PanelResizeHandle";
 

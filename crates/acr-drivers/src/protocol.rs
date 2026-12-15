@@ -936,7 +936,7 @@ pub enum TurnActivity {
 }
 
 /// Maximum retained assistant text in a normalized completion frame or one chat message.
-pub const MAX_ASSISTANT_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_ASSISTANT_TEXT_BYTES: usize = 512 * 1024;
 
 /// Appends UTF-8 text without splitting a code point. Returns whether text was left out.
 pub fn append_bounded_text(output: &mut String, input: &str, limit: usize) -> bool {

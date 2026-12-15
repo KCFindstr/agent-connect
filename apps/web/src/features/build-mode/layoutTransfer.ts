@@ -14,13 +14,14 @@ import type { BuildEditRequest } from "../../services";
 import { downloadText } from "../shared/download";
 import type { AllowedDecorAssetId, AllowedFloorTileKind } from "./buildCatalog";
 import { DECOR_ASSET_IDS, FLOOR_TILE_KINDS, isAllowedFloorTileKind } from "./buildCatalog";
+import { MAX_LAYOUT_BATCH_EDITS, MAX_LAYOUT_TILES } from "./layoutLimits";
 import type { LayoutDiffPlan, PlannedDecorPlacement } from "./roomPresets";
-import { MAX_LAYOUT_BATCH_EDITS, buildSafeLayoutDiff, collectProtectedStationCells, decorFootprintCells } from "./roomPresets";
+import { buildSafeLayoutDiff, collectProtectedStationCells, decorFootprintCells } from "./roomPresets";
 
+export { MAX_LAYOUT_TILES };
 export const LAYOUT_SCHEMA_VERSION = 1 as const;
 /** Aligned with Rust `MAX_LAYOUT_IMPORT_BYTES` (1 MiB). */
 export const MAX_IMPORT_BYTES = 1_048_576;
-export const MAX_LAYOUT_TILES = 4096;
 export const MAX_IMPORT_DECOR = 256;
 const LAYOUT_COORD_LIMIT = 512;
 const MAX_EXPORTED_AT_LEN = 64;
@@ -65,8 +66,17 @@ export type LayoutImportValidationResult =
 const FLOOR_KIND_SET: ReadonlySet<string> = new Set(FLOOR_TILE_KINDS);
 const DECOR_ASSET_SET: ReadonlySet<string> = new Set(DECOR_ASSET_IDS);
 const ROOT_ALLOWED_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "exportedAt", "tiles", "decor"]);
-const TILE_ALLOWED_KEYS: ReadonlySet<string> = new Set(["gx", "gz", "tileKind"]);
-const DECOR_ALLOWED_KEYS: ReadonlySet<string> = new Set(["assetId", "gx", "gz", "rot"]);
+const TILE_ALLOWED_KEYS: ReadonlySet<string> = new Set(["gx", "gz", "tileKind", "variant"]);
+const DECOR_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "assetId",
+  "gx",
+  "gz",
+  "rot",
+  "id",
+  "kind",
+  "projectId",
+  "metadata",
+]);
 const UTF8_ENCODER = new TextEncoder();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -195,18 +205,22 @@ export function validateLayoutImport(
     if (badKey !== null) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} contains unknown key "${badKey}"` };
     }
-    const { gx, gz, tileKind } = entry;
+    const { gx, gz, tileKind, variant } = entry;
+    if (variant !== undefined && variant !== null) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} has unsupported variant` };
+    }
     if (!isLayoutCoordinate(gx) || !isLayoutCoordinate(gz)) {
       return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: `Tile #${i} must have integer coordinates within [-512, 512]` };
     }
-    if (typeof tileKind !== "string" || !FLOOR_KIND_SET.has(tileKind)) {
+    const normalizedTileKind = tileKind === "rug_pod" ? "tile_accent" : tileKind;
+    if (typeof normalizedTileKind !== "string" || !FLOOR_KIND_SET.has(normalizedTileKind)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} has unknown tileKind` };
     }
     const key = cellKey(gx, gz);
     if (desiredTiles.has(key)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Duplicate tile at (${gx}, ${gz})` };
     }
-    desiredTiles.set(key, { gx, gz, tileKind: tileKind as AllowedFloorTileKind });
+    desiredTiles.set(key, { gx, gz, tileKind: normalizedTileKind as AllowedFloorTileKind });
   }
 
   // An empty tile list is also used by schema v1 decor-only imports.
@@ -239,6 +253,20 @@ export function validateLayoutImport(
     }
     if ("kind" in entry && entry.kind !== "decor") {
       return { ok: false, errorKey: "build.layout.importInvalidDecor", detail: `Decor #${i} has non-decor kind` };
+    }
+    if ("projectId" in entry && entry.projectId !== null && entry.projectId !== undefined) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} must not bind projectId` };
+    }
+    if ("id" in entry && entry.id !== undefined && (typeof entry.id !== "string" || entry.id.length > 128)) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} has invalid id` };
+    }
+    if ("metadata" in entry && entry.metadata !== undefined) {
+      if (!isRecord(entry.metadata)) {
+        return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} has invalid metadata` };
+      }
+      if (Object.keys(entry.metadata).some((k) => k === "__proto__" || k === "constructor" || k === "prototype")) {
+        return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} metadata contains forbidden key` };
+      }
     }
     const badKey = unknownKey(entry, DECOR_ALLOWED_KEYS);
     if (badKey !== null) {

@@ -332,6 +332,10 @@ export function classifyImageSource(rawSrc: string): MarkdownImageSource | null 
     if (!decoded || !SINGLE_ID_RE.test(decoded)) return null;
     return { kind: "artifact", artifactId: decoded };
   }
+  if (lower.startsWith("acr://file/")) {
+    const linked = classifyLinkTarget(src);
+    return linked?.kind === "file" ? { kind: "workspace", relPath: linked.relPath } : null;
+  }
 
   if (lower.startsWith("https://") || lower.startsWith("http://")) {
     return isAllowedExternalUrl(src) ? { kind: "external", url: src } : null;

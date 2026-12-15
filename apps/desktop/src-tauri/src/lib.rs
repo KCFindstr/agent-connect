@@ -2,6 +2,7 @@ mod artifact_protocol;
 mod companion_setup;
 mod folder_picker;
 mod ipc_commands;
+mod legacy_webview_migration;
 mod logging;
 mod path_completion;
 mod preview;
@@ -19,6 +20,15 @@ use tauri::{Emitter, Manager, WindowEvent};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init();
+    // Copy legacy WebView localStorage (`dev.agentconnect.recode` -> `com.rabimimi.acr`) BEFORE
+    // Tauri initializes the main WebView so unworn custom personas and UI prefs carry over safely.
+    // If migration fails and the user chooses Cancel/Exit, stop before WebView creation so target
+    // storage stays clean and retryable on the next launch.
+    if legacy_webview_migration::migrate_legacy_webview_data_before_launch()
+        == legacy_webview_migration::StartupMigrationDecision::AbortLaunch
+    {
+        return;
+    }
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
@@ -57,15 +67,29 @@ pub fn run() {
             let window_state_path = window_settings::window_state_path(&daemon_config.data_dir);
             app.manage(window_settings::WindowStateManager::load(window_state_path));
 
-            let daemon = tauri::async_runtime::block_on(async {
+            preview::cleanup_stale_preview_dirs(&daemon_config.data_dir);
+            let daemon = match tauri::async_runtime::block_on(async {
                 let daemon = DaemonHandle::bootstrap(daemon_config).await?;
                 let ipc_task = daemon.start_local_ipc_server()?;
                 daemon.track_background_task(ipc_task).await;
                 companion.start(&daemon).await;
                 daemon.start_dispatch_worker().await;
                 Ok::<DaemonHandle, acr_core::error::CoreError>(daemon)
-            })
-            .expect("failed to bootstrap acr-daemon and local IPC server");
+            }) {
+                Ok(daemon) => daemon,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to bootstrap acr-daemon and local IPC server");
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    app.dialog()
+                        .message(format!(
+                            "Agent Connect could not start its local daemon:\n\n{err}\n\nPlease check if another instance holds the database lock or inspect logs in ~/.agent-connect/logs/."
+                        ))
+                        .title("Agent Connect Startup Error")
+                        .kind(MessageDialogKind::Error)
+                        .blocking_show();
+                    return Err(Box::new(err));
+                }
+            };
 
             let daemon_for_events = daemon.clone();
             app.manage(daemon);
@@ -194,6 +218,9 @@ pub fn run() {
             ipc_commands::resolve_workspace_full_path,
             ipc_commands::open_workspace_path,
             ipc_commands::set_seat_persona,
+            ipc_commands::list_custom_personas,
+            ipc_commands::save_custom_persona,
+            ipc_commands::delete_custom_persona,
             folder_picker::pick_directory,
             ipc_commands::list_devices,
             ipc_commands::revoke_device,
@@ -253,6 +280,20 @@ pub fn run() {
             updater::download_update,
             updater::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Agent Connect desktop shell");
+        .build(tauri::generate_context!())
+        .expect("error while building Agent Connect desktop shell")
+        .run(|app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                tray::show_main_window(app_handle);
+            }
+            tauri::RunEvent::Exit => {
+                if let Some(daemon) = app_handle.try_state::<DaemonHandle>() {
+                    let data_dir = daemon.config().data_dir.clone();
+                    let _ = tauri::async_runtime::block_on(daemon.graceful_shutdown());
+                    preview::cleanup_stale_preview_dirs(&data_dir);
+                }
+            }
+            _ => {}
+        });
 }

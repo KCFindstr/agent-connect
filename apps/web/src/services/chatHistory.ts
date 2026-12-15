@@ -1,5 +1,6 @@
 import type { ChatHistoryPage, ChatWireEntry } from "@acr/shared-types";
 
+import { translateCurrent } from "../i18n";
 import type { ChatEntry, ChatThreads, DaemonClient } from "./types";
 
 const MAX_LOCAL_REQUESTS = 4096;
@@ -230,9 +231,16 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
           text: entry.text,
         };
       }
+      const truncatedNote = truncated
+        ? translateCurrent(
+            turnStatus === "indeterminate" || turnStatus === "failed"
+              ? "chat.responseInterrupted"
+              : "chat.responseTruncated",
+          )
+        : "";
       return {
         ...base, kind: "message", author: "agent", authorLabel: entry.authorLabel, seatId,
-        text: truncated ? entry.text + "\n\n[Response truncated]" : entry.text,
+        text: truncated ? `${entry.text}\n\n${truncatedNote}` : entry.text,
       };
     case "tool_call":
       return {
@@ -253,6 +261,17 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
       return { ...base, kind: "status", seatId, text: entry.text };
     case "scheduled_wake":
       return { ...base, kind: "scheduled_wake", seatId, promptKey: entry.promptKey ?? null };
+    case "agent_exchange":
+      return {
+        ...base,
+        kind: "agent_exchange",
+        direction: entry.direction,
+        fromSeatId: entry.fromSeatId,
+        toSeatId: entry.toSeatId,
+        peerLabel: entry.peerLabel,
+        mode: entry.mode,
+        text: entry.text,
+      };
     case "diff":
       return { ...base, kind: "diff", seatId, filePath: "", unifiedDiff: entry.summary };
   }
@@ -368,8 +387,10 @@ function lastAgentMessageId(entries: readonly ChatEntry[]): string | null {
   return null;
 }
 
+const MAX_RECONNECT_CHAT_PAGES = 5;
+
 /** A page is authoritative only back to its cursor. Join at an unchanged sequence
- * or page backwards across a gap (e.g. a long disconnect or an offline undo). */
+ * or page backwards across a gap (e.g. a long disconnect or an offline undo), bounded to avoid unbounded paging. */
 export async function reconnectChatPage(
   client: DaemonClient,
   threadKey: string,
@@ -384,14 +405,20 @@ export async function reconnectChatPage(
   const cachedSeqs = new Set(cached.map(positiveSeq));
   const pages = [fetched];
   let before = cursor;
-  while (!cachedSeqs.has(before)) {
+  let fetchedOlderPages = 0;
+  while (!cachedSeqs.has(before) && fetchedOlderPages < MAX_RECONNECT_CHAT_PAGES) {
     if (!isCurrent()) break;
     const older = await client.getChatHistoryPage({ threadKey, beforeSeq: before, limit: 100 });
+    fetchedOlderPages += 1;
     pages.push(older.threads[threadKey] ?? []);
     const next = older.cursors[threadKey] ?? null;
     if (next === null || next <= oldest) return { entries: pages.reverse().flat(), cursor: next };
     if (next >= before) throw new Error("Chat history cursor did not advance");
     before = next;
+  }
+  if (!cachedSeqs.has(before)) {
+    // Reached page cap across a very large disconnect gap; replace cache cleanly from the fetched suffix.
+    return { entries: pages.reverse().flat(), cursor: before };
   }
   const prefix = cached.filter((entry) => (positiveSeq(entry) ?? Infinity) < before);
   return { entries: prefix.concat(...pages.reverse()), cursor: cachedCursor };

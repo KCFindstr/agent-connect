@@ -58,14 +58,14 @@ export function applyGuildTheme(theme: GuildTheme): void {
   syncThemeMeta(theme, mood);
 }
 
-export type ThemePackId = "pack-modern" | "pack-default" | "pack-cyberpunk";
+export type ThemePackId = "pack-modern" | "pack-fantasy" | "pack-cyberpunk";
 
 export function packIdForTheme(theme: GuildTheme): ThemePackId {
   switch (theme) {
     case "modern":
       return "pack-modern";
     case "fantasy":
-      return "pack-default";
+      return "pack-fantasy";
     case "cyberpunk":
       return "pack-cyberpunk";
   }
