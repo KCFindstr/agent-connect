@@ -1214,24 +1214,28 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
     let careers = restored.list_model_careers().await.unwrap();
     assert_eq!(careers[0].coins_balance, 125);
 
-    // Schema rollback guard refuses DB with future `schema_version = 999`.
+    // A database that needs a newer app is refused with a message for users.
     // Explicitly `drop(restored)` to release the singleton OS file lock so this tests the
     // real schema rollback guard rather than the lock (P1-19).
-    sqlx::query("UPDATE daemon_meta SET value = '999' WHERE key = 'schema_version'")
-        .execute(restored.pool())
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE daemon_meta SET value = '999' WHERE key = 'schema_version';
+         UPDATE daemon_meta SET value = '999.0.0' WHERE key = 'min_app_version';
+         INSERT INTO schema_migrations (version, name, checksum, applied_at, applied_at_ms)
+             VALUES (999, '0999_future', 'future', '2026-01-01T00:00:00Z', 1);
+         PRAGMA user_version = 999;",
+    )
+    .execute(restored.pool())
+    .await
+    .unwrap();
     restored.close().await;
     drop(restored);
 
     let rollback_err = SqliteStore::open(&backup_path, false)
         .await
         .err()
-        .expect("future schema_version must block rollback");
+        .expect("a database that needs a newer app must be refused");
     assert!(
-        rollback_err
-            .to_string()
-            .contains("refusing incompatible rollback"),
+        matches!(rollback_err, acr_core::error::CoreError::NewerDatabase(_)),
         "expected rollback guard error, got: {rollback_err}"
     );
 

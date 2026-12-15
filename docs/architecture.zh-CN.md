@@ -74,6 +74,7 @@
 全部持久化状态保存在 `<data-dir>/guild.sqlite`，由 `crates/acr-core/migrations/0001_init.sql` 初始化（`SCHEMA_VERSION = 1`、`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = FULL`、`PRAGMA foreign_keys = ON`）：
 
 - **写入租约（Writer Lease）**：守护进程启动、离线 `acr doctor --checkpoint` 以及离线 `acr layout import` 均通过 `std::fs::File::try_lock()` 独占锁定同级 `.lock` 文件，防止并发写冲突。
+- **数据库版本兼容**：`daemon_meta` 保存 `schema_version` 与 `min_app_version`（仍可打开该数据库的最低应用版本）。仅当 `min_app_version` 高于当前应用版本时才会拒绝打开。较新但兼容的数据库不会执行迁移，也不会改写这两个值。每个编号升级步骤执行前都会先写入 `guild.sqlite.bak-v<版本>-<UTC 时间>` 备份（规则见 `docs/dev-guide.zh-CN.md`）。
 - **单调递增 `daemon_epoch`**：每次守护进程启动递增。所有实时推送、审批与写操作均携带 `daemonEpoch`，隔离重启前遗留的延迟回调或过期事件。
 - **幂等持久操作准入（`admit_operation`）**：所有提示词或操作写请求会计算规范请求的 SHA-256 `request_digest`，在单个 SQLite 事务中校验 `(principal_id, client_request_id)`：摘要一致时返回去重确认，不一致时以 `IDEMPOTENCY_CONFLICT` 拒绝。
 - **四套严格分离的计量账本**：

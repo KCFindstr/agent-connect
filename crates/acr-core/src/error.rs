@@ -80,6 +80,10 @@ pub enum CoreError {
 
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// The database needs a newer app. The message is written for users.
+    #[error("{0}")]
+    NewerDatabase(String),
 }
 
 impl CoreError {
@@ -102,6 +106,10 @@ impl CoreError {
             },
             Self::NotFound(message) => CoreRejection {
                 code: RejectionCode::NotFound,
+                message: message.clone(),
+            },
+            Self::NewerDatabase(message) => CoreRejection {
+                code: RejectionCode::ServiceUnavailable,
                 message: message.clone(),
             },
             Self::Storage(_) => CoreRejection {

@@ -91,7 +91,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let reserved_listener = configure_headless_companion(&mut config, &overrides)?;
 
-    let handle = DaemonHandle::bootstrap(config).await?;
+    let handle = match DaemonHandle::bootstrap(config).await {
+        Ok(handle) => handle,
+        Err(acr_core::error::CoreError::NewerDatabase(message)) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        Err(err) => return Err(err.into()),
+    };
     let ipc_task = handle.start_local_ipc_server()?;
     handle.track_background_task(ipc_task).await;
     if let Some(comp_task) = serve_companion_on(handle.clone(), reserved_listener).await? {

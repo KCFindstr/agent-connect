@@ -8,7 +8,7 @@ use crate::runtime::{
     SeatRuntimeSnapshot,
 };
 
-/// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
+/// Newest SQLite schema step this app knows (the last entry of `MIGRATIONS` in `sqlite/mod.rs`).
 pub const SCHEMA_VERSION: u32 = 1;
 
 pub const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");

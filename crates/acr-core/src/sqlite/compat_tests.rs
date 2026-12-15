@@ -1,0 +1,424 @@
+//! Upgrades and downgrades: what an older app may open, and what a schema step may change.
+
+use std::collections::BTreeMap;
+
+use super::*;
+
+const V1: MigrationStep = MIGRATIONS[0];
+const ADDITIVE_V2: MigrationStep = MigrationStep {
+    version: 2,
+    name: "0002_additive",
+    sql: "CREATE TABLE future_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          ALTER TABLE messages ADD COLUMN future_note TEXT;
+          ALTER TABLE messages ADD COLUMN future_flag INTEGER NOT NULL DEFAULT 7;
+          CREATE INDEX future_messages ON messages(future_note);",
+    min_app_version: "0.1.0",
+};
+const BREAKING_V3: MigrationStep = MigrationStep {
+    version: 3,
+    name: "0003_breaking",
+    sql: "ALTER TABLE messages RENAME COLUMN content_md TO body_md;",
+    min_app_version: "0.3.0",
+};
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("acr-db-compat-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("guild.sqlite")
+    }
+
+    fn backups(&self) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".bak-"))
+            .collect();
+        found.sort();
+        found
+    }
+
+    async fn raw(&self) -> SqlitePool {
+        open_raw(&self.path()).await
+    }
+
+    /// Opens the database the way an app with these steps and this version would.
+    async fn upgrade(&self, steps: &[MigrationStep], app_version: &str) -> CoreResult<()> {
+        let pool = self.raw().await;
+        let result = prepare_schema(&pool, Some(&self.path()), steps, app_version).await;
+        pool.close().await;
+        result
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn open_raw(db: &Path) -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(db).foreign_keys(true))
+        .await
+        .unwrap()
+}
+
+/// Every stored version record: the two numbers with their write times, `user_version`, and steps.
+async fn version_records(
+    pool: &SqlitePool,
+) -> (Vec<(String, String, i64)>, i64, Vec<(i64, String)>) {
+    let meta = sqlx::query_as(
+        "SELECT key, value, updated_at_ms FROM daemon_meta
+         WHERE key IN ('schema_version', 'min_app_version') ORDER BY key",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let user_version = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let steps = sqlx::query_as("SELECT version, checksum FROM schema_migrations ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    (meta, user_version, steps)
+}
+
+async fn stored(pool: &SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_older_app_uses_a_newer_compatible_database_without_changing_its_versions() {
+    let db = TestDb::new();
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    store.seed_starter_campus_if_empty().await.unwrap();
+    store.close().await;
+    db.upgrade(&[V1, ADDITIVE_V2], "0.2.0").await.unwrap();
+    let pool = db.raw().await;
+    let before = version_records(&pool).await;
+    pool.close().await;
+    assert_eq!(before.1, 2);
+    let backups = db.backups();
+    assert_eq!(backups.len(), 1);
+
+    // This app only knows v1. It starts, works, and leaves every version record alone.
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    assert!(!store.list_seats().await.unwrap().is_empty());
+    sqlx::query(
+        "INSERT INTO messages (id, seat_id, turn_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
+         VALUES ('old-app', 'seat-claude-lead', 'turn-1', 1, 1, 'assistant', 'hi', '2026-01-01T00:00:00Z', 1)",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(version_records(store.pool()).await, before);
+    store.close().await;
+    let store = SqliteStore::open_for_maintenance(&db.path()).await.unwrap();
+    assert_eq!(version_records(store.pool()).await, before);
+    store.close().await;
+
+    // The newer app takes it back as it is, with the old app's row.
+    db.upgrade(&[V1, ADDITIVE_V2], "0.2.0").await.unwrap();
+    let pool = db.raw().await;
+    assert_eq!(version_records(&pool).await, before);
+    let row: (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT content_md, future_note, future_flag FROM messages WHERE id = 'old-app'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("hi".into(), None, 7));
+    pool.close().await;
+    assert_eq!(db.backups(), backups);
+}
+
+#[tokio::test]
+async fn an_older_app_refuses_a_breaking_database_and_a_backup_brings_it_back() {
+    let db = TestDb::new();
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    store.seed_starter_campus_if_empty().await.unwrap();
+    let seats = store.list_seats().await.unwrap().len();
+    store.close().await;
+    db.upgrade(&[V1, ADDITIVE_V2, BREAKING_V3], "0.3.0")
+        .await
+        .unwrap();
+    let pool = db.raw().await;
+    let before = version_records(&pool).await;
+    let epoch = stored(&pool, "daemon_epoch").await;
+    pool.close().await;
+
+    let error = SqliteStore::open(&db.path(), false).await.err().unwrap();
+    assert!(matches!(error, CoreError::NewerDatabase(_)), "{error:?}");
+    let message = error.to_string();
+    let folder = std::fs::canonicalize(&db.0).unwrap().display().to_string();
+    for part in [
+        "newer version of Agent Connect",
+        "version 0.3.0 or later",
+        APP_VERSION,
+        folder.trim_start_matches(r"\\?\"),
+        DOWNGRADE_GUIDE_URL,
+    ] {
+        assert!(message.contains(part), "missing {part:?} in {message}");
+    }
+    assert!(!message.contains(r"\\?\"), "{message}");
+    let pool = db.raw().await;
+    assert_eq!(version_records(&pool).await, before);
+    assert_eq!(stored(&pool, "daemon_epoch").await, epoch);
+    pool.close().await;
+
+    // One backup per step. Both came from before the breaking one, so this app opens either.
+    let backups = db.backups();
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    for (backup, version) in backups.iter().zip([1, 2]) {
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(append_db_suffix(&db.path(), suffix));
+        }
+        std::fs::copy(backup, db.path()).unwrap();
+        let store = SqliteStore::open(&db.path(), false).await.unwrap();
+        assert_eq!(version_records(store.pool()).await.1, version);
+        assert_eq!(store.list_seats().await.unwrap().len(), seats);
+        store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn databases_without_a_compatibility_number_get_one_unless_they_are_newer() {
+    let db = TestDb::new();
+    SqliteStore::open(&db.path(), false)
+        .await
+        .unwrap()
+        .close()
+        .await;
+    let forget = async || {
+        let pool = db.raw().await;
+        sqlx::query("DELETE FROM daemon_meta WHERE key = 'min_app_version'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    };
+    forget().await;
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    assert_eq!(
+        stored(store.pool(), MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.1.0")
+    );
+    store.close().await;
+    assert!(db.backups().is_empty());
+
+    db.upgrade(&[V1, ADDITIVE_V2], "0.2.0").await.unwrap();
+    forget().await;
+    let error = SqliteStore::open(&db.path(), false).await.err().unwrap();
+    assert!(matches!(error, CoreError::NewerDatabase(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_new_database_runs_every_step_without_backups() {
+    let db = TestDb::new();
+    std::fs::write(db.path(), b"").unwrap();
+    db.upgrade(&[V1, ADDITIVE_V2, BREAKING_V3], "0.3.0-rc.1")
+        .await
+        .unwrap();
+    let pool = db.raw().await;
+    assert_eq!(version_records(&pool).await.1, 3);
+    assert_eq!(
+        stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.3.0")
+    );
+    pool.close().await;
+    assert!(db.backups().is_empty());
+}
+
+#[test]
+fn app_versions_compare_by_number_and_ignore_prerelease_tags() {
+    assert_eq!(parse_app_version("0.1.0-rc.1"), Some((0, 1, 0)));
+    assert!(parse_app_version("0.10.0") > parse_app_version("0.9.3"));
+    for bad in ["", "1.2", "1.2.3.4", "v1.2.3", "newest"] {
+        assert_eq!(parse_app_version(bad), None, "{bad}");
+    }
+}
+
+/// Table, index, trigger, and view definitions by name, with the table each belongs to.
+type Schema = BTreeMap<String, (String, String, String)>;
+/// Columns by table: name, required, has a default.
+type Columns = BTreeMap<String, Vec<(String, bool, bool)>>;
+
+async fn schema_of(steps: &[MigrationStep]) -> (Schema, Columns) {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for step in steps {
+        apply_migration_step(&pool, step).await.unwrap();
+    }
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT name, type, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let mut schema = Schema::new();
+    let mut columns = Columns::new();
+    for (name, kind, table, sql) in rows {
+        if kind == "table" {
+            let found = sqlx::query_as(
+                "SELECT name, \"notnull\" <> 0, dflt_value IS NOT NULL FROM pragma_table_xinfo(?)",
+            )
+            .bind(&name)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            columns.insert(name.clone(), found);
+        }
+        schema.insert(name, (kind, table, sql));
+    }
+    pool.close().await;
+    (schema, columns)
+}
+
+/// `ALTER TABLE ADD COLUMN` inserts text at one place and keeps the rest of the definition.
+fn only_gained_text(old: &str, new: &str) -> bool {
+    let start = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let end = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    new.len() >= old.len() && start + end >= old.len()
+}
+
+/// Structural changes in the last of `steps` that could break an app from before it.
+async fn breaking_changes(steps: &[MigrationStep]) -> Vec<String> {
+    let (old, old_columns) = schema_of(&steps[..steps.len() - 1]).await;
+    let (new, new_columns) = schema_of(steps).await;
+    let mut found = Vec::new();
+    for (name, (kind, _, sql)) in &old {
+        match new.get(name) {
+            Some((_, _, now)) if now == sql => {}
+            Some((_, _, now)) if kind == "table" && only_gained_text(sql, now) => {}
+            _ => found.push(format!("{kind} {name} was removed or changed")),
+        }
+    }
+    for (table, columns) in &old_columns {
+        for (name, required, has_default) in new_columns.get(table).into_iter().flatten() {
+            let is_new = !columns.iter().any(|(old, ..)| old == name);
+            if is_new && *required && !has_default {
+                found.push(format!("{table}.{name} is required without a default"));
+            }
+        }
+    }
+    for (name, (kind, table, sql)) in &new {
+        let is_rule =
+            kind == "trigger" || kind == "index" && sql.to_uppercase().starts_with("CREATE UNIQUE");
+        if is_rule && !old.contains_key(name) && old.contains_key(table) {
+            found.push(format!(
+                "{kind} {name} adds a rule to existing table {table}"
+            ));
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn released_steps_are_numbered_and_declare_breaking_changes() {
+    let app = parse_app_version(APP_VERSION).unwrap();
+    for (i, step) in MIGRATIONS.iter().enumerate() {
+        assert_eq!(step.version as usize, i + 1);
+        let min = parse_app_version(step.min_app_version).unwrap();
+        assert!(min <= app, "{}: raise the app version first", step.name);
+        let Some(previous) = i.checked_sub(1).map(|i| &MIGRATIONS[i]) else {
+            continue;
+        };
+        let previous_min = parse_app_version(previous.min_app_version).unwrap();
+        assert!(min >= previous_min, "{}", step.name);
+        let breaking = breaking_changes(&MIGRATIONS[..=i]).await;
+        assert!(
+            breaking.is_empty() || min > previous_min,
+            "{} must raise min_app_version: {breaking:?}",
+            step.name
+        );
+    }
+    assert_eq!(
+        MIGRATIONS.last().unwrap().version,
+        crate::store::SCHEMA_VERSION
+    );
+}
+
+/// Released databases already ran this file. Add a numbered step instead of editing it.
+#[test]
+fn the_first_schema_step_is_frozen() {
+    assert_eq!(
+        migration_checksum(&INITIAL_SCHEMA_SQL.replace("\r\n", "\n")),
+        "b098ec0c372f36c0284866f5a81e69d23149f700b3e4c92c0c9d81dd51ff4c6d"
+    );
+}
+
+#[tokio::test]
+async fn the_step_check_accepts_additions_and_finds_breaking_changes() {
+    assert_eq!(
+        breaking_changes(&[V1, ADDITIVE_V2]).await,
+        Vec::<String>::new()
+    );
+    for sql in [
+        BREAKING_V3.sql,
+        "ALTER TABLE messages RENAME TO old_messages;",
+        "ALTER TABLE seat_instances DROP COLUMN driver_id;",
+        "DROP TABLE seat_rewind_resume;",
+        "CREATE UNIQUE INDEX one_role ON messages(role);",
+        "CREATE TRIGGER no_messages BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        // Rebuilt with another type.
+        "DROP TABLE seat_rewind_resume;
+         CREATE TABLE seat_rewind_resume (
+             seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+             harness TEXT NOT NULL DEFAULT 'claude_code' CHECK (length(trim(harness)) > 0),
+             source_session TEXT NOT NULL,
+             resume_at INTEGER,
+             fork_id TEXT NOT NULL
+         );",
+        // Rebuilt with a required column that has no default.
+        "DROP TABLE seat_rewind_resume;
+         CREATE TABLE seat_rewind_resume (
+             seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+             harness TEXT NOT NULL DEFAULT 'claude_code' CHECK (length(trim(harness)) > 0),
+             source_session TEXT NOT NULL,
+             resume_at TEXT,
+             fork_id TEXT NOT NULL,
+             reason TEXT NOT NULL
+         );",
+    ] {
+        let step = MigrationStep {
+            version: 2,
+            name: "0002_probe",
+            sql,
+            min_app_version: "0.1.0",
+        };
+        assert!(!breaking_changes(&[V1, step]).await.is_empty(), "{sql}");
+    }
+    assert!(only_gained_text(
+        "CREATE TABLE t (a)",
+        "CREATE TABLE t (a, b)"
+    ));
+    assert!(!only_gained_text(
+        "CREATE TABLE t (a TEXT)",
+        "CREATE TABLE t (a INT)"
+    ));
+}

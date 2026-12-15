@@ -258,6 +258,20 @@ acr layout export --out layout.json     # Export room tiles & unbound decor
 acr layout import layout.json           # Import room tiles & unbound decor (single Undo entry)
 ```
 
+### Going Back to an Older Version
+
+Version `0.1.0` and later can usually open data that a newer version has used, so you can install the older version from [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) and keep working. If an update changed the data too much, the older version shows **"Your data was upgraded by a newer version of Agent Connect"** and changes nothing. Install the newer version again, or restore a backup.
+
+The app saves a full copy of its database next to the original before every update step that changes its structure. Restoring one loses everything done since that copy was made:
+
+1. Quit the app with **System tray -> Quit**. Closing the window is not enough.
+2. Open the data folder named in the message (`~/.agent-connect` by default).
+3. Move `guild.sqlite`, `guild.sqlite-wal`, and `guild.sqlite-shm` (if present) to another folder. Keep them until everything works again.
+4. Copy the newest `guild.sqlite.bak-v...` file and rename the copy to `guild.sqlite`. The date and time (UTC) are in the file name.
+5. Start the older version. If it shows the same message, repeat steps 1 to 4 with the next older backup.
+
+Backups are never deleted automatically. Once you no longer need them, you can delete the `guild.sqlite.bak-v...` files to free up space.
+
 ### Common Troubleshooting
 
 - **CLI shows "Signed out" or "Not installed":** Install the official CLI, sign in from a terminal (`claude auth login`, `codex login`, `agy acp --login`), then click **Check again** in **Settings -> Harnesses & Trust**.

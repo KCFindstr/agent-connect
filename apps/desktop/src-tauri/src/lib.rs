@@ -80,10 +80,14 @@ pub fn run() {
                 Err(err) => {
                     tracing::error!(error = %err, "failed to bootstrap acr-daemon and local IPC server");
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-                    app.dialog()
-                        .message(format!(
+                    let message = match &err {
+                        acr_core::error::CoreError::NewerDatabase(message) => message.clone(),
+                        _ => format!(
                             "Agent Connect could not start its local daemon:\n\n{err}\n\nPlease check if another instance holds the database lock or inspect logs in ~/.agent-connect/logs/."
-                        ))
+                        ),
+                    };
+                    app.dialog()
+                        .message(message)
                         .title("Agent Connect Startup Error")
                         .kind(MessageDialogKind::Error)
                         .blocking_show();

@@ -74,6 +74,7 @@ Dependencies are strictly acyclic: `acr-core` (no `axum`, `tauri`, `clap`, or pr
 All durable state lives in `<data-dir>/guild.sqlite`, initialized from `crates/acr-core/migrations/0001_init.sql` (`SCHEMA_VERSION = 1`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`):
 
 - **Writer Lease:** Daemon startup, offline `acr doctor --checkpoint`, and offline `acr layout import` acquire an exclusive OS file lock on the sibling `.lock` file via `std::fs::File::try_lock()`.
+- **Schema Compatibility:** `daemon_meta` stores `schema_version` and `min_app_version`, the oldest app version that can still open the database. Startup refuses the database only when `min_app_version` is newer than the app. A newer but compatible database runs no migrations and keeps both numbers. Numbered upgrade steps each write a `guild.sqlite.bak-v<version>-<UTC time>` backup first (rules in `docs/dev-guide.md`).
 - **Monotonic `daemon_epoch`:** Increments on every daemon boot. Live events, approvals, and mutating requests carry `daemonEpoch` so stale UI callbacks or delayed pushes from prior sessions are rejected cleanly.
 - **Durable Operation Admission (`admit_operation`):** Every prompt or operation mutation computes a SHA-256 `request_digest` and checks `(principal_id, client_request_id)` in a single SQLite transaction, deduplicating retries with matching digests and rejecting mismatched digests with `IDEMPOTENCY_CONFLICT`.
 - **Four Separated Ledgers:**

@@ -45,7 +45,7 @@ use crate::artifact_fs::{
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
 use crate::settings::StarterCampusSeed;
-use crate::store::{INITIAL_SCHEMA_SQL, SCHEMA_VERSION};
+use crate::store::INITIAL_SCHEMA_SQL;
 
 pub(super) fn append_db_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut raw = std::ffi::OsString::from(path.as_os_str());
@@ -185,8 +185,8 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens SQLite in WAL + `synchronous = FULL` + `foreign_keys = ON` + `recursive_triggers = ON`
     /// mode (enforced on EVERY connection via `after_connect`), acquires an exclusive singleton
-    /// file lock for on-disk DBs, enforces `SCHEMA_VERSION` rollback guard BEFORE DDL, initializes
-    /// fresh databases with `INITIAL_SCHEMA_SQL`, advances `daemon_epoch` with checked safe-integer
+    /// file lock for on-disk DBs, refuses databases that need a newer app BEFORE DDL, initializes
+    /// fresh databases from `MIGRATIONS`, advances `daemon_epoch` with checked safe-integer
     /// bounds, and recovers prior-epoch state (G1/G9/P0-02).
     pub async fn open(database_path: &Path, in_memory: bool) -> CoreResult<Self> {
         Self::open_internal(database_path, in_memory, true).await
@@ -301,46 +301,7 @@ impl SqliteStore {
             .and_then(|p| file_identity_no_follow(p).ok());
 
         // Check existing schema state BEFORE applying any DDL (B1, P0-02).
-        match read_existing_schema_state(&pool).await? {
-            ExistingSchemaState::Version(ver) if ver > SCHEMA_VERSION => {
-                return Err(CoreError::Storage(format!(
-                    "refusing incompatible rollback: database schema v{ver} > binary v{SCHEMA_VERSION}"
-                )));
-            }
-            ExistingSchemaState::Version(ver) if ver == SCHEMA_VERSION => {
-                reconcile_v1_dev_schema(&pool, resolved_db_path.as_deref()).await?;
-            }
-            ExistingSchemaState::Version(ver) => {
-                apply_pending_migrations(&pool, resolved_db_path.as_deref(), ver, MIGRATIONS)
-                    .await?;
-            }
-            ExistingSchemaState::Corrupt(reason) => {
-                return Err(CoreError::Storage(format!(
-                    "corrupt SQLite database metadata ({reason}); refusing to re-initialize over existing tables"
-                )));
-            }
-            ExistingSchemaState::Empty => {
-                let mut tx = pool.begin().await.map_err(|e| {
-                    CoreError::Storage(format!("failed starting schema init tx: {e}"))
-                })?;
-                sqlx::raw_sql(INITIAL_SCHEMA_SQL)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        CoreError::Storage(format!(
-                            "failed to apply initial SQLite schema v{SCHEMA_VERSION}: {e}"
-                        ))
-                    })?;
-                record_migration_tx(&mut tx, 1, "0001_init", INITIAL_SCHEMA_SQL).await?;
-                persist_schema_version_tx(&mut tx, SCHEMA_VERSION).await?;
-                set_pragma_user_version_tx(&mut tx, SCHEMA_VERSION).await?;
-                tx.commit().await.map_err(|e| {
-                    CoreError::Storage(format!(
-                        "failed committing initial SQLite schema v{SCHEMA_VERSION}: {e}"
-                    ))
-                })?;
-            }
-        }
+        prepare_schema(&pool, resolved_db_path.as_deref(), MIGRATIONS, APP_VERSION).await?;
 
         let (daemon_epoch, store_id) = if run_daemon_startup {
             verify_schema_and_advance_epoch(&pool).await?
@@ -559,17 +520,34 @@ pub(crate) fn parse_rfc3339(raw: &str) -> CoreResult<DateTime<Utc>> {
         .map_err(|e| CoreError::Storage(format!("invalid RFC 3339 timestamp `{raw}`: {e}")))
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MIN_APP_VERSION_KEY: &str = "min_app_version";
+const DOWNGRADE_GUIDE_URL: &str =
+    "https://github.com/KCFindstr/agent-connect/blob/main/docs/user-guide.md#going-back-to-an-older-version";
+
 #[derive(Clone, Copy)]
 struct MigrationStep {
     version: u32,
     name: &'static str,
     sql: &'static str,
+    /// Oldest app version that can still open the database after this step.
+    min_app_version: &'static str,
 }
 
+/// Numbered schema steps. A released step, including `0001_init`, never changes: add a new one.
+///
+/// Keep steps additive so older apps can still open the database: only new tables, new indexes,
+/// and new columns that are nullable or have a default. Such a step repeats the previous
+/// `min_app_version`. Older apps leave the new columns empty, so read them as optional.
+///
+/// Anything else is breaking (renames, removals, type changes, required columns, new rules on
+/// existing tables, or giving existing values a new meaning) and must raise `min_app_version` to
+/// the release that ships it. `compat_tests` checks the structure, but cannot see new meanings.
 const MIGRATIONS: &[MigrationStep] = &[MigrationStep {
     version: 1,
     name: "0001_init",
     sql: INITIAL_SCHEMA_SQL,
+    min_app_version: "0.1.0",
 }];
 
 enum ExistingSchemaState {
@@ -658,7 +636,10 @@ async fn upsert_reconciled_migration_tx(
     Ok(())
 }
 
-async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSchemaState> {
+async fn read_existing_schema_state(
+    pool: &SqlitePool,
+    known_version: u32,
+) -> CoreResult<ExistingSchemaState> {
     let pragma_ver = read_pragma_user_version(pool).await?;
     let user_table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -667,7 +648,7 @@ async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSch
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     if user_table_count == 0 {
-        if pragma_ver > SCHEMA_VERSION {
+        if pragma_ver > known_version {
             return Ok(ExistingSchemaState::Version(pragma_ver));
         }
         if pragma_ver > 0 {
@@ -685,7 +666,7 @@ async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSch
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     if meta_exists == 0 {
-        if pragma_ver > SCHEMA_VERSION {
+        if pragma_ver > known_version {
             return Ok(ExistingSchemaState::Version(pragma_ver));
         }
         return Ok(ExistingSchemaState::Corrupt(
@@ -713,7 +694,7 @@ async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSch
             v
         }
         None => {
-            if pragma_ver > SCHEMA_VERSION {
+            if pragma_ver > known_version {
                 return Ok(ExistingSchemaState::Version(pragma_ver));
             }
             return Ok(ExistingSchemaState::Corrupt(
@@ -755,13 +736,7 @@ async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSch
         None
     };
 
-    // Guard against incompatible rollbacks across ALL three version sources BEFORE any write.
-    let highest_ver = meta_ver.max(pragma_ver).max(max_mig_ver.unwrap_or(0));
-    if highest_ver > SCHEMA_VERSION {
-        return Ok(ExistingSchemaState::Version(highest_ver));
-    }
-
-    // Validate cross-source consistency. The ONLY allowed `PRAGMA user_version = 0` is a
+    // Validate cross-source consistency, also for newer databases. The ONLY allowed `PRAGMA user_version = 0` is a
     // pre-0.1.0 legacy v1 database that predates both `PRAGMA user_version` and `schema_migrations`.
     if let Some(mig_ver) = max_mig_ver {
         if mig_ver != meta_ver || pragma_ver != meta_ver {
@@ -781,68 +756,153 @@ async fn read_existing_schema_state(pool: &SqlitePool) -> CoreResult<ExistingSch
     Ok(ExistingSchemaState::Version(meta_ver))
 }
 
+/// Brings the database to the last of `steps`, or leaves a newer compatible database as it is.
+async fn prepare_schema(
+    pool: &SqlitePool,
+    db_path: Option<&Path>,
+    steps: &[MigrationStep],
+    app_version: &str,
+) -> CoreResult<()> {
+    let known_version = steps.iter().map(|s| s.version).max().unwrap_or(0);
+    let version = match read_existing_schema_state(pool, known_version).await? {
+        ExistingSchemaState::Corrupt(reason) => {
+            return Err(CoreError::Storage(format!(
+                "corrupt SQLite database metadata ({reason}); refusing to re-initialize over existing tables"
+            )));
+        }
+        ExistingSchemaState::Empty => {
+            for step in steps {
+                apply_migration_step(pool, step).await?;
+            }
+            return Ok(());
+        }
+        ExistingSchemaState::Version(version) => version,
+    };
+
+    let min_app_version = read_min_app_version(pool).await?;
+    let can_open = match &min_app_version {
+        Some(min) => parse_app_version(min)
+            .zip(parse_app_version(app_version))
+            .is_some_and(|(min, app)| min <= app),
+        // Databases from before this number existed.
+        None => version <= known_version,
+    };
+    if !can_open {
+        return Err(newer_database_error(
+            db_path,
+            min_app_version.as_deref(),
+            app_version,
+        ));
+    }
+    if version > known_version {
+        // Newer but compatible: no migrations, and both stored numbers stay as they are.
+        return Ok(());
+    }
+
+    if version == 1 {
+        reconcile_v1_dev_schema(pool, db_path).await?;
+    }
+    apply_pending_migrations(pool, db_path, version, steps).await?;
+    if min_app_version.is_none() {
+        if let Some(step) = steps.iter().find(|step| step.version == known_version) {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            persist_meta_tx(&mut tx, MIN_APP_VERSION_KEY, step.min_app_version).await?;
+            tx.commit()
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+async fn read_min_app_version(pool: &SqlitePool) -> CoreResult<Option<String>> {
+    if !table_exists(pool, "daemon_meta").await? {
+        return Ok(None);
+    }
+    sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = ?")
+        .bind(MIN_APP_VERSION_KEY)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+/// Ignores prerelease tags, so `0.2.0-rc.1` can open what `0.2.0` can.
+fn parse_app_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = raw.split(['-', '+']).next()?.split('.').map(str::parse);
+    let version = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    parts.next().is_none().then_some(version)
+}
+
+fn newer_database_error(
+    db_path: Option<&Path>,
+    min_app_version: Option<&str>,
+    app_version: &str,
+) -> CoreError {
+    let needed = match min_app_version.filter(|min| parse_app_version(min).is_some()) {
+        Some(min) => format!("It needs version {min} or later, and this is {app_version}."),
+        None => format!("This is version {app_version}."),
+    };
+    let folder = db_path
+        .and_then(Path::parent)
+        .map(|dir| {
+            let dir = dir.display().to_string();
+            format!(" in {}", dir.strip_prefix(r"\\?\").unwrap_or(&dir))
+        })
+        .unwrap_or_default();
+    CoreError::NewerDatabase(format!(
+        "Your data was upgraded by a newer version of Agent Connect. {needed} Your data was not changed.\n\n\
+         Install the newer version again, or restore a backup{folder}. Steps:\n{DOWNGRADE_GUIDE_URL}"
+    ))
+}
+
 async fn apply_pending_migrations(
     pool: &SqlitePool,
     db_path: Option<&Path>,
     current_version: u32,
     steps: &[MigrationStep],
 ) -> CoreResult<()> {
-    let pending: Vec<MigrationStep> = steps
-        .iter()
-        .copied()
-        .filter(|step| step.version > current_version)
-        .collect();
-    let expected_target = steps.iter().map(|s| s.version).max().unwrap_or(SCHEMA_VERSION);
-    if pending.is_empty() || pending.last().map(|s| s.version) != Some(expected_target) {
-        return Err(CoreError::Storage(format!(
-            "unsupported legacy database schema v{current_version}; no migration path to v{expected_target}"
-        )));
-    }
-
-    if let Some(path) = db_path {
-        let backup_suffix = format!(
-            ".bak-v{current_version}-{}",
-            Utc::now().format("%Y%m%d%H%M%S")
-        );
-        let backup_path = append_db_suffix(path, &backup_suffix);
-        if !backup_path.exists() {
-            vacuum_into(pool, &backup_path).await?;
+    let mut version = current_version;
+    for step in steps.iter().filter(|step| step.version > current_version) {
+        if let Some(path) = db_path {
+            let suffix = format!(".bak-v{version}-{}", Utc::now().format("%Y%m%d%H%M%S"));
+            let backup_path = append_db_suffix(path, &suffix);
+            if !backup_path.exists() {
+                vacuum_into(pool, &backup_path).await?;
+            }
         }
-    }
-
-    for step in pending {
-        let mut tx = pool.begin().await.map_err(|e| {
-            CoreError::Storage(format!("failed starting migration v{} tx: {e}", step.version))
-        })?;
-        sqlx::raw_sql(step.sql).execute(&mut *tx).await.map_err(|e| {
-            CoreError::Storage(format!(
-                "failed applying SQLite migration v{} ({}): {e}",
-                step.version, step.name
-            ))
-        })?;
-        sqlx::raw_sql(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY NOT NULL CHECK (version >= 1),
-                name TEXT NOT NULL,
-                checksum TEXT NOT NULL,
-                applied_at TEXT NOT NULL,
-                applied_at_ms INTEGER NOT NULL CHECK (applied_at_ms >= 0)
-            );",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        record_migration_tx(&mut tx, step.version, step.name, step.sql).await?;
-        persist_schema_version_tx(&mut tx, step.version).await?;
-        set_pragma_user_version_tx(&mut tx, step.version).await?;
-        tx.commit().await.map_err(|e| {
-            CoreError::Storage(format!(
-                "failed committing migration v{} ({}): {e}",
-                step.version, step.name
-            ))
-        })?;
+        apply_migration_step(pool, step).await?;
+        version = step.version;
     }
     Ok(())
+}
+
+async fn apply_migration_step(pool: &SqlitePool, step: &MigrationStep) -> CoreResult<()> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        CoreError::Storage(format!("failed starting migration v{} tx: {e}", step.version))
+    })?;
+    sqlx::raw_sql(step.sql).execute(&mut *tx).await.map_err(|e| {
+        CoreError::Storage(format!(
+            "failed applying SQLite migration v{} ({}): {e}",
+            step.version, step.name
+        ))
+    })?;
+    record_migration_tx(&mut tx, step.version, step.name, step.sql).await?;
+    persist_meta_tx(&mut tx, "schema_version", &step.version.to_string()).await?;
+    persist_meta_tx(&mut tx, MIN_APP_VERSION_KEY, step.min_app_version).await?;
+    set_pragma_user_version_tx(&mut tx, step.version).await?;
+    tx.commit().await.map_err(|e| {
+        CoreError::Storage(format!(
+            "failed committing migration v{} ({}): {e}",
+            step.version, step.name
+        ))
+    })
 }
 
 async fn table_exists(pool: &SqlitePool, table: &str) -> CoreResult<bool> {
@@ -1216,7 +1276,7 @@ async fn inspect_v1_reconcile_plan(pool: &SqlitePool) -> CoreResult<V1ReconcileP
     }
 
     let pragma_ver = read_pragma_user_version(pool).await?;
-    let needs_pragma_user_version = pragma_ver != SCHEMA_VERSION;
+    let needs_pragma_user_version = pragma_ver != 1;
 
     // A reconciled legacy DB must never masquerade under the fresh `0001_init` checksum.
     let mut needs_reconciled_migration_row = !has_schema_migrations;
@@ -1566,7 +1626,7 @@ async fn reconcile_v1_dev_schema(pool: &SqlitePool, db_path: Option<&Path>) -> C
     }
 
     if plan.needs_pragma_user_version {
-        set_pragma_user_version_tx(&mut tx, SCHEMA_VERSION).await?;
+        set_pragma_user_version_tx(&mut tx, 1).await?;
     }
 
     tx.commit().await.map_err(|e| {
@@ -1575,16 +1635,18 @@ async fn reconcile_v1_dev_schema(pool: &SqlitePool, db_path: Option<&Path>) -> C
     Ok(())
 }
 
-async fn persist_schema_version_tx(
+async fn persist_meta_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    version: u32,
+    key: &str,
+    value: &str,
 ) -> CoreResult<()> {
     let now = Utc::now();
     sqlx::query(
-        "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('schema_version', ?, ?, ?)
+        "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES (?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
     )
-    .bind(version.to_string())
+    .bind(key)
+    .bind(value)
     .bind(now.to_rfc3339())
     .bind(now.timestamp_millis())
     .execute(&mut **tx)
@@ -1782,11 +1844,14 @@ async fn open_disk_pool(
 }
 
 #[cfg(test)]
+mod compat_tests;
+#[cfg(test)]
 mod history_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::SCHEMA_VERSION;
 
     #[test]
     fn sibling_lock_file_lease_blocks_concurrent_writer() {
@@ -1943,16 +2008,19 @@ mod tests {
                 version: 1,
                 name: "0001_init",
                 sql: INITIAL_SCHEMA_SQL,
+                min_app_version: "0.1.0",
             },
             MigrationStep {
                 version: 2,
                 name: "0002_test_table",
                 sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+                min_app_version: "0.1.0",
             },
             MigrationStep {
                 version: 3,
                 name: "0003_test_seed",
                 sql: "INSERT INTO migration_probe (id, label) VALUES (1, 'upgraded');",
+                min_app_version: "0.1.0",
             },
         ];
 
@@ -1979,11 +2047,16 @@ mod tests {
                 .unwrap();
         assert_eq!(recorded, vec![1, 2, 3]);
 
-        let has_backup = std::fs::read_dir(&dir)
+        let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
-            .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".bak-v1-"));
-        assert!(has_backup, "pre-migration VACUUM INTO backup must be written");
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for prefix in [".bak-v1-", ".bak-v2-"] {
+            assert!(
+                names.iter().any(|name| name.contains(prefix)),
+                "every step must back up first: {names:?}"
+            );
+        }
 
         store.close().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -2321,9 +2394,9 @@ mod tests {
         let err_a = SqliteStore::open(&db_a, false)
             .await
             .err()
-            .expect("higher PRAGMA user_version must refuse rollback");
+            .expect("higher PRAGMA user_version alone must be refused");
         assert!(
-            err_a.to_string().contains("refusing incompatible rollback"),
+            err_a.to_string().contains("conflicting schema versions"),
             "unexpected error: {err_a}"
         );
         {
@@ -2355,9 +2428,9 @@ mod tests {
         let err_b = SqliteStore::open(&db_b, false)
             .await
             .err()
-            .expect("higher schema_migrations version must refuse rollback");
+            .expect("higher schema_migrations version alone must be refused");
         assert!(
-            err_b.to_string().contains("refusing incompatible rollback"),
+            err_b.to_string().contains("conflicting schema versions"),
             "unexpected error: {err_b}"
         );
         let _ = std::fs::remove_dir_all(&dir_b);

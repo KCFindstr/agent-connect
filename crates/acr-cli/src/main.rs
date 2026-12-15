@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async move {
+    let result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async move {
         match cli.command {
             TopCommand::Doctor {
                 json,
@@ -106,5 +106,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TopCommand::Companion { action } => cli_commands::handle_companion(action).await?,
         }
         Ok(())
-    })
+    });
+    if let Err(err) = &result {
+        if let Some(acr_core::error::CoreError::NewerDatabase(message)) = err.downcast_ref() {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    }
+    result
 }

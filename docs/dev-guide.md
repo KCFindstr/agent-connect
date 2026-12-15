@@ -145,6 +145,14 @@ Releases are automated via GitHub Actions with workflow-level `permissions: cont
 - **Zero Unsafe Type Casts:** Do **not** use `as` or `as unknown as` casts to coerce daemon responses, JSON payloads, or wire frames. Use generic IPC helpers and explicit runtime type guards (`apps/web/src/services/wireGuards.ts`).
 - **No Em-Dashes (`U+2014`):** Do not use Unicode em-dash (`U+2014`) across code comments, i18n strings, YAML workflows, or Markdown docs; use ASCII hyphens `-`, colons, or parentheses instead.
 
+### Database Changes
+
+Older apps must be able to open data from newer ones, so every schema change is a new numbered step in `MIGRATIONS` (`crates/acr-core/src/sqlite/mod.rs`). Never edit `0001_init.sql` or any other released step.
+
+- **Additive steps (the default):** Only new tables, new indexes, and new columns that are nullable or have a default. Repeat the previous step's `min_app_version`. Older apps leave the new columns empty, so read them as optional.
+- **Breaking steps (rare):** Renames, removals, type changes, required columns without a default, unique indexes or triggers on existing tables, and new meanings for existing values. Raise `min_app_version` to the release that ships the step.
+- **Checks:** `cargo test -p acr-core --features sqlite` fails if `0001_init.sql` changes or a step breaks the structure without raising `min_app_version`. It cannot detect a new meaning for existing values.
+
 ### Localization (`i18n`)
 
 Frontend strings live in 5 domain pairs under `apps/web/src/i18n/`:

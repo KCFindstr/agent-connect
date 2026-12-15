@@ -258,6 +258,20 @@ acr layout export --out layout.json     # 导出地板与公共装饰布局
 acr layout import layout.json           # 导入布局（生成单条可撤销记录）
 ```
 
+### 降级到旧版本
+
+`0.1.0` 及之后的版本通常可以直接打开新版本用过的数据：从 [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) 安装旧版本即可继续使用。如果某次更新对数据改动过大，旧版本会提示 **「Your data was upgraded by a newer version of Agent Connect」**，并且不会改动任何数据。此时可以重新安装新版本，或恢复备份。
+
+每个会改变数据库结构的更新步骤执行前，应用都会在原文件旁保存一份完整的数据库副本。恢复备份会丢失该副本之后的所有内容：
+
+1. 在系统托盘右键选择「退出」。仅关闭窗口并不会退出应用。
+2. 打开提示中给出的数据目录（默认为 `~/.agent-connect`）。
+3. 将 `guild.sqlite`、`guild.sqlite-wal` 和 `guild.sqlite-shm`（如果存在）移到其他文件夹，确认一切正常前请保留。
+4. 复制最新的 `guild.sqlite.bak-v...` 文件，并将副本重命名为 `guild.sqlite`。文件名中包含备份日期与时间（UTC）。
+5. 启动旧版本。如果仍出现相同提示，请换用更早的一份备份，重复步骤 1 至 4。
+
+备份不会自动删除。确认不再需要后，可以删除 `guild.sqlite.bak-v...` 文件以释放空间。
+
 ### 常见问题排查
 
 - **CLI 显示「未登录」或「未安装」**：安装官方 CLI 并在终端登录（`claude auth login`、`codex login`、`agy acp --login`），随后在 **设置 -> 工具与信任** 点击「重新检查」。
