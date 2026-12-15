@@ -4,15 +4,16 @@ All notable changes to **Agent Connect! Re: Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1-rc.1] - 2026-12-15
+## [0.1.1] - 2026-12-15
 
-Public alpha release candidate following `0.1.0-rc.1`.
+First public alpha release, following the `0.1.0-rc.1` and `0.1.1-rc.1` release candidates.
 
 ### Fixed
 
 - Windows uninstall preserves project folders and Git worktrees. Opting into data removal clears only the default profile's Companion credentials.
 - Debian prereleases now sort before their final release. The `0.1.1~rc.1` package also sorts after the previously distributed `0.1.0-rc.1` package.
 - Loading older chat messages continues across long runs of tool calls and thinking entries.
+- New agents no longer show a false error when their starting persona was already saved.
 - Corrected character design credits and bundled the license and attribution files.
 - Updated the JSON parser to `serde_json` 1.0.157 and bundled SQLite to 3.54.1.
 
