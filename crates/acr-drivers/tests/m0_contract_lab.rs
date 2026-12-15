@@ -1462,17 +1462,18 @@ async fn process_tree_strict_env_allowlist_and_verified_termination() {
         .terminate_and_verify(&mut proc.child, Some(sample_fence("proc-test")))
         .await;
     proc.stderr_task.abort();
-    // P0.2 + P1.16: Windows Job Object proves whole-tree death (`verified_dead == true`);
-    // POSIX process-group cleanup conservatively withholds whole-tree proof (`verified_dead == false`).
-    #[cfg(windows)]
+    // P0.2 + P1.16: Windows Job Objects and Linux/macOS PGID + tree-token cleanup certify
+    // `verified_dead == true` once the root and all known descendants are confirmed gone;
+    // unsupported Unix platforms without process-table snapshots stay fail-closed.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     assert!(
         proof.verified_dead,
-        "Windows Job Object process tree must verify dead: {proof:?}"
+        "Supervised process tree teardown must verify dead on supported OSes: {proof:?}"
     );
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     assert!(
         !proof.verified_dead,
-        "POSIX process-group teardown must conservatively withhold whole-tree proof: {proof:?}"
+        "Unsupported OS without process-table verification must stay fail-closed: {proof:?}"
     );
     assert!(proof.fence.is_some());
 

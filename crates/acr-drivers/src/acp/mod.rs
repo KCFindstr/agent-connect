@@ -465,6 +465,7 @@ impl GenericAcpDriver {
             early_fault: None,
         }));
         let pub_queue = BoundedEventPublisher::new();
+        let prompt_barrier = PromptFinalizerBarrier::default();
 
         let pending_rpcs: PendingRpcTable<AcpRequestId> = PendingRpcTable::default();
         let fault_pending = pending_rpcs.clone();
@@ -642,6 +643,8 @@ impl GenericAcpDriver {
         let reader_bind_gate_close = Arc::clone(&bind_gate);
         let reader_pub_queue = pub_queue.clone();
         let reader_pub_queue_close = pub_queue.clone();
+        let reader_prompt_barrier = prompt_barrier.clone();
+        let reader_prompt_barrier_close = prompt_barrier.clone();
         let reader_session_new_id = Arc::clone(&session_new_rpc_id);
         let reader_policy_epoch = Arc::clone(&policy_epoch);
         let reader_turn_epoch = Arc::clone(&turn_epoch);
@@ -666,6 +669,7 @@ impl GenericAcpDriver {
                 let reader_delta_tx = reader_delta_tx.clone();
                 let reader_bind_gate = Arc::clone(&reader_bind_gate);
                 let reader_pub_queue = reader_pub_queue.clone();
+                let reader_prompt_barrier = reader_prompt_barrier.clone();
                 let reader_session_new_id = Arc::clone(&reader_session_new_id);
                 let reader_policy_epoch = Arc::clone(&reader_policy_epoch);
                 let reader_turn_epoch = Arc::clone(&reader_turn_epoch);
@@ -742,7 +746,11 @@ impl GenericAcpDriver {
                             }
                             None => Ok(frame.result.unwrap_or(Value::Null)),
                         };
-                        reader_pending.resolve(id, res).await;
+                        let tracked_prompt = reader_prompt_barrier.mark_resolved(id);
+                        let delivered = reader_pending.resolve(id, res).await;
+                        if tracked_prompt && !delivered {
+                            reader_prompt_barrier.clear_resolved(id);
+                        }
                         return Ok(());
                     }
                     let fence_snap = reader_fence.lock().await.clone();
@@ -895,6 +903,14 @@ impl GenericAcpDriver {
             move |close_err| async move {
                 reader_subagent_tailers_close.stop_all().await;
                 reader_writer_close.close();
+                if close_err.is_none() {
+                    // Allow any `session/prompt` RPC whose response already arrived before clean
+                    // stdout EOF to enqueue its `TurnTerminal` into `pub_queue` ahead of the
+                    // trailing `TransportFault("ACP stdout closed")`.
+                    reader_prompt_barrier_close
+                        .wait_resolved_enqueued(Duration::from_secs(2))
+                        .await;
+                }
                 let reason = match close_err {
                     Some(err) => err.to_string(),
                     None => {
@@ -1713,6 +1729,7 @@ impl GenericAcpDriver {
             control_tx,
             delta_tx,
             pub_queue,
+            prompt_barrier,
             fault_tx,
             _startup_done_tx: startup_done_tx,
             reader_cancel_tx,
@@ -1955,6 +1972,96 @@ impl AgentDriver for GenericAcpDriver {
     }
 }
 
+#[derive(Default)]
+struct PromptFinalizerBarrierState {
+    active: std::collections::HashSet<AcpRequestId>,
+    awaiting_enqueue: std::collections::HashSet<AcpRequestId>,
+}
+
+/// Coordinates clean stdout EOF with already-resolved `session/prompt` RPCs so an ACP peer
+/// that exits immediately after replying cannot push `TransportFault("ACP stdout closed")`
+/// ahead of the turn's `TurnTerminal` in `BoundedEventPublisher`.
+#[derive(Clone, Default)]
+struct PromptFinalizerBarrier {
+    state: Arc<std::sync::Mutex<PromptFinalizerBarrierState>>,
+    notify: Arc<Notify>,
+}
+
+struct PromptFinalizerGuard {
+    barrier: PromptFinalizerBarrier,
+    rpc_id: Option<AcpRequestId>,
+}
+
+impl Drop for PromptFinalizerGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.rpc_id.take() {
+            self.barrier.finish(&id);
+        }
+    }
+}
+
+impl PromptFinalizerBarrier {
+    fn register(&self, rpc_id: AcpRequestId) -> PromptFinalizerGuard {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.active.insert(rpc_id.clone());
+        }
+        PromptFinalizerGuard {
+            barrier: self.clone(),
+            rpc_id: Some(rpc_id),
+        }
+    }
+
+    fn mark_resolved(&self, rpc_id: &AcpRequestId) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.active.contains(rpc_id) {
+            g.awaiting_enqueue.insert(rpc_id.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_resolved(&self, rpc_id: &AcpRequestId) {
+        let notify_now = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.awaiting_enqueue.remove(rpc_id) && g.awaiting_enqueue.is_empty()
+        };
+        if notify_now {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn finish(&self, rpc_id: &AcpRequestId) {
+        let notify_now = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.active.remove(rpc_id);
+            g.awaiting_enqueue.remove(rpc_id) && g.awaiting_enqueue.is_empty()
+        };
+        if notify_now {
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait_resolved_enqueued(&self, timeout: Duration) {
+        let fut = async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.awaiting_enqueue.is_empty() {
+                        return;
+                    }
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, fut).await;
+    }
+}
+
 struct AcpSession {
     reported_effort: Arc<std::sync::Mutex<Option<String>>>,
     vendor: AcpVendor,
@@ -1983,6 +2090,7 @@ struct AcpSession {
     control_tx: mpsc::Sender<FencedDriverEvent>,
     delta_tx: DriverDeltaSender,
     pub_queue: BoundedEventPublisher,
+    prompt_barrier: PromptFinalizerBarrier,
     subagent_tailers: Arc<AgySubagentTailerManager>,
     fault_tx: watch::Sender<Option<String>>,
     _startup_done_tx: watch::Sender<bool>,
@@ -2090,7 +2198,7 @@ impl AcpSession {
         let turn_id = client_request_id.clone();
         let rpc_id = self.next_rpc_id();
 
-        let rx = {
+        let (rx, finalizer_guard) = {
             let _permit = self.dispatch_permit.lock().await;
             {
                 let mut norm = self.normalizer.lock().await;
@@ -2164,6 +2272,7 @@ impl AcpSession {
 {text}"
                 ));
             }
+            let finalizer_guard = self.prompt_barrier.register(rpc_id.clone());
             if let Err(err) = self
                 .writer
                 .send_json(&AcpRequest {
@@ -2177,6 +2286,7 @@ impl AcpSession {
                 })
                 .await
             {
+                drop(finalizer_guard);
                 self.pending_rpcs.remove(&rpc_id).await;
                 let mut norm = self.normalizer.lock().await;
                 norm.active_turn_id = None;
@@ -2192,7 +2302,7 @@ impl AcpSession {
                 }
                 return Err(err);
             }
-            rx
+            (rx, finalizer_guard)
         };
         // `_permit` is dropped BEFORE awaiting control channel send (`P1.10`).
         // R10 P1 #5: Propagate & fence transport if direct `TurnAcknowledged` delivery fails!
@@ -2222,7 +2332,7 @@ impl AcpSession {
             .await?;
         }
 
-        self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, false, None);
+        self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, finalizer_guard, false, None);
         Ok(())
     }
 
@@ -2233,6 +2343,7 @@ impl AcpSession {
         turn_id: String,
         rpc_id: AcpRequestId,
         rx: tokio::sync::oneshot::Receiver<DriverResult<Value>>,
+        finalizer_guard: PromptFinalizerGuard,
         is_steer: bool,
         early_reject_tx: Option<tokio::sync::oneshot::Sender<DriverResult<()>>>,
     ) {
@@ -2575,11 +2686,18 @@ impl AcpSession {
             }
 
             if !timed_out {
-                // Publish turn finalization (including `TurnTerminal`) through the same single
-                // FIFO publisher queue as stdout frames so `TurnTerminal` can never overtake an
-                // earlier `usage_update` under channel backpressure. If the publisher faults or
-                // exits, enter bounded fault fencing rather than reporting normal completion.
-                if !pub_queue.publish_ordered(final_events).await {
+                // Enqueue turn finalization (including `TurnTerminal`) synchronously onto the same
+                // single FIFO publisher queue as stdout frames so `TurnTerminal` never overtakes an
+                // earlier `usage_update`, then immediately release `finalizer_guard` so any clean
+                // stdout EOF places `TransportFault` strictly behind `TurnTerminal` without
+                // deadlocking under channel backpressure.
+                let delivery_rx = pub_queue.enqueue_ordered(final_events);
+                drop(finalizer_guard);
+                let delivered = match delivery_rx {
+                    Some(rx) => rx.await.unwrap_or(false),
+                    None => false,
+                };
+                if !delivered {
                     if fault_tx.borrow().is_none() {
                         let reason =
                             "ACP turn finalization aborted because event publisher faulted or exited"
@@ -2593,6 +2711,7 @@ impl AcpSession {
                     }
                 }
             } else {
+                drop(finalizer_guard);
                 let mut control_faulted = false;
                 for (is_control, ev) in final_events {
                     if let Err(err) = emit_fenced_event(&control_tx, &delta_tx, is_control, ev).await
@@ -2644,7 +2763,7 @@ impl AcpSession {
         tokio::pin!(handoff_notified);
         handoff_notified.as_mut().enable();
 
-        let rx = {
+        let (rx, finalizer_guard) = {
             let _permit = self.dispatch_permit.lock().await;
             {
                 let mut norm = self.normalizer.lock().await;
@@ -2673,6 +2792,7 @@ impl AcpSession {
                     return Err(err);
                 }
             };
+            let finalizer_guard = self.prompt_barrier.register(rpc_id.clone());
             if let Err(err) = self
                 .writer
                 .send_json(&AcpRequest {
@@ -2686,6 +2806,7 @@ impl AcpSession {
                 })
                 .await
             {
+                drop(finalizer_guard);
                 self.pending_rpcs.remove(&rpc_id).await;
                 self.normalizer
                     .lock()
@@ -2694,7 +2815,7 @@ impl AcpSession {
                     .remove(&rpc_id);
                 return Err(err);
             }
-            rx
+            (rx, finalizer_guard)
         };
 
         if confirm {
@@ -2703,6 +2824,7 @@ impl AcpSession {
                 expected_turn_id.to_owned(),
                 rpc_id,
                 rx,
+                finalizer_guard,
                 true,
                 Some(early_reject_tx),
             );
@@ -2720,7 +2842,14 @@ impl AcpSession {
                 _ = &mut handoff_notified => Ok(()),
             }
         } else {
-            self.spawn_lead_prompt_waiter(expected_turn_id.to_owned(), rpc_id, rx, true, None);
+            self.spawn_lead_prompt_waiter(
+                expected_turn_id.to_owned(),
+                rpc_id,
+                rx,
+                finalizer_guard,
+                true,
+                None,
+            );
             Ok(())
         }
     }
@@ -5406,6 +5535,161 @@ mod acp_fork_tests {
         assert!(
             saw_fault,
             "session must enter faulted state without hanging when publisher exits"
+        );
+
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_turn_terminal_and_usage_arrive_before_fault_on_immediate_eof_after_prompt() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_in, server_in) = tokio::io::duplex(65_536);
+        let (server_out, client_out) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in);
+            let mut writer = server_out;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.30" },
+                                "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "sess-eof-race", "configOptions": [] }
+                        });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        let usage_frame = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-eof-race",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 4242,
+                                    "size": 1048576
+                                }
+                            }
+                        });
+                        let done_frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        writer
+                            .write_all(format!("{usage_frame}\n{done_frame}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                        // Immediately close stdout (simulating a CLI exiting right after replying).
+                        break;
+                    }
+                    _ => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-acp-eof".into(),
+            seat_id: "seat-acp-eof".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/acp-eof".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44223,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.30".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp eof duplex");
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-eof-1".into(),
+                    prompt_text: "reply and exit".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn");
+
+        let mut order: Vec<&'static str> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            match ev.event {
+                DriverEvent::ContextMetricsUpdated { metrics }
+                    if metrics.context_tokens_used == 4242 =>
+                {
+                    order.push("usage");
+                }
+                DriverEvent::TurnTerminal { turn_id, outcome } => {
+                    assert_eq!(turn_id, "turn-eof-1");
+                    assert_eq!(outcome, TurnOutcome::Completed);
+                    order.push("terminal");
+                }
+                DriverEvent::TransportFaulted { .. } => {
+                    order.push("fault");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            order,
+            vec!["usage", "terminal", "fault"],
+            "usage_update and TurnTerminal(Completed) must both arrive ahead of trailing EOF TransportFaulted"
         );
 
         drop(session);
