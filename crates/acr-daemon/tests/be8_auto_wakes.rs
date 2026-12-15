@@ -1036,9 +1036,24 @@ async fn headless_daemon_runs_scheduled_wake_with_placeholders_inbox_system_row_
         .iter()
         .any(|e| matches!(e.content, ChatContent::Assistant { .. })));
 
-    let runtime = daemon.runtime().get_snapshot(SEAT_CLAUDE).await.unwrap();
-    assert_eq!(runtime.derived_animation, DerivedAnimationState::ReadyHot);
-    assert!(runtime.next_scheduled_wake_at.is_some());
+    // The daemon records `TurnCompleted` before it settles the seat's runtime snapshot (animation
+    // and next wake time), so wait for the snapshot rather than reading it straight away.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let runtime = daemon.runtime().get_snapshot(SEAT_CLAUDE).await.unwrap();
+        if runtime.derived_animation == DerivedAnimationState::ReadyHot
+            && runtime.next_scheduled_wake_at.is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "seat runtime did not settle after the scheduled wake: animation {:?}, next wake {:?}",
+            runtime.derived_animation,
+            runtime.next_scheduled_wake_at
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 
     daemon.set_companion_passphrase("remote-secret-99").unwrap();
     let router = build_companion_router(
