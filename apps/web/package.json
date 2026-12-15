@@ -1,6 +1,6 @@
 {
   "name": "@acr/web",
-  "version": "0.1.0",
+  "version": "0.1.0-rc.1",
   "description": "Guildhouse Campus web and desktop UI for Agent Connect: Re:Code.",
   "license": "MIT",
   "author": "KCFindstr <https://github.com/KCFindstr>",

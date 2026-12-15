@@ -1,6 +1,6 @@
 {
   "name": "@acr/shared-types",
-  "version": "0.1.0",
+  "version": "0.1.0-rc.1",
   "description": "Shared TypeScript wire contracts for Agent Connect: Re:Code.",
   "license": "MIT",
   "author": "KCFindstr <https://github.com/KCFindstr>",
