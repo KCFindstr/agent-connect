@@ -835,12 +835,6 @@ pub(crate) fn friendly_executable_error(
                 format!(
                     "Choose the native {expected} executable directly instead of a script shim (.cmd, .bat, or .ps1)."
                 )
-            } else if lower.contains("dacl")
-                || lower.contains("acl")
-                || lower.contains("writable")
-                || lower.contains("permission")
-            {
-                "That file's folder permissions are too open to run safely.".into()
             } else {
                 format!(
                     "Could not use that file as the {expected} CLI. Check that it exists and is executable."

@@ -83,7 +83,15 @@ pub fn resolve_existing_canonical_db_path(database_path: &Path) -> CoreResult<Pa
 }
 
 pub(super) struct DiskWriterLease {
-    _lock_file: std::fs::File,
+    lock_file: std::fs::File,
+}
+
+impl Drop for DiskWriterLease {
+    fn drop(&mut self) {
+        // On Unix a child forked by another thread shares this lock until it execs, so closing
+        // our handle alone can leave the lock held for a moment.
+        let _ = self.lock_file.unlock();
+    }
 }
 
 impl DiskWriterLease {
@@ -122,9 +130,7 @@ impl DiskWriterLease {
                 CoreError::Storage(message)
             }
         })?;
-        Ok(Self {
-            _lock_file: lock_file,
-        })
+        Ok(Self { lock_file })
     }
 
     pub(super) fn try_acquire(db_path: &Path) -> CoreResult<Option<Self>> {
@@ -1792,8 +1798,11 @@ mod tests {
             .err()
             .expect("concurrent writer lease must be rejected");
         assert_eq!(err.to_wire_rejection().code, RejectionCode::WriterLeaseHeld);
+        // A forked child holds the same open file; releasing the lease must free the lock anyway.
+        let inherited = first.lock_file.try_clone().unwrap();
         drop(first);
         let reacquired = DiskWriterLease::acquire(&db).unwrap();
+        drop(inherited);
         drop(reacquired);
         std::fs::remove_dir_all(dir).unwrap();
     }

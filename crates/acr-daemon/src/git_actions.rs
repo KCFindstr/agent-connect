@@ -970,6 +970,8 @@ mod tests {
         for args in [
             &["config", "--local", "user.name", "Test User"][..],
             &["config", "--local", "user.email", "test@example.com"][..],
+            // Git for Windows may turn this on globally, which would change the bytes tests compare.
+            &["config", "--local", "core.autocrlf", "false"][..],
         ] {
             let (code, _, stderr) = exec_git_with_code(&normalized, args, DEFAULT_GIT_TIMEOUT)
                 .await

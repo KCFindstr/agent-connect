@@ -1158,6 +1158,11 @@ async fn cli_path_override_survives_restart_and_can_be_cleared() {
         .join(if cfg!(windows) { "codex.exe" } else { "codex" });
     // Probe fails without a working binary, but still shows the configured path.
     std::fs::write(&executable, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let path = executable.to_str().unwrap().to_owned();
     let health = daemon
         .set_harness_executable(&LOCAL, HarnessKind::Codex, Some(path.clone()), epoch)

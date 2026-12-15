@@ -208,9 +208,12 @@ impl DaemonConfig {
         }
     }
 
-    /// Creates a test configuration rooted in the OS temp directory with a memory vault.
+    /// Creates a test configuration in its own OS temp folder with a memory vault. Parallel test
+    /// daemons sharing a folder would delete each other's per-seat run files.
     pub fn for_testing() -> Self {
-        let base = std::env::temp_dir().join("agent-connect-test");
+        let base = std::env::temp_dir()
+            .join("agent-connect-test")
+            .join(uuid::Uuid::new_v4().to_string());
         Self {
             data_dir: base.clone(),
             database_path: base.join("guild.sqlite"),
