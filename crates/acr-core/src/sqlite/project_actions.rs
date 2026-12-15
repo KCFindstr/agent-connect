@@ -487,10 +487,10 @@ impl SqliteStore {
         let owner = grant.as_ref().map(|(owner, _)| owner.as_str());
         let time = cursor.as_ref().map(|(_, time, _)| *time);
         let seq = cursor.as_ref().map(|(_, _, seq)| *seq);
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT rowid AS run_seq, * FROM project_action_runs WHERE action_id = ? AND (? IS NULL OR principal_id = ?)
              AND (? IS NULL OR (started_at_ms, rowid) < (?, ?)) {ORDER_RUNS} LIMIT ?",
-        ))
+        )))
         .bind(&query.action_id).bind(owner).bind(owner).bind(time).bind(time).bind(seq)
         .bind((limit + 1) as i64).fetch_all(&mut *tx).await.map_err(storage)?;
         paged(
@@ -713,10 +713,10 @@ async fn action_from(
     let broken_reason = steps
         .iter()
         .find_map(|step| targets.resolve(&step.target).err());
-    let last = sqlx::query(&format!(
+    let last = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM project_action_runs WHERE action_id = ? AND (? IS NULL OR principal_id = ?)
          {ORDER_RUNS} LIMIT 1",
-    ))
+    )))
     .bind(&id)
     .bind(owner)
     .bind(owner)

@@ -135,10 +135,10 @@ fn interval(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> CoreResul
     Ok(())
 }
 
-fn optional_matches<'a>(
-    sql: &mut QueryBuilder<'a, Sqlite>,
+fn optional_matches(
+    sql: &mut QueryBuilder<Sqlite>,
     column: &'static str,
-    value: Option<&'a str>,
+    value: Option<&str>,
 ) {
     if let Some(value) = value {
         sql.push(" AND ").push(column).push(" = ").push_bind(value);
@@ -146,7 +146,7 @@ fn optional_matches<'a>(
 }
 
 pub(super) fn enum_filter<T: Serialize>(
-    sql: &mut QueryBuilder<'_, Sqlite>,
+    sql: &mut QueryBuilder<Sqlite>,
     column: &'static str,
     values: Option<&[T]>,
 ) -> CoreResult<()> {
@@ -164,7 +164,7 @@ pub(super) fn enum_filter<T: Serialize>(
 }
 
 fn time_filter(
-    sql: &mut QueryBuilder<'_, Sqlite>,
+    sql: &mut QueryBuilder<Sqlite>,
     column: &'static str,
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
@@ -186,7 +186,7 @@ fn time_filter(
 }
 
 fn time_cursor(
-    sql: &mut QueryBuilder<'_, Sqlite>,
+    sql: &mut QueryBuilder<Sqlite>,
     time: &'static str,
     id: &'static str,
     cursor: Option<&str>,
@@ -629,10 +629,7 @@ impl SqliteStore {
     }
 }
 
-fn turn_conditions<'a>(
-    sql: &mut QueryBuilder<'a, Sqlite>,
-    filter: &'a TurnQuery,
-) -> CoreResult<()> {
+fn turn_conditions(sql: &mut QueryBuilder<Sqlite>, filter: &TurnQuery) -> CoreResult<()> {
     optional_matches(sql, "o.project_id", filter.project_id.as_deref());
     optional_matches(sql, "o.seat_id", filter.seat_id.as_deref());
     enum_filter(sql, "o.kind", filter.kinds.as_deref())?;

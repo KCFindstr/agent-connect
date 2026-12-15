@@ -170,7 +170,7 @@ impl SqliteStore {
         ] {
             let count = if tables.iter().any(|present| present == table) {
                 Some(
-                    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
                         .fetch_one(&mut *tx)
                         .await
                         .map_err(storage_error)?,

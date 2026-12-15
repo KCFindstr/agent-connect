@@ -144,9 +144,9 @@ fn row_to_preset(row: sqlx::sqlite::SqliteRow) -> CoreResult<SeatPreset> {
 }
 
 async fn active_preset(conn: &mut SqliteConnection, id: &str) -> CoreResult<SeatPreset> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {PRESET_COLUMNS} FROM agent_presets WHERE id = ? AND deleted_at IS NULL"
-    ))
+    )))
     .bind(id)
     .fetch_optional(conn)
     .await
@@ -295,9 +295,9 @@ async fn require_active(conn: &mut SqliteConnection, seat_id: &str) -> CoreResul
 
 impl SqliteStore {
     pub async fn list_seat_presets(&self) -> CoreResult<Vec<SeatPreset>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PRESET_COLUMNS} FROM agent_presets WHERE deleted_at IS NULL ORDER BY id"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(storage)?;

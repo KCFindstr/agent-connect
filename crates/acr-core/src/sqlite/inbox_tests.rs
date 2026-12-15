@@ -559,9 +559,9 @@ async fn paused_asleep_silent_and_untrusted_seats_do_not_start_wakes() {
         ("autonomy_mode = 'silent'", "autonomy_mode = 'work_focused'"),
     ] {
         for patch in [blocked, reset] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE seat_instances SET {patch} WHERE seat_id = ?"
-            ))
+            )))
             .bind(B)
             .execute(store.pool())
             .await

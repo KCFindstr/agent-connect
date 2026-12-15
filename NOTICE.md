@@ -13,8 +13,9 @@
 
 | Component / Inspiration | Upstream Source | License / Status | Notes |
 | :--- | :--- | :--- | :--- |
-| Original AI Gijinka Character Designs | [ZipZipPipe @ Bilibili](https://space.bilibili.com/4168597) (UID `4168597`) | Community fan-art attribution (`CC BY-NC-SA 4.0`, non-commercial) | Original Bilibili creator behind the community AI Gijinka character concepts (GPT, Claude, Gemini) that inspired the default companions. |
-| CrossPet Character References | [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` | `CC BY-NC-SA 4.0` (verify upstream grant before public v1.0 release) | Adapted chibi character references for Gemini, Claude, and GPT; the rig art and portraits in `assets/pack-fantasy/` are adapted from these references and shared under the same non-commercial ShareAlike license. |
+| GPT white dragon concept | [ZipZipPipe @ Bilibili](https://space.bilibili.com/4168597) | Community design credited by CrossPet | Rights in the underlying design remain with its creator. |
+| Claude and Gemini concepts | [Community sources identified by CrossPet](https://github.com/lokicorvus/crosspet#致谢与授权) | Community designs | CrossPet identifies no single original designer for these two concepts. |
+| CrossPet character references | [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` | [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md) | We adapted the references into portraits and layered character rigs for Gemini, Claude and GPT. The same license covers our adaptations. CrossPet limits its grant to rights it holds. |
 
 ---
 
@@ -321,6 +322,7 @@ The new four-view illustrations use built-in image generation with isometric rot
 
 ## Pre-Release Verification Checklist
 
-- [ ] Confirm upstream written/explicit license compatibility for all derived character references.
+- [x] Check CrossPet’s published character license and credit the sources it lists.
+- [ ] Confirm any additional permissions needed for underlying community designs.
 - [x] Verify every generated/imported asset file (170 in `pack-fantasy`, 80 in `pack-modern`, 70 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.

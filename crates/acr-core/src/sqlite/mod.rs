@@ -567,7 +567,7 @@ async fn set_pragma_user_version_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     version: u32,
 ) -> CoreResult<()> {
-    sqlx::raw_sql(&format!("PRAGMA user_version = {version};"))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {version};")))
         .execute(&mut **tx)
         .await
         .map_err(|e| CoreError::Storage(format!("failed updating PRAGMA user_version: {e}")))?;
@@ -948,7 +948,8 @@ async fn index_exists(pool: &SqlitePool, name: &str) -> CoreResult<bool> {
 }
 
 async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> CoreResult<bool> {
-    let rows = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
+    let rows = sqlx::query("SELECT name FROM pragma_table_info(?)")
+        .bind(table)
         .fetch_all(pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -1372,7 +1373,7 @@ async fn reconcile_v1_dev_schema(pool: &SqlitePool, db_path: Option<&Path>) -> C
             "SELECT COUNT(*) FROM \"{}\" WHERE {}",
             spec.table, spec.violation_where
         );
-        let violations: i64 = sqlx::query_scalar(&count_sql)
+        let violations: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql.as_str()))
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| {
@@ -1604,7 +1605,7 @@ async fn reconcile_v1_dev_schema(pool: &SqlitePool, db_path: Option<&Path>) -> C
             when = spec.new_violation_when,
             id = spec.id,
         );
-        sqlx::raw_sql(&ddl)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(ddl.as_str()))
             .execute(&mut *tx)
             .await
             .map_err(|e| {

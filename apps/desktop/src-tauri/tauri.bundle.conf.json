@@ -3,6 +3,10 @@
   "bundle": {
     "createUpdaterArtifacts": true,
     "externalBin": ["binaries/acr"],
-    "resources": { "../../web/dist/": "companion-web/" }
+    "resources": {
+      "../../web/dist/": "companion-web/",
+      "../../../LICENSE": "LICENSE",
+      "../../../NOTICE.md": "NOTICE.md"
+    }
   }
 }

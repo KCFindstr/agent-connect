@@ -467,6 +467,40 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
       assert(useChatUnreadStore.getState().totalUnread === 0, "undone reply no longer counts as unread");
       passed += 1;
     }
+
+    // Older pages containing only collapsed work should not strand the user in one turn.
+    {
+      const seat = SEAT_CLAUDE;
+      const at = "2026-12-14T00:00:00Z";
+      const history: ChatEntry[] = [
+        { ...humanMessage("Earlier prompt", "delivered", at), id: "prompt", seq: 1 },
+        ...Array.from({ length: 600 }, (_, i): ChatEntry => ({
+          kind: "thinking", id: `work-${i}`, seq: i + 2, text: "working", turnId: "turn",
+          seatId: seat, createdAt: at, updatedAt: at,
+        })),
+      ];
+      let calls = 0;
+      installClient({
+        ...baseDemo,
+        getChatHistoryPage: async ({ beforeSeq = Infinity, limit = 32 } = {}) => {
+          calls += 1;
+          const entries = history.filter((entry) => entry.seq! < beforeSeq).slice(-limit);
+          return { threads: { [seat]: entries }, cursors: { [seat]: entries[0]?.seq === 1 ? null : entries[0]?.seq ?? null } };
+        },
+      }, () => undefined);
+      useGuildStore.setState({
+        chatByThread: { [seat]: history.slice(-1) }, chatCursorByThread: { [seat]: 601 },
+        loadingOlderByThread: {},
+      });
+      await useGuildStore.getState().loadOlderChatHistory(seat);
+      assert(calls === 5 && useGuildStore.getState().chatCursorByThread[seat] === 169, "work paging is bounded and advances");
+      await useGuildStore.getState().loadOlderChatHistory(seat);
+      const state = useGuildStore.getState();
+      assert(state.chatByThread[seat]?.map((entry) => entry.id).join() === history.map((entry) => entry.id).join(),
+        "loading through long work retains every entry in order");
+      assert(state.chatCursorByThread[seat] === null && !state.loadingOlderByThread[seat], "paging stops at the oldest prompt");
+      passed += 1;
+    }
   } finally {
     useGuildStore.getState().applyClientEvent({ kind: "scope_reset", credentialChanged: true });
     baseDemo.dispose();

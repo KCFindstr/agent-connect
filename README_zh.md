@@ -139,5 +139,5 @@ pnpm dev
 - **初代会长（作者）**：[@KCFindstr](https://github.com/KCFindstr)（[公会驻地（仓库）](https://github.com/KCFindstr/agent-connect) | [投递委托单（Issue）](https://github.com/KCFindstr/agent-connect/issues)）
 - **源代码契约**：[MIT License](./LICENSE)
 - **内置美术包契约**：`CC BY-NC-SA 4.0`（完整素材溯源卷宗与使用边界见 [`NOTICE.md`](./NOTICE.md)）
-- **角色形象致谢**：伙伴原案设计出自画师 **[ZipZipPipe](https://space.bilibili.com/4168597)**（Bilibili UID `4168597`）；Q 版骨骼立绘与头像参考改编自 `lokicorvus` 的 **[CrossPet](https://github.com/lokicorvus/crosspet)**（`CC BY-NC-SA 4.0`）。
+- GPT 白龙形象出自 [ZipZipPipe](https://space.bilibili.com/4168597)。Claude 和 Gemini 参考了社区流行的拟人设定。伙伴立绘与头像根据 `lokicorvus` 的 [CrossPet](https://github.com/lokicorvus/crosspet) 素材改编，遵循 [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md)。
 - **声明**：本公会为非官方开源同好作品，与 Anthropic、OpenAI 或 Google 无官方隶属关系。

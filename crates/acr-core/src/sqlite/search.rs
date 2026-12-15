@@ -280,7 +280,7 @@ impl SqliteStore {
                     page.incomplete = true;
                     break;
                 }
-                let rows = sqlx::query(&sql)
+                let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(!principal.has_desktop_authority())
                     .bind(&projects)
                     .bind(&seats)
@@ -634,7 +634,7 @@ mod storage_tests {
         assert_eq!(page.items.first().map(|hit| &hit.id), Some(&oldest));
 
         let explain = format!("EXPLAIN QUERY PLAN {}", search_sql(None));
-        let rows = sqlx::query(&explain)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(explain.as_str()))
             .bind(false)
             .bind(None::<String>)
             .bind(None::<String>)

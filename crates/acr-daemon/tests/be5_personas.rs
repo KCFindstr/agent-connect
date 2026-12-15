@@ -1767,11 +1767,11 @@ impl Fixture {
                 other => other.to_owned(),
             })
             .collect();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO seat_instances ({}) SELECT {} FROM seat_instances WHERE seat_id = ?",
             columns.join(", "),
             values.join(", ")
-        ))
+        )))
         .bind(GPT)
         .execute(pool)
         .await

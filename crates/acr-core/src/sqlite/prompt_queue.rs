@@ -49,7 +49,7 @@ impl SqliteStore {
                AND o.queue_claimed_epoch IS NULL
              ORDER BY o.queue_priority, o.created_at_ms, o.rowid",
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&caller_owner)
             .bind(seat_id)
             .fetch_all(&mut *tx)

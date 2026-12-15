@@ -248,9 +248,9 @@ impl SqliteStore {
     }
 }
 
-fn push_activity_scope<'a>(
-    query: &mut QueryBuilder<'a, Sqlite>,
-    project_id: Option<&'a str>,
+fn push_activity_scope(
+    query: &mut QueryBuilder<Sqlite>,
+    project_id: Option<&str>,
     allowed_projects: Option<&[String]>,
     allowed_seats: Option<&[String]>,
 ) -> CoreResult<()> {

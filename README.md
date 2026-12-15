@@ -139,5 +139,5 @@ Install and sign in to at least one official CLI in your terminal, then tap **Ch
 - **Founding Guild Master (Author):** [@KCFindstr](https://github.com/KCFindstr) ([Guild Hall (Repository)](https://github.com/KCFindstr/agent-connect) | [Quest Board (Issues)](https://github.com/KCFindstr/agent-connect/issues))
 - **Source Code Pact:** [MIT License](./LICENSE)
 - **Bundled Art Packs Pact:** `CC BY-NC-SA 4.0` (see [`NOTICE.md`](./NOTICE.md) for full provenance manifests and pack boundaries)
-- **Character Design Credits:** Companion concepts by **[ZipZipPipe](https://space.bilibili.com/4168597)** (Bilibili UID `4168597`); chibi sprite references adapted from **[CrossPet](https://github.com/lokicorvus/crosspet)** by `lokicorvus` (`CC BY-NC-SA 4.0`).
+- The GPT white dragon design comes from [ZipZipPipe](https://space.bilibili.com/4168597). Claude and Gemini draw on community designs. Our companion art adapts [CrossPet](https://github.com/lokicorvus/crosspet) references by `lokicorvus` under [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md).
 - **Notice:** Unofficial open-source fan guild project, unaffiliated with Anthropic, OpenAI, or Google.

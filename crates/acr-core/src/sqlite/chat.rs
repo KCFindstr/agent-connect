@@ -654,7 +654,7 @@ impl SqliteStore {
 
     pub async fn chat_user_entry(&self, operation_id: &str) -> CoreResult<Option<ChatEntry>> {
         let chat_select = &*CHAT_SELECT;
-        sqlx::query(&format!("{chat_select} WHERE c.id = ?"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("{chat_select} WHERE c.id = ?")))
             .bind(operation_id)
             .fetch_optional(&self.pool)
             .await
@@ -781,11 +781,11 @@ impl SqliteStore {
         }
         let chat_select = &*CHAT_SELECT;
         let ids_json = serde_json::to_string(&all_ids)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{chat_select}
              WHERE c.operation_id = ? AND c.id IN (SELECT value FROM json_each(?))
              ORDER BY c.seq ASC"
-        ))
+        )))
         .bind(operation_id)
         .bind(&ids_json)
         .fetch_all(&mut *tx)
@@ -812,7 +812,7 @@ impl SqliteStore {
                AND COALESCE(json_extract(c.metadata_json, '$.rewoundConversation'), 0) = 0
              ORDER BY c.seq ASC"
         );
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .bind(source_seat_id)
             .bind(source_seat_id)
             .fetch_all(&mut *conn)
@@ -963,7 +963,7 @@ impl SqliteStore {
                 {chat_select} JOIN visible v ON v.seq = c.seq WHERE v.pos <= ?6 ORDER BY c.seq DESC"
             )
         };
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .bind(request.thread_key)
             .bind(request.before_seq.unwrap_or(i64::MAX))
             .bind(remote)
@@ -1028,11 +1028,11 @@ impl SqliteStore {
             return Ok(log.finish());
         };
         let chat_select = &*CHAT_SELECT;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{chat_select}
             WHERE c.operation_id = ? AND c.seat_id = ?
             ORDER BY c.seq ASC LIMIT ?"
-        ))
+        )))
         .bind(op_id)
         .bind(&session.seat_id)
         .bind((TRANSCRIPT_ITEMS + 1) as u32)
@@ -1138,7 +1138,7 @@ impl SqliteStore {
              selected AS (SELECT seq FROM earlier UNION ALL SELECT seq FROM hit UNION ALL SELECT seq FROM later)
              {chat_select} JOIN selected ON selected.seq = c.seq ORDER BY c.seq"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&request.thread_key)
             .bind(!principal.has_desktop_authority())
             .bind(projects)

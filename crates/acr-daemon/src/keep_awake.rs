@@ -189,7 +189,7 @@ mod readiness_tests {
         store
     }
 
-    async fn apply(store: &SqliteStore, sql: &str) {
+    async fn apply(store: &SqliteStore, sql: &'static str) {
         sqlx::raw_sql(sql).execute(store.pool()).await.unwrap();
     }
 
@@ -218,12 +218,11 @@ mod readiness_tests {
         assert!(store.has_runnable_work(&held).await.unwrap());
         apply(&store, "UPDATE operations SET kind = 'user_prompt'").await;
 
-        for update in ["user_paused = 1", "user_paused = 0, user_asleep = 1"] {
-            apply(
-                &store,
-                &format!("UPDATE seat_instances SET {update} WHERE seat_id = 'seat-claude-lead'"),
-            )
-            .await;
+        for update in [
+            "UPDATE seat_instances SET user_paused = 1 WHERE seat_id = 'seat-claude-lead'",
+            "UPDATE seat_instances SET user_paused = 0, user_asleep = 1 WHERE seat_id = 'seat-claude-lead'",
+        ] {
+            apply(&store, update).await;
             assert_blocked(&store).await;
         }
         store.retire_seat(&"seat-claude-lead".into()).await.unwrap();
@@ -235,7 +234,11 @@ mod readiness_tests {
         assert_blocked(&store).await;
 
         for state in ["dispatching", "accepted", "cancelling"] {
-            apply(&store, &format!("UPDATE operations SET state = '{state}'")).await;
+            sqlx::query("UPDATE operations SET state = ?")
+                .bind(state)
+                .execute(store.pool())
+                .await
+                .unwrap();
             assert!(store.has_runnable_work(&held).await.unwrap(), "{state}");
         }
     }

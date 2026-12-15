@@ -372,7 +372,7 @@ impl AttachmentStore {
     ) -> CoreResult<(PromptAttachment, Vec<u8>)> {
         let _guard = self.gate.lock().await;
         let mut tx = store.pool().begin().await.map_err(storage)?;
-        let row = sqlx::query(&format!("{ATTACHMENT_FIELDS} WHERE a.attachment_id = ?"))
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{ATTACHMENT_FIELDS} WHERE a.attachment_id = ?")))
             .bind(id)
             .fetch_optional(&mut *tx)
             .await

@@ -1326,7 +1326,7 @@ impl SqliteStore {
         Ok(ids.len())
     }
 
-    async fn inbox_has_updates(&self, query: &str) -> CoreResult<bool> {
+    async fn inbox_has_updates(&self, query: &'static str) -> CoreResult<bool> {
         sqlx::query_scalar(query)
             .fetch_one(&self.pool)
             .await

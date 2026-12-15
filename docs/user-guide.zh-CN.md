@@ -248,7 +248,9 @@ acr companion revoke <device-id>
 
 ### 本地数据、保留策略与 `acr` 维护命令
 
-在 **设置 -> 数据与状态** 可查看数据目录、SQLite/WAL 体积、记录数及保留策略（动态记录默认 `20,000` 条；Token 与费用记录默认永久保留 `0`；账户额度历史 `180` 天）。Windows 卸载向导勾选「删除应用数据」可彻底清理 `~/.agent-connect`、WebView2 缓存与凭据管理器条目（覆盖升级不会触发）。
+在 **设置 -> 数据与状态** 可查看数据目录、SQLite/WAL 体积、记录数及保留策略（动态记录默认保留 `20,000` 条，Token 与费用记录默认永久保留，账户额度历史保留 `180` 天）。
+
+Windows 卸载时勾选「删除应用数据」会删除默认数据库、备份、设置、附件、缓存及默认远程访问凭据，保留 `~/.agent-connect/workspaces`、`~/.agent-connect/worktrees` 和自定义数据目录。覆盖升级不会触发清理。从 `0.1.0-rc.1` 升级时请直接覆盖安装。**不要在旧版卸载程序中勾选删除应用数据**，否则可能丢失项目文件。
 
 ```bash
 acr doctor                              # 检查数据库完整性、存储体积与 PATH 中的 CLI
@@ -260,7 +262,7 @@ acr layout import layout.json           # 导入布局（生成单条可撤销�
 
 ### 降级到旧版本
 
-`0.1.0` 及之后的版本通常可以直接打开新版本用过的数据：从 [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) 安装旧版本即可继续使用。如果某次更新对数据改动过大，旧版本会提示 **「Your data was upgraded by a newer version of Agent Connect」**，并且不会改动任何数据。此时可以重新安装新版本，或恢复备份。
+`0.1.1-rc.1` 及之后的版本通常可以直接打开新版本用过的数据。从 [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) 安装旧版本即可继续使用。如果某次更新对数据改动过大，旧版本会提示 **「Your data was upgraded by a newer version of Agent Connect」**，并且不会改动任何数据。此时可以重新安装新版本，或恢复备份。
 
 每个会改变数据库结构的更新步骤执行前，应用都会在原文件旁保存一份完整的数据库副本。恢复备份会丢失该副本之后的所有内容：
 

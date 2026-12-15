@@ -301,6 +301,17 @@ jobs:
             --bundles "$TAURI_BUNDLES" \
             --config tauri.bundle.conf.json
 
+      - name: Normalize Debian package version and renew its signature
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          bash tools/desktop/finalize-deb.sh \
+            "target/$TAURI_ENV_TARGET_TRIPLE/release/bundle/deb" "$ACR_APP_VERSION" \
+            pnpm dlx --package @tauri-apps/cli@2.13.1 tauri
+
       - name: Collect release bundles
         shell: bash
         env:
@@ -380,7 +391,22 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - name: Require successful main CI for the exact commit before publishing
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_only }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ needs.prepare.outputs.commit_full }}
+        run: |
+          set -euo pipefail
+          result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$TARGET_SHA&per_page=1" \
+            --jq '.workflow_runs[0].conclusion // "missing or pending"')
+          if [[ "$result" != success ]]; then
+            echo "::error::CI for $TARGET_SHA on main is $result. Retry publication after CI passes."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -507,12 +533,30 @@ jobs:
 
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$NOTES_FILE"' EXIT
+          MAC_BUILDS=""
+          for file in release-assets/*.dmg; do
+            [[ -f "$file" ]] || continue
+            case "$file" in
+              *aarch64*|*arm64*) arch="Apple Silicon" ;;
+              *x64*|*x86_64*) arch="Intel" ;;
+              *) continue ;;
+            esac
+            MAC_BUILDS="${MAC_BUILDS:+$MAC_BUILDS, }$arch"
+          done
+          MAC_NOTE=""
+          if [[ -n "$MAC_BUILDS" ]]; then
+            MAC_NOTE="Experimental macOS installers ($MAC_BUILDS) are untested and not notarized."
+          fi
+          UPGRADE_NOTE="Open **Settings > About** to update, or quit the app and run the new installer."
+          if [[ "$IS_PRERELEASE" == true ]]; then
+            UPGRADE_NOTE="Prereleases require a manual install. Quit the app from the system tray and run the new installer over your existing copy."
+          fi
           cat > "$NOTES_FILE" <<EOF
           ## Agent Connect! Re: Code ${TAG_NAME}
 
           > **Alpha Notice:** This is an unstable alpha release. Testing and feedback are welcome, but please avoid running important or production workflows on it.
 
-          Cross-platform desktop installers for Windows (\`.exe\`), Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`), and macOS (Apple Silicon and Intel \`.dmg\`, experimental and untested).
+          Desktop installers for Windows (\`.exe\`) and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`). ${MAC_NOTE}
 
           ### Downloads & Verification
 
@@ -522,12 +566,13 @@ jobs:
           sha256sum -c SHA256SUMS.txt --ignore-missing
           \`\`\`
 
-          To upgrade an existing installation, open **Settings > About** inside Agent Connect! Re: Code to download and install updates automatically, or close the app and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
+          ${UPGRADE_NOTE}
+
+          **Windows users upgrading from 0.1.0-rc.1** should skip uninstalling the old app. Its data removal option can erase project folders and Git worktrees.
 
           ### First-Launch Note (Unsigned Alpha Builds)
 
           - **Windows:** If SmartScreen prompts on first launch, click **More info -> Run anyway**.
-          - **macOS (experimental):** If Gatekeeper blocks the app, open **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -cr "/Applications/Agent Connect ReCode.app"\`.
           EOF
 
           # Re-verify right before publishing that an existing remote tag still resolves to TARGET_SHA.

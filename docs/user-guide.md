@@ -248,7 +248,9 @@ Press **`Ctrl/Cmd+K`** anytime to open the **Command Palette**, or view the comp
 
 ### Local Data, Retention & CLI Maintenance
 
-Open **Settings -> Data & Health** to inspect your data directory, SQLite/WAL sizes, row counts, and retention defaults (Activity: `20,000` rows; Token/cost usage: forever `0`; Quota history: `180` days). On Windows, checking **Delete the application data** during uninstall removes `~/.agent-connect`, WebView2 caches, and Credential Manager entries without affecting in-place upgrades.
+Open **Settings -> Data & Health** to inspect your data directory, SQLite/WAL sizes, row counts, and retention defaults (20,000 activity rows, unlimited token and cost history, 180 days of quota history).
+
+On Windows, **Delete the application data** removes the default database, backups, settings, attachments, caches and default Companion credentials. It preserves `~/.agent-connect/workspaces`, `~/.agent-connect/worktrees` and custom data directories. In-place upgrades skip cleanup. If upgrading from `0.1.0-rc.1`, install over the existing copy. **Do not select data removal in the old uninstaller**, which can delete project files.
 
 ```bash
 acr doctor                              # Check DB integrity, storage sizes, and CLIs on PATH
@@ -260,7 +262,7 @@ acr layout import layout.json           # Import room tiles & unbound decor (sin
 
 ### Going Back to an Older Version
 
-Version `0.1.0` and later can usually open data that a newer version has used, so you can install the older version from [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) and keep working. If an update changed the data too much, the older version shows **"Your data was upgraded by a newer version of Agent Connect"** and changes nothing. Install the newer version again, or restore a backup.
+Version `0.1.1-rc.1` and later can usually open data that a newer version has used, so you can install the older version from [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) and keep working. If an update changed the data too much, the older version shows **"Your data was upgraded by a newer version of Agent Connect"** and changes nothing. Install the newer version again, or restore a backup.
 
 The app saves a full copy of its database next to the original before every update step that changes its structure. Restoring one loses everything done since that copy was made:
 

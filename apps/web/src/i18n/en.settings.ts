@@ -571,7 +571,7 @@ export const enSettings = {
   "about.credits.authorBadge": "Author",
   "about.credits.authorDesc": "Project creator and maintainer of Agent Connect! Re: Code.",
   "about.credits.bilibiliBadge": "Bilibili · UID {uid}",
-  "about.credits.characterDesignerDesc": "Original AI Gijinka character designs (GPT, Claude, and Gemini) that inspired the default companions.",
+  "about.credits.characterDesignerDesc": "Created the white dragon design that inspired our GPT companion. Claude and Gemini draw on community designs.",
   "about.credits.crossPetDesc": "Community chibi character sprite references adapted for the Guildhouse rig under CC BY-NC-SA 4.0.",
   "about.credits.github": "GitHub",
   "about.credits.bilibili": "Bilibili",

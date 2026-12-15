@@ -134,7 +134,7 @@ impl SqliteStore {
             } else {
                 format!("SELECT COUNT(*) AS rows, MIN({created}) AS oldest FROM {table}")
             };
-            let row = sqlx::query(&query)
+            let row = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage)?;

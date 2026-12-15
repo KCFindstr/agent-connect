@@ -4,7 +4,7 @@ import type { CommandInvokeResponse } from "@acr/shared-types";
 import { rejectionMessage } from "../../services/errors";
 import { chatEntryKey } from "../../services/chatHistory";
 import { translateCurrent } from "../../i18n";
-import type { ChatTone } from "../../services";
+import type { ChatEntry, ChatTone } from "../../services";
 import {
   DaemonClientError,
   buildMentionDirectory,
@@ -19,6 +19,7 @@ import {
 } from "../../services";
 import { pushToast } from "../../ui";
 import { preparePromptSubmission } from "../../features/inspector/composer/composerModel";
+import { isWorkEntry } from "../../features/shared/workSummary";
 import { findSeat, originSeatForTarget } from "../selectors";
 import type { GuildGet, GuildSet } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, upsertThreadEntry } from "./support";
@@ -228,10 +229,25 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: true },
       }));
       try {
-        const page = await origin.client.getChatHistoryPage({ threadKey, beforeSeq: cursor, limit: 32 });
-        if (!isScopeOriginActive(get, origin)) return;
-        const older = page.threads[threadKey] ?? [];
-        const nextCursor = page.cursors[threadKey] ?? null;
+        // A whole page can collapse into one tool group. Look past it in the
+        // same click, keeping all intermediate entries and bounding each fetch.
+        const pages: ChatEntry[][] = [];
+        let nextCursor: number | null = cursor;
+        for (let i = 0; i < 5 && nextCursor !== null; i += 1) {
+          const beforeSeq: number = nextCursor;
+          const page = await origin.client.getChatHistoryPage({ threadKey, beforeSeq, limit: i === 0 ? 32 : 100 });
+          if (!isScopeOriginActive(get, origin)) return;
+          if (get().chatCursorByThread[threadKey] !== cursor) {
+            set((state) => ({ loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false } }));
+            return;
+          }
+          nextCursor = page.cursors[threadKey] ?? null;
+          if (nextCursor !== null && nextCursor >= beforeSeq) throw new Error("Chat history cursor did not advance");
+          const entries = page.threads[threadKey] ?? [];
+          pages.push(entries);
+          if (entries.some((entry) => entry.kind !== "status" && !isWorkEntry(entry))) break;
+        }
+        const older = pages.reverse().flat();
         set((state) => {
           const existing = state.chatByThread[threadKey] ?? [];
           const seen = new Set(existing.map(chatEntryKey));

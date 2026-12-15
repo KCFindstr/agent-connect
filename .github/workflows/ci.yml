@@ -33,6 +33,12 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Audit web dependencies
+        run: pnpm audit --audit-level high
+
+      - name: Test Debian version ordering and signing
+        run: bash tools/desktop/test-deb.sh
+
       - name: Typecheck workspace
         run: pnpm typecheck
 
@@ -74,6 +80,16 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install cargo-audit
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-audit
+
+      # Production RSA use is public-key verification only (acr-daemon/src/auth.rs).
+      # The private-key operations affected by Marvin are only used in test fixtures.
+      - name: Audit locked Rust dependencies
+        if: runner.os == 'Linux'
+        run: cargo audit --ignore RUSTSEC-2023-0071
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -93,7 +109,7 @@ jobs:
 
       - name: Check Rust workspace & tests
         id: check
-        run: cargo check --workspace --tests
+        run: cargo check --locked --workspace --tests
 
       - name: Run acr-core unit & integration tests
         run: cargo test -p acr-core --features sqlite --no-fail-fast

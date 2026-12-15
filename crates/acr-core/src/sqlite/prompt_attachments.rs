@@ -154,10 +154,10 @@ pub(super) async fn validate_prompt_files(
                 "Duplicate attachment ID",
             ));
         }
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{ATTACHMENT_FIELDS} WHERE a.attachment_id = ? AND (a.owner = ? OR EXISTS (
                 SELECT 1 FROM operation_attachments r WHERE r.operation_id = ? AND r.attachment_id = a.attachment_id))"
-        )).bind(id).bind(&owner).bind(existing_op).fetch_optional(&mut *conn).await.map_err(storage)?
+        ))).bind(id).bind(&owner).bind(existing_op).fetch_optional(&mut *conn).await.map_err(storage)?
             .ok_or_else(unreadable)?;
         let file = decode_attachment(&row)?;
         if !file.available {
@@ -203,11 +203,11 @@ pub async fn files_for_operation(
     store: &SqliteStore,
     operation_id: &str,
 ) -> CoreResult<Vec<(PromptAttachment, String, crate::attachments::HandedOver)>> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT f.*, r.handed_over FROM ({ATTACHMENT_FIELDS}) f
         JOIN operation_attachments r ON r.attachment_id = f.attachment_id
         WHERE r.operation_id = ? ORDER BY r.position"
-    ))
+    )))
     .bind(operation_id)
     .fetch_all(store.pool())
     .await

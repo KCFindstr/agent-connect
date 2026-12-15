@@ -1,6 +1,6 @@
 /** Static release metadata, repository links, and upstream character design credits. */
 
-const version = typeof __APP_VERSION__ === "string" && __APP_VERSION__.length > 0 ? __APP_VERSION__ : "0.1.0";
+const version = typeof __APP_VERSION__ === "string" && __APP_VERSION__.length > 0 ? __APP_VERSION__ : "dev";
 const commit = typeof __GIT_COMMIT__ === "string" && __GIT_COMMIT__.length > 0 ? __GIT_COMMIT__ : "dev";
 const commitFull = typeof __GIT_COMMIT_FULL__ === "string" && __GIT_COMMIT_FULL__.length > 0 ? __GIT_COMMIT_FULL__ : commit;
 const commitDate = typeof __GIT_COMMIT_DATE__ === "string" ? __GIT_COMMIT_DATE__ : "";

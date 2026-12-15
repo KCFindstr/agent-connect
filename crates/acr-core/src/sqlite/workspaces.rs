@@ -78,10 +78,10 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let leased_by_other: bool = sqlx::query_scalar(&format!(
+        let leased_by_other: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM worktree_bindings
              WHERE worktree_path = ? AND seat_id != ? AND {LEASED})"
-        ))
+        )))
         .bind(workspace_path)
         .bind(seat_id)
         .fetch_one(&mut *tx)
@@ -281,9 +281,9 @@ impl SqliteStore {
     }
 
     pub async fn worktree_in_use(&self, worktree_path: &str) -> CoreResult<bool> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM worktree_bindings WHERE worktree_path = ? AND {LEASED})"
-        ))
+        )))
         .bind(worktree_path)
         .fetch_one(&self.pool)
         .await
@@ -297,9 +297,9 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let held: bool = sqlx::query_scalar(&format!(
+        let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM worktree_bindings WHERE worktree_path = ? AND {LEASED})"
-        ))
+        )))
         .bind(&worktree.worktree_path)
         .fetch_one(&mut *tx)
         .await
@@ -438,12 +438,12 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
-        let turns = sqlx::query(&format!(
+        let turns = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE operations SET process_ended = 1
              WHERE daemon_epoch = ? AND state = 'indeterminate' AND process_ended = 0
                AND NOT EXISTS (SELECT 1 FROM worktree_bindings w
                    WHERE w.seat_id = operations.seat_id AND {LEASED})"
-        ))
+        )))
         .bind(epoch)
         .execute(&mut *tx)
         .await

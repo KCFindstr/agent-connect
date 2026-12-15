@@ -137,15 +137,31 @@ function hasCargoTauri() {
   }
 }
 
+const [command, ...prefix] = hasCargoTauri()
+  ? ["cargo"]
+  : [process.platform === "win32" ? "pnpm.cmd" : "pnpm", "dlx", "--package", PINNED_TAURI_CLI_PACKAGE];
 try {
-  if (hasCargoTauri()) {
-    execFileSync("cargo", tauriArgs, { cwd: tauriDir, env, stdio: "inherit" });
-  } else {
-    const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-    execFileSync(pnpmCmd, ["dlx", "--package", PINNED_TAURI_CLI_PACKAGE, ...tauriArgs], {
-      cwd: tauriDir,
-      env,
-      stdio: "inherit",
+  execFileSync(command, [...prefix, ...tauriArgs], { cwd: tauriDir, env, stdio: "inherit" });
+  const bundles = [];
+  for (let i = 0; i < extraTauriArgs.length; i++) {
+    const arg = extraTauriArgs[i];
+    if (arg === "--bundles" || arg === "-b") {
+      while (extraTauriArgs[i + 1] && !extraTauriArgs[i + 1].startsWith("-")) {
+        bundles.push(...extraTauriArgs[++i].split(","));
+      }
+    } else if (arg.startsWith("--bundles=")) {
+      bundles.push(...arg.slice("--bundles=".length).split(","));
+    }
+  }
+  const target = cliTarget || getEnvCI(env, "TAURI_ENV_TARGET_TRIPLE") || "";
+  if ((target ? target.includes("-linux-") : process.platform === "linux") &&
+      !extraTauriArgs.includes("--no-bundle") && (!bundles.length || bundles.includes("deb"))) {
+    const { target_directory } = JSON.parse(execFileSync("cargo", ["metadata", "--locked", "--no-deps", "--format-version", "1"], { cwd: root, encoding: "utf8" }));
+    const profile = extraTauriArgs.some((arg) => arg === "--debug" || arg === "-d") ? "debug" : "release";
+    const dir = join(target_directory, target, profile, "bundle", "deb");
+    const { version } = JSON.parse(readFileSync(tauriConfPath, "utf8"));
+    execFileSync("bash", [join(root, "tools", "desktop", "finalize-deb.sh"), dir, version, command, ...prefix, "tauri"], {
+      cwd: tauriDir, env, stdio: "inherit",
     });
   }
 } catch (err) {

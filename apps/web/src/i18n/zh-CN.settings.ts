@@ -573,7 +573,7 @@ export const zhCNSettings = {
   "about.credits.authorBadge": "作者",
   "about.credits.authorDesc": "Agent Connect! Re: Code 项目作者与维护者。",
   "about.credits.bilibiliBadge": "Bilibili · UID {uid}",
-  "about.credits.characterDesignerDesc": "默认伙伴（GPT、Claude、Gemini）AI 拟人化原案设计画师。",
+  "about.credits.characterDesignerDesc": "创作了 GPT 伙伴参考的白龙形象。Claude 和 Gemini 伙伴参考了社区流行的拟人设定。",
   "about.credits.crossPetDesc": "公会小屋角色骨骼立绘与头像参考来源，遵循 CC BY-NC-SA 4.0 协议改编。",
   "about.credits.github": "GitHub",
   "about.credits.bilibili": "B 站主页",
