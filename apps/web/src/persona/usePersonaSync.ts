@@ -394,7 +394,7 @@ export function usePersonaSync(): void {
       };
       useGuildStore
         .getState()
-        .setSeatPersona(seatId, expectedRevision, persona)
+        .setSeatPersona(seatId, expectedRevision, persona, { silentInitialConflict: !chosen })
         .then(done, () => done(false));
     }
   }, [snapshot, canStore, settingsLoaded, customs, seats, pending, preferredUserName, scopeKey, customController]);

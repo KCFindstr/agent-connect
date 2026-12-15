@@ -242,7 +242,7 @@ export interface GuildSeatActions {
   /** Brings a retired agent back with its name, persona, model and session, at `seatObjectId` (no desk when absent). */
   restoreSeat: (request: RestoreSeatRequest) => Promise<SeatInstance | null>;
   /** Stores what the agent should wear. `false` when it was refused; the newest record is then loaded again. */
-  setSeatPersona: (seatId: SeatId, expectedRevision: number, persona: SeatPersona) => Promise<boolean>;
+  setSeatPersona: (seatId: SeatId, expectedRevision: number, persona: SeatPersona, options?: { silentInitialConflict?: boolean }) => Promise<boolean>;
   /** The system's folder dialog; `null` when it was closed or is not available. */
   pickDirectory: () => Promise<string | null>;
   listSeatPresets: () => Promise<SeatPreset[] | null>;

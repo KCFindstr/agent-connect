@@ -472,7 +472,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
       return seat;
     },
-    setSeatPersona: async (seatId, expectedRevision, persona) => {
+    setSeatPersona: async (seatId, expectedRevision, persona, options) => {
       if (!get().capabilities.seatPersona) return false;
       const origin = captureScopeOrigin(get);
       try {
@@ -485,7 +485,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         return true;
       } catch (error) {
         if (isScopeOriginActive(get, origin)) {
-          reportError(error);
+          if (!(options?.silentInitialConflict && expectedRevision === 0 && toDaemonClientError(error).code === "REVISION_CONFLICT")) reportError(error);
           await refreshAuthoritative(origin);
         }
         return false;
