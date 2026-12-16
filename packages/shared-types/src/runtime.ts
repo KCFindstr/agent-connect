@@ -106,6 +106,8 @@ export interface InteractiveQuestion {
   multiSelect: boolean;
   allowFreeform: boolean;
   isSecret: boolean;
+  /** The question may be left unanswered (an optional field of an MCP form). */
+  optional?: boolean;
 }
 
 export type PendingRequestPayload =

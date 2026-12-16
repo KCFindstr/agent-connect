@@ -104,6 +104,9 @@ try {
   const composerMod = await server.ssrLoadModule("/src/features/inspector/composer/composerModel.test.ts");
   console.log(`PASS composerModel.test.ts (${(await composerMod.runComposerModelTests()).passed} groups)`);
 
+  const questionFormMod = await server.ssrLoadModule("/src/features/inspector/approvals/questionForm.test.ts");
+  console.log(`PASS questionForm.test.ts (${questionFormMod.runQuestionFormTests().passed} groups)`);
+
   const draftsMod = await server.ssrLoadModule("/src/features/inspector/composer/drafts.test.ts");
   console.log(`PASS drafts.test.ts (${draftsMod.runDraftsTests().passed} groups)`);
 

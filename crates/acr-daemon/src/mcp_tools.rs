@@ -410,6 +410,7 @@ fn parse_world_question(
         multi_select,
         allow_freeform,
         is_secret: false,
+        optional: false,
     })
 }
 

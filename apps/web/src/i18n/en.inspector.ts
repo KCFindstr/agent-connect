@@ -450,6 +450,8 @@ export const enInspector = {
   "approvals.questions.reveal": "Show",
   "approvals.questions.hide": "Hide",
   "approvals.questions.incomplete": "Answer every question to continue.",
+  "approvals.questions.incompleteRequired": "Answer every required question to continue.",
+  "approvals.questions.optional": "Optional",
   "approvals.preview": "Preview",
   "approvals.fullCommand": "Full command · {size} bytes",
   "approvals.remote.readAndStop": "Desktop Only (Read & Stop policy)",

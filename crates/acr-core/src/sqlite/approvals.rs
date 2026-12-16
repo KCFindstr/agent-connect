@@ -777,6 +777,9 @@ impl SqliteStore {
                 }
                 let mut redacted_answers = std::collections::BTreeMap::new();
                 for q in questions {
+                    if q.optional && answers.get(&q.question_id).map_or(true, |ans| ans.is_empty()) {
+                        continue;
+                    }
                     let Some(ans) = answers.get(&q.question_id) else {
                         return Err(CoreError::rejected(
                             RejectionCode::InvalidInput,

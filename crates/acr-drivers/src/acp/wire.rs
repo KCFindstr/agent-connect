@@ -1681,6 +1681,7 @@ pub fn normalize_acp_frame(
                 multi_select: false,
                 allow_freeform: false,
                 is_secret: false,
+                optional: false,
             };
             out.events.push((
                 true,

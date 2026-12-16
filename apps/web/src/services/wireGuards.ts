@@ -92,7 +92,8 @@ export function isPendingRequestPayload(v: unknown): v is PendingRequestPayload 
   if (v.kind === "user_input_questions") {
     return Array.isArray(v.questions) && v.questions.every((q) =>
       isRecord(q) && isNeStr(q.questionId) && isStr(q.prompt) && Array.isArray(q.options) &&
-      isBool(q.multiSelect) && isBool(q.allowFreeform) && isBool(q.isSecret));
+      isBool(q.multiSelect) && isBool(q.allowFreeform) && isBool(q.isSecret) &&
+      (q.optional === undefined || isBool(q.optional)));
   }
   return false;
 }

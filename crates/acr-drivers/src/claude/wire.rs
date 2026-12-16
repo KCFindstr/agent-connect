@@ -3723,6 +3723,7 @@ fn elicitation_form(
             multi_select: kind == ClaudeElicitationValueKind::MultiChoice,
             options,
             is_secret,
+            optional: !required.contains(name.as_str()),
         });
         fields.push(ClaudeElicitationField {
             id: name.clone(),
@@ -3897,6 +3898,7 @@ fn parse_ask_user_questions(input: &Value) -> Vec<InteractiveQuestion> {
                     .unwrap_or(false),
                 allow_freeform: true,
                 is_secret,
+                optional: false,
             }
         })
         .collect()

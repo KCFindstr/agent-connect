@@ -176,6 +176,9 @@ function QuestionField({
     <fieldset className="flex flex-col gap-1.5">
       <legend id={promptId} className="mb-1 text-[13px] font-bold text-ink">
         <IsolatedLabel text={question.prompt} />
+        {question.optional === true ? (
+          <span className="ml-1.5 text-[11px] font-bold text-ink-muted">{t("approvals.questions.optional")}</span>
+        ) : null}
       </legend>
       {hasOptions ? (
         <span className="text-[11px] font-bold text-ink-muted">
@@ -370,6 +373,14 @@ export interface QuestionCardProps {
   view: ApprovalFullPayloadView | undefined;
 }
 
+/** Every question is answered, except those marked optional, which may be left blank. */
+export function questionsComplete(
+  questions: readonly InteractiveQuestion[],
+  answersOf: (question: InteractiveQuestion) => readonly string[],
+): boolean {
+  return questions.length > 0 && questions.every((question) => question.optional === true || answersOf(question).length > 0);
+}
+
 export function QuestionCard({
   approval,
   questions,
@@ -410,7 +421,8 @@ export function QuestionCard({
       readFreeform(freeform, question.questionId),
       readFreeformEnabled(freeformEnabled, question.questionId),
     );
-  const complete = questions.length > 0 && questions.every((question) => answersOf(question).length > 0);
+  const complete = questionsComplete(questions, answersOf);
+  const hasOptional = questions.some((question) => question.optional === true);
 
   const updateDraft = (updater: (current: QuestionDraft) => QuestionDraft): void => {
     const base = getQuestionDraft(approval) ?? EMPTY_QUESTION_DRAFT;
@@ -549,7 +561,7 @@ export function QuestionCard({
           />
         ))}
       </fieldset>
-      {complete || answerBlocked ? null : <p className="text-[12px] text-ink-muted">{t("approvals.questions.incomplete")}</p>}
+      {complete || answerBlocked ? null : <p className="text-[12px] text-ink-muted">{t(hasOptional ? "approvals.questions.incompleteRequired" : "approvals.questions.incomplete")}</p>}
       {!canAnswer && remoteBlock === null ? <p className="text-[12px] text-ink-muted">{t("approvals.choicesDesktopOnly")}</p> : null}
       <div className="flex flex-wrap gap-1.5">
         {canAnswer && policyBlock === null ? (

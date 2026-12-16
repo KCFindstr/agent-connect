@@ -2596,6 +2596,7 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
         allow_freeform: false,
         multi_select: false,
         is_secret: true,
+        optional: false,
     };
     q_app.questions = vec![secret_q.clone()];
     q_app.request_payload = PendingRequestPayload::UserInputQuestions {
@@ -3242,6 +3243,7 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
         multi_select: false,
         allow_freeform: false,
         is_secret: false,
+        optional: false,
     }];
     question_approval.questions = questions.clone();
     question_approval.request_payload = PendingRequestPayload::UserInputQuestions { questions };
@@ -3375,6 +3377,103 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
             .any(|a| a.approval_id == "appr-r4-tool"),
         "externally resolved approval must not appear in companion snapshot"
     );
+}
+
+#[tokio::test]
+async fn optional_questions_may_be_left_blank_but_required_ones_may_not() {
+    let daemon = seeded_test_daemon().await;
+    let epoch = daemon.daemon_epoch();
+    daemon
+        .store()
+        .record_harness_session(
+            &"conn-opt".into(),
+            &"seat-claude-lead".into(),
+            HarnessKind::ClaudeCode,
+            "2.1.346",
+            "h-opt",
+            Some("thread-opt"),
+            "C:\\repo",
+            TrustProfile::Untrusted,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    let question = |id: &str, optional: bool| acr_core::runtime::InteractiveQuestion {
+        question_id: id.into(),
+        prompt: id.into(),
+        options: Vec::new(),
+        multi_select: false,
+        allow_freeform: true,
+        is_secret: false,
+        optional,
+    };
+    let mut approval = make_pending_approval(
+        "appr-opt",
+        "conn-opt",
+        "seat-claude-lead",
+        epoch,
+        1,
+        NativeRequestId::Str {
+            value: "vendor-opt".into(),
+        },
+        ApprovalRiskClass::Low,
+        "questions",
+    );
+    let questions = vec![question("name", false), question("notes", true)];
+    approval.questions = questions.clone();
+    approval.request_payload = PendingRequestPayload::UserInputQuestions { questions };
+    daemon
+        .store()
+        .record_pending_approval(&approval)
+        .await
+        .unwrap();
+    let request = |answers: BTreeMap<String, Vec<String>>, id: &str| ApprovalDecisionRequest {
+        note: None,
+        approval_id: "appr-opt".into(),
+        seat_id: "seat-claude-lead".into(),
+        connection_id: "conn-opt".into(),
+        daemon_epoch: epoch,
+        conn_gen: 1,
+        choice: ApprovalChoice::AllowOnce,
+        resolution: Some(acr_core::runtime::PendingRequestResolution::UserInput {
+            answers,
+            contains_secret: false,
+        }),
+        canonical_action_digest: approval.canonical_action_digest.clone(),
+        client_request_id: id.into(),
+    };
+
+    // The required question can't be left blank.
+    let blank_required = BTreeMap::from([
+        ("name".to_string(), Vec::new()),
+        ("notes".to_string(), vec!["hi".to_string()]),
+    ]);
+    let rejected = daemon
+        .store()
+        .decide_pending_approval(
+            &Principal::Desktop,
+            &request(blank_required, "opt-bad"),
+            RemoteApprovalPolicy::ReadAndStopOnly,
+        )
+        .await
+        .expect_err("a required question needs an answer");
+    assert_eq!(rejected.to_wire_rejection().code, RejectionCode::InvalidInput);
+
+    // The optional one can be left blank.
+    let blank_optional = BTreeMap::from([
+        ("name".to_string(), vec!["Ada".to_string()]),
+        ("notes".to_string(), Vec::new()),
+    ]);
+    daemon
+        .store()
+        .decide_pending_approval(
+            &Principal::Desktop,
+            &request(blank_optional, "opt-good"),
+            RemoteApprovalPolicy::AllowAll,
+        )
+        .await
+        .expect("an optional question may be left blank");
 }
 
 #[tokio::test]

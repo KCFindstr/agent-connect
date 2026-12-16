@@ -452,6 +452,8 @@ export const zhCNInspector = {
   "approvals.questions.reveal": "显示",
   "approvals.questions.hide": "隐藏",
   "approvals.questions.incomplete": "请回答所有问题后再继续。",
+  "approvals.questions.incompleteRequired": "请回答所有必答问题后再继续。",
+  "approvals.questions.optional": "可选",
   "approvals.preview": "预览",
   "approvals.fullCommand": "完整命令 · {size} 字节",
   "approvals.remote.readAndStop": "仅限桌面端（只读与停止策略）",

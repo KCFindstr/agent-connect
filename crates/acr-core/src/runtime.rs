@@ -208,6 +208,9 @@ pub struct InteractiveQuestion {
     pub allow_freeform: bool,
     /// When true, client masks input and daemon excludes answer values from logs/replay/broadcasts.
     pub is_secret: bool,
+    /// When true, the question may be left unanswered (an optional field of an MCP form).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// Discriminated pending-request payload unifying approvals and multi-question prompts (P1-1).
