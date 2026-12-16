@@ -63,6 +63,7 @@ export {
   readFreeform,
   readFreeformEnabled,
   readSelected,
+  seedQuestionDraft,
   setQuestionDraft,
   subscribeQuestionDrafts,
   useQuestionDraft,

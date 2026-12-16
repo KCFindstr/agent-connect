@@ -211,6 +211,177 @@ pub struct InteractiveQuestion {
     /// When true, the question may be left unanswered (an optional field of an MCP form).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    /// Answer shown prefilled on the card (option ids, or the text for a freeform question).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_answers: Vec<String>,
+    /// Limits an answer must meet before it is sent back (from an MCP form's field schema).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<AnswerRules>,
+}
+
+/// The kind of number a freeform answer must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerValueType {
+    Number,
+    Integer,
+}
+
+/// A string format a freeform answer must match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnswerFormat {
+    Email,
+    Uri,
+    Date,
+    DateTime,
+}
+
+/// Limits on a question's answer. Text limits apply to each trimmed value, item limits to the count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<AnswerValueType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<AnswerFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u64>,
+}
+
+impl AnswerRules {
+    /// True when no limit is set.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Checks one question's answer values; the error never quotes the value (it may be secret).
+    pub fn check(&self, values: &[String]) -> Result<(), String> {
+        let count = values.len() as u64;
+        if let Some(min) = self.min_items {
+            if count < min {
+                return Err(format!("needs at least {min} choices"));
+            }
+        }
+        if let Some(max) = self.max_items {
+            if count > max {
+                return Err(format!("allows at most {max} choices"));
+            }
+        }
+        for value in values {
+            let value = value.trim();
+            let length = value.chars().count() as u64;
+            if let Some(min) = self.min_length {
+                if length < min {
+                    return Err(format!("needs at least {min} characters"));
+                }
+            }
+            if let Some(max) = self.max_length {
+                if length > max {
+                    return Err(format!("allows at most {max} characters"));
+                }
+            }
+            if let Some(format) = self.format {
+                if !answer_matches_format(format, value) {
+                    let name = match format {
+                        AnswerFormat::Email => "an email address",
+                        AnswerFormat::Uri => "a URI",
+                        AnswerFormat::Date => "a date (YYYY-MM-DD)",
+                        AnswerFormat::DateTime => "a date and time (RFC 3339)",
+                    };
+                    return Err(format!("needs {name}"));
+                }
+            }
+            let number = match self.value_type {
+                Some(AnswerValueType::Integer) => match value.parse::<i64>() {
+                    Ok(number) => Some(number as f64),
+                    Err(_) => return Err("needs a whole number".into()),
+                },
+                Some(AnswerValueType::Number) => match value.parse::<f64>() {
+                    Ok(number) if number.is_finite() => Some(number),
+                    _ => return Err("needs a number".into()),
+                },
+                None => None,
+            };
+            if let Some(number) = number {
+                if let Some(min) = self.minimum.as_ref().and_then(serde_json::Number::as_f64) {
+                    if number < min {
+                        return Err(format!(
+                            "needs a number of at least {}",
+                            self.minimum
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+                if let Some(max) = self.maximum.as_ref().and_then(serde_json::Number::as_f64) {
+                    if number > max {
+                        return Err(format!(
+                            "needs a number of at most {}",
+                            self.maximum
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `value` matches `format`, loosely for email and URI, strictly for dates.
+pub fn answer_matches_format(format: AnswerFormat, value: &str) -> bool {
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    match format {
+        AnswerFormat::Email => {
+            let mut parts = value.split('@');
+            let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !domain.contains("..")
+        }
+        AnswerFormat::Uri => {
+            let Some((scheme, rest)) = value.split_once(':') else {
+                return false;
+            };
+            let mut chars = scheme.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && !rest.is_empty()
+        }
+        AnswerFormat::Date => {
+            value.len() == 10
+                && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+                && value.bytes().enumerate().all(|(idx, byte)| {
+                    if idx == 4 || idx == 7 {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_digit()
+                    }
+                })
+        }
+        AnswerFormat::DateTime => chrono::DateTime::parse_from_rfc3339(value).is_ok(),
+    }
 }
 
 /// Discriminated pending-request payload unifying approvals and multi-question prompts (P1-1).
@@ -642,4 +813,152 @@ pub struct CliReviewDecision {
     pub title: String,
     pub choice: ApprovalChoice,
     pub risk: ApprovalRiskClass,
+}
+
+#[cfg(test)]
+mod answer_rules_tests {
+    use super::*;
+
+    fn check(rules: &AnswerRules, values: &[&str]) -> Result<(), String> {
+        let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+        rules.check(&values)
+    }
+
+    #[test]
+    fn text_limits_count_characters_of_the_trimmed_value() {
+        let rules = AnswerRules {
+            min_length: Some(2),
+            max_length: Some(3),
+            ..Default::default()
+        };
+        assert!(check(&rules, &["ab"]).is_ok());
+        assert!(check(&rules, &["  日本語 "]).is_ok());
+        assert!(check(&rules, &["a"]).is_err());
+        assert!(check(&rules, &["abcd"]).is_err());
+    }
+
+    #[test]
+    fn formats_accept_good_values_and_refuse_bad_ones() {
+        let cases = [
+            (AnswerFormat::Email, "ada@example.com", "ada@example"),
+            (
+                AnswerFormat::Email,
+                "a.b+c@sub.example.org",
+                "a@b@example.com",
+            ),
+            (AnswerFormat::Uri, "https://example.com/x", "example.com"),
+            (AnswerFormat::Uri, "mailto:ada@example.com", "1http://x"),
+            (AnswerFormat::Date, "2026-02-28", "2026-02-30"),
+            (AnswerFormat::Date, "2024-02-29", "2026-2-3"),
+            (
+                AnswerFormat::DateTime,
+                "2026-12-16T09:30:00Z",
+                "2026-12-16 09:30",
+            ),
+            (
+                AnswerFormat::DateTime,
+                "2026-12-16T09:30:00-08:00",
+                "2026-12-16",
+            ),
+        ];
+        for (format, good, bad) in cases {
+            assert!(
+                answer_matches_format(format, good),
+                "{format:?} should accept {good}"
+            );
+            assert!(
+                !answer_matches_format(format, bad),
+                "{format:?} should refuse {bad}"
+            );
+        }
+        assert!(!answer_matches_format(
+            AnswerFormat::Email,
+            "ada @example.com"
+        ));
+    }
+
+    #[test]
+    fn number_limits_check_kind_and_range() {
+        let integer = AnswerRules {
+            value_type: Some(AnswerValueType::Integer),
+            minimum: Some(1.into()),
+            maximum: Some(10.into()),
+            ..Default::default()
+        };
+        assert!(check(&integer, &["1"]).is_ok());
+        assert!(check(&integer, &["10"]).is_ok());
+        assert!(check(&integer, &["0"]).is_err());
+        assert!(check(&integer, &["11"]).is_err());
+        assert!(check(&integer, &["2.5"]).is_err());
+        assert!(check(&integer, &["two"]).is_err());
+
+        let number = AnswerRules {
+            value_type: Some(AnswerValueType::Number),
+            minimum: serde_json::Number::from_f64(0.5),
+            ..Default::default()
+        };
+        assert!(check(&number, &["0.5"]).is_ok());
+        assert!(check(&number, &["2.25"]).is_ok());
+        assert!(check(&number, &["0.4"]).is_err());
+        assert!(check(&number, &["NaN"]).is_err());
+        assert!(check(&number, &["inf"]).is_err());
+    }
+
+    #[test]
+    fn item_limits_count_the_choices() {
+        let rules = AnswerRules {
+            min_items: Some(2),
+            max_items: Some(3),
+            ..Default::default()
+        };
+        assert!(check(&rules, &["a"]).is_err());
+        assert!(check(&rules, &["a", "b"]).is_ok());
+        assert!(check(&rules, &["a", "b", "c", "d"]).is_err());
+    }
+
+    #[test]
+    fn errors_never_quote_the_answer() {
+        let rules = AnswerRules {
+            max_length: Some(3),
+            format: Some(AnswerFormat::Email),
+            ..Default::default()
+        };
+        let error = check(&rules, &["hunter2-secret"]).unwrap_err();
+        assert!(!error.contains("hunter2"));
+    }
+
+    #[test]
+    fn questions_without_defaults_or_rules_serialize_as_before() {
+        let question = InteractiveQuestion {
+            question_id: "q".into(),
+            prompt: "Q".into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_freeform: true,
+            is_secret: false,
+            optional: false,
+            default_answers: Vec::new(),
+            rules: None,
+        };
+        let json = serde_json::to_value(&question).unwrap();
+        assert!(json.get("defaultAnswers").is_none());
+        assert!(json.get("rules").is_none());
+        let with_rules = InteractiveQuestion {
+            default_answers: vec!["x".into()],
+            rules: Some(AnswerRules {
+                format: Some(AnswerFormat::DateTime),
+                min_items: Some(1),
+                ..Default::default()
+            }),
+            ..question
+        };
+        let json = serde_json::to_value(&with_rules).unwrap();
+        assert_eq!(json["defaultAnswers"], serde_json::json!(["x"]));
+        assert_eq!(
+            json["rules"],
+            serde_json::json!({"format": "date-time", "minItems": 1})
+        );
+        let back: InteractiveQuestion = serde_json::from_value(json).unwrap();
+        assert_eq!(back, with_rules);
+    }
 }

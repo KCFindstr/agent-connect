@@ -93,11 +93,29 @@ export function setQuestionDraft(binding: QuestionDraftBinding, draft: QuestionD
   notifyListeners();
 }
 
+/** Bindings whose defaults were already placed, so an answer the user clears never comes back. */
+const seeded = new Set<string>();
+const MAX_SEEDED = 512;
+
+/** Puts a request's default answers in place once, before the user has typed or picked anything. */
+export function seedQuestionDraft(binding: QuestionDraftBinding, draft: QuestionDraft): void {
+  const key = questionDraftKey(binding);
+  if (seeded.has(key)) return;
+  seeded.add(key);
+  if (seeded.size > MAX_SEEDED) {
+    const oldest = seeded.values().next().value;
+    if (oldest !== undefined) seeded.delete(oldest);
+  }
+  if (drafts.has(key)) return;
+  setQuestionDraft(binding, draft);
+}
+
 export function clearQuestionDraft(binding: QuestionDraftBinding): void {
   if (drafts.delete(questionDraftKey(binding))) notifyListeners();
 }
 
 export function clearAllQuestionDrafts(): void {
+  seeded.clear();
   if (drafts.size === 0) return;
   drafts.clear();
   notifyListeners();

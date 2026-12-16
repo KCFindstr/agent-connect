@@ -411,6 +411,8 @@ fn parse_world_question(
         allow_freeform,
         is_secret: false,
         optional: false,
+        default_answers: Vec::new(),
+        rules: None,
     })
 }
 

@@ -3675,6 +3675,8 @@ fn parse_ask_user_questions(input: &Value) -> Vec<InteractiveQuestion> {
                 allow_freeform: true,
                 is_secret,
                 optional: false,
+                default_answers: Vec::new(),
+                rules: None,
             }
         })
         .collect()

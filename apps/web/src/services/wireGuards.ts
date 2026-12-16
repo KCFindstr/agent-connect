@@ -76,6 +76,17 @@ export const isCompanionHealth: Guard<CompanionHealthResponse> = (v): v is Compa
 export const isEnrollResponse: Guard<EnrollDeviceResponse> = (v): v is EnrollDeviceResponse =>
   isRecord(v) && isNeStr(v.deviceId) && isNeStr(v.csrfToken) && isStr(v.expiresAt);
 
+const isOptNumber = (v: unknown): boolean => v === undefined || (typeof v === "number" && Number.isFinite(v));
+const isOptCount = (v: unknown): boolean => v === undefined || (Number.isInteger(v) && (v as number) >= 0);
+
+function isAnswerRules(v: unknown): boolean {
+  return isRecord(v) &&
+    (v.valueType === undefined || v.valueType === "number" || v.valueType === "integer") &&
+    (v.format === undefined || ["email", "uri", "date", "date-time"].includes(v.format as string)) &&
+    isOptCount(v.minLength) && isOptCount(v.maxLength) && isOptCount(v.minItems) && isOptCount(v.maxItems) &&
+    isOptNumber(v.minimum) && isOptNumber(v.maximum);
+}
+
 /** Validates the tagged pending-request variant (tool approval, plan review, or user-input questions). */
 export function isPendingRequestPayload(v: unknown): v is PendingRequestPayload {
   if (!isRecord(v)) return false;
@@ -93,7 +104,9 @@ export function isPendingRequestPayload(v: unknown): v is PendingRequestPayload 
     return Array.isArray(v.questions) && v.questions.every((q) =>
       isRecord(q) && isNeStr(q.questionId) && isStr(q.prompt) && Array.isArray(q.options) &&
       isBool(q.multiSelect) && isBool(q.allowFreeform) && isBool(q.isSecret) &&
-      (q.optional === undefined || isBool(q.optional)));
+      (q.optional === undefined || isBool(q.optional)) &&
+      (q.defaultAnswers === undefined || (Array.isArray(q.defaultAnswers) && q.defaultAnswers.every(isStr))) &&
+      (q.rules === undefined || isAnswerRules(q.rules)));
   }
   return false;
 }

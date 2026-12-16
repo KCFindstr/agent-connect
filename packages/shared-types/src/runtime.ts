@@ -108,6 +108,25 @@ export interface InteractiveQuestion {
   isSecret: boolean;
   /** The question may be left unanswered (an optional field of an MCP form). */
   optional?: boolean;
+  /** Answer shown prefilled on the card: option ids, or the text of a freeform question. */
+  defaultAnswers?: string[];
+  /** Limits the answer must meet before it is sent back (from an MCP form's field schema). */
+  rules?: AnswerRules;
+}
+
+export type AnswerValueType = "number" | "integer";
+export type AnswerFormat = "email" | "uri" | "date" | "date-time";
+
+/** Limits on a question's answer; text limits apply to each trimmed value, item limits to the count. */
+export interface AnswerRules {
+  valueType?: AnswerValueType;
+  minLength?: number;
+  maxLength?: number;
+  format?: AnswerFormat;
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  maxItems?: number;
 }
 
 export type PendingRequestPayload =

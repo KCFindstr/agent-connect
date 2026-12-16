@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use acr_core::redaction::redact_sensitive_text;
-use acr_core::runtime::{InteractiveQuestion, InteractiveQuestionOption};
+use acr_core::runtime::{
+    AnswerFormat, AnswerRules, AnswerValueType, InteractiveQuestion, InteractiveQuestionOption,
+};
 use serde_json::{json, Value};
 
 use crate::protocol::{DriverError, DriverResult};
@@ -27,9 +29,89 @@ pub struct ElicitationField {
     pub kind: ElicitationValueKind,
     pub required: bool,
     pub options: Vec<String>,
+    pub rules: Option<AnswerRules>,
 }
 
 pub const MAX_ELICITATION_FIELDS: usize = 32;
+
+/// Longest default value prefilled on the card.
+const MAX_DEFAULT_CHARS: usize = 4096;
+
+/// The limits a field's schema sets on its answer, if any.
+fn elicitation_rules(kind: ElicitationValueKind, prop: &Value) -> Option<AnswerRules> {
+    let count = |key: &str| prop.get(key).and_then(Value::as_u64);
+    let number = |key: &str| match prop.get(key) {
+        Some(Value::Number(number)) => Some(number.clone()),
+        _ => None,
+    };
+    let rules = match kind {
+        ElicitationValueKind::Text => AnswerRules {
+            min_length: count("minLength"),
+            max_length: count("maxLength"),
+            format: match prop.get("format").and_then(Value::as_str) {
+                Some("email") => Some(AnswerFormat::Email),
+                Some("uri") => Some(AnswerFormat::Uri),
+                Some("date") => Some(AnswerFormat::Date),
+                Some("date-time") => Some(AnswerFormat::DateTime),
+                _ => None,
+            },
+            ..AnswerRules::default()
+        },
+        ElicitationValueKind::Number | ElicitationValueKind::Integer => AnswerRules {
+            value_type: Some(if kind == ElicitationValueKind::Integer {
+                AnswerValueType::Integer
+            } else {
+                AnswerValueType::Number
+            }),
+            minimum: number("minimum"),
+            maximum: number("maximum"),
+            ..AnswerRules::default()
+        },
+        ElicitationValueKind::MultiChoice => AnswerRules {
+            min_items: count("minItems"),
+            max_items: count("maxItems"),
+            ..AnswerRules::default()
+        },
+        ElicitationValueKind::Boolean | ElicitationValueKind::Choice => AnswerRules::default(),
+    };
+    (!rules.is_empty()).then_some(rules)
+}
+
+/// The field's schema `default` as the card's prefilled answer, when it is one the card can show.
+fn elicitation_default(
+    kind: ElicitationValueKind,
+    prop: &Value,
+    options: &[String],
+) -> Vec<String> {
+    let Some(default) = prop.get("default") else {
+        return Vec::new();
+    };
+    let values: Vec<String> = match (kind, default) {
+        (ElicitationValueKind::Boolean, Value::Bool(flag)) => vec![flag.to_string()],
+        (ElicitationValueKind::Number | ElicitationValueKind::Integer, Value::Number(number)) => {
+            vec![number.to_string()]
+        }
+        (ElicitationValueKind::Text | ElicitationValueKind::Choice, Value::String(text)) => {
+            vec![text.clone()]
+        }
+        (ElicitationValueKind::MultiChoice, Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let fits = values.iter().all(|value| {
+        value.chars().count() <= MAX_DEFAULT_CHARS
+            && redact_sensitive_text(value) == *value
+            && (options.is_empty() || options.iter().any(|option| option == value))
+    });
+    if fits {
+        values
+    } else {
+        Vec::new()
+    }
+}
 
 fn elicitation_choice_options(schema: &Value) -> Vec<InteractiveQuestionOption> {
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
@@ -160,6 +242,12 @@ pub fn elicitation_form(
             .iter()
             .any(|word| lower.contains(word));
         let choice_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
+        let rules = elicitation_rules(kind, prop);
+        let default_answers = if is_secret {
+            Vec::new()
+        } else {
+            elicitation_default(kind, prop, &choice_ids)
+        };
         questions.push(InteractiveQuestion {
             question_id: name.clone(),
             prompt: redact_sensitive_text(&prompt),
@@ -168,12 +256,15 @@ pub fn elicitation_form(
             options,
             is_secret,
             optional: !required.contains(name.as_str()),
+            default_answers,
+            rules: rules.clone(),
         });
         fields.push(ElicitationField {
             id: name.clone(),
             kind,
             required: required.contains(name.as_str()),
             options: choice_ids,
+            rules,
         });
     }
     (questions, fields)
@@ -229,6 +320,12 @@ pub fn elicitation_content(
                 )));
             }
         }
+        if let Some(rules) = &field.rules {
+            let owned: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+            rules.check(&owned).map_err(|problem| {
+                invalid(format!("elicitation field `{}` {problem}", field.id))
+            })?;
+        }
         let value = values[0];
         let typed = match field.kind {
             ElicitationValueKind::Text | ElicitationValueKind::Choice => json!(value),
@@ -254,4 +351,116 @@ pub fn elicitation_content(
         content.insert(field.id.clone(), typed);
     }
     Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answers(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(key, values)| {
+                (
+                    key.to_string(),
+                    values.iter().map(|value| value.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn schema_defaults_prefill_and_limits_carry_over() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "email": {"type": "string", "format": "email", "maxLength": 64, "default": "ada@example.com"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
+                "ratio": {"type": "number", "minimum": 0.5},
+                "agree": {"type": "boolean", "default": true},
+                "color": {"type": "string", "enum": ["red", "blue"], "default": "green"},
+                "tags": {"type": "array", "items": {"enum": ["a", "b", "c"]}, "minItems": 1, "maxItems": 2, "default": ["a"]},
+                "token": {"type": "string", "default": "abc"},
+                "plain": {"type": "string"}
+            },
+            "required": ["email", "count"]
+        });
+        let (questions, fields) = elicitation_form(&schema, &[]);
+        let question = |id: &str| questions.iter().find(|q| q.question_id == id).unwrap();
+        assert_eq!(question("email").default_answers, vec!["ada@example.com"]);
+        assert_eq!(
+            question("email").rules,
+            Some(AnswerRules {
+                format: Some(AnswerFormat::Email),
+                max_length: Some(64),
+                ..Default::default()
+            })
+        );
+        assert_eq!(question("count").default_answers, vec!["2"]);
+        assert_eq!(
+            question("count").rules,
+            Some(AnswerRules {
+                value_type: Some(AnswerValueType::Integer),
+                minimum: Some(1.into()),
+                maximum: Some(5.into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            question("ratio").rules.as_ref().unwrap().value_type,
+            Some(AnswerValueType::Number)
+        );
+        assert_eq!(question("agree").default_answers, vec!["true"]);
+        assert_eq!(question("agree").rules, None);
+        // A default that isn't one of the offered choices is dropped.
+        assert!(question("color").default_answers.is_empty());
+        assert_eq!(question("tags").default_answers, vec!["a"]);
+        assert_eq!(question("tags").rules.as_ref().unwrap().max_items, Some(2));
+        // A secret field never shows a default.
+        assert!(question("token").is_secret);
+        assert!(question("token").default_answers.is_empty());
+        assert!(question("plain").default_answers.is_empty());
+        assert_eq!(question("plain").rules, None);
+        assert!(fields
+            .iter()
+            .all(|field| field.rules == question(&field.id).rules));
+    }
+
+    #[test]
+    fn answers_outside_the_limits_are_refused() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "email": {"type": "string", "format": "email"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 5},
+                "tags": {"type": "array", "items": {"enum": ["a", "b", "c"]}, "maxItems": 2}
+            },
+            "required": ["count"]
+        });
+        let (_, fields) = elicitation_form(&schema, &[]);
+        assert!(elicitation_content(&fields, &answers(&[("count", &["9"])])).is_err());
+        assert!(elicitation_content(
+            &fields,
+            &answers(&[("count", &["3"]), ("email", &["nope"])])
+        )
+        .is_err());
+        assert!(elicitation_content(
+            &fields,
+            &answers(&[("count", &["3"]), ("tags", &["a", "b", "c"])])
+        )
+        .is_err());
+        let content = elicitation_content(
+            &fields,
+            &answers(&[
+                ("count", &["3"]),
+                ("email", &[" ada@example.com "]),
+                ("tags", &["a", "c"]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(content),
+            json!({"count": 3, "email": "ada@example.com", "tags": ["a", "c"]})
+        );
+    }
 }

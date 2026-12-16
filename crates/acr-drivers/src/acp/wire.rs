@@ -1682,6 +1682,8 @@ pub fn normalize_acp_frame(
                 allow_freeform: false,
                 is_secret: false,
                 optional: false,
+                default_answers: Vec::new(),
+                rules: None,
             };
             out.events.push((
                 true,

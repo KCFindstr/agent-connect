@@ -8,6 +8,8 @@
  *   · multi-select questions allow preset selections plus a checkable freeform answer simultaneously;
  *     unchecking freeform excludes it from submission while preserving the draft text;
  *   · optionless questions always accept direct freeform input (matching daemon validation);
+ *   · a question's default answer is placed once when the card first shows, and answers outside a
+ *     form field's limits (length, number range, format, item count) are flagged and never sent;
  *   · local answer state (secrets included) is wiped as soon as the request resolves.
  *
  * Remote surfaces obey the same `RemoteApprovalPolicy` as tool approvals: `read_and_stop_only` (and
@@ -20,7 +22,7 @@
 import type { ApprovalChoice, ApprovalFullPayloadView, ApprovalRecord, InteractiveQuestion, RemoteApprovalPolicy } from "@acr/shared-types";
 import { Check, Eye, EyeOff, FileDown, LockKeyhole, Monitor } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 
 import { useImeGuard } from "../../../hooks";
 import { useI18n } from "../../../i18n";
@@ -31,8 +33,10 @@ import {
   clearQuestionDraft,
   getQuestionDraft,
   readFreeform,
+  questionDraftKey,
   readFreeformEnabled,
   readSelected,
+  seedQuestionDraft,
   setQuestionDraft,
   useGuildStore,
   useQuestionDraft,
@@ -40,6 +44,7 @@ import {
 import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
 import { IsolatedLabel } from "../../shared/bidiSafe";
 import { BLOCK_MESSAGE, policyBlockOf, remoteAllowBlock } from "./approvalGate";
+import { answerProblem, defaultQuestionDraft } from "./answerRules";
 import { useApprovalPayloadLoader } from "./useApprovalPayloadLoader";
 
 /** The answer choice, and the stop choices in preference order (the first the request allows is used). */
@@ -73,6 +78,7 @@ function QuestionField({
   freeform,
   freeformEnabled,
   disabled,
+  error,
   onToggle,
   onToggleFreeform,
   onFreeform,
@@ -83,6 +89,8 @@ function QuestionField({
   freeform: string;
   freeformEnabled: boolean;
   disabled: boolean;
+  /** What is wrong with the current answer, shown under the question. */
+  error: string | null;
   onToggle: (optionId: string) => void;
   onToggleFreeform: () => void;
   onFreeform: (value: string) => void;
@@ -90,6 +98,8 @@ function QuestionField({
 }): ReactElement {
   const { t } = useI18n();
   const promptId = useId();
+  const errorId = useId();
+  const invalidProps = error ? { "aria-invalid": true, "aria-describedby": errorId } : {};
   const ime = useImeGuard();
   const [revealed, setRevealed] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -275,6 +285,7 @@ function QuestionField({
                   onClick={(event) => event.stopPropagation()}
                   onChange={(event) => onFreeform(event.target.value)}
                   onKeyDown={onInputKeyDown}
+                  {...invalidProps}
                   {...ime.compositionHandlers}
                   className="min-w-0 flex-1 bg-transparent py-0.5 text-[13px] font-semibold text-ink placeholder:text-ink-muted outline-none"
                 />
@@ -327,6 +338,7 @@ function QuestionField({
                 placeholder={question.isSecret ? t("approvals.questions.secret") : t("approvals.questions.freeform")}
                 onChange={(event) => onFreeform(event.target.value)}
                 onKeyDown={onInputKeyDown}
+                {...invalidProps}
                 {...ime.compositionHandlers}
                 className={cx(
                   "min-w-0 flex-1 rounded-xl border-2 bg-parchment-elevated px-2.5 py-1.5 text-[13px] font-semibold text-ink placeholder:text-ink-muted outline-none focus-visible:border-sky focus-visible:ring-[3px] focus-visible:ring-sky/45",
@@ -350,12 +362,18 @@ function QuestionField({
             placeholder={question.isSecret ? t("approvals.questions.secret") : t("approvals.questions.freeform")}
             onChange={(event) => onFreeform(event.target.value)}
             onKeyDown={onInputKeyDown}
+            {...invalidProps}
             {...ime.compositionHandlers}
             className="min-w-0 flex-1 rounded-xl border-2 border-gold bg-parchment-elevated px-2.5 py-1.5 text-[13px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
           />
           {renderSecretToggle(false)}
         </div>
       )}
+      {error ? (
+        <p id={errorId} role="alert" className="text-[12px] font-bold text-rose-deep">
+          {error}
+        </p>
+      ) : null}
     </fieldset>
   );
 }
@@ -422,6 +440,17 @@ export function QuestionCard({
       readFreeformEnabled(freeformEnabled, question.questionId),
     );
   const complete = questionsComplete(questions, answersOf);
+  const problems = new Map(questions.map((question) => [question.questionId, answerProblem(question, answersOf(question))]));
+  const valid = [...problems.values()].every((problem) => problem === null);
+  const ready = complete && valid;
+
+  // Each question's default answer is placed once, before the user picks or types anything.
+  const draftKey = questionDraftKey(approval);
+  useLayoutEffect(() => {
+    const seed = defaultQuestionDraft(questions);
+    if (seed) seedQuestionDraft(approval, seed);
+    // `seedQuestionDraft` places defaults once per binding, so a cleared default never comes back.
+  }, [draftKey, questions]);
   const hasOptional = questions.some((question) => question.optional === true);
 
   const updateDraft = (updater: (current: QuestionDraft) => QuestionDraft): void => {
@@ -484,7 +513,7 @@ export function QuestionCard({
 
   const submit = async (): Promise<void> => {
     // The remote policy, challenge, and allowed set are re-checked before any answer is even built.
-    if (submittingRef.current || answerBlockedRef.current || !allowedRef.current.includes(ANSWER_CHOICE) || !complete) return;
+    if (submittingRef.current || answerBlockedRef.current || !allowedRef.current.includes(ANSWER_CHOICE) || !ready) return;
     submittingRef.current = true;
     setBusy(ANSWER_CHOICE);
     const submittedBinding = approval;
@@ -554,6 +583,10 @@ export function QuestionCard({
             freeform={readFreeform(freeform, question.questionId)}
             freeformEnabled={readFreeformEnabled(freeformEnabled, question.questionId)}
             disabled={answerBlocked}
+            error={(() => {
+              const problem = problems.get(question.questionId);
+              return problem ? t(problem.key, problem.params) : null;
+            })()}
             onToggle={(optionId) => toggle(question, optionId)}
             onToggleFreeform={() => toggleFreeform(question)}
             onFreeform={(value) => type(question, value)}
@@ -562,10 +595,11 @@ export function QuestionCard({
         ))}
       </fieldset>
       {complete || answerBlocked ? null : <p className="text-[12px] text-ink-muted">{t(hasOptional ? "approvals.questions.incompleteRequired" : "approvals.questions.incomplete")}</p>}
+      {!complete || valid || answerBlocked ? null : <p className="text-[12px] text-ink-muted">{t("approvals.questions.fixAnswers")}</p>}
       {!canAnswer && remoteBlock === null ? <p className="text-[12px] text-ink-muted">{t("approvals.choicesDesktopOnly")}</p> : null}
       <div className="flex flex-wrap gap-1.5">
         {canAnswer && policyBlock === null ? (
-          <GuildButton size="sm" variant="mint" disabled={!complete || answerBlocked || busy !== null} loading={busy === ANSWER_CHOICE} onClick={() => void submit()}>
+          <GuildButton size="sm" variant="mint" disabled={!ready || answerBlocked || busy !== null} loading={busy === ANSWER_CHOICE} onClick={() => void submit()}>
             {t("approvals.questions.submit")}
           </GuildButton>
         ) : null}

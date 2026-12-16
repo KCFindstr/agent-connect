@@ -2597,6 +2597,8 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
         multi_select: false,
         is_secret: true,
         optional: false,
+        default_answers: Vec::new(),
+        rules: None,
     };
     q_app.questions = vec![secret_q.clone()];
     q_app.request_payload = PendingRequestPayload::UserInputQuestions {
@@ -3244,6 +3246,8 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
         allow_freeform: false,
         is_secret: false,
         optional: false,
+        default_answers: Vec::new(),
+        rules: None,
     }];
     question_approval.questions = questions.clone();
     question_approval.request_payload = PendingRequestPayload::UserInputQuestions { questions };
@@ -3380,7 +3384,7 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
 }
 
 #[tokio::test]
-async fn optional_questions_may_be_left_blank_but_required_ones_may_not() {
+async fn optional_questions_may_be_left_blank_and_answers_must_meet_field_limits() {
     let daemon = seeded_test_daemon().await;
     let epoch = daemon.daemon_epoch();
     daemon
@@ -3407,6 +3411,8 @@ async fn optional_questions_may_be_left_blank_but_required_ones_may_not() {
         allow_freeform: true,
         is_secret: false,
         optional,
+        default_answers: Vec::new(),
+        rules: None,
     };
     let mut approval = make_pending_approval(
         "appr-opt",
@@ -3420,7 +3426,13 @@ async fn optional_questions_may_be_left_blank_but_required_ones_may_not() {
         ApprovalRiskClass::Low,
         "questions",
     );
-    let questions = vec![question("name", false), question("notes", true)];
+    let mut email = question("email", true);
+    email.rules = Some(acr_core::runtime::AnswerRules {
+        format: Some(acr_core::runtime::AnswerFormat::Email),
+        max_length: Some(40),
+        ..Default::default()
+    });
+    let questions = vec![question("name", false), question("notes", true), email];
     approval.questions = questions.clone();
     approval.request_payload = PendingRequestPayload::UserInputQuestions { questions };
     daemon
@@ -3460,10 +3472,27 @@ async fn optional_questions_may_be_left_blank_but_required_ones_may_not() {
         .expect_err("a required question needs an answer");
     assert_eq!(rejected.to_wire_rejection().code, RejectionCode::InvalidInput);
 
-    // The optional one can be left blank.
+    // An answer outside the field's limits is refused.
+    let bad_email = BTreeMap::from([
+        ("name".to_string(), vec!["Ada".to_string()]),
+        ("email".to_string(), vec!["not an email".to_string()]),
+    ]);
+    let rejected = daemon
+        .store()
+        .decide_pending_approval(
+            &Principal::Desktop,
+            &request(bad_email, "opt-bad-email"),
+            RemoteApprovalPolicy::AllowAll,
+        )
+        .await
+        .expect_err("an answer must meet the field's format");
+    assert_eq!(rejected.to_wire_rejection().code, RejectionCode::InvalidInput);
+
+    // The optional ones can be left blank, and a valid answer goes through.
     let blank_optional = BTreeMap::from([
         ("name".to_string(), vec!["Ada".to_string()]),
         ("notes".to_string(), Vec::new()),
+        ("email".to_string(), vec!["ada@example.com".to_string()]),
     ]);
     daemon
         .store()

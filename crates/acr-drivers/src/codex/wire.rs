@@ -1240,6 +1240,8 @@ fn normalize_server_request(
                     allow_freeform: q.is_other,
                     is_secret: q.is_secret,
                     optional: false,
+                    default_answers: Vec::new(),
+                    rules: None,
                 })
                 .collect();
             let deadline_at = vendor_deadline_ms(parsed.auto_resolution_ms, emitted_at);

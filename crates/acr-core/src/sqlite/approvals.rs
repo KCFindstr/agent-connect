@@ -815,6 +815,14 @@ impl SqliteStore {
                             }
                         }
                     }
+                    if let Some(rules) = &q.rules {
+                        if let Err(problem) = rules.check(ans) {
+                            return Err(CoreError::rejected(
+                                RejectionCode::InvalidInput,
+                                format!("answer for question `{}` {problem}", q.question_id),
+                            ));
+                        }
+                    }
                     // Derive secrecy strictly from stored question definition, never client flag (P1-14).
                     if q.is_secret {
                         redacted_answers.insert(
