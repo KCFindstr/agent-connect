@@ -580,6 +580,9 @@ pub struct CodexNormalizerState {
     pub bucket_exhausted: HashMap<String, bool>,
     pub active_bg_tasks: HashSet<String>,
     pub usage_frame_seq: u64,
+    /// Server requests this driver doesn't handle, to be answered with "method not found" so
+    /// Codex doesn't wait on them. Bounded; the session drains it after each frame.
+    pub unhandled_server_requests: Vec<NativeRequestId>,
 }
 
 impl CodexNormalizerState {
@@ -1311,8 +1314,22 @@ fn normalize_server_request(
                 },
             )]
         }
-        _ => Vec::new(),
+        _ => {
+            if state.unhandled_server_requests.len() < 32 {
+                state.unhandled_server_requests.push(native_id);
+            }
+            Vec::new()
+        }
     }
+}
+
+/// The JSON-RPC error answering a server request this driver doesn't handle.
+pub fn codex_method_not_found_reply(id: &NativeRequestId) -> Value {
+    let id = match id {
+        NativeRequestId::Int { value } => json!(value),
+        NativeRequestId::Str { value } => json!(value),
+    };
+    json!({ "id": id, "error": { "code": -32601, "message": "Method not found" } })
 }
 
 fn codex_turn_model_event(
@@ -2693,27 +2710,7 @@ fn normalize_item_started(
         "webSearch" => {
             let query = item["query"].as_str().unwrap_or_default();
             state.insert_item_summary(item_id.clone(), query.to_owned());
-            let input = json!({ "query": redact_sensitive_text(query) });
-            let parsed_command = Some(crate::tool_parser::ToolCommandParser::parse_command(
-                &crate::tool_parser::CODEX_TOOL_PARSER,
-                &crate::tool_parser::ToolCommandContext {
-                    tool_name: "webSearch",
-                    native_name: Some("webSearch"),
-                    title: None,
-                    category: None,
-                    input: &input,
-                    locations: None,
-                },
-            ));
-            return push(DriverEvent::ToolStarted {
-                turn_id,
-                child_id,
-                tool_call_id: item_id,
-                tool_name: "webSearch".to_string(),
-                input,
-                category: None,
-                parsed_command,
-            });
+            return push(codex_web_search_started(turn_id, child_id, item_id, query));
         }
         _ => {}
     }
@@ -3152,6 +3149,35 @@ fn extract_codex_mcp_output(item: &Value) -> Option<String> {
     }
 }
 
+fn codex_web_search_started(
+    turn_id: String,
+    child_id: Option<String>,
+    item_id: String,
+    query: &str,
+) -> DriverEvent {
+    let input = json!({ "query": redact_sensitive_text(query) });
+    let parsed_command = Some(crate::tool_parser::ToolCommandParser::parse_command(
+        &crate::tool_parser::CODEX_TOOL_PARSER,
+        &crate::tool_parser::ToolCommandContext {
+            tool_name: "webSearch",
+            native_name: Some("webSearch"),
+            title: None,
+            category: None,
+            input: &input,
+            locations: None,
+        },
+    ));
+    DriverEvent::ToolStarted {
+        turn_id,
+        child_id,
+        tool_call_id: item_id,
+        tool_name: "webSearch".to_string(),
+        input,
+        category: None,
+        parsed_command,
+    }
+}
+
 fn normalize_item_completed(
     fence: &SessionFence,
     state: &mut CodexNormalizerState,
@@ -3297,6 +3323,31 @@ fn normalize_item_completed(
             ));
         }
         "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+            // Codex starts a web search before it knows the query and fills it in when the
+            // item completes. Restate the card's input then, so it doesn't stay empty.
+            if item_type == "webSearch" {
+                let query = item["query"].as_str().unwrap_or_default().trim();
+                if !query.is_empty()
+                    && state.item_summaries.get(&item_id).map(String::as_str) != Some(query)
+                {
+                    state.insert_item_summary(item_id.clone(), query.to_owned());
+                    out.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: thread_scope.clone(),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event: codex_web_search_started(
+                                turn_id.clone(),
+                                child_id.clone(),
+                                item_id.clone(),
+                                query,
+                            ),
+                        },
+                    ));
+                }
+            }
             if item_type == "commandExecution" && state.active_bg_tasks.remove(&item_id) {
                 let bg_status = match item.get("status").and_then(Value::as_str) {
                     Some("failed" | "error") => acr_core::runtime::BackgroundTaskStatus::Failed,
@@ -3862,6 +3913,24 @@ mod thinking_tests {
         assert!(
             matches!(&search[..], [DriverEvent::ToolStarted { tool_name, input, .. }]
             if tool_name == "webSearch" && input["query"] == "rust serde")
+        );
+        // Codex fills the query in only when the search completes.
+        run(
+            &mut state,
+            "item/started",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"webSearch","id":"w2","query":""}}),
+        );
+        let done = run(
+            &mut state,
+            "item/completed",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"webSearch","id":"w2","query":"tokio duplex"}}),
+        );
+        assert!(
+            matches!(&done[..], [
+                DriverEvent::ToolStarted { tool_call_id, input, .. },
+                DriverEvent::ToolCompleted { tool_call_id: done_id, succeeded: true, .. },
+            ] if tool_call_id == "w2" && input["query"] == "tokio duplex" && done_id == "w2"),
+            "{done:?}"
         );
         let command = run(
             &mut state,

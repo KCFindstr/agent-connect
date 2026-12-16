@@ -763,7 +763,7 @@ impl CodexDriver {
                         staged_frames,
                     } => {
                         for frame in staged_frames {
-                            if let Err(err) = process_frame(
+                            let processed = process_frame(
                                 frame,
                                 bound_fence.clone(),
                                 Arc::clone(&pub_norm),
@@ -776,8 +776,11 @@ impl CodexDriver {
                                 Arc::clone(&pub_ack_gate),
                                 false,
                             )
-                            .await
-                            {
+                            .await;
+                            if processed.is_ok() {
+                                refuse_unhandled_codex_requests(&pub_norm, &pub_writer).await;
+                            }
+                            if let Err(err) = processed {
                                 let reason = format!("codex control publisher faulted: {err}");
                                 pub_queue_task.mark_faulted();
                                 let _ = pub_reader_cancel.send(true);
@@ -802,7 +805,7 @@ impl CodexDriver {
                     }
                     PublisherMsg::LiveFrame { frame, .. } => {
                         let fence_snap = pub_fence.lock().await.clone();
-                        if let Err(err) = process_frame(
+                        let processed = process_frame(
                             frame,
                             fence_snap.clone(),
                             Arc::clone(&pub_norm),
@@ -815,8 +818,11 @@ impl CodexDriver {
                             Arc::clone(&pub_ack_gate),
                             true,
                         )
-                        .await
-                        {
+                        .await;
+                        if processed.is_ok() {
+                            refuse_unhandled_codex_requests(&pub_norm, &pub_writer).await;
+                        }
+                        if let Err(err) = processed {
                             let reason = format!("codex control publisher faulted: {err}");
                             pub_queue_task.mark_faulted();
                             let _ = pub_reader_cancel.send(true);
@@ -4012,6 +4018,21 @@ fn verified_untrusted_config(response: &Value) -> bool {
     }) && origins.values().all(|origin| !source(origin))
 }
 
+/// Answers the server requests the last frame left unhandled with "method not found", so Codex
+/// doesn't wait on a reply that never comes.
+async fn refuse_unhandled_codex_requests(
+    norm: &Arc<Mutex<CodexNormalizerState>>,
+    writer: &NdjsonWriterHandle,
+) {
+    let ids: Vec<NativeRequestId> = norm.lock().await.unhandled_server_requests.drain(..).collect();
+    for id in ids {
+        tracing::debug!(request_id = ?id, "refusing unhandled Codex server request");
+        if let Err(err) = writer.try_send_json(&wire::codex_method_not_found_reply(&id)) {
+            tracing::debug!("codex method-not-found reply not sent: {err}");
+        }
+    }
+}
+
 fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
     let mut args = vec![
         "app-server".into(),
@@ -4766,6 +4787,79 @@ mod fork_bootstrap_tests {
         drop(session);
         let seen = server.await.unwrap();
         (fence, seen, bound_sid, fell_back)
+    }
+
+    #[tokio::test]
+    async fn unhandled_server_requests_are_answered_with_method_not_found() {
+        let (client_out, server_in) = tokio::io::duplex(65536);
+        let (server_out, client_in) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_out).lines();
+            let mut writer = server_in;
+            while let Ok(Ok(Some(line))) =
+                tokio::time::timeout(Duration::from_secs(5), reader.next_line()).await
+            {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    // A reply from the driver: the answer to our own request.
+                    if frame.get("id") == Some(&json!("srv-1")) {
+                        return Some(frame);
+                    }
+                    continue;
+                };
+                let Some(id) = frame.get("id").cloned() else {
+                    continue;
+                };
+                let reply = match method {
+                    "initialize" => json!({"id": id, "result": {"userAgent": "codex/test"}}),
+                    "thread/start" => {
+                        json!({"id": id, "result": {"thread": {"id": "thread-1"}}})
+                    }
+                    "skills/list" => json!({"id": id, "result": {"data": []}}),
+                    _ => json!({"id": id, "result": {}}),
+                };
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if method == "thread/start" {
+                    let ask = json!({"id": "srv-1", "method": "item/tool/call", "params": {"threadId": "thread-1"}});
+                    writer
+                        .write_all(format!("{ask}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                writer.flush().await.unwrap();
+            }
+            None
+        });
+        let req = DriverLaunchRequest {
+            connection_id: "conn-codex-unknown".into(),
+            seat_id: "seat-codex-unknown".into(),
+            harness: HarnessKind::Codex,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/codex-unknown".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44200,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, _channels) = CodexDriver::new()
+            .spawn_with_duplex(req, "0.119.0".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn codex duplex");
+        let answer = server.await.unwrap();
+        drop(session);
+        let answer = answer.expect("the driver answers the unknown request");
+        assert_eq!(answer["error"]["code"], -32601);
     }
 
     #[tokio::test]
