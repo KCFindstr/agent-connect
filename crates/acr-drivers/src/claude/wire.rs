@@ -188,9 +188,19 @@ pub enum ClaudeInboundControlBody {
         blocked_path: Option<String>,
         tool_use_id: Option<String>,
     },
-    McpElicitation {
-        server_name: Option<String>,
+    /// An MCP server asks the user for input. Claude Code 2.1.346 sends subtype `elicitation`
+    /// with `mcp_server_name`; the older spellings are kept as aliases.
+    #[serde(alias = "mcp_elicitation")]
+    Elicitation {
+        #[serde(alias = "server_name")]
+        mcp_server_name: Option<String>,
         message: Option<String>,
+        /// `form` (fields in `requested_schema`) or `url` (the user opens a page).
+        mode: Option<String>,
+        url: Option<String>,
+        requested_schema: Option<Value>,
+        #[serde(default)]
+        property_order: Vec<String>,
     },
     #[serde(other)]
     Other,
@@ -983,6 +993,9 @@ pub struct PendingClaudeControlRequest {
     pub original_input: Value,
     pub is_ask_user_question: bool,
     pub is_mcp_elicitation: bool,
+    /// Fields of a form elicitation, answered through `SubmitUserInput`. Empty for every other
+    /// request, including an elicitation that only asks the user to accept or decline.
+    pub elicitation_fields: Vec<ClaudeElicitationField>,
     pub offered_choices: Vec<OfferedApprovalChoice>,
     pub question_multi_select: BTreeMap<String, bool>,
     /// Map of `question_id -> (offered_option_ids, allow_freeform)` (`P0.4`).
@@ -1385,6 +1398,7 @@ pub fn normalize_claude_frame(
                                 original_input: input,
                                 is_ask_user_question: true,
                                 is_mcp_elicitation: false,
+                                elicitation_fields: Vec::new(),
                                 offered_choices: Vec::new(),
                                 question_multi_select: q_multi,
                                 question_options: q_opts,
@@ -1447,6 +1461,7 @@ pub fn normalize_claude_frame(
                                 original_input: input,
                                 is_ask_user_question: false,
                                 is_mcp_elicitation: false,
+                                elicitation_fields: Vec::new(),
                                 offered_choices: choices.clone(),
                                 question_multi_select: BTreeMap::new(),
                                 question_options: BTreeMap::new(),
@@ -1485,18 +1500,78 @@ pub fn normalize_claude_frame(
                         ));
                     }
                 }
-                ClaudeInboundControlBody::McpElicitation {
-                    server_name,
+                ClaudeInboundControlBody::Elicitation {
+                    mcp_server_name,
                     message,
+                    mode,
+                    url,
+                    requested_schema,
+                    property_order,
                 } => {
+                    let server = mcp_server_name.unwrap_or_else(|| "mcp".to_string());
+                    let message = redact_sensitive_text(
+                        message.as_deref().unwrap_or("MCP elicitation prompt"),
+                    );
+                    let is_url = mode.as_deref() == Some("url");
+                    let (questions, fields) = match (&requested_schema, is_url) {
+                        (Some(schema), false) => elicitation_form(schema, &property_order),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    if !fields.is_empty() {
+                        // A form: the user answers its fields, and the reply carries them.
+                        if !state.try_register_control_request(
+                            native_id.clone(),
+                            PendingClaudeControlRequest {
+                                tool_name: server.clone(),
+                                original_input: Value::Null,
+                                is_ask_user_question: false,
+                                is_mcp_elicitation: true,
+                                elicitation_fields: fields,
+                                offered_choices: Vec::new(),
+                                question_multi_select: BTreeMap::new(),
+                                question_options: BTreeMap::new(),
+                                revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                                    false,
+                                )),
+                                claimed: false,
+                            },
+                        ) {
+                            return Ok(out);
+                        }
+                        out.push((
+                            true,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Lead,
+                                origin,
+                                emitted_at: now,
+                                event: DriverEvent::UserInputRequested {
+                                    payload: UserInputRequestPayload {
+                                        native_request_id: native_id,
+                                        child_id: None,
+                                        thread_id: fence.harness_session_id.clone(),
+                                        turn_id: Some(state.current_turn_id()),
+                                        title: crate::edit_report::bounded(
+                                            &format!("{server}: {message}"),
+                                            512,
+                                        ),
+                                        questions,
+                                        deadline_at: None,
+                                    },
+                                },
+                            },
+                        ));
+                        return Ok(out);
+                    }
                     let choices = standard_claude_choices();
                     if !state.try_register_control_request(
                         native_id.clone(),
                         PendingClaudeControlRequest {
-                            tool_name: server_name.clone().unwrap_or_else(|| "mcp".to_string()),
+                            tool_name: server.clone(),
                             original_input: Value::Null,
                             is_ask_user_question: false,
                             is_mcp_elicitation: true,
+                            elicitation_fields: Vec::new(),
                             offered_choices: choices.clone(),
                             question_multi_select: BTreeMap::new(),
                             question_options: BTreeMap::new(),
@@ -1506,6 +1581,10 @@ pub fn normalize_claude_frame(
                     ) {
                         return Ok(out);
                     }
+                    let canonical_payload = match url.filter(|_| is_url) {
+                        Some(url) => format!("{message}\n\n{}", redact_sensitive_text(&url)),
+                        None => message,
+                    };
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -1521,12 +1600,8 @@ pub fn normalize_claude_frame(
                                     thread_id: fence.harness_session_id.clone(),
                                     turn_id: Some(state.current_turn_id()),
                                     item_id: None,
-                                    title: format!(
-                                        "MCP Elicitation ({})",
-                                        server_name.unwrap_or_else(|| "mcp".to_string())
-                                    ),
-                                    canonical_payload: message
-                                        .unwrap_or_else(|| "MCP elicitation prompt".to_string()),
+                                    title: format!("MCP Elicitation ({server})"),
+                                    canonical_payload,
                                     cwd: None,
                                     risk_class: ApprovalRiskClass::Medium,
                                     offered_choices: choices,
@@ -3500,6 +3575,246 @@ fn classify_claude_tool_risk(tool_name: &str, payload: &str) -> ApprovalRiskClas
     }
 }
 
+/// What kind of value one field of an MCP elicitation form takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeElicitationValueKind {
+    Text,
+    Number,
+    Integer,
+    Boolean,
+    Choice,
+    MultiChoice,
+}
+
+/// One field of an MCP elicitation form, kept to validate and type the user's answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeElicitationField {
+    pub id: String,
+    pub kind: ClaudeElicitationValueKind,
+    pub required: bool,
+    pub options: Vec<String>,
+}
+
+const MAX_ELICITATION_FIELDS: usize = 32;
+
+fn elicitation_choice_options(schema: &Value) -> Vec<InteractiveQuestionOption> {
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let names = schema.get("enumNames").and_then(Value::as_array);
+        return values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, value)| {
+                let id = value.as_str()?.to_string();
+                let label = names
+                    .and_then(|names| names.get(idx))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                Some(InteractiveQuestionOption {
+                    id,
+                    label,
+                    description: None,
+                })
+            })
+            .collect();
+    }
+    schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry.get("const")?.as_str()?.to_string();
+                    let label = entry
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    Some(InteractiveQuestionOption {
+                        id,
+                        label,
+                        description: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Turns an MCP elicitation `requested_schema` into questions, in `property_order` where given.
+fn elicitation_form(
+    schema: &Value,
+    property_order: &[String],
+) -> (Vec<InteractiveQuestion>, Vec<ClaudeElicitationField>) {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return (Vec::new(), Vec::new());
+    };
+    let required: HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut names: Vec<&String> = property_order
+        .iter()
+        .filter(|name| properties.contains_key(name.as_str()))
+        .collect();
+    let mut rest: Vec<&String> = properties.keys().filter(|name| !names.contains(name)).collect();
+    rest.sort();
+    names.extend(rest);
+
+    let mut questions = Vec::new();
+    let mut fields = Vec::new();
+    for name in names.into_iter().take(MAX_ELICITATION_FIELDS) {
+        let prop = &properties[name.as_str()];
+        let declared = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+        let (kind, options) = match declared {
+            "boolean" => (
+                ClaudeElicitationValueKind::Boolean,
+                vec![
+                    InteractiveQuestionOption {
+                        id: "true".into(),
+                        label: "Yes".into(),
+                        description: None,
+                    },
+                    InteractiveQuestionOption {
+                        id: "false".into(),
+                        label: "No".into(),
+                        description: None,
+                    },
+                ],
+            ),
+            "number" => (ClaudeElicitationValueKind::Number, Vec::new()),
+            "integer" => (ClaudeElicitationValueKind::Integer, Vec::new()),
+            "array" => (
+                ClaudeElicitationValueKind::MultiChoice,
+                prop.get("items")
+                    .map(elicitation_choice_options)
+                    .unwrap_or_default(),
+            ),
+            _ => {
+                let options = elicitation_choice_options(prop);
+                if options.is_empty() {
+                    (ClaudeElicitationValueKind::Text, options)
+                } else {
+                    (ClaudeElicitationValueKind::Choice, options)
+                }
+            }
+        };
+        let title = prop
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(name.as_str());
+        let prompt = match prop.get("description").and_then(Value::as_str) {
+            Some(description) if !description.is_empty() => format!("{title}: {description}"),
+            _ => title.to_string(),
+        };
+        let lower = format!("{name} {prompt}").to_ascii_lowercase();
+        let is_secret = prop.get("format").and_then(Value::as_str) == Some("password")
+            || ["password", "api key", "api_key", "secret", "passphrase", "token"]
+                .iter()
+                .any(|word| lower.contains(word));
+        let choice_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
+        questions.push(InteractiveQuestion {
+            question_id: name.clone(),
+            prompt: redact_sensitive_text(&prompt),
+            allow_freeform: options.is_empty(),
+            multi_select: kind == ClaudeElicitationValueKind::MultiChoice,
+            options,
+            is_secret,
+        });
+        fields.push(ClaudeElicitationField {
+            id: name.clone(),
+            kind,
+            required: required.contains(name.as_str()),
+            options: choice_ids,
+        });
+    }
+    (questions, fields)
+}
+
+/// Builds the `accept` reply for a form elicitation, typing each answer as its schema asks.
+fn build_claude_elicitation_form_reply(
+    request_id: String,
+    pending: &PendingClaudeControlRequest,
+    answers: BTreeMap<String, Vec<String>>,
+) -> DriverResult<ClaudeControlResponseOut> {
+    let invalid = |message: String| DriverError::InvalidApprovalChoice(message);
+    if let Some(unknown) = answers
+        .keys()
+        .find(|key| !pending.elicitation_fields.iter().any(|field| &field.id == *key))
+    {
+        return Err(invalid(format!("unknown elicitation field `{unknown}`")));
+    }
+    let mut content = serde_json::Map::new();
+    for field in &pending.elicitation_fields {
+        let values: Vec<&str> = answers
+            .get(&field.id)
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if values.is_empty() {
+            if field.required {
+                return Err(invalid(format!(
+                    "elicitation field `{}` is required",
+                    field.id
+                )));
+            }
+            continue;
+        }
+        if field.kind != ClaudeElicitationValueKind::MultiChoice && values.len() > 1 {
+            return Err(invalid(format!(
+                "elicitation field `{}` takes one value",
+                field.id
+            )));
+        }
+        if !field.options.is_empty() {
+            if let Some(bad) = values
+                .iter()
+                .find(|value| !field.options.iter().any(|option| option == *value))
+            {
+                return Err(invalid(format!(
+                    "`{bad}` was not offered for elicitation field `{}`",
+                    field.id
+                )));
+            }
+        }
+        let value = values[0];
+        let typed = match field.kind {
+            ClaudeElicitationValueKind::Text | ClaudeElicitationValueKind::Choice => json!(value),
+            ClaudeElicitationValueKind::Boolean => json!(value == "true"),
+            ClaudeElicitationValueKind::MultiChoice => json!(values),
+            ClaudeElicitationValueKind::Integer => json!(value.parse::<i64>().map_err(|_| {
+                invalid(format!("elicitation field `{}` needs a whole number", field.id))
+            })?),
+            ClaudeElicitationValueKind::Number => {
+                let number = value
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .ok_or_else(|| {
+                        invalid(format!("elicitation field `{}` needs a number", field.id))
+                    })?;
+                Value::Number(number)
+            }
+        };
+        content.insert(field.id.clone(), typed);
+    }
+    Ok(ClaudeControlResponseOut {
+        kind: "control_response",
+        response: ClaudeControlResponseInnerOut::Success {
+            request_id,
+            response: json!({ "action": "accept", "content": content }),
+        },
+    })
+}
+
 fn standard_claude_choices() -> Vec<OfferedApprovalChoice> {
     vec![
         OfferedApprovalChoice {
@@ -3864,6 +4179,16 @@ pub fn build_validated_claude_approval_reply(
         }
     }
     let body = if pending.is_mcp_elicitation {
+        if !pending.elicitation_fields.is_empty()
+            && matches!(
+                choice,
+                ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways
+            )
+        {
+            return Err(DriverError::InvalidApprovalChoice(
+                "an MCP elicitation form is accepted by submitting its answers".into(),
+            ));
+        }
         let action = match choice {
             ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways => "accept",
             ApprovalChoice::Cancel => "cancel",
@@ -3904,6 +4229,9 @@ pub fn build_validated_claude_user_input_reply(
     pending: &PendingClaudeControlRequest,
     answers: BTreeMap<String, Vec<String>>,
 ) -> DriverResult<ClaudeControlResponseOut> {
+    if pending.is_mcp_elicitation && !pending.elicitation_fields.is_empty() {
+        return build_claude_elicitation_form_reply(request_id, pending, answers);
+    }
     if !pending.is_ask_user_question {
         return Err(DriverError::InvalidApprovalChoice(
             "cannot resolve tool approval via SubmitUserInput".into(),
@@ -4307,6 +4635,152 @@ mod thinking_tests {
         assert_eq!(reply["type"], "control_response");
         assert_eq!(reply["response"]["subtype"], "error");
         assert_eq!(reply["response"]["request_id"], "req-hook");
+    }
+
+    fn elicitation_frame(id: &str, request: Value) -> Value {
+        json!({ "type": "control_request", "request_id": id, "request": request })
+    }
+
+    fn pending_for<'a>(
+        state: &'a ClaudeNormalizerState,
+        id: &str,
+    ) -> &'a PendingClaudeControlRequest {
+        state
+            .pending_control_requests
+            .get(&NativeRequestId::Str { value: id.into() })
+            .expect("pending elicitation")
+    }
+
+    #[test]
+    fn form_elicitations_become_questions_and_reply_with_typed_content() {
+        let mut state = ClaudeNormalizerState::default();
+        // The frame as Claude Code 2.1.346 sends it.
+        let events = run(
+            &mut state,
+            elicitation_frame(
+                "req-form",
+                json!({
+                    "subtype": "elicitation",
+                    "mcp_server_name": "probe",
+                    "message": "Pick a color",
+                    "mode": "form",
+                    "requested_schema": {
+                        "type": "object",
+                        "properties": {
+                            "notes": { "type": "string", "title": "Notes" },
+                            "color": { "type": "string", "enum": ["red", "blue"], "enumNames": ["Red", "Blue"] },
+                            "count": { "type": "integer" },
+                            "ratio": { "type": "number" },
+                            "loud": { "type": "boolean" },
+                            "tags": { "type": "array", "items": { "anyOf": [ { "const": "a", "title": "A" }, { "const": "b", "title": "B" } ] } }
+                        },
+                        "required": ["color", "count"]
+                    },
+                    "property_order": ["color", "count"]
+                }),
+            ),
+        );
+        let [DriverEvent::UserInputRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "probe: Pick a color");
+        let ids: Vec<&str> = payload.questions.iter().map(|q| q.question_id.as_str()).collect();
+        assert_eq!(ids, ["color", "count", "loud", "notes", "ratio", "tags"]);
+        let color = &payload.questions[0];
+        assert!(!color.allow_freeform && !color.multi_select);
+        assert_eq!(color.options[1].label, "Blue");
+        assert!(payload.questions[5].multi_select);
+        assert!(payload.questions[3].allow_freeform);
+
+        let pending = pending_for(&state, "req-form");
+        let answers = BTreeMap::from([
+            ("color".to_string(), vec!["blue".to_string()]),
+            ("count".to_string(), vec!["3".to_string()]),
+            ("ratio".to_string(), vec!["0.5".to_string()]),
+            ("loud".to_string(), vec!["false".to_string()]),
+            ("tags".to_string(), vec!["a".to_string(), "b".to_string()]),
+            ("notes".to_string(), vec!["  ".to_string()]),
+        ]);
+        let reply = serde_json::to_value(
+            build_validated_claude_user_input_reply("req-form".into(), pending, answers).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["response"]["subtype"], "success");
+        assert_eq!(
+            reply["response"]["response"],
+            json!({
+                "action": "accept",
+                "content": { "color": "blue", "count": 3, "ratio": 0.5, "loud": false, "tags": ["a", "b"] }
+            })
+        );
+
+        // Answers the form didn't offer, or leave out, are refused.
+        for bad in [
+            BTreeMap::from([("color".to_string(), vec!["green".to_string()]), ("count".to_string(), vec!["1".to_string()])]),
+            BTreeMap::from([("color".to_string(), vec!["red".to_string()]), ("count".to_string(), vec!["1.5".to_string()])]),
+            BTreeMap::from([("color".to_string(), vec!["red".to_string()])]),
+            BTreeMap::from([("color".to_string(), vec!["red".to_string()]), ("count".to_string(), vec!["1".to_string()]), ("other".to_string(), vec!["x".to_string()])]),
+        ] {
+            assert!(build_validated_claude_user_input_reply("req-form".into(), pending, bad).is_err());
+        }
+
+        // Cancel and decline still work, and a plain allow can't skip the fields.
+        let cancel = serde_json::to_value(
+            build_validated_claude_approval_reply("req-form".into(), pending, None, ApprovalChoice::Cancel).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancel["response"]["response"], json!({ "action": "cancel" }));
+        let decline = serde_json::to_value(
+            build_validated_claude_approval_reply("req-form".into(), pending, None, ApprovalChoice::RejectOnce).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decline["response"]["response"], json!({ "action": "decline" }));
+        assert!(build_validated_claude_approval_reply("req-form".into(), pending, None, ApprovalChoice::AllowOnce).is_err());
+    }
+
+    #[test]
+    fn url_and_empty_elicitations_stay_accept_or_decline() {
+        let mut state = ClaudeNormalizerState::default();
+        let events = run(
+            &mut state,
+            elicitation_frame(
+                "req-url",
+                json!({
+                    "subtype": "elicitation",
+                    "mcp_server_name": "probe",
+                    "message": "Sign in to continue",
+                    "mode": "url",
+                    "url": "https://example.com/login"
+                }),
+            ),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "MCP Elicitation (probe)");
+        assert!(payload.canonical_payload.contains("https://example.com/login"));
+        let accept = serde_json::to_value(
+            build_validated_claude_approval_reply(
+                "req-url".into(),
+                pending_for(&state, "req-url"),
+                Some("allow"),
+                ApprovalChoice::AllowOnce,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(accept["response"]["response"], json!({ "action": "accept" }));
+
+        // The older spelling still parses.
+        let legacy = run(
+            &mut state,
+            elicitation_frame(
+                "req-old",
+                json!({ "subtype": "mcp_elicitation", "server_name": "old", "message": "Continue?" }),
+            ),
+        );
+        assert!(matches!(&legacy[..], [DriverEvent::ApprovalRequested { payload }] if payload.title == "MCP Elicitation (old)"));
+        assert!(state.automatic_replies.is_empty());
     }
 
     #[test]
