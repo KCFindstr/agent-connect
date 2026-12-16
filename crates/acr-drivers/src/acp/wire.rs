@@ -1241,9 +1241,72 @@ pub enum AcpBgToolKind {
     },
 }
 
+/// What a tool card showed when it started, so a later `tool_call_update` that brings the title or
+/// the input (Gemini sends the title late, opencode sends `rawInput: {}` until the call runs) can
+/// fill the card in instead of leaving it as a blank "Tool".
+#[derive(Debug, Clone)]
+pub struct StartedAcpToolCard {
+    turn_id: String,
+    name: Option<String>,
+    title: Option<String>,
+    kind: Option<String>,
+    /// Redacted, as the card holds it.
+    input: Value,
+    locations: Option<Value>,
+}
+
+/// Open tool cards remembered for late titles and inputs.
+const MAX_STARTED_TOOL_CARDS: usize = 512;
+
+/// Merges what a `tool_call_update` adds to a started card. Returns the card to show again when
+/// its title, kind, input or locations changed; an empty `{}` input never replaces a real one.
+fn refresh_started_tool_card(
+    state: &mut AcpNormalizerState,
+    tool_call_id: &str,
+    title: Option<&str>,
+    kind: Option<&str>,
+    input: Option<&Value>,
+    locations: Option<&Value>,
+) -> Option<StartedAcpToolCard> {
+    let card = state.started_tool_cards.get_mut(tool_call_id)?;
+    let mut changed = false;
+    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        if card.title.as_deref() != Some(title) {
+            card.title = Some(title.to_owned());
+            changed = true;
+        }
+    }
+    if let Some(kind) = kind.filter(|kind| !kind.trim().is_empty()) {
+        if card.kind.as_deref() != Some(kind) {
+            card.kind = Some(kind.to_owned());
+            changed = true;
+        }
+    }
+    let has_content = |value: &&Value| match value {
+        Value::Null => false,
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    };
+    if let Some(input) = input.filter(has_content) {
+        let redacted = redact_json_value(input);
+        if redacted != card.input {
+            card.input = redacted;
+            changed = true;
+        }
+    }
+    if let Some(locations) = locations.filter(has_content) {
+        if card.locations.as_ref() != Some(locations) {
+            card.locations = Some(locations.clone());
+            changed = true;
+        }
+    }
+    changed.then(|| card.clone())
+}
+
 /// Stateful per-session ACP normalizer shared between live `GenericAcpDriver` and M0 fixtures.
 #[derive(Debug, Default)]
 pub struct AcpNormalizerState {
+    pub started_tool_cards: HashMap<String, StartedAcpToolCard>,
     pub approval_mode: ApprovalMode,
     pub review_plan_supported: bool,
     pub review_plan_active: bool,
@@ -2305,6 +2368,24 @@ pub fn normalize_acp_frame(
                             },
                         ),
                     );
+                    if !matches!(
+                        status.as_deref(),
+                        Some("completed" | "failed" | "cancelled")
+                    ) && (state.started_tool_cards.len() < MAX_STARTED_TOOL_CARDS
+                        || state.started_tool_cards.contains_key(&tool_call_id))
+                    {
+                        state.started_tool_cards.insert(
+                            tool_call_id.clone(),
+                            StartedAcpToolCard {
+                                turn_id: turn_id.clone(),
+                                name: name.clone(),
+                                title: title.clone(),
+                                kind: kind.clone(),
+                                input: redacted_input.clone(),
+                                locations: locations.clone(),
+                            },
+                        );
+                    }
                     out.events.push((
                         false,
                         FencedDriverEvent {
@@ -2370,14 +2451,14 @@ pub fn normalize_acp_frame(
             AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 name: _,
-                args: _,
+                args,
                 status,
                 title,
-                kind: _,
+                kind,
                 raw_input,
+                locations,
                 raw_output,
                 content,
-                ..
             } => {
                 if state.suppressed_tool_call_ids.contains(&tool_call_id) {
                     if matches!(
@@ -2508,6 +2589,57 @@ pub fn normalize_acp_frame(
                         }
                     }
                     return out;
+                }
+                if let Some(card) = refresh_started_tool_card(
+                    state,
+                    &tool_call_id,
+                    title.as_deref(),
+                    kind.as_deref(),
+                    raw_input.as_ref().or(args.as_ref()),
+                    locations.as_ref(),
+                ) {
+                    let tool_name = card
+                        .title
+                        .clone()
+                        .or_else(|| card.name.clone())
+                        .or_else(|| card.kind.clone())
+                        .unwrap_or_else(|| "tool".to_string());
+                    let parsed_command = Some(
+                        crate::tool_parser::acp_tool_parser(state.vendor).parse_command(
+                            &crate::tool_parser::ToolCommandContext {
+                                tool_name: &tool_name,
+                                native_name: card.name.as_deref(),
+                                title: card.title.as_deref(),
+                                category: card.kind.as_deref(),
+                                input: &card.input,
+                                locations: card.locations.as_ref(),
+                            },
+                        ),
+                    );
+                    out.events.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::ToolStarted {
+                                turn_id: card.turn_id,
+                                child_id: None,
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name,
+                                input: card.input,
+                                category: card.kind,
+                                parsed_command,
+                            },
+                        },
+                    ));
+                }
+                if matches!(
+                    status.as_deref(),
+                    Some("completed" | "failed" | "cancelled")
+                ) {
+                    state.started_tool_cards.remove(&tool_call_id);
                 }
                 let raw_content = content;
                 let diff_content = raw_content.as_ref().filter(|c| acp_has_diff(c)).cloned();

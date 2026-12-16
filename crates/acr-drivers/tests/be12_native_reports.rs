@@ -121,3 +121,76 @@ fn acp_commands_are_scoped_and_edits_wait_for_successful_completion() {
     );
     assert!(completed.iter().any(|(_, f)| matches!(&f.event, DriverEvent::FileEdited { path, whole_file: true, .. } if path == "demo.txt")));
 }
+
+#[test]
+fn acp_tool_cards_take_a_title_and_input_that_arrive_later() {
+    let mut state = AcpNormalizerState {
+        bound_session_id: Some("session".into()),
+        active_turn_id: Some("turn".into()),
+        ..Default::default()
+    };
+    let update = |state: &mut AcpNormalizerState, message| {
+        let f = serde_json::from_value(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"session","update":message}}))
+        .unwrap();
+        normalize_acp_frame(&fence(), state, &f).events
+    };
+    let started = |events: &[(bool, acr_drivers::protocol::FencedDriverEvent)]| {
+        events
+            .iter()
+            .filter_map(|(_, f)| match &f.event {
+                DriverEvent::ToolStarted {
+                    tool_call_id,
+                    tool_name,
+                    input,
+                    ..
+                } => Some((tool_call_id.clone(), tool_name.clone(), input.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Starts with no title and an empty input.
+    let first = update(
+        &mut state,
+        json!({"sessionUpdate":"tool_call","toolCallId":"call-1","kind":"execute","status":"pending","rawInput":{}}),
+    );
+    assert_eq!(started(&first).len(), 1);
+
+    // The update fills the card in.
+    let filled = update(
+        &mut state,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress",
+            "title":"echo hello","rawInput":{"command":"echo hello"}}),
+    );
+    assert_eq!(
+        started(&filled),
+        vec![(
+            "call-1".to_string(),
+            "echo hello".to_string(),
+            json!({"command":"echo hello"})
+        )]
+    );
+
+    // Repeating the same title, or an empty input, changes nothing.
+    let same = update(
+        &mut state,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"echo hello","rawInput":{}}),
+    );
+    assert!(started(&same).is_empty());
+
+    // Completion closes the card once, and a late update after it is ignored.
+    let done = update(
+        &mut state,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"output":"hello"}}),
+    );
+    assert!(started(&done).is_empty());
+    assert!(done
+        .iter()
+        .any(|(_, f)| matches!(&f.event, DriverEvent::ToolCompleted { tool_call_id, succeeded: true, .. } if tool_call_id == "call-1")));
+    let late = update(
+        &mut state,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"other"}),
+    );
+    assert!(started(&late).is_empty());
+}
