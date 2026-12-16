@@ -1187,11 +1187,7 @@ fn extract_payload_text(input: &PromptInputEnvelope) -> String {
     match input {
         PromptInputEnvelope::LiteralPrompt { text, .. } => text.clone(),
         PromptInputEnvelope::RegistryCommand { request } => {
-            match crate::command_registry::native_turn_spelling(&request.command_id) {
-                Some(command) if request.args.is_empty() => command,
-                Some(command) => format!("{command} {}", request.args),
-                None => format!("{} {}", request.command_id, request.args),
-            }
+            crate::command_registry::command_display_text(&request.command_id, &request.args)
         }
     }
 }

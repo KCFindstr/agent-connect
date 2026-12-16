@@ -1236,6 +1236,54 @@ async fn queued_slash_command_reports_is_command_and_rejects_live_steer() {
 }
 
 #[tokio::test]
+async fn harness_slash_commands_are_recorded_with_their_native_spelling() {
+    use crate::commands::CommandInvokeRequest;
+    use crate::sqlite::chat::ChatContent;
+
+    let store = store().await;
+    let active = human_turn(&store, A, "cmd-spelling-active").await;
+    let _fence = attach_turn(&store, &active, A, "conn-cmd-spelling").await;
+
+    let ack = store
+        .admit_operation(
+            &Principal::Desktop,
+            &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
+                client_request_id: "req-claude-compact".into(),
+                target: DispatchTarget::Seat { seat_id: A.into() },
+                input: PromptInputEnvelope::RegistryCommand {
+                    request: CommandInvokeRequest {
+                        target_seat_id: A.into(),
+                        catalog_revision: 1,
+                        command_id: "claude:compact".into(),
+                        args: String::new(),
+                        structured_args: None,
+                        client_request_id: "req-claude-compact".into(),
+                    },
+                },
+                expected_turn_id: None,
+                mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .ack;
+
+    // A reload reads this row; it must not show the internal id `claude:compact `.
+    let entry = store
+        .chat_user_entry(&ack.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&entry.content, ChatContent::User { text, .. } if text == "/compact"),
+        "{:?}",
+        entry.content
+    );
+}
+
+#[tokio::test]
 async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
     use crate::sqlite::chat::{ChatContent, ChatHistoryRequest};
 

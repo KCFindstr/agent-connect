@@ -2368,94 +2368,57 @@ impl AcpSession {
             let mut timed_out = false;
             let mut reported_events = Vec::new();
             let mut rpc_error: Option<DriverError> = None;
-            let outcome = match wait_for_lead_prompt(
-                rx,
-                activity_rx,
-                ACP_LEAD_PROMPT_IDLE_TIMEOUT,
-                || {
+            let outcome =
+                match wait_for_lead_prompt(rx, activity_rx, ACP_LEAD_PROMPT_IDLE_TIMEOUT, || {
                     let normalizer = Arc::clone(&normalizer);
                     async move { !normalizer.lock().await.pending_permissions.is_empty() }
-                },
-            )
-            .await
-            {
-                Ok(Ok(Ok(val))) => {
-                    let norm = normalizer.lock().await;
-                    let actual_model =
-                        acp_reported_model(&val).or_else(|| norm.actual_model.clone());
-                    if let Some(model) = &actual_model {
-                        reported_events.push(DriverEvent::TurnModelReported {
-                            turn_id: turn_id.clone(),
-                            actual_model: model.clone(),
-                        });
-                    }
-                    if let Some(sample) = acp_prompt_usage(
-                        &fence,
-                        &turn_id,
-                        &rpc_id,
-                        norm.requested_model.clone(),
-                        actual_model,
-                        &val,
-                        Utc::now(),
-                    ) {
-                        reported_events.push(DriverEvent::UsageReported { sample });
-                    }
-                    match val.get("stopReason").and_then(Value::as_str) {
-                        Some(
-                            "end_turn" | "max_tokens" | "stop_sequence" | "refusal" | "tool_use",
-                        ) => TurnOutcome::Completed,
-                        Some("cancelled") => TurnOutcome::Cancelled,
-                        Some("error" | "failed") => {
-                            let detail = val
-                                .get("error")
-                                .and_then(|e| {
-                                    e.get("message")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| e.as_str())
-                                })
-                                .or_else(|| val.get("message").and_then(Value::as_str))
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(acr_core::redaction::redact_sensitive_text)
-                                .unwrap_or_else(|| {
-                                    "ACP session/prompt reported error stopReason".to_string()
-                                });
-                            TurnOutcome::Failed {
-                                error_message: detail,
-                            }
+                })
+                .await
+                {
+                    Ok(Ok(Ok(val))) => {
+                        let norm = normalizer.lock().await;
+                        let actual_model =
+                            acp_reported_model(&val).or_else(|| norm.actual_model.clone());
+                        if let Some(model) = &actual_model {
+                            reported_events.push(DriverEvent::TurnModelReported {
+                                turn_id: turn_id.clone(),
+                                actual_model: model.clone(),
+                            });
                         }
-                        Some(other) => TurnOutcome::Failed {
-                            error_message: format!(
-                                "ACP session/prompt returned unrecognized stopReason `{other}`"
-                            ),
-                        },
-                        None => TurnOutcome::Failed {
-                            error_message: "ACP session/prompt response missing stopReason"
-                                .to_string(),
-                        },
+                        if let Some(sample) = acp_prompt_usage(
+                            &fence,
+                            &turn_id,
+                            &rpc_id,
+                            norm.requested_model.clone(),
+                            actual_model,
+                            &val,
+                            Utc::now(),
+                        ) {
+                            reported_events.push(DriverEvent::UsageReported { sample });
+                        }
+                        acp_stop_reason_outcome(&val)
                     }
-                }
-                Ok(Ok(Err(err))) => {
-                    let msg = err.to_string();
-                    rpc_error = Some(err);
-                    TurnOutcome::Failed { error_message: msg }
-                }
-                Ok(Err(_)) => TurnOutcome::Interrupted,
-                Err(_) => {
-                    timed_out = true;
-                    pending_cleanup.remove(&rpc_id).await;
-                    // P1.10: Close writer to fence further dispatch because native execution may
-                    // still be running after lead timeout!
-                    writer_timeout_fence.close();
-                    TurnOutcome::Failed {
-                        error_message: if is_steer {
-                            "ACP steer session/prompt timed out".to_string()
-                        } else {
-                            "ACP lead session/prompt timed out".to_string()
-                        },
+                    Ok(Ok(Err(err))) => {
+                        let msg = err.to_string();
+                        rpc_error = Some(err);
+                        TurnOutcome::Failed { error_message: msg }
                     }
-                }
-            };
+                    Ok(Err(_)) => TurnOutcome::Interrupted,
+                    Err(_) => {
+                        timed_out = true;
+                        pending_cleanup.remove(&rpc_id).await;
+                        // P1.10: Close writer to fence further dispatch because native execution may
+                        // still be running after lead timeout!
+                        writer_timeout_fence.close();
+                        TurnOutcome::Failed {
+                            error_message: if is_steer {
+                                "ACP steer session/prompt timed out".to_string()
+                            } else {
+                                "ACP lead session/prompt timed out".to_string()
+                            },
+                        }
+                    }
+                };
 
             let (handed_off, plan, compacting) = {
                 let mut norm = normalizer.lock().await;
@@ -3913,6 +3876,68 @@ fn agy_quota(usage: Option<&Value>) -> Vec<acr_core::harness_health::HarnessQuot
         })
         .take(16)
         .collect()
+}
+
+/// Maps a `session/prompt` result to the turn outcome. The ACP `StopReason` values are
+/// `end_turn`, `max_tokens`, `max_turn_requests`, `refusal` and `cancelled`; hitting a limit or
+/// refusing still ends the turn normally rather than failing it.
+fn acp_stop_reason_outcome(val: &Value) -> TurnOutcome {
+    match val.get("stopReason").and_then(Value::as_str) {
+        Some(
+            "end_turn" | "max_tokens" | "max_turn_requests" | "stop_sequence" | "refusal"
+            | "tool_use",
+        ) => TurnOutcome::Completed,
+        Some("cancelled") => TurnOutcome::Cancelled,
+        Some("error" | "failed") => {
+            let detail = val
+                .get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| e.as_str())
+                })
+                .or_else(|| val.get("message").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(acr_core::redaction::redact_sensitive_text)
+                .unwrap_or_else(|| "ACP session/prompt reported error stopReason".to_string());
+            TurnOutcome::Failed {
+                error_message: detail,
+            }
+        }
+        Some(other) => TurnOutcome::Failed {
+            error_message: format!("ACP session/prompt returned unrecognized stopReason `{other}`"),
+        },
+        None => TurnOutcome::Failed {
+            error_message: "ACP session/prompt response missing stopReason".to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use super::*;
+
+    #[test]
+    fn every_spec_stop_reason_ends_the_turn_without_failing_it() {
+        for reason in ["end_turn", "max_tokens", "max_turn_requests", "refusal"] {
+            assert!(
+                matches!(
+                    acp_stop_reason_outcome(&json!({ "stopReason": reason })),
+                    TurnOutcome::Completed
+                ),
+                "{reason}"
+            );
+        }
+        assert!(matches!(
+            acp_stop_reason_outcome(&json!({ "stopReason": "cancelled" })),
+            TurnOutcome::Cancelled
+        ));
+        assert!(matches!(
+            acp_stop_reason_outcome(&json!({ "stopReason": "error", "message": "busy" })),
+            TurnOutcome::Failed { error_message } if error_message == "busy"
+        ));
+    }
 }
 
 #[cfg(test)]

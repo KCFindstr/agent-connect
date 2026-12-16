@@ -270,7 +270,9 @@ pub enum ClaudeSystemEvent {
     ApiRetry {
         attempt: u32,
         max_retries: u32,
-        retry_delay_ms: u64,
+        /// Jittered backoff, so a float on the wire. Only shown, never scheduled on.
+        #[serde(default)]
+        retry_delay_ms: Option<f64>,
         error_status: Option<u16>,
         error: Option<String>,
     },
@@ -4325,6 +4327,30 @@ mod thinking_tests {
             matches!(&snapshot[..], [DriverEvent::Thinking { item_id: Some(id), text, snapshot: true, .. }]
             if id == "msg:thinking" && text == "Counting primes between 100 and 150")
         );
+    }
+
+    #[test]
+    fn api_retry_with_a_jittered_fractional_delay_still_reports_the_retry() {
+        // Claude Code adds random jitter to the backoff, so `retry_delay_ms` is a float.
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("root".into()),
+            active_human_turn_uuid: Some("turn".into()),
+            ..Default::default()
+        };
+        let retry = run(
+            &mut state,
+            json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1094.38,"error_status":529,"error":"overloaded","session_id":"root"}),
+        );
+        assert!(retry.iter().any(|event| matches!(
+            event,
+            DriverEvent::TurnActivity {
+                activity: TurnActivity::Retrying {
+                    attempt: 1,
+                    max_attempts: 10
+                },
+                ..
+            }
+        )));
     }
 
     #[test]

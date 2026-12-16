@@ -2031,7 +2031,7 @@ fn normalize_notification(
                 .get("total")
                 .or_else(|| usage.get("last"))
                 .unwrap_or(usage);
-            let input_tokens = block
+            let gross_input_tokens = block
                 .get("inputTokens")
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
@@ -2046,6 +2046,9 @@ fn normalize_notification(
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .max(0);
+            // Codex counts cached tokens inside `inputTokens` (its own `non_cached_input()` is
+            // `input - cached`); the ledger keeps fresh input and cache reads disjoint.
+            let input_tokens = gross_input_tokens.saturating_sub(cached).max(0);
             let context_window = usage
                 .get("modelContextWindow")
                 .and_then(Value::as_i64)
@@ -2055,7 +2058,7 @@ fn normalize_notification(
                 .get("total")
                 .and_then(|t| t.get("totalTokens"))
                 .and_then(Value::as_i64)
-                .unwrap_or_else(|| input_tokens.saturating_add(output_tokens))
+                .unwrap_or_else(|| gross_input_tokens.saturating_add(output_tokens))
                 .max(0);
             // P2: Context fill reflects current turn context strictly from `last` when `last`
             // is present (never falling back to lifetime `total.totalTokens` on partial `last`).
@@ -2074,12 +2077,8 @@ fn normalize_notification(
                             .and_then(Value::as_i64)
                             .unwrap_or(0)
                             .max(0);
-                        let cached_last = last_obj
-                            .get("cachedInputTokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            .max(0);
-                        inp.saturating_add(outp).saturating_add(cached_last)
+                        // `inputTokens` already includes cached input.
+                        inp.saturating_add(outp)
                     }),
                 None => total_tokens,
             }
@@ -3753,6 +3752,31 @@ mod thinking_tests {
             root_thread_id: Some("root".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn token_usage_reports_cached_input_separately_from_fresh_input() {
+        // Codex's `inputTokens` already includes `cachedInputTokens`; the usage ledger (and the
+        // stats page's cache-hit ratio) treats input and cache reads as disjoint, as Claude does.
+        let mut state = state();
+        let events = run(
+            &mut state,
+            "thread/tokenUsage/updated",
+            json!({"threadId":"root","turnId":"turn","tokenUsage":{
+                "total":{"inputTokens":1000,"cachedInputTokens":900,"outputTokens":10,"totalTokens":1010},
+                "last":{"inputTokens":1000,"cachedInputTokens":900,"outputTokens":10,"totalTokens":1010},
+                "modelContextWindow":200000}}),
+        );
+        let sample = events
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::UsageReported { sample } => Some(sample),
+                _ => None,
+            })
+            .expect("usage sample");
+        assert_eq!(sample.input_tokens, 100);
+        assert_eq!(sample.cache_read_tokens, 900);
+        assert_eq!(sample.output_tokens, 10);
     }
 
     #[test]

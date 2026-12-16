@@ -248,6 +248,25 @@ pub fn native_turn_spelling(command_id: &str) -> Option<String> {
     skill_name(command_id).map(|name| format!("/{name}"))
 }
 
+/// How a registry command reads in chat history and the queue: its native slash spelling.
+///
+/// Harness catalogs mint ids as `<harness>:<name>` with native spelling `/<name>`; the raw id
+/// (`claude:compact`) is an internal key and must never reach a user-visible transcript.
+pub fn command_display_text(command_id: &str, args: &str) -> String {
+    let spelling =
+        native_turn_spelling(command_id).unwrap_or_else(|| match command_id.split_once(':') {
+            Some(("claude" | "codex" | "acp", name)) if !name.is_empty() => format!("/{name}"),
+            _ if command_id.starts_with('/') => command_id.to_owned(),
+            _ => format!("/{command_id}"),
+        });
+    let args = args.trim();
+    if args.is_empty() {
+        spelling
+    } else {
+        format!("{spelling} {args}")
+    }
+}
+
 pub fn native_plan_command(unverified: bool) -> CommandEntry {
     CommandEntry {
         command_id: "plan".into(),
@@ -294,5 +313,27 @@ mod native_command_tests {
         .unwrap();
         assert_eq!(entry.description.unwrap().chars().count(), 300);
         assert_eq!(skill_name(&entry.command_id), Some("plugin:example"));
+    }
+}
+
+#[cfg(test)]
+mod display_text_tests {
+    use super::command_display_text;
+
+    #[test]
+    fn harness_command_ids_read_as_their_native_spelling() {
+        assert_eq!(command_display_text("claude:compact", ""), "/compact");
+        assert_eq!(command_display_text("codex:compact", "  "), "/compact");
+        assert_eq!(
+            command_display_text("codex:review", "base:main"),
+            "/review base:main"
+        );
+        assert_eq!(command_display_text("acp:mode", "plan"), "/mode plan");
+        assert_eq!(
+            command_display_text("plan", "check queue"),
+            "/plan check queue"
+        );
+        assert_eq!(command_display_text("skill:deploy", ""), "/deploy");
+        assert_eq!(command_display_text("plugin:review", "x"), "/review x");
     }
 }

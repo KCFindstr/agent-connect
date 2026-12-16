@@ -392,6 +392,8 @@ pub enum AcpSessionUpdate {
         #[serde(default)]
         locations: Option<Value>,
         content: Option<Value>,
+        #[serde(rename = "rawOutput", default)]
+        raw_output: Option<Value>,
     },
     ToolCallUpdate {
         #[serde(rename = "toolCallId")]
@@ -1793,6 +1795,7 @@ pub fn normalize_acp_frame(
                 locations,
                 status,
                 content,
+                raw_output,
             } => {
                 let effective_input = raw_input.as_ref().or(args.as_ref());
                 let turn_id = if let Some(tid) = &state.active_turn_id {
@@ -2307,16 +2310,51 @@ pub fn normalize_acp_frame(
                             origin,
                             emitted_at: now,
                             event: DriverEvent::ToolStarted {
-                                turn_id,
+                                turn_id: turn_id.clone(),
                                 child_id: None,
-                                tool_call_id,
-                                tool_name,
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
                                 input: redacted_input,
                                 category: kind.clone(),
                                 parsed_command,
                             },
                         },
                     ));
+                    // ACP lets the first `tool_call` frame already carry a terminal status (agy
+                    // reports finished edits this way). No `tool_call_update` follows, so close the
+                    // card here or it reads as failed once the turn ends.
+                    if let Some(st @ ("completed" | "failed")) = status.as_deref() {
+                        let redacted_val = raw_output.as_ref().map(redact_json_value);
+                        let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
+                        let fallback_content_val = if redacted_val.is_none() {
+                            content.as_ref().map(redact_json_value)
+                        } else {
+                            None
+                        };
+                        let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
+                            .parse_output(
+                                title.as_deref().unwrap_or_default(),
+                                redacted_val.as_ref().or(fallback_content_val.as_ref()),
+                                redacted_out.as_deref(),
+                            );
+                        out.events.push((
+                            false,
+                            FencedDriverEvent {
+                                fence: fence.clone(),
+                                thread_scope: ThreadScope::Lead,
+                                origin,
+                                emitted_at: now,
+                                event: DriverEvent::ToolCompleted {
+                                    turn_id,
+                                    child_id: None,
+                                    tool_call_id,
+                                    succeeded: st == "completed",
+                                    output_summary: redacted_out,
+                                    parsed_output,
+                                },
+                            },
+                        ));
+                    }
                 }
             }
             AcpSessionUpdate::ToolCallUpdate {
@@ -3934,6 +3972,52 @@ mod antigravity_wire_tests {
             Some(DriverEvent::ToolStarted { .. })
         ));
         assert!(state.suppressed_tool_call_ids.is_empty());
+    }
+
+    #[test]
+    fn single_frame_terminal_tool_call_closes_its_card() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let frame = |id: &str, status: &str| AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": "view_file",
+                    "kind": "read",
+                    "status": status,
+                    "rawInput": { "AbsolutePath": "/w/README.md" },
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "hello" } }]
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        for (id, status, expected) in [("tc-ok", "completed", true), ("tc-bad", "failed", false)] {
+            let out = normalize_acp_frame(&fence, &mut state, &frame(id, status));
+            let started = out.events.iter().position(|(_, ev)| {
+                matches!(&ev.event, DriverEvent::ToolStarted { tool_call_id, .. } if tool_call_id == id)
+            });
+            let completed = out.events.iter().position(|(_, ev)| {
+                matches!(&ev.event, DriverEvent::ToolCompleted { tool_call_id, succeeded, .. }
+                    if tool_call_id == id && *succeeded == expected)
+            });
+            assert!(
+                started.is_some() && completed > started,
+                "{status}: {:?}",
+                out.events
+            );
+        }
+        // A pending first frame still waits for its update.
+        let out = normalize_acp_frame(&fence, &mut state, &frame("tc-wait", "pending"));
+        assert!(!out
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::ToolCompleted { .. })));
     }
 
     #[test]
