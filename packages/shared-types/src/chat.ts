@@ -137,7 +137,7 @@ export type ChatWireEntry = ChatWireEntryBase & (
 );
 
 /** Native turn phases: context compaction and API retries. */
-export type ChatActivityKind = "compacting" | "compacted" | "retrying";
+export type ChatActivityKind = "compacting" | "compacted" | "compaction_failed" | "retrying";
 
 export interface ChatHistoryRequest {
   expectedDaemonEpoch: DaemonEpoch;

@@ -772,6 +772,9 @@ impl ChatCapture {
                 (*kind, *saved_attempt, *saved_max) = match activity {
                     TurnActivity::Compacting => (ChatActivityKind::Compacting, None, None),
                     TurnActivity::Compacted => (ChatActivityKind::Compacted, None, None),
+                    TurnActivity::CompactionFailed => {
+                        (ChatActivityKind::CompactionFailed, None, None)
+                    }
                     TurnActivity::Retrying {
                         attempt,
                         max_attempts,
@@ -1506,6 +1509,9 @@ mod tests {
         entries[3].entry.content = activity(ChatActivityKind::Compacted);
         // A repeated "compacted" report updates the same row; a new compaction gets a new one.
         assert_eq!(find(&entries, EntryKey::Compaction, false), Some(3));
+        assert_eq!(find(&entries, EntryKey::Compaction, true), None);
+        // A failed compaction is just as finished.
+        entries[3].entry.content = activity(ChatActivityKind::CompactionFailed);
         assert_eq!(find(&entries, EntryKey::Compaction, true), None);
     }
 

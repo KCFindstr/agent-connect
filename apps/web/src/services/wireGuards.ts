@@ -391,7 +391,7 @@ export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
     (v.kind === "plan" && isStr(v.text)) ||
     (v.kind === "thinking" && isStr(v.text)) ||
     (v.kind === "status" && isStr(v.text)) ||
-    (v.kind === "activity" && (v.activity === "compacting" || v.activity === "compacted" || v.activity === "retrying") &&
+    (v.kind === "activity" && (v.activity === "compacting" || v.activity === "compacted" || v.activity === "compaction_failed" || v.activity === "retrying") &&
       (v.attempt === undefined || isCount(v.attempt)) && (v.maxAttempts === undefined || isCount(v.maxAttempts))) ||
     (v.kind === "scheduled_wake" && (v.promptKey === undefined || v.promptKey === null || isStr(v.promptKey))) ||
     (v.kind === "agent_exchange" &&

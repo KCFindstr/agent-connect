@@ -232,7 +232,8 @@ pub enum ClaudeSystemEvent {
         #[serde(default)]
         capabilities: Vec<String>,
     },
-    /// Also `compacting` while Claude summarizes context, then `null` with a `compact_result`.
+    /// Also `compacting` while Claude summarizes context, then `null` with a `compact_result`
+    /// (`success` or `failed`).
     Status {
         status: Option<String>,
         session_id: Option<String>,
@@ -1759,6 +1760,9 @@ pub fn normalize_claude_frame(
                 let activity = match (status.as_deref(), compact_result.as_deref()) {
                     (Some("compacting"), _) => Some(TurnActivity::Compacting),
                     (None, Some("success")) => Some(TurnActivity::Compacted),
+                    // `failed` (with `compact_error`) or any other result: the summary was not
+                    // made, so end the spinner instead of leaving it running.
+                    (None, Some(_)) => Some(TurnActivity::CompactionFailed),
                     _ => None,
                 };
                 // Correlate echoed human prompt/steer UUIDs (`P1.8`), WITHOUT clearing an active
@@ -3661,11 +3665,9 @@ fn parse_ask_user_questions(input: &Value) -> Vec<InteractiveQuestion> {
                 })
                 .unwrap_or_default();
             InteractiveQuestion {
-                question_id: q
-                    .get("header")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("q-{idx}")),
+                // Headers repeat ("Choice" twice is common), so the id is the position; the reply
+                // maps it back to the question's text, which is how Claude reads the answers.
+                question_id: format!("q-{idx}"),
                 prompt,
                 options,
                 multi_select: q
@@ -4002,8 +4004,24 @@ pub fn build_validated_claude_approval_reply(
     })
 }
 
-/// Validates and builds the outbound `AskUserQuestion` reply preserving multi-select arrays
-/// and validating offered option values (`P0.4`, `P2.3`).
+/// The text of the `AskUserQuestion` question behind a `q-{index}` id. Claude Code keys `answers` by
+/// this text (an answer under the header, or a list, reads as "The user did not answer").
+fn ask_user_question_text(pending: &PendingClaudeControlRequest, question_id: &str) -> String {
+    question_id
+        .strip_prefix("q-")
+        .and_then(|index| index.parse::<usize>().ok())
+        .and_then(|index| {
+            pending
+                .original_input
+                .pointer(&format!("/questions/{index}/question"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or(question_id)
+        .to_owned()
+}
+
+/// Validates and builds the outbound `AskUserQuestion` reply, keyed by question text with one
+/// string per question, validating offered option values (`P0.4`, `P2.3`).
 pub fn build_validated_claude_user_input_reply(
     request_id: String,
     pending: &PendingClaudeControlRequest,
@@ -4042,9 +4060,10 @@ pub fn build_validated_claude_user_input_reply(
                     "multi-select AskUserQuestion `{k}` requires at least one selection"
                 )));
             }
+            // Claude Code reads one string per question: several picks joined by ", ".
             answer_map.insert(
-                k,
-                Value::Array(vals.into_iter().map(Value::String).collect()),
+                ask_user_question_text(pending, &k),
+                Value::String(vals.join(", ")),
             );
         } else {
             if vals.len() > 1 {
@@ -4054,7 +4073,7 @@ pub fn build_validated_claude_user_input_reply(
                 )));
             }
             answer_map.insert(
-                k,
+                ask_user_question_text(pending, &k),
                 Value::String(vals.into_iter().next().unwrap_or_default()),
             );
         }
@@ -4432,6 +4451,58 @@ mod thinking_tests {
     }
 
     #[test]
+    fn ask_user_question_answers_are_keyed_by_question_text() {
+        let mut state = ClaudeNormalizerState::default();
+        // The request as Claude Code 2.1.346 sends it: both questions share the header.
+        let events = run(
+            &mut state,
+            elicitation_frame(
+                "req-ask",
+                json!({
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "input": { "questions": [
+                        { "question": "Which letter?", "header": "Choice", "multiSelect": false,
+                          "options": [{ "label": "A", "description": "" }, { "label": "B", "description": "" }] },
+                        { "question": "Which shapes?", "header": "Choice", "multiSelect": true,
+                          "options": [{ "label": "Circle", "description": "" }, { "label": "Square", "description": "" }, { "label": "Triangle", "description": "" }] }
+                    ] }
+                }),
+            ),
+        );
+        let [DriverEvent::UserInputRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        let ids: Vec<&str> = payload
+            .questions
+            .iter()
+            .map(|q| q.question_id.as_str())
+            .collect();
+        assert_eq!(ids, ["q-0", "q-1"]);
+
+        let pending = pending_for(&state, "req-ask");
+        let answers = BTreeMap::from([
+            ("q-0".to_string(), vec!["B".to_string()]),
+            (
+                "q-1".to_string(),
+                vec!["Circle".to_string(), "Triangle".to_string()],
+            ),
+        ]);
+        let reply = serde_json::to_value(
+            build_validated_claude_user_input_reply("req-ask".into(), pending, answers).unwrap(),
+        )
+        .unwrap();
+        let response = &reply["response"]["response"];
+        assert_eq!(response["behavior"], "allow");
+        // What Claude Code reads back as "Which letter?"="B", "Which shapes?"="Circle, Triangle".
+        assert_eq!(
+            response["updatedInput"]["answers"],
+            json!({ "Which letter?": "B", "Which shapes?": "Circle, Triangle" })
+        );
+        assert_eq!(response["updatedInput"]["questions"][1]["header"], "Choice");
+    }
+
+    #[test]
     fn form_elicitations_become_questions_and_reply_with_typed_content() {
         let mut state = ClaudeNormalizerState::default();
         // The frame as Claude Code 2.1.346 sends it.
@@ -4663,6 +4734,17 @@ mod thinking_tests {
             &done[..],
             [DriverEvent::TurnActivity {
                 activity: TurnActivity::Compacted,
+                ..
+            }]
+        ));
+        let failed = run(
+            &mut state,
+            json!({"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.","session_id":"root"}),
+        );
+        assert!(matches!(
+            &failed[..],
+            [DriverEvent::TurnActivity {
+                activity: TurnActivity::CompactionFailed,
                 ..
             }]
         ));

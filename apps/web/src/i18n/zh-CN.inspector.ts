@@ -367,6 +367,7 @@ export const zhCNInspector = {
   "chat.activity.compacting": "正在压缩上下文",
   "chat.activity.compacted": "上下文已压缩",
   "chat.activity.compaction": "上下文压缩",
+  "chat.activity.compactionFailed": "上下文压缩失败",
   "chat.activity.retrying": "正在重试请求（{attempt}/{max}）",
   "chat.activity.retryingPlain": "正在重试请求",
   "chat.activity.retried": "请求已重试（{attempt}/{max}）",

@@ -167,6 +167,7 @@ pub enum ChatContent {
 pub enum ChatActivityKind {
     Compacting,
     Compacted,
+    CompactionFailed,
     Retrying,
 }
 

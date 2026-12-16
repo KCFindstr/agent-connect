@@ -592,7 +592,7 @@ function hasInlineLiveIndicator(
 ): boolean {
   if (lastActive.turnStatus !== "streaming") return false;
   if (lastActive.kind === "thinking") return true;
-  if (lastActive.kind === "activity") return lastActive.activity !== "compacted";
+  if (lastActive.kind === "activity") return lastActive.activity !== "compacted" && lastActive.activity !== "compaction_failed";
   if (lastActive.kind === "tool_call") {
     if (lastActive.status === "running") return true;
     // A settled tool call at the end of a multi-entry work run is rendered inside a live

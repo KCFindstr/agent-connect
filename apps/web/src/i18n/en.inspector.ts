@@ -365,6 +365,7 @@ export const enInspector = {
   "chat.activity.compacting": "Compacting context",
   "chat.activity.compacted": "Context compacted",
   "chat.activity.compaction": "Context compaction",
+  "chat.activity.compactionFailed": "Context compaction failed",
   "chat.activity.retrying": "Retrying the request ({attempt}/{max})",
   "chat.activity.retryingPlain": "Retrying the request",
   "chat.activity.retried": "Request retried ({attempt}/{max})",

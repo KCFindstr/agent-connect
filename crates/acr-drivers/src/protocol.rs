@@ -932,7 +932,12 @@ pub enum DriverEvent {
 pub enum TurnActivity {
     Compacting,
     Compacted,
-    Retrying { attempt: u32, max_attempts: u32 },
+    /// The harness gave up on a compaction; the turn may still go on.
+    CompactionFailed,
+    Retrying {
+        attempt: u32,
+        max_attempts: u32,
+    },
 }
 
 /// Maximum retained assistant text in a normalized completion frame or one chat message.

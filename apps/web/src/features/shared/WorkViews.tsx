@@ -75,8 +75,9 @@ export function ThinkingView({ entry, endedAt, live, richContext }: { entry: Cha
 export function ActivityView({ entry, live: turnLive }: { entry: ChatActivityEntry; live: boolean }): ReactElement {
   const { t } = useI18n();
   const retry = entry.activity === "retrying";
-  // A finished compaction stays still even while the turn keeps running.
-  const live = turnLive && entry.activity !== "compacted";
+  // A finished or failed compaction stays still even while the turn keeps running.
+  const failed = entry.activity === "compaction_failed";
+  const live = turnLive && entry.activity !== "compacted" && !failed;
   const counted = entry.attempt !== null && entry.maxAttempts !== null;
   const label = retry
     ? counted
@@ -84,11 +85,13 @@ export function ActivityView({ entry, live: turnLive }: { entry: ChatActivityEnt
       : t("chat.activity.retryingPlain")
     : entry.activity === "compacted"
       ? t("chat.activity.compacted")
-      : t(live ? "chat.activity.compacting" : "chat.activity.compaction");
+      : failed
+        ? t("chat.activity.compactionFailed")
+        : t(live ? "chat.activity.compacting" : "chat.activity.compaction");
   const Icon = retry ? RotateCw : Shrink;
   return (
     <div role={live ? "status" : undefined} className="flex w-fit max-w-full min-w-0 items-center gap-1.5 self-start px-1 text-[12px] leading-tight text-ink-muted">
-      <Icon size={13} aria-hidden="true" className={cx("flex-none", retry ? "text-gold-deep" : "text-sky-deep", live && "animate-pulse")} />
+      <Icon size={13} aria-hidden="true" className={cx("flex-none", retry ? "text-gold-deep" : failed ? "text-rose-deep" : "text-sky-deep", live && "animate-pulse")} />
       <LiveLabel live={live} className="font-bold">{label}</LiveLabel>
       {live ? <LiveElapsed since={entry.createdAt} /> : null}
     </div>
