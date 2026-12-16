@@ -1536,7 +1536,19 @@ pub fn normalize_claude_frame(
                         },
                     ));
                 }
-                ClaudeInboundControlBody::Other => {}
+                ClaudeInboundControlBody::Other => {
+                    // Claude waits for an answer to every control request it sends. Refuse
+                    // the kinds this driver doesn't handle, so the CLI doesn't hang on them.
+                    if state.record_seen_control_request(native_id) {
+                        state.automatic_replies.push(ClaudeControlResponseOut {
+                            kind: "control_response",
+                            response: ClaudeControlResponseInnerOut::Error {
+                                request_id,
+                                error: "unsupported control request".into(),
+                            },
+                        });
+                    }
+                }
             }
         }
         ClaudeInboundFrame::System(sys) => match sys {
@@ -4277,6 +4289,24 @@ mod thinking_tests {
 
     fn stream(event: Value) -> Value {
         json!({"type":"stream_event","session_id":"root","uuid":"u","parent_tool_use_id":null,"event":event})
+    }
+
+    #[test]
+    fn unknown_control_requests_are_refused_instead_of_left_waiting() {
+        let mut state = ClaudeNormalizerState::default();
+        let frame = json!({
+            "type": "control_request",
+            "request_id": "req-hook",
+            "request": { "subtype": "hook_callback", "callback_id": "cb", "input": {} }
+        });
+        run(&mut state, frame.clone());
+        // A repeated frame is not answered twice.
+        run(&mut state, frame);
+        assert_eq!(state.automatic_replies.len(), 1);
+        let reply = serde_json::to_value(&state.automatic_replies[0]).unwrap();
+        assert_eq!(reply["type"], "control_response");
+        assert_eq!(reply["response"]["subtype"], "error");
+        assert_eq!(reply["response"]["request_id"], "req-hook");
     }
 
     #[test]
