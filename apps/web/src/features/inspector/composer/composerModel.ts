@@ -40,17 +40,47 @@ export function attributedContextBlockBytes(block: AttributedContextBlock): numb
   return utf8Bytes(block.sourceKind) + utf8Bytes(block.sourceLabel) + utf8Bytes(block.content);
 }
 
+// A trigger character needs a space before it after letters and digits of scripts that
+// separate words with spaces, and after ASCII punctuation, so `name@example.com` and
+// `issue#42` stay plain text. It needs none after scripts written without spaces between
+// words, or after non-ASCII punctuation and symbols such as `，` `。` `「` or an emoji.
+const NO_SPACE_SCRIPTS = [
+  "Han",
+  "Hiragana",
+  "Katakana",
+  "Bopomofo",
+  "Yi",
+  "Thai",
+  "Lao",
+  "Khmer",
+  "Myanmar",
+  "Tibetan",
+  "Tai_Le",
+  "New_Tai_Lue",
+  "Tai_Tham",
+  "Tai_Viet",
+  "Javanese",
+  "Balinese",
+]
+  .map((script) => `\\p{Script=${script}}`)
+  .join("");
+// The Japanese long vowel mark (and its halfwidth form) belongs to no script of its own.
+const TOKEN_LEAD_EXTRA = "\\u30FC\\uFF70";
+const TOKEN_LEAD = `(^|\\s|[${NO_SPACE_SCRIPTS}${TOKEN_LEAD_EXTRA}]|(?![\\u0000-\\u007F])[\\p{P}\\p{S}])`;
+const MENTION_TOKEN = new RegExp(`${TOKEN_LEAD}@([^\\s@]*)$`, "u");
+const ARTIFACT_TOKEN = new RegExp(`${TOKEN_LEAD}#([^\\s#]*)$`, "u");
+
 /** Token under the caret: a leading `/command` (before the first space), an `@handle`, or a `#artifact` trigger. */
 export function detectToken(value: string, caret: number): ComposerToken {
   const safeCaret = Math.min(Math.max(0, caret), value.length);
   const before = value.slice(0, safeCaret);
   if (/^\/\S*$/.test(before)) return { kind: "command", query: before.slice(1).toLowerCase() };
-  const mention = /(^|\s)@([^\s@]*)$/u.exec(before);
+  const mention = MENTION_TOKEN.exec(before);
   if (mention) {
     const query = mention[2] ?? "";
     return { kind: "mention", query: query.toLowerCase(), start: safeCaret - query.length - 1, end: safeCaret };
   }
-  const artifact = /(^|\s)#([^\s#]*)$/u.exec(before);
+  const artifact = ARTIFACT_TOKEN.exec(before);
   if (artifact) {
     const query = artifact[2] ?? "";
     return { kind: "artifact", query: query.toLowerCase(), start: safeCaret - query.length - 1, end: safeCaret };

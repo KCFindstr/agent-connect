@@ -69,6 +69,21 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
 
   const mention = detectToken("ask @claude", 11);
   assert(mention.kind === "mention" && mention.query === "claude" && mention.start === 4 && mention.end === 11, "@query keeps working");
+  // Scripts written without spaces don't need one before @ or #.
+  const afterKanji = detectToken("请问@cla", 6);
+  assert(afterKanji.kind === "mention" && afterKanji.query === "cla" && afterKanji.start === 2 && afterKanji.end === 6, "@ right after Chinese text triggers");
+  const afterKana = detectToken("これを#spec", 8);
+  assert(afterKana.kind === "artifact" && afterKana.query === "spec" && afterKana.start === 3 && afterKana.end === 8, "# right after kana triggers");
+  const afterCjkComma = detectToken("好的，@claude", 11);
+  assert(afterCjkComma.kind === "mention" && afterCjkComma.query === "claude" && afterCjkComma.start === 3, "@ right after a CJK comma triggers");
+  assert(detectToken("mail me at name@example", 23).kind === "none", "email-like @ after Latin text never triggers");
+  assert(detectToken("ขอบคุณ@claude", 13).kind === "mention", "@ right after Thai text triggers");
+  assert(detectToken("ཀ་ཁ@claude", 10).kind === "mention", "@ right after Tibetan text triggers");
+  assert(detectToken("サーバー@claude", 11).kind === "mention", "@ right after the Japanese long vowel mark triggers");
+  assert(detectToken("「#spec", 6).kind === "artifact", "# right after a CJK bracket triggers");
+  assert(detectToken("привет@claude", 13).kind === "none", "@ after Cyrillic, which uses spaces, still needs one");
+  assert(detectToken("안녕@claude", 9).kind === "none", "@ after Korean, which uses spaces, still needs one");
+  assert(detectToken("(@claude", 8).kind === "none", "@ after ASCII punctuation still needs a space");
   const cmd = detectToken("/review", 7);
   assert(cmd.kind === "command" && cmd.query === "review", "/command keeps working");
   passed += 1;
