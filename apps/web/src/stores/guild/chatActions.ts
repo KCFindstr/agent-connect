@@ -4,7 +4,7 @@ import type { CommandInvokeResponse } from "@acr/shared-types";
 import { rejectionMessage } from "../../services/errors";
 import { chatEntryKey } from "../../services/chatHistory";
 import { translateCurrent } from "../../i18n";
-import type { ChatEntry, ChatTone } from "../../services";
+import type { ChatTone } from "../../services";
 import {
   DaemonClientError,
   buildMentionDirectory,
@@ -25,6 +25,9 @@ import type { GuildGet, GuildSet } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, upsertThreadEntry } from "./support";
 import type { GuildChatActions, PaperAirplaneRequest } from "./types";
 import { playSound } from "../soundChoices";
+
+/** How many pages one "Load older" click may read while it looks for the previous message (about 4,000 entries). */
+const OLDER_HISTORY_MAX_PAGES = 40;
 
 const RESULT_TONE: Readonly<Record<CommandInvokeResponse["kind"], ChatTone>> = {
   dispatched: "info",
@@ -228,49 +231,48 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       set((state) => ({
         loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: true },
       }));
+      const stopLoading = (): void =>
+        set((state) => ({ loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false } }));
       try {
-        // A whole page can collapse into one tool group. Look past it in the
-        // same click, keeping all intermediate entries and bounding each fetch.
-        const pages: ChatEntry[][] = [];
-        let nextCursor: number | null = cursor;
-        for (let i = 0; i < 5 && nextCursor !== null; i += 1) {
-          const beforeSeq: number = nextCursor;
+        // A long turn can hold thousands of tool calls and thinking blocks, which all collapse into one
+        // work card. Keep paging back in the same click until a message turns up, adding each page as it
+        // comes so the card visibly grows, with a bound so one click can't run away.
+        let expected: number | null = cursor;
+        for (let i = 0; i < OLDER_HISTORY_MAX_PAGES && expected !== null; i += 1) {
+          const beforeSeq: number = expected;
           const page = await origin.client.getChatHistoryPage({ threadKey, beforeSeq, limit: i === 0 ? 32 : 100 });
           if (!isScopeOriginActive(get, origin)) return;
-          if (get().chatCursorByThread[threadKey] !== cursor) {
-            set((state) => ({ loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false } }));
+          if (get().chatCursorByThread[threadKey] !== beforeSeq) {
+            stopLoading();
             return;
           }
-          nextCursor = page.cursors[threadKey] ?? null;
+          const nextCursor: number | null = page.cursors[threadKey] ?? null;
           if (nextCursor !== null && nextCursor >= beforeSeq) throw new Error("Chat history cursor did not advance");
           const entries = page.threads[threadKey] ?? [];
-          pages.push(entries);
+          set((state) => {
+            const existing = state.chatByThread[threadKey] ?? [];
+            const seen = new Set(existing.map(chatEntryKey));
+            const uniqueOlder = entries.filter((entry) => {
+              const k = chatEntryKey(entry);
+              if (seen.has(k)) return false;
+              seen.add(k);
+              return true;
+            });
+            return {
+              chatByThread:
+                uniqueOlder.length > 0
+                  ? { ...state.chatByThread, [threadKey]: [...uniqueOlder, ...existing] }
+                  : state.chatByThread,
+              chatCursorByThread: { ...state.chatCursorByThread, [threadKey]: nextCursor },
+            };
+          });
+          expected = nextCursor;
           if (entries.some((entry) => entry.kind !== "status" && !isWorkEntry(entry))) break;
         }
-        const older = pages.reverse().flat();
-        set((state) => {
-          const existing = state.chatByThread[threadKey] ?? [];
-          const seen = new Set(existing.map(chatEntryKey));
-          const uniqueOlder = older.filter((entry) => {
-            const k = chatEntryKey(entry);
-            if (seen.has(k)) return false;
-            seen.add(k);
-            return true;
-          });
-          return {
-            chatByThread:
-              uniqueOlder.length > 0
-                ? { ...state.chatByThread, [threadKey]: [...uniqueOlder, ...existing] }
-                : state.chatByThread,
-            chatCursorByThread: { ...state.chatCursorByThread, [threadKey]: nextCursor },
-            loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false },
-          };
-        });
+        stopLoading();
       } catch (error) {
         if (!isScopeOriginActive(get, origin)) return;
-        set((state) => ({
-          loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false },
-        }));
+        stopLoading();
         reportError(error);
       }
     },

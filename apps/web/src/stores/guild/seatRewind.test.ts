@@ -492,13 +492,55 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
         chatByThread: { [seat]: history.slice(-1) }, chatCursorByThread: { [seat]: 601 },
         loadingOlderByThread: {},
       });
+      let growth = 0;
+      let lastLength = useGuildStore.getState().chatByThread[seat]?.length ?? 0;
+      const unsubscribe = useGuildStore.subscribe((next) => {
+        const length = next.chatByThread[seat]?.length ?? 0;
+        if (length > lastLength) growth += 1;
+        lastLength = length;
+      });
       await useGuildStore.getState().loadOlderChatHistory(seat);
-      assert(calls === 5 && useGuildStore.getState().chatCursorByThread[seat] === 169, "work paging is bounded and advances");
-      await useGuildStore.getState().loadOlderChatHistory(seat);
+      unsubscribe();
+      assert(calls === 7, `one click pages back to the prompt (${calls} calls)`);
+      assert(growth === 7, `each page shows as it arrives (${growth} updates)`);
       const state = useGuildStore.getState();
       assert(state.chatByThread[seat]?.map((entry) => entry.id).join() === history.map((entry) => entry.id).join(),
         "loading through long work retains every entry in order");
       assert(state.chatCursorByThread[seat] === null && !state.loadingOlderByThread[seat], "paging stops at the oldest prompt");
+      passed += 1;
+    }
+
+    // A turn longer than one click's budget still moves back on every click.
+    {
+      const seat = SEAT_CLAUDE;
+      const at = "2026-12-14T00:00:00Z";
+      const total = 5_000;
+      const history: ChatEntry[] = [
+        { ...humanMessage("Earlier prompt", "delivered", at), id: "prompt", seq: 1 },
+        ...Array.from({ length: total }, (_, i): ChatEntry => ({
+          kind: "thinking", id: `long-${i}`, seq: i + 2, text: "working", turnId: "turn",
+          seatId: seat, createdAt: at, updatedAt: at,
+        })),
+      ];
+      let calls = 0;
+      installClient({
+        ...baseDemo,
+        getChatHistoryPage: async ({ beforeSeq = Infinity, limit = 32 } = {}) => {
+          calls += 1;
+          const entries = history.filter((entry) => entry.seq! < beforeSeq).slice(-limit);
+          return { threads: { [seat]: entries }, cursors: { [seat]: entries[0]?.seq === 1 ? null : entries[0]?.seq ?? null } };
+        },
+      }, () => undefined);
+      useGuildStore.setState({
+        chatByThread: { [seat]: history.slice(-1) }, chatCursorByThread: { [seat]: total + 1 },
+        loadingOlderByThread: {},
+      });
+      await useGuildStore.getState().loadOlderChatHistory(seat);
+      const first = useGuildStore.getState();
+      assert(calls === 40 && first.chatCursorByThread[seat] !== null && !first.loadingOlderByThread[seat], "one click stops at its page budget");
+      await useGuildStore.getState().loadOlderChatHistory(seat);
+      const second = useGuildStore.getState();
+      assert(second.chatCursorByThread[seat] === null && second.chatByThread[seat]?.[0]?.id === "prompt", "the next click reaches the prompt");
       passed += 1;
     }
   } finally {
