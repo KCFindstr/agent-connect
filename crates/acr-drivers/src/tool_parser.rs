@@ -449,6 +449,7 @@ impl CodexToolCommandParser {
     pub fn parse_file_change_item(&self, item: &Value, paths: &[String]) -> ParsedToolCommand {
         let mut action = FileEditAction::Edit;
         let mut old_path = None;
+        let mut moved_to = None;
         if let Some(first) = item
             .get("changes")
             .and_then(Value::as_array)
@@ -468,15 +469,30 @@ impl CodexToolCommandParser {
                 "move" | "rename" => FileEditAction::Move,
                 _ => FileEditAction::Edit,
             };
-            old_path = first
-                .get("oldPath")
-                .or_else(|| first.get("move_path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let text = |v: Option<&Value>| {
+                v.and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            // Codex reports a rename as `kind: {type: "update", move_path: <new path>}` on the
+            // change whose `path` is the old one.
+            let kind = first.get("kind");
+            moved_to = text(
+                kind.and_then(|k| k.get("move_path"))
+                    .or_else(|| kind.and_then(|k| k.get("movePath"))),
+            );
+            if moved_to.is_some() {
+                action = FileEditAction::Move;
+                old_path = text(first.get("path"));
+            } else {
+                old_path = text(first.get("oldPath"));
+            }
         }
-        let primary = paths.first().cloned().unwrap_or_default();
+        let primary = moved_to
+            .clone()
+            .or_else(|| paths.first().cloned())
+            .unwrap_or_default();
         sanitize_parsed_tool_command(ParsedToolCommand::FileEdit {
             action,
             path: primary,
@@ -1405,6 +1421,23 @@ mod tests {
                 overwrite: None,
             }
         );
+
+        let renamed = json!({
+            "changes": [{
+                "path": "src/old.rs",
+                "kind": { "type": "update", "move_path": "src/new.rs" },
+                "diff": ""
+            }]
+        });
+        assert!(matches!(
+            CODEX_TOOL_PARSER.parse_file_change_item(&renamed, &["src/old.rs".into()]),
+            ParsedToolCommand::FileEdit {
+                action: FileEditAction::Move,
+                ref path,
+                old_path: Some(ref old),
+                ..
+            } if path == "src/new.rs" && old == "src/old.rs"
+        ));
 
         let mcp = CODEX_TOOL_PARSER.parse_mcp_tool_call(
             "acr_world",
