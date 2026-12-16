@@ -43,6 +43,56 @@ fn codex_completed_item_keeps_child_scope_and_terminal_can_supply_full_text() {
 }
 
 #[test]
+fn codex_review_findings_show_as_a_reply_once() {
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("root".into()),
+        ..Default::default()
+    };
+    let review = "Found 1 issue:\n- Off by one in parse()";
+    let frame = serde_json::from_value(json!({
+        "method":"item/completed", "params":{"threadId":"root","turnId":"review-turn","item":{
+            "id":"exit-1","type":"exitedReviewMode","review":review
+        }}
+    }))
+    .unwrap();
+    assert!(normalize_codex_frame(&fence(), &mut state, &frame).iter().any(|(_, event)| {
+        matches!(&event.event, DriverEvent::AssistantSnapshot { item_id: Some(id), text, .. } if id == "exit-1" && text == review)
+    }));
+    // The turn's own item list repeats the review; it isn't added a second time.
+    let frame = serde_json::from_value(json!({
+        "method":"turn/completed","params":{"threadId":"root","turn":{"id":"review-turn","status":"completed","items":[
+            {"type":"enteredReviewMode","id":"enter-1","review":"current changes"},
+            {"type":"exitedReviewMode","id":"exit-1","review":review}
+        ]}}
+    })).unwrap();
+    let snapshots: Vec<_> = normalize_codex_frame(&fence(), &mut state, &frame)
+        .into_iter()
+        .filter_map(|(_, event)| match event.event {
+            DriverEvent::AssistantSnapshot { item_id, text, .. } => Some((item_id, text)),
+            _ => None,
+        })
+        .collect();
+    assert!(snapshots
+        .iter()
+        .all(|(id, text)| id.as_deref() == Some("exit-1") && text == review));
+
+    // When only the terminal frame carries it, the review still becomes the turn's reply.
+    let mut state = CodexNormalizerState {
+        root_thread_id: Some("root".into()),
+        ..Default::default()
+    };
+    let frame = serde_json::from_value(json!({
+        "method":"turn/completed","params":{"threadId":"root","turn":{"id":"review-turn","status":"completed","items":[
+            {"type":"enteredReviewMode","id":"enter-1","review":"current changes"},
+            {"type":"exitedReviewMode","id":"exit-1","review":review}
+        ]}}
+    })).unwrap();
+    let events = normalize_codex_frame(&fence(), &mut state, &frame);
+    assert!(events.iter().any(|(_, event)| matches!(&event.event,
+        DriverEvent::AssistantSnapshot { text, .. } if text == review)));
+}
+
+#[test]
 fn claude_assistant_items_and_result_only_replies_are_recovered() {
     let mut state = ClaudeNormalizerState {
         observed_session_id: Some("root".into()),

@@ -1713,10 +1713,7 @@ fn normalize_notification(
                 let terminal = out.last().expect("terminal was just emitted").1.clone();
                 let turn_id_str = turn["id"].as_str().unwrap_or_default();
                 if !already_streamed && !is_summary_view {
-                    let parts = items
-                        .iter()
-                        .filter(|item| item["type"] == "agentMessage")
-                        .filter_map(|item| item["text"].as_str());
+                    let parts = items.iter().filter_map(reply_item_text);
                     let (text, truncated) = collect_assistant_text(parts);
                     if !text.is_empty() {
                         if let ThreadScope::Child { child_id, .. } = &terminal.thread_scope {
@@ -1737,11 +1734,11 @@ fn normalize_notification(
                     }
                 } else {
                     let mut emitted_per_item = 0usize;
-                    for item in items.iter().filter(|item| item["type"] == "agentMessage") {
-                        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+                    for item in items {
+                        let Some(content) = reply_item_text(item).filter(|t| !t.is_empty()) else {
                             continue;
                         };
-                        let Some(content) = item["text"].as_str().filter(|t| !t.is_empty()) else {
+                        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
                             continue;
                         };
                         let (text, truncated) = collect_assistant_text(std::iter::once(content));
@@ -1765,10 +1762,7 @@ fn normalize_notification(
                         }
                     }
                     if emitted_per_item == 0 && !already_streamed {
-                        let parts = items
-                            .iter()
-                            .filter(|item| item["type"] == "agentMessage")
-                            .filter_map(|item| item["text"].as_str());
+                        let parts = items.iter().filter_map(reply_item_text);
                         let (text, truncated) = collect_assistant_text(parts);
                         if !text.is_empty() {
                             let snapshot = FencedDriverEvent {
@@ -3169,6 +3163,16 @@ fn emit_collab_spawned_children(
     }
 }
 
+/// The reply text an item carries: an `agentMessage`'s text, or the findings a `/review` turn ends
+/// with (`exitedReviewMode.review`, which Codex shows as the review's answer).
+fn reply_item_text(item: &Value) -> Option<&str> {
+    match item.get("type").and_then(Value::as_str)? {
+        "agentMessage" => item.get("text").and_then(Value::as_str),
+        "exitedReviewMode" => item.get("review").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 fn collect_assistant_text<'a>(parts: impl Iterator<Item = &'a str>) -> (String, bool) {
     use crate::protocol::{append_bounded_text, MAX_ASSISTANT_TEXT_BYTES};
 
@@ -3337,8 +3341,8 @@ fn normalize_item_completed(
                 },
             ));
         }
-        "agentMessage" => {
-            if let Some(content) = item.get("text").and_then(Value::as_str) {
+        "agentMessage" | "exitedReviewMode" => {
+            if let Some(content) = reply_item_text(item) {
                 if state.streamed_agent_message_turns.len() < MAX_SETTLED_TURNS {
                     state
                         .streamed_agent_message_turns

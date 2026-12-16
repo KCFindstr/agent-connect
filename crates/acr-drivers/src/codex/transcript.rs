@@ -36,6 +36,7 @@ pub(super) fn parse(response: &Value, session_id: &str, turn_id: &str) -> Option
                 continue;
             }
             "agentMessage" => text("text").map(|text| TranscriptItem::AgentMessage { text }),
+            "exitedReviewMode" => text("review").map(|text| TranscriptItem::AgentMessage { text }),
             "reasoning" => {
                 for part in item
                     .get("summary")
