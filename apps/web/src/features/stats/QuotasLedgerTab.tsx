@@ -12,7 +12,7 @@ import { formatCountdown, splitCountdownDays, useNow } from "../shared/useNow";
 import { CONFIDENCE_VISUALS, providerName } from "./ledgerMeta";
 import { ProviderUsageSection } from "./ProviderUsageSection";
 import { QuotaTrend } from "./QuotaTrend";
-import { harnessOfProvider, mergeQuotaWindows, quotaProvider, windowLabel } from "./quotaMath";
+import { harnessOfProvider, mergeQuotaWindows, quotaLeft, quotaProvider, windowLabel } from "./quotaMath";
 
 /** The order the CLIs appear in. */
 const HARNESSES: readonly HarnessKind[] = ["claude_code", "codex", "acp"];
@@ -21,7 +21,7 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
   const { t } = useI18n();
   const { relative } = useFormatters();
   const visual = CONFIDENCE_VISUALS[record.confidence];
-  const value = record.confidence === "unavailable" ? null : record.utilization;
+  const value = record.confidence === "unavailable" || record.utilization === null ? null : quotaLeft(record.utilization);
   const resetsAt = record.resetsAt ? Date.parse(record.resetsAt) : null;
   const multiDay = resetsAt !== null && !Number.isNaN(resetsAt) ? splitCountdownDays(resetsAt, now) : null;
   const countdownText =
@@ -52,10 +52,11 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
       <GuildGaugeBar
         value={value}
         aria-label={windowLabel(t, record.limitBucket)}
-        valueText={value === null ? t("ledgers.confidence.unavailable") : t("ledgers.quotaUsed", { value: Math.round(value * 100) })}
+        valueText={value === null ? t("ledgers.confidence.unavailable") : t("ledgers.quotaLeft", { value: Math.round(value * 100) })}
         segments={10}
         dimmed={visual.dimmed}
-        tone="sky"
+        tone="mint"
+        lowIsBad
       />
       <QuotaTrend record={record} />
       <p className="text-[11px] text-ink-muted">{t("stats.quota.observed", { source: record.source, time: relative(record.observedAt) })}</p>

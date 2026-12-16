@@ -15,10 +15,18 @@ export interface GaugeThresholds {
 
 export const DEFAULT_GAUGE_THRESHOLDS: GaugeThresholds = { warn: 0.75, danger: 0.9 };
 
+/** For a bar of what is left (a quota): amber at 30% left, rose at 10%, matching the hover card. */
+export const LEFT_GAUGE_THRESHOLDS: GaugeThresholds = { warn: 0.3, danger: 0.1 };
+
 type GaugeLevel = "normal" | "warn" | "danger";
 
-function resolveLevel(ratio: number | null, thresholds: GaugeThresholds | null): GaugeLevel {
+function resolveLevel(ratio: number | null, thresholds: GaugeThresholds | null, lowIsBad: boolean): GaugeLevel {
   if (ratio === null || thresholds === null) return "normal";
+  if (lowIsBad) {
+    if (ratio <= thresholds.danger) return "danger";
+    if (ratio <= thresholds.warn) return "warn";
+    return "normal";
+  }
   if (ratio >= thresholds.danger) return "danger";
   if (ratio >= thresholds.warn) return "warn";
   return "normal";
@@ -39,8 +47,10 @@ export interface GuildGaugeBarProps {
   tone?: JewelTone;
   /** Number of segments; draws `segments - 1` tick marks. */
   segments?: number;
-  /** Ascending warning thresholds; `null` disables threshold colouring. */
+  /** Warning thresholds (ascending, or descending with `lowIsBad`); `null` disables threshold colouring. */
   thresholds?: GaugeThresholds | null;
+  /** The bar shows what is left, so a full bar is good and a low one warns. */
+  lowIsBad?: boolean;
   size?: "sm" | "md" | "lg";
   showReadout?: boolean;
   /** Desaturate for stale / estimated data. */
@@ -58,7 +68,8 @@ export function GuildGaugeBar({
   valueText,
   tone = "sky",
   segments = 0,
-  thresholds = DEFAULT_GAUGE_THRESHOLDS,
+  thresholds,
+  lowIsBad = false,
   size = "md",
   showReadout = true,
   dimmed = false,
@@ -69,7 +80,11 @@ export function GuildGaugeBar({
   const { t } = useI18n();
   const labelId = useId();
   const ratio = value === null || max <= 0 ? null : Math.min(Math.max(value / max, 0), 1);
-  const level = resolveLevel(ratio, thresholds);
+  const level = resolveLevel(
+    ratio,
+    thresholds === undefined ? (lowIsBad ? LEFT_GAUGE_THRESHOLDS : DEFAULT_GAUGE_THRESHOLDS) : thresholds,
+    lowIsBad,
+  );
   const effectiveTone = level === "normal" ? tone : LEVEL_TONE[level];
   const readout =
     valueText ??

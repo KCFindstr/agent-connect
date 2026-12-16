@@ -11,6 +11,11 @@ const DAY = 24 * HOUR;
 /** The CLIs report one provider under more than one name. */
 const PROVIDER_ALIASES: Readonly<Record<string, string>> = { "openai-codex": "openai" };
 
+/** Share of a limit left (0–1), from the share used (0–1); out-of-range readings are clamped. */
+export function quotaLeft(used: number): number {
+  return Number.isFinite(used) ? Math.min(Math.max(1 - used, 0), 1) : 0;
+}
+
 export function quotaProvider(provider: string): string {
   return PROVIDER_ALIASES[provider] ?? provider;
 }

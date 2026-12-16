@@ -1,4 +1,4 @@
-/** How one account limit filled up lately, and where the current pace leads by its reset. */
+/** How much of one account limit was left lately, and where the current pace leads by its reset. */
 import type { AccountQuotaRecord } from "@acr/shared-types";
 import type { KeyboardEvent, PointerEvent, ReactElement } from "react";
 import { useMemo, useRef, useState } from "react";
@@ -10,7 +10,7 @@ import { readAllPages } from "../shared/pages";
 import { useClientQuery, useReloadOn } from "../shared/useClientQuery";
 import { useNow } from "../shared/useNow";
 import type { QuotaPoint } from "./quotaMath";
-import { forecastQuota, pointRuns, quotaPoints, trendSpan, windowLength } from "./quotaMath";
+import { forecastQuota, pointRuns, quotaLeft, quotaPoints, trendSpan, windowLength } from "./quotaMath";
 
 const HEIGHT = 84;
 const DAY = 86_400_000;
@@ -46,7 +46,8 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
   const from = now - span;
   const to = reset ?? now;
   const x = (at: number): number => ((at - from) / (to - from)) * 100;
-  const y = (used: number): number => (1 - used) * 100;
+  // The chart shows what is left: a full limit sits at the top and falls as it is used.
+  const y = (used: number): number => (1 - quotaLeft(used)) * 100;
   const maxGap = Math.max(2 * 3_600_000, (length ?? DAY) / 7);
   const runs = pointRuns(points, maxGap);
   const last = points[points.length - 1] as QuotaPoint;
@@ -54,11 +55,11 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
   const goal = forecast.kind === "full" && forecast.rate > 0 ? { at: forecast.at, used: 1 } : forecast.kind === "below" && reset !== null ? { at: reset, used: forecast.used } : null;
   const when = new Intl.DateTimeFormat(locale, span > DAY ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
   const edge = new Intl.DateTimeFormat(locale, span > DAY ? { month: "short", day: "numeric" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
-  const percent = (used: number): string => t("common.percent", { value: Math.round(used * 100) });
+  const percent = (used: number): string => t("common.percent", { value: Math.round(quotaLeft(used) * 100) });
   const current = active === null ? undefined : points[active];
   const sentence =
     forecast.kind === "full" ? (forecast.rate === 0 ? t("stats.quota.forecast.full") : t("stats.quota.forecast.reached", { time: when.format(forecast.at), early: formatDuration(locale, Math.max(0, (reset ?? forecast.at) - forecast.at)) }))
-    : forecast.kind === "below" ? t("stats.quota.forecast.below", { value: Math.round(forecast.used * 100) })
+    : forecast.kind === "below" ? t("stats.quota.forecast.below", { value: Math.round(quotaLeft(forecast.used) * 100) })
     : forecast.kind === "steady" ? t("stats.quota.forecast.steady")
     : null;
 
@@ -78,7 +79,7 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
     <div className="flex min-w-0 flex-col gap-1 pt-1.5">
       <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-1.5">
         <div className="relative w-9 text-[11px] font-semibold text-ink-muted" style={{ height: HEIGHT }} aria-hidden="true">
-          {[1, 0.5, 0].map((tick) => (
+          {[0, 0.5, 1].map((tick) => (
             <span key={tick} className="pcr-tabular absolute end-0 -translate-y-1/2" style={{ top: `${y(tick)}%` }}>{percent(tick)}</span>
           ))}
         </div>
@@ -115,7 +116,7 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
                 className="pointer-events-none absolute bottom-full z-10 mb-1 w-max -translate-x-1/2 rounded-lg border-2 border-gold/70 bg-parchment-elevated px-2 py-1 text-center text-[12px] leading-snug text-ink shadow-md"
                 style={{ left: `clamp(4rem, ${x(current.at)}%, calc(100% - 4rem))` }}
               >
-                <span className="block font-extrabold">{t("ledgers.quotaUsed", { value: Math.round(current.used * 100) })}</span>
+                <span className="block font-extrabold">{t("ledgers.quotaLeft", { value: Math.round(quotaLeft(current.used) * 100) })}</span>
                 <span className="block text-ink-muted">{when.format(current.at)}</span>
               </span>
             </>

@@ -50,7 +50,7 @@ export type { PanelErrorBoundaryProps } from "./PanelErrorBoundary";
 export { PanelResizeHandle } from "./PanelResizeHandle";
 export type { PanelResizeHandleProps, PanelResizeVariant } from "./PanelResizeHandle";
 
-export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar } from "./GuildGaugeBar";
+export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar, LEFT_GAUGE_THRESHOLDS } from "./GuildGaugeBar";
 export type { GaugeThresholds, GuildGaugeBarProps } from "./GuildGaugeBar";
 
 export { GuildModal } from "./GuildModal";

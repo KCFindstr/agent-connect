@@ -9,7 +9,7 @@ import { useI18n } from "../../i18n";
 import { liveSeats, liveSessionContextFor, quotaForSeat, useGuildStore } from "../../stores";
 import { GuildGaugeBar, cx } from "../../ui";
 import { humanizeId, useFormatters } from "../shared/format";
-import { windowLabel } from "../stats/quotaMath";
+import { quotaLeft, windowLabel } from "../stats/quotaMath";
 
 function authLabel(t: TranslateFn, auth: AuthState): string {
   switch (auth.kind) {
@@ -67,11 +67,12 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
       <div className="flex flex-col gap-2 px-3 pb-2">
         <GuildGaugeBar
           size="sm"
-          tone="sky"
+          tone="mint"
+          lowIsBad
           segments={5}
           dimmed={quota?.confidence !== "authoritative"}
           label={t("diagnostics.quota", { bucket: quota ? windowLabel(t, quota.limitBucket) : "-" })}
-          value={quota?.utilization ?? null}
+          value={quota?.utilization == null ? null : quotaLeft(quota.utilization)}
           valueText={
             quotaMatch.kind === "ambiguous"
               ? t("diagnostics.quotaAmbiguous", { count: quotaMatch.accountIds.length })
@@ -79,7 +80,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
                 ? t("diagnostics.quotaUnmatched")
                 : quota?.utilization == null
                   ? undefined
-                  : t("ledgers.quotaUsed", { value: Math.round(quota.utilization * 100) })
+                  : t("ledgers.quotaLeft", { value: Math.round(quotaLeft(quota.utilization) * 100) })
           }
         />
         <GuildGaugeBar
