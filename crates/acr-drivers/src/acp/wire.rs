@@ -2323,7 +2323,14 @@ pub fn normalize_acp_frame(
                     // ACP lets the first `tool_call` frame already carry a terminal status (agy
                     // reports finished edits this way). No `tool_call_update` follows, so close the
                     // card here or it reads as failed once the turn ends.
-                    if let Some(st @ ("completed" | "failed")) = status.as_deref() {
+                    if let Some(st @ ("completed" | "failed" | "cancelled")) = status.as_deref()
+                    {
+                        // A background tool confirmed on this same frame keeps running after its
+                        // card closes. Remember that the card is settled, so its later terminal
+                        // update ends the task without closing the card a second time.
+                        if state.bg_tool_call_to_task_id.contains_key(&tool_call_id) {
+                            state.note_settled_bg_tool_call(&tool_call_id);
+                        }
                         let redacted_val = raw_output.as_ref().map(redact_json_value);
                         let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
                         let fallback_content_val = if redacted_val.is_none() {
@@ -3997,7 +4004,11 @@ mod antigravity_wire_tests {
             result: None,
             error: None,
         };
-        for (id, status, expected) in [("tc-ok", "completed", true), ("tc-bad", "failed", false)] {
+        for (id, status, expected) in [
+            ("tc-ok", "completed", true),
+            ("tc-bad", "failed", false),
+            ("tc-stop", "cancelled", false),
+        ] {
             let out = normalize_acp_frame(&fence, &mut state, &frame(id, status));
             let started = out.events.iter().position(|(_, ev)| {
                 matches!(&ev.event, DriverEvent::ToolStarted { tool_call_id, .. } if tool_call_id == id)
@@ -4018,6 +4029,64 @@ mod antigravity_wire_tests {
             .events
             .iter()
             .any(|(_, ev)| matches!(ev.event, DriverEvent::ToolCompleted { .. })));
+    }
+
+    #[test]
+    fn single_frame_background_tool_closes_its_card_only_once() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.active_turn_id = Some("turn-1".into());
+        let update = |update: Value| AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({ "sessionId": "sess-1", "update": update })),
+            result: None,
+            error: None,
+        };
+        let start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-timer",
+                "title": "schedule",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "DurationSeconds": 30, "Prompt": "Check the build" }
+            })),
+        );
+        let closes = |events: &[(bool, FencedDriverEvent)]| {
+            events
+                .iter()
+                .filter(|(_, ev)| {
+                    matches!(&ev.event, DriverEvent::ToolCompleted { tool_call_id, .. }
+                        if tool_call_id == "tc-timer")
+                })
+                .count()
+        };
+        assert!(start
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::BackgroundTaskStarted { .. })));
+        assert_eq!(closes(&start.events), 1);
+
+        // The timer fires in a later turn: the task ends, and the card stays as it was.
+        state.active_turn_id = Some("turn-2".into());
+        let fired = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-timer",
+                "status": "completed"
+            })),
+        );
+        assert!(fired
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::BackgroundTaskEnded { .. })));
+        assert_eq!(closes(&fired.events), 0, "{:?}", fired.events);
     }
 
     #[test]

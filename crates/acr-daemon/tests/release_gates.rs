@@ -16361,3 +16361,84 @@ async fn round6_p0_p1_p2_vfs_identity_head_range_weak_if_range_and_activity_rowi
     daemon.graceful_shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// v0.1.1 Codex watermarks counted cached input inside `input_tokens`. The first sample on the
+/// new `-net-cum` key must start from that row with the cached input taken out, so a resumed
+/// thread neither recounts what was already billed nor drops new fresh input.
+#[tokio::test]
+async fn codex_net_watermark_starts_from_the_legacy_gross_watermark() {
+    let daemon = seeded_test_daemon().await;
+    let now = Utc::now();
+    let legacy = UsageSample {
+        id: "legacy-gross".into(),
+        seat_id: "seat-gpt-lead".into(),
+        harness: HarnessKind::Codex,
+        model_slug: "gpt-5".into(),
+        actual_model: None,
+        harness_turn_id: "t-old".into(),
+        child_id: None,
+        child_key: String::new(),
+        source_frame_id: "codex-thread-resumed-cum".into(),
+        accounting_mode: UsageAccountingMode::CumulativeWatermark,
+        input_tokens: 1000,
+        output_tokens: 40,
+        cache_read_tokens: 900,
+        cache_write_tokens: 0,
+        estimated_cost_usd: None,
+        cost_source: acr_core::ledgers::UsageCostSource::None,
+        is_cumulative: true,
+        observed_at: now,
+    };
+    daemon.store().record_usage_sample(&legacy).await.unwrap();
+
+    // Same thread after the upgrade: 100 fresh input so far (1000 - 900), now 150, and 50 more
+    // cached reads (900 -> 950).
+    let net = UsageSample {
+        id: "net-1".into(),
+        harness_turn_id: "t-new".into(),
+        source_frame_id: "codex-thread-resumed-net-cum".into(),
+        input_tokens: 150,
+        output_tokens: 60,
+        cache_read_tokens: 950,
+        ..legacy.clone()
+    };
+    daemon.store().record_usage_sample(&net).await.unwrap();
+
+    let new_turn: Vec<_> = daemon
+        .store()
+        .list_usage_samples(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.seat_id == "seat-gpt-lead" && s.harness_turn_id == "t-new")
+        .collect();
+    let input: i64 = new_turn.iter().map(|s| s.input_tokens).sum();
+    let output: i64 = new_turn.iter().map(|s| s.output_tokens).sum();
+    let cache: i64 = new_turn.iter().map(|s| s.cache_read_tokens).sum();
+    assert_eq!(
+        (input, output, cache),
+        (50, 20, 50),
+        "the first net sample counts only what is new since the gross watermark"
+    );
+
+    // A later sample on the new key goes on from the new watermark as usual.
+    let next = UsageSample {
+        id: "net-2".into(),
+        harness_turn_id: "t-next".into(),
+        input_tokens: 180,
+        output_tokens: 60,
+        cache_read_tokens: 950,
+        ..net
+    };
+    daemon.store().record_usage_sample(&next).await.unwrap();
+    let next_input: i64 = daemon
+        .store()
+        .list_usage_samples(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.seat_id == "seat-gpt-lead" && s.harness_turn_id == "t-next")
+        .map(|s| s.input_tokens)
+        .sum();
+    assert_eq!(next_input, 30);
+}

@@ -63,6 +63,11 @@ pub struct AccountQuotaRecord {
     pub confidence: QuotaConfidence,
 }
 
+/// Suffix of Codex cumulative usage watermark keys whose `input_tokens` exclude cached input.
+pub const CODEX_NET_WATERMARK_SUFFIX: &str = "-net-cum";
+/// Suffix of the v0.1.1 Codex watermark keys, whose `input_tokens` still include cached input.
+pub const CODEX_GROSS_WATERMARK_SUFFIX: &str = "-cum";
+
 /// Ledger 2: Deduplicated Usage & Cost sample (`usage_samples`, P1-11 & P1-14).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

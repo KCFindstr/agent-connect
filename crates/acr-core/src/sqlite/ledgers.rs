@@ -9,7 +9,7 @@ use sqlx::Row;
 use crate::error::{CoreError, CoreResult};
 use crate::ledgers::{
     AccountQuotaRecord, ModelCareerView, RewardEvent, SessionContextMetrics, UsageAccountingMode,
-    UsageSample,
+    UsageSample, CODEX_GROSS_WATERMARK_SUFFIX, CODEX_NET_WATERMARK_SUFFIX,
 };
 
 use crate::runtime::{SessionFence, ThreadScope};
@@ -341,9 +341,55 @@ impl SqliteStore {
                         }
                     };
 
+                    // Codex watermarks written before v0.1.2 counted cached input inside
+                    // `input_tokens`. Their successor key starts from that row with the cache
+                    // reads taken out, so resumed threads neither drop nor recount input. The old
+                    // row stays as it was for older app versions.
+                    let prev = match prev {
+                        Some(row) => Some((row, false)),
+                        None => match sample
+                            .source_frame_id
+                            .strip_suffix(CODEX_NET_WATERMARK_SUFFIX)
+                            .filter(|_| sample.harness == crate::domain::HarnessKind::Codex)
+                        {
+                            Some(thread) => {
+                                let legacy = sqlx::query(
+                                    "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd
+                                     FROM usage_samples
+                                     WHERE seat_id = ?
+                                       AND harness_turn_id = '__watermark__'
+                                       AND child_key = ?
+                                       AND source_frame_id = ?",
+                                )
+                                .bind(&sample.seat_id)
+                                .bind(&child_key)
+                                .bind(format!("{thread}{CODEX_GROSS_WATERMARK_SUFFIX}"))
+                                .fetch_optional(&mut *tx)
+                                .await;
+                                match legacy {
+                                    Ok(row) => row.map(|row| (row, true)),
+                                    Err(e) => {
+                                        let _ = tx.rollback().await;
+                                        return Err(CoreError::Storage(e.to_string()));
+                                    }
+                                }
+                            }
+                            None => None,
+                        },
+                    };
+
                     let (prev_in, prev_out, prev_cr, prev_cw, prev_cost) = match prev {
-                        Some(row) => (
-                            row.get::<i64, _>("input_tokens").max(0),
+                        Some((row, gross_input)) => (
+                            {
+                                let input = row.get::<i64, _>("input_tokens").max(0);
+                                if gross_input {
+                                    input
+                                        .saturating_sub(row.get::<i64, _>("cache_read_tokens"))
+                                        .max(0)
+                                } else {
+                                    input
+                                }
+                            },
                             row.get::<i64, _>("output_tokens").max(0),
                             row.get::<i64, _>("cache_read_tokens").max(0),
                             row.get::<i64, _>("cache_write_tokens").max(0),

@@ -2102,7 +2102,12 @@ fn normalize_notification(
                     ),
                     // Durable provider thread watermark key independent of `conn_gen` so resuming
                     // on a new connection uses the persisted watermark as baseline (R3 P1 #1).
-                    format!("codex-thread-{durable_thread}-cum"),
+                    // The `-net-cum` key counts input without cached input; the ledger seeds it
+                    // from the older gross `-cum` key on first use.
+                    format!(
+                        "codex-thread-{durable_thread}{}",
+                        acr_core::ledgers::CODEX_NET_WATERMARK_SUFFIX
+                    ),
                 )
             } else {
                 (
