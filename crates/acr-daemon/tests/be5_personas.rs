@@ -246,7 +246,23 @@ async fn run(daemon: &DaemonHandle, launches: &Launches, id: &str) -> Launch {
         loop {
             let op = daemon.store().get_operation(&op).await.unwrap();
             if op.state == OperationState::Completed {
-                return;
+                // The daemon marks the turn completed a moment before it closes the harness
+                // session, and the seat counts as busy until then. Wait for the close, so a
+                // test that changes project trust next doesn't race it.
+                loop {
+                    let open: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM harness_sessions
+                         WHERE seat_id = ? AND closed_at IS NULL)",
+                    )
+                    .bind(&op.seat_id)
+                    .fetch_one(daemon.db_pool())
+                    .await
+                    .unwrap();
+                    if !open {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
             assert!(!op.state.is_terminal(), "{id} ended as {:?}", op.state);
             tokio::time::sleep(Duration::from_millis(20)).await;
