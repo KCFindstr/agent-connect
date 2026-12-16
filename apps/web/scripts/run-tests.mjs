@@ -101,6 +101,9 @@ try {
   const questAttachmentsMod = await server.ssrLoadModule("/src/features/whiteboard/questAttachments.test.ts");
   console.log(`PASS questAttachments.test.ts (${questAttachmentsMod.runQuestAttachmentsTests().passed} groups)`);
 
+  const taskListPostMod = await server.ssrLoadModule("/src/features/whiteboard/taskListPost.test.ts");
+  console.log(`PASS taskListPost.test.ts (${taskListPostMod.runTaskListPostTests().passed} groups)`);
+
   const composerMod = await server.ssrLoadModule("/src/features/inspector/composer/composerModel.test.ts");
   console.log(`PASS composerModel.test.ts (${(await composerMod.runComposerModelTests()).passed} groups)`);
 

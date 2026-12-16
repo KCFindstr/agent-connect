@@ -775,6 +775,7 @@ export const enCore = {
   "chat.taskList.inProgress": "In progress",
   "chat.taskList.completed": "Completed",
   "chat.taskList.pending": "Pending",
+  "whiteboard.taskList.unfinished": "Not finished when the turn ended",
   "chat.taskList.source": "Source: {source}",
   "chat.taskList.source.agentPlan": "Agent plan",
   "chat.taskList.source.codexPlan": "Codex plan",

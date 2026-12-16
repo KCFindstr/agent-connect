@@ -777,6 +777,7 @@ export const zhCNCore = {
   "chat.taskList.inProgress": "进行中",
   "chat.taskList.completed": "已完成",
   "chat.taskList.pending": "待处理",
+  "whiteboard.taskList.unfinished": "本轮结束时未完成",
   "chat.taskList.source": "来源：{source}",
   "chat.taskList.source.agentPlan": "代理计划",
   "chat.taskList.source.codexPlan": "Codex 计划",

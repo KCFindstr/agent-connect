@@ -4,7 +4,7 @@
  * View: the banner explains it and the Guild composer is not offered (P1-10).
  */
 import type { CampusSnapshot, ProjectPod, SeatInstance } from "@acr/shared-types";
-import { ArrowDown, Loader2, LockKeyhole, Radio } from "lucide-react";
+import { ArrowDown, Loader2, LockKeyhole, Radio, Square, SquareCheckBig, SquareDot } from "lucide-react";
 import type { MouseEvent, ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -12,7 +12,7 @@ import { useReducedMotion } from "../../hooks";
 import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
-import { useGuildStore, useUiStore } from "../../stores";
+import { useGuildStore, useRuntime, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, cx } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
@@ -23,6 +23,8 @@ import { parseMarkdown } from "../shared/markdownParser";
 import { collectMarkdownRefs, resolveMarkdownRefs } from "../shared/markdownRefs";
 import { AgentChip } from "../shared/RichChips";
 import { openRichTarget } from "../workbench/openRichTarget";
+import { isLiveTaskListPost, isTaskListPost, parseTaskListPost } from "./taskListPost";
+import type { TaskListPostItem } from "./taskListPost";
 import { WhiteboardComposer } from "./WhiteboardComposer";
 import {
   type WhiteboardChannelFilter,
@@ -32,6 +34,59 @@ import {
 } from "./whiteboardDrafts";
 
 type ChannelFilter = WhiteboardChannelFilter;
+
+/**
+ * A mirrored task list drawn like the card's Markdown task items: the step in flight spins while its
+ * turn runs, and keeps a fixed "not finished" mark once the turn has ended.
+ */
+function TaskListPostBody({ items, live }: { items: readonly TaskListPostItem[]; live: boolean }): ReactElement {
+  const { t } = useI18n();
+  return (
+    <ul className="flex flex-col gap-0.5 text-[13px] leading-relaxed text-ink">
+      {items.map((item, index) => {
+        const status =
+          item.status === "completed"
+            ? t("chat.taskList.completed")
+            : item.status === "pending"
+              ? t("chat.taskList.pending")
+              : live
+                ? t("chat.taskList.inProgress")
+                : t("whiteboard.taskList.unfinished");
+        return (
+          <li key={index} className="flex items-start gap-1.5">
+            <span
+              className={cx(
+                "mt-[0.2em] flex-none",
+                item.status === "completed" ? "text-mint-deep" : item.status === "in_progress" ? (live ? "text-sky-deep" : "text-amber-deep") : "text-ink-muted",
+              )}
+              title={status}
+            >
+              {item.status === "completed" ? (
+                <SquareCheckBig size={14} aria-hidden="true" />
+              ) : item.status === "pending" ? (
+                <Square size={14} aria-hidden="true" />
+              ) : live ? (
+                <Loader2 size={14} aria-hidden="true" className="pcr-spin" />
+              ) : (
+                <SquareDot size={14} aria-hidden="true" />
+              )}
+              <span className="sr-only">{status}</span>
+            </span>
+            <span
+              className={cx(
+                "min-w-0 flex-1 whitespace-pre-wrap",
+                item.status === "completed" && "text-ink-muted line-through decoration-ink-muted/50",
+                item.status === "in_progress" && live && "font-bold",
+              )}
+            >
+              <IsolatedLabel text={item.text} />
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 function PostCard({
   post,
@@ -53,6 +108,9 @@ function PostCard({
   const undelivered = post.undelivered?.map((id) => seatsById.get(id)?.displayName ?? id) ?? [];
   const native = post.channel === "native_projection";
   const resolvedSeatId = whiteboardPostAuthorSeatId(post);
+  const taskListItems = useMemo(() => (isTaskListPost(post) ? parseTaskListPost(post.contentMd) : null), [post]);
+  const sourceRuntime = useRuntime(taskListItems ? post.sourceInstanceId : null);
+  const taskListLive = taskListItems !== null && isLiveTaskListPost(post, sourceRuntime?.activeTaskList);
   const extraMentionSeatIds = useMemo(() => {
     if (post.mentionSeatIds.length === 0) return [];
     const doc = parseMarkdown(post.contentMd);
@@ -104,11 +162,15 @@ function PostCard({
             #{post.seq} · {relative(post.createdAt)}
           </span>
         </header>
-        <MarkdownLite
-          text={post.contentMd}
-          className="text-[13px] leading-relaxed text-ink"
-          richContext={resolvedSeatId ? { projectId: post.projectId, seatId: resolvedSeatId } : { projectId: post.projectId }}
-        />
+        {taskListItems ? (
+          <TaskListPostBody items={taskListItems} live={taskListLive} />
+        ) : (
+          <MarkdownLite
+            text={post.contentMd}
+            className="text-[13px] leading-relaxed text-ink"
+            richContext={resolvedSeatId ? { projectId: post.projectId, seatId: resolvedSeatId } : { projectId: post.projectId }}
+          />
+        )}
         {undelivered.length > 0 ? (
           <p role="status" className="text-[12px] leading-snug text-rose-deep">
             {t("whiteboard.undelivered", { agents: new Intl.ListFormat(locale).format(undelivered) })}
