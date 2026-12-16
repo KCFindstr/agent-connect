@@ -10,6 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod discovery;
 mod edit_report;
+pub mod elicitation;
 pub mod fake;
 pub mod health;
 pub mod home;

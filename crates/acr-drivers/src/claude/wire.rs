@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::discovery::sha256_hex;
+use crate::elicitation::{elicitation_content, elicitation_form, ElicitationField};
 use crate::protocol::{
     ApprovalRequestPayload, DriverError, DriverEvent, DriverResult, EventOrigin, FencedDriverEvent,
     SubagentEvent, TurnActivity, TurnOutcome, UserInputRequestPayload,
@@ -995,7 +996,7 @@ pub struct PendingClaudeControlRequest {
     pub is_mcp_elicitation: bool,
     /// Fields of a form elicitation, answered through `SubmitUserInput`. Empty for every other
     /// request, including an elicitation that only asks the user to accept or decline.
-    pub elicitation_fields: Vec<ClaudeElicitationField>,
+    pub elicitation_fields: Vec<ElicitationField>,
     pub offered_choices: Vec<OfferedApprovalChoice>,
     pub question_multi_select: BTreeMap<String, bool>,
     /// Map of `question_id -> (offered_option_ids, allow_freeform)` (`P0.4`).
@@ -3575,238 +3576,13 @@ fn classify_claude_tool_risk(tool_name: &str, payload: &str) -> ApprovalRiskClas
     }
 }
 
-/// What kind of value one field of an MCP elicitation form takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClaudeElicitationValueKind {
-    Text,
-    Number,
-    Integer,
-    Boolean,
-    Choice,
-    MultiChoice,
-}
-
-/// One field of an MCP elicitation form, kept to validate and type the user's answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeElicitationField {
-    pub id: String,
-    pub kind: ClaudeElicitationValueKind,
-    pub required: bool,
-    pub options: Vec<String>,
-}
-
-const MAX_ELICITATION_FIELDS: usize = 32;
-
-fn elicitation_choice_options(schema: &Value) -> Vec<InteractiveQuestionOption> {
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        let names = schema.get("enumNames").and_then(Value::as_array);
-        return values
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, value)| {
-                let id = value.as_str()?.to_string();
-                let label = names
-                    .and_then(|names| names.get(idx))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&id)
-                    .to_string();
-                Some(InteractiveQuestionOption {
-                    id,
-                    label,
-                    description: None,
-                })
-            })
-            .collect();
-    }
-    schema
-        .get("oneOf")
-        .or_else(|| schema.get("anyOf"))
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let id = entry.get("const")?.as_str()?.to_string();
-                    let label = entry
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_string();
-                    Some(InteractiveQuestionOption {
-                        id,
-                        label,
-                        description: None,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Turns an MCP elicitation `requested_schema` into questions, in `property_order` where given.
-fn elicitation_form(
-    schema: &Value,
-    property_order: &[String],
-) -> (Vec<InteractiveQuestion>, Vec<ClaudeElicitationField>) {
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return (Vec::new(), Vec::new());
-    };
-    let required: HashSet<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let mut names: Vec<&String> = property_order
-        .iter()
-        .filter(|name| properties.contains_key(name.as_str()))
-        .collect();
-    let mut rest: Vec<&String> = properties.keys().filter(|name| !names.contains(name)).collect();
-    rest.sort();
-    names.extend(rest);
-
-    let mut questions = Vec::new();
-    let mut fields = Vec::new();
-    for name in names.into_iter().take(MAX_ELICITATION_FIELDS) {
-        let prop = &properties[name.as_str()];
-        let declared = prop.get("type").and_then(Value::as_str).unwrap_or("string");
-        let (kind, options) = match declared {
-            "boolean" => (
-                ClaudeElicitationValueKind::Boolean,
-                vec![
-                    InteractiveQuestionOption {
-                        id: "true".into(),
-                        label: "Yes".into(),
-                        description: None,
-                    },
-                    InteractiveQuestionOption {
-                        id: "false".into(),
-                        label: "No".into(),
-                        description: None,
-                    },
-                ],
-            ),
-            "number" => (ClaudeElicitationValueKind::Number, Vec::new()),
-            "integer" => (ClaudeElicitationValueKind::Integer, Vec::new()),
-            "array" => (
-                ClaudeElicitationValueKind::MultiChoice,
-                prop.get("items")
-                    .map(elicitation_choice_options)
-                    .unwrap_or_default(),
-            ),
-            _ => {
-                let options = elicitation_choice_options(prop);
-                if options.is_empty() {
-                    (ClaudeElicitationValueKind::Text, options)
-                } else {
-                    (ClaudeElicitationValueKind::Choice, options)
-                }
-            }
-        };
-        let title = prop
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(name.as_str());
-        let prompt = match prop.get("description").and_then(Value::as_str) {
-            Some(description) if !description.is_empty() => format!("{title}: {description}"),
-            _ => title.to_string(),
-        };
-        let lower = format!("{name} {prompt}").to_ascii_lowercase();
-        let is_secret = prop.get("format").and_then(Value::as_str) == Some("password")
-            || ["password", "api key", "api_key", "secret", "passphrase", "token"]
-                .iter()
-                .any(|word| lower.contains(word));
-        let choice_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
-        questions.push(InteractiveQuestion {
-            question_id: name.clone(),
-            prompt: redact_sensitive_text(&prompt),
-            allow_freeform: options.is_empty(),
-            multi_select: kind == ClaudeElicitationValueKind::MultiChoice,
-            options,
-            is_secret,
-            optional: !required.contains(name.as_str()),
-        });
-        fields.push(ClaudeElicitationField {
-            id: name.clone(),
-            kind,
-            required: required.contains(name.as_str()),
-            options: choice_ids,
-        });
-    }
-    (questions, fields)
-}
-
 /// Builds the `accept` reply for a form elicitation, typing each answer as its schema asks.
 fn build_claude_elicitation_form_reply(
     request_id: String,
     pending: &PendingClaudeControlRequest,
     answers: BTreeMap<String, Vec<String>>,
 ) -> DriverResult<ClaudeControlResponseOut> {
-    let invalid = |message: String| DriverError::InvalidApprovalChoice(message);
-    if let Some(unknown) = answers
-        .keys()
-        .find(|key| !pending.elicitation_fields.iter().any(|field| &field.id == *key))
-    {
-        return Err(invalid(format!("unknown elicitation field `{unknown}`")));
-    }
-    let mut content = serde_json::Map::new();
-    for field in &pending.elicitation_fields {
-        let values: Vec<&str> = answers
-            .get(&field.id)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| value.trim())
-                    .filter(|value| !value.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if values.is_empty() {
-            if field.required {
-                return Err(invalid(format!(
-                    "elicitation field `{}` is required",
-                    field.id
-                )));
-            }
-            continue;
-        }
-        if field.kind != ClaudeElicitationValueKind::MultiChoice && values.len() > 1 {
-            return Err(invalid(format!(
-                "elicitation field `{}` takes one value",
-                field.id
-            )));
-        }
-        if !field.options.is_empty() {
-            if let Some(bad) = values
-                .iter()
-                .find(|value| !field.options.iter().any(|option| option == *value))
-            {
-                return Err(invalid(format!(
-                    "`{bad}` was not offered for elicitation field `{}`",
-                    field.id
-                )));
-            }
-        }
-        let value = values[0];
-        let typed = match field.kind {
-            ClaudeElicitationValueKind::Text | ClaudeElicitationValueKind::Choice => json!(value),
-            ClaudeElicitationValueKind::Boolean => json!(value == "true"),
-            ClaudeElicitationValueKind::MultiChoice => json!(values),
-            ClaudeElicitationValueKind::Integer => json!(value.parse::<i64>().map_err(|_| {
-                invalid(format!("elicitation field `{}` needs a whole number", field.id))
-            })?),
-            ClaudeElicitationValueKind::Number => {
-                let number = value
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                    .ok_or_else(|| {
-                        invalid(format!("elicitation field `{}` needs a number", field.id))
-                    })?;
-                Value::Number(number)
-            }
-        };
-        content.insert(field.id.clone(), typed);
-    }
+    let content = elicitation_content(&pending.elicitation_fields, &answers)?;
     Ok(ClaudeControlResponseOut {
         kind: "control_response",
         response: ClaudeControlResponseInnerOut::Success {

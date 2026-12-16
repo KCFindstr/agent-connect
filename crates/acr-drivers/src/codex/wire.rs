@@ -350,6 +350,8 @@ pub struct PendingCodexRequest {
     pub questions: Vec<InteractiveQuestion>,
     pub deadline_at: Option<DateTime<Utc>>,
     pub requested_permissions: Value,
+    /// Fields of an MCP elicitation form, answered through `SubmitUserInput`. Empty otherwise.
+    pub elicitation_fields: Vec<crate::elicitation::ElicitationField>,
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub claimed: bool,
 }
@@ -787,6 +789,16 @@ pub fn build_validated_codex_approval_response(
             "cannot resolve a UserInput request via ResolveApproval".into(),
         ));
     }
+    if !pending.elicitation_fields.is_empty()
+        && matches!(
+            choice,
+            ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways
+        )
+    {
+        return Err(DriverError::InvalidApprovalChoice(
+            "an MCP elicitation form is accepted by submitting its answers".into(),
+        ));
+    }
     if let Some(deadline) = pending.deadline_at {
         if Utc::now() > deadline {
             return Err(DriverError::ApprovalRejected(
@@ -860,7 +872,18 @@ pub fn build_validated_codex_approval_response(
 pub fn build_validated_codex_user_input_response(
     pending: &PendingCodexRequest,
     answers: BTreeMap<String, Vec<String>>,
-) -> DriverResult<ToolRequestUserInputResponse> {
+) -> DriverResult<Value> {
+    if pending.kind == CodexApprovalKind::McpElicitation && !pending.elicitation_fields.is_empty() {
+        if let Some(deadline) = pending.deadline_at {
+            if Utc::now() > deadline {
+                return Err(DriverError::ApprovalRejected(
+                    "Codex elicitation request has expired".into(),
+                ));
+            }
+        }
+        let content = crate::elicitation::elicitation_content(&pending.elicitation_fields, &answers)?;
+        return Ok(json!({ "action": "accept", "content": content }));
+    }
     if pending.kind != CodexApprovalKind::UserInput {
         return Err(DriverError::InvalidApprovalChoice(
             "cannot resolve a tool approval via SubmitUserInput".into(),
@@ -904,7 +927,8 @@ pub fn build_validated_codex_user_input_response(
         .into_iter()
         .map(|(k, v)| (k, ToolRequestUserInputAnswer { answers: v }))
         .collect();
-    Ok(ToolRequestUserInputResponse { answers: mapped })
+    serde_json::to_value(ToolRequestUserInputResponse { answers: mapped })
+        .map_err(|err| DriverError::InvalidApprovalChoice(err.to_string()))
 }
 
 /// Normalizes a Codex `ServerRequest` or `ServerNotification` into `(is_control, FencedDriverEvent)`.
@@ -1015,6 +1039,7 @@ fn normalize_server_request(
                     questions: Vec::new(),
                     deadline_at: default_deadline,
                     requested_permissions: Value::Null,
+                    elicitation_fields: Vec::new(),
                     revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     claimed: false,
                 },
@@ -1080,6 +1105,7 @@ fn normalize_server_request(
                     questions: Vec::new(),
                     deadline_at: default_deadline,
                     requested_permissions: Value::Null,
+                    elicitation_fields: Vec::new(),
                     revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     claimed: false,
                 },
@@ -1140,6 +1166,7 @@ fn normalize_server_request(
                     questions: Vec::new(),
                     deadline_at: default_deadline,
                     requested_permissions: parsed.permissions,
+                    elicitation_fields: Vec::new(),
                     revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     claimed: false,
                 },
@@ -1226,6 +1253,7 @@ fn normalize_server_request(
                     questions: questions.clone(),
                     deadline_at,
                     requested_permissions: Value::Null,
+                    elicitation_fields: Vec::new(),
                     revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     claimed: false,
                 },
@@ -1263,16 +1291,27 @@ fn normalize_server_request(
                 .get("turnId")
                 .and_then(Value::as_str)
                 .map(String::from);
+            // The form's fields sit on the params, or under `request` in some builds.
+            let request = params.get("request").filter(|v| v.is_object()).unwrap_or(params);
+            let field = |name: &str| request.get(name).or_else(|| params.get(name));
             let message = redact_sensitive_text(
-                params
-                    .get("message")
+                field("message")
                     .and_then(Value::as_str)
                     .unwrap_or("MCP server elicitation"),
             );
+            let server = field("serverName")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let is_url = field("mode").and_then(Value::as_str) == Some("url");
+            let (questions, fields) = match field("requestedSchema") {
+                Some(schema) if !is_url => crate::elicitation::elicitation_form(schema, &[]),
+                _ => (Vec::new(), Vec::new()),
+            };
             let thread_scope =
                 scope_for_thread(state, (!thread_id.is_empty()).then_some(thread_id.as_str()));
             let choices = standard_codex_choices();
             let default_deadline = vendor_deadline(params, emitted_at);
+            let is_form = !fields.is_empty();
             if !state.try_register_pending_request(
                 native_id.clone(),
                 PendingCodexRequest {
@@ -1280,15 +1319,60 @@ fn normalize_server_request(
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
                     offered_choices: choices.clone(),
-                    questions: Vec::new(),
+                    questions: questions.clone(),
                     deadline_at: default_deadline,
                     requested_permissions: Value::Null,
+                    elicitation_fields: fields,
                     revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     claimed: false,
                 },
             ) {
                 return Vec::new();
             }
+            let event = if is_form {
+                // A form: the user answers its fields, and the reply carries them.
+                DriverEvent::UserInputRequested {
+                    payload: UserInputRequestPayload {
+                        native_request_id: native_id,
+                        child_id: None,
+                        thread_id: (!thread_id.is_empty()).then_some(thread_id),
+                        turn_id,
+                        title: crate::edit_report::bounded(
+                            &match &server {
+                                Some(server) => format!("{server}: {message}"),
+                                None => message,
+                            },
+                            512,
+                        ),
+                        questions,
+                        deadline_at: default_deadline,
+                    },
+                }
+            } else {
+                let canonical_payload = match field("url").and_then(Value::as_str).filter(|_| is_url) {
+                    Some(url) => format!("{message}\n\n{}", redact_sensitive_text(url)),
+                    None => message,
+                };
+                DriverEvent::ApprovalRequested {
+                    payload: ApprovalRequestPayload {
+                        plan: None,
+                        native_request_id: native_id,
+                        child_id: None,
+                        thread_id: (!thread_id.is_empty()).then_some(thread_id),
+                        turn_id,
+                        item_id: None,
+                        title: match &server {
+                            Some(server) => format!("MCP Server Elicitation ({server})"),
+                            None => "MCP Server Elicitation".to_string(),
+                        },
+                        canonical_payload,
+                        cwd: None,
+                        risk_class: ApprovalRiskClass::Medium,
+                        offered_choices: choices,
+                        expires_at: default_deadline,
+                    },
+                }
+            };
             vec![(
                 true,
                 FencedDriverEvent {
@@ -1296,22 +1380,7 @@ fn normalize_server_request(
                     thread_scope,
                     origin: EventOrigin::LiveTurn,
                     emitted_at,
-                    event: DriverEvent::ApprovalRequested {
-                        payload: ApprovalRequestPayload {
-                            plan: None,
-                            native_request_id: native_id,
-                            child_id: None,
-                            thread_id: (!thread_id.is_empty()).then_some(thread_id),
-                            turn_id,
-                            item_id: None,
-                            title: "MCP Server Elicitation".to_string(),
-                            canonical_payload: message,
-                            cwd: None,
-                            risk_class: ApprovalRiskClass::Medium,
-                            offered_choices: choices,
-                            expires_at: default_deadline,
-                        },
-                    },
+                    event,
                 },
             )]
         }
@@ -3809,6 +3878,86 @@ mod thinking_tests {
             root_thread_id: Some("root".into()),
             ..Default::default()
         }
+    }
+
+    fn request(state: &mut CodexNormalizerState, id: i64, method: &str, params: Value) -> Vec<DriverEvent> {
+        let frame = CodexInboundFrame {
+            id: Some(CodexRequestId::Int(id)),
+            method: Some(method.into()),
+            params: Some(params),
+            result: None,
+            error: None,
+            emitted_at_ms: None,
+        };
+        normalize_codex_frame(&fence(), state, &frame)
+            .into_iter()
+            .map(|(_, event)| event.event)
+            .collect()
+    }
+
+    #[test]
+    fn mcp_elicitation_forms_ask_their_fields_and_reply_with_typed_content() {
+        let mut state = state();
+        let events = request(
+            &mut state,
+            7,
+            "mcpServer/elicitation/request",
+            json!({
+                "threadId": "root",
+                "turnId": "turn",
+                "serverName": "probe",
+                "mode": "form",
+                "message": "Pick a color",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "color": { "type": "string", "enum": ["red", "blue"] },
+                        "count": { "type": "integer" },
+                        "notes": { "type": "string" }
+                    },
+                    "required": ["color", "count"]
+                }
+            }),
+        );
+        let [DriverEvent::UserInputRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "probe: Pick a color");
+        assert_eq!(payload.questions.len(), 3);
+        assert!(payload.questions.iter().find(|q| q.question_id == "notes").unwrap().optional);
+        let pending = state
+            .pending_server_requests
+            .get(&NativeRequestId::Int { value: 7 })
+            .unwrap();
+        let reply = build_validated_codex_user_input_response(
+            pending,
+            BTreeMap::from([
+                ("color".to_string(), vec!["red".to_string()]),
+                ("count".to_string(), vec!["2".to_string()]),
+                ("notes".to_string(), Vec::new()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(reply, json!({ "action": "accept", "content": { "color": "red", "count": 2 } }));
+        assert!(build_validated_codex_user_input_response(
+            pending,
+            BTreeMap::from([("color".to_string(), vec!["red".to_string()])]),
+        )
+        .is_err());
+        let decline =
+            build_validated_codex_approval_response(pending, None, ApprovalChoice::RejectOnce).unwrap();
+        assert_eq!(decline, json!({ "action": "decline" }));
+        assert!(build_validated_codex_approval_response(pending, None, ApprovalChoice::AllowOnce).is_err());
+
+        // A request with no fields stays an accept or decline card.
+        let plain = request(
+            &mut state,
+            8,
+            "mcpServer/elicitation/request",
+            json!({ "threadId": "root", "turnId": "turn", "serverName": "probe", "mode": "form", "message": "Continue?",
+                    "requestedSchema": { "type": "object", "properties": {} } }),
+        );
+        assert!(matches!(&plain[..], [DriverEvent::ApprovalRequested { payload }] if payload.title == "MCP Server Elicitation (probe)"));
     }
 
     #[test]
