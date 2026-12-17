@@ -1241,9 +1241,9 @@ pub enum AcpBgToolKind {
     },
 }
 
-/// What a tool card showed when it started, so a later `tool_call_update` that brings the title or
-/// the input (Gemini sends the title late, opencode sends `rawInput: {}` until the call runs) can
-/// fill the card in instead of leaving it as a blank "Tool".
+/// What a tool card showed when it started, so a later `tool_call_update` that brings a missing
+/// title or input (an ACP agent may start a call with no title or with `rawInput: {}`) can fill
+/// the card in instead of leaving it as a blank "Tool".
 #[derive(Debug, Clone)]
 pub struct StartedAcpToolCard {
     turn_id: String,
@@ -1258,8 +1258,10 @@ pub struct StartedAcpToolCard {
 /// Open tool cards remembered for late titles and inputs.
 const MAX_STARTED_TOOL_CARDS: usize = 512;
 
-/// Merges what a `tool_call_update` adds to a started card. Returns the card to show again when
-/// its title, kind, input or locations changed; an empty `{}` input never replaces a real one.
+/// Fills in what a started card was missing from a later `tool_call_update`. Returns the card to
+/// show again when it gained a title, kind, input or locations. Only blanks are filled: agy, for
+/// one, repeats the title on its final update with the path in another form (`/C:/...` for
+/// `C:\...`), and that must not rename a card that already reads well.
 fn refresh_started_tool_card(
     state: &mut AcpNormalizerState,
     tool_call_id: &str,
@@ -1269,33 +1271,34 @@ fn refresh_started_tool_card(
     locations: Option<&Value>,
 ) -> Option<StartedAcpToolCard> {
     let card = state.started_tool_cards.get_mut(tool_call_id)?;
+    let has_content = |value: &Value| match value {
+        Value::Null => false,
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    let blank = |text: &Option<String>| text.as_deref().map_or(true, |t| t.trim().is_empty());
     let mut changed = false;
     if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
-        if card.title.as_deref() != Some(title) {
+        if blank(&card.title) {
             card.title = Some(title.to_owned());
             changed = true;
         }
     }
     if let Some(kind) = kind.filter(|kind| !kind.trim().is_empty()) {
-        if card.kind.as_deref() != Some(kind) {
+        if blank(&card.kind) {
             card.kind = Some(kind.to_owned());
             changed = true;
         }
     }
-    let has_content = |value: &&Value| match value {
-        Value::Null => false,
-        Value::Object(map) => !map.is_empty(),
-        _ => true,
-    };
-    if let Some(input) = input.filter(has_content) {
-        let redacted = redact_json_value(input);
-        if redacted != card.input {
-            card.input = redacted;
+    if let Some(input) = input.filter(|input| has_content(input)) {
+        if !has_content(&card.input) {
+            card.input = redact_json_value(input);
             changed = true;
         }
     }
-    if let Some(locations) = locations.filter(has_content) {
-        if card.locations.as_ref() != Some(locations) {
+    if let Some(locations) = locations.filter(|locations| has_content(locations)) {
+        if !card.locations.as_ref().is_some_and(has_content) {
             card.locations = Some(locations.clone());
             changed = true;
         }

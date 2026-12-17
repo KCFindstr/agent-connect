@@ -194,3 +194,69 @@ fn acp_tool_cards_take_a_title_and_input_that_arrive_later() {
     );
     assert!(started(&late).is_empty());
 }
+
+/// agy 1.5.30 (recorded on Windows): every call starts with a title and input, steps back to
+/// `pending` while permission waits, and its final update repeats the title with the path as
+/// `/C:/...`. None of that may rename or reopen a card.
+#[test]
+fn agy_tool_cards_keep_their_first_title() {
+    let mut state = AcpNormalizerState {
+        bound_session_id: Some("agy".into()),
+        active_turn_id: Some("turn".into()),
+        is_antigravity: true,
+        ..Default::default()
+    };
+    let mut events = Vec::new();
+    for message in [
+        json!({"sessionUpdate":"tool_call","toolCallId":"sh","name":"run_command","kind":"execute",
+            "status":"in_progress","title":"Get-ChildItem",
+            "rawInput":{"CommandLine":"Get-ChildItem","WaitMsBeforeAsync":5000,"toolSummary":"List files"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"sh","status":"pending"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"sh","status":"in_progress"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"sh","status":"completed",
+            "rawOutput":{"output":"hello.txt","exit_code":0},
+            "content":[{"type":"content","content":{"type":"text","text":"hello.txt"}}]}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"rd","name":"read_file","kind":"read",
+            "status":"in_progress","title":"File hello.txt",
+            "locations":[{"path":"C:\\work\\hello.txt"}],"rawInput":{"Path":"C:\\work\\hello.txt"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"rd","status":"completed",
+            "title":"File /C:/work/hello.txt","locations":[{"path":"/C:/work/hello.txt"}],
+            "rawOutput":"hi there","content":[{"type":"content","content":{"type":"text","text":"hi there"}}]}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"wr","name":"write_file","kind":"edit",
+            "status":"in_progress","title":"File notes.txt",
+            "rawInput":{"Content":"hi","Overwrite":false,"Path":"C:\\work\\notes.txt"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"wr","status":"completed",
+            "title":"File /C:/work/notes.txt","rawOutput":{},
+            "content":[{"type":"diff","path":"/C:/work/notes.txt","newText":"hi"}]}),
+    ] {
+        let f = serde_json::from_value(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"agy","update":message}}))
+        .unwrap();
+        events.extend(normalize_acp_frame(&fence(), &mut state, &f).events);
+    }
+    let started: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|(_, f)| match &f.event {
+            DriverEvent::ToolStarted {
+                tool_call_id,
+                tool_name,
+                ..
+            } => Some((tool_call_id.clone(), tool_name.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec![
+            ("sh".to_string(), "Get-ChildItem".to_string()),
+            ("rd".to_string(), "File hello.txt".to_string()),
+            ("wr".to_string(), "File notes.txt".to_string()),
+        ]
+    );
+    let completed = events
+        .iter()
+        .filter(|(_, f)| matches!(f.event, DriverEvent::ToolCompleted { .. }))
+        .count();
+    assert_eq!(completed, 3);
+    assert!(state.started_tool_cards.is_empty());
+}
