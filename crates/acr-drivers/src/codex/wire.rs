@@ -84,6 +84,20 @@ pub struct CodexInboundFrame {
     pub result: Option<Value>,
     pub error: Option<CodexRpcError>,
     pub emitted_at_ms: Option<i64>,
+    /// An MCP elicitation form's field names in the order the raw line lists them, which the
+    /// parsed `params` lose. Filled by the reader from the raw line; empty otherwise.
+    #[serde(skip)]
+    pub schema_property_order: Vec<String>,
+}
+
+/// Parses one line from the app-server, keeping an elicitation form's field order from the raw
+/// text.
+pub fn parse_codex_inbound_line(line: &str) -> serde_json::Result<CodexInboundFrame> {
+    let mut frame = serde_json::from_str::<CodexInboundFrame>(line)?;
+    if frame.method.as_deref() == Some("mcpServer/elicitation/request") {
+        frame.schema_property_order = crate::elicitation::schema_property_order(line);
+    }
+    Ok(frame)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -948,7 +962,15 @@ pub fn normalize_codex_frame(
 
     if let Some(req_id) = &frame.id {
         let native_id = NativeRequestId::from(req_id);
-        return normalize_server_request(fence, state, method, native_id, params, emitted_at);
+        return normalize_server_request(
+            fence,
+            state,
+            method,
+            native_id,
+            params,
+            &frame.schema_property_order,
+            emitted_at,
+        );
     }
     normalize_notification(fence, state, method, params, emitted_at)
 }
@@ -994,6 +1016,7 @@ fn normalize_server_request(
     method: &str,
     native_id: NativeRequestId,
     params: &Value,
+    property_order: &[String],
     emitted_at: DateTime<Utc>,
 ) -> Vec<(bool, FencedDriverEvent)> {
     // Reject duplicate native request IDs so an active approval can NEVER be overwritten (`P0.4`).
@@ -1306,7 +1329,9 @@ fn normalize_server_request(
                 .map(String::from);
             let is_url = field("mode").and_then(Value::as_str) == Some("url");
             let (questions, fields) = match field("requestedSchema") {
-                Some(schema) if !is_url => crate::elicitation::elicitation_form(schema, &[]),
+                Some(schema) if !is_url => {
+                    crate::elicitation::elicitation_form(schema, property_order)
+                }
                 _ => (Vec::new(), Vec::new()),
             };
             let thread_scope =
@@ -3872,6 +3897,7 @@ mod thinking_tests {
             result: None,
             error: None,
             emitted_at_ms: None,
+            schema_property_order: Vec::new(),
         };
         normalize_codex_frame(&fence(), state, &frame)
             .into_iter()
@@ -3894,6 +3920,7 @@ mod thinking_tests {
             result: None,
             error: None,
             emitted_at_ms: None,
+            schema_property_order: Vec::new(),
         };
         normalize_codex_frame(&fence(), state, &frame)
             .into_iter()
@@ -3964,6 +3991,26 @@ mod thinking_tests {
                     "requestedSchema": { "type": "object", "properties": {} } }),
         );
         assert!(matches!(&plain[..], [DriverEvent::ApprovalRequested { payload }] if payload.title == "MCP Server Elicitation (probe)"));
+    }
+
+    #[test]
+    fn mcp_elicitation_fields_keep_the_server_order() {
+        let line = r#"{"id":9,"method":"mcpServer/elicitation/request","params":{"threadId":"root","turnId":"turn","serverName":"probe","mode":"form","message":"Sign up","requestedSchema":{"type":"object","properties":{"name":{"type":"string"},"email":{"type":"string"},"age":{"type":"integer"}},"required":["name"]}}}"#;
+        let frame = parse_codex_inbound_line(line).unwrap();
+        let mut state = state();
+        let events: Vec<DriverEvent> = normalize_codex_frame(&fence(), &mut state, &frame)
+            .into_iter()
+            .map(|(_, event)| event.event)
+            .collect();
+        let [DriverEvent::UserInputRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        let ids: Vec<&str> = payload
+            .questions
+            .iter()
+            .map(|q| q.question_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["name", "email", "age"]);
     }
 
     #[test]
@@ -4151,6 +4198,7 @@ mod thinking_tests {
                 result: None,
                 error: None,
                 emitted_at_ms: None,
+                schema_property_order: Vec::new(),
             };
             normalize_codex_frame(&fence, state, &frame)
                 .into_iter()

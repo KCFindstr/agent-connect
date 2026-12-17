@@ -389,6 +389,106 @@ pub fn elicitation_content(
     Ok(content)
 }
 
+/// The field names of an elicitation form in the order the raw frame lists them, read from the
+/// `requestedSchema.properties` object under `params` (or `params.request`). A parsed `Value`
+/// sorts object keys, so this is the only way to keep the server's field order.
+pub fn schema_property_order(raw_frame: &str) -> Vec<String> {
+    for path in [
+        &["params", "requestedSchema", "properties"][..],
+        &["params", "request", "requestedSchema", "properties"][..],
+    ] {
+        let mut out = None;
+        let mut deserializer = serde_json::Deserializer::from_str(raw_frame);
+        if serde::de::DeserializeSeed::deserialize(
+            KeysAt {
+                path,
+                out: &mut out,
+            },
+            &mut deserializer,
+        )
+        .is_ok()
+        {
+            if let Some(keys) = out.filter(|keys: &Vec<String>| !keys.is_empty()) {
+                return keys;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Walks to the object at `path` and records its keys in order, skipping everything else.
+struct KeysAt<'a> {
+    path: &'a [&'a str],
+    out: &'a mut Option<Vec<String>>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeysAt<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for KeysAt<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        use serde::de::IgnoredAny;
+        let KeysAt { path, out } = self;
+        if path.is_empty() {
+            let mut keys = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                map.next_value::<IgnoredAny>()?;
+                if keys.len() < MAX_ELICITATION_FIELDS * 4 {
+                    keys.push(key);
+                }
+            }
+            *out = Some(keys);
+            return Ok(());
+        }
+        while let Some(key) = map.next_key::<String>()? {
+            if key == path[0] && out.is_none() {
+                map.next_value_seed(KeysAt {
+                    path: &path[1..],
+                    out: &mut *out,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +634,23 @@ mod tests {
             &answers(&[("color", &["r"]), ("password", &["  "])])
         )
         .is_err());
+    }
+
+    #[test]
+    fn property_order_comes_from_the_raw_frame() {
+        let raw = r#"{"id":3,"method":"mcpServer/elicitation/request","params":{"threadId":"t",
+            "requestedSchema":{"type":"object","properties":{"zeta":{"type":"string"},
+            "alpha":{"type":"string","properties":{"inner":{}}},"mid":{"type":"number"}}}}}"#;
+        assert_eq!(schema_property_order(raw), vec!["zeta", "alpha", "mid"]);
+        let nested = r#"{"params":{"request":{"requestedSchema":{"properties":{"b":{},"a":{}}}}}}"#;
+        assert_eq!(schema_property_order(nested), vec!["b", "a"]);
+        assert!(schema_property_order(r#"{"params":{"message":"hi"}}"#).is_empty());
+        assert!(schema_property_order("not json").is_empty());
+        let schema: Value =
+            serde_json::from_str::<Value>(raw).unwrap()["params"]["requestedSchema"].clone();
+        let order = schema_property_order(raw);
+        let (questions, _) = elicitation_form(&schema, &order);
+        let ids: Vec<&str> = questions.iter().map(|q| q.question_id.as_str()).collect();
+        assert_eq!(ids, vec!["zeta", "alpha", "mid"]);
     }
 }

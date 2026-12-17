@@ -874,7 +874,7 @@ impl CodexDriver {
                 let r_cancel = reader_cancel_tx_line.clone();
                 async move {
                     let line_bytes = line.len();
-                    let frame = match serde_json::from_str::<CodexInboundFrame>(&line) {
+                    let frame = match wire::parse_codex_inbound_line(&line) {
                         Ok(f) => f,
                         Err(err) => {
                             // Never log raw frame text (`P0.7`).
