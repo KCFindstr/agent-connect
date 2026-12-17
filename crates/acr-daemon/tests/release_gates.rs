@@ -3472,6 +3472,22 @@ async fn optional_questions_may_be_left_blank_and_answers_must_meet_field_limits
         .expect_err("a required question needs an answer");
     assert_eq!(rejected.to_wire_rejection().code, RejectionCode::InvalidInput);
 
+    // Nor answered with only spaces.
+    let spaces_required = BTreeMap::from([("name".to_string(), vec!["  ".to_string()])]);
+    let rejected = daemon
+        .store()
+        .decide_pending_approval(
+            &Principal::Desktop,
+            &request(spaces_required, "opt-spaces"),
+            RemoteApprovalPolicy::AllowAll,
+        )
+        .await
+        .expect_err("an answer of only spaces is blank");
+    assert_eq!(
+        rejected.to_wire_rejection().code,
+        RejectionCode::InvalidInput
+    );
+
     // An answer outside the field's limits is refused.
     let bad_email = BTreeMap::from([
         ("name".to_string(), vec!["Ada".to_string()]),

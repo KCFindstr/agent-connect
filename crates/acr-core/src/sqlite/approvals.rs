@@ -776,8 +776,11 @@ impl SqliteStore {
                     ));
                 }
                 let mut redacted_answers = std::collections::BTreeMap::new();
+                // An answer of only spaces is blank: the driver drops it, so a required question
+                // answered that way is refused here rather than after the decision is recorded.
+                let blank = |ans: &Vec<String>| ans.iter().all(|value| value.trim().is_empty());
                 for q in questions {
-                    if q.optional && answers.get(&q.question_id).map_or(true, |ans| ans.is_empty()) {
+                    if q.optional && answers.get(&q.question_id).map_or(true, blank) {
                         continue;
                     }
                     let Some(ans) = answers.get(&q.question_id) else {
@@ -786,7 +789,7 @@ impl SqliteStore {
                             format!("missing answer for required question `{}`", q.question_id),
                         ));
                     };
-                    if ans.is_empty() {
+                    if blank(ans) {
                         return Err(CoreError::rejected(
                             RejectionCode::InvalidInput,
                             format!("empty answer for question `{}`", q.question_id),

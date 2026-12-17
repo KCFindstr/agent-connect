@@ -478,9 +478,12 @@ impl CodexToolCommandParser {
             // Codex reports a rename as `kind: {type: "update", move_path: <new path>}` on the
             // change whose `path` is the old one.
             let kind = first.get("kind");
+            // Older shapes put `move_path` on the change itself.
             moved_to = text(
                 kind.and_then(|k| k.get("move_path"))
-                    .or_else(|| kind.and_then(|k| k.get("movePath"))),
+                    .or_else(|| kind.and_then(|k| k.get("movePath")))
+                    .or_else(|| first.get("move_path"))
+                    .or_else(|| first.get("movePath")),
             );
             if moved_to.is_some() {
                 action = FileEditAction::Move;
@@ -1429,6 +1432,22 @@ mod tests {
                 "diff": ""
             }]
         });
+        let renamed_flat = json!({
+            "changes": [{
+                "path": "src/old.rs",
+                "kind": "update",
+                "move_path": "src/new.rs"
+            }]
+        });
+        assert!(matches!(
+            CODEX_TOOL_PARSER.parse_file_change_item(&renamed_flat, &["src/old.rs".into()]),
+            ParsedToolCommand::FileEdit {
+                action: FileEditAction::Move,
+                ref path,
+                old_path: Some(ref old),
+                ..
+            } if path == "src/new.rs" && old == "src/old.rs"
+        ));
         assert!(matches!(
             CODEX_TOOL_PARSER.parse_file_change_item(&renamed, &["src/old.rs".into()]),
             ParsedToolCommand::FileEdit {

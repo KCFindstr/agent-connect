@@ -72,9 +72,11 @@ fn codex_review_findings_show_as_a_reply_once() {
             _ => None,
         })
         .collect();
-    assert!(snapshots
-        .iter()
-        .all(|(id, text)| id.as_deref() == Some("exit-1") && text == review));
+    // The same reply comes once more under the same item id, so the chat keeps one copy.
+    assert_eq!(
+        snapshots,
+        vec![(Some("exit-1".to_string()), review.to_string())]
+    );
 
     // When only the terminal frame carries it, the review still becomes the turn's reply.
     let mut state = CodexNormalizerState {

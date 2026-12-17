@@ -29,6 +29,11 @@ pub struct ElicitationField {
     pub kind: ElicitationValueKind,
     pub required: bool,
     pub options: Vec<String>,
+    /// The label shown for each of `options`, in the same order. An answer that names a label is
+    /// sent as its option's id, as the approval store accepts either.
+    pub option_labels: Vec<String>,
+    /// A password or token: its answer goes back exactly as typed, never trimmed.
+    pub secret: bool,
     pub rules: Option<AnswerRules>,
 }
 
@@ -88,9 +93,18 @@ fn elicitation_default(
     };
     let values: Vec<String> = match (kind, default) {
         (ElicitationValueKind::Boolean, Value::Bool(flag)) => vec![flag.to_string()],
-        (ElicitationValueKind::Number | ElicitationValueKind::Integer, Value::Number(number)) => {
-            vec![number.to_string()]
+        (ElicitationValueKind::Integer, Value::Number(number)) => {
+            // `2.0` is a whole number, so prefill it as `2`, which the integer check accepts.
+            match number.as_f64() {
+                Some(value)
+                    if number.as_i64().is_none() && value.fract() == 0.0 && value.abs() < 9e15 =>
+                {
+                    vec![(value as i64).to_string()]
+                }
+                _ => vec![number.to_string()],
+            }
         }
+        (ElicitationValueKind::Number, Value::Number(number)) => vec![number.to_string()],
         (ElicitationValueKind::Text | ElicitationValueKind::Choice, Value::String(text)) => {
             vec![text.clone()]
         }
@@ -242,6 +256,8 @@ pub fn elicitation_form(
             .iter()
             .any(|word| lower.contains(word));
         let choice_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
+        let choice_labels: Vec<String> =
+            options.iter().map(|option| option.label.clone()).collect();
         let rules = elicitation_rules(kind, prop);
         let default_answers = if is_secret {
             Vec::new()
@@ -264,6 +280,8 @@ pub fn elicitation_form(
             kind,
             required: required.contains(name.as_str()),
             options: choice_ids,
+            option_labels: choice_labels,
+            secret: is_secret,
             rules,
         });
     }
@@ -289,8 +307,26 @@ pub fn elicitation_content(
             .map(|values| {
                 values
                     .iter()
-                    .map(|value| value.trim())
-                    .filter(|value| !value.is_empty())
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| {
+                        if field.secret {
+                            value.as_str()
+                        } else {
+                            value.trim()
+                        }
+                    })
+                    .map(|value| {
+                        // A label stands for its option's id.
+                        if field.options.iter().any(|option| option == value) {
+                            return value;
+                        }
+                        field
+                            .option_labels
+                            .iter()
+                            .position(|label| label == value)
+                            .and_then(|idx| field.options.get(idx))
+                            .map_or(value, String::as_str)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -462,5 +498,41 @@ mod tests {
             Value::Object(content),
             json!({"count": 3, "email": "ada@example.com", "tags": ["a", "c"]})
         );
+    }
+
+    #[test]
+    fn labels_secrets_and_whole_number_defaults() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "color": {"type": "string", "enum": ["r", "b"], "enumNames": ["Red", "Blue"]},
+                "password": {"type": "string", "format": "password"},
+                "count": {"type": "integer", "default": 2.0}
+            },
+            "required": ["color", "password"]
+        });
+        let (questions, fields) = elicitation_form(&schema, &[]);
+        let count = questions.iter().find(|q| q.question_id == "count").unwrap();
+        assert_eq!(count.default_answers, vec!["2"]);
+        let content = elicitation_content(
+            &fields,
+            &answers(&[
+                ("color", &["Blue"]),
+                ("password", &[" pa ss "]),
+                ("count", &["2"]),
+            ]),
+        )
+        .unwrap();
+        // The label is sent as its option's id, and the password keeps its spaces.
+        assert_eq!(
+            Value::Object(content),
+            json!({"color": "b", "password": " pa ss ", "count": 2})
+        );
+        // A password of only spaces is still blank.
+        assert!(elicitation_content(
+            &fields,
+            &answers(&[("color", &["r"]), ("password", &["  "])])
+        )
+        .is_err());
     }
 }

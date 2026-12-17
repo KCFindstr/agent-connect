@@ -2371,9 +2371,14 @@ pub fn normalize_acp_frame(
                     if !matches!(
                         status.as_deref(),
                         Some("completed" | "failed" | "cancelled")
-                    ) && (state.started_tool_cards.len() < MAX_STARTED_TOOL_CARDS
-                        || state.started_tool_cards.contains_key(&tool_call_id))
-                    {
+                    ) {
+                        // Cards that never closed (a cancelled turn, a replayed history) are stale
+                        // by now; drop them rather than stop taking new ones.
+                        if state.started_tool_cards.len() >= MAX_STARTED_TOOL_CARDS
+                            && !state.started_tool_cards.contains_key(&tool_call_id)
+                        {
+                            state.started_tool_cards.clear();
+                        }
                         state.started_tool_cards.insert(
                             tool_call_id.clone(),
                             StartedAcpToolCard {
