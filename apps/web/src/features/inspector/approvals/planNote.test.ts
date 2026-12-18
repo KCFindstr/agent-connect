@@ -75,12 +75,12 @@ export async function runPlanNoteTests(): Promise<{ passed: number }> {
     const standardEn = decisionOptions(codexApproval, undefined, enT);
     assert(
       standardEn.map((opt) => `${opt.choiceId}:${opt.label}`).join("|") ===
-        "accept:Approve|acceptForSession:Always approve in session|decline:Deny|cancel:Cancel",
+        "accept:Approve once|acceptForSession:Always approve in session|decline:Deny|cancel:Cancel",
       "real Codex offered choices use concise localized labels while keeping opaque choiceIds",
     );
     const standardZh = decisionOptions(codexApproval, undefined, zhT);
     assert(
-      standardZh.map((opt) => opt.label).join("|") === "批准|本会话始终批准|拒绝|取消",
+      standardZh.map((opt) => opt.label).join("|") === "仅批准一次|本会话始终批准|拒绝|取消",
       "real Codex offered choices localize cleanly into zh-CN",
     );
     const acpApproval: ApprovalRecord = {
@@ -122,6 +122,35 @@ export async function runPlanNoteTests(): Promise<{ passed: number }> {
     assert(
       multiEn.map((opt) => opt.label).join("|") === "Allow in /tmp|Allow everywhere|Deny",
       "duplicate normalizedChoice variants keep verbatim vendor labels so users can tell them apart",
+    );
+    const onceOnlyApproval: ApprovalRecord = {
+      ...approval,
+      requestPayload: undefined,
+      allowedChoices: ["allow_once", "reject_once", "cancel"] satisfies ApprovalChoice[],
+      offeredChoices: [
+        { choiceId: "accept", normalizedChoice: "allow_once", label: "Allow once" },
+        { choiceId: "decline", normalizedChoice: "reject_once", label: "Decline" },
+        { choiceId: "cancel", normalizedChoice: "cancel", label: "Cancel turn" },
+      ],
+    };
+    assert(
+      decisionOptions(onceOnlyApproval, undefined, enT).map((opt) => opt.label).join("|") === "Approve|Deny|Cancel",
+      "without a session choice the one-time approval keeps the plain label",
+    );
+    const claudeSessionApproval: ApprovalRecord = {
+      ...approval,
+      requestPayload: undefined,
+      allowedChoices: ["allow_once", "allow_always", "reject_once", "cancel"] satisfies ApprovalChoice[],
+      offeredChoices: [
+        { choiceId: "allow", normalizedChoice: "allow_once", label: "Allow" },
+        { choiceId: "allowForSession", normalizedChoice: "allow_always", label: "Always allow in session" },
+        { choiceId: "deny", normalizedChoice: "reject_once", label: "Deny" },
+        { choiceId: "cancel", normalizedChoice: "cancel", label: "Deny & Interrupt" },
+      ],
+    };
+    assert(
+      decisionOptions(claudeSessionApproval, undefined, zhT).map((opt) => opt.label).join("|") === "仅批准一次|本会话始终批准|拒绝|取消",
+      "Claude's session choice reads as a session-wide approval beside a one-time one",
     );
     passed += 1;
   } finally {

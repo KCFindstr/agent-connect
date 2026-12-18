@@ -757,6 +757,13 @@ export const enCore = {
   "richOutput.link.openAgent": "Open {name}",
   "richOutput.link.openFile": "Open {path}",
   "richOutput.link.openArtifact": "Open artifact {title}",
+  "richOutput.directive.browser": "Browser",
+  "richOutput.directive.computer": "Computer use",
+  "richOutput.directive.status.done": "done",
+  "richOutput.directive.status.failed": "failed",
+  "richOutput.directive.status.info": "update",
+  "richOutput.directive.title": "{kind} ({status}): {label}",
+  "richOutput.directive.titleBare": "{kind} ({status})",
   "richOutput.link.shiftClickBeside": "Shift+Click to open to the side",
 
   // ── fileViewer ────────────────────────────────────────────

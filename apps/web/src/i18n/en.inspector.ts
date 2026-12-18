@@ -424,6 +424,7 @@ export const enInspector = {
   "approvals.risk.medium": "Medium risk",
   "approvals.risk.high": "High risk",
   "approvals.choice.allow_once": "Approve",
+  "approvals.choice.allow_once_only": "Approve once",
   "approvals.choice.allow_session": "Always approve in session",
   "approvals.choice.allow_always": "Always approve",
   "approvals.choice.reject_once": "Deny",

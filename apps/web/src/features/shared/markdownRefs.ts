@@ -112,6 +112,7 @@ function collectInline(nodes: readonly MarkdownInlineNode[], out: RefCollector):
         break;
       case "text":
       case "code_span":
+      case "directive":
         break;
     }
   }

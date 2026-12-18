@@ -56,7 +56,7 @@ use crate::transport::{
 };
 
 use self::wire::{
-    build_turn_sandbox_policy, build_validated_codex_approval_response,
+    build_turn_sandbox_policy, build_validated_codex_approval_response, configured_network_access,
     build_validated_codex_user_input_response, map_approval_mode, normalize_codex_frame,
     ClientInfo, CodexInboundFrame, CodexNormalizerState, CodexOutboundNotification,
     CodexOutboundRequest, CodexOutboundResponse, CodexRateLimitsEnvelope, CodexRequestId,
@@ -1176,6 +1176,7 @@ impl CodexDriver {
             };
 
             let mut user_mcp_servers = Vec::new();
+            let mut effective_config = None;
             if process_handle.is_some() {
                 let id = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
                 let config = call_rpc_with_timeout(
@@ -1194,8 +1195,10 @@ impl CodexDriver {
                 .await;
                 if let Ok(config) = config {
                     user_mcp_servers = codex_user_mcp_servers(&config);
+                    effective_config = Some(config);
                 }
             }
+            let network_access = configured_network_access(&thread_resp, effective_config.as_ref());
 
             let thread_id = thread_resp
                 .get("thread")
@@ -1262,6 +1265,7 @@ impl CodexDriver {
                 effective_mode,
                 downgraded,
                 fork_fell_back,
+                network_access,
             ))
         }
         .await;
@@ -1274,6 +1278,7 @@ impl CodexDriver {
             effective_mode,
             codex_sandbox_downgraded,
             fork_fell_back,
+            network_access,
         ) = match bootstrap_res {
             Ok(result) => result,
             Err(err) => {
@@ -1428,6 +1433,7 @@ impl CodexDriver {
             model_slug: Arc::new(Mutex::new(request.model_slug)),
             effort: request.effort,
             approval_mode: Arc::new(Mutex::new(effective_mode)),
+            network_access,
             downgraded_from_full_control: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             policy_dispatch_lock: Arc::new(Mutex::new(())),
             pending_ack_gate,
@@ -1732,6 +1738,9 @@ struct CodexSession {
     model_slug: Arc<Mutex<String>>,
     effort: Option<String>,
     approval_mode: Arc<Mutex<ApprovalMode>>,
+    /// The user's own Codex `[sandbox_workspace_write] network_access`, as resolved at launch;
+    /// Auto and Smart turns keep it (see `build_turn_sandbox_policy`).
+    network_access: bool,
     /// Set when the thread was downgraded from `FullControl`; refuses `review/start` (which cannot
     /// carry a replacement policy) until a thread rebind occurs (`P0.6`).
     downgraded_from_full_control: Arc<std::sync::atomic::AtomicBool>,
@@ -2023,7 +2032,8 @@ impl DriverSession for CodexSession {
                 let mode = *self.approval_mode.lock().await;
                 let (approval_policy, _sandbox, reviewer) = map_approval_mode(mode);
                 // Always send explicit worktree-bounded `sandboxPolicy` on every turn (`P0.6`)!
-                let sandbox_policy = build_turn_sandbox_policy(mode, &self.canonical_cwd);
+                let sandbox_policy =
+                    build_turn_sandbox_policy(mode, &self.canonical_cwd, self.network_access);
                 let model = self.model_slug.lock().await.clone();
                 let collaboration_mode = if plan {
                     let native_model = if model.is_empty() {
@@ -4510,7 +4520,7 @@ mod attachment_frame_tests {
 
     #[test]
     fn codex_uses_local_image_and_plain_fallback_lines() {
-        let policy = build_turn_sandbox_policy(ApprovalMode::Manual, "/project");
+        let policy = build_turn_sandbox_policy(ApprovalMode::Manual, "/project", true);
         assert_eq!(
             policy,
             json!({"type":"workspaceWrite","writableRoots":["/project"],"networkAccess":false})

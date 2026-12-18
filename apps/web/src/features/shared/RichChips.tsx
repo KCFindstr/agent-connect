@@ -4,7 +4,7 @@
  * as static labels otherwise (for example on the Remote Companion), so a click never goes nowhere.
  * File, folder, artifact and link chips also carry the shared right-click menu.
  */
-import { Bot, ExternalLink, FileCode2, Folder, Layers, User } from "lucide-react";
+import { Bot, Check, ExternalLink, FileCode2, Folder, Globe, Layers, Monitor, User, X } from "lucide-react";
 import type { MouseEvent, ReactElement, ReactNode, Ref } from "react";
 
 import { cx, familyAccentColor, resolvePortraitFamily } from "../../ui";
@@ -13,6 +13,36 @@ import { openRichContextMenu } from "./RichContextMenu";
 import type { RichMenuTarget } from "./richMenu";
 
 export type ChipOpenHandler = (event: MouseEvent<HTMLElement>) => void;
+
+export type StatusChipFamily = "browser" | "computer";
+export type StatusChipStatus = "done" | "failed" | "info";
+
+const STATUS_CHIP_TONE: Readonly<Record<StatusChipStatus, string>> = {
+  done: "border-mint/50 bg-mint/10 text-mint-deep",
+  failed: "border-rose/50 bg-rose/10 text-rose-deep",
+  info: "border-sky/50 bg-sky/10 text-sky-deep",
+};
+
+/**
+ * A static status pill for an agent's browser or computer use step (Codex `::browser-complete{...}`
+ * markers). `label` is plain text, never markup; `title` names the step's kind for hover and screen readers.
+ */
+export function StatusChip({ family, status, label, title }: {
+  family: StatusChipFamily;
+  status: StatusChipStatus;
+  label: ReactNode;
+  title: string;
+}): ReactElement {
+  const FamilyIcon = family === "browser" ? Globe : Monitor;
+  return (
+    <span title={title} className={cx("rc-chip align-middle", STATUS_CHIP_TONE[status])}>
+      <FamilyIcon aria-hidden="true" />
+      <span className="sr-only">{title}</span>
+      <bdi aria-hidden="true" className="min-w-0 truncate">{label}</bdi>
+      {status === "done" ? <Check aria-hidden="true" /> : status === "failed" ? <X aria-hidden="true" /> : null}
+    </span>
+  );
+}
 
 interface ChipShellProps {
   interactive: boolean;

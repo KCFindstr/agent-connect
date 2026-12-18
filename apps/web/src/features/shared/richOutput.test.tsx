@@ -256,5 +256,19 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
+  // Codex browser / computer use markers render as a status pill; unknown ones stay text.
+  {
+    const html = renderToStaticMarkup(
+      <MarkdownLite text={'检查完成\n::browser-complete{title="检查浏览器接入状态 <img src=x onerror=alert(1)>"}\n::note{title="kept"}'} />,
+    );
+    assert(!html.includes("::browser-complete"), "known directive source is not shown raw");
+    assert(html.includes("rc-chip") && html.includes("text-mint-deep"), "finished browser step renders a mint pill");
+    assert(html.includes("检查浏览器接入状态"), "pill shows the title");
+    assert(!html.includes("<img"), "title markup is escaped, never injected");
+    assert(html.includes("&lt;img src=x onerror=alert(1)&gt;"), "title markup shows as text");
+    assert(html.includes('::note{title=&quot;kept&quot;}'), "unknown directive falls back to its source text");
+    passed += 1;
+  }
+
   return { passed };
 }

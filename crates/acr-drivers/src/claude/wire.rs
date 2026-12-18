@@ -999,6 +999,10 @@ pub struct PendingClaudeControlRequest {
     /// request, including an elicitation that only asks the user to accept or decline.
     pub elicitation_fields: Vec<ElicitationField>,
     pub offered_choices: Vec<OfferedApprovalChoice>,
+    /// `updatedPermissions` sent when the user picks "Always approve in session": the allow rules
+    /// Claude suggested for this tool (`permission_suggestions`), rewritten to the session. Empty
+    /// when Claude suggested none we can keep, and then that choice is not offered.
+    pub session_permissions: Vec<Value>,
     pub question_multi_select: BTreeMap<String, bool>,
     /// Map of `question_id -> (offered_option_ids, allow_freeform)` (`P0.4`).
     pub question_options: BTreeMap<String, (Vec<String>, bool)>,
@@ -1367,9 +1371,9 @@ pub fn normalize_claude_frame(
                 ClaudeInboundControlBody::CanUseTool {
                     tool_name,
                     input,
+                    permission_suggestions,
                     blocked_path,
                     tool_use_id,
-                    ..
                 } => {
                     if let Some(id) = tool_use_id.as_ref().filter(|id| id.len() <= 256) {
                         state.host_permission_tool_ids.insert(id.clone());
@@ -1402,6 +1406,7 @@ pub fn normalize_claude_frame(
                                 is_mcp_elicitation: false,
                                 elicitation_fields: Vec::new(),
                                 offered_choices: Vec::new(),
+                                session_permissions: Vec::new(),
                                 question_multi_select: q_multi,
                                 question_options: q_opts,
                                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1444,13 +1449,19 @@ pub fn normalize_claude_frame(
                                 )
                             });
                         let mut choices = standard_claude_choices();
-                        if plan.is_some() {
+                        let session_permissions = if plan.is_some() {
                             choices.retain(|choice| {
                                 matches!(
                                     choice.normalized_choice,
                                     ApprovalChoice::AllowOnce | ApprovalChoice::RejectOnce
                                 )
                             });
+                            Vec::new()
+                        } else {
+                            claude_session_permissions(&tool_name, &permission_suggestions)
+                        };
+                        if !session_permissions.is_empty() {
+                            choices.insert(1, claude_allow_for_session_choice());
                         }
                         let redacted_input = redact_claude_value(&input);
                         let canonical_payload = serde_json::to_string_pretty(&redacted_input)
@@ -1465,6 +1476,7 @@ pub fn normalize_claude_frame(
                                 is_mcp_elicitation: false,
                                 elicitation_fields: Vec::new(),
                                 offered_choices: choices.clone(),
+                                session_permissions,
                                 question_multi_select: BTreeMap::new(),
                                 question_options: BTreeMap::new(),
                                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1490,7 +1502,7 @@ pub fn normalize_claude_frame(
                                         thread_id: fence.harness_session_id.clone(),
                                         turn_id: Some(state.current_turn_id()),
                                         item_id: tool_use_id,
-                                        title: format!("Approve Claude tool `{tool_name}`"),
+                                        title: claude_tool_approval_title(&tool_name),
                                         canonical_payload,
                                         cwd: blocked_path,
                                         risk_class,
@@ -1530,6 +1542,7 @@ pub fn normalize_claude_frame(
                                 is_mcp_elicitation: true,
                                 elicitation_fields: fields,
                                 offered_choices: Vec::new(),
+                                session_permissions: Vec::new(),
                                 question_multi_select: BTreeMap::new(),
                                 question_options: BTreeMap::new(),
                                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1575,6 +1588,7 @@ pub fn normalize_claude_frame(
                             is_mcp_elicitation: true,
                             elicitation_fields: Vec::new(),
                             offered_choices: choices.clone(),
+                            session_permissions: Vec::new(),
                             question_multi_select: BTreeMap::new(),
                             question_options: BTreeMap::new(),
                             revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3616,6 +3630,97 @@ fn standard_claude_choices() -> Vec<OfferedApprovalChoice> {
     ]
 }
 
+fn claude_allow_for_session_choice() -> OfferedApprovalChoice {
+    OfferedApprovalChoice {
+        choice_id: "allowForSession".to_string(),
+        normalized_choice: ApprovalChoice::AllowAlways,
+        label: "Always allow in session".to_string(),
+    }
+}
+
+const MAX_SESSION_PERMISSION_UPDATES: usize = 8;
+const MAX_SESSION_PERMISSION_RULES: usize = 16;
+const MAX_SESSION_RULE_CONTENT_BYTES: usize = 4096;
+
+/// The `permission_suggestions` Claude Code sent with a `can_use_tool` request that may be granted
+/// for the session, rewritten as `updatedPermissions` entries.
+///
+/// Kept: `addRules` with `behavior: "allow"` whose every rule names this tool (or, for an MCP
+/// tool `mcp__server__tool`, its own server `mcp__server`). Shell rules must carry a pattern, so
+/// a bare `Bash` rule never allows every command. `destination` is forced to `session`, so
+/// nothing is written to the user's or project's settings files. Dropped: `setMode` (it would
+/// change the approval mode behind the app's back), directory and removal updates, and anything
+/// malformed or oversized.
+pub fn claude_session_permissions(tool_name: &str, suggestions: &[Value]) -> Vec<Value> {
+    let own_server = tool_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(server, _)| format!("mcp__{server}"))
+        .filter(|server| server.len() > "mcp__".len());
+    let rule_fits = |rule: &Value| -> Option<Value> {
+        let rule = rule.as_object()?;
+        let name = rule.get("toolName")?.as_str()?;
+        if name != tool_name && Some(name) != own_server.as_deref() {
+            return None;
+        }
+        let content = match rule.get("ruleContent") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(content))
+                if !content.trim().is_empty()
+                    && content.len() <= MAX_SESSION_RULE_CONTENT_BYTES
+                    && !content.contains('\0') =>
+            {
+                Some(content.clone())
+            }
+            Some(_) => return None,
+        };
+        if content.is_none() && matches!(name, "Bash" | "PowerShell") {
+            return None;
+        }
+        let mut kept = serde_json::Map::new();
+        kept.insert("toolName".into(), Value::String(name.to_owned()));
+        if let Some(content) = content {
+            kept.insert("ruleContent".into(), Value::String(content));
+        }
+        Some(Value::Object(kept))
+    };
+    suggestions
+        .iter()
+        .filter(|update| {
+            update.get("type").and_then(Value::as_str) == Some("addRules")
+                && update.get("behavior").and_then(Value::as_str) == Some("allow")
+        })
+        .filter_map(|update| {
+            let rules = update.get("rules")?.as_array()?;
+            if rules.is_empty() || rules.len() > MAX_SESSION_PERMISSION_RULES {
+                return None;
+            }
+            let kept: Option<Vec<Value>> = rules.iter().map(rule_fits).collect();
+            Some(json!({
+                "type": "addRules",
+                "rules": kept?,
+                "behavior": "allow",
+                "destination": "session",
+            }))
+        })
+        .take(MAX_SESSION_PERMISSION_UPDATES)
+        .collect()
+}
+
+/// Names the tool, and for an MCP tool (`mcp__server__tool`) its server, so browser, computer use
+/// and other MCP steps are recognizable at a glance.
+fn claude_tool_approval_title(tool_name: &str) -> String {
+    let tool_name = crate::edit_report::bounded(&redact_sensitive_text(tool_name), 200);
+    match tool_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
+    {
+        Some((server, tool)) => format!("Approve {server} tool `{tool}`"),
+        None => format!("Approve Claude tool `{tool_name}`"),
+    }
+}
+
 fn parse_ask_user_questions(input: &Value) -> Vec<InteractiveQuestion> {
     let Some(arr) = input.get("questions").and_then(Value::as_array) else {
         return Vec::new();
@@ -3959,6 +4064,15 @@ pub fn build_validated_claude_approval_reply(
                 found.normalized_choice, choice
             )));
         }
+    } else if !pending.offered_choices.is_empty()
+        && !pending
+            .offered_choices
+            .iter()
+            .any(|offered| offered.normalized_choice == choice)
+    {
+        return Err(DriverError::InvalidApprovalChoice(format!(
+            "requested choice {choice:?} was not offered for this Claude control request"
+        )));
     }
     let body = if pending.is_mcp_elicitation {
         if !pending.elicitation_fields.is_empty()
@@ -3979,10 +4093,22 @@ pub fn build_validated_claude_approval_reply(
         json!({ "action": action })
     } else {
         match choice {
-            ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways => json!({
+            ApprovalChoice::AllowOnce => json!({
                 "behavior": "allow",
                 "updatedInput": pending.original_input.clone(),
             }),
+            // Claude Code applies `updatedPermissions` natively, so later calls the rules cover
+            // run without asking for the rest of the session.
+            ApprovalChoice::AllowAlways if !pending.session_permissions.is_empty() => json!({
+                "behavior": "allow",
+                "updatedInput": pending.original_input.clone(),
+                "updatedPermissions": pending.session_permissions.clone(),
+            }),
+            ApprovalChoice::AllowAlways => {
+                return Err(DriverError::InvalidApprovalChoice(
+                    "Claude offered no session permission for this tool".into(),
+                ));
+            }
             ApprovalChoice::Cancel => json!({
                 "behavior": "deny",
                 "message": "Cancelled by Guild Master",
@@ -5089,5 +5215,168 @@ mod thinking_tests {
         )));
         assert!(state.pending_unreplayed_steer_uuids.is_empty());
         assert!(state.active_human_turn_uuid.is_none());
+    }
+}
+
+#[cfg(test)]
+mod session_permission_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fence() -> SessionFence {
+        SessionFence {
+            seat_id: "seat".into(),
+            connection_id: "conn".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("root".into()),
+        }
+    }
+
+    fn can_use_tool(state: &mut ClaudeNormalizerState, id: &str, tool_name: &str, suggestions: Value) -> Vec<DriverEvent> {
+        let frame = json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": tool_name,
+                "input": { "action": "screenshot" },
+                "permission_suggestions": suggestions,
+                "tool_use_id": format!("toolu_{id}"),
+            }
+        });
+        normalize_claude_frame(&fence(), state, serde_json::from_value(frame).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event.event)
+            .collect()
+    }
+
+    fn pending<'a>(state: &'a ClaudeNormalizerState, id: &str) -> &'a PendingClaudeControlRequest {
+        state
+            .pending_control_requests
+            .get(&NativeRequestId::Str { value: id.into() })
+            .expect("pending request")
+    }
+
+    fn reply_body(reply: ClaudeControlResponseOut) -> Value {
+        serde_json::to_value(reply).unwrap()["response"]["response"].clone()
+    }
+
+    fn add_rules(tool: &str, content: Option<&str>, destination: &str) -> Value {
+        let mut rule = json!({ "toolName": tool });
+        if let Some(content) = content {
+            rule["ruleContent"] = json!(content);
+        }
+        json!({ "type": "addRules", "rules": [rule], "behavior": "allow", "destination": destination })
+    }
+
+    #[test]
+    fn mcp_tool_suggestions_offer_the_session_and_reply_with_updated_permissions() {
+        let mut state = ClaudeNormalizerState::default();
+        let events = can_use_tool(
+            &mut state,
+            "req-cu",
+            "mcp__computer-use__screenshot",
+            json!([add_rules("mcp__computer-use__screenshot", None, "localSettings")]),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "Approve computer-use tool `screenshot`");
+        let ids: Vec<&str> = payload.offered_choices.iter().map(|c| c.choice_id.as_str()).collect();
+        assert_eq!(ids, ["allow", "allowForSession", "deny", "cancel"]);
+
+        let pending = pending(&state, "req-cu");
+        let always = build_validated_claude_approval_reply("req-cu".into(), pending, Some("allowForSession"), ApprovalChoice::AllowAlways).unwrap();
+        assert_eq!(
+            reply_body(always),
+            json!({
+                "behavior": "allow",
+                "updatedInput": { "action": "screenshot" },
+                // Rewritten to the session: nothing lands in the settings files.
+                "updatedPermissions": [{
+                    "type": "addRules",
+                    "rules": [{ "toolName": "mcp__computer-use__screenshot" }],
+                    "behavior": "allow",
+                    "destination": "session",
+                }],
+            })
+        );
+        let once = build_validated_claude_approval_reply("req-cu".into(), pending, Some("allow"), ApprovalChoice::AllowOnce).unwrap();
+        assert_eq!(reply_body(once), json!({ "behavior": "allow", "updatedInput": { "action": "screenshot" } }));
+        assert!(build_validated_claude_approval_reply("req-cu".into(), pending, Some("allowForSession"), ApprovalChoice::AllowOnce).is_err());
+    }
+
+    #[test]
+    fn without_usable_suggestions_the_session_is_not_offered() {
+        let mut state = ClaudeNormalizerState::default();
+        let events = can_use_tool(&mut state, "req-none", "mcp__claude-in-chrome__navigate", json!([]));
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "Approve claude-in-chrome tool `navigate`");
+        assert!(payload.offered_choices.iter().all(|c| c.normalized_choice != ApprovalChoice::AllowAlways));
+        let pending = pending(&state, "req-none");
+        assert!(build_validated_claude_approval_reply("req-none".into(), pending, None, ApprovalChoice::AllowAlways).is_err());
+        assert!(build_validated_claude_approval_reply("req-none".into(), pending, Some("allowForSession"), ApprovalChoice::AllowAlways).is_err());
+
+        let built_in = can_use_tool(&mut state, "req-bash", "Bash", json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]));
+        let [DriverEvent::ApprovalRequested { payload }] = &built_in[..] else {
+            panic!("{built_in:?}");
+        };
+        assert_eq!(payload.title, "Approve Claude tool `Bash`");
+        assert!(payload.offered_choices.iter().all(|c| c.choice_id != "allowForSession"));
+    }
+
+    #[test]
+    fn session_permissions_keep_only_allow_rules_for_this_tool() {
+        let tool = "mcp__node_repl__js";
+        let kept = claude_session_permissions(
+            tool,
+            &[
+                add_rules(tool, None, "projectSettings"),
+                // The tool's own server is allowed too.
+                add_rules("mcp__node_repl", None, "userSettings"),
+                // Another tool, another server, a prefix that only looks alike.
+                add_rules("mcp__other__js", None, "session"),
+                add_rules("mcp__node", None, "session"),
+                add_rules("Bash", Some("rm -rf:*"), "session"),
+                // Not an allow rule addition.
+                json!({ "type": "addRules", "rules": [{ "toolName": tool }], "behavior": "deny", "destination": "session" }),
+                json!({ "type": "setMode", "mode": "bypassPermissions", "destination": "session" }),
+                json!({ "type": "addDirectories", "directories": ["C:/"], "destination": "session" }),
+                json!({ "type": "replaceRules", "rules": [{ "toolName": tool }], "behavior": "allow", "destination": "session" }),
+                // Malformed.
+                json!({ "type": "addRules", "rules": [], "behavior": "allow", "destination": "session" }),
+                json!({ "type": "addRules", "rules": [{ "toolName": tool, "ruleContent": 5 }], "behavior": "allow" }),
+                json!({ "type": "addRules", "rules": "everything", "behavior": "allow" }),
+                // One foreign rule spoils the whole update.
+                json!({ "type": "addRules", "rules": [{ "toolName": tool }, { "toolName": "Write" }], "behavior": "allow", "destination": "session" }),
+            ],
+        );
+        assert_eq!(
+            kept,
+            [
+                json!({ "type": "addRules", "rules": [{ "toolName": tool }], "behavior": "allow", "destination": "session" }),
+                json!({ "type": "addRules", "rules": [{ "toolName": "mcp__node_repl" }], "behavior": "allow", "destination": "session" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_rules_need_a_pattern_and_extra_fields_are_dropped() {
+        assert!(claude_session_permissions("Bash", &[add_rules("Bash", None, "session")]).is_empty());
+        assert!(claude_session_permissions("Bash", &[add_rules("Bash", Some("  "), "session")]).is_empty());
+        let long = "x".repeat(MAX_SESSION_RULE_CONTENT_BYTES + 1);
+        assert!(claude_session_permissions("Bash", &[add_rules("Bash", Some(&long), "session")]).is_empty());
+        let mut suggestion = add_rules("Bash", Some("npm test:*"), "localSettings");
+        suggestion["rules"][0]["extra"] = json!("ignored");
+        assert_eq!(
+            claude_session_permissions("Bash", &[suggestion]),
+            [json!({ "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "npm test:*" }], "behavior": "allow", "destination": "session" })]
+        );
+        let many: Vec<Value> = (0..20).map(|i| add_rules("Read", Some(&format!("/repo/{i}/**")), "session")).collect();
+        assert_eq!(claude_session_permissions("Read", &many).len(), MAX_SESSION_PERMISSION_UPDATES);
     }
 }

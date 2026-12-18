@@ -75,12 +75,15 @@ export interface DecisionOption {
   label: string;
 }
 
+type KnownChoiceLabelKey = "approvals.choice.allow_once" | "approvals.choice.allow_session" | "approvals.choice.reject_once" | "approvals.choice.cancel";
+
 /** Standard driver choice IDs whose exact scope semantics we know (Codex, Claude, Demo). */
-const KNOWN_CHOICE_LABEL_KEY: Readonly<Record<string, "approvals.choice.allow_once" | "approvals.choice.allow_session" | "approvals.choice.reject_once" | "approvals.choice.cancel">> = {
+const KNOWN_CHOICE_LABEL_KEY: Readonly<Record<string, KnownChoiceLabelKey>> = {
   accept: "approvals.choice.allow_once",
   allow: "approvals.choice.allow_once",
   approved: "approvals.choice.allow_once",
   acceptForSession: "approvals.choice.allow_session",
+  allowForSession: "approvals.choice.allow_session",
   approved_for_session: "approvals.choice.allow_session",
   decline: "approvals.choice.reject_once",
   deny: "approvals.choice.reject_once",
@@ -93,6 +96,7 @@ const KNOWN_CHOICE_LABEL_KEY: Readonly<Record<string, "approvals.choice.allow_on
  * Only what the daemon allows: vendor choices within the authoritative allowed set, else that set itself.
  * Applies concise localized copy only to known standard driver choice IDs where scope semantics are
  * guaranteed, preserving verbatim vendor labels for ACP or custom choices whose scope is vendor-defined.
+ * Beside a session-wide approval, the one-time approval reads "Approve once" so the two never blur.
  */
 export function decisionOptions(approval: ApprovalRecord, view: ApprovalFullPayloadView | undefined, t: TranslateFn): DecisionOption[] {
   const allowed = authoritativeAllowedChoices(approval, view);
@@ -104,14 +108,16 @@ export function decisionOptions(approval: ApprovalRecord, view: ApprovalFullPayl
     for (const choice of filtered) {
       counts.set(choice.normalizedChoice, (counts.get(choice.normalizedChoice) ?? 0) + 1);
     }
+    const hasSessionChoice = filtered.some((choice) => KNOWN_CHOICE_LABEL_KEY[choice.choiceId] === "approvals.choice.allow_session");
     return filtered.map((choice) => {
       const knownKey = KNOWN_CHOICE_LABEL_KEY[choice.choiceId];
       const useKnownLabel = knownKey !== undefined && (counts.get(choice.normalizedChoice) ?? 0) === 1;
+      const labelKey = knownKey === "approvals.choice.allow_once" && hasSessionChoice ? "approvals.choice.allow_once_only" : knownKey;
       return {
         key: `id:${choice.choiceId}`,
         choiceId: choice.choiceId,
         normalizedChoice: choice.normalizedChoice,
-        label: useKnownLabel ? t(knownKey) : choice.label,
+        label: useKnownLabel && labelKey !== undefined ? t(labelKey) : choice.label,
       };
     });
   }

@@ -187,15 +187,46 @@ pub fn map_approval_mode(
 
 /// Builds an explicit per-turn `sandboxPolicy` bound strictly to `canonical_cwd` so downgrading
 /// from `FullControl` immediately confines subsequent turns (`P0.6`).
-pub fn build_turn_sandbox_policy(mode: ApprovalMode, canonical_cwd: &str) -> Value {
+///
+/// Writes stay pinned to `canonical_cwd` in every sandboxed mode. Network follows the user's own
+/// Codex setting (`[sandbox_workspace_write] network_access`, see [`configured_network_access`]) in
+/// `AutoWorkspace` and `Smart`, because a `sandboxPolicy` replaces that setting for the turn: a
+/// hardcoded `false` cut browser, localhost and web access off in Auto even where the user had
+/// turned it on. `Manual` keeps network off. Codex's `workspaceWrite` policy has no read
+/// restriction, so skills and plugin files under `CODEX_HOME` stay readable.
+pub fn build_turn_sandbox_policy(
+    mode: ApprovalMode,
+    canonical_cwd: &str,
+    configured_network_access: bool,
+) -> Value {
     match mode {
         ApprovalMode::FullControl => json!({ "type": "dangerFullAccess" }),
         ApprovalMode::Manual | ApprovalMode::AutoWorkspace | ApprovalMode::Smart => json!({
             "type": "workspaceWrite",
             "writableRoots": [canonical_cwd],
-            "networkAccess": false,
+            "networkAccess": configured_network_access && mode != ApprovalMode::Manual,
         }),
     }
+}
+
+/// The user's workspace-write network setting as Codex resolved it. The `thread/start`, `resume`
+/// or `fork` response carries the thread's `sandbox` policy, already merged with managed
+/// requirements, so it wins when it is `workspaceWrite`; otherwise the effective `config/read`
+/// value applies. Anything missing or malformed reads as off.
+pub fn configured_network_access(thread_response: &Value, config_read: Option<&Value>) -> bool {
+    let sandbox = thread_response.get("sandbox");
+    if sandbox.and_then(|policy| policy.get("type")).and_then(Value::as_str)
+        == Some("workspaceWrite")
+    {
+        return sandbox
+            .and_then(|policy| policy.get("networkAccess"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    config_read
+        .and_then(|config| config.pointer("/config/sandbox_workspace_write/network_access"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Serialize)]
@@ -383,6 +414,107 @@ pub struct CommandExecutionApprovalParams {
     #[serde(default)]
     pub command_actions: Vec<Value>,
     pub network_approval_context: Option<Value>,
+    /// Decisions Codex lets the client present, in order. Absent on older servers. Kept raw so an
+    /// unknown decision shape never drops the whole approval.
+    #[serde(default)]
+    pub available_decisions: Option<Value>,
+    #[serde(default)]
+    pub proposed_execpolicy_amendment: Option<Value>,
+    #[serde(default)]
+    pub proposed_network_policy_amendments: Option<Value>,
+}
+
+/// One entry of a Codex `availableDecisions` list (`CommandExecutionApprovalDecision`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexCommandDecision {
+    Accept,
+    AcceptForSession,
+    /// Saves a prefix rule in the user's Codex exec policy, so it outlives the session.
+    AcceptWithExecpolicyAmendment(Vec<String>),
+    /// Saves a host rule in the user's Codex network policy, so it outlives the session.
+    ApplyNetworkPolicyAmendment { host: String, action: String },
+    Decline,
+    Cancel,
+    Unknown,
+}
+
+impl CodexCommandDecision {
+    pub fn parse(value: &Value) -> Self {
+        if let Some(name) = value.as_str() {
+            return match name {
+                "accept" => Self::Accept,
+                "acceptForSession" => Self::AcceptForSession,
+                "decline" => Self::Decline,
+                "cancel" => Self::Cancel,
+                _ => Self::Unknown,
+            };
+        }
+        if let Some(rule) = value
+            .pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
+            .and_then(Value::as_array)
+        {
+            let parts: Option<Vec<String>> =
+                rule.iter().map(|part| part.as_str().map(String::from)).collect();
+            return parts
+                .filter(|parts| !parts.is_empty())
+                .map_or(Self::Unknown, Self::AcceptWithExecpolicyAmendment);
+        }
+        if let Some(rule) = value.pointer("/applyNetworkPolicyAmendment/network_policy_amendment") {
+            let host = rule.get("host").and_then(Value::as_str);
+            let action = rule.get("action").and_then(Value::as_str);
+            if let (Some(host), Some(action @ ("allow" | "deny"))) = (host, action) {
+                return Self::ApplyNetworkPolicyAmendment {
+                    host: host.to_owned(),
+                    action: action.to_owned(),
+                };
+            }
+        }
+        Self::Unknown
+    }
+}
+
+/// The choices a command approval offers, following Codex's `availableDecisions` when it sends
+/// them. Each offered `choice_id` is the exact Codex decision string sent back.
+///
+/// Persistent amendments (`acceptWithExecpolicyAmendment`, `applyNetworkPolicyAmendment`, and the
+/// `proposed*Amendment` fields behind them) write standing rules into the user's Codex policy
+/// files, so they are not offered: grants here last at most for the session.
+pub fn codex_command_choices(params: &CommandExecutionApprovalParams) -> Vec<OfferedApprovalChoice> {
+    let Some(listed) = params
+        .available_decisions
+        .as_ref()
+        .and_then(Value::as_array)
+        .filter(|listed| !listed.is_empty())
+    else {
+        return standard_codex_choices();
+    };
+    let standard = standard_codex_choices();
+    let mut choices: Vec<OfferedApprovalChoice> = Vec::new();
+    for decision in listed.iter().map(CodexCommandDecision::parse) {
+        let id = match decision {
+            CodexCommandDecision::Accept => "accept",
+            CodexCommandDecision::AcceptForSession => "acceptForSession",
+            CodexCommandDecision::Decline => "decline",
+            CodexCommandDecision::Cancel => "cancel",
+            CodexCommandDecision::AcceptWithExecpolicyAmendment(_)
+            | CodexCommandDecision::ApplyNetworkPolicyAmendment { .. }
+            | CodexCommandDecision::Unknown => continue,
+        };
+        if choices.iter().any(|choice| choice.choice_id == id) {
+            continue;
+        }
+        if let Some(choice) = standard.iter().find(|choice| choice.choice_id == id) {
+            choices.push(choice.clone());
+        }
+    }
+    if choices.is_empty() {
+        // Only persistent or unknown decisions were listed; declining stays answerable.
+        choices = standard
+            .into_iter()
+            .filter(|choice| matches!(choice.choice_id.as_str(), "decline" | "cancel"))
+            .collect();
+    }
+    choices
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -865,14 +997,19 @@ pub fn build_validated_codex_approval_response(
             };
             json!({ "permissions": granted, "scope": scope })
         }
-        CodexApprovalKind::McpElicitation => {
-            let action = match matched_choice.normalized_choice {
-                ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways => "accept",
-                ApprovalChoice::Cancel => "cancel",
-                _ => "decline",
-            };
-            json!({ "action": action })
-        }
+        CodexApprovalKind::McpElicitation => match matched_choice.normalized_choice {
+            ApprovalChoice::AllowOnce => json!({ "action": "accept" }),
+            // Offered only when Codex's MCP tool approval listed `session` in `_meta.persist`;
+            // Codex then skips the prompt for this tool for the rest of the session.
+            ApprovalChoice::AllowAlways => json!({
+                "action": "accept",
+                "_meta": { MCP_APPROVAL_PERSIST_KEY: MCP_APPROVAL_PERSIST_SESSION },
+            }),
+            ApprovalChoice::Cancel => json!({ "action": "cancel" }),
+            ApprovalChoice::RejectOnce | ApprovalChoice::RejectAlways => {
+                json!({ "action": "decline" })
+            }
+        },
         CodexApprovalKind::CommandExecution | CodexApprovalKind::FileChange => {
             json!({ "decision": matched_choice.choice_id })
         }
@@ -1010,6 +1147,74 @@ fn standard_codex_choices() -> Vec<OfferedApprovalChoice> {
     ]
 }
 
+/// `_meta` keys Codex sets on the elicitation it sends to approve an MCP tool call (including the
+/// bundled `node_repl` browser and computer use tools), and reads back from the response.
+const MCP_APPROVAL_KIND_KEY: &str = "codex_approval_kind";
+const MCP_APPROVAL_KIND_TOOL_CALL: &str = "mcp_tool_call";
+const MCP_APPROVAL_PERSIST_KEY: &str = "persist";
+const MCP_APPROVAL_PERSIST_SESSION: &str = "session";
+
+/// What an MCP elicitation's `_meta` says about a Codex tool approval.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexMcpToolApproval {
+    /// `codex_approval_kind` is `mcp_tool_call`.
+    pub is_tool_call: bool,
+    /// `persist` lists `session`, so the reply may ask Codex to remember the approval.
+    pub session_persist: bool,
+    pub tool: Option<String>,
+    pub connector: Option<String>,
+    /// The tool's arguments, already redacted.
+    pub params: Option<Value>,
+}
+
+impl CodexMcpToolApproval {
+    pub fn from_meta(meta: Option<&Value>) -> Self {
+        let Some(meta) = meta.filter(|meta| meta.is_object()) else {
+            return Self::default();
+        };
+        let is_tool_call = meta.get(MCP_APPROVAL_KIND_KEY).and_then(Value::as_str)
+            == Some(MCP_APPROVAL_KIND_TOOL_CALL);
+        // `persist` is one option (`"session"`) or a list of them (`["session", "always"]`).
+        // `always` saves the approval to the user's config, a standing grant this app never sends.
+        let session_persist = is_tool_call
+            && match meta.get(MCP_APPROVAL_PERSIST_KEY) {
+                Some(Value::String(option)) => option == MCP_APPROVAL_PERSIST_SESSION,
+                Some(Value::Array(options)) => options
+                    .iter()
+                    .any(|option| option.as_str() == Some(MCP_APPROVAL_PERSIST_SESSION)),
+                _ => false,
+            };
+        let text = |key: &str| {
+            meta.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| crate::edit_report::bounded(&redact_sensitive_text(value), 160))
+        };
+        Self {
+            is_tool_call,
+            session_persist,
+            tool: text("tool_title").or_else(|| text("tool_name")),
+            connector: text("connector_name"),
+            params: is_tool_call
+                .then(|| meta.get("tool_params"))
+                .flatten()
+                .filter(|params| !params.is_null())
+                .map(redact_tool_value),
+        }
+    }
+}
+
+/// Choices for an MCP elicitation answered with accept / decline / cancel. "Allow for this
+/// session" appears only when Codex offered to remember the approval for the session.
+fn codex_elicitation_choices(session_persist: bool) -> Vec<OfferedApprovalChoice> {
+    let mut choices = standard_codex_choices();
+    if !session_persist {
+        choices.retain(|choice| choice.normalized_choice != ApprovalChoice::AllowAlways);
+    }
+    choices
+}
+
 fn normalize_server_request(
     fence: &SessionFence,
     state: &mut CodexNormalizerState,
@@ -1050,7 +1255,7 @@ fn normalize_server_request(
             } else {
                 ApprovalRiskClass::Medium
             };
-            let choices = standard_codex_choices();
+            let choices = codex_command_choices(&parsed);
             let default_deadline = vendor_deadline(params, emitted_at);
             if !state.try_register_pending_request(
                 native_id.clone(),
@@ -1326,7 +1531,9 @@ fn normalize_server_request(
             );
             let server = field("serverName")
                 .and_then(Value::as_str)
-                .map(String::from);
+                .map(str::trim)
+                .filter(|server| !server.is_empty())
+                .map(|server| crate::edit_report::bounded(&redact_sensitive_text(server), 160));
             let is_url = field("mode").and_then(Value::as_str) == Some("url");
             let (questions, fields) = match field("requestedSchema") {
                 Some(schema) if !is_url => {
@@ -1334,9 +1541,10 @@ fn normalize_server_request(
                 }
                 _ => (Vec::new(), Vec::new()),
             };
+            let tool_approval = CodexMcpToolApproval::from_meta(field("_meta"));
             let thread_scope =
                 scope_for_thread(state, (!thread_id.is_empty()).then_some(thread_id.as_str()));
-            let choices = standard_codex_choices();
+            let choices = codex_elicitation_choices(tool_approval.session_persist && !is_url);
             let default_deadline = vendor_deadline(params, emitted_at);
             let is_form = !fields.is_empty();
             if !state.try_register_pending_request(
@@ -1376,9 +1584,27 @@ fn normalize_server_request(
                     },
                 }
             } else {
-                let canonical_payload = match field("url").and_then(Value::as_str).filter(|_| is_url) {
-                    Some(url) => format!("{message}\n\n{}", redact_sensitive_text(url)),
-                    None => message,
+                let url = field("url").and_then(Value::as_str).filter(|_| is_url);
+                let canonical_payload = match (url, &tool_approval.params) {
+                    (Some(url), _) => format!("{message}\n\n{}", redact_sensitive_text(url)),
+                    (None, Some(params)) => {
+                        let params = serde_json::to_string_pretty(params)
+                            .unwrap_or_else(|_| params.to_string());
+                        format!("{message}\n\n{}", crate::edit_report::bounded(&params, 16 * 1024))
+                    }
+                    (None, None) => message,
+                };
+                // Name the server and tool, so a browser or computer use step reads as such.
+                let source = tool_approval.connector.as_ref().or(server.as_ref());
+                let title = match (&tool_approval.tool, source) {
+                    (Some(tool), Some(source)) if tool_approval.is_tool_call => {
+                        format!("Approve {source} tool `{tool}`")
+                    }
+                    (Some(tool), None) if tool_approval.is_tool_call => {
+                        format!("Approve MCP tool `{tool}`")
+                    }
+                    (_, Some(source)) => format!("MCP Server Elicitation ({source})"),
+                    (_, None) => "MCP Server Elicitation".to_string(),
                 };
                 DriverEvent::ApprovalRequested {
                     payload: ApprovalRequestPayload {
@@ -1388,10 +1614,7 @@ fn normalize_server_request(
                         thread_id: (!thread_id.is_empty()).then_some(thread_id),
                         turn_id,
                         item_id: None,
-                        title: match &server {
-                            Some(server) => format!("MCP Server Elicitation ({server})"),
-                            None => "MCP Server Elicitation".to_string(),
-                        },
+                        title,
                         canonical_payload,
                         cwd: None,
                         risk_class: ApprovalRiskClass::Medium,
@@ -2950,6 +3173,41 @@ fn normalize_item_started(
                 },
             ));
         }
+        // A tool the client or a plugin registers with Codex (for example browser or computer
+        // use steps in builds that ship them as dynamic tools). Shown like an MCP call.
+        "dynamicToolCall" => {
+            let namespace = item
+                .get("namespace")
+                .and_then(Value::as_str)
+                .filter(|namespace| !namespace.is_empty())
+                .unwrap_or("tool");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("call");
+            let args = item
+                .get("arguments")
+                .map(redact_tool_value)
+                .unwrap_or(Value::Null);
+            let parsed_command = Some(
+                crate::tool_parser::CODEX_TOOL_PARSER.parse_mcp_tool_call(namespace, tool, &args),
+            );
+            out.push((
+                false,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope,
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::ToolStarted {
+                        turn_id,
+                        child_id,
+                        tool_call_id: item_id,
+                        tool_name: format!("{namespace}.{tool}"),
+                        input: args,
+                        category: None,
+                        parsed_command,
+                    },
+                },
+            ));
+        }
         "subAgentActivity" => {
             normalize_codex_subagent_activity(fence, state, item, thread_id, emitted_at, out);
         }
@@ -3250,6 +3508,19 @@ fn extract_codex_mcp_output(item: &Value) -> Option<String> {
     }
 }
 
+/// The text a `dynamicToolCall` returned (`contentItems` of `inputText`); images are left out.
+fn extract_codex_dynamic_tool_output(item: &Value) -> Option<String> {
+    let texts: Vec<&str> = item
+        .get("contentItems")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|content| content.get("text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    (!texts.is_empty()).then(|| redact_sensitive_text(&texts.join("\n")))
+}
+
 fn codex_web_search_started(
     turn_id: String,
     child_id: Option<String>,
@@ -3423,7 +3694,7 @@ fn normalize_item_completed(
                 },
             ));
         }
-        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
             // Codex starts a web search before it knows the query and fills it in when the
             // item completes. Restate the card's input then, so it doesn't stay empty.
             if item_type == "webSearch" {
@@ -3476,17 +3747,16 @@ fn normalize_item_completed(
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
-            let succeeded = status == "completed";
+            let succeeded =
+                status == "completed" && item.get("success").and_then(Value::as_bool) != Some(false);
             let summary = item
                 .get("aggregatedOutput")
                 .and_then(Value::as_str)
                 .map(redact_sensitive_text)
-                .or_else(|| {
-                    if item_type == "mcpToolCall" {
-                        extract_codex_mcp_output(item)
-                    } else {
-                        None
-                    }
+                .or_else(|| match item_type {
+                    "mcpToolCall" => extract_codex_mcp_output(item),
+                    "dynamicToolCall" => extract_codex_dynamic_tool_output(item),
+                    _ => None,
                 })
                 .or_else(|| state.item_summaries.remove(&item_id));
             let raw_mcp_val = if item_type == "mcpToolCall" {
@@ -4293,5 +4563,472 @@ mod thinking_tests {
             "credential in additionalDetails must be redacted: {secret_err}"
         );
         assert_eq!(secret_err, "Upstream auth failed ([REDACTED])");
+    }
+}
+
+#[cfg(test)]
+mod approval_persistence_tests {
+    use super::*;
+
+    fn fence() -> SessionFence {
+        SessionFence {
+            seat_id: "seat".into(),
+            connection_id: "conn".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("root".into()),
+        }
+    }
+
+    fn state() -> CodexNormalizerState {
+        CodexNormalizerState {
+            root_thread_id: Some("root".into()),
+            ..Default::default()
+        }
+    }
+
+    fn frame(state: &mut CodexNormalizerState, id: Option<i64>, method: &str, params: Value) -> Vec<DriverEvent> {
+        let frame = CodexInboundFrame {
+            id: id.map(CodexRequestId::Int),
+            method: Some(method.into()),
+            params: Some(params),
+            result: None,
+            error: None,
+            emitted_at_ms: None,
+            schema_property_order: Vec::new(),
+        };
+        normalize_codex_frame(&fence(), state, &frame)
+            .into_iter()
+            .map(|(_, event)| event.event)
+            .collect()
+    }
+
+    fn pending(state: &CodexNormalizerState, id: i64) -> &PendingCodexRequest {
+        state
+            .pending_server_requests
+            .get(&NativeRequestId::Int { value: id })
+            .expect("pending request")
+    }
+
+    fn choice_ids(choices: &[OfferedApprovalChoice]) -> Vec<&str> {
+        choices.iter().map(|choice| choice.choice_id.as_str()).collect()
+    }
+
+    /// The approval Codex sends before a `node_repl` (browser / computer use) tool call.
+    fn tool_approval(meta: Value) -> Value {
+        json!({
+            "threadId": "root",
+            "turnId": "turn",
+            "serverName": "node_repl",
+            "mode": "form",
+            "message": "Allow the node_repl MCP server to run tool \"js\"?",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": meta,
+        })
+    }
+
+    #[test]
+    fn mcp_tool_approval_offers_the_session_and_replies_with_meta_persist_session() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(21),
+            "mcpServer/elicitation/request",
+            tool_approval(json!({
+                "codex_approval_kind": "mcp_tool_call",
+                "persist": ["session", "always"],
+                "tool_name": "js",
+                "tool_params": { "code": "await sky.click(10, 20)", "api_key": "sk-1234567890abcdef1234" },
+            })),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "Approve node_repl tool `js`");
+        assert!(payload.canonical_payload.starts_with("Allow the node_repl MCP server"));
+        assert!(payload.canonical_payload.contains("sky.click"));
+        assert!(!payload.canonical_payload.contains("sk-1234567890abcdef1234"));
+        assert_eq!(choice_ids(&payload.offered_choices), ["accept", "acceptForSession", "decline", "cancel"]);
+
+        let pending = pending(&state, 21);
+        assert_eq!(
+            build_validated_codex_approval_response(pending, Some("acceptForSession"), ApprovalChoice::AllowAlways).unwrap(),
+            json!({ "action": "accept", "_meta": { "persist": "session" } })
+        );
+        assert_eq!(
+            build_validated_codex_approval_response(pending, None, ApprovalChoice::AllowAlways).unwrap(),
+            json!({ "action": "accept", "_meta": { "persist": "session" } })
+        );
+        assert_eq!(
+            build_validated_codex_approval_response(pending, Some("accept"), ApprovalChoice::AllowOnce).unwrap(),
+            json!({ "action": "accept" })
+        );
+        assert_eq!(
+            build_validated_codex_approval_response(pending, None, ApprovalChoice::RejectOnce).unwrap(),
+            json!({ "action": "decline" })
+        );
+        assert_eq!(
+            build_validated_codex_approval_response(pending, None, ApprovalChoice::Cancel).unwrap(),
+            json!({ "action": "cancel" })
+        );
+        // A contradictory id and choice pair is refused.
+        assert!(build_validated_codex_approval_response(pending, Some("acceptForSession"), ApprovalChoice::AllowOnce).is_err());
+    }
+
+    #[test]
+    fn mcp_tool_approval_accepts_a_single_persist_option_and_prefers_the_tool_title() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(22),
+            "mcpServer/elicitation/request",
+            tool_approval(json!({
+                "codex_approval_kind": "mcp_tool_call",
+                "persist": "session",
+                "tool_name": "js",
+                "tool_title": "Browser",
+                "connector_name": "Browser Use",
+            })),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(payload.title, "Approve Browser Use tool `Browser`");
+        assert!(choice_ids(&payload.offered_choices).contains(&"acceptForSession"));
+    }
+
+    #[test]
+    fn session_is_offered_only_when_codex_lists_it_for_a_tool_call() {
+        let cases = [
+            // Only a permanent grant: a standing rule this app never sends.
+            json!({ "codex_approval_kind": "mcp_tool_call", "persist": "always" }),
+            json!({ "codex_approval_kind": "mcp_tool_call", "persist": ["always"] }),
+            json!({ "codex_approval_kind": "mcp_tool_call" }),
+            // Not a Codex tool approval: a third-party server's own elicitation.
+            json!({ "persist": "session" }),
+            json!({ "codex_approval_kind": "something_else", "persist": "session" }),
+            json!("session"),
+            Value::Null,
+        ];
+        for (index, meta) in cases.into_iter().enumerate() {
+            let mut state = state();
+            let id = 30 + index as i64;
+            let events = frame(&mut state, Some(id), "mcpServer/elicitation/request", tool_approval(meta.clone()));
+            let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+                panic!("{meta}: {events:?}");
+            };
+            assert_eq!(choice_ids(&payload.offered_choices), ["accept", "decline", "cancel"], "{meta}");
+            let pending = pending(&state, id);
+            assert!(build_validated_codex_approval_response(pending, None, ApprovalChoice::AllowAlways).is_err());
+            assert_eq!(
+                build_validated_codex_approval_response(pending, None, ApprovalChoice::AllowOnce).unwrap(),
+                json!({ "action": "accept" })
+            );
+        }
+    }
+
+    #[test]
+    fn url_elicitations_never_offer_the_session() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(40),
+            "mcpServer/elicitation/request",
+            json!({
+                "threadId": "root", "serverName": "auth", "mode": "url", "elicitationId": "e1",
+                "message": "Sign in", "url": "https://example.com/login",
+                "_meta": { "codex_approval_kind": "mcp_tool_call", "persist": "session" },
+            }),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(choice_ids(&payload.offered_choices), ["accept", "decline", "cancel"]);
+        assert!(payload.canonical_payload.ends_with("https://example.com/login"));
+    }
+
+    #[test]
+    fn form_elicitations_with_tool_meta_still_ask_their_fields() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(41),
+            "mcpServer/elicitation/request",
+            json!({
+                "threadId": "root", "turnId": "turn", "serverName": "probe", "mode": "form",
+                "message": "Pick a color",
+                "requestedSchema": { "type": "object", "properties": { "color": { "type": "string" } }, "required": ["color"] },
+                "_meta": { "codex_approval_kind": "mcp_tool_call", "persist": "session" },
+            }),
+        );
+        assert!(matches!(&events[..], [DriverEvent::UserInputRequested { payload }] if payload.title == "probe: Pick a color"));
+        let pending = pending(&state, 41);
+        // Forms are accepted by submitting answers, never by an approval button.
+        assert!(build_validated_codex_approval_response(pending, None, ApprovalChoice::AllowAlways).is_err());
+        assert_eq!(
+            build_validated_codex_user_input_response(
+                pending,
+                BTreeMap::from([("color".to_string(), vec!["red".to_string()])]),
+            )
+            .unwrap(),
+            json!({ "action": "accept", "content": { "color": "red" } })
+        );
+    }
+
+    fn command_approval(extra: Value) -> Value {
+        let mut params = json!({
+            "threadId": "root", "turnId": "turn", "itemId": "cmd-1", "startedAtMs": 1,
+            "command": "git status", "cwd": "/project",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        params
+    }
+
+    #[test]
+    fn command_approval_follows_available_decisions_and_skips_standing_amendments() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(50),
+            "item/commandExecution/requestApproval",
+            command_approval(json!({
+                "availableDecisions": [
+                    "accept",
+                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", "status"] } },
+                    { "applyNetworkPolicyAmendment": { "network_policy_amendment": { "host": "example.com", "action": "allow" } } },
+                    "decline",
+                    "cancel",
+                ],
+                "proposedExecpolicyAmendment": ["git", "status"],
+                "proposedNetworkPolicyAmendments": [{ "host": "example.com", "action": "allow" }],
+            })),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(choice_ids(&payload.offered_choices), ["accept", "decline", "cancel"]);
+        let pending = pending(&state, 50);
+        assert!(build_validated_codex_approval_response(pending, None, ApprovalChoice::AllowAlways).is_err());
+        assert_eq!(
+            build_validated_codex_approval_response(pending, Some("accept"), ApprovalChoice::AllowOnce).unwrap(),
+            json!({ "decision": "accept" })
+        );
+    }
+
+    #[test]
+    fn command_approval_offers_the_session_when_codex_lists_it() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(51),
+            "item/commandExecution/requestApproval",
+            command_approval(json!({ "availableDecisions": ["accept", "acceptForSession", "acceptForSession", "decline", "cancel"] })),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(choice_ids(&payload.offered_choices), ["accept", "acceptForSession", "decline", "cancel"]);
+        assert_eq!(
+            build_validated_codex_approval_response(pending(&state, 51), Some("acceptForSession"), ApprovalChoice::AllowAlways).unwrap(),
+            json!({ "decision": "acceptForSession" })
+        );
+    }
+
+    #[test]
+    fn command_approval_without_decisions_keeps_the_standard_choices() {
+        for (id, extra) in [
+            (52, json!({})),
+            (53, json!({ "availableDecisions": null })),
+            (54, json!({ "availableDecisions": [] })),
+            // Malformed extras never drop the approval.
+            (55, json!({ "availableDecisions": "accept", "proposedExecpolicyAmendment": "git", "proposedNetworkPolicyAmendments": 7 })),
+        ] {
+            let mut state = state();
+            let events = frame(&mut state, Some(id), "item/commandExecution/requestApproval", command_approval(extra.clone()));
+            let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+                panic!("{extra}: {events:?}");
+            };
+            assert_eq!(choice_ids(&payload.offered_choices), ["accept", "acceptForSession", "decline", "cancel"], "{extra}");
+        }
+    }
+
+    #[test]
+    fn command_approval_with_only_standing_or_unknown_decisions_can_still_be_declined() {
+        let mut state = state();
+        let events = frame(
+            &mut state,
+            Some(56),
+            "item/commandExecution/requestApproval",
+            command_approval(json!({ "availableDecisions": [
+                { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["npm", "test"] } },
+                "somethingNew",
+            ] })),
+        );
+        let [DriverEvent::ApprovalRequested { payload }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(choice_ids(&payload.offered_choices), ["decline", "cancel"]);
+    }
+
+    #[test]
+    fn command_decisions_parse_every_codex_shape() {
+        assert_eq!(CodexCommandDecision::parse(&json!("accept")), CodexCommandDecision::Accept);
+        assert_eq!(CodexCommandDecision::parse(&json!("acceptForSession")), CodexCommandDecision::AcceptForSession);
+        assert_eq!(CodexCommandDecision::parse(&json!("decline")), CodexCommandDecision::Decline);
+        assert_eq!(CodexCommandDecision::parse(&json!("cancel")), CodexCommandDecision::Cancel);
+        assert_eq!(
+            CodexCommandDecision::parse(&json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", "status"] } })),
+            CodexCommandDecision::AcceptWithExecpolicyAmendment(vec!["git".into(), "status".into()])
+        );
+        assert_eq!(
+            CodexCommandDecision::parse(&json!({ "applyNetworkPolicyAmendment": { "network_policy_amendment": { "host": "example.com", "action": "deny" } } })),
+            CodexCommandDecision::ApplyNetworkPolicyAmendment { host: "example.com".into(), action: "deny".into() }
+        );
+        for malformed in [
+            json!("acceptAlways"),
+            json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": [] } }),
+            json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", 1] } }),
+            json!({ "applyNetworkPolicyAmendment": { "network_policy_amendment": { "host": "example.com", "action": "maybe" } } }),
+            json!(42),
+        ] {
+            assert_eq!(CodexCommandDecision::parse(&malformed), CodexCommandDecision::Unknown, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn permissions_for_the_session_grant_the_requested_profile() {
+        let mut state = state();
+        frame(
+            &mut state,
+            Some(60),
+            "item/permissions/requestApproval",
+            json!({ "threadId": "root", "turnId": "turn", "itemId": "p1", "permissions": { "network": { "enabled": true } } }),
+        );
+        let pending = pending(&state, 60);
+        assert_eq!(
+            build_validated_codex_approval_response(pending, Some("acceptForSession"), ApprovalChoice::AllowAlways).unwrap(),
+            json!({ "permissions": { "network": { "enabled": true } }, "scope": "session" })
+        );
+        assert_eq!(
+            build_validated_codex_approval_response(pending, Some("decline"), ApprovalChoice::RejectOnce).unwrap(),
+            json!({ "permissions": {}, "scope": "turn" })
+        );
+    }
+
+    #[test]
+    fn granular_approval_policy_matches_the_codex_schema() {
+        let policy = AskForApproval::Granular {
+            granular: GranularApproval {
+                sandbox_approval: true,
+                rules: true,
+                mcp_elicitations: true,
+                skill_approval: false,
+                request_permissions: true,
+            },
+        };
+        let wire = serde_json::to_value(&policy).unwrap();
+        assert_eq!(
+            wire,
+            json!({ "granular": { "sandbox_approval": true, "rules": true, "mcp_elicitations": true,
+                                  "skill_approval": false, "request_permissions": true } })
+        );
+        // A reply naming a granular policy (optional fields left out) reads back.
+        let parsed: AskForApproval = serde_json::from_value(
+            json!({ "granular": { "sandbox_approval": false, "rules": true, "mcp_elicitations": true } }),
+        )
+        .unwrap();
+        assert!(matches!(parsed, AskForApproval::Granular { granular } if !granular.sandbox_approval && !granular.request_permissions));
+        assert!(matches!(serde_json::from_value::<AskForApproval>(json!("on-request")).unwrap(), AskForApproval::Simple(mode) if mode == "on-request"));
+    }
+
+    #[test]
+    fn turn_sandbox_keeps_the_users_network_setting_only_in_auto_and_smart() {
+        let workspace = |network: bool| {
+            json!({ "type": "workspaceWrite", "writableRoots": ["/project"], "networkAccess": network })
+        };
+        for mode in [ApprovalMode::AutoWorkspace, ApprovalMode::Smart] {
+            assert_eq!(build_turn_sandbox_policy(mode, "/project", true), workspace(true));
+            assert_eq!(build_turn_sandbox_policy(mode, "/project", false), workspace(false));
+        }
+        assert_eq!(build_turn_sandbox_policy(ApprovalMode::Manual, "/project", true), workspace(false));
+        assert_eq!(build_turn_sandbox_policy(ApprovalMode::Manual, "/project", false), workspace(false));
+        assert_eq!(
+            build_turn_sandbox_policy(ApprovalMode::FullControl, "/project", false),
+            json!({ "type": "dangerFullAccess" })
+        );
+    }
+
+    #[test]
+    fn configured_network_access_prefers_the_thread_policy_then_the_config() {
+        let config_on = json!({ "config": { "sandbox_workspace_write": { "network_access": true } } });
+        let config_off = json!({ "config": { "sandbox_workspace_write": { "network_access": false } } });
+        let thread = |sandbox: Value| json!({ "thread": { "id": "t" }, "sandbox": sandbox });
+
+        assert!(configured_network_access(&thread(json!({ "type": "workspaceWrite", "networkAccess": true })), None));
+        // The thread's resolved policy (managed requirements included) wins over the raw config.
+        assert!(!configured_network_access(
+            &thread(json!({ "type": "workspaceWrite", "networkAccess": false })),
+            Some(&config_on)
+        ));
+        assert!(!configured_network_access(&thread(json!({ "type": "workspaceWrite" })), Some(&config_on)));
+        // A thread started in Full Control or downgraded to read-only falls back to the config.
+        assert!(configured_network_access(&thread(json!({ "type": "dangerFullAccess" })), Some(&config_on)));
+        assert!(configured_network_access(&thread(json!({ "type": "readOnly", "networkAccess": false })), Some(&config_on)));
+        assert!(!configured_network_access(&thread(json!({ "type": "dangerFullAccess" })), Some(&config_off)));
+        assert!(!configured_network_access(&thread(json!({ "type": "dangerFullAccess" })), None));
+        // Malformed values read as off.
+        assert!(!configured_network_access(&thread(json!({ "type": "workspaceWrite", "networkAccess": "yes" })), None));
+        assert!(!configured_network_access(
+            &json!({}),
+            Some(&json!({ "config": { "sandbox_workspace_write": { "network_access": "true" } } }))
+        ));
+    }
+
+    #[test]
+    fn dynamic_tool_calls_are_reported_like_mcp_calls() {
+        let mut state = state();
+        let started = frame(
+            &mut state,
+            None,
+            "item/started",
+            json!({ "threadId": "root", "turnId": "turn", "item": {
+                "type": "dynamicToolCall", "id": "d1", "namespace": "browser", "tool": "navigate",
+                "arguments": { "url": "https://example.com", "token": "sk-1234567890abcdef1234" }, "status": "inProgress",
+            } }),
+        );
+        let [DriverEvent::ToolStarted { tool_call_id, tool_name, input, .. }] = &started[..] else {
+            panic!("{started:?}");
+        };
+        assert_eq!((tool_call_id.as_str(), tool_name.as_str()), ("d1", "browser.navigate"));
+        assert!(!input.to_string().contains("sk-1234567890abcdef1234"));
+
+        let completed = frame(
+            &mut state,
+            None,
+            "item/completed",
+            json!({ "threadId": "root", "turnId": "turn", "item": {
+                "type": "dynamicToolCall", "id": "d1", "namespace": "browser", "tool": "navigate",
+                "arguments": {}, "status": "completed", "success": true,
+                "contentItems": [{ "type": "inputText", "text": "Opened example.com" }, { "type": "inputImage", "imageUrl": "data:image/png;base64,AAAA" }],
+            } }),
+        );
+        assert!(matches!(
+            &completed[..],
+            [DriverEvent::ToolCompleted { tool_call_id, succeeded: true, output_summary: Some(summary), .. }]
+                if tool_call_id == "d1" && summary == "Opened example.com"
+        ), "{completed:?}");
+
+        let failed = frame(
+            &mut state,
+            None,
+            "item/completed",
+            json!({ "threadId": "root", "turnId": "turn", "item": {
+                "type": "dynamicToolCall", "id": "d2", "tool": "click", "arguments": {}, "status": "completed", "success": false,
+                "contentItems": [],
+            } }),
+        );
+        assert!(matches!(&failed[..], [DriverEvent::ToolCompleted { succeeded: false, .. }]), "{failed:?}");
     }
 }

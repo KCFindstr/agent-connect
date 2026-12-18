@@ -51,7 +51,8 @@ export type MarkdownInlineNode =
   | { kind: "link"; target: RichLinkTarget; children: MarkdownInlineNode[] }
   | { kind: "image"; alt: string; source: MarkdownImageSource }
   | { kind: "agent_mention"; seatId?: string; handle: string; raw: string }
-  | { kind: "artifact_ref"; artifactId: string; raw: string };
+  | { kind: "artifact_ref"; artifactId: string; raw: string }
+  | { kind: "directive"; name: string; attrs: Readonly<Record<string, string>>; raw: string };
 
 export type TableAlignment = "left" | "center" | "right" | null;
 
@@ -623,6 +624,125 @@ function findDelimitedClose(
   return -1;
 }
 
+// ── Leaf directives (`::browser-complete{title="..."}`) ─────────────────────
+
+/** Longest directive source parsed; longer ones stay plain text. */
+const MAX_DIRECTIVE_CHARS = 2048;
+const MAX_DIRECTIVE_ATTRS = 16;
+const DIRECTIVE_NAME_RE = /[a-z][a-z0-9-]{0,63}/y;
+const DIRECTIVE_ATTR_NAME_RE = /[A-Za-z_][A-Za-z0-9_-]{0,63}/y;
+const DIRECTIVE_BARE_VALUE_RE = /[^\s"'=<>`{}]{1,512}/y;
+const DIRECTIVE_LINE_START_RE = /^ {0,3}::[a-z]/;
+
+type DirectiveNode = Extract<MarkdownInlineNode, { kind: "directive" }>;
+
+function skipDirectiveSpaces(input: string, at: number): number {
+  let i = at;
+  while (input[i] === " " || input[i] === "\t") i += 1;
+  return i;
+}
+
+/** Reads a quoted attribute value starting at the opening quote; `\"` and `\\` unescape. */
+function readQuotedDirectiveValue(input: string, at: number, limit: number): { value: string; end: number } | null {
+  const quote = input[at];
+  let value = "";
+  let i = at + 1;
+  while (i < limit) {
+    const ch = input[i] ?? "";
+    if (ch === "\n") return null;
+    if (ch === "\\" && (input[i + 1] === quote || input[i + 1] === "\\")) {
+      value += input[i + 1] ?? "";
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return { value, end: i + 1 };
+    value += ch;
+    i += 1;
+  }
+  return null;
+}
+
+/**
+ * Parses one leaf directive (`::name{key="value" flag}`) starting at `at`, on a single line. Returns
+ * null for anything malformed (unterminated quotes, stray characters, duplicate keys, oversize), so
+ * the caller keeps the source as plain text. Attributes land in a prototype-free record.
+ */
+export function parseDirectiveAt(input: string, at: number): { node: DirectiveNode; end: number } | null {
+  if (!input.startsWith("::", at)) return null;
+  DIRECTIVE_NAME_RE.lastIndex = at + 2;
+  const name = DIRECTIVE_NAME_RE.exec(input)?.[0];
+  if (!name) return null;
+  let i = at + 2 + name.length;
+  if (input[i] !== "{") return null;
+  const limit = Math.min(input.length, at + MAX_DIRECTIVE_CHARS);
+  const attrs = Object.create(null) as Record<string, string>;
+  let count = 0;
+  i += 1;
+  for (;;) {
+    i = skipDirectiveSpaces(input, i);
+    if (i >= limit) return null;
+    if (input[i] === "}") {
+      i += 1;
+      break;
+    }
+    DIRECTIVE_ATTR_NAME_RE.lastIndex = i;
+    const key = DIRECTIVE_ATTR_NAME_RE.exec(input)?.[0];
+    if (!key || key in attrs || count >= MAX_DIRECTIVE_ATTRS) return null;
+    i += key.length;
+    let value = "";
+    if (input[i] === "=") {
+      i += 1;
+      if (input[i] === '"' || input[i] === "'") {
+        const quoted = readQuotedDirectiveValue(input, i, limit);
+        if (!quoted) return null;
+        value = quoted.value;
+        i = quoted.end;
+      } else {
+        DIRECTIVE_BARE_VALUE_RE.lastIndex = i;
+        const bare = DIRECTIVE_BARE_VALUE_RE.exec(input)?.[0];
+        if (!bare) return null;
+        value = bare;
+        i += bare.length;
+      }
+    }
+    attrs[key] = value;
+    count += 1;
+    // Attributes are separated by spaces; anything else glued on is malformed.
+    if (input[i] !== " " && input[i] !== "\t" && input[i] !== "}") return null;
+  }
+  return { node: { kind: "directive", name, attrs, raw: input.slice(at, i) }, end: i };
+}
+
+/** A line holding nothing but one well-formed leaf directive (it then stands as its own block). */
+export function isLeafDirectiveLine(line: string): boolean {
+  if (!DIRECTIVE_LINE_START_RE.test(line)) return false;
+  const start = line.indexOf("::");
+  const parsed = parseDirectiveAt(line, start);
+  return parsed !== null && line.slice(parsed.end).trim() === "";
+}
+
+export type DirectiveFamily = "browser" | "computer";
+export type DirectiveStatus = "done" | "failed" | "info";
+
+/**
+ * How a known Codex browser / computer use directive is shown, or null for any other name (which
+ * then renders as its plain source text).
+ */
+export function directiveDisplay(name: string): { family: DirectiveFamily; status: DirectiveStatus } | null {
+  const family: DirectiveFamily | null = /^(?:browser|chrome)(?:-|$)/.test(name)
+    ? "browser"
+    : /^(?:computer-use|computer|cua)(?:-|$)/.test(name)
+      ? "computer"
+      : null;
+  if (family === null) return null;
+  const status: DirectiveStatus = /-(?:complete|completed|done|success|succeeded|finished)$/.test(name)
+    ? "done"
+    : /-(?:error|errored|fail|failed|failure)$/.test(name)
+      ? "failed"
+      : "info";
+  return { family, status };
+}
+
 /** Parses inline Markdown into a flat/nested AST in strict O(n) time. */
 export function parseMarkdownInline(
   input: string,
@@ -818,6 +938,16 @@ export function parseMarkdownInline(
         const raw = `artifact:${cleanId}`;
         nodes.push({ kind: "artifact_ref", artifactId: cleanId, raw });
         i += raw.length;
+        continue;
+      }
+    }
+
+    // 10. Leaf directive: `::browser-complete{title="..."}` after a boundary.
+    if (ch === ":" && input[i + 1] === ":" && (i === 0 || /[\s("'[]/.test(input[i - 1] ?? ""))) {
+      const directive = parseDirectiveAt(input, i);
+      if (directive) {
+        nodes.push(directive.node);
+        i = directive.end;
         continue;
       }
     }
@@ -1169,6 +1299,7 @@ function collectPlainText(nodes: readonly MarkdownInlineNode[]): string {
         break;
       case "agent_mention":
       case "artifact_ref":
+      case "directive":
         out += node.raw;
         break;
     }
@@ -1196,6 +1327,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
     if (isBlockquoteLine(line)) return true;
     if (parseListLine(line) !== null) return true;
     if (canStartTable(line, lines[idx + 1]) !== null) return true;
+    if (isLeafDirectiveLine(line)) return true;
     return false;
   };
 
@@ -1467,10 +1599,12 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       continue;
     }
 
-    // 7. Paragraph (or standalone_artifact when solely a single artifact link/ref)
+    // 7. Paragraph (or standalone_artifact when solely a single artifact link/ref). A leaf
+    // directive line stands alone, so the text around it never merges into its status pill.
     const paraLines: string[] = [line];
+    const standaloneDirective = isLeafDirectiveLine(line);
     index += 1;
-    while (index < lines.length && !isBlockBoundary(index)) {
+    while (index < lines.length && !standaloneDirective && !isBlockBoundary(index)) {
       paraLines.push(lines[index] ?? "");
       index += 1;
     }
@@ -1551,6 +1685,7 @@ function collectInlineFileCandidates(nodes: readonly MarkdownInlineNode[], seen:
       case "text":
       case "agent_mention":
       case "artifact_ref":
+      case "directive":
         break;
     }
   }

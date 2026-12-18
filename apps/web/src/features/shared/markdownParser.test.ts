@@ -5,7 +5,9 @@ import {
   MAX_TABLE_COLUMNS,
   classifyImageSource,
   classifyLinkTarget,
+  directiveDisplay,
   extractFileCandidates,
+  isLeafDirectiveLine,
   parseFileCandidate,
   parseMarkdown,
   parseMarkdownInline,
@@ -419,6 +421,88 @@ export function runMarkdownParserTests(): { passed: number } {
     assert(pinned?.source.kind === "artifact" && pinned.source.artifactId === "art-1", "artifact image unaffected by baseDir");
     const rootFile = imgOf(5);
     assert(rootFile?.source.kind === "workspace" && rootFile.source.relPath === "root/logo.png", "acr://file stays workspace-root-relative");
+    passed += 1;
+  }
+
+  // Leaf directives: Codex browser / computer use markers become structured nodes.
+  {
+    const doc = parseMarkdown([
+      "检查完成。",
+      '::browser-complete{title="检查浏览器接入状态"}',
+      "Next paragraph line.",
+    ].join("\n"));
+    assert(doc.blocks.length === 3, `directive line stands as its own block (${doc.blocks.length})`);
+    const [before, pill, after] = doc.blocks;
+    assert(before?.kind === "paragraph" && before.children.length === 1 && before.children[0]?.kind === "text", "text before stays text");
+    assert(pill?.kind === "paragraph" && pill.children.length === 1, "directive block holds one node");
+    const node = pill.children[0];
+    assert(node?.kind === "directive", "directive node parsed");
+    assert(node.name === "browser-complete", "directive name kept");
+    assert(node.attrs.title === "检查浏览器接入状态", "title attribute unquoted");
+    assert(node.raw === '::browser-complete{title="检查浏览器接入状态"}', "raw source kept for fallback");
+    assert(Object.getPrototypeOf(node.attrs) === null, "attributes have no prototype");
+    assert(after?.kind === "paragraph" && after.children[0]?.kind === "text", "text after the directive is not merged in");
+
+    // Escaped quotes and backslashes, single quotes, bare and flag attributes, trailing spaces.
+    const escaped = parseMarkdownInline('::computer-use-complete{title="Open \\"Notes\\" app" path=\'C:\\\\x\' step=3 quiet}  ');
+    const esc = escaped[0];
+    assert(esc?.kind === "directive", "escaped directive parsed");
+    assert(esc.attrs.title === 'Open "Notes" app', `escaped quotes unescape (${esc.attrs.title})`);
+    assert(esc.attrs.path === "C:\\x", `escaped backslash unescapes (${esc.attrs.path})`);
+    assert(esc.attrs.step === "3" && esc.attrs.quiet === "", "bare and flag attributes parsed");
+    assert(escaped.length === 2 && escaped[1]?.kind === "text" && escaped[1].text === "  ", "trailing text kept");
+
+    // A closing brace inside quotes does not end the directive.
+    const brace = parseMarkdownInline('::browser-start{title="a}b"}');
+    assert(brace.length === 1 && brace[0]?.kind === "directive" && brace[0].attrs.title === "a}b", "brace inside quotes");
+
+    // Inline after a boundary, and not glued to a word.
+    const inline = parseMarkdownInline('Done ::browser-complete{title="Tab"} now');
+    assert(inline.some((n) => n.kind === "directive" && n.attrs.title === "Tab"), "inline directive after a space");
+    const glued = parseMarkdownInline('word::browser-complete{title="x"}');
+    assert(glued.every((n) => n.kind !== "directive"), "directive glued to a word stays text");
+
+    // Malformed sources stay plain text, verbatim.
+    for (const bad of [
+      '::browser-complete{title="unterminated}',
+      "::browser-complete{title=\"x\"",
+      '::Browser-complete{title="x"}',
+      '::browser-complete{title="x"junk}',
+      '::browser-complete{title="a" title="b"}',
+      '::browser-complete{=x}',
+      "::browser-complete",
+      ":: browser{}",
+      '::browser-complete{title="line\nbreak"}',
+      `::browser-complete{title="${"x".repeat(3000)}"}`,
+      `::browser-complete{${Array.from({ length: 17 }, (_, i) => `a${i}=1`).join(" ")}}`,
+    ]) {
+      const nodes = parseMarkdownInline(bad);
+      assert(nodes.every((n) => n.kind !== "directive"), `malformed stays text: ${bad.slice(0, 40)}`);
+      const text = nodes.map((n) => (n.kind === "text" ? n.text : "")).join("");
+      assert(text === bad, `malformed text is kept verbatim: ${bad.slice(0, 40)}`);
+      assert(!isLeafDirectiveLine(bad), `malformed is not a directive line: ${bad.slice(0, 40)}`);
+    }
+
+    // Unknown names still parse (the renderer shows their raw text); prototype keys stay inert.
+    const unknown = parseMarkdownInline('::note{__proto__="x" constructor="y"}');
+    const un = unknown[0];
+    assert(un?.kind === "directive" && un.name === "note", "unknown directive parsed structurally");
+    assert(un.attrs.__proto__ === "x" && Object.getPrototypeOf(un.attrs) === null, "__proto__ is a plain key");
+    assert(directiveDisplay("note") === null, "unknown directive has no pill");
+
+    // Display classification.
+    assert(JSON.stringify(directiveDisplay("browser-complete")) === '{"family":"browser","status":"done"}', "browser-complete");
+    assert(JSON.stringify(directiveDisplay("browser")) === '{"family":"browser","status":"info"}', "browser");
+    assert(JSON.stringify(directiveDisplay("chrome-error")) === '{"family":"browser","status":"failed"}', "chrome-error");
+    assert(JSON.stringify(directiveDisplay("computer-use-completed")) === '{"family":"computer","status":"done"}', "computer-use-completed");
+    assert(JSON.stringify(directiveDisplay("cua-failed")) === '{"family":"computer","status":"failed"}', "cua-failed");
+    assert(directiveDisplay("browsers") === null && directiveDisplay("computerized") === null, "prefix must end at a dash");
+
+    // Directives inside code stay code; a leaf line inside a list item is its text.
+    const code = parseMarkdown(["```", '::browser-complete{title="x"}', "```"].join("\n"));
+    assert(code.blocks[0]?.kind === "code" && code.blocks[0].code === '::browser-complete{title="x"}', "fenced directive stays code");
+    const span = parseMarkdownInline('`::browser-complete{title="x"}`');
+    assert(span.length === 1 && span[0]?.kind === "code_span", "code span directive stays code");
     passed += 1;
   }
 

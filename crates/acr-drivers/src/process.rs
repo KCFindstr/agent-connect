@@ -74,6 +74,33 @@ const BASE_ENV_ALLOWLIST: &[&str] = &[
     "PNPM_HOME",
     "CARGO_HOME",
     "RUSTUP_HOME",
+    // Non-secret Windows system locations and identity names. Browser discovery
+    // (`%ProgramFiles%\Google\Chrome`, `%ProgramFiles(x86)%\Microsoft\Edge`), PowerShell module
+    // loading and many installers resolve paths through these; Windows matches them
+    // case-insensitively, so one spelling each is enough there.
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "PUBLIC",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "SESSIONNAME",
+    "PSModulePath",
+    // Codex home plus the local handles its bundled browser / computer use plugins read through
+    // `mcp_servers.*.env_vars`. They name a home folder, a pipe path and a pipe peer identity;
+    // none of them is a credential that grants access off this machine.
+    "CODEX_HOME",
+    "BROWSER_USE_ACCESS_EXECUTOR_ID",
+    "BROWSER_USE_ACCESS_PIPE_PATH",
+    "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
+    "CODEX_WINDOWS_REGISTERED_CORE",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "HTTP_PROXY",
@@ -2559,7 +2586,7 @@ fn spawn_windows_suspended_in_job(
         CreateProcessW, InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
         EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
         STARTUPINFOEXW, STARTUPINFOW,
     };
 
@@ -2643,8 +2670,11 @@ fn spawn_windows_suspended_in_job(
 
         let mut si_base: STARTUPINFOW = unsafe { std::mem::zeroed() };
         si_base.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        si_base.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si_base.wShowWindow = 0; // SW_HIDE
+        // Only the stdio handles are pinned. `CREATE_NO_WINDOW` already keeps the CLI's console
+        // hidden; a `STARTF_USESHOWWINDOW` + `SW_HIDE` pair would also become the show state of
+        // the CLI's first window and of every launcher that forwards its own startup info, so apps
+        // the agent opens (browsers, computer use targets) would start hidden or minimized.
+        si_base.dwFlags = STARTF_USESTDHANDLES;
         si_base.hStdInput = child_stdin.raw();
         si_base.hStdOutput = child_stdout.raw();
         si_base.hStdError = child_stderr.raw();
@@ -2779,6 +2809,59 @@ mod tests {
             env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn env_builder_keeps_windows_locations_and_codex_plugin_handles_but_no_credentials() {
+        for key in [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "CommonProgramFiles",
+            "CommonProgramFiles(x86)",
+            "OS",
+            "USERNAME",
+            "COMPUTERNAME",
+            "SESSIONNAME",
+            "PSModulePath",
+            "CODEX_HOME",
+            "BROWSER_USE_ACCESS_EXECUTOR_ID",
+            "BROWSER_USE_ACCESS_PIPE_PATH",
+            "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
+            "CODEX_WINDOWS_REGISTERED_CORE",
+        ] {
+            assert!(BASE_ENV_ALLOWLIST.contains(&key), "{key} is forwarded");
+        }
+        for key in BASE_ENV_ALLOWLIST {
+            let upper = key.to_ascii_uppercase();
+            for marker in ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "ACR_"] {
+                assert!(!upper.contains(marker), "{key} looks like a credential");
+            }
+            assert!(
+                !matches!(upper.as_str(), "NODE_OPTIONS" | "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES"),
+                "{key} is a loader hook"
+            );
+        }
+        // Windows reads these case-insensitively, so each new name is listed in one spelling.
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "CODEX_HOME", "PSModulePath"] {
+            let spellings = BASE_ENV_ALLOWLIST
+                .iter()
+                .filter(|listed| listed.eq_ignore_ascii_case(key))
+                .count();
+            assert_eq!(spellings, 1, "{key}");
+        }
+        #[cfg(windows)]
+        {
+            let env = build_sanitized_env(4302, &BTreeMap::new());
+            if let Ok(program_files) = std::env::var("ProgramFiles") {
+                let forwarded = env
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("ProgramFiles"))
+                    .map(|(_, value)| value.as_str());
+                assert_eq!(forwarded, Some(program_files.as_str()));
+            }
+            let mut upper = std::collections::HashSet::new();
+            assert!(env.keys().all(|key| upper.insert(key.to_ascii_uppercase())));
+        }
     }
 
     #[test]

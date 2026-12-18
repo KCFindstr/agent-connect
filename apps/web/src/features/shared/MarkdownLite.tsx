@@ -28,7 +28,7 @@ import { CodeBlock } from "./HighlightedCode";
 import { InlineHtmlArtifact } from "./InlineHtmlArtifact";
 import { InlineWorkspaceImage } from "./InlineWorkspaceImage";
 import type { MarkdownAstBlock, MarkdownInlineNode, ParsedMarkdownDocument, RichLinkTarget, TableAlignment } from "./markdownParser";
-import { MAX_MARKDOWN_CHARS, extractFileCandidates, normalizeAbsoluteLocalPath, parseMarkdown, parseMarkdownInline } from "./markdownParser";
+import { MAX_MARKDOWN_CHARS, directiveDisplay, extractFileCandidates, normalizeAbsoluteLocalPath, parseMarkdown, parseMarkdownInline } from "./markdownParser";
 import type { MarkdownRefs, ResolvedMarkdownRefs } from "./markdownRefs";
 import {
   EMPTY_RESOLVED_REFS,
@@ -39,7 +39,7 @@ import {
   refsNeedSeats,
   resolveMarkdownRefs,
 } from "./markdownRefs";
-import { AgentChip, ArtifactChip, ExternalRichLink, FileChip, FileCodeLink } from "./RichChips";
+import { AgentChip, ArtifactChip, ExternalRichLink, FileChip, FileCodeLink, StatusChip } from "./RichChips";
 import type { RichMenuTarget } from "./richMenu";
 import { pathBasename } from "./richMedia";
 import { workspacePathCache } from "./workspacePathCache";
@@ -186,6 +186,9 @@ function inlineText(nodes: readonly MarkdownInlineNode[]): string {
       case "agent_mention":
       case "artifact_ref":
         out += node.raw;
+        break;
+      case "directive":
+        out += node.attrs.title ?? node.raw;
         break;
     }
   }
@@ -412,6 +415,27 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
             onOpen={openTarget(env, { kind: "artifact", artifactId: node.artifactId }, title)}
             title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
             menuTarget={artifactMenuTarget(env, node.artifactId, title)}
+          />,
+        );
+        break;
+      }
+      case "directive": {
+        // Known browser / computer use markers become a status pill; anything else stays its source text.
+        const display = directiveDisplay(node.name);
+        if (!display) {
+          out.push(<BidiSafeText key={key} text={node.raw} />);
+          break;
+        }
+        const kind = env.t(display.family === "browser" ? "richOutput.directive.browser" : "richOutput.directive.computer");
+        const label = (node.attrs.title ?? node.attrs.label ?? "").trim();
+        const status = env.t(`richOutput.directive.status.${display.status}`);
+        out.push(
+          <StatusChip
+            key={key}
+            family={display.family}
+            status={display.status}
+            label={<BidiSafeText text={label || kind} />}
+            title={label ? env.t("richOutput.directive.title", { kind, status, label }) : env.t("richOutput.directive.titleBare", { kind, status })}
           />,
         );
         break;

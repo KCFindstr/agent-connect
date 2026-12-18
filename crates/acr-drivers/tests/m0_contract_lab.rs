@@ -3351,7 +3351,7 @@ fn driver_mode_bindings_match_the_documented_native_policy() {
         let policy = policy.as_str().unwrap();
         let mode_id = serde_json::to_value(mode).unwrap();
         let mode_id = mode_id.as_str().unwrap();
-        let turn = build_turn_sandbox_policy(mode, "fixture");
+        let turn = build_turn_sandbox_policy(mode, "fixture", false);
         let turn_type = turn
             .get("type")
             .and_then(serde_json::Value::as_str)

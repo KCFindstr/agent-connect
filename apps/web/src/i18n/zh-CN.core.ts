@@ -759,6 +759,13 @@ export const zhCNCore = {
   "richOutput.link.openAgent": "打开「{name}」",
   "richOutput.link.openFile": "打开「{path}」",
   "richOutput.link.openArtifact": "打开产物「{title}」",
+  "richOutput.directive.browser": "浏览器",
+  "richOutput.directive.computer": "电脑操作",
+  "richOutput.directive.status.done": "已完成",
+  "richOutput.directive.status.failed": "失败",
+  "richOutput.directive.status.info": "进展",
+  "richOutput.directive.title": "{kind}（{status}）：{label}",
+  "richOutput.directive.titleBare": "{kind}（{status}）",
   "richOutput.link.shiftClickBeside": "按住 Shift 点击可在侧栏打开",
 
   // ── fileViewer ────────────────────────────────────────────

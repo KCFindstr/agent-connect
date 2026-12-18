@@ -426,6 +426,7 @@ export const zhCNInspector = {
   "approvals.risk.medium": "中风险",
   "approvals.risk.high": "高风险",
   "approvals.choice.allow_once": "批准",
+  "approvals.choice.allow_once_only": "仅批准一次",
   "approvals.choice.allow_session": "本会话始终批准",
   "approvals.choice.allow_always": "始终批准",
   "approvals.choice.reject_once": "拒绝",
