@@ -267,6 +267,19 @@ pub fn command_display_text(command_id: &str, args: &str) -> String {
     }
 }
 
+/// Older builds saved a harness command's history row as its raw id and args
+/// (`"claude:compact "`). Returns the native spelling for such a row, or `None` when the text
+/// isn't in that form. Callers apply it only to rows of slash-command operations.
+pub fn legacy_command_display_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let (id, args) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let (harness, name) = id.split_once(':')?;
+    if !matches!(harness, "claude" | "codex" | "acp") || name.is_empty() {
+        return None;
+    }
+    Some(command_display_text(id, args))
+}
+
 pub fn native_plan_command(unverified: bool) -> CommandEntry {
     CommandEntry {
         command_id: "plan".into(),
@@ -335,5 +348,21 @@ mod display_text_tests {
         );
         assert_eq!(command_display_text("skill:deploy", ""), "/deploy");
         assert_eq!(command_display_text("plugin:review", "x"), "/review x");
+    }
+
+    #[test]
+    fn rows_saved_with_a_raw_command_id_read_as_the_native_spelling() {
+        use super::legacy_command_display_text;
+        assert_eq!(
+            legacy_command_display_text("claude:compact "),
+            Some("/compact".to_owned())
+        );
+        assert_eq!(
+            legacy_command_display_text("codex:review base:main"),
+            Some("/review base:main".to_owned())
+        );
+        assert_eq!(legacy_command_display_text("/compact"), None);
+        assert_eq!(legacy_command_display_text("note: hi"), None);
+        assert_eq!(legacy_command_display_text("claude: hi"), None);
     }
 }

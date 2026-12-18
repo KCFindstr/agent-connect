@@ -184,7 +184,11 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
           clientRequestId: newClientRequestId(),
         });
         if (!isScopeOriginActive(get, origin)) return null;
-        upsert(threadKey, commandResultEntry(label, describeResponse(seat.displayName, response), RESULT_TONE[response.kind]));
+        // A command that went to the CLI already shows as its own bubble, which is all chat history
+        // keeps for it, so only results and refusals get a card here.
+        if (response.kind !== "dispatched") {
+          upsert(threadKey, commandResultEntry(label, describeResponse(seat.displayName, response), RESULT_TONE[response.kind]));
+        }
         if (response.kind === "rejected") {
           pushToast({ tone: "warning", title: label, message: rejectionMessage({ code: response.code, message: response.reason }, seat.displayName) });
           if (response.code === "STALE_CATALOG") void get().refreshCommandCatalog(seatId);

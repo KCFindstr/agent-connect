@@ -492,7 +492,7 @@ async fn write_message(
 static CHAT_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let attachments = super::prompt_attachments::ATTACHMENTS_JSON_SQL;
     format!("SELECT c.*, CASE WHEN m.role = 'user' THEN {attachments} ELSE '[]' END AS attachments, m.role, m.content_md, t.tool_name, t.status AS tool_status, t.input_json, t.output_summary,
-            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.error_code, o.client_request_id, o.terminal_at, o.rewound_at
+            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.kind AS operation_kind, o.error_code, o.client_request_id, o.terminal_at, o.rewound_at
      FROM chat_entries c
      LEFT JOIN messages m ON m.id = c.id
      LEFT JOIN tool_calls t ON t.tool_call_id = c.id
@@ -550,8 +550,15 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 )
             });
             let request_id: Option<String> = row.try_get("client_request_id").map_err(storage)?;
+            let mut text: String = row.try_get("content_md").map_err(storage)?;
+            let operation_kind: Option<&str> = row.try_get("operation_kind").map_err(storage)?;
+            if operation_kind == Some("slash_command") {
+                if let Some(display) = crate::command_registry::legacy_command_display_text(&text) {
+                    text = display;
+                }
+            }
             ChatContent::User {
-                text: row.try_get("content_md").map_err(storage)?,
+                text,
                 client_request_id: request_id.filter(|id| {
                     crate::ids::validate_single_component_id("clientRequestId", id).is_ok()
                         && redact_sensitive_text(id) == *id

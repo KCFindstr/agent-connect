@@ -202,7 +202,7 @@ function MessageView({
 
   const showHeader = !hideHeader;
   return (
-    <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", rightAligned ? "self-end items-end" : "self-start")}>
+    <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", rightAligned ? "self-end items-end" : "self-start items-start")}>
       {showHeader ? (
         <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", rightAligned && "justify-end")}>
           {rightAligned ? hoverToolbar : null}

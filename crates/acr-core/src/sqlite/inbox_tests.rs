@@ -1281,6 +1281,40 @@ async fn harness_slash_commands_are_recorded_with_their_native_spelling() {
         "{:?}",
         entry.content
     );
+
+    // Rows that older builds saved as the raw id still read as the native spelling.
+    sqlx::query("UPDATE messages SET content_md = 'claude:compact ' WHERE id = ?")
+        .bind(&ack.operation_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let entry = store
+        .chat_user_entry(&ack.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&entry.content, ChatContent::User { text, .. } if text == "/compact"),
+        "{:?}",
+        entry.content
+    );
+
+    // A typed prompt that happens to look like an id is left as the person wrote it.
+    sqlx::query("UPDATE operations SET kind = 'user_prompt' WHERE op_id = ?")
+        .bind(&ack.operation_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let entry = store
+        .chat_user_entry(&ack.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&entry.content, ChatContent::User { text, .. } if text == "claude:compact "),
+        "{:?}",
+        entry.content
+    );
 }
 
 #[tokio::test]
