@@ -35,6 +35,22 @@ export {
   isWorkspaceFileView,
   isWorkspacePathList,
 } from "./wireGuards";
+export {
+  DESKTOP_NOTICE_CLICKED_EVENT,
+  buildClickPayload,
+  deliverBrowserNotification,
+  emitDesktopNoticeClicked,
+  getBrowserNotificationAvailability,
+  onDesktopNoticeClicked,
+  sanitizeNotificationText,
+} from "./noticeEvents";
+export type {
+  BrowserNotificationAvailability,
+  BrowserNotificationConstructorLike,
+  BrowserNotificationEnv,
+  BrowserNotificationInstanceLike,
+  DesktopNoticeClickListener,
+} from "./noticeEvents";
 export { isAllowedExternalUrl, openExternalUrl } from "./externalLinks";
 export { NO_TRANSPORT_CAPABILITIES } from "./capabilities";
 

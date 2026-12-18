@@ -2,12 +2,14 @@
 import type { ApprovalRecord, AuthState, CampusSnapshot, HarnessKind, OperationKind, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
 import { NOTICE_KINDS, isNoticeOn, isReplyAlertOn, parseNoticesOff, parseReplyAlertsOn, setReplyAlertOn } from "../../stores/noticeChoices";
+import { useGuildStore, useUiStore } from "../../stores";
+import { usePocketStore } from "../companion/pocketStore";
 import { createDemoWorld } from "../../services/demo/world";
 import { POD_ART, POD_CORE, SEAT_CLAUDE, SEAT_GPT } from "../../services/demo/constants";
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services/threadKeys";
 import { mentionNoticeTitle } from "./mentionNoticeTitle";
 import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whiteboardMentionNotices } from "./noticeDiff";
-import { finishedSubagentThreadKeys, isSeatTurnRunning, isThreadTurnActive } from "./useDesktopNotices";
+import { finishedSubagentThreadKeys, isSeatTurnRunning, isThreadTurnActive, navigateToNoticeTarget } from "./useDesktopNotices";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`noticeDiff.test: ${message}`);
@@ -32,8 +34,8 @@ export function runNoticeDiffTests(): { passed: number } {
     ]);
     const events = noticesBetween(before, after);
     assert(events.map(({ key }) => key).join() === "approval:2,approval:4", "only new, open requests");
-    assert(events[0]?.kind === "approval" && events[0].text === "Run 2", "an approval carries its title");
-    assert(events[1]?.kind === "question" && events[1].text === "Which branch?", "a question carries its words");
+    assert(events[0]?.kind === "approval" && events[0].text === "Run 2" && events[0].approvalId === "2", "an approval carries its title and approvalId");
+    assert(events[1]?.kind === "question" && events[1].text === "Which branch?" && events[1].approvalId === "4", "a question carries its words and approvalId");
     passed += 1;
   }
 
@@ -82,7 +84,7 @@ export function runNoticeDiffTests(): { passed: number } {
     const message = { kind: "agent_message", fromSeatId: SEAT_CLAUDE, toSeatId: SEAT_GPT,
       mode: "mention", inboxId: "inbox-1", preview: "First line\nSecond line" } as const;
     const mention = noticeFromEvent(message, campus);
-    assert(mention?.kind === "mention" && mentionNoticeTitle(mention, "en") === "Claude mentioned GPT" && mention.text === "First line", "agent mention names both sides and carries the first line");
+    assert(mention?.kind === "mention" && mention.seatId === SEAT_GPT && mentionNoticeTitle(mention, "en") === "Claude mentioned GPT" && mention.text === "First line", "agent mention names both sides, target seatId, and carries the first line");
     assert(noticeFromEvent({ ...message, fromSeatId: "human" }, campus) === null, "the person’s mention stays quiet");
     assert(rememberNotice(seen, "inbox:inbox-1") && !rememberNotice(seen, "inbox:inbox-1"), "inbox retries notify once");
     assert(noticeFromEvent({ ...message, mode: "notify" }, campus) === null, "other agent messages stay quiet");
@@ -92,7 +94,7 @@ export function runNoticeDiffTests(): { passed: number } {
     const post = { ...board.guildPosts[0]!, postId: "fresh", authorSeatId: SEAT_CLAUDE, authorLabel: "Claude", mentionSeatIds: [SEAT_GPT, SEAT_CLAUDE], contentMd: "Board line\nMore" };
     const current = { ...board, guildPosts: [...board.guildPosts, post, post] };
     const hits = whiteboardMentionNotices(board, current, campus);
-    assert(hits.length === 1 && hits[0]?.text === "Board line", "one board notice per post even with multiple recipients or copies");
+    assert(hits.length === 1 && hits[0]?.text === "Board line" && hits[0]?.projectId === POD_CORE, "one board notice per post with projectId even with multiple recipients or copies");
     const boardHit = hits[0];
     assert(boardHit !== undefined && mentionNoticeTitle(boardHit, "zh-CN") === "Claude 提到了 GPT和Claude", "one localized title lists the recipients");
     assert(boardHit !== undefined && mentionNoticeTitle({ ...boardHit, targets: ["A", "B", "C", "D", "E"] }, "en").endsWith(" +2"), "long lists show three names and the rest as a count");
@@ -176,6 +178,75 @@ export function runNoticeDiffTests(): { passed: number } {
       "detects running-to-idle subagent completion without re-firing already idle children",
     );
     assert(!isThreadTurnActive(afterTurn, seatThreadKey(SEAT_GPT)), "lead thread inactive after turn ends");
+    passed += 1;
+  }
+
+  // Click-to-jump routing across desktop and mobile Pocket Companion layouts.
+  {
+    const prevUi = useUiStore.getState();
+    const prevGuildMode = useGuildStore.getState().transportMode;
+    const prevPocketTarget = usePocketStore.getState().chatTarget;
+    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      // Desktop mode
+      useUiStore.setState({ workbenchHosted: false, inspectorOpen: false, selectedSeatId: null, selectedChildId: null, focusedApprovalId: null, projectTalkPodId: null, whiteboardPodId: null, statsOpen: false });
+      useGuildStore.setState({ transportMode: "tauri" });
+
+      assert(navigateToNoticeTarget({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-77", threadKey: seatThreadKey(SEAT_GPT) }), "desktop approval click navigates");
+      assert(useUiStore.getState().inspectorOpen && useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().focusedApprovalId === "apr-77", "desktop approval opens inspector chat focused on approval");
+
+      assert(navigateToNoticeTarget({ kind: "turn_finished", seatId: SEAT_GPT, threadKey: childThreadKey(SEAT_GPT, "child-9") }), "desktop subagent click navigates");
+      assert(useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().selectedChildId === "child-9", "desktop subagent click focuses child thread");
+
+      assert(navigateToNoticeTarget({ kind: "mention", threadKey: `whiteboard:${POD_CORE}` }), "desktop whiteboard mention navigates");
+      assert(useUiStore.getState().whiteboardPodId === POD_CORE, "desktop whiteboard mention opens pod whiteboard");
+
+      assert(navigateToNoticeTarget({ kind: "long_chain", threadKey: podThreadKey(POD_CORE) }), "desktop long_chain click navigates");
+      assert(useUiStore.getState().projectTalkPodId === POD_CORE, "desktop long_chain opens project talk");
+
+      assert(navigateToNoticeTarget({ kind: "cli_limit" }), "desktop cli_limit navigates");
+      assert(useUiStore.getState().statsOpen && useUiStore.getState().statsTab === "quotas", "desktop cli_limit opens quotas stats");
+
+      assert(!navigateToNoticeTarget({ kind: "turn_finished" }), "test notice without routing target is a safe no-op");
+
+      // Pocket Companion mobile layout (<640px)
+      Object.defineProperty(globalThis, "window", { value: { innerWidth: 390 }, configurable: true, writable: true });
+      useGuildStore.setState({ transportMode: "companion" });
+      useUiStore.setState({ workbenchHosted: false, mobileTab: "squad" });
+
+      assert(navigateToNoticeTarget({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-88" }), "pocket phone approval navigates");
+      assert(useUiStore.getState().mobileTab === "approvals", "pocket phone approval jumps to Approvals tab");
+
+      assert(navigateToNoticeTarget({ kind: "turn_finished", seatId: SEAT_CLAUDE, threadKey: childThreadKey(SEAT_CLAUDE, "c-2") }), "pocket phone subagent navigates");
+      const pocketTarget = usePocketStore.getState().chatTarget;
+      assert(
+        useUiStore.getState().mobileTab === "chat" &&
+          pocketTarget?.kind === "child" &&
+          pocketTarget.seatId === SEAT_CLAUDE &&
+          pocketTarget.childId === "c-2",
+        "pocket phone subagent jumps to Chat tab targeting child",
+      );
+    } finally {
+      if (prevWindow) {
+        Object.defineProperty(globalThis, "window", prevWindow);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+      useGuildStore.setState({ transportMode: prevGuildMode });
+      usePocketStore.getState().setChatTarget(prevPocketTarget);
+      useUiStore.setState({
+        workbenchHosted: prevUi.workbenchHosted,
+        inspectorOpen: prevUi.inspectorOpen,
+        selectedSeatId: prevUi.selectedSeatId,
+        selectedChildId: prevUi.selectedChildId,
+        focusedApprovalId: prevUi.focusedApprovalId,
+        projectTalkPodId: prevUi.projectTalkPodId,
+        whiteboardPodId: prevUi.whiteboardPodId,
+        statsOpen: prevUi.statsOpen,
+        statsTab: prevUi.statsTab,
+        mobileTab: prevUi.mobileTab,
+      });
+    }
     passed += 1;
   }
 

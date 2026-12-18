@@ -78,6 +78,7 @@ dependencies = [
  "acr-daemon",
  "chrono",
  "libc",
+ "notify-rust",
  "serde",
  "serde_json",
  "tauri",
@@ -86,12 +87,14 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tauri-winrt-notification",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "webview2-com",
  "windows",
+ "winreg",
 ]
 
 [[package]]

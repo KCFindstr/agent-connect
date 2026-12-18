@@ -1,12 +1,12 @@
 /** What happened between two snapshots that a person away from the window would want to know. */
-import type { ApprovalRecord, AuthState, CampusSnapshot, CoreRejection, HarnessKind, IsoTimestamp, OperationKind, OperationRecord, SeatId, SeatRuntimeSnapshot } from "@acr/shared-types";
+import type { ApprovalRecord, AuthState, CampusSnapshot, CoreRejection, HarnessKind, IsoTimestamp, OperationKind, OperationRecord, ProjectId, SeatId, SeatRuntimeSnapshot } from "@acr/shared-types";
 
 import type { DaemonClientEvent, WhiteboardSnapshot } from "../../services/types";
 
-export type MentionNotice = { kind: "mention"; key: string; author: string; targets: string[]; text: string };
+export type MentionNotice = { kind: "mention"; key: string; author: string; targets: string[]; text: string; seatId?: SeatId; projectId?: ProjectId };
 
 type SnapshotNotice =
-  | { kind: "approval" | "question"; key: string; seatId: SeatId; text: string }
+  | { kind: "approval" | "question"; key: string; seatId: SeatId; approvalId: string; text: string }
   | { kind: "turn_ended"; key: string; seatId: SeatId; operation: OperationRecord }
   | { kind: "cli_limit"; key: string; harness: HarnessKind; resetAt: IsoTimestamp | null };
 
@@ -52,7 +52,7 @@ export function noticesBetween(previous: CampusSnapshot | null, current: CampusS
     for (const approval of runtime.pendingApprovals) {
       if (known.has(approval.approvalId) || !isOpen(approval)) continue;
       const question = questionOf(approval);
-      events.push({ kind: question === null ? "approval" : "question", key: `approval:${approval.approvalId}`, seatId: runtime.seatId, text: question || approval.title });
+      events.push({ kind: question === null ? "approval" : "question", key: `approval:${approval.approvalId}`, seatId: runtime.seatId, approvalId: approval.approvalId, text: question || approval.title });
     }
     const ended = running(old);
     if (ended !== null && running(runtime)?.opId !== ended.opId) {
@@ -83,7 +83,7 @@ export function noticeFromEvent(event: DaemonClientEvent, snapshot: CampusSnapsh
   if (event.kind !== "agent_message" || event.mode !== "mention" || event.fromSeatId === "human" || !event.inboxId) return null;
   const author = snapshot.seats.find((seat) => seat.seatId === event.fromSeatId)?.displayName;
   const target = snapshot.seats.find((seat) => seat.seatId === event.toSeatId)?.displayName;
-  return author && target ? { kind: "mention", key: "inbox:" + event.inboxId, author, targets: [target], text: firstLine(event.preview) } : null;
+  return author && target ? { kind: "mention", key: "inbox:" + event.inboxId, author, targets: [target], text: firstLine(event.preview), seatId: event.toSeatId } : null;
 }
 
 export function whiteboardMentionNotices(
@@ -100,7 +100,7 @@ export function whiteboardMentionNotices(
     });
     if (targets.length === 0) return [];
     known.add(post.postId);
-    return [{ kind: "mention", key: "post:" + post.postId, author: post.authorLabel, targets, text: firstLine(post.contentMd) }];
+    return [{ kind: "mention", key: "post:" + post.postId, author: post.authorLabel, targets, text: firstLine(post.contentMd), projectId: board.projectId }];
   });
 }
 

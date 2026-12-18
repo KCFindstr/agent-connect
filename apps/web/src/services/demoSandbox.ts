@@ -57,6 +57,7 @@ import { createDemoSeatManagement, requireManagedDemoSeat } from "./demo/managem
 import { acceptDemoProjectSettingsChange, createDemoPod, inspectDemoProjectTrust, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust, updateDemoProject, shelveDemoProject } from "./demo/podEdits";
 import { startDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemoCommand } from "./demo/operations";
 import { createDemoActions } from "./demo/actions";
+import { emitDesktopNoticeClicked } from "./noticeEvents";
 import { DemoScheduler } from "./demo/scheduler";
 import { toFullPayloadView } from "./demo/seedApprovals";
 import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces, type DemoWorld } from "./demo/world";
@@ -1883,8 +1884,23 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         scheduler.emitSnapshot();
         return seat;
       }),
-    showDesktopNotification: ({ kind, title, body }) => respond(() => {
-      pushToast({ tone: kind === "turn_failed" ? "danger" : "info", title, message: body });
+    showDesktopNotification: ({ kind, title, body, seatId, approvalId, threadKey }) => respond(() => {
+      pushToast({
+        tone: kind === "turn_failed" ? "danger" : "info",
+        title,
+        message: body,
+        ...(seatId || approvalId || threadKey
+          ? {
+              onClick: () =>
+                emitDesktopNoticeClicked({
+                  kind,
+                  ...(seatId ? { seatId } : {}),
+                  ...(approvalId ? { approvalId } : {}),
+                  ...(threadKey ? { threadKey } : {}),
+                }),
+            }
+          : {}),
+      });
       return { shown: true };
     }),
     setInterfaceScale: () => Promise.reject(new DaemonClientError("SERVICE_UNAVAILABLE", "Native interface scale requires the desktop app")),

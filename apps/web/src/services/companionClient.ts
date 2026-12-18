@@ -41,6 +41,7 @@ import { createChatProjection, chatEntryForUi } from "./chatHistory";
 import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
+import { deliverBrowserNotification, getBrowserNotificationAvailability } from "./noticeEvents";
 import { hasDesktopProjectChanges, assertValidProjectName, assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId, randomId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
@@ -293,11 +294,10 @@ export function createCompanionClient(): DaemonClient {
   let projectApprovalModeAvailable = false;
   let desktopAccessAvailable = false;
   let keepAwakeAvailable = false;
-  const recentBrowserNotifications: number[] = [];
   const browserFullscreenSupported = (): boolean =>
     typeof document !== "undefined" && typeof document.documentElement?.requestFullscreen === "function";
   const browserNotificationsSupported = (): boolean =>
-    typeof window !== "undefined" && typeof Notification !== "undefined" && window.isSecureContext;
+    getBrowserNotificationAvailability() === "available";
   const capabilities = Object.freeze({
     ...CAPABILITIES,
     get quotaHistory() { return quotaHistoryAvailable; },
@@ -335,7 +335,7 @@ export function createCompanionClient(): DaemonClient {
     get harnessSignIn() { return desktopAccessAvailable; },
     get harnessExecutablePath() { return desktopAccessAvailable; },
     get windowFullscreen() { return desktopAccessAvailable && browserFullscreenSupported(); },
-    get desktopNotifications() { return desktopAccessAvailable && browserNotificationsSupported(); },
+    get desktopNotifications() { return browserNotificationsSupported(); },
     get keepAwake() { return desktopAccessAvailable && keepAwakeAvailable; },
     get runtimeDetail(): "full" | "summary" { return desktopAccessAvailable ? "full" : "summary"; },
   });
@@ -1663,34 +1663,7 @@ export function createCompanionClient(): DaemonClient {
             isSeatInstance,
           )
         : unsupported(TRANSPORT, "Seat relocation"),
-    showDesktopNotification: async (request) => {
-      if (!desktopAccessAvailable || !browserNotificationsSupported()) {
-        return unsupported(TRANSPORT, "Desktop notifications");
-      }
-      if (!request.force && typeof document !== "undefined" && document.hasFocus()) {
-        return { shown: false, reason: "focused" as const };
-      }
-      const now = Date.now();
-      while (recentBrowserNotifications.length > 0 && now - (recentBrowserNotifications[0] ?? 0) >= 60_000) {
-        recentBrowserNotifications.shift();
-      }
-      if (recentBrowserNotifications.length >= 6) {
-        return { shown: false, reason: "rate_limited" as const };
-      }
-      if (Notification.permission === "denied") {
-        throw new DaemonClientError("POLICY_DENIED", "Browser notifications are blocked for this site");
-      }
-      if (Notification.permission === "default") {
-        if (!request.force) return { shown: false, reason: "focused" as const };
-        const granted = await Notification.requestPermission();
-        if (granted !== "granted") {
-          throw new DaemonClientError("POLICY_DENIED", "Browser notification permission was not granted");
-        }
-      }
-      new Notification(request.title.slice(0, 80), { body: request.body.slice(0, 200) });
-      recentBrowserNotifications.push(now);
-      return { shown: true as const };
-    },
+    showDesktopNotification: (request) => deliverBrowserNotification(request),
     setInterfaceScale: () => unsupported(TRANSPORT, "Native interface scale"),
     checkForUpdates: () =>
       Promise.resolve({

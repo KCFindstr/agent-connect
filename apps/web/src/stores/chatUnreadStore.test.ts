@@ -212,5 +212,67 @@ export function runChatUnreadStoreTests(): { passed: number } {
   assert(useToastStore.getState().toasts.length === 0, "dismissToastByKey removes matching toast");
   passed += 1;
 
+  // 5. Background/unfocused window never suppresses visible threads, and focus return reconciles unread.
+  {
+    const prevDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const mockDocument = { hidden: false, hasFocus: () => true };
+    Object.defineProperty(globalThis, "document", {
+      value: mockDocument,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const storeState = useChatUnreadStore.getState();
+      storeState.reset();
+      const seatKey = seatThreadKey("seat-gpt-lead");
+      storeState.setDesktopVisibleThreads(new Set([seatKey]));
+      storeState.setPocketVisibleThread(null);
+      assert(useChatUnreadStore.getState().isThreadVisible(seatKey), "Visible thread is active while window is focused");
+
+      // Unfocused window: visible thread must NOT be considered actively viewed.
+      mockDocument.hasFocus = () => false;
+      assert(!useChatUnreadStore.getState().isThreadVisible(seatKey), "Unfocused window treats visible thread as not actively viewed");
+      assert(
+        useChatUnreadStore.getState().recordIncomingMessage({
+          threadKey: seatKey,
+          entry: agentMessage("bg-unfocused-1", "Autonomous turn done while unfocused"),
+          alreadyExistedWithText: false,
+        }),
+        "Autonomous reply in visible thread records unread & fires notice while unfocused",
+      );
+      assert(useChatUnreadStore.getState().unreadByThread[seatKey] === 1, "Unfocused reply increments unread");
+
+      // Hidden/minimized window also allows notifications for visible threads.
+      mockDocument.hasFocus = () => true;
+      mockDocument.hidden = true;
+      assert(!useChatUnreadStore.getState().isThreadVisible(seatKey), "Hidden window treats visible thread as not actively viewed");
+      assert(
+        useChatUnreadStore.getState().recordIncomingMessage({
+          threadKey: seatKey,
+          entry: agentMessage("bg-hidden-1", "Subagent completed while minimized"),
+          alreadyExistedWithText: false,
+        }),
+        "Hidden window still records incoming notice for visible thread",
+      );
+      assert(useChatUnreadStore.getState().unreadByThread[seatKey] === 2, "Hidden reply increments unread");
+
+      // Returning focus & visibility reconciles and clears unread for threads currently on screen.
+      mockDocument.hidden = false;
+      mockDocument.hasFocus = () => true;
+      useChatUnreadStore.getState().reconcileWindowFocus();
+      assert(useChatUnreadStore.getState().totalUnread === 0, "Focusing window clears unread for visible thread");
+
+      useChatUnreadStore.getState().setDesktopVisibleThreads(new Set());
+      useChatUnreadStore.getState().reset();
+    } finally {
+      if (prevDocument) {
+        Object.defineProperty(globalThis, "document", prevDocument);
+      } else {
+        delete (globalThis as { document?: unknown }).document;
+      }
+    }
+    passed += 1;
+  }
+
   return { passed };
 }

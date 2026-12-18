@@ -1,15 +1,13 @@
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use acr_core::error::{CoreError, CoreRejection, RejectionCode};
 use serde::{Deserialize, Serialize};
 use tauri::{
-    Emitter, LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, State,
-    Url, WebviewWindow, Window, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition,
+    PhysicalSize, State, Url, WebviewWindow, Window, WindowEvent,
 };
-use tauri_plugin_notification::NotificationExt;
 
 pub(crate) const DEFAULT_WINDOW_WIDTH: u32 = 1440;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: u32 = 900;
@@ -821,7 +819,15 @@ pub(crate) fn handle_main_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-#[derive(Debug, Deserialize)]
+pub(crate) const DESKTOP_NOTICE_CLICKED_EVENT: &str = "acr://desktop-notice-clicked";
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+const NOTIFICATION_APP_DISPLAY_NAME: &str = "Agent Connect: Re:Code";
+#[cfg(target_os = "windows")]
+const WINDOWS_APP_USER_MODEL_ID: &str = "com.rabimimi.acr";
+#[cfg(target_os = "windows")]
+const WINDOWS_AUMID_REGISTRY_PREFIX: &str = r"Software\Classes\AppUserModelId";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DesktopNotificationKind {
     Approval,
@@ -837,49 +843,43 @@ pub(crate) enum DesktopNotificationKind {
 #[serde(rename_all = "snake_case")]
 enum Suppression {
     Focused,
-    RateLimited,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct DesktopNotificationResult {
     shown: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<Suppression>,
 }
 
-#[derive(Default)]
-pub(crate) struct NotificationRate(Mutex<VecDeque<Instant>>);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopNoticeClickPayload {
+    kind: DesktopNotificationKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_key: Option<String>,
+}
 
-impl NotificationRate {
-    fn show(
-        &self,
-        focused: bool,
-        now: Instant,
-        send: impl FnOnce() -> Result<(), CoreRejection>,
-    ) -> Result<DesktopNotificationResult, CoreRejection> {
-        let reason = if focused {
-            Some(Suppression::Focused)
-        } else {
-            let mut recent = self.0.lock().map_err(|_| unavailable())?;
-            while recent
-                .front()
-                .is_some_and(|sent| now.saturating_duration_since(*sent) >= Duration::from_secs(60))
-            {
-                recent.pop_front();
-            }
-            if recent.len() >= 6 {
-                Some(Suppression::RateLimited)
-            } else {
-                send()?;
-                recent.push_back(now);
-                None
-            }
-        };
-        Ok(DesktopNotificationResult {
-            shown: reason.is_none(),
-            reason,
-        })
+fn evaluate_desktop_notification(
+    focused: bool,
+    force: bool,
+    send: impl FnOnce() -> Result<(), CoreRejection>,
+) -> Result<DesktopNotificationResult, CoreRejection> {
+    if !force && focused {
+        return Ok(DesktopNotificationResult {
+            shown: false,
+            reason: Some(Suppression::Focused),
+        });
     }
+    send()?;
+    Ok(DesktopNotificationResult {
+        shown: true,
+        reason: None,
+    })
 }
 
 fn unavailable() -> CoreRejection {
@@ -902,58 +902,307 @@ pub(crate) fn require_main_window(label: &str) -> Result<(), CoreRejection> {
 }
 
 fn plain_text(value: &str, max: usize) -> String {
-    value.chars().filter(|ch| {
-        !ch.is_control()
-            && !matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
-    }).take(max).collect()
+    value
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+                )
+        })
+        .take(max)
+        .collect()
+}
+
+fn sanitize_optional_routing_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|raw| plain_text(&raw, 128))
+        .map(|clean| clean.trim().to_string())
+        .filter(|clean| !clean.is_empty())
+}
+
+fn build_click_payload(
+    kind: DesktopNotificationKind,
+    seat_id: Option<String>,
+    approval_id: Option<String>,
+    thread_key: Option<String>,
+) -> DesktopNoticeClickPayload {
+    DesktopNoticeClickPayload {
+        kind,
+        seat_id: sanitize_optional_routing_id(seat_id),
+        approval_id: sanitize_optional_routing_id(approval_id),
+        thread_key: sanitize_optional_routing_id(thread_key),
+    }
+}
+
+#[cfg(any(target_os = "windows", unix))]
+fn emit_desktop_notice_clicked(app: &AppHandle, payload: DesktopNoticeClickPayload) {
+    let app_handle = app.clone();
+    let emit_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::tray::show_main_window(&app_handle);
+        if let Err(err) = emit_app.emit_to("main", DESKTOP_NOTICE_CLICKED_EVENT, &payload) {
+            tracing::warn!(%err, "failed to emit desktop notice click event");
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn windows_aumid_subkey(aumid: &str) -> String {
+    format!(r"{WINDOWS_AUMID_REGISTRY_PREFIX}\{aumid}")
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_icon_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\")
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw.into_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_notification_icon(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("icons").join("128x128.png"));
+        candidates.push(resource_dir.join("icons").join("icon.ico"));
+        candidates.push(resource_dir.join("icon.ico"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("icons").join("128x128.png"));
+            candidates.push(dir.join("icons").join("icon.ico"));
+            candidates.push(dir.join("icon.ico"));
+        }
+    }
+    if tauri::is_dev() {
+        let manifest_icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
+        candidates.push(manifest_icons.join("128x128.png"));
+        candidates.push(manifest_icons.join("icon.ico"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_aumid_at(
+    subkey_path: &str,
+    display_name: &str,
+    icon_uri: Option<&str>,
+) -> std::io::Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(subkey_path)?;
+    key.set_value("DisplayName", &display_name)?;
+    if let Some(icon) = icon_uri.filter(|value| !value.is_empty()) {
+        key.set_value("IconUri", &icon)?;
+    }
+    Ok(())
+}
+
+/// Ensures Windows 10/11 has a registered HKCU AppUserModelId for Agent Connect so native toasts
+/// are never silently dropped in dev, portable, or unpacked builds. Idempotent and non-fatal.
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_windows_aumid_registered(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if REGISTERED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let aumid = app.config().identifier.as_str();
+    let aumid = if aumid.is_empty() {
+        WINDOWS_APP_USER_MODEL_ID
+    } else {
+        aumid
+    };
+    let subkey = windows_aumid_subkey(aumid);
+    let icon_uri = resolve_windows_notification_icon(app).map(|p| normalize_windows_icon_path(&p));
+    match register_windows_aumid_at(&subkey, NOTIFICATION_APP_DISPLAY_NAME, icon_uri.as_deref()) {
+        Ok(()) => {
+            REGISTERED.store(true, Ordering::Relaxed);
+        }
+        Err(err) => {
+            tracing::warn!(%err, %subkey, "failed to register Windows notification AUMID in HKCU");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn deliver_platform_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    click_payload: DesktopNoticeClickPayload,
+) -> Result<(), CoreRejection> {
+    ensure_windows_aumid_registered(app);
+    let app_id = app.config().identifier.as_str();
+    let app_id = if app_id.is_empty() {
+        WINDOWS_APP_USER_MODEL_ID
+    } else {
+        app_id
+    };
+    let app_for_click = app.clone();
+    let mut toast = tauri_winrt_notification::Toast::new(app_id).title(title);
+    if !body.is_empty() {
+        toast = toast.text1(body);
+    }
+    toast = toast.on_activated(move |_action| {
+        emit_desktop_notice_clicked(&app_for_click, click_payload.clone());
+        Ok(())
+    });
+    toast.show().map_err(|err| {
+        tracing::warn!(%err, app_id, "failed to deliver Windows toast notification");
+        CoreError::rejected(
+            RejectionCode::ServiceUnavailable,
+            format!("Windows notification failed: {err}"),
+        )
+        .to_wire_rejection()
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_notification_app(app: &AppHandle) {
+    static MACOS_APP_SET: std::sync::Once = std::sync::Once::new();
+    MACOS_APP_SET.call_once(|| {
+        let bundle_id = if tauri::is_dev() {
+            "com.apple.Terminal"
+        } else {
+            app.config().identifier.as_str()
+        };
+        if let Err(err) = notify_rust::set_application(bundle_id) {
+            tracing::debug!(
+                %err,
+                bundle_id,
+                "macOS notification application identifier already set or unavailable"
+            );
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn deliver_platform_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    click_payload: DesktopNoticeClickPayload,
+) -> Result<(), CoreRejection> {
+    ensure_macos_notification_app(app);
+    let mut notification = notify_rust::Notification::new();
+    notification.summary(title);
+    if !body.is_empty() {
+        notification.body(body);
+    }
+    let handle = notification.show().map_err(|err| {
+        tracing::warn!(%err, "failed to deliver macOS desktop notification");
+        CoreError::rejected(
+            RejectionCode::ServiceUnavailable,
+            format!("macOS notification failed: {err}"),
+        )
+        .to_wire_rejection()
+    })?;
+    let app_for_click = app.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = handle.wait_for_response(|response| {
+            if matches!(
+                response,
+                notify_rust::NotificationResponse::Default
+                    | notify_rust::NotificationResponse::Action(_)
+            ) {
+                emit_desktop_notice_clicked(&app_for_click, click_payload);
+            }
+        }) {
+            tracing::warn!(%err, "failed while delivering or waiting on macOS desktop notification");
+        }
+    });
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn deliver_platform_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    click_payload: DesktopNoticeClickPayload,
+) -> Result<(), CoreRejection> {
+    let mut notification = notify_rust::Notification::new();
+    notification
+        .appname(NOTIFICATION_APP_DISPLAY_NAME)
+        .summary(title)
+        .auto_icon()
+        .action("default", "Open");
+    if !body.is_empty() {
+        notification.body(body);
+    }
+    let handle = notification.show().map_err(|err| {
+        tracing::warn!(%err, "failed to deliver Linux desktop notification");
+        CoreError::rejected(
+            RejectionCode::ServiceUnavailable,
+            format!("Desktop notification failed: {err}"),
+        )
+        .to_wire_rejection()
+    })?;
+    let app_for_click = app.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = handle.wait_for_response(|response| {
+            if matches!(
+                response,
+                notify_rust::NotificationResponse::Default
+                    | notify_rust::NotificationResponse::Action(_)
+            ) {
+                emit_desktop_notice_clicked(&app_for_click, click_payload);
+            }
+        }) {
+            tracing::debug!(%err, "Linux notification action listener ended");
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn deliver_platform_notification(
+    _app: &AppHandle,
+    _title: &str,
+    _body: &str,
+    _click_payload: DesktopNoticeClickPayload,
+) -> Result<(), CoreRejection> {
+    Err(unavailable())
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_desktop_notification(
     window: WebviewWindow,
-    rate: State<'_, NotificationRate>,
     kind: DesktopNotificationKind,
     title: String,
     body: String,
     force: Option<bool>,
+    seat_id: Option<String>,
+    approval_id: Option<String>,
+    thread_key: Option<String>,
 ) -> Result<DesktopNotificationResult, CoreRejection> {
     require_main_window(window.label())?;
-    let focused = if force.unwrap_or(false) {
+    let forced = force.unwrap_or(false);
+    let focused = if forced {
         false
     } else {
-        window.is_focused().map_err(|err| {
+        let visible = window.is_visible().unwrap_or(true);
+        let minimized = window.is_minimized().unwrap_or(false);
+        let has_focus = window.is_focused().map_err(|err| {
             tracing::warn!(%err, "failed to read main window focus for desktop notification");
             unavailable()
-        })?
+        })?;
+        visible && !minimized && has_focus
     };
     let clean_title = plain_text(&title, 80);
     let clean_body = plain_text(&body, 200);
-    let result = rate.show(focused, Instant::now(), || {
-        let notif = window.notification();
-        match notif.permission_state() {
-            Ok(tauri_plugin_notification::PermissionState::Denied) => {
-                tracing::warn!(?kind, "OS desktop notification permission is denied");
-                return Err(CoreError::rejected(
-                    RejectionCode::PolicyDenied,
-                    "Desktop notifications are blocked by system settings",
-                )
-                .to_wire_rejection());
-            }
-            Ok(tauri_plugin_notification::PermissionState::Prompt)
-            | Ok(tauri_plugin_notification::PermissionState::PromptWithRationale) => {
-                let _ = notif.request_permission();
-            }
-            Ok(tauri_plugin_notification::PermissionState::Granted) | Err(_) => {}
-        }
-        notif
-            .builder()
-            .title(&clean_title)
-            .body(&clean_body)
-            .show()
-            .map_err(|err| {
-                tracing::warn!(?kind, %err, "failed to deliver OS desktop notification");
-                unavailable()
-            })
+    let click_payload = build_click_payload(kind, seat_id, approval_id, thread_key);
+    let app = window.app_handle().clone();
+    let result = evaluate_desktop_notification(focused, forced, || {
+        deliver_platform_notification(&app, &clean_title, &clean_body, click_payload)
     })?;
     if !result.shown {
         tracing::debug!(?kind, reason = ?result.reason, "desktop notification suppressed");
@@ -1073,27 +1322,93 @@ mod tests {
     }
 
     #[test]
-    fn focused_and_rate_limited_notifications_never_reach_the_os() {
-        let rate = NotificationRate::default();
-        let now = Instant::now();
-        assert_eq!(
-            rate.show(true, now, || panic!()).unwrap().reason,
-            Some(Suppression::Focused)
+    fn notification_payload_sanitizes_optional_routing_fields() {
+        let payload = build_click_payload(
+            DesktopNotificationKind::Approval,
+            Some("  seat-\n\u{202e}alpha  ".to_string()),
+            Some("   \n\t ".to_string()),
+            Some("child:seat-alpha:sub-1".to_string()),
         );
-        for _ in 0..6 {
-            assert!(rate.show(false, now, || Ok(())).unwrap().shown);
+        assert_eq!(payload.kind, DesktopNotificationKind::Approval);
+        assert_eq!(payload.seat_id.as_deref(), Some("seat-alpha"));
+        assert_eq!(payload.approval_id, None);
+        assert_eq!(payload.thread_key.as_deref(), Some("child:seat-alpha:sub-1"));
+
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["kind"], "approval");
+        assert_eq!(json["seatId"], "seat-alpha");
+        assert!(json.get("approvalId").is_none());
+        assert_eq!(json["threadKey"], "child:seat-alpha:sub-1");
+    }
+
+    #[test]
+    fn focused_notifications_suppress_unless_forced_and_never_rate_limit() {
+        assert_eq!(
+            evaluate_desktop_notification(true, false, || panic!("should not send while focused"))
+                .unwrap(),
+            DesktopNotificationResult {
+                shown: false,
+                reason: Some(Suppression::Focused),
+            }
+        );
+
+        // Explicit force delivers even while focused (Settings test button).
+        assert_eq!(
+            evaluate_desktop_notification(true, true, || Ok(())).unwrap(),
+            DesktopNotificationResult {
+                shown: true,
+                reason: None,
+            }
+        );
+
+        // Busy sessions bypass the legacy 6/min cap and deliver every notification.
+        let mut delivered = 0usize;
+        for _ in 0..12 {
+            let result = evaluate_desktop_notification(false, false, || {
+                delivered += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(result.shown);
+            assert_eq!(result.reason, None);
         }
+        assert_eq!(delivered, 12);
+
+        // Real delivery errors propagate honestly instead of reporting Ok(shown=true).
+        let err = evaluate_desktop_notification(false, true, || Err(unavailable())).unwrap_err();
+        assert_eq!(err.code, RejectionCode::ServiceUnavailable);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_aumid_helpers_register_and_normalize_paths() {
         assert_eq!(
-            rate.show(false, now + Duration::from_secs(59), || panic!())
-                .unwrap()
-                .reason,
-            Some(Suppression::RateLimited)
+            windows_aumid_subkey("com.rabimimi.acr"),
+            r"Software\Classes\AppUserModelId\com.rabimimi.acr"
         );
-        assert!(
-            rate.show(false, now + Duration::from_secs(60), || Ok(()))
-                .unwrap()
-                .shown
+        assert_eq!(
+            normalize_windows_icon_path(Path::new(r"\\?\C:\Program Files\ACR\icon.ico")),
+            r"C:\Program Files\ACR\icon.ico"
         );
+        assert_eq!(
+            normalize_windows_icon_path(Path::new(r"D:\Project\icon.png")),
+            r"D:\Project\icon.png"
+        );
+
+        let test_aumid = format!("com.rabimimi.acr.test.{}", uuid::Uuid::new_v4());
+        let subkey = windows_aumid_subkey(&test_aumid);
+        let icon_uri = r"C:\Program Files\Agent Connect\icons\128x128.png";
+        register_windows_aumid_at(&subkey, NOTIFICATION_APP_DISPLAY_NAME, Some(icon_uri)).unwrap();
+
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let key = hkcu.open_subkey(&subkey).unwrap();
+        let display_name: String = key.get_value("DisplayName").unwrap();
+        let stored_icon: String = key.get_value("IconUri").unwrap();
+        assert_eq!(display_name, NOTIFICATION_APP_DISPLAY_NAME);
+        assert_eq!(stored_icon, icon_uri);
+        drop(key);
+
+        let _ = hkcu.delete_subkey_all(&subkey);
     }
 
     #[test]

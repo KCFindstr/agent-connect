@@ -1,16 +1,25 @@
 /** Desktop notifications while the window is in the background, plus turn-end in-app reply alerts and sounds. */
-import type { CampusSnapshot, OperationRecord, SeatId, TurnRow } from "@acr/shared-types";
+import type { CampusSnapshot, DesktopNoticeClickedPayload, OperationRecord, SeatId, TurnRow } from "@acr/shared-types";
 import { useEffect } from "react";
 
 import { isSubagentIdle } from "../../campus/CharacterLayer";
 import { translateCurrent, useLocaleStore } from "../../i18n";
-import { childThreadKey } from "../../services";
+import {
+  DESKTOP_NOTICE_CLICKED_EVENT,
+  childThreadKey,
+  isTauriAvailable,
+  listenTauriEvent,
+  onDesktopNoticeClicked,
+  podThreadKey,
+  seatThreadKey,
+} from "../../services";
 import {
   findPod,
   findRuntime,
   findSeat,
   findSubagent,
   incomingToastKey,
+  isWindowActivelyFocused,
   launchRejectionText,
   parseChatThreadKey,
   playSound,
@@ -110,23 +119,42 @@ function wasRecent(map: Map<string, number>, key: string, windowMs: number, now 
   return prev !== undefined && now - prev < windowMs;
 }
 
-function show(kind: NoticeKind, title: string, body: string): void {
+interface NoticeTarget {
+  seatId?: SeatId;
+  approvalId?: string;
+  threadKey?: string;
+}
+
+function show(kind: NoticeKind, title: string, body: string, target?: NoticeTarget): void {
   if (!isNoticeOn(kind) || !useGuildStore.getState().capabilities.desktopNotifications) return;
   void getClient()
-    .showDesktopNotification({ kind, title, body })
-    .catch(() => undefined);
+    .showDesktopNotification({
+      kind,
+      title,
+      body,
+      ...(target?.seatId ? { seatId: target.seatId } : {}),
+      ...(target?.approvalId ? { approvalId: target.approvalId } : {}),
+      ...(target?.threadKey ? { threadKey: target.threadKey } : {}),
+    })
+    .catch((error: unknown) => {
+      console.warn(`[notices] failed to deliver ${kind} desktop notification`, error);
+    });
+}
+
+function isPocketPhoneLayout(): boolean {
+  const ui = useUiStore.getState();
+  const transportMode = useGuildStore.getState().transportMode;
+  return (
+    !ui.workbenchHosted &&
+    transportMode !== "tauri" &&
+    typeof window !== "undefined" &&
+    window.innerWidth < POCKET_PHONE_BREAKPOINT_PX
+  );
 }
 
 function openIncomingThread(target: ParsedChatThreadKey): void {
   const ui = useUiStore.getState();
-  const transportMode = useGuildStore.getState().transportMode;
-  const isPocketPhone =
-    !ui.workbenchHosted &&
-    transportMode !== "tauri" &&
-    typeof window !== "undefined" &&
-    window.innerWidth < POCKET_PHONE_BREAKPOINT_PX;
-
-  if (isPocketPhone) {
+  if (isPocketPhoneLayout()) {
     if (target.kind === "pod") {
       goToPocketTab("chat", { kind: "pod", projectId: target.projectId });
     } else if (target.kind === "child") {
@@ -144,6 +172,62 @@ function openIncomingThread(target: ParsedChatThreadKey): void {
   } else {
     ui.openInspector(target.seatId, { childId: null, tab: "chat" });
   }
+}
+
+/**
+ * Jump to the triggering seat, approval, whiteboard, or chat thread when the user clicks a
+ * native desktop or browser notification. Returns `true` when navigation occurred.
+ */
+export function navigateToNoticeTarget(payload: DesktopNoticeClickedPayload): boolean {
+  const ui = useUiStore.getState();
+  const isPocketPhone = isPocketPhoneLayout();
+
+  if (payload.kind === "approval" || payload.kind === "question") {
+    if (isPocketPhone) {
+      goToPocketTab("approvals");
+      return true;
+    }
+    if (payload.seatId) {
+      ui.openInspector(payload.seatId, {
+        childId: null,
+        tab: "chat",
+        approvalId: payload.approvalId ?? null,
+      });
+      return true;
+    }
+  }
+
+  if (payload.threadKey?.startsWith("whiteboard:")) {
+    const projectId = payload.threadKey.slice("whiteboard:".length);
+    if (projectId) {
+      ui.openWhiteboard(projectId);
+      return true;
+    }
+  }
+
+  if (payload.threadKey) {
+    const parsed = parseChatThreadKey(payload.threadKey);
+    if (parsed) {
+      openIncomingThread(parsed);
+      return true;
+    }
+  }
+
+  if (payload.seatId) {
+    openIncomingThread({ kind: "seat", seatId: payload.seatId });
+    return true;
+  }
+
+  if (payload.kind === "cli_limit") {
+    if (isPocketPhone) {
+      goToPocketTab("stats");
+    } else {
+      ui.setStatsOpen(true, "quotas");
+    }
+    return true;
+  }
+
+  return false;
 }
 
 function cancelPendingTimer(pending: PendingIncoming): void {
@@ -241,7 +325,10 @@ function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText:
   // In demo mode `showDesktopNotification` itself pushes a plain toast, which would duplicate the clickable toast above.
   if (transportMode !== "demo" && !wasRecent(lastSeatDesktopNoticeAt, alertKey, DESKTOP_NOTICE_DEDUPE_WINDOW_MS)) {
     recordRecent(lastSeatDesktopNoticeAt, alertKey);
-    show("turn_finished", title, preview);
+    show("turn_finished", title, preview, {
+      threadKey,
+      ...(parsed.kind !== "pod" ? { seatId: parsed.seatId } : {}),
+    });
   }
 }
 
@@ -339,7 +426,12 @@ async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<v
   const took = end?.durationMs == null ? "" : formatDuration(currentLocale(), end.durationMs);
   const kind = finished ? "turn_finished" : "turn_failed";
   if (finished) recordRecent(lastSeatDesktopNoticeAt, seatId);
-  show(kind, translateCurrent(`notices.${kind}`, { agent: seat.displayName }), [project, took].filter((part) => part !== "").join(" · "));
+  show(
+    kind,
+    translateCurrent(`notices.${kind}`, { agent: seat.displayName }),
+    [project, took].filter((part) => part !== "").join(" · "),
+    { seatId, threadKey: seatThreadKey(seatId) },
+  );
   if (finished) flushPendingIncomingForSeat(seatId);
 }
 
@@ -355,15 +447,38 @@ function report(event: NoticeEvent): void {
     return;
   }
   if (event.kind === "mention") {
-    show("mention", mentionNoticeTitle(event, currentLocale()), event.text);
+    show(
+      "mention",
+      mentionNoticeTitle(event, currentLocale()),
+      event.text,
+      event.seatId
+        ? { seatId: event.seatId, threadKey: seatThreadKey(event.seatId) }
+        : event.projectId
+          ? { threadKey: `whiteboard:${event.projectId}` }
+          : undefined,
+    );
     return;
   }
   const seat = findSeat(useGuildStore.getState().snapshot, event.seatId);
   if (event.kind === "turn_failed") {
-    if (seat) show("turn_failed", translateCurrent("notices.turn_failed", { agent: seat.displayName }), launchRejectionText(event.rejection, seat.displayName));
+    if (seat) {
+      show(
+        "turn_failed",
+        translateCurrent("notices.turn_failed", { agent: seat.displayName }),
+        launchRejectionText(event.rejection, seat.displayName),
+        { seatId: event.seatId, threadKey: seatThreadKey(event.seatId) },
+      );
+    }
     return;
   }
-  if (seat) show(event.kind, translateCurrent(`notices.${event.kind}`, { agent: seat.displayName }), event.text);
+  if (seat) {
+    show(
+      event.kind,
+      translateCurrent(`notices.${event.kind}`, { agent: seat.displayName }),
+      event.text,
+      { seatId: event.seatId, approvalId: event.approvalId, threadKey: seatThreadKey(event.seatId) },
+    );
+  }
 }
 
 export function useDesktopNotices(): void {
@@ -379,7 +494,14 @@ export function useDesktopNotices(): void {
       }
       const chain = longChain(event);
       const project = chain === null ? null : findPod(useGuildStore.getState().snapshot, chain.projectId);
-      if (chain !== null && project !== null) show("long_chain", translateCurrent("chains.long", { project: project.name, count: chain.turns }), translateCurrent("chains.long.body"));
+      if (chain !== null && project !== null) {
+        show(
+          "long_chain",
+          translateCurrent("chains.long", { project: project.name, count: chain.turns }),
+          translateCurrent("chains.long.body"),
+          { threadKey: podThreadKey(chain.projectId) },
+        );
+      }
     });
   }, [connection]);
   useEffect(() => {
@@ -415,6 +537,20 @@ export function useDesktopNotices(): void {
     });
   }, []);
   useEffect(() => {
+    const clearVisibleIncoming = (): void => {
+      if (!isWindowActivelyFocused()) return;
+      const unread = useChatUnreadStore.getState();
+      unread.reconcileWindowFocus();
+      for (const threadKey of unread.desktopVisibleThreads) {
+        clearPendingIncoming(threadKey);
+        dismissToastByKey(incomingToastKey(threadKey));
+      }
+      if (unread.pocketVisibleThread !== null) {
+        clearPendingIncoming(unread.pocketVisibleThread);
+        dismissToastByKey(incomingToastKey(unread.pocketVisibleThread));
+      }
+    };
+
     const unsubscribe = useChatUnreadStore.subscribe((state, previous) => {
       if (state.latestIncoming && state.latestIncoming !== previous.latestIncoming) {
         const { threadKey, entryId, text } = state.latestIncoming;
@@ -424,21 +560,59 @@ export function useDesktopNotices(): void {
         state.desktopVisibleThreads !== previous.desktopVisibleThreads ||
         state.pocketVisibleThread !== previous.pocketVisibleThread
       ) {
-        for (const threadKey of state.desktopVisibleThreads) {
-          clearPendingIncoming(threadKey);
-          dismissToastByKey(incomingToastKey(threadKey));
-        }
-        if (state.pocketVisibleThread !== null) {
-          clearPendingIncoming(state.pocketVisibleThread);
-          dismissToastByKey(incomingToastKey(state.pocketVisibleThread));
+        if (isWindowActivelyFocused()) {
+          for (const threadKey of state.desktopVisibleThreads) {
+            clearPendingIncoming(threadKey);
+            dismissToastByKey(incomingToastKey(threadKey));
+          }
+          if (state.pocketVisibleThread !== null) {
+            clearPendingIncoming(state.pocketVisibleThread);
+            dismissToastByKey(incomingToastKey(state.pocketVisibleThread));
+          }
         }
       }
       if (state.latestIncoming === null && previous.latestIncoming !== null) {
         clearAllPendingIncoming();
       }
     });
+
+    const onWindowFocus = (): void => clearVisibleIncoming();
+    const onVisibilityChange = (): void => clearVisibleIncoming();
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onWindowFocus);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    const stopBrowserClick = onDesktopNoticeClicked((payload) => {
+      navigateToNoticeTarget(payload);
+    });
+    let disposed = false;
+    let stopTauriClick: (() => void) | null = null;
+    if (isTauriAvailable()) {
+      void listenTauriEvent<DesktopNoticeClickedPayload>(DESKTOP_NOTICE_CLICKED_EVENT, (payload) => {
+        navigateToNoticeTarget(payload);
+      }).then((unlisten) => {
+        if (disposed) {
+          unlisten?.();
+        } else {
+          stopTauriClick = unlisten;
+        }
+      });
+    }
+
     return () => {
+      disposed = true;
       unsubscribe();
+      stopBrowserClick();
+      stopTauriClick?.();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onWindowFocus);
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       clearAllPendingIncoming();
     };
   }, []);

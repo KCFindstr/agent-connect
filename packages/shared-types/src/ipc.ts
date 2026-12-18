@@ -522,11 +522,22 @@ export interface DesktopNotificationRequest {
   body: string;
   /** Deliver even while the window is focused (used for explicit Settings test notifications). */
   force?: boolean;
+  /** Optional click-to-jump routing metadata. */
+  seatId?: SeatId;
+  approvalId?: ApprovalId;
+  threadKey?: string;
+}
+
+export interface DesktopNoticeClickedPayload {
+  kind: DesktopNotificationKind;
+  seatId?: SeatId;
+  approvalId?: ApprovalId;
+  threadKey?: string;
 }
 
 export type DesktopNotificationResult =
   | { shown: true }
-  | { shown: false; reason: "focused" | "rate_limited" };
+  | { shown: false; reason: "focused" | "rate_limited" | "permission_default" };
 
 export type UpdateCheckStatus = "update_available" | "up_to_date" | "unavailable";
 

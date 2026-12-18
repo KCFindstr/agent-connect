@@ -43,7 +43,6 @@ pub fn run() {
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(window_settings::NotificationRate::default())
         .manage(artifact_protocol::InlineHtmlPreviewStore::default())
         .manage(updater::UpdaterState::default())
         .setup(move |app| {
@@ -100,6 +99,8 @@ pub fn run() {
             app.manage(companion);
 
             tray::setup_tray(app.handle())?;
+            #[cfg(target_os = "windows")]
+            window_settings::ensure_windows_aumid_registered(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 window_settings::init_main_window(&window);
                 #[cfg(windows)]

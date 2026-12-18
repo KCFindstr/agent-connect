@@ -92,6 +92,9 @@ try {
   const noticeMod = await server.ssrLoadModule("/src/features/notices/noticeDiff.test.ts");
   console.log(`PASS noticeDiff.test.ts (${noticeMod.runNoticeDiffTests().passed} groups)`);
 
+  const noticeEventsMod = await server.ssrLoadModule("/src/services/noticeEvents.test.ts");
+  console.log(`PASS noticeEvents.test.ts (${(await noticeEventsMod.runNoticeEventsTests()).passed} groups)`);
+
   const chainMod = await server.ssrLoadModule("/src/features/chains/chainMath.test.ts");
   console.log(`PASS chainMath.test.ts (${chainMod.runChainMathTests().passed} groups)`);
 

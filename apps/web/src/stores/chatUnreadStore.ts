@@ -51,6 +51,7 @@ export interface ChatUnreadActions {
   isThreadVisible: (threadKey: string) => boolean;
   setDesktopVisibleThreads: (threads: ReadonlySet<string>) => void;
   setPocketVisibleThread: (threadKey: string | null) => void;
+  reconcileWindowFocus: () => void;
   markThreadRead: (threadKey: string) => void;
   recordIncomingMessage: (input: {
     threadKey: string;
@@ -64,6 +65,14 @@ export interface ChatUnreadActions {
 export type ChatUnreadStore = ChatUnreadState & ChatUnreadActions;
 
 const MAX_SEEN_ENTRY_KEYS = 800;
+
+/** True when the browser/WebView window is visible and actively focused by the user. */
+export function isWindowActivelyFocused(): boolean {
+  if (typeof document === "undefined") return true;
+  if (document.hidden === true) return false;
+  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+  return true;
+}
 
 export function incomingToastKey(threadKey: string): string {
   return `incoming:${threadKey}`;
@@ -209,6 +218,7 @@ export const useChatUnreadStore = create<ChatUnreadStore>()((set, get) => ({
   ...INITIAL_CHAT_UNREAD_STATE,
 
   isThreadVisible: (threadKey) => {
+    if (!isWindowActivelyFocused()) return false;
     const state = get();
     return state.desktopVisibleThreads.has(threadKey) || state.pocketVisibleThread === threadKey;
   },
@@ -216,7 +226,7 @@ export const useChatUnreadStore = create<ChatUnreadStore>()((set, get) => ({
   setDesktopVisibleThreads: (threads) => {
     set((state) => {
       const sameVisible = setsEqual(state.desktopVisibleThreads, threads);
-      const cleared = clearVisibleFromUnread(state.unreadByThread, threads);
+      const cleared = isWindowActivelyFocused() ? clearVisibleFromUnread(state.unreadByThread, threads) : null;
       if (sameVisible && cleared === null) return state;
       const nextUnread = cleared ?? state.unreadByThread;
       return {
@@ -229,15 +239,31 @@ export const useChatUnreadStore = create<ChatUnreadStore>()((set, get) => ({
   setPocketVisibleThread: (threadKey) => {
     set((state) => {
       const same = state.pocketVisibleThread === threadKey;
-      const hasUnread = threadKey !== null && (state.unreadByThread[threadKey] ?? 0) > 0;
-      if (same && !hasUnread) return state;
-      if (!hasUnread) return { pocketVisibleThread: threadKey };
+      const shouldClear =
+        isWindowActivelyFocused() && threadKey !== null && (state.unreadByThread[threadKey] ?? 0) > 0;
+      if (same && !shouldClear) return state;
+      if (!shouldClear) return { pocketVisibleThread: threadKey };
       const nextUnread = { ...state.unreadByThread };
       delete nextUnread[threadKey];
       return {
         pocketVisibleThread: threadKey,
         unreadByThread: nextUnread,
         ...summarizeUnread(nextUnread),
+      };
+    });
+  },
+
+  reconcileWindowFocus: () => {
+    if (!isWindowActivelyFocused()) return;
+    set((state) => {
+      const visible = new Set(state.desktopVisibleThreads);
+      if (state.pocketVisibleThread !== null) visible.add(state.pocketVisibleThread);
+      if (visible.size === 0) return state;
+      const cleared = clearVisibleFromUnread(state.unreadByThread, visible);
+      if (cleared === null) return state;
+      return {
+        unreadByThread: cleared,
+        ...summarizeUnread(cleared),
       };
     });
   },

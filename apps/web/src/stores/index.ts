@@ -102,6 +102,7 @@ export {
   INITIAL_CHAT_UNREAD_STATE,
   incomingToastKey,
   isNotifiableAgentMessage,
+  isWindowActivelyFocused,
   parseChatThreadKey,
   summarizeIncomingMessageText,
   useChatUnreadStore,
