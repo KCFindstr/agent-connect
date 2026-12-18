@@ -665,6 +665,8 @@ pub enum TaskListItemStatus {
     Pending,
     InProgress,
     Completed,
+    /// A step the agent gave up on (Antigravity `update_steps` reports these).
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

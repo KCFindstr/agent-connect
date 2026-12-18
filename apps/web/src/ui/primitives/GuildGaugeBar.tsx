@@ -55,6 +55,8 @@ export interface GuildGaugeBarProps {
   showReadout?: boolean;
   /** Desaturate for stale / estimated data. */
   dimmed?: boolean;
+  /** Keep the readout on a single line (for short labels like "18% left" in narrow tiles). */
+  noWrapValue?: boolean;
   icon?: ReactNode;
   className?: string;
   "aria-label"?: string;
@@ -73,6 +75,7 @@ export function GuildGaugeBar({
   size = "md",
   showReadout = true,
   dimmed = false,
+  noWrapValue = false,
   icon,
   className,
   "aria-label": ariaLabel,
@@ -109,9 +112,9 @@ export function GuildGaugeBar({
         <div className="pcr-gauge-readout">
           <span id={labelId} className="inline-flex min-w-0 items-center gap-1.5 truncate">
             {icon}
-            {label}
+            <span className="min-w-0 truncate">{label}</span>
           </span>
-          <span className="pcr-gauge-value">{readout}</span>
+          <span className={cx("pcr-gauge-value", noWrapValue && "shrink-0 whitespace-nowrap")}>{readout}</span>
         </div>
       ) : null}
       <div

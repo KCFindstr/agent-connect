@@ -16,6 +16,28 @@ export function quotaLeft(used: number): number {
   return Number.isFinite(used) ? Math.min(Math.max(1 - used, 0), 1) : 0;
 }
 
+const percentFormats = new Map<string, Intl.NumberFormat>();
+
+/**
+ * A share left (0–1) as a percent number for a `{value}%` string, with at most two decimals and no
+ * trailing zeros: 1 → "100", 0.992 → "99.2", 0.12345 → "12.35". Readings outside 0–1 are clamped,
+ * and a reading that rounds to nothing shows as "0", never "-0".
+ */
+export function formatQuotaPercent(left: number, locale?: string): string {
+  const key = locale ?? "";
+  let format = percentFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, { minimumFractionDigits: 0, maximumFractionDigits: 2, useGrouping: false });
+    percentFormats.set(key, format);
+  }
+  const percent = Number.isFinite(left) ? Math.min(Math.max(left * 100, 0), 100) : 0;
+  // Trim float noise before rounding: 1 - 0.00255 is stored a hair under 0.99745, and should still
+  // round up to 99.75 like the decimal it stands for.
+  const hundredths = Math.round(Number((percent * 100).toPrecision(12)));
+  // `Math.max(0, -0)` is `+0`, so a negative reading can't print a sign.
+  return format.format(Math.max(0, hundredths / 100));
+}
+
 export function quotaProvider(provider: string): string {
   return PROVIDER_ALIASES[provider] ?? provider;
 }

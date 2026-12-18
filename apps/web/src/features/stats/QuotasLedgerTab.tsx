@@ -12,13 +12,13 @@ import { formatCountdown, splitCountdownDays, useNow } from "../shared/useNow";
 import { CONFIDENCE_VISUALS, providerName } from "./ledgerMeta";
 import { ProviderUsageSection } from "./ProviderUsageSection";
 import { QuotaTrend } from "./QuotaTrend";
-import { harnessOfProvider, mergeQuotaWindows, quotaLeft, quotaProvider, windowLabel } from "./quotaMath";
+import { formatQuotaPercent, harnessOfProvider, mergeQuotaWindows, quotaLeft, quotaProvider, windowLabel } from "./quotaMath";
 
 /** The order the CLIs appear in. */
 const HARNESSES: readonly HarnessKind[] = ["claude_code", "codex", "acp"];
 
 function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }): ReactElement {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { relative } = useFormatters();
   const visual = CONFIDENCE_VISUALS[record.confidence];
   const value = record.confidence === "unavailable" || record.utilization === null ? null : quotaLeft(record.utilization);
@@ -52,7 +52,7 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
       <GuildGaugeBar
         value={value}
         aria-label={windowLabel(t, record.limitBucket)}
-        valueText={value === null ? t("ledgers.confidence.unavailable") : t("ledgers.quotaLeft", { value: Math.round(value * 100) })}
+        valueText={value === null ? t("ledgers.confidence.unavailable") : t("ledgers.quotaLeft", { value: formatQuotaPercent(value, locale) })}
         segments={10}
         dimmed={visual.dimmed}
         tone="mint"

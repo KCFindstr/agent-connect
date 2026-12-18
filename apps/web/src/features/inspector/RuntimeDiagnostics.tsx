@@ -9,7 +9,7 @@ import { useI18n } from "../../i18n";
 import { liveSeats, liveSessionContextFor, quotaForSeat, useGuildStore } from "../../stores";
 import { GuildGaugeBar, cx } from "../../ui";
 import { humanizeId, useFormatters } from "../shared/format";
-import { quotaLeft, windowLabel } from "../stats/quotaMath";
+import { formatQuotaPercent, quotaLeft, windowLabel } from "../stats/quotaMath";
 
 function authLabel(t: TranslateFn, auth: AuthState): string {
   switch (auth.kind) {
@@ -36,7 +36,7 @@ export interface RuntimeDiagnosticsProps {
 }
 
 export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): ReactElement {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { compact, relative } = useFormatters();
   const [open, setOpen] = useState(false);
   const bodyId = useId();
@@ -45,6 +45,8 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
   const runtimeDetail = useGuildStore((state) => state.capabilities.runtimeDetail);
   const quotaMatch = quotaForSeat(ledgers, seat, liveSeats(snapshot));
   const quota = quotaMatch.kind === "matched" ? quotaMatch.record : null;
+  // An unavailable reading carries no number worth drawing, like the Treasury and hover card.
+  const quotaRemaining = quota === null || quota.confidence === "unavailable" || quota.utilization === null ? null : quotaLeft(quota.utilization);
   const context = liveSessionContextFor(ledgers, seat.seatId, runtime);
   const known = runtimeDetail === "full";
   const operation = runtime?.activeOperation ?? null;
@@ -72,15 +74,15 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
           segments={5}
           dimmed={quota?.confidence !== "authoritative"}
           label={t("diagnostics.quota", { bucket: quota ? windowLabel(t, quota.limitBucket) : "-" })}
-          value={quota?.utilization == null ? null : quotaLeft(quota.utilization)}
+          value={quotaRemaining}
           valueText={
             quotaMatch.kind === "ambiguous"
               ? t("diagnostics.quotaAmbiguous", { count: quotaMatch.accountIds.length })
               : quotaMatch.kind === "unmatched"
                 ? t("diagnostics.quotaUnmatched")
-                : quota?.utilization == null
+                : quotaRemaining === null
                   ? undefined
-                  : t("ledgers.quotaLeft", { value: Math.round(quotaLeft(quota.utilization) * 100) })
+                  : t("ledgers.quotaLeft", { value: formatQuotaPercent(quotaRemaining, locale) })
           }
         />
         <GuildGaugeBar

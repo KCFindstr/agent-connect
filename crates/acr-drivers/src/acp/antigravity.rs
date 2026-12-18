@@ -99,16 +99,48 @@ fn split_effort_suffix(model_id: &str) -> Option<(&str, &'static str)> {
     None
 }
 
+fn valid_update_steps_ns(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn matches_update_steps_ident(raw: &str, allow_slash_ns: bool) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let ident = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    if ident.is_empty() || ident.chars().any(char::is_whitespace) {
+        return false;
+    }
+    ident == "update_steps"
+        || ident
+            .strip_suffix(":update_steps")
+            .is_some_and(valid_update_steps_ns)
+        || (allow_slash_ns
+            && ident
+                .strip_suffix("/update_steps")
+                .is_some_and(valid_update_steps_ns))
+}
+
 /// Recognizes Antigravity's `update_steps` tool call and extracts a normalized live task list.
-pub(crate) fn is_antigravity_update_steps(title: Option<&str>, kind: Option<&str>) -> bool {
-    let matches_name = |raw: &str| {
-        let lower = raw.trim().to_ascii_lowercase();
-        lower == "update_steps"
-            || lower == "run update_steps"
-            || lower.ends_with(":update_steps")
-            || lower.ends_with("/update_steps")
-    };
-    title.is_some_and(matches_name) || kind.is_some_and(matches_name)
+/// Single-segment slash-namespaced `title` values (`<ns>/update_steps`) require `has_steps` so
+/// file paths like `mcp/update_steps` or `src/update_steps` are never suppressed without steps.
+pub(crate) fn is_antigravity_update_steps(
+    name: Option<&str>,
+    title: Option<&str>,
+    kind: Option<&str>,
+    has_steps: bool,
+) -> bool {
+    if let Some(raw_kind) = kind.map(str::trim).filter(|k| !k.is_empty()) {
+        if !raw_kind.eq_ignore_ascii_case("other") && !matches_update_steps_ident(raw_kind, true) {
+            return false;
+        }
+    }
+    if let Some(raw_name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+        return matches_update_steps_ident(raw_name, true);
+    }
+    title.is_some_and(|t| matches_update_steps_ident(t, has_steps))
+        || kind.is_some_and(|k| matches_update_steps_ident(k, true))
 }
 
 pub(crate) fn extract_antigravity_task_list(
@@ -124,20 +156,20 @@ pub(crate) fn extract_antigravity_task_list(
                 .or_else(|| step.get("content"))
                 .and_then(Value::as_str)?;
             let raw_status = step.get("status").and_then(Value::as_str)?;
-            let (status, failed) = match raw_status {
-                "pending" => (TaskListItemStatus::Pending, false),
-                "in_progress" | "inProgress" => (TaskListItemStatus::InProgress, false),
-                "done" | "completed" | "skipped" => (TaskListItemStatus::Completed, false),
-                "failed" => (TaskListItemStatus::Pending, true),
+            let status = match raw_status {
+                "pending" => TaskListItemStatus::Pending,
+                "in_progress" | "inProgress" => TaskListItemStatus::InProgress,
+                "done" | "completed" | "skipped" => TaskListItemStatus::Completed,
+                "failed" => TaskListItemStatus::Failed,
                 _ => return None,
             };
-            let mut content = task_content(raw_title)?;
-            if failed && !content.to_ascii_lowercase().contains("failed") {
-                content = crate::edit_report::bounded(&format!("{content} (failed)"), 512);
-            }
+            let content = task_content(raw_title)?;
             Some(TaskListItem { content, status })
         })
         .collect();
+    if !steps.is_empty() && items.is_empty() {
+        return None;
+    }
     Some(items)
 }
 
@@ -624,9 +656,102 @@ claude-opus-5-5-low\tClaude Opus 5.5 (Low)
 
     #[test]
     fn extracts_antigravity_update_steps_into_task_list() {
-        assert!(is_antigravity_update_steps(Some("update_steps"), None));
-        assert!(is_antigravity_update_steps(Some("Run update_steps"), None));
-        assert!(!is_antigravity_update_steps(Some("read_file"), None));
+        assert!(is_antigravity_update_steps(
+            None,
+            Some("update_steps"),
+            None,
+            false
+        ));
+        assert!(is_antigravity_update_steps(
+            None,
+            Some("Run update_steps"),
+            None,
+            false
+        ));
+        assert!(is_antigravity_update_steps(
+            Some("update_steps"),
+            None,
+            Some("other"),
+            false
+        ));
+        assert!(is_antigravity_update_steps(
+            Some("default_api:update_steps"),
+            None,
+            None,
+            false
+        ));
+        assert!(is_antigravity_update_steps(
+            Some("mcp/update_steps"),
+            None,
+            None,
+            false
+        ));
+        assert!(is_antigravity_update_steps(
+            None,
+            Some("mcp/update_steps"),
+            Some("other"),
+            true
+        ));
+        assert!(!is_antigravity_update_steps(
+            None,
+            Some("mcp/update_steps"),
+            Some("other"),
+            false
+        ));
+        assert!(is_antigravity_update_steps(
+            None,
+            Some("custom/update_steps"),
+            Some("other"),
+            true
+        ));
+        assert!(!is_antigravity_update_steps(
+            None,
+            Some("read_file"),
+            None,
+            false
+        ));
+        assert!(!is_antigravity_update_steps(
+            None,
+            Some("Edit file /repo/update_steps"),
+            Some("edit"),
+            false
+        ));
+        assert!(!is_antigravity_update_steps(
+            None,
+            Some("/repo/update_steps"),
+            None,
+            true
+        ));
+        assert!(!is_antigravity_update_steps(
+            Some("update_steps"),
+            None,
+            Some("edit"),
+            true
+        ));
+        assert!(!is_antigravity_update_steps(
+            Some("edit_file"),
+            Some("src/update_steps"),
+            None,
+            true
+        ));
+        assert!(!is_antigravity_update_steps(
+            Some("edit_file"),
+            Some("update_steps"),
+            None,
+            true
+        ));
+        assert!(!is_antigravity_update_steps(
+            None,
+            Some("src/update_steps"),
+            None,
+            false
+        ));
+        assert!(!is_antigravity_update_steps(
+            None,
+            Some("./update_steps"),
+            None,
+            true
+        ));
 
         let input = json!({
             "steps": [
@@ -642,8 +767,14 @@ claude-opus-5-5-low\tClaude Opus 5.5 (Low)
         assert_eq!(items[0].content, "Inspect README");
         assert_eq!(items[1].status, TaskListItemStatus::InProgress);
         assert_eq!(items[2].status, TaskListItemStatus::Pending);
-        assert_eq!(items[3].status, TaskListItemStatus::Pending);
-        assert_eq!(items[3].content, "Deploy (failed)");
+        assert_eq!(items[3].status, TaskListItemStatus::Failed);
+        assert_eq!(items[3].content, "Deploy");
+
+        assert_eq!(
+            extract_antigravity_task_list(Some(&json!({ "steps": [] }))),
+            Some(Vec::new())
+        );
+        assert!(extract_antigravity_task_list(Some(&json!({ "steps": [{}] }))).is_none());
     }
 
     #[test]

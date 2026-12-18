@@ -119,7 +119,7 @@ export const isApprovalFullPayloadView: Guard<ApprovalFullPayloadView> = (v): v 
   (v.allowedChoices === undefined || arrayOf(isApprovalChoice)(v.allowedChoices)) &&
   (v.payload === undefined || isPendingRequestPayload(v.payload));
 
-const isTaskStatus = oneOf<TaskListItemStatus>(["pending", "in_progress", "completed"]);
+const isTaskStatus = oneOf<TaskListItemStatus>(["pending", "in_progress", "completed", "failed"]);
 const isAutonomyMode = oneOf<AutonomyMode>(["living", "work_focused", "silent"]);
 export const isLiveTaskList: Guard<LiveTaskList> = (v): v is LiveTaskList =>
   isRecord(v) && isNeStr(v.turnId) && isNeStr(v.sourceLabel) && isTime(v.updatedAt) &&

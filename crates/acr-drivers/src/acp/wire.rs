@@ -23,7 +23,7 @@ use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::SessionContextMetrics;
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{ApprovalChoice, OfferedApprovalChoice, SessionFence, ThreadScope};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -1247,6 +1247,10 @@ pub enum AcpBgToolKind {
 #[derive(Debug, Clone)]
 pub struct StartedAcpToolCard {
     turn_id: String,
+    origin: EventOrigin,
+    checklist_seq: Option<u64>,
+    recognized_checklist: bool,
+    provisional_steps: Option<Vec<acr_core::runtime::TaskListItem>>,
     name: Option<String>,
     title: Option<String>,
     kind: Option<String>,
@@ -1257,14 +1261,206 @@ pub struct StartedAcpToolCard {
 
 /// Open tool cards remembered for late titles and inputs.
 const MAX_STARTED_TOOL_CARDS: usize = 512;
+/// Maximum active suppressed Antigravity `update_steps` calls tracked within a turn.
+const MAX_SUPPRESSED_UPDATE_STEPS: usize = 256;
+/// Maximum retired Antigravity `update_steps` keys retained across turns to discard delayed frames.
+const MAX_RETIRED_SUPPRESSED_KEYS: usize = 512;
+
+/// Fixed-size 128-bit key derived from an ACP `toolCallId` so tracking maps stay strictly
+/// O(16 bytes) per entry regardless of raw ID length.
+pub type ToolCallKey = [u8; 16];
+
+pub(crate) fn tool_call_key(tool_call_id: &str) -> ToolCallKey {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(tool_call_id.as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+/// Classifies an ACP tool status string into `(is_terminal, is_success)`.
+fn is_terminal_acp_status(status: Option<&str>) -> (bool, bool) {
+    match status {
+        Some("completed") => (true, true),
+        Some("failed" | "cancelled") => (true, false),
+        _ => (false, false),
+    }
+}
+
+fn content_has_diff(content: Option<&Value>) -> bool {
+    content.and_then(Value::as_array).is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+    })
+}
+
+/// Handles a suppressed Antigravity `update_steps` frame (`ToolCall` or `ToolCallUpdate`),
+/// publishing live checklists in monotonic call order while suppressing raw tool rows.
+#[allow(clippy::too_many_arguments)]
+fn handle_suppressed_update_steps(
+    state: &mut AcpNormalizerState,
+    fence: &SessionFence,
+    session_id: &str,
+    origin: EventOrigin,
+    now: DateTime<Utc>,
+    key: ToolCallKey,
+    status: Option<&str>,
+    raw_input: Option<&Value>,
+    args: Option<&Value>,
+    out: &mut AcpNormalizeOutput,
+) {
+    let (is_terminal, is_success) = is_terminal_acp_status(status);
+    let unsuccessful_terminal = is_terminal && !is_success;
+    if origin == EventOrigin::AutonomousWake {
+        state.ensure_detached_wake_id(session_id);
+    }
+    if origin != EventOrigin::LiveTurn {
+        if is_terminal || origin == EventOrigin::HistoryReplay {
+            state.suppressed_update_steps.remove(&key);
+            state.retire_suppressed_key(key);
+        } else if !state.suppressed_update_steps.contains_key(&key) {
+            state.evict_oldest_suppressed_update_steps_if_full();
+            // Sequence `0` keeps the non-live call suppressed while ensuring it can never publish
+            // into a subsequent live turn.
+            state.suppressed_update_steps.insert(key, 0);
+        }
+        return;
+    }
+    let seq = state.alloc_suppressed_update_steps_seq(key);
+    let resolved_steps = super::antigravity::extract_antigravity_task_list(raw_input)
+        .or_else(|| super::antigravity::extract_antigravity_task_list(args));
+    if seq > 0 && !unsuccessful_terminal {
+        if let Some(items) = resolved_steps {
+            if seq >= state.last_published_checklist_seq {
+                state.last_published_checklist_seq = seq;
+                let turn_id = state
+                    .active_turn_id
+                    .clone()
+                    .unwrap_or_else(|| format!("acp-replay-{session_id}"));
+                out.events
+                    .push(antigravity_task_list_event(fence, origin, now, turn_id, items));
+            }
+        }
+    }
+    if is_terminal {
+        state.suppressed_update_steps.remove(&key);
+        state.retire_suppressed_key(key);
+    }
+}
+
+/// When a provisional open tool card (blank/`update_steps` name and blank/`"other"` kind) later
+/// receives a live `update_steps` frame with valid steps and no file diff, publishes the checklist
+/// in opening-call order without suppressing the frame so the existing card still settles cleanly.
+#[allow(clippy::too_many_arguments)]
+fn maybe_publish_provisional_card_update_steps(
+    state: &mut AcpNormalizerState,
+    fence: &SessionFence,
+    session_id: &str,
+    origin: EventOrigin,
+    now: DateTime<Utc>,
+    tool_call_id: &str,
+    name: Option<&str>,
+    title: Option<&str>,
+    kind: Option<&str>,
+    status: Option<&str>,
+    raw_input: Option<&Value>,
+    args: Option<&Value>,
+    out: &mut AcpNormalizeOutput,
+) {
+    if origin != EventOrigin::LiveTurn {
+        return;
+    }
+    let Some(card) = state.started_tool_cards.get_mut(tool_call_id) else {
+        return;
+    };
+    if card.origin != EventOrigin::LiveTurn
+        || state.active_turn_id.as_deref() != Some(card.turn_id.as_str())
+    {
+        return;
+    }
+    let Some(seq) = card.checklist_seq else {
+        return;
+    };
+    let card_is_provisional = card.recognized_checklist
+        || (card.name.as_deref().map_or(true, |n| {
+            n.trim().is_empty()
+                || super::antigravity::is_antigravity_update_steps(Some(n), None, None, false)
+        }) && card.kind.as_deref().map_or(true, |k| {
+            let k = k.trim();
+            k.is_empty()
+                || k.eq_ignore_ascii_case("other")
+                || super::antigravity::is_antigravity_update_steps(None, None, Some(k), false)
+        }));
+    if !card_is_provisional {
+        return;
+    }
+    fn non_blank(s: Option<&str>) -> Option<&str> {
+        s.filter(|v| !v.trim().is_empty())
+    }
+    let incoming_conflict = non_blank(name).is_some_and(|n| {
+        !super::antigravity::is_antigravity_update_steps(Some(n), None, None, false)
+    }) || non_blank(kind).is_some_and(|k| {
+        !k.trim().eq_ignore_ascii_case("other")
+            && !super::antigravity::is_antigravity_update_steps(None, None, Some(k), false)
+    });
+    if incoming_conflict {
+        card.provisional_steps = None;
+        return;
+    }
+    let frame_steps = super::antigravity::extract_antigravity_task_list(raw_input)
+        .or_else(|| super::antigravity::extract_antigravity_task_list(args));
+    if !card.recognized_checklist {
+        if let Some(ref steps) = frame_steps {
+            card.provisional_steps = Some(steps.clone());
+        }
+    }
+    let resolved_steps = frame_steps.or_else(|| {
+        (!card.recognized_checklist)
+            .then(|| card.provisional_steps.clone())
+            .flatten()
+    });
+    let eff_name = non_blank(name).or_else(|| non_blank(card.name.as_deref()));
+    let eff_title = non_blank(title).or_else(|| non_blank(card.title.as_deref()));
+    let eff_kind = non_blank(kind).or_else(|| non_blank(card.kind.as_deref()));
+    let matched = card.recognized_checklist
+        || super::antigravity::is_antigravity_update_steps(
+            eff_name,
+            eff_title,
+            eff_kind,
+            resolved_steps.is_some(),
+        );
+    if !matched {
+        return;
+    }
+    card.recognized_checklist = true;
+    let (is_terminal, is_success) = is_terminal_acp_status(status);
+    if is_terminal && !is_success {
+        card.provisional_steps = None;
+        return;
+    }
+    if let Some(items) = resolved_steps {
+        card.provisional_steps = None;
+        if seq >= state.last_published_checklist_seq {
+            state.last_published_checklist_seq = seq;
+            let turn_id = state
+                .active_turn_id
+                .clone()
+                .unwrap_or_else(|| format!("acp-replay-{session_id}"));
+            out.events
+                .push(antigravity_task_list_event(fence, origin, now, turn_id, items));
+        }
+    }
+}
 
 /// Fills in what a started card was missing from a later `tool_call_update`. Returns the card to
-/// show again when it gained a title, kind, input or locations. Only blanks are filled: agy, for
-/// one, repeats the title on its final update with the path in another form (`/C:/...` for
+/// show again when it gained a name, title, kind, input or locations. Only blanks are filled: agy,
+/// for one, repeats the title on its final update with the path in another form (`/C:/...` for
 /// `C:\...`), and that must not rename a card that already reads well.
 fn refresh_started_tool_card(
     state: &mut AcpNormalizerState,
     tool_call_id: &str,
+    name: Option<&str>,
     title: Option<&str>,
     kind: Option<&str>,
     input: Option<&Value>,
@@ -1279,6 +1475,12 @@ fn refresh_started_tool_card(
     };
     let blank = |text: &Option<String>| text.as_deref().map_or(true, |t| t.trim().is_empty());
     let mut changed = false;
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        if blank(&card.name) {
+            card.name = Some(name.to_owned());
+            changed = true;
+        }
+    }
     if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
         if blank(&card.title) {
             card.title = Some(title.to_owned());
@@ -1349,7 +1551,21 @@ pub struct AcpNormalizerState {
     /// terminal `tool_call_update` (timer fired, daemon exited) only ends the background task and
     /// must not emit a second `ToolCompleted`, which would add a nameless card to a later turn.
     pub settled_bg_tool_calls: std::collections::HashSet<String>,
-    pub suppressed_tool_call_ids: std::collections::HashSet<String>,
+    /// Active suppressed Antigravity `update_steps` calls (`tool_call_key` -> monotonic sequence,
+    /// or `0` for non-live calls so they stay suppressed without publishing into a live turn).
+    pub suppressed_update_steps: HashMap<ToolCallKey, u64>,
+    /// Bounded FIFO set of retired Antigravity `update_steps` keys retained across turns so
+    /// delayed updates and completions are silently discarded.
+    pub retired_suppressed_keys: std::collections::HashSet<ToolCallKey>,
+    pub retired_suppressed_queue: std::collections::VecDeque<ToolCallKey>,
+    /// Bounded FIFO set of unrecognized live provisional card keys from finished turns so delayed
+    /// orphan `update_steps` updates cannot claim a fresh checklist sequence in a subsequent turn.
+    pub retired_provisional_checklist_keys: std::collections::HashSet<ToolCallKey>,
+    pub retired_provisional_checklist_queue: std::collections::VecDeque<ToolCallKey>,
+    /// Per-turn monotonic checklist sequence counter and highest published checklist barrier
+    /// (bumped on live `update_steps` calls and live ACP `Plan` snapshots).
+    pub next_checklist_seq: u64,
+    pub last_published_checklist_seq: u64,
     pub vendor: super::AcpVendor,
     pub is_antigravity: bool,
     pub trusted_commands: bool,
@@ -1391,6 +1607,143 @@ pub struct AcpNormalizerState {
 }
 
 impl AcpNormalizerState {
+    fn evict_oldest_suppressed_update_steps_if_full(&mut self) {
+        if self.suppressed_update_steps.len() < MAX_SUPPRESSED_UPDATE_STEPS {
+            return;
+        }
+        if let Some((&oldest_key, _)) = self
+            .suppressed_update_steps
+            .iter()
+            .min_by_key(|(_, &seq)| seq)
+        {
+            self.suppressed_update_steps.remove(&oldest_key);
+            self.retire_suppressed_key(oldest_key);
+        }
+    }
+
+    fn alloc_checklist_seq(&mut self) -> u64 {
+        self.next_checklist_seq = self.next_checklist_seq.saturating_add(1);
+        self.next_checklist_seq
+    }
+
+    fn alloc_suppressed_update_steps_seq(&mut self, key: ToolCallKey) -> u64 {
+        if let Some(&seq) = self.suppressed_update_steps.get(&key) {
+            return seq;
+        }
+        let seq = self.alloc_checklist_seq();
+        self.evict_oldest_suppressed_update_steps_if_full();
+        self.suppressed_update_steps.insert(key, seq);
+        seq
+    }
+
+    /// Retires non-live (`seq == 0`) suppressed `update_steps` keys when a detached wake settles.
+    fn retire_detached_wake_update_steps(&mut self) {
+        let keys: Vec<ToolCallKey> = self
+            .suppressed_update_steps
+            .iter()
+            .filter_map(|(&k, &seq)| (seq == 0).then_some(k))
+            .collect();
+        for key in keys {
+            self.suppressed_update_steps.remove(&key);
+            self.retire_suppressed_key(key);
+        }
+    }
+
+    /// Advances the checklist barrier when a live ACP `Plan` snapshot is emitted so older
+    /// `update_steps` calls completing later cannot overwrite the newer plan.
+    fn fence_checklist_for_plan(&mut self) {
+        if !self.is_antigravity {
+            return;
+        }
+        self.next_checklist_seq = self.next_checklist_seq.saturating_add(1);
+        self.last_published_checklist_seq = self.next_checklist_seq;
+    }
+
+    /// Records a retired suppressed `update_steps` key across turns so delayed updates and
+    /// completions are silently discarded.
+    pub(crate) fn retire_suppressed_key(&mut self, key: ToolCallKey) {
+        if !self.is_antigravity {
+            return;
+        }
+        if self.retired_suppressed_keys.insert(key) {
+            if self.retired_suppressed_queue.len() >= MAX_RETIRED_SUPPRESSED_KEYS {
+                if let Some(oldest) = self.retired_suppressed_queue.pop_front() {
+                    self.retired_suppressed_keys.remove(&oldest);
+                }
+            }
+            self.retired_suppressed_queue.push_back(key);
+        }
+    }
+
+    fn retire_provisional_checklist_key(&mut self, key: ToolCallKey) {
+        if !self.is_antigravity {
+            return;
+        }
+        if self.retired_provisional_checklist_keys.insert(key) {
+            if self.retired_provisional_checklist_queue.len() >= MAX_RETIRED_SUPPRESSED_KEYS {
+                if let Some(oldest) = self.retired_provisional_checklist_queue.pop_front() {
+                    self.retired_provisional_checklist_keys.remove(&oldest);
+                }
+            }
+            self.retired_provisional_checklist_queue.push_back(key);
+        }
+    }
+
+    fn remove_started_tool_card(&mut self, tool_call_id: &str) {
+        if let Some(removed) = self.started_tool_cards.remove(tool_call_id) {
+            if self.is_antigravity {
+                let key = tool_call_key(tool_call_id);
+                self.retire_provisional_checklist_key(key);
+                if removed.recognized_checklist {
+                    self.retire_suppressed_key(key);
+                }
+            }
+        }
+    }
+
+    fn clear_started_tool_cards_with_retirement(&mut self) {
+        if self.is_antigravity {
+            let entries: Vec<(ToolCallKey, bool)> = self
+                .started_tool_cards
+                .iter()
+                .map(|(id, card)| (tool_call_key(id), card.recognized_checklist))
+                .collect();
+            for (key, recognized) in entries {
+                self.retire_provisional_checklist_key(key);
+                if recognized {
+                    self.retire_suppressed_key(key);
+                }
+            }
+        }
+        self.started_tool_cards.clear();
+    }
+
+    /// Resets per-turn `update_steps` state at turn end while retiring active suppressed keys so
+    /// delayed post-turn updates cannot leak or overwrite a subsequent turn's checklist.
+    pub fn end_turn_update_steps(&mut self) {
+        if self.is_antigravity {
+            let mut suppressed_keys: Vec<ToolCallKey> =
+                self.suppressed_update_steps.keys().copied().collect();
+            let mut provisional_keys = Vec::new();
+            for (id, card) in &self.started_tool_cards {
+                let key = tool_call_key(id);
+                provisional_keys.push(key);
+                if card.recognized_checklist {
+                    suppressed_keys.push(key);
+                }
+            }
+            for key in suppressed_keys {
+                self.retire_suppressed_key(key);
+            }
+            for key in provisional_keys {
+                self.retire_provisional_checklist_key(key);
+            }
+        }
+        self.suppressed_update_steps.clear();
+        self.next_checklist_seq = 0;
+        self.last_published_checklist_seq = 0;
+    }
+
     /// Atomically revokes all pending permissions (flipping their lock-free revocation flags)
     /// and returns their native IDs so the caller can send `cancelled` replies (`P0.4`).
     pub fn revoke_all_pending_permissions(&mut self) -> Vec<NativeRequestId> {
@@ -1866,6 +2219,30 @@ pub fn normalize_acp_frame(
                 content,
                 raw_output,
             } => {
+                if state.is_antigravity {
+                    let key = tool_call_key(&tool_call_id);
+                    if state.retired_suppressed_keys.contains(&key) {
+                        return out;
+                    }
+                    let has_any_diff = content_has_diff(content.as_ref())
+                        || state.pending_file_diffs.contains_key(&tool_call_id);
+                    if state.retired_provisional_checklist_keys.contains(&key) && !has_any_diff {
+                        let has_steps =
+                            super::antigravity::extract_antigravity_task_list(raw_input.as_ref())
+                                .is_some()
+                                || super::antigravity::extract_antigravity_task_list(args.as_ref())
+                                    .is_some();
+                        if super::antigravity::is_antigravity_update_steps(
+                            name.as_deref(),
+                            title.as_deref(),
+                            kind.as_deref(),
+                            has_steps,
+                        ) {
+                            state.retire_suppressed_key(key);
+                            return out;
+                        }
+                    }
+                }
                 let effective_input = raw_input.as_ref().or(args.as_ref());
                 let turn_id = if let Some(tid) = &state.active_turn_id {
                     tid.clone()
@@ -1875,38 +2252,61 @@ pub fn normalize_acp_frame(
                 } else {
                     format!("acp-replay-{}", update_params.session_id)
                 };
-                if state.is_antigravity
-                    && super::antigravity::is_antigravity_update_steps(
-                        title.as_deref(),
-                        kind.as_deref(),
-                    )
-                {
-                    if origin == EventOrigin::LiveTurn {
-                        if let Some(items) =
+                if state.is_antigravity {
+                    let key = tool_call_key(&tool_call_id);
+                    let has_any_diff = content_has_diff(content.as_ref())
+                        || state.pending_file_diffs.contains_key(&tool_call_id);
+                    if has_any_diff {
+                        state.suppressed_update_steps.remove(&key);
+                    } else if state.started_tool_cards.contains_key(&tool_call_id) {
+                        maybe_publish_provisional_card_update_steps(
+                            state,
+                            fence,
+                            &update_params.session_id,
+                            origin,
+                            now,
+                            &tool_call_id,
+                            name.as_deref(),
+                            title.as_deref(),
+                            kind.as_deref(),
+                            status.as_deref(),
+                            raw_input.as_ref(),
+                            args.as_ref(),
+                            &mut out,
+                        );
+                    } else {
+                        let has_steps =
                             super::antigravity::extract_antigravity_task_list(raw_input.as_ref())
+                                .is_some()
+                                || super::antigravity::extract_antigravity_task_list(args.as_ref())
+                                    .is_some();
+                        if state.suppressed_update_steps.contains_key(&key)
+                            || super::antigravity::is_antigravity_update_steps(
+                                name.as_deref(),
+                                title.as_deref(),
+                                kind.as_deref(),
+                                has_steps,
+                            )
                         {
-                            out.events.push((
-                                true,
-                                FencedDriverEvent {
-                                    fence: fence.clone(),
-                                    thread_scope: ThreadScope::Lead,
-                                    origin,
-                                    emitted_at: now,
-                                    event: DriverEvent::TaskListUpdated {
-                                        turn_id,
-                                        source_label: "Antigravity".into(),
-                                        items,
-                                    },
-                                },
-                            ));
+                            if state.retired_provisional_checklist_keys.contains(&key) {
+                                state.retire_suppressed_key(key);
+                                return out;
+                            }
+                            handle_suppressed_update_steps(
+                                state,
+                                fence,
+                                &update_params.session_id,
+                                origin,
+                                now,
+                                key,
+                                status.as_deref(),
+                                raw_input.as_ref(),
+                                args.as_ref(),
+                                &mut out,
+                            );
+                            return out;
                         }
                     }
-                    if status.as_deref() != Some("completed")
-                        && state.suppressed_tool_call_ids.len() < 256
-                    {
-                        state.suppressed_tool_call_ids.insert(tool_call_id);
-                    }
-                    return out;
                 }
                 if status.as_deref() == Some("completed") {
                     let emitted = acp_file_edits(
@@ -2371,21 +2771,46 @@ pub fn normalize_acp_frame(
                             },
                         ),
                     );
-                    if !matches!(
-                        status.as_deref(),
-                        Some("completed" | "failed" | "cancelled")
-                    ) {
+                    let (tc_terminal, tc_succeeded) = is_terminal_acp_status(status.as_deref());
+                    if !tc_terminal {
                         // Cards that never closed (a cancelled turn, a replayed history) are stale
                         // by now; drop them rather than stop taking new ones.
                         if state.started_tool_cards.len() >= MAX_STARTED_TOOL_CARDS
                             && !state.started_tool_cards.contains_key(&tool_call_id)
                         {
-                            state.started_tool_cards.clear();
+                            state.clear_started_tool_cards_with_retirement();
                         }
+                        let existing = state.started_tool_cards.get(&tool_call_id);
+                        let card_origin = existing.map_or(origin, |c| c.origin);
+                        let recognized_checklist =
+                            existing.is_some_and(|c| c.recognized_checklist);
+                        let existing_provisional_steps =
+                            existing.and_then(|c| c.provisional_steps.clone());
+                        let checklist_seq = match existing {
+                            Some(c) => c.checklist_seq,
+                            None if state.is_antigravity && origin == EventOrigin::LiveTurn => {
+                                Some(state.alloc_checklist_seq())
+                            }
+                            None => None,
+                        };
+                        let provisional_steps = if checklist_seq.is_some() && !recognized_checklist
+                        {
+                            super::antigravity::extract_antigravity_task_list(raw_input.as_ref())
+                                .or_else(|| {
+                                    super::antigravity::extract_antigravity_task_list(args.as_ref())
+                                })
+                                .or(existing_provisional_steps)
+                        } else {
+                            None
+                        };
                         state.started_tool_cards.insert(
                             tool_call_id.clone(),
                             StartedAcpToolCard {
                                 turn_id: turn_id.clone(),
+                                origin: card_origin,
+                                checklist_seq,
+                                recognized_checklist,
+                                provisional_steps,
                                 name: name.clone(),
                                 title: title.clone(),
                                 kind: kind.clone(),
@@ -2393,6 +2818,8 @@ pub fn normalize_acp_frame(
                                 locations: locations.clone(),
                             },
                         );
+                    } else {
+                        state.remove_started_tool_card(&tool_call_id);
                     }
                     out.events.push((
                         false,
@@ -2415,8 +2842,7 @@ pub fn normalize_acp_frame(
                     // ACP lets the first `tool_call` frame already carry a terminal status (agy
                     // reports finished edits this way). No `tool_call_update` follows, so close the
                     // card here or it reads as failed once the turn ends.
-                    if let Some(st @ ("completed" | "failed" | "cancelled")) = status.as_deref()
-                    {
+                    if tc_terminal {
                         // A background tool confirmed on this same frame keeps running after its
                         // card closes. Remember that the card is settled, so its later terminal
                         // update ends the task without closing the card a second time.
@@ -2447,7 +2873,7 @@ pub fn normalize_acp_frame(
                                     turn_id,
                                     child_id: None,
                                     tool_call_id,
-                                    succeeded: st == "completed",
+                                    succeeded: tc_succeeded,
                                     output_summary: redacted_out,
                                     parsed_output,
                                 },
@@ -2458,7 +2884,7 @@ pub fn normalize_acp_frame(
             }
             AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
-                name: _,
+                name,
                 args,
                 status,
                 title,
@@ -2468,14 +2894,140 @@ pub fn normalize_acp_frame(
                 raw_output,
                 content,
             } => {
-                if state.suppressed_tool_call_ids.contains(&tool_call_id) {
-                    if matches!(
-                        status.as_deref(),
-                        Some("completed" | "failed" | "cancelled")
-                    ) {
-                        state.suppressed_tool_call_ids.remove(&tool_call_id);
+                if state.is_antigravity {
+                    let key = tool_call_key(&tool_call_id);
+                    if state.retired_suppressed_keys.contains(&key) {
+                        return out;
                     }
-                    return out;
+                    let has_any_diff = content_has_diff(content.as_ref())
+                        || state.pending_file_diffs.contains_key(&tool_call_id);
+                    if has_any_diff {
+                        if state.suppressed_update_steps.remove(&key).is_some()
+                            && !state.started_tool_cards.contains_key(&tool_call_id)
+                        {
+                            let turn_id = if let Some(tid) = &state.active_turn_id {
+                                tid.clone()
+                            } else if origin == EventOrigin::AutonomousWake {
+                                state.ensure_detached_wake_id(&update_params.session_id)
+                            } else {
+                                format!("acp-replay-{}", update_params.session_id)
+                            };
+                            let tool_name = title
+                                .clone()
+                                .or_else(|| name.clone())
+                                .or_else(|| kind.clone())
+                                .unwrap_or_else(|| "tool".to_string());
+                            let redacted_input = raw_input
+                                .as_ref()
+                                .or(args.as_ref())
+                                .map(redact_json_value)
+                                .unwrap_or(Value::Null);
+                            let parsed_command = Some(
+                                crate::tool_parser::acp_tool_parser(state.vendor).parse_command(
+                                    &crate::tool_parser::ToolCommandContext {
+                                        tool_name: &tool_name,
+                                        native_name: name.as_deref(),
+                                        title: title.as_deref(),
+                                        category: kind.as_deref(),
+                                        input: &redacted_input,
+                                        locations: locations.as_ref(),
+                                    },
+                                ),
+                            );
+                            if !matches!(
+                                status.as_deref(),
+                                Some("completed" | "failed" | "cancelled")
+                            ) {
+                                if state.started_tool_cards.len() >= MAX_STARTED_TOOL_CARDS {
+                                    state.clear_started_tool_cards_with_retirement();
+                                }
+                                state.started_tool_cards.insert(
+                                    tool_call_id.clone(),
+                                    StartedAcpToolCard {
+                                        turn_id: turn_id.clone(),
+                                        origin,
+                                        checklist_seq: None,
+                                        recognized_checklist: false,
+                                        provisional_steps: None,
+                                        name: name.clone(),
+                                        title: title.clone(),
+                                        kind: kind.clone(),
+                                        input: redacted_input.clone(),
+                                        locations: locations.clone(),
+                                    },
+                                );
+                            }
+                            out.events.push((
+                                false,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::ToolStarted {
+                                        turn_id,
+                                        child_id: None,
+                                        tool_call_id: tool_call_id.clone(),
+                                        tool_name,
+                                        input: redacted_input,
+                                        category: kind.clone(),
+                                        parsed_command,
+                                    },
+                                },
+                            ));
+                        }
+                    } else if state.started_tool_cards.contains_key(&tool_call_id) {
+                        maybe_publish_provisional_card_update_steps(
+                            state,
+                            fence,
+                            &update_params.session_id,
+                            origin,
+                            now,
+                            &tool_call_id,
+                            name.as_deref(),
+                            title.as_deref(),
+                            kind.as_deref(),
+                            status.as_deref(),
+                            raw_input.as_ref(),
+                            args.as_ref(),
+                            &mut out,
+                        );
+                    } else {
+                        let already_suppressed = state.suppressed_update_steps.contains_key(&key);
+                        let has_steps =
+                            super::antigravity::extract_antigravity_task_list(raw_input.as_ref())
+                                .is_some()
+                                || super::antigravity::extract_antigravity_task_list(args.as_ref())
+                                    .is_some();
+                        let orphan_update_steps = !already_suppressed
+                            && super::antigravity::is_antigravity_update_steps(
+                                name.as_deref(),
+                                title.as_deref(),
+                                kind.as_deref(),
+                                has_steps,
+                            );
+                        if already_suppressed || orphan_update_steps {
+                            if orphan_update_steps
+                                && state.retired_provisional_checklist_keys.contains(&key)
+                            {
+                                state.retire_suppressed_key(key);
+                                return out;
+                            }
+                            handle_suppressed_update_steps(
+                                state,
+                                fence,
+                                &update_params.session_id,
+                                origin,
+                                now,
+                                key,
+                                status.as_deref(),
+                                raw_input.as_ref(),
+                                args.as_ref(),
+                                &mut out,
+                            );
+                            return out;
+                        }
+                    }
                 }
                 if origin != EventOrigin::HistoryReplay
                     && matches!(
@@ -2601,6 +3153,7 @@ pub fn normalize_acp_frame(
                 if let Some(card) = refresh_started_tool_card(
                     state,
                     &tool_call_id,
+                    name.as_deref(),
                     title.as_deref(),
                     kind.as_deref(),
                     raw_input.as_ref().or(args.as_ref()),
@@ -2647,7 +3200,7 @@ pub fn normalize_acp_frame(
                     status.as_deref(),
                     Some("completed" | "failed" | "cancelled")
                 ) {
-                    state.started_tool_cards.remove(&tool_call_id);
+                    state.remove_started_tool_card(&tool_call_id);
                 }
                 let raw_content = content;
                 let diff_content = raw_content.as_ref().filter(|c| acp_has_diff(c)).cloned();
@@ -3061,6 +3614,7 @@ pub fn normalize_acp_frame(
                     && state.pending_permissions.is_empty()
                 {
                     if let Some(wake_id) = state.active_detached_wake_id.take() {
+                        state.retire_detached_wake_update_steps();
                         // If a lone one-shot timer drove this detached wake, mark it completed.
                         let one_shot_timers: Vec<String> = state
                             .active_bg_tasks
@@ -3122,7 +3676,8 @@ pub fn normalize_acp_frame(
                 }
             }
             AcpSessionUpdate::Plan { entries } if origin == EventOrigin::LiveTurn => {
-                if let Some(turn_id) = &state.active_turn_id {
+                if let Some(turn_id) = state.active_turn_id.clone() {
+                    state.fence_checklist_for_plan();
                     out.events.push((
                         true,
                         FencedDriverEvent {
@@ -3131,7 +3686,7 @@ pub fn normalize_acp_frame(
                             origin,
                             emitted_at: now,
                             event: DriverEvent::TaskListUpdated {
-                                turn_id: turn_id.clone(),
+                                turn_id,
                                 source_label: "Agent plan".into(),
                                 items: crate::protocol::task_list(&entries, "content"),
                             },
@@ -3511,6 +4066,30 @@ fn acp_child_completed(
             emitted_at,
             event: DriverEvent::Subagent {
                 event: SubagentEvent::Completed { child_id, summary },
+            },
+        },
+    )
+}
+
+/// An Antigravity `update_steps` list as the lead's live task list.
+fn antigravity_task_list_event(
+    fence: &SessionFence,
+    origin: EventOrigin,
+    emitted_at: chrono::DateTime<Utc>,
+    turn_id: String,
+    items: Vec<acr_core::runtime::TaskListItem>,
+) -> (bool, FencedDriverEvent) {
+    (
+        true,
+        FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin,
+            emitted_at,
+            event: DriverEvent::TaskListUpdated {
+                turn_id,
+                source_label: "Antigravity".into(),
+                items,
             },
         },
     )
@@ -3988,6 +4567,929 @@ mod antigravity_wire_tests {
     }
 
     #[test]
+    fn late_update_steps_in_tool_call_update_emits_live_task_list() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let frame = |update: Value| AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({ "sessionId": "sess-1", "update": update })),
+            result: None,
+            error: None,
+        };
+        let task_list = |out: &AcpNormalizeOutput| -> Vec<Vec<TaskListItemStatus>> {
+            out.events
+                .iter()
+                .map(|(_, ev)| match &ev.event {
+                    DriverEvent::TaskListUpdated {
+                        source_label,
+                        items,
+                        ..
+                    } => {
+                        assert_eq!(source_label, "Antigravity");
+                        items.iter().map(|item| item.status).collect()
+                    }
+                    other => panic!("expected only TaskListUpdated, got {other:?}"),
+                })
+                .collect()
+        };
+
+        // The opening frame names the tool but carries no steps yet.
+        let start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-late",
+                "title": "update_steps",
+                "kind": "other",
+                "status": "pending"
+            })),
+        );
+        assert!(start.events.is_empty(), "{:?}", start.events);
+        assert!(state
+            .suppressed_update_steps
+            .contains_key(&tool_call_key("tc-late")));
+
+        // The steps arrive on the update instead.
+        let progress = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-late",
+                "status": "in_progress",
+                "rawInput": {
+                    "steps": [
+                        { "title": "Read file", "status": "done" },
+                        { "title": "Apply fix", "status": "in_progress" }
+                    ]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list(&progress),
+            vec![vec![
+                TaskListItemStatus::Completed,
+                TaskListItemStatus::InProgress
+            ]]
+        );
+
+        let finish = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-late",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [
+                        { "title": "Read file", "status": "done" },
+                        { "title": "Apply fix", "status": "failed" }
+                    ]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list(&finish),
+            vec![vec![
+                TaskListItemStatus::Completed,
+                TaskListItemStatus::Failed
+            ]]
+        );
+        assert!(state.suppressed_update_steps.is_empty());
+
+        // An update for a call never seen before that names `update_steps` is a task list too,
+        // never a stray `ToolCompleted` row.
+        let orphan = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-orphan",
+                "title": "update_steps",
+                "status": "in_progress",
+                "rawInput": { "steps": [{ "title": "Plan", "status": "pending" }] }
+            })),
+        );
+        assert_eq!(task_list(&orphan), vec![vec![TaskListItemStatus::Pending]]);
+        assert!(state
+            .suppressed_update_steps
+            .contains_key(&tool_call_key("tc-orphan")));
+        let orphan_done = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-orphan",
+                "status": "completed"
+            })),
+        );
+        assert!(orphan_done.events.is_empty(), "{:?}", orphan_done.events);
+        assert!(state.suppressed_update_steps.is_empty());
+    }
+
+    fn update_frame(update: Value) -> AcpInboundFrame {
+        AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({ "sessionId": "sess-1", "update": update })),
+            result: None,
+            error: None,
+        }
+    }
+
+    fn task_list_statuses(out: &AcpNormalizeOutput) -> Vec<Vec<TaskListItemStatus>> {
+        out.events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.event {
+                DriverEvent::TaskListUpdated { items, .. } => {
+                    Some(items.iter().map(|item| item.status).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn update_steps_supports_name_field_and_args_fallback_when_raw_input_lacks_steps() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+
+        // Opening `tool_call` with native `name: "update_steps"`, `rawInput: {}`, and `args.steps`.
+        let start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-args-fallback",
+                "name": "update_steps",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {},
+                "args": {
+                    "steps": [
+                        { "title": "Inspect", "status": "done" },
+                        { "title": "Verify", "status": "in_progress" }
+                    ]
+                }
+            })),
+        );
+        assert_eq!(start.events.len(), 1);
+        assert_eq!(
+            task_list_statuses(&start),
+            vec![vec![
+                TaskListItemStatus::Completed,
+                TaskListItemStatus::InProgress
+            ]]
+        );
+
+        // `tool_call_update` with `rawInput: {}` and updated `args.steps`.
+        let update = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-args-fallback",
+                "status": "in_progress",
+                "rawInput": {},
+                "args": {
+                    "steps": [
+                        { "title": "Inspect", "status": "done" },
+                        { "title": "Verify", "status": "done" }
+                    ]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&update),
+            vec![vec![
+                TaskListItemStatus::Completed,
+                TaskListItemStatus::Completed
+            ]]
+        );
+
+        // Explicit empty `rawInput.steps: []` remains authoritative over `args.steps`.
+        let clear = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-args-fallback",
+                "status": "completed",
+                "rawInput": { "steps": [] },
+                "args": {
+                    "steps": [{ "title": "Stale", "status": "pending" }]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&clear),
+            vec![Vec::<TaskListItemStatus>::new()]
+        );
+        assert!(state.suppressed_update_steps.is_empty());
+    }
+
+    #[test]
+    fn newer_update_steps_or_plan_prevents_older_update_steps_from_reverting() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let steps = |status: &str| json!({ "steps": [{ "title": "Deploy", "status": status }] });
+
+        // Call A reports a pending step and stays open.
+        let a_start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-a",
+                "title": "update_steps",
+                "status": "pending",
+                "rawInput": steps("pending")
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&a_start),
+            vec![vec![TaskListItemStatus::Pending]]
+        );
+
+        // Call B replaces the list with the step done.
+        let b_start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-b",
+                "title": "update_steps",
+                "status": "pending",
+                "rawInput": steps("done")
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&b_start),
+            vec![vec![TaskListItemStatus::Completed]]
+        );
+
+        // A's terminal update repeats its older input: no task list, no tool row.
+        let a_finish = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-a",
+                "status": "completed",
+                "rawInput": steps("pending")
+            })),
+        );
+        assert!(a_finish.events.is_empty(), "{:?}", a_finish.events);
+
+        // A newer ACP `plan` snapshot advances the barrier above B as well.
+        let plan_out = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "plan",
+                "entries": [{ "content": "Newer plan item", "status": "in_progress" }]
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&plan_out),
+            vec![vec![TaskListItemStatus::InProgress]]
+        );
+
+        // B completing after the newer `plan` must not overwrite the plan.
+        let b_finish = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-b",
+                "status": "completed",
+                "rawInput": steps("done")
+            })),
+        );
+        assert!(b_finish.events.is_empty(), "{:?}", b_finish.events);
+        assert!(state.suppressed_update_steps.is_empty());
+
+        // A brand-new call C opened after the plan can still publish newer steps.
+        let c_start = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-c",
+                "title": "update_steps",
+                "status": "completed",
+                "rawInput": steps("done")
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&c_start),
+            vec![vec![TaskListItemStatus::Completed]]
+        );
+    }
+
+    #[test]
+    fn cancelled_or_failed_newer_update_steps_does_not_publish_or_block_earlier_call() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+
+        // Call A opens at seq 1 waiting for its steps payload.
+        let a_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-wait-a",
+                "title": "update_steps",
+                "status": "pending"
+            })),
+        );
+        assert!(a_open.events.is_empty(), "{:?}", a_open.events);
+
+        // Newer call B opens at seq 2 and cancels with an empty steps array: must not publish
+        // or advance `last_published_checklist_seq`.
+        let b_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-cancel-b",
+                "title": "update_steps",
+                "status": "pending"
+            })),
+        );
+        assert!(b_open.events.is_empty(), "{:?}", b_open.events);
+        let b_cancel = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-cancel-b",
+                "status": "cancelled",
+                "rawInput": { "steps": [] }
+            })),
+        );
+        assert!(b_cancel.events.is_empty(), "{:?}", b_cancel.events);
+        assert_eq!(state.last_published_checklist_seq, 0);
+
+        // Call A now delivers its steps and publishes cleanly.
+        let a_steps = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-wait-a",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [{ "title": "Finish batch", "status": "done" }]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&a_steps),
+            vec![vec![TaskListItemStatus::Completed]]
+        );
+    }
+
+    #[test]
+    fn delayed_prior_turn_and_replay_update_steps_are_discarded_in_new_turn() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.quarantining_load_replay = true;
+        state.active_turn_id = None;
+
+        // 1) `update_steps` opened during `HistoryReplay` is retired immediately.
+        let replay_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-replay",
+                "title": "update_steps",
+                "status": "pending",
+                "rawInput": { "steps": [{ "title": "Replay", "status": "pending" }] }
+            })),
+        );
+        assert!(replay_open.events.is_empty(), "{:?}", replay_open.events);
+        assert!(state
+            .retired_suppressed_keys
+            .contains(&tool_call_key("tc-replay")));
+
+        // Turn 1 begins and opens an `update_steps` call that stays open until turn end.
+        state.quarantining_load_replay = false;
+        state.active_turn_id = Some("turn-1".into());
+        let late_replay = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-replay",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Replay", "status": "done" }] }
+            })),
+        );
+        assert!(late_replay.events.is_empty(), "{:?}", late_replay.events);
+
+        let t1_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-turn-1",
+                "title": "update_steps",
+                "status": "pending",
+                "rawInput": { "steps": [{ "title": "Turn 1", "status": "pending" }] }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&t1_open),
+            vec![vec![TaskListItemStatus::Pending]]
+        );
+
+        // 2) Turn 1 ends and Turn 2 begins with its own checklist.
+        state.end_turn_update_steps();
+        state.started_tool_cards.clear();
+        state.active_turn_id = Some("turn-2".into());
+
+        let t2_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-turn-2",
+                "title": "update_steps",
+                "status": "in_progress",
+                "rawInput": { "steps": [{ "title": "Turn 2", "status": "done" }] }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&t2_open),
+            vec![vec![TaskListItemStatus::Completed]]
+        );
+
+        // Delayed unnamed completion for Turn 1's suppressed call produces zero events.
+        let delayed = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-turn-1",
+                "status": "completed"
+            })),
+        );
+        assert!(delayed.events.is_empty(), "{:?}", delayed.events);
+    }
+
+    #[test]
+    fn standalone_autonomous_wake_update_steps_registers_wake_and_settles_on_usage_update() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.active_turn_id = None;
+        state.vendor_uses_usage_for_wake_completion = true;
+
+        let wake_steps = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-wake-only-steps",
+                "title": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Wake step", "status": "done" }] }
+            })),
+        );
+        assert!(wake_steps.events.is_empty(), "{:?}", wake_steps.events);
+        assert!(state.active_detached_wake_id.is_some());
+
+        let wake_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-wake-steps-in-progress",
+                "name": "update_steps",
+                "status": "in_progress"
+            })),
+        );
+        assert!(wake_open.events.is_empty(), "{:?}", wake_open.events);
+        assert!(state.active_detached_wake_id.is_some());
+        assert_eq!(
+            state
+                .suppressed_update_steps
+                .get(&tool_call_key("tc-wake-steps-in-progress")),
+            Some(&0)
+        );
+
+        let usage_done = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "usage_update",
+                "used": 100,
+                "size": 1000
+            })),
+        );
+        assert!(usage_done.events.iter().any(|(_, ev)| {
+            ev.origin == EventOrigin::AutonomousWake
+                && matches!(
+                    &ev.event,
+                    DriverEvent::TurnTerminal {
+                        outcome: TurnOutcome::Completed,
+                        ..
+                    }
+                )
+        }));
+        assert!(state.active_detached_wake_id.is_none());
+        assert!(state.suppressed_update_steps.is_empty());
+        assert!(state
+            .retired_suppressed_keys
+            .contains(&tool_call_key("tc-wake-steps-in-progress")));
+
+        // Delayed duplicate `tool_call` for the retired wake call with no active turn must not open a new wake.
+        state.active_turn_id = None;
+        let delayed_wake_tool_call = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-wake-steps-in-progress",
+                "name": "update_steps",
+                "status": "completed"
+            })),
+        );
+        assert!(delayed_wake_tool_call.events.is_empty());
+        assert!(state.active_detached_wake_id.is_none());
+
+        // Delayed completion for that wake call during a subsequent live turn stays discarded.
+        state.active_turn_id = Some("turn-after-wake".into());
+        let delayed_wake_done = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-wake-steps-in-progress",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Stale wake step", "status": "done" }] }
+            })),
+        );
+        assert!(delayed_wake_done.events.is_empty());
+    }
+
+    #[test]
+    fn file_edits_and_diffs_ending_in_update_steps_are_never_suppressed() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+
+        let edit = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-edit-update-steps-file",
+                "title": "Edit file /repo/update_steps",
+                "kind": "edit",
+                "status": "completed",
+                "rawInput": {
+                    "Path": "/repo/update_steps",
+                    "Target": "old",
+                    "Replacement": "new"
+                }
+            })),
+        );
+        assert!(task_list_statuses(&edit).is_empty());
+        assert!(edit.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::FileEdited { path, before, after, .. }
+                if path == "/repo/update_steps"
+                    && before.as_deref() == Some("old")
+                    && after.as_deref() == Some("new")
+        )));
+
+        let diff_call = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-diff-update-steps",
+                "title": "update_steps",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "src/update_steps",
+                    "oldText": "before\n",
+                    "newText": "after\n"
+                }]
+            })),
+        );
+        assert!(task_list_statuses(&diff_call).is_empty());
+        assert!(diff_call.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::FileEdited { path, .. } if path == "src/update_steps"
+        )));
+
+        // A suppressed `update_steps` call that later delivers a diff emits ToolStarted + FileEdited + ToolCompleted.
+        let suppressed_open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-suppressed-then-diff",
+                "title": "update_steps",
+                "status": "in_progress"
+            })),
+        );
+        assert!(suppressed_open.events.is_empty());
+
+        let diff_override = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-suppressed-then-diff",
+                "title": "Edit file /repo/update_steps",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "src/override.rs",
+                    "oldText": "a\n",
+                    "newText": "b\n"
+                }]
+            })),
+        );
+        assert!(diff_override.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "tc-suppressed-then-diff"
+        )));
+        assert!(diff_override.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::FileEdited { path, .. } if path == "src/override.rs"
+        )));
+        assert!(diff_override.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::ToolCompleted { tool_call_id, succeeded: true, .. }
+                if tool_call_id == "tc-suppressed-then-diff"
+        )));
+    }
+
+    #[test]
+    fn provisional_card_update_steps_publishes_checklist_and_settles_and_cap_evicts_oldest() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+
+        let open = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-provisional-steps",
+                "kind": "other",
+                "status": "in_progress"
+            })),
+        );
+        assert!(open.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::ToolStarted { tool_call_id, .. } if tool_call_id == "tc-provisional-steps"
+        )));
+
+        let done = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-provisional-steps",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [{ "title": "Finish check", "status": "done" }]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&done),
+            vec![vec![acr_core::runtime::TaskListItemStatus::Completed]]
+        );
+        assert!(done.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::ToolCompleted { tool_call_id, succeeded: true, .. }
+                if tool_call_id == "tc-provisional-steps"
+        )));
+        assert!(!state.started_tool_cards.contains_key("tc-provisional-steps"));
+
+        assert!(state
+            .retired_suppressed_keys
+            .contains(&tool_call_key("tc-provisional-steps")));
+
+        // Delayed named update for the settled provisional checklist card is discarded.
+        let delayed_after_settle = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-provisional-steps",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [{ "title": "Stale resend", "status": "pending" }]
+                }
+            })),
+        );
+        assert!(delayed_after_settle.events.is_empty());
+
+        // Evicts oldest suppressed call into retired_suppressed_keys when reaching 256 cap.
+        for i in 0..=MAX_SUPPRESSED_UPDATE_STEPS {
+            let key = tool_call_key(&format!("tc-cap-{i}"));
+            let _ = state.alloc_suppressed_update_steps_seq(key);
+        }
+        assert_eq!(state.suppressed_update_steps.len(), MAX_SUPPRESSED_UPDATE_STEPS);
+        assert!(!state
+            .suppressed_update_steps
+            .contains_key(&tool_call_key("tc-cap-0")));
+        assert!(state
+            .retired_suppressed_keys
+            .contains(&tool_call_key("tc-cap-0")));
+        assert!(state
+            .suppressed_update_steps
+            .contains_key(&tool_call_key(&format!("tc-cap-{MAX_SUPPRESSED_UPDATE_STEPS}"))));
+    }
+
+    #[test]
+    fn provisional_card_enforces_origin_order_stored_input_recovery_and_turn_end_retirement() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+
+        // 1) Replay provisional card must not publish when updated in a later live turn.
+        state.active_turn_id = None;
+        state.quarantining_load_replay = true;
+        let _ = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-replay-provisional",
+                "kind": "other",
+                "status": "in_progress"
+            })),
+        );
+        state.quarantining_load_replay = false;
+        state.active_turn_id = Some("turn-1".into());
+        let replay_update = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-replay-provisional",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Replay step", "status": "done" }] }
+            })),
+        );
+        assert!(task_list_statuses(&replay_update).is_empty());
+
+        // 2) Live provisional card with `rawInput: {}` + `args.steps` recovers `provisional_steps`
+        // when name arrives late, and retains `recognized_checklist` on subsequent unnamed step updates.
+        let _ = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-recover-input",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {},
+                "args": { "steps": [{ "title": "Recovered step", "status": "in_progress" }] }
+            })),
+        );
+        let recovered = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-recover-input",
+                "name": "update_steps",
+                "status": "in_progress"
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&recovered),
+            vec![vec![acr_core::runtime::TaskListItemStatus::InProgress]]
+        );
+        let unnamed_followup = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-recover-input",
+                "status": "in_progress",
+                "rawInput": { "steps": [{ "title": "Recovered step", "status": "done" }] }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&unnamed_followup),
+            vec![vec![acr_core::runtime::TaskListItemStatus::Completed]]
+        );
+
+        // 2b) Unrecognized provisional card from Turn 1 is fenced at turn end against late orphan `update_steps`.
+        let _ = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-unrecognized-provisional",
+                "kind": "other",
+                "status": "in_progress"
+            })),
+        );
+
+        // 3) Older provisional card A must not overwrite newer update_steps B.
+        let _ = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-older-provisional",
+                "kind": "other",
+                "status": "in_progress"
+            })),
+        );
+        let newer_b = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-newer-b",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Newer B", "status": "done" }] }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&newer_b),
+            vec![vec![acr_core::runtime::TaskListItemStatus::Completed]]
+        );
+        let older_a_done = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-older-provisional",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Older A", "status": "pending" }] }
+            })),
+        );
+        assert!(task_list_statuses(&older_a_done).is_empty());
+        assert!(older_a_done.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::ToolCompleted { tool_call_id, succeeded: true, .. }
+                if tool_call_id == "tc-older-provisional"
+        )));
+
+        // 4) Unsettled recognized provisional card (`tc-recover-input`) is retired at turn end.
+        state.end_turn_update_steps();
+        state.started_tool_cards.clear();
+        state.active_turn_id = Some("turn-2".into());
+        assert!(state
+            .retired_suppressed_keys
+            .contains(&tool_call_key("tc-recover-input")));
+        let delayed_in_turn2 = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-recover-input",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Stale turn 1", "status": "pending" }] }
+            })),
+        );
+        assert!(delayed_in_turn2.events.is_empty());
+
+        // 5) Unrecognized provisional card from Turn 1 cannot publish as an orphan `update_steps` in Turn 2.
+        assert!(state
+            .retired_provisional_checklist_keys
+            .contains(&tool_call_key("tc-unrecognized-provisional")));
+        let delayed_unrecognized_in_turn2 = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-unrecognized-provisional",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Stale unrecognized turn 1", "status": "pending" }] }
+            })),
+        );
+        assert!(delayed_unrecognized_in_turn2.events.is_empty());
+        assert!(state
+            .retired_suppressed_keys
+            .contains(&tool_call_key("tc-unrecognized-provisional")));
+    }
+
+    #[test]
     fn antigravity_file_edit_without_acp_diff_emits_file_edited_from_worktree_and_raw_input() {
         let dir = crate::trait_def::attachment_fixture::TempDir::create();
         let file_path = dir.0.join("notes.txt");
@@ -4121,7 +5623,7 @@ mod antigravity_wire_tests {
             out.events.first().map(|(_, ev)| &ev.event),
             Some(DriverEvent::ToolStarted { .. })
         ));
-        assert!(state.suppressed_tool_call_ids.is_empty());
+        assert!(state.suppressed_update_steps.is_empty());
     }
 
     #[test]

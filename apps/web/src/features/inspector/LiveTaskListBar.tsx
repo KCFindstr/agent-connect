@@ -4,7 +4,7 @@
  * lists every step in a short scrollable column.
  */
 import type { LiveTaskList, TaskListItemStatus } from "@acr/shared-types";
-import { CheckCircle2, ChevronDown, ChevronUp, Circle, ListChecks, Loader2, type LucideIcon } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronUp, Circle, CircleX, ListChecks, Loader2, type LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId, useState } from "react";
 
@@ -15,11 +15,14 @@ const STATUS_META: Readonly<Record<TaskListItemStatus, { icon: LucideIcon; label
   completed: { icon: CheckCircle2, label: "chat.taskList.completed", iconClass: "text-mint", textClass: "text-ink-muted line-through decoration-ink-muted/50" },
   in_progress: { icon: Loader2, label: "chat.taskList.inProgress", iconClass: "pcr-spin text-sky", textClass: "font-bold text-ink" },
   pending: { icon: Circle, label: "chat.taskList.pending", iconClass: "text-ink-muted/70", textClass: "text-ink-soft" },
+  failed: { icon: CircleX, label: "chat.taskList.failed", iconClass: "text-rose-deep", textClass: "text-ink-muted" },
 };
 
 const KNOWN_SOURCE_LABELS: Readonly<Record<string, TranslationKey>> = {
   "agent plan": "chat.taskList.source.agentPlan",
   "codex plan": "chat.taskList.source.codexPlan",
+  antigravity: "chat.taskList.source.antigravity",
+  todowrite: "chat.taskList.source.todoWrite",
 };
 
 export interface LiveTaskListBarProps {

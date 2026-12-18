@@ -2,6 +2,7 @@
  * Pocket stats: one summary card per ledger (never summed across ledgers), quick appearance controls,
  * Companion session controls, and shortcuts into the full Treasury and Settings.
  */
+import type { AccountQuotaRecord } from "@acr/shared-types";
 import { LockKeyhole, LogOut, Settings, Trophy } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useMemo } from "react";
@@ -13,7 +14,7 @@ import { guildCoins, selectLocale, useGuildStore, useUiStore } from "../../store
 import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildSelect, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import { familyName, providerName } from "../stats/ledgerMeta";
-import { quotaProvider, windowLabel } from "../stats/quotaMath";
+import { formatQuotaPercent, quotaLeft, quotaProvider, windowLabel } from "../stats/quotaMath";
 import { dedupeUsage, usageTotals } from "../stats/usageMath";
 
 function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; children: ReactNode }): ReactElement {
@@ -34,7 +35,16 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
   const lightingMood = useUiStore((state) => state.lightingMood);
   const ui = useUiStore.getState;
   const totals = useMemo(() => usageTotals(dedupeUsage(ledgers?.usageSamples ?? [])), [ledgers]);
-  const hottestQuota = useMemo(() => [...(ledgers?.accountQuotas ?? [])].filter((record) => record.utilization !== null).sort((a, b) => (b.utilization ?? 0) - (a.utilization ?? 0))[0] ?? null, [ledgers]);
+  // The window with the least left, among readings that carry a number.
+  const hottestQuota = useMemo(
+    () =>
+      (ledgers?.accountQuotas ?? []).reduce<{ record: AccountQuotaRecord; left: number } | null>((lowest, record) => {
+        if (record.confidence === "unavailable" || record.utilization === null) return lowest;
+        const left = quotaLeft(record.utilization);
+        return lowest === null || left < lowest.left ? { record, left } : lowest;
+      }, null),
+    [ledgers],
+  );
   const fullestContext = useMemo(() => [...(ledgers?.sessionContexts ?? [])].sort((a, b) => b.fillRatio - a.fillRatio)[0] ?? null, [ledgers]);
   const topCareer = useMemo(() => [...(ledgers?.modelCareers ?? [])].sort((a, b) => b.coinsBalance - a.coinsBalance)[0] ?? null, [ledgers]);
   const seatName = useGuildStore((state) => state.snapshot?.seats.find((seat) => seat.seatId === fullestContext?.seatId)?.displayName ?? null);
@@ -54,7 +64,15 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
       <div className="grid grid-cols-2 gap-2">
         <LedgerCard title={t("ledgers.accountQuota")} tab="quotas">
           {hottestQuota ? (
-            <GuildGaugeBar size="sm" value={hottestQuota.utilization} label={`${providerName(quotaProvider(hottestQuota.provider))}, ${windowLabel(t, hottestQuota.limitBucket)}`} />
+            <GuildGaugeBar
+              size="sm"
+              tone="mint"
+              lowIsBad
+              noWrapValue
+              value={hottestQuota.left}
+              valueText={t("ledgers.quotaLeft", { value: formatQuotaPercent(hottestQuota.left, locale) })}
+              label={`${providerName(quotaProvider(hottestQuota.record.provider))}, ${windowLabel(t, hottestQuota.record.limitBucket)}`}
+            />
           ) : (
             <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
           )}

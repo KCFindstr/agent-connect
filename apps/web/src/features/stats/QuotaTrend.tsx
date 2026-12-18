@@ -10,7 +10,7 @@ import { readAllPages } from "../shared/pages";
 import { useClientQuery, useReloadOn } from "../shared/useClientQuery";
 import { useNow } from "../shared/useNow";
 import type { QuotaPoint } from "./quotaMath";
-import { forecastQuota, pointRuns, quotaLeft, quotaPoints, trendSpan, windowLength } from "./quotaMath";
+import { forecastQuota, formatQuotaPercent, pointRuns, quotaLeft, quotaPoints, trendSpan, windowLength } from "./quotaMath";
 
 const HEIGHT = 84;
 const DAY = 86_400_000;
@@ -55,11 +55,11 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
   const goal = forecast.kind === "full" && forecast.rate > 0 ? { at: forecast.at, used: 1 } : forecast.kind === "below" && reset !== null ? { at: reset, used: forecast.used } : null;
   const when = new Intl.DateTimeFormat(locale, span > DAY ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
   const edge = new Intl.DateTimeFormat(locale, span > DAY ? { month: "short", day: "numeric" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
-  const percent = (used: number): string => t("common.percent", { value: Math.round(quotaLeft(used) * 100) });
+  const percent = (used: number): string => t("common.percent", { value: formatQuotaPercent(quotaLeft(used), locale) });
   const current = active === null ? undefined : points[active];
   const sentence =
     forecast.kind === "full" ? (forecast.rate === 0 ? t("stats.quota.forecast.full") : t("stats.quota.forecast.reached", { time: when.format(forecast.at), early: formatDuration(locale, Math.max(0, (reset ?? forecast.at) - forecast.at)) }))
-    : forecast.kind === "below" ? t("stats.quota.forecast.below", { value: Math.round(quotaLeft(forecast.used) * 100) })
+    : forecast.kind === "below" ? t("stats.quota.forecast.below", { value: formatQuotaPercent(quotaLeft(forecast.used), locale) })
     : forecast.kind === "steady" ? t("stats.quota.forecast.steady")
     : null;
 
@@ -116,7 +116,7 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
                 className="pointer-events-none absolute bottom-full z-10 mb-1 w-max -translate-x-1/2 rounded-lg border-2 border-gold/70 bg-parchment-elevated px-2 py-1 text-center text-[12px] leading-snug text-ink shadow-md"
                 style={{ left: `clamp(4rem, ${x(current.at)}%, calc(100% - 4rem))` }}
               >
-                <span className="block font-extrabold">{t("ledgers.quotaLeft", { value: Math.round(quotaLeft(current.used) * 100) })}</span>
+                <span className="block font-extrabold">{t("ledgers.quotaLeft", { value: formatQuotaPercent(quotaLeft(current.used), locale) })}</span>
                 <span className="block text-ink-muted">{when.format(current.at)}</span>
               </span>
             </>

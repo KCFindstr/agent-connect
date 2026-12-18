@@ -13,7 +13,6 @@ import type {
 } from "@acr/shared-types";
 import { Clock, Coins, Cpu, Gauge, Users } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
 
 import type { NameplateHoverStats, NameplateQuotaRow, OverlayStateTone } from "../../campus/types";
 import type { TranslateFn } from "../../i18n";
@@ -21,7 +20,7 @@ import { useI18n } from "../../i18n";
 import { dedupeUsage, usageTotals, type FourLedgersSnapshot } from "../../services";
 import { liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "../../stores/selectors";
 import { GuildAssetIcon, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
-import { windowName } from "../stats/quotaMath";
+import { formatQuotaPercent, windowName } from "../stats/quotaMath";
 import { formatCompact, formatUsd } from "./format";
 import { splitCountdownDays, useNow } from "./useNow";
 
@@ -97,7 +96,7 @@ export function buildAgentHoverStats(
           const remaining = validUtilization(rec.confidence, rec.utilization);
           return {
             bucket: formatQuotaBucketShort(rec.limitBucket),
-            remainingPct: remaining !== null ? Math.max(0, Math.min(100, Math.round(remaining * 100))) : null,
+            remainingPct: remaining !== null ? Math.max(0, Math.min(100, remaining * 100)) : null,
             resetsAt: rec.resetsAt,
             observedAt: rec.observedAt ?? null,
             confidence: remaining !== null ? rec.confidence : ("unavailable" as const),
@@ -305,7 +304,7 @@ export function AgentHoverCardContent({
 }: AgentHoverCardContentProps): ReactElement {
   const { t, locale } = useI18n();
   const now = useNow(15_000);
-  const percent = useMemo(() => new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }), [locale]);
+  const percent = (left: number): string => t("common.percent", { value: formatQuotaPercent(left, locale) });
   const shape = podShapeGlyph ? (parseShapeGlyph(podShapeGlyph) ?? "circle") : null;
   const stateLabel = stats.paused ? t("seat.paused") : t(`campus.state.${overlayStateKey(stateTone)}`);
   const duration = formatDurationCompact(t, stats.sinceIso, now);
@@ -324,11 +323,11 @@ export function AgentHoverCardContent({
           : row.confidence === "estimated"
             ? t("ledgers.confidence.estimated")
             : null;
-    const valueText = row.remaining === null ? "—" : t("hud.party.usage.remaining", { percent: percent.format(row.remaining) });
+    const valueText = row.remaining === null ? "—" : t("hud.party.usage.remaining", { percent: percent(row.remaining) });
     const accessible =
       row.remaining === null
         ? t("campus.nameplate.quotaUnavailable", { bucket: label })
-        : `${t("hud.party.usage.remainingSummary", { bucket: label, percent: percent.format(row.remaining) })}${reset.text ? ` · ${reset.text}` : ""}${confidenceTag ? ` (${confidenceTag})` : ""}`;
+        : `${t("hud.party.usage.remainingSummary", { bucket: label, percent: percent(row.remaining) })}${reset.text ? ` · ${reset.text}` : ""}${confidenceTag ? ` (${confidenceTag})` : ""}`;
     return { row, label, reset, confidenceTag, valueText, accessible };
   });
 

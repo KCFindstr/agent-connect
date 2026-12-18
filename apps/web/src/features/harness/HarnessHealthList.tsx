@@ -21,7 +21,7 @@ import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, GuildTe
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
 import { RepoPathInput } from "../shared/RepoPathInput";
-import { quotaLeft } from "../stats/quotaMath";
+import { formatQuotaPercent, quotaLeft } from "../stats/quotaMath";
 import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, formatQuotaWindowLabel, healthAdvice, isUsable, signInCommand } from "./harnessModel";
 
 function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
@@ -184,7 +184,7 @@ export function HarnessSignInControls({
 }
 
 function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health: HarnessHealth | null; footer: ReactNode }): ReactElement {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { relative } = useFormatters();
   const family = HARNESS_FAMILY[harness];
   const name = t(`settings.harness.name.${harness}`);
@@ -226,7 +226,7 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
           {health.quota.map((quota) => {
             const label = formatQuotaWindowLabel(t, quota);
             const left = quota.usedPercent === null ? null : quotaLeft(quota.usedPercent / 100);
-            const leftText = left === null ? null : t("ledgers.quotaLeft", { value: Math.round(left * 100) });
+            const leftText = left === null ? null : t("ledgers.quotaLeft", { value: formatQuotaPercent(left, locale) });
             return (
               <GuildGaugeBar
                 key={`${quota.label}:${quota.windowMinutes ?? ""}`}

@@ -4018,10 +4018,11 @@ impl RuntimeManager {
             .iter()
             .map(|item| {
                 let check = if item.status == Completed { "x" } else { " " };
-                let active = if item.status == InProgress {
-                    "**(in progress)** "
-                } else {
-                    ""
+                // Older readers still see these marked lines as unchecked steps.
+                let active = match item.status {
+                    InProgress => "**(in progress)** ",
+                    Failed => "**(failed)** ",
+                    Pending | Completed => "",
                 };
                 let mut content = String::new();
                 for ch in item.content.chars() {
@@ -4032,6 +4033,11 @@ impl RuntimeManager {
                         content.push('\\');
                     }
                     content.push(ch);
+                }
+                // Older builds marked a failed step with a bare ` (failed)` suffix, which readers
+                // still honour on old posts. Escape a literal one so it stays part of the text.
+                if content.ends_with(" (failed)") {
+                    content.insert(content.len() - "(failed)".len(), '\\');
                 }
                 format!("- [{check}] {active}{content}")
             })
@@ -6199,6 +6205,37 @@ mod health_tests {
         assert!(board.native_projection_posts[0]
             .content_md
             .starts_with("- [ ] **(in progress)**"));
+
+        list.items.push(TaskListItem {
+            content: "Deploy".into(),
+            status: TaskListItemStatus::Failed,
+        });
+        list.updated_at += chrono::Duration::milliseconds(1);
+        runtime.update_live_task_list(&seat, list.clone()).await;
+        let board = daemon
+            .get_whiteboard_snapshot(&seat.project_id)
+            .await
+            .unwrap();
+        assert!(board.native_projection_posts[0]
+            .content_md
+            .ends_with("\n- [ ] **(failed)** Deploy"));
+        list.items.pop();
+
+        // A pending step whose own title ends in "(failed)" keeps it as escaped text.
+        list.items.push(TaskListItem {
+            content: "Retry deployment (failed)".into(),
+            status: TaskListItemStatus::Pending,
+        });
+        list.updated_at += chrono::Duration::milliseconds(1);
+        runtime.update_live_task_list(&seat, list.clone()).await;
+        let board = daemon
+            .get_whiteboard_snapshot(&seat.project_id)
+            .await
+            .unwrap();
+        assert!(board.native_projection_posts[0]
+            .content_md
+            .ends_with("\n- [ ] Retry deployment \\(failed)"));
+        list.items.pop();
 
         list.items[0].status = TaskListItemStatus::Completed;
         list.updated_at += chrono::Duration::milliseconds(1);

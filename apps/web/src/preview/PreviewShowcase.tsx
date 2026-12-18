@@ -9,6 +9,7 @@ import { Coins, ScrollText, Sparkles } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";
 
+import { formatQuotaPercent } from "../features/stats/quotaMath";
 import { useI18n } from "../i18n";
 import type { GuildButtonVariant, GuildTabItem } from "../ui";
 import {
@@ -130,11 +131,19 @@ export function ControlsShowcase(): ReactElement {
 }
 
 export function LedgerShowcase(): ReactElement {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const quotaRemaining = 0.5825;
   return (
     <GuildPanel title={t("ledgers.title")} headerIcon={<GuildAssetIcon name="coin" size={22} />}>
       <div className="flex flex-col gap-4">
-        <GuildGaugeBar label={t("ledgers.accountQuota")} value={0.42} tone="sky" segments={10} />
+        <GuildGaugeBar
+          label={t("ledgers.accountQuota")}
+          value={quotaRemaining}
+          valueText={t("ledgers.quotaLeft", { value: formatQuotaPercent(quotaRemaining, locale) })}
+          tone="mint"
+          lowIsBad
+          segments={10}
+        />
         <GuildGaugeBar
           label={t("ledgers.sessionContext")}
           value={162_000}

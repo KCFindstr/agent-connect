@@ -239,7 +239,7 @@ export interface PromptOptions {
   steer: { supported: boolean; files: boolean };
   attachments: Record<AttachmentKind, "native" | "path" | "none"> | null;
 }
-export type TaskListItemStatus = "pending" | "in_progress" | "completed";
+export type TaskListItemStatus = "pending" | "in_progress" | "completed" | "failed";
 
 export interface TaskListItem {
   content: string;

@@ -11,7 +11,7 @@ import { nextPageCursor } from "../shared/usePagedQuery";
 import { formatDuration } from "../shared/format";
 import { readAllPages } from "../shared/pages";
 import { dailyColumns } from "./ProviderUsageSection";
-import { forecastQuota, mergeQuotaWindows, pointRuns, quotaPoints, windowLabel, windowLength, windowName } from "./quotaMath";
+import { forecastQuota, formatQuotaPercent, mergeQuotaWindows, pointRuns, quotaLeft, quotaPoints, windowLabel, windowLength, windowName } from "./quotaMath";
 import { outcomeOf, statesOf, summarizeTurns } from "./turnMath";
 import { groupKeysFor, reportOf, slicesOf, usageRowsCsv } from "./usageQuery";
 
@@ -146,6 +146,35 @@ export async function runHistoryMathTests(): Promise<{ passed: number }> {
   resolveFirst(page("stale"));
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   assert(calls.join() === "first,latest" && results.join() === "latest", "the new query runs after the stale answer is dropped");
+  passed += 1;
+
+  // Quota percents keep at most two decimals, drop trailing zeros, and stay inside 0–100.
+  {
+    const cases: [number, string][] = [
+      [1, "100"],
+      [0.992, "99.2"],
+      [0.12345, "12.35"],
+      [0.5, "50"],
+      [0.0001, "0.01"],
+      [0.00004, "0"],
+      [0.99999, "100"],
+      [0, "0"],
+      [-0, "0"],
+      [-0.2, "0"],
+      [1.7, "100"],
+      [Number.NaN, "0"],
+    ];
+    for (const [left, expected] of cases) {
+      const got = formatQuotaPercent(left, "en");
+      assert(got === expected, `formatQuotaPercent(${left}) = ${got}, expected ${expected}`);
+    }
+    assert(formatQuotaPercent(0.12345, "zh-CN") === "12.35", "zh-CN keeps the same digits");
+    assert(formatQuotaPercent(quotaLeft(0.008), "en") === "99.2", "share used turns into share left");
+    assert(formatQuotaPercent(quotaLeft(1.0000001), "en") === "0", "over-full reading shows 0, not -0");
+    // A float tie stored just under the half still rounds like the decimal it stands for.
+    assert(formatQuotaPercent(quotaLeft(0.00255), "en") === "99.75", `float tie: ${formatQuotaPercent(quotaLeft(0.00255), "en")}`);
+    assert(formatQuotaPercent(1.005 / 100, "en") === "1.01", `small tie: ${formatQuotaPercent(1.005 / 100, "en")}`);
+  }
   passed += 1;
 
   return { passed };

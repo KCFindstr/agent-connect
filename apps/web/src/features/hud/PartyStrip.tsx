@@ -30,7 +30,7 @@ import {
   AgentHoverCardContent,
   buildAgentHoverStats,
 } from "../shared/AgentHoverCard";
-import { windowName } from "../stats/quotaMath";
+import { formatQuotaPercent, windowName } from "../stats/quotaMath";
 
 const DRAG_THRESHOLD_PX = 6;
 const LEAD_SIZE = 44;
@@ -47,7 +47,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   const { locale, t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
   const ledgers = useGuildStore((state) => state.ledgers);
-  const percent = useMemo(() => new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }), [locale]);
+  const percent = (left: number): string => t("common.percent", { value: formatQuotaPercent(left, locale) });
   const animation = runtime?.derivedAnimation ?? "idle_sleeping";
   const pod = useMemo(() => snapshot?.projects.find((candidate) => candidate.id === seat.projectId) ?? null, [snapshot, seat.projectId]);
   const liveTimestampsKnown = (snapshot?.schemaVersion ?? 0) > 0;
@@ -79,7 +79,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     reportedRemaining.length > 0
       ? quotaRows
           .filter((row) => row.remaining !== null)
-          .map((row) => t("hud.party.usage.remainingSummary", { bucket: localizeBucket(row.bucket), percent: percent.format(row.remaining!) }))
+          .map((row) => t("hud.party.usage.remainingSummary", { bucket: localizeBucket(row.bucket), percent: percent(row.remaining!) }))
           .join(" · ")
       : t("hud.party.usage.unreported");
   const usage = { ratio: ringRatio, label: usageLabel };
