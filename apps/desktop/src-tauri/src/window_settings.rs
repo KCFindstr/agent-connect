@@ -1106,11 +1106,11 @@ fn deliver_platform_notification(
     })?;
     let app_for_click = app.clone();
     std::thread::spawn(move || {
-        if let Err(err) = handle.wait_for_response(|response| {
+        if let Err(err) = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
             if matches!(
                 response,
-                notify_rust::NotificationResponse::Default
-                    | notify_rust::NotificationResponse::Action(_)
+                &notify_rust::NotificationResponse::Default
+                    | &notify_rust::NotificationResponse::Action(_)
             ) {
                 emit_desktop_notice_clicked(&app_for_click, click_payload);
             }
@@ -1147,11 +1147,11 @@ fn deliver_platform_notification(
     })?;
     let app_for_click = app.clone();
     std::thread::spawn(move || {
-        if let Err(err) = handle.wait_for_response(|response| {
+        if let Err(err) = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
             if matches!(
                 response,
-                notify_rust::NotificationResponse::Default
-                    | notify_rust::NotificationResponse::Action(_)
+                &notify_rust::NotificationResponse::Default
+                    | &notify_rust::NotificationResponse::Action(_)
             ) {
                 emit_desktop_notice_clicked(&app_for_click, click_payload);
             }

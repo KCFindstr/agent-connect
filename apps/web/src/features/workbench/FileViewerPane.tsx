@@ -24,7 +24,7 @@ import type { PreviewMode, WorkspaceFilePreview } from "../shared/documentPrevie
 import { classifyWorkspaceFile, defaultPreviewMode, filePreviewCanFullscreen, filePreviewHasSourceToggle } from "../shared/documentPreview";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
-import { normalizeAbsoluteLocalPath } from "../shared/markdownParser";
+import { normalizeAbsoluteLocalPath, workspaceDocumentDirectory } from "../shared/markdownParser";
 import { RichMenuButton } from "../shared/RichContextMenu";
 import { CommentableMarkdown, PreviewModeToggle, SandboxedHtmlDocument } from "../shared/RichDocumentPreview";
 import { pathBasename, pathExtension, useBase64ObjectUrl, useTextObjectUrl } from "../shared/richMedia";
@@ -129,6 +129,8 @@ interface FileBodyProps extends FileFocus {
 function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, seatId, relPath, reviewKey, target, focusLine, focusEndLine, focusNonce }: FileBodyProps): ReactElement {
   const { t } = useI18n();
   const title = pathBasename(file.relPath);
+  const workspaceRelPath = normalizeAbsoluteLocalPath(relPath) ? undefined : file.relPath;
+  const baseDir = workspaceDocumentDirectory(workspaceRelPath) ?? undefined;
   const source = (text: string, lang: string): ReactElement => (
     <CommentableFileText
       file={file}
@@ -148,13 +150,26 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
       return mode === "source" ? (
         source(preview.text, "markdown")
       ) : (
-        <CommentableMarkdown text={preview.text} reviewKey={reviewKey} target={target} richContext={{ projectId, ...(seatId ? { seatId } : {}) }} />
+        <CommentableMarkdown
+          text={preview.text}
+          reviewKey={reviewKey}
+          target={target}
+          richContext={{ projectId, ...(seatId ? { seatId } : {}), ...(baseDir ? { baseDir } : {}) }}
+        />
       );
     case "html":
       if (mode === "source" || !preview.renderable) return source(preview.text, "html");
       return (
         <div className="flex min-h-0 flex-1 flex-col p-2">
-          {fullscreenOpen ? null : <SandboxedHtmlDocument html={preview.text} title={title} projectId={projectId} seatId={seatId} />}
+          {fullscreenOpen ? null : (
+            <SandboxedHtmlDocument
+              html={preview.text}
+              title={title}
+              projectId={projectId}
+              seatId={seatId}
+              sourceRelPath={workspaceRelPath}
+            />
+          )}
         </div>
       );
     case "svg":
@@ -206,6 +221,7 @@ function FileFullscreen({
   mediaUrl,
   projectId,
   seatId,
+  sourceRelPath,
 }: {
   open: boolean;
   onClose: () => void;
@@ -216,6 +232,7 @@ function FileFullscreen({
   mediaUrl: string | null;
   projectId: ProjectId;
   seatId: SeatId | undefined;
+  sourceRelPath: string | undefined;
 }): ReactElement {
   const title = pathBasename(file.relPath);
   let body: ReactElement | null = null;
@@ -224,7 +241,14 @@ function FileFullscreen({
       mode === "source" ? (
         <CodeLinesView code={preview.text} lang="html" ariaLabel={file.relPath} className="min-h-0 flex-1 rounded-xl" />
       ) : (
-        <SandboxedHtmlDocument html={preview.text} title={title} projectId={projectId} seatId={seatId} onEscape={onClose} />
+        <SandboxedHtmlDocument
+          html={preview.text}
+          title={title}
+          projectId={projectId}
+          seatId={seatId}
+          sourceRelPath={sourceRelPath}
+          onEscape={onClose}
+        />
       );
   } else if ((preview.kind === "image" || preview.kind === "svg") && mediaUrl) {
     body = (
@@ -397,6 +421,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
             mediaUrl={mediaUrl}
             projectId={projectId}
             seatId={seatId}
+            sourceRelPath={normalizeAbsoluteLocalPath(relPath) ? undefined : file.relPath}
           />
         ) : null}
       </>

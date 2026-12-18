@@ -134,47 +134,100 @@ pub(super) fn is_default_app_open_allowed(path: &Path) -> CoreResult<bool> {
             .is_some_and(|ext| supported.extensions.contains(&ext)))
 }
 
-/// OS file manager command for a resolved workspace path: a folder opens itself, while a file is
-/// selected inside its parent folder.
+/// Case-insensitive extensions that macOS LaunchServices treats as executable or installable
+/// package bundles when passed directly to `/usr/bin/open <path>`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_PACKAGE_BUNDLE_EXTENSIONS: &[&str] = &[
+    "app",
+    "bundle",
+    "framework",
+    "pkg",
+    "mpkg",
+    "prefpane",
+    "plugin",
+    "kext",
+    "xpc",
+    "qlgenerator",
+    "saver",
+    "wdgt",
+    "workflow",
+    "action",
+    "scptd",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn is_macos_package_bundle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| MACOS_PACKAGE_BUNDLE_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// Builds the `/usr/bin/open` arguments for macOS reveal operations.
+/// Package bundles (`.app`, `.pkg`, etc.) are revealed with `-R` so Finder selects them without
+/// launching them; ordinary directories open via `-a Finder` so LaunchServices never executes a
+/// bundle.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn macos_reveal_open_args(
+    path: &Path,
+    kind: ContainedEntryKind,
+) -> Vec<std::ffi::OsString> {
+    if kind == ContainedEntryKind::Directory && !is_macos_package_bundle(path) {
+        vec![
+            std::ffi::OsString::from("-a"),
+            std::ffi::OsString::from("Finder"),
+            path.as_os_str().to_os_string(),
+        ]
+    } else {
+        vec![
+            std::ffi::OsString::from("-R"),
+            path.as_os_str().to_os_string(),
+        ]
+    }
+}
+
+/// OS file manager command for a resolved workspace path: a folder opens itself, while a file (or
+/// macOS package bundle) is selected inside its parent folder without executing it.
 pub(super) fn workspace_reveal_command(
     path: &Path,
     kind: ContainedEntryKind,
 ) -> CoreResult<std::process::Command> {
-    if kind == ContainedEntryKind::Directory {
-        #[cfg(windows)]
-        let program = "explorer.exe";
-        #[cfg(target_os = "macos")]
-        let program = "/usr/bin/open";
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        let program = "xdg-open";
-        let mut command = std::process::Command::new(program);
-        command.arg(path);
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.args(macos_reveal_open_args(path, kind));
         return Ok(command);
     }
-    #[cfg(windows)]
-    let command = {
-        use std::os::windows::process::CommandExt;
-        let raw_select = super::windows_explorer_select_raw_arg(&path.to_string_lossy())?;
-        let mut command = std::process::Command::new("explorer.exe");
-        command.raw_arg(raw_select);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let command = {
-        let mut command = std::process::Command::new("/usr/bin/open");
-        command.arg("-R").arg(path);
-        command
-    };
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let command = {
-        let parent = path
-            .parent()
-            .ok_or_else(|| CoreError::NotFound("workspace parent directory".into()))?;
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(parent);
-        command
-    };
-    Ok(command)
+    #[cfg(not(target_os = "macos"))]
+    {
+        if kind == ContainedEntryKind::Directory {
+            #[cfg(windows)]
+            let program = "explorer.exe";
+            #[cfg(not(windows))]
+            let program = "xdg-open";
+            let mut command = std::process::Command::new(program);
+            command.arg(path);
+            return Ok(command);
+        }
+        #[cfg(windows)]
+        let command = {
+            use std::os::windows::process::CommandExt;
+            let raw_select = super::windows_explorer_select_raw_arg(&path.to_string_lossy())?;
+            let mut command = std::process::Command::new("explorer.exe");
+            command.raw_arg(raw_select);
+            command
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let parent = path
+                .parent()
+                .ok_or_else(|| CoreError::NotFound("workspace parent directory".into()))?;
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(parent);
+            command
+        };
+        Ok(command)
+    }
 }
 
 pub(super) fn reveal_workspace_path(path: &Path, kind: ContainedEntryKind) -> CoreResult<()> {
@@ -192,7 +245,7 @@ pub(super) fn open_workspace_root_in_explorer(root: &Path) -> CoreResult<()> {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = std::process::Command::new("/usr/bin/open");
-        command.arg(root);
+        command.args(macos_reveal_open_args(root, ContainedEntryKind::Directory));
         command
     };
     #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -450,6 +503,7 @@ mod tests {
         let (dir, file) = ("/work space/repo/src", "/work space/repo/src/main.rs");
 
         let folder = workspace_reveal_command(Path::new(dir), ContainedEntryKind::Directory).unwrap();
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(args_of(&folder), vec![dir.to_owned()], "a folder opens as itself, never `/select`");
         let selected = workspace_reveal_command(Path::new(file), ContainedEntryKind::File).unwrap();
 
@@ -462,6 +516,10 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             assert_eq!(folder.get_program(), "/usr/bin/open");
+            assert_eq!(
+                args_of(&folder),
+                vec!["-a".to_owned(), "Finder".to_owned(), dir.to_owned()]
+            );
             assert_eq!(args_of(&selected), vec!["-R".to_owned(), file.to_owned()]);
         }
         #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -492,5 +550,67 @@ mod tests {
         ] {
             assert!(!is_default_app_open_allowed(Path::new(blocked)).unwrap(), "{blocked} must not open");
         }
+    }
+
+    #[test]
+    fn macos_reveal_never_launches_package_bundles() {
+        let to_strings = |args: Vec<std::ffi::OsString>| -> Vec<String> {
+            args.into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        for bundle in [
+            "/workspace/Evil.app",
+            "/workspace/Upper.APP",
+            "/workspace/Installer.pkg",
+            "/workspace/Legacy.mpkg",
+            "/workspace/Plug.bundle",
+            "/workspace/Core.framework",
+            "/workspace/Settings.prefPane",
+            "/workspace/Audio.plugin",
+            "/workspace/Driver.kext",
+            "/workspace/Helper.xpc",
+            "/workspace/Preview.qlgenerator",
+            "/workspace/Screen.saver",
+            "/workspace/Dash.wdgt",
+            "/workspace/Auto.workflow",
+            "/workspace/Step.action",
+            "/workspace/Script.scptd",
+        ] {
+            assert!(
+                is_macos_package_bundle(Path::new(bundle)),
+                "{bundle} must be classified as a macOS package bundle"
+            );
+            assert_eq!(
+                to_strings(macos_reveal_open_args(
+                    Path::new(bundle),
+                    ContainedEntryKind::Directory
+                )),
+                vec!["-R".to_owned(), bundle.to_owned()],
+                "{bundle} directory must be revealed with `-R`, never opened directly"
+            );
+        }
+
+        let ordinary = "/workspace/src/components";
+        assert!(!is_macos_package_bundle(Path::new(ordinary)));
+        assert_eq!(
+            to_strings(macos_reveal_open_args(
+                Path::new(ordinary),
+                ContainedEntryKind::Directory
+            )),
+            vec!["-a".to_owned(), "Finder".to_owned(), ordinary.to_owned()],
+            "ordinary directories open via `-a Finder`"
+        );
+
+        let regular_file = "/workspace/src/main.rs";
+        assert_eq!(
+            to_strings(macos_reveal_open_args(
+                Path::new(regular_file),
+                ContainedEntryKind::File
+            )),
+            vec!["-R".to_owned(), regular_file.to_owned()],
+            "regular files are revealed with `-R`"
+        );
     }
 }

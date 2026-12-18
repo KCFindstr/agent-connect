@@ -1358,6 +1358,8 @@ struct RegisterInlineHtmlBody {
     seat_id: Option<SeatId>,
     html: String,
     allow_external: Option<bool>,
+    strict_offline: Option<bool>,
+    source_rel_path: Option<String>,
 }
 
 async fn register_inline_html_preview_handler(
@@ -1379,6 +1381,8 @@ async fn register_inline_html_preview_handler(
             body.seat_id,
             body.html,
             body.allow_external.unwrap_or(false),
+            body.strict_offline.unwrap_or(false),
+            body.source_rel_path,
             trusted,
         )
         .map(Json)

@@ -1427,6 +1427,8 @@ export function createCompanionClient(): DaemonClient {
               ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
               html: request.html,
               ...(request.allowExternal !== undefined ? { allowExternal: request.allowExternal } : {}),
+              ...(request.strictOffline !== undefined ? { strictOffline: request.strictOffline } : {}),
+              ...(request.sourceRelPath !== undefined ? { sourceRelPath: request.sourceRelPath } : {}),
             },
           },
           isInlineHtmlPreviewHandle,
@@ -1437,7 +1439,7 @@ export function createCompanionClient(): DaemonClient {
         previewId: randomId("inline"),
         url: "",
         hasExternalUrls,
-        externalAllowed: Boolean(request.allowExternal),
+        externalAllowed: request.strictOffline ? false : Boolean(request.allowExternal),
       });
     },
     allowArtifactExternalAssets: (projectId, artifactId) => {

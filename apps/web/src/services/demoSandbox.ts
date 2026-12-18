@@ -1677,7 +1677,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           previewId: randomId("inline"),
           url: "",
           hasExternalUrls,
-          externalAllowed: Boolean(trusted || request.allowExternal),
+          externalAllowed: request.strictOffline ? false : Boolean(trusted || request.allowExternal),
         };
       }),
     allowArtifactExternalAssets: () => respond(() => undefined),

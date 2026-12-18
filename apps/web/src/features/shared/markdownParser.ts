@@ -113,9 +113,24 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-/** Normalizes a safe relative workspace path, returning `null` for absolute, scheme, or traversal paths. */
-export function normalizeSafeRelativePath(
+/** Directory portion of a verified workspace-relative file path (`docs/guide.md` -> `docs`, `README.md` -> `""`), or `null` for absolute/invalid paths. */
+export function workspaceDocumentDirectory(sourceRelPath: string | undefined): string | null {
+  if (!sourceRelPath) return null;
+  if (normalizeAbsoluteLocalPath(sourceRelPath) !== null) return null;
+  const normalized = normalizeSafeRelativePath(sourceRelPath, { allowSpaces: true });
+  if (!normalized) return null;
+  const slash = normalized.lastIndexOf("/");
+  return slash >= 0 ? normalized.slice(0, slash) : "";
+}
+
+/**
+ * Resolves a relative asset path against an optional workspace-relative document directory
+ * (e.g. `docs` + `images/chart.png` -> `docs/images/chart.png`, `docs` + `../sibling.png` -> `sibling.png`).
+ * Rejects absolute paths, URI schemes, NUL/control characters, and any `..` traversal escaping workspace root.
+ */
+export function resolveWorkspaceRelativePath(
   raw: string,
+  baseDir?: string,
   options?: { allowSpaces?: boolean },
 ): string | null {
   if (!raw || raw.length > 512) return null;
@@ -126,15 +141,36 @@ export function normalizeSafeRelativePath(
   }
   if (raw.startsWith("/") || raw.startsWith("\\") || raw.startsWith("//")) return null;
   if (raw.includes(":") || raw.includes("\0")) return null;
-  const slashNormalized = raw.replace(/\\/g, "/");
+
   const segments: string[] = [];
+  if (baseDir) {
+    const normalizedBase = normalizeSafeRelativePath(baseDir, { allowSpaces: true });
+    if (normalizedBase === null) return null;
+    for (const seg of normalizedBase.split("/")) {
+      if (seg) segments.push(seg);
+    }
+  }
+
+  const slashNormalized = raw.replace(/\\/g, "/");
   for (const seg of slashNormalized.split("/")) {
     if (seg === "" || seg === ".") continue;
-    if (seg === "..") return null;
+    if (seg === "..") {
+      if (segments.length === 0) return null;
+      segments.pop();
+      continue;
+    }
     if (options?.allowSpaces && seg.trim() === "") return null;
     segments.push(seg);
   }
   return segments.length > 0 ? segments.join("/") : null;
+}
+
+/** Normalizes a safe relative workspace path, returning `null` for absolute, scheme, or traversal paths. */
+export function normalizeSafeRelativePath(
+  raw: string,
+  options?: { allowSpaces?: boolean },
+): string | null {
+  return resolveWorkspaceRelativePath(raw, undefined, options);
 }
 
 export function normalizeAbsoluteLocalPath(raw: string): string | null {
@@ -315,8 +351,16 @@ export function classifyLinkTarget(rawHref: string): RichLinkTarget | null {
   return null;
 }
 
+export interface MarkdownParseOptions {
+  /** Workspace-relative directory of the source document (e.g. `docs` for `docs/guide.md`). */
+  baseDir?: string;
+}
+
 /** Classifies a markdown image `src` into an allowlisted `MarkdownImageSource`, or `null` if unsafe. */
-export function classifyImageSource(rawSrc: string): MarkdownImageSource | null {
+export function classifyImageSource(
+  rawSrc: string,
+  options?: MarkdownParseOptions,
+): MarkdownImageSource | null {
   let src = rawSrc.trim();
   if (src.startsWith("<") && src.endsWith(">") && src.length >= 2) {
     src = src.slice(1, -1).trim();
@@ -344,7 +388,7 @@ export function classifyImageSource(rawSrc: string): MarkdownImageSource | null 
   // Reject any other scheme (javascript:, data:, vbscript:, mailto:, blob:, etc.).
   if (SCHEME_PREFIX_RE.test(src)) return null;
 
-  const relPath = normalizeSafeRelativePath(src);
+  const relPath = resolveWorkspaceRelativePath(src, options?.baseDir);
   if (!relPath) return null;
   return { kind: "workspace", relPath };
 }
@@ -580,7 +624,11 @@ function findDelimitedClose(
 }
 
 /** Parses inline Markdown into a flat/nested AST in strict O(n) time. */
-export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNode[] {
+export function parseMarkdownInline(
+  input: string,
+  depth = 0,
+  options?: MarkdownParseOptions,
+): MarkdownInlineNode[] {
   if (!input) return [];
   if (depth >= MAX_INLINE_DEPTH) return [{ kind: "text", text: input }];
 
@@ -648,7 +696,7 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
     if (ch === "!" && input[i + 1] === "[") {
       const match = scanLinkOrImage(input, i + 1, limits);
       if (match) {
-        const source = classifyImageSource(match.dest);
+        const source = classifyImageSource(match.dest, options);
         if (source) {
           nodes.push({ kind: "image", alt: match.label, source });
         } else {
@@ -665,7 +713,7 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
       if (match) {
         const target = classifyLinkTarget(match.dest);
         if (target) {
-          const children = parseMarkdownInline(match.label, depth + 1);
+          const children = parseMarkdownInline(match.label, depth + 1, options);
           nodes.push({ kind: "link", target, children });
         } else {
           // Downgrade disallowed schemes safely to plain text.
@@ -690,7 +738,7 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
       if (validOpen && maxPos > i + 2) {
         const close = findDelimitedClose(input, i + 2, delim, maxPos, wordBoundary, limits);
         if (close > i + 2) {
-          nodes.push({ kind: "strong", children: parseMarkdownInline(input.slice(i + 2, close), depth + 1) });
+          nodes.push({ kind: "strong", children: parseMarkdownInline(input.slice(i + 2, close), depth + 1, options) });
           i = close + 2;
           continue;
         }
@@ -705,7 +753,7 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
       if (validOpen && limits.lastDoubleTilde > i + 2) {
         const close = findDelimitedClose(input, i + 2, "~~", limits.lastDoubleTilde, false, limits);
         if (close > i + 2) {
-          nodes.push({ kind: "del", children: parseMarkdownInline(input.slice(i + 2, close), depth + 1) });
+          nodes.push({ kind: "del", children: parseMarkdownInline(input.slice(i + 2, close), depth + 1, options) });
           i = close + 2;
           continue;
         }
@@ -727,7 +775,7 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
       if (validOpen && maxPos > i + 1) {
         const close = findDelimitedClose(input, i + 1, ch, maxPos, wordBoundary, limits);
         if (close > i + 1) {
-          nodes.push({ kind: "em", children: parseMarkdownInline(input.slice(i + 1, close), depth + 1) });
+          nodes.push({ kind: "em", children: parseMarkdownInline(input.slice(i + 1, close), depth + 1, options) });
           i = close + 1;
           continue;
         }
@@ -1132,6 +1180,7 @@ interface ParseContext {
   htmlEmbedCount: number;
   totalBlocks: number;
   truncated: boolean;
+  inlineOptions?: MarkdownParseOptions;
 }
 
 function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: number): MarkdownAstBlock[] {
@@ -1207,7 +1256,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       blocks.push({
         kind: "heading",
         level: heading.level,
-        children: parseMarkdownInline(heading.text),
+        children: parseMarkdownInline(heading.text, 0, ctx.inlineOptions),
       });
       ctx.totalBlocks += 1;
       index += 1;
@@ -1224,7 +1273,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       const children: MarkdownAstBlock[] =
         depth + 1 < MAX_BLOCKQUOTE_DEPTH
           ? parseLinesToBlocks(quotedLines, ctx, depth + 1)
-          : [{ kind: "paragraph", children: parseMarkdownInline(quotedLines.join("\n")) }];
+          : [{ kind: "paragraph", children: parseMarkdownInline(quotedLines.join("\n"), 0, ctx.inlineOptions) }];
       blocks.push({ kind: "blockquote", children });
       ctx.totalBlocks += 1;
       continue;
@@ -1234,7 +1283,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
     const tableStart = canStartTable(line, lines[index + 1]);
     if (tableStart) {
       const colCount = tableStart.headerCells.length;
-      const headers = tableStart.headerCells.map((cell) => parseMarkdownInline(cell));
+      const headers = tableStart.headerCells.map((cell) => parseMarkdownInline(cell, 0, ctx.inlineOptions));
       const rows: MarkdownInlineNode[][][] = [];
       let tableCapped = false;
       index += 2; // consume header + delimiter
@@ -1250,7 +1299,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
           const rawCells = splitTableRow(rowLine);
           const normalizedCells: MarkdownInlineNode[][] = [];
           for (let c = 0; c < colCount; c += 1) {
-            normalizedCells.push(parseMarkdownInline(rawCells[c] ?? ""));
+            normalizedCells.push(parseMarkdownInline(rawCells[c] ?? "", 0, ctx.inlineOptions));
           }
           rows.push(normalizedCells);
         }
@@ -1396,13 +1445,13 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
           if (depth + 1 < MAX_LIST_DEPTH) {
             itemBlocks = parseLinesToBlocks(dedentedNested, ctx, depth + 1);
           } else {
-            itemBlocks = [{ kind: "paragraph", children: parseMarkdownInline(dedentedNested.join("\n")) }];
+            itemBlocks = [{ kind: "paragraph", children: parseMarkdownInline(dedentedNested.join("\n"), 0, ctx.inlineOptions) }];
           }
         }
 
         items.push({
           checked,
-          children: parseMarkdownInline(itemTextLines.join("\n")),
+          children: parseMarkdownInline(itemTextLines.join("\n"), 0, ctx.inlineOptions),
           ...(itemBlocks && itemBlocks.length > 0 ? { blocks: itemBlocks } : {}),
         });
         if (!continueList) break;
@@ -1425,7 +1474,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       paraLines.push(lines[index] ?? "");
       index += 1;
     }
-    const children = parseMarkdownInline(paraLines.join("\n"));
+    const children = parseMarkdownInline(paraLines.join("\n"), 0, ctx.inlineOptions);
     const standalone = extractStandaloneArtifact(children);
     if (standalone) {
       blocks.push({
@@ -1448,12 +1497,20 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
 }
 
 /** Parses Markdown text into a structured AST in strict O(n) time, capped at `MAX_MARKDOWN_CHARS`. */
-export function parseMarkdown(source: string): ParsedMarkdownDocument {
+export function parseMarkdown(
+  source: string,
+  options?: MarkdownParseOptions,
+): ParsedMarkdownDocument {
   const overCap = source.length > MAX_MARKDOWN_CHARS;
   const slice = overCap ? source.slice(0, MAX_MARKDOWN_CHARS) : source;
   const remainderText = overCap ? source.slice(MAX_MARKDOWN_CHARS) : undefined;
   const lines = slice.replace(/\r\n?/g, "\n").split("\n");
-  const ctx: ParseContext = { htmlEmbedCount: 0, totalBlocks: 0, truncated: overCap };
+  const ctx: ParseContext = {
+    htmlEmbedCount: 0,
+    totalBlocks: 0,
+    truncated: overCap,
+    ...(options?.baseDir ? { inlineOptions: { baseDir: options.baseDir } } : {}),
+  };
   const blocks = parseLinesToBlocks(lines, ctx, 0);
   return {
     blocks,

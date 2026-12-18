@@ -15,6 +15,7 @@ import {
 } from "../workbench/PromptAttachmentViewerPane";
 import { formatBytes } from "./format";
 import { openRichContextMenu } from "./RichContextMenu";
+import { canOpenPromptAttachmentExternally } from "./richMenu";
 
 const ICON: Readonly<Record<AttachmentKind, typeof File>> = { image: FileImage, audio: FileAudio, video: FileVideo, pdf: FileText, text: FileText, other: File };
 
@@ -61,7 +62,7 @@ function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElemen
   const url = usePicture(attachment, attachment.kind === "image");
   const workbenchHosted = useUiStore((state) => state.workbenchHosted);
   const canOpenExternally =
-    useGuildStore((state) => state.capabilities.desktopAuthority || state.transportMode !== "companion") &&
+    useGuildStore((state) => canOpenPromptAttachmentExternally(state.transportMode, state.capabilities.desktopAuthority)) &&
     attachment.available;
   const previewable = attachment.available && isAttachmentPreviewableInApp(attachment);
   const canOpen = previewable || canOpenExternally;

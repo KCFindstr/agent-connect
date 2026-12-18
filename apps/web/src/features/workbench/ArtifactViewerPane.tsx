@@ -22,6 +22,7 @@ import { ArtifactFullscreenModal, ArtifactView, canOpenArtifactFullscreen, useAr
 import { ArtifactKindIcon, resolveArtifactProvenance } from "../shared/ArtifactCard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
+import { workspaceDocumentDirectory } from "../shared/markdownParser";
 import { RichMenuButton } from "../shared/RichContextMenu";
 import { CommentableMarkdown, PreviewModeToggle } from "../shared/RichDocumentPreview";
 import { pathExtension } from "../shared/richMedia";
@@ -98,7 +99,15 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
   } else if (content.kind === "markdown" && mode === "source") {
     body = <CommentableSource artifact={artifact} code={content.text} lang="markdown" />;
   } else if (content.kind === "markdown") {
-    body = <CommentableMarkdown text={content.text} reviewKey={reviewKey} target={commentTarget} richContext={{ projectId: artifact.projectId }} />;
+    const baseDir = artifact.provenance?.kind === "generated" ? undefined : (workspaceDocumentDirectory(relPath) ?? undefined);
+    body = (
+      <CommentableMarkdown
+        text={content.text}
+        reviewKey={reviewKey}
+        target={commentTarget}
+        richContext={{ projectId: artifact.projectId, ...(baseDir ? { baseDir } : {}) }}
+      />
+    );
   } else if (content.kind === "text") {
     body = <CommentableSource artifact={artifact} code={content.text} lang={pathExtension(relPath)} />;
   } else {

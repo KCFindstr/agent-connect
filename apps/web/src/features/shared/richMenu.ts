@@ -9,6 +9,7 @@ import { AtSign, ClipboardCopy, Copy, ExternalLink, Eye, FolderOpen, Link, Squar
 
 import type { TranslationKey } from "../../i18n";
 import { toDaemonClientError } from "../../services";
+import type { TransportCapabilities, TransportMode } from "../../services/types";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { pushToast } from "../../ui";
@@ -83,15 +84,36 @@ export const RICH_MENU_ACTIONS: Readonly<Record<RichMenuActionId, { icon: Lucide
   mentionInChat: { icon: AtSign, labelKey: "richMenu.mentionInChat", group: 3 },
 };
 
+/** Whether the active transport supports opening a prompt attachment outside the app. */
+export function canOpenPromptAttachmentExternally(
+  transportMode: TransportMode,
+  desktopAuthority: boolean,
+): boolean {
+  return transportMode !== "demo" && (desktopAuthority || transportMode !== "companion");
+}
+
+/** Pure host-capability builder for rich context and pane overflow menus. */
+export function richMenuCapabilitiesFor(input: {
+  workbenchHosted: boolean;
+  transportMode: TransportMode;
+  capabilities: Pick<TransportCapabilities, "workspacePathActions" | "workspaceFileRead" | "desktopAuthority">;
+}): RichMenuCapabilities {
+  return {
+    workbench: input.workbenchHosted,
+    nativeOpen: input.capabilities.workspacePathActions,
+    resolvePath: input.capabilities.workspacePathActions || input.capabilities.workspaceFileRead,
+    attachmentOpen: canOpenPromptAttachmentExternally(input.transportMode, input.capabilities.desktopAuthority),
+  };
+}
+
 /** The current host's capabilities, read once (menus are built when they open). */
 export function currentRichMenuCapabilities(): RichMenuCapabilities {
   const { capabilities, transportMode } = useGuildStore.getState();
-  return {
-    workbench: useUiStore.getState().workbenchHosted,
-    nativeOpen: capabilities.workspacePathActions,
-    resolvePath: capabilities.workspacePathActions || capabilities.workspaceFileRead,
-    attachmentOpen: capabilities.desktopAuthority || transportMode !== "companion",
-  };
+  return richMenuCapabilitiesFor({
+    workbenchHosted: useUiStore.getState().workbenchHosted,
+    capabilities,
+    transportMode,
+  });
 }
 
 /** The pinned artifact behind an artifact target, from the caller or the loaded whiteboards. */

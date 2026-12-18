@@ -1711,6 +1711,7 @@ pub async fn pin_uploaded_artifact(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn register_inline_html_preview(
     daemon: State<'_, DaemonHandle>,
     previews: State<'_, crate::artifact_protocol::InlineHtmlPreviewStore>,
@@ -1718,14 +1719,25 @@ pub async fn register_inline_html_preview(
     seat_id: Option<SeatId>,
     html: String,
     allow_external: Option<bool>,
+    strict_offline: Option<bool>,
+    source_rel_path: Option<String>,
 ) -> Result<crate::artifact_protocol::InlineHtmlPreviewHandle, CoreRejection> {
     let trusted = daemon
         .is_project_trusted(&project_id)
         .await
         .map_err(|error| error.to_wire_rejection())?;
     let opted_in = allow_external.unwrap_or(false);
+    let strict = strict_offline.unwrap_or(false);
     previews
-        .register(project_id, seat_id, html, opted_in, trusted)
+        .register(
+            project_id,
+            seat_id,
+            html,
+            opted_in,
+            strict,
+            source_rel_path,
+            trusted,
+        )
         .map_err(|error| error.to_wire_rejection())
 }
 

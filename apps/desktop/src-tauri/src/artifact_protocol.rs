@@ -35,9 +35,9 @@ use std::sync::{Arc, Mutex};
 use acr_core::artifact_fs::MAX_PINNED_ARTIFACT_BYTES;
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 pub(crate) use acr_core::html_artifact::{
-    detect_external_urls, is_html_mime, is_valid_ws_scope_token, sanitize_inline_frame_options,
-    validate_frame_token, validate_workspace_rel_segment, InlineHtmlFrameOptions,
-    MAX_INLINE_HTML_BYTES,
+    detect_external_urls, is_html_mime, is_valid_ws_scope_token,
+    normalize_workspace_source_rel_path, sanitize_inline_frame_options, validate_frame_token,
+    validate_workspace_rel_segment, InlineHtmlFrameOptions, MAX_INLINE_HTML_BYTES,
 };
 use acr_core::ids::{validate_single_component_id, ProjectId, SeatId};
 use acr_core::policy::Principal;
@@ -95,6 +95,8 @@ struct InlineHtmlPreviewEntry {
     seat_id: Option<SeatId>,
     html: String,
     allow_external: bool,
+    strict_offline: bool,
+    source_rel_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,18 +125,30 @@ pub struct InlineHtmlPreviewStore {
 }
 
 impl InlineHtmlPreviewStore {
+    #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
         project_id: ProjectId,
         seat_id: Option<SeatId>,
         html: String,
         allow_external: bool,
+        strict_offline: bool,
+        source_rel_path: Option<String>,
         project_trusted: bool,
     ) -> CoreResult<InlineHtmlPreviewHandle> {
         validate_single_component_id("project_id", &project_id)?;
         if let Some(ref sid) = seat_id {
             validate_single_component_id("seat_id", sid)?;
         }
+        let normalized_source_rel_path = match source_rel_path {
+            Some(ref raw) => Some(normalize_workspace_source_rel_path(raw).ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "inline HTML preview sourceRelPath must be a safe workspace-relative path",
+                )
+            })?),
+            None => None,
+        };
         if html.len() > MAX_INLINE_HTML_BYTES {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
@@ -153,11 +167,14 @@ impl InlineHtmlPreviewStore {
         let has_external_urls = detect_external_urls(&html);
         let preview_id = format!("inl_{}", Uuid::new_v4().simple());
         let url = inline_preview_url(&preview_id);
+        let effective_allow_external = !strict_offline && (project_trusted || allow_external);
         let entry = InlineHtmlPreviewEntry {
             project_id,
             seat_id,
             html,
             allow_external,
+            strict_offline,
+            source_rel_path: normalized_source_rel_path,
         };
 
         let mut guard = self
@@ -178,7 +195,7 @@ impl InlineHtmlPreviewStore {
             preview_id,
             url,
             has_external_urls,
-            external_allowed: project_trusted || allow_external,
+            external_allowed: effective_allow_external,
         })
     }
 
@@ -841,6 +858,36 @@ async fn handle_workspace_asset(
     }
 }
 
+fn render_inline_preview_entry(
+    store: &InlineHtmlPreviewStore,
+    origin: &str,
+    entry: &InlineHtmlPreviewEntry,
+    project_trusted: bool,
+    escape_token: Option<&str>,
+    inline: Option<&InlineHtmlFrameOptions>,
+) -> Response<Vec<u8>> {
+    let effective_allow_external = !entry.strict_offline && (project_trusted || entry.allow_external);
+    let base_href = if entry.strict_offline && entry.source_rel_path.is_none() {
+        None
+    } else {
+        store
+            .mint_workspace_scope_token(entry.project_id.clone(), entry.seat_id.clone())
+            .ok()
+            .and_then(|scope_token| {
+                build_workspace_base_href(origin, &scope_token, entry.source_rel_path.as_deref())
+            })
+    };
+
+    let prepared = prepare_html_artifact_document(
+        &entry.html,
+        effective_allow_external,
+        base_href.as_deref(),
+        escape_token,
+        inline,
+    );
+    build_html_response(prepared, effective_allow_external)
+}
+
 async fn handle_inline_preview(
     daemon: &DaemonHandle,
     store: &InlineHtmlPreviewStore,
@@ -862,20 +909,7 @@ async fn handle_inline_preview(
             );
         }
     };
-    let effective_allow_external = trusted || entry.allow_external;
-    let base_href = store
-        .mint_workspace_scope_token(entry.project_id.clone(), entry.seat_id.clone())
-        .ok()
-        .and_then(|scope_token| build_workspace_base_href(origin, &scope_token, None));
-
-    let prepared = prepare_html_artifact_document(
-        &entry.html,
-        effective_allow_external,
-        base_href.as_deref(),
-        escape_token,
-        inline,
-    );
-    build_html_response(prepared, effective_allow_external)
+    render_inline_preview_entry(store, origin, &entry, trusted, escape_token, inline)
 }
 
 #[cfg(test)]
@@ -1223,7 +1257,7 @@ mod tests {
 
         let oversized = "a".repeat(MAX_INLINE_HTML_BYTES + 1);
         let err = store
-            .register("proj-1".to_owned(), None, oversized, false, false)
+            .register("proj-1".to_owned(), None, oversized, false, false, None, false)
             .unwrap_err();
         assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
 
@@ -1233,6 +1267,8 @@ mod tests {
                 None,
                 "<p>\0</p>".to_owned(),
                 false,
+                false,
+                None,
                 false,
             )
             .unwrap_err();
@@ -1250,6 +1286,8 @@ mod tests {
                     format!("<p>entry {i}</p>"),
                     false,
                     false,
+                    None,
+                    false,
                 )
                 .unwrap();
             assert!(!handle.has_external_urls);
@@ -1265,6 +1303,8 @@ mod tests {
                 Some("seat-1".to_owned()),
                 r#"<script src="https://cdn.example/chart.js"></script>"#.to_owned(),
                 true,
+                false,
+                None,
                 false,
             )
             .unwrap();
@@ -1412,5 +1452,111 @@ mod tests {
         assert!(is_html_mime("application/xhtml+xml"));
         assert!(!is_html_mime("text/plain"));
         assert!(!is_html_mime("image/png"));
+    }
+
+    #[test]
+    fn strict_offline_inline_preview_stays_offline_on_trusted_project_and_scopes_base_href() {
+        let store = InlineHtmlPreviewStore::default();
+        let html = r#"<html><head></head><body><script src="https://cdn.example/a.js"></script><img src="images/chart.png"></body></html>"#;
+
+        // 1. Standalone workspace HTML file (`docs/guide.html`) under a TRUSTED project:
+        //    strict_offline blocks external HTTPS assets while scoping `<base href>` to `docs/`.
+        let handle = store
+            .register(
+                "proj-trusted".to_owned(),
+                Some("seat-1".to_owned()),
+                html.to_owned(),
+                false,
+                true,
+                Some("docs/guide.html".to_owned()),
+                true,
+            )
+            .unwrap();
+        assert!(handle.has_external_urls);
+        assert!(
+            !handle.external_allowed,
+            "strict_offline preview must never inherit project trust"
+        );
+        let entry = store.get_and_touch(&handle.preview_id).unwrap();
+        let resp = render_inline_preview_entry(
+            &store,
+            "http://acr-artifact.localhost",
+            &entry,
+            true,
+            None,
+            None,
+        );
+        let http_csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(http_csp, HTML_ARTIFACT_HTTP_CSP_OFFLINE);
+        assert!(
+            !http_csp.split_whitespace().any(|tok| tok == "https:"),
+            "offline HTTP CSP must not allow external https: scheme source: {http_csp}"
+        );
+        let body = String::from_utf8(resp.body().clone()).unwrap();
+        assert!(body.contains(HTML_ARTIFACT_META_CSP_OFFLINE));
+        assert!(
+            body.contains(r#"<base href="http://acr-artifact.localhost/_ws/ws_"#)
+                && body.contains(r#"/docs/">"#),
+            "nested workspace HTML preview should scope `<base href>` to `docs/`: {body}"
+        );
+
+        // 2. Standalone outside-workspace HTML file (`source_rel_path: None`, `strict_offline: true`)
+        //    under a TRUSTED project: stays offline AND omits workspace `<base href>`.
+        let external_file_handle = store
+            .register(
+                "proj-trusted".to_owned(),
+                None,
+                html.to_owned(),
+                true,
+                true,
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(!external_file_handle.external_allowed);
+        let external_entry = store
+            .get_and_touch(&external_file_handle.preview_id)
+            .unwrap();
+        let external_resp = render_inline_preview_entry(
+            &store,
+            "http://acr-artifact.localhost",
+            &external_entry,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            external_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            HTML_ARTIFACT_HTTP_CSP_OFFLINE
+        );
+        let external_body = String::from_utf8(external_resp.body().clone()).unwrap();
+        assert!(
+            !external_body.contains("<base href="),
+            "outside-workspace strict_offline HTML preview must not mount project workspace base href"
+        );
+
+        // 3. Path traversal in `source_rel_path` is rejected at registration time.
+        let traversal = store
+            .register(
+                "proj-trusted".to_owned(),
+                None,
+                "<p>hi</p>".to_owned(),
+                false,
+                true,
+                Some("../../etc/passwd".to_owned()),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(traversal.to_wire_rejection().code, RejectionCode::InvalidInput);
     }
 }

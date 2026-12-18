@@ -22,6 +22,7 @@ import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { RichMenuButton } from "../shared/RichContextMenu";
+import { canOpenPromptAttachmentExternally } from "../shared/richMenu";
 import { PreviewModeToggle } from "../shared/RichDocumentPreview";
 import { pathExtension } from "../shared/richMedia";
 import { inferAttachmentKind } from "../whiteboard/questAttachments";
@@ -183,7 +184,7 @@ export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): Reac
   const attachmentId = tab.attachmentId;
   const title = tab.title;
   const canOpenExternally = useGuildStore(
-    (state) => state.capabilities.desktopAuthority || state.transportMode !== "companion",
+    (state) => canOpenPromptAttachmentExternally(state.transportMode, state.capabilities.desktopAuthority),
   );
   const { content, resolvedMime, byteSize } = usePromptAttachmentContent(
     attachmentId,
@@ -309,7 +310,7 @@ export function PromptAttachmentPreviewModal({
 }): ReactElement {
   const { t, locale } = useI18n();
   const canOpenExternally = useGuildStore(
-    (state) => state.capabilities.desktopAuthority || state.transportMode !== "companion",
+    (state) => canOpenPromptAttachmentExternally(state.transportMode, state.capabilities.desktopAuthority),
   );
   const { content, resolvedMime } = usePromptAttachmentContent(
     attachment.attachmentId,

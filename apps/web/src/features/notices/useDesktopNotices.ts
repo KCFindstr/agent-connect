@@ -1,5 +1,5 @@
 /** Desktop notifications while the window is in the background, plus turn-end in-app reply alerts and sounds. */
-import type { CampusSnapshot, DesktopNoticeClickedPayload, OperationRecord, SeatId, TurnRow } from "@acr/shared-types";
+import type { CampusSnapshot, DesktopNoticeClickedPayload, OperationRecord, ProjectId, SeatId, TurnRow } from "@acr/shared-types";
 import { useEffect } from "react";
 
 import { isSubagentIdle } from "../../campus/CharacterLayer";
@@ -119,10 +119,25 @@ function wasRecent(map: Map<string, number>, key: string, windowMs: number, now 
   return prev !== undefined && now - prev < windowMs;
 }
 
-interface NoticeTarget {
+export interface NoticeTarget {
   seatId?: SeatId;
   approvalId?: string;
   threadKey?: string;
+}
+
+/** Derive the notification routing target for a completed or failed turn operation. */
+export function turnNoticeTarget(
+  seatId: SeatId,
+  projectId: ProjectId | undefined,
+  operation: Pick<OperationRecord, "kind" | "targetThread">,
+): NoticeTarget {
+  if (operation.kind === "project_talk" && projectId) {
+    return { threadKey: podThreadKey(projectId) };
+  }
+  if (operation.targetThread?.kind === "child" && operation.targetThread.childId) {
+    return { seatId, threadKey: childThreadKey(seatId, operation.targetThread.childId) };
+  }
+  return { seatId, threadKey: seatThreadKey(seatId) };
 }
 
 function show(kind: NoticeKind, title: string, body: string, target?: NoticeTarget): void {
@@ -425,12 +440,18 @@ async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<v
   const project = findPod(snapshot, seat.projectId)?.name ?? "";
   const took = end?.durationMs == null ? "" : formatDuration(currentLocale(), end.durationMs);
   const kind = finished ? "turn_finished" : "turn_failed";
-  if (finished) recordRecent(lastSeatDesktopNoticeAt, seatId);
+  const target = turnNoticeTarget(seatId, seat.projectId, operation);
+  if (finished) {
+    recordRecent(
+      lastSeatDesktopNoticeAt,
+      operation.kind === "project_talk" && target.threadKey ? target.threadKey : seatId,
+    );
+  }
   show(
     kind,
     translateCurrent(`notices.${kind}`, { agent: seat.displayName }),
     [project, took].filter((part) => part !== "").join(" · "),
-    { seatId, threadKey: seatThreadKey(seatId) },
+    target,
   );
   if (finished) flushPendingIncomingForSeat(seatId);
 }

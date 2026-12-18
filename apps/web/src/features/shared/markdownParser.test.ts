@@ -9,6 +9,8 @@ import {
   parseFileCandidate,
   parseMarkdown,
   parseMarkdownInline,
+  resolveWorkspaceRelativePath,
+  workspaceDocumentDirectory,
 } from "./markdownParser";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -353,6 +355,70 @@ export function runMarkdownParserTests(): { passed: number } {
         resumedList.blocks[2].items.length === 2,
       "resumed ordered list preserves custom start number 4",
     );
+    passed += 1;
+  }
+
+  // Relative asset path resolution scoped to a nested source document directory.
+  {
+    assert(workspaceDocumentDirectory("docs/guide.md") === "docs", "nested document directory extracted");
+    assert(workspaceDocumentDirectory("docs/nested/guide.md") === "docs/nested", "deeply nested directory extracted");
+    assert(workspaceDocumentDirectory("README.md") === "", "root-level document directory is empty string");
+    assert(workspaceDocumentDirectory("C:/Temp/guide.md") === null, "Windows absolute path has no workspace directory");
+    assert(workspaceDocumentDirectory("/etc/guide.md") === null, "POSIX absolute path has no workspace directory");
+    assert(workspaceDocumentDirectory("../escape.md") === null, "traversal path has no workspace directory");
+
+    const docsDir = workspaceDocumentDirectory("docs/guide.md")!;
+    assert(
+      resolveWorkspaceRelativePath("images/chart.png", docsDir) === "docs/images/chart.png",
+      "child relative path resolves under source directory",
+    );
+    assert(
+      resolveWorkspaceRelativePath("./sub/a.png", docsDir) === "docs/sub/a.png",
+      "dot-prefixed relative path resolves under source directory",
+    );
+    assert(
+      resolveWorkspaceRelativePath("../sibling.png", docsDir) === "sibling.png",
+      "single parent traversal staying inside workspace resolves cleanly",
+    );
+    assert(
+      resolveWorkspaceRelativePath("../../etc/passwd", docsDir) === null,
+      "parent traversal escaping workspace root is rejected",
+    );
+    assert(
+      resolveWorkspaceRelativePath("a/../../../etc/passwd", docsDir) === null,
+      "nested parent traversal escaping workspace root is rejected",
+    );
+    assert(
+      resolveWorkspaceRelativePath("../sibling.png", "") === null,
+      "root-level document rejects parent traversal",
+    );
+
+    const doc = parseMarkdown(
+      [
+        "![Chart](images/chart.png)",
+        "![Sub](./sub/a.png)",
+        "![Sibling](../sibling.png)",
+        "![Escape](../../etc/passwd)",
+        "![Pinned](acr://artifact/art-1)",
+        "![Root](acr://file/root/logo.png)",
+      ].join("\n\n"),
+      { baseDir: docsDir },
+    );
+    const imgOf = (idx: number) => {
+      const block = doc.blocks[idx];
+      return block?.kind === "paragraph" && block.children[0]?.kind === "image" ? block.children[0] : null;
+    };
+    const chart = imgOf(0);
+    assert(chart?.source.kind === "workspace" && chart.source.relPath === "docs/images/chart.png", "nested image resolved");
+    const sub = imgOf(1);
+    assert(sub?.source.kind === "workspace" && sub.source.relPath === "docs/sub/a.png", "./sub image resolved");
+    const sibling = imgOf(2);
+    assert(sibling?.source.kind === "workspace" && sibling.source.relPath === "sibling.png", "../sibling image resolved inside workspace");
+    assert(imgOf(3) === null, "escaping ../../etc/passwd image is rejected and downgraded to plain text");
+    const pinned = imgOf(4);
+    assert(pinned?.source.kind === "artifact" && pinned.source.artifactId === "art-1", "artifact image unaffected by baseDir");
+    const rootFile = imgOf(5);
+    assert(rootFile?.source.kind === "workspace" && rootFile.source.relPath === "root/logo.png", "acr://file stays workspace-root-relative");
     passed += 1;
   }
 

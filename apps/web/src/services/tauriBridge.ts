@@ -725,6 +725,8 @@ export function createTauriClient(): DaemonClient {
         html: request.html,
         ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
         ...(request.allowExternal !== undefined ? { allowExternal: request.allowExternal } : {}),
+        ...(request.strictOffline !== undefined ? { strictOffline: request.strictOffline } : {}),
+        ...(request.sourceRelPath !== undefined ? { sourceRelPath: request.sourceRelPath } : {}),
       });
       if (!isInlineHtmlPreviewHandle(handle)) {
         throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed inline HTML preview handle");

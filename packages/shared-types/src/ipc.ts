@@ -664,7 +664,14 @@ export interface TauriIpcContract {
     result: WhiteboardArtifact;
   };
   register_inline_html_preview: {
-    args: { projectId: ProjectId; seatId?: SeatId; html: string; allowExternal?: boolean };
+    args: {
+      projectId: ProjectId;
+      seatId?: SeatId;
+      html: string;
+      allowExternal?: boolean;
+      strictOffline?: boolean;
+      sourceRelPath?: string;
+    };
     result: InlineHtmlPreviewHandle;
   };
   allow_artifact_external_assets: {

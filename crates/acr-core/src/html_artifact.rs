@@ -127,6 +127,30 @@ pub fn encode_uri_segment(segment: &str) -> String {
     out
 }
 
+/// Validates and normalizes a workspace-relative source file path (forward slashes, optional
+/// leading `./`, no empty/`.`/`..`/`:`/NUL segments).
+pub fn normalize_workspace_source_rel_path(source_rel_path: &str) -> Option<String> {
+    let normalized = source_rel_path.replace('\\', "/");
+    let raw_parts: Vec<&str> = normalized.split('/').collect();
+    if raw_parts.is_empty() {
+        return None;
+    }
+    let mut clean_parts = Vec::with_capacity(raw_parts.len());
+    for (idx, part) in raw_parts.iter().enumerate() {
+        if *part == "." && idx == 0 {
+            continue;
+        }
+        if !validate_workspace_rel_segment(part) {
+            return None;
+        }
+        clean_parts.push(*part);
+    }
+    if clean_parts.is_empty() {
+        return None;
+    }
+    Some(clean_parts.join("/"))
+}
+
 /// Builds a percent-encoded `<base href>` URL pointing to `<ws_prefix>/<scope_token>/[parent_dirs/]`.
 pub fn build_scoped_base_href(
     ws_prefix: &str,
@@ -139,21 +163,8 @@ pub fn build_scoped_base_href(
     let prefix = ws_prefix.trim_end_matches('/');
     let mut href = format!("{prefix}/{}/", encode_uri_segment(scope_token));
     if let Some(rel_path) = source_rel_path {
-        let normalized = rel_path.replace('\\', "/");
-        let raw_parts: Vec<&str> = normalized.split('/').collect();
-        if raw_parts.is_empty() {
-            return None;
-        }
-        let mut clean_parts = Vec::with_capacity(raw_parts.len());
-        for (idx, part) in raw_parts.iter().enumerate() {
-            if *part == "." && idx == 0 {
-                continue;
-            }
-            if !validate_workspace_rel_segment(part) {
-                return None;
-            }
-            clean_parts.push(*part);
-        }
+        let normalized = normalize_workspace_source_rel_path(rel_path)?;
+        let clean_parts: Vec<&str> = normalized.split('/').collect();
         if clean_parts.len() > 1 {
             for dir in &clean_parts[..clean_parts.len() - 1] {
                 href.push_str(&encode_uri_segment(dir));

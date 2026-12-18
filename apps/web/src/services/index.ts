@@ -37,9 +37,13 @@ export {
 } from "./wireGuards";
 export {
   DESKTOP_NOTICE_CLICKED_EVENT,
+  NOTICE_SW_CLICK_MESSAGE_TYPE,
+  NOTICE_SW_URL,
+  attachNotificationServiceWorkerListener,
   buildClickPayload,
   deliverBrowserNotification,
   emitDesktopNoticeClicked,
+  ensureNotificationServiceWorker,
   getBrowserNotificationAvailability,
   onDesktopNoticeClicked,
   sanitizeNotificationText,
@@ -49,6 +53,8 @@ export type {
   BrowserNotificationConstructorLike,
   BrowserNotificationEnv,
   BrowserNotificationInstanceLike,
+  BrowserServiceWorkerContainerLike,
+  BrowserServiceWorkerRegistrationLike,
   DesktopNoticeClickListener,
 } from "./noticeEvents";
 export { isAllowedExternalUrl, openExternalUrl } from "./externalLinks";

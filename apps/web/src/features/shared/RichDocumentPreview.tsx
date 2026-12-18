@@ -94,6 +94,7 @@ export function SandboxedHtmlDocument({
   title,
   projectId,
   seatId,
+  sourceRelPath,
   onEscape,
   className,
 }: {
@@ -101,6 +102,8 @@ export function SandboxedHtmlDocument({
   title: string;
   projectId: ProjectId | undefined;
   seatId?: SeatId;
+  /** Verified workspace-relative path of the HTML file, used to scope `<base href>` to its directory. */
+  sourceRelPath?: string;
   onEscape?: () => void;
   className?: string;
 }): ReactElement {
@@ -108,7 +111,7 @@ export function SandboxedHtmlDocument({
   const protocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
   const sessionGen = useGuildStore((state) => state.sessionGen);
   const useProtocol = protocol && projectId !== undefined;
-  const scope = `${sessionGen}\u0001${projectId ?? ""}\u0001${seatId ?? ""}\u0001${contentKey(html)}`;
+  const scope = `${sessionGen}\u0001${projectId ?? ""}\u0001${seatId ?? ""}\u0001${sourceRelPath ?? ""}\u0001${contentKey(html)}`;
   const [registration, setRegistration] = useState<Registration | null>(null);
   const hasEscape = onEscape !== undefined;
   const escapeToken = useMemo(() => (hasEscape ? createArtifactFrameToken() : undefined), [hasEscape]);
@@ -124,7 +127,14 @@ export function SandboxedHtmlDocument({
     let alive = true;
     let pending: Promise<InlineHtmlPreviewHandle>;
     try {
-      pending = getClient().registerInlineHtmlPreview({ projectId, html, allowExternal: false, ...(seatId ? { seatId } : {}) });
+      pending = getClient().registerInlineHtmlPreview({
+        projectId,
+        html,
+        allowExternal: false,
+        strictOffline: true,
+        ...(seatId ? { seatId } : {}),
+        ...(sourceRelPath ? { sourceRelPath } : {}),
+      });
     } catch (error) {
       pending = Promise.reject(error);
     }
@@ -139,7 +149,7 @@ export function SandboxedHtmlDocument({
     return () => {
       alive = false;
     };
-  }, [useProtocol, projectId, seatId, html, scope]);
+  }, [useProtocol, projectId, seatId, sourceRelPath, html, scope]);
 
   useEffect(() => {
     if (!escapeToken) return undefined;

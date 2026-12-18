@@ -1175,7 +1175,7 @@ async fn companion_security_headers_middleware(
             .entry(CACHE_CONTROL)
             .or_insert_with(|| HeaderValue::from_static("private, no-cache"));
     } else if matches!(status, StatusCode::OK | StatusCode::NOT_MODIFIED) {
-        if req_path == "/theme-init.js" {
+        if req_path == "/theme-init.js" || req_path == "/sw-notices.js" {
             headers
                 .entry(CACHE_CONTROL)
                 .or_insert_with(|| HeaderValue::from_static("no-cache"));

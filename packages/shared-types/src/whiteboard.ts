@@ -164,4 +164,8 @@ export interface RegisterInlineHtmlPreviewRequest {
   seatId?: SeatId;
   html: string;
   allowExternal?: boolean;
+  /** Keep external HTTPS assets strictly blocked even when the project is trusted (standalone file previews). */
+  strictOffline?: boolean;
+  /** Verified workspace-relative source file path used to scope `<base href>` to the document's directory. */
+  sourceRelPath?: string;
 }

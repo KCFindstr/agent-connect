@@ -9,7 +9,13 @@ import { POD_ART, POD_CORE, SEAT_CLAUDE, SEAT_GPT } from "../../services/demo/co
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services/threadKeys";
 import { mentionNoticeTitle } from "./mentionNoticeTitle";
 import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whiteboardMentionNotices } from "./noticeDiff";
-import { finishedSubagentThreadKeys, isSeatTurnRunning, isThreadTurnActive, navigateToNoticeTarget } from "./useDesktopNotices";
+import {
+  finishedSubagentThreadKeys,
+  isSeatTurnRunning,
+  isThreadTurnActive,
+  navigateToNoticeTarget,
+  turnNoticeTarget,
+} from "./useDesktopNotices";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`noticeDiff.test: ${message}`);
@@ -225,6 +231,71 @@ export function runNoticeDiffTests(): { passed: number } {
           pocketTarget.seatId === SEAT_CLAUDE &&
           pocketTarget.childId === "c-2",
         "pocket phone subagent jumps to Chat tab targeting child",
+      );
+
+      // Turn-operation routing: project_talk -> Project Talk, child targetThread -> child thread, lead -> seat thread.
+      const podTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-talk", "project_talk"));
+      assert(
+        podTarget.threadKey === podThreadKey(POD_CORE) && podTarget.seatId === undefined,
+        "project_talk operation routes to podThreadKey",
+      );
+      const childDirectTarget = turnNoticeTarget(
+        SEAT_GPT,
+        POD_CORE,
+        op("op-child-direct", "subagent_direct_turn", {
+          targetThread: { kind: "child", childId: "child-42", nativeThreadId: null },
+        }),
+      );
+      assert(
+        childDirectTarget.seatId === SEAT_GPT && childDirectTarget.threadKey === childThreadKey(SEAT_GPT, "child-42"),
+        "subagent_direct_turn routes to childThreadKey",
+      );
+      const childSteerTarget = turnNoticeTarget(
+        SEAT_CLAUDE,
+        POD_CORE,
+        op("op-child-steer", "subagent_relay_steer", {
+          targetThread: { kind: "child", childId: "child-7", nativeThreadId: "native-7" },
+        }),
+      );
+      assert(
+        childSteerTarget.seatId === SEAT_CLAUDE && childSteerTarget.threadKey === childThreadKey(SEAT_CLAUDE, "child-7"),
+        "subagent_relay_steer routes to childThreadKey",
+      );
+      const leadTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-lead", "user_prompt", { targetThread: { kind: "lead" } }));
+      assert(
+        leadTarget.seatId === SEAT_GPT && leadTarget.threadKey === seatThreadKey(SEAT_GPT),
+        "lead turn falls back to seatThreadKey",
+      );
+
+      // Clicking notifications produced from turnNoticeTarget navigates to the originating conversation on desktop and mobile.
+      useGuildStore.setState({ transportMode: "tauri" });
+      useUiStore.setState({ projectTalkPodId: null, selectedSeatId: null, selectedChildId: null });
+      assert(navigateToNoticeTarget({ kind: "turn_finished", ...podTarget }), "desktop project_talk turn notice navigates");
+      assert(useUiStore.getState().projectTalkPodId === POD_CORE, "desktop project_talk turn click opens Project Talk");
+
+      assert(navigateToNoticeTarget({ kind: "turn_finished", ...childDirectTarget }), "desktop child turn notice navigates");
+      assert(
+        useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().selectedChildId === "child-42",
+        "desktop child turn click opens originating child conversation",
+      );
+
+      useGuildStore.setState({ transportMode: "companion" });
+      useUiStore.setState({ workbenchHosted: false, mobileTab: "squad" });
+      assert(navigateToNoticeTarget({ kind: "turn_finished", ...podTarget }), "pocket project_talk turn notice navigates");
+      const pocketPodTarget = usePocketStore.getState().chatTarget;
+      assert(
+        useUiStore.getState().mobileTab === "chat" && pocketPodTarget?.kind === "pod" && pocketPodTarget.projectId === POD_CORE,
+        "pocket project_talk turn click opens Project Talk in Chat tab",
+      );
+
+      assert(navigateToNoticeTarget({ kind: "turn_failed", ...childSteerTarget }), "pocket child turn failure navigates");
+      const pocketChildTarget = usePocketStore.getState().chatTarget;
+      assert(
+        useUiStore.getState().mobileTab === "chat" &&
+          pocketChildTarget?.kind === "child" &&
+          pocketChildTarget.seatId === SEAT_CLAUDE &&
+          pocketChildTarget.childId === "child-7",
+        "pocket child turn failure opens originating child conversation",
       );
     } finally {
       if (prevWindow) {

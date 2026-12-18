@@ -49,6 +49,8 @@ export interface MarkdownRichContext {
   projectId?: ProjectId;
   /** Seat whose worktree file paths resolve against (project root otherwise). */
   seatId?: SeatId;
+  /** Verified workspace-relative directory of the source Markdown file (e.g. `docs` for `docs/guide.md`). */
+  baseDir?: string;
 }
 
 /** Compact chat type scale, used when the caller does not supply its own. */
@@ -598,7 +600,11 @@ export interface MarkdownInlineProps {
 
 /** Inline-only Markdown (code, emphasis, links, mentions) without block parsing (fences / lists). */
 export const MarkdownInline = memo(function MarkdownInline({ text, className, richContext }: MarkdownInlineProps): ReactElement {
-  const blocks = useMemo<MarkdownAstBlock[]>(() => [{ kind: "paragraph", children: parseMarkdownInline(text.slice(0, MAX_MARKDOWN_CHARS)) }], [text]);
+  const baseDir = richContext?.baseDir;
+  const blocks = useMemo<MarkdownAstBlock[]>(
+    () => [{ kind: "paragraph", children: parseMarkdownInline(text.slice(0, MAX_MARKDOWN_CHARS), 0, baseDir ? { baseDir } : undefined) }],
+    [text, baseDir],
+  );
   const env = useRenderEnv(blocks, richContext);
   const first = blocks[0];
   return (
@@ -621,7 +627,8 @@ function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps)
     previous.text === next.text &&
     previous.className === next.className &&
     previous.richContext?.projectId === next.richContext?.projectId &&
-    previous.richContext?.seatId === next.richContext?.seatId
+    previous.richContext?.seatId === next.richContext?.seatId &&
+    previous.richContext?.baseDir === next.richContext?.baseDir
   );
 }
 
@@ -646,6 +653,7 @@ function MarkdownDocument({ doc, className, richContext }: { doc: ParsedMarkdown
 }
 
 export const MarkdownLite = memo(function MarkdownLite({ text, className, richContext }: MarkdownLiteProps): ReactElement {
-  const doc = useMemo(() => parseMarkdown(text), [text]);
+  const baseDir = richContext?.baseDir;
+  const doc = useMemo(() => parseMarkdown(text, baseDir ? { baseDir } : undefined), [text, baseDir]);
   return <MarkdownDocument doc={doc} className={className} richContext={richContext} />;
 }, sameMarkdownProps);

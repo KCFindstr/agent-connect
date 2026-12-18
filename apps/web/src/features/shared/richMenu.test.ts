@@ -1,7 +1,7 @@
 import type { PromptAttachment, WhiteboardArtifact } from "@acr/shared-types";
 
 import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
-import { richMenuActions } from "./richMenu";
+import { canOpenPromptAttachmentExternally, richMenuActions, richMenuCapabilitiesFor } from "./richMenu";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`richMenu.test.ts assertion failed: ${msg}`);
@@ -115,6 +115,49 @@ export function runRichMenuTests(): { passed: number } {
     same(richMenuActions({ ...attachment, previewable: true }, REMOTE), ["openPreview"], "remote attachment previews only");
     same(richMenuActions({ kind: "attachment", attachment: { ...ATTACHMENT, available: false }, previewable: true }, DESKTOP), [], "gone attachment offers nothing");
     same(richMenuActions({ kind: "external", url: "https://example.com" }, BARE), ["openLink", "copyLink"], "links everywhere");
+    passed += 1;
+  }
+
+  // 7. Host capability builder excludes demo mode from attachmentOpen even when desktopAuthority is true.
+  {
+    const demoCaps = richMenuCapabilitiesFor({
+      workbenchHosted: true,
+      transportMode: "demo",
+      capabilities: { workspacePathActions: false, workspaceFileRead: true, desktopAuthority: true },
+    });
+    assert(!demoCaps.attachmentOpen, "demo mode disables attachmentOpen");
+    assert(!canOpenPromptAttachmentExternally("demo", true), "canOpenPromptAttachmentExternally returns false in demo mode");
+    same(
+      richMenuActions({ kind: "attachment", attachment: ATTACHMENT, previewable: true }, demoCaps),
+      ["openPreview"],
+      "demo mode attachment menu hides Open with default app",
+    );
+    same(
+      richMenuActions({ kind: "attachment", attachment: ATTACHMENT, previewable: false }, demoCaps),
+      [],
+      "demo mode non-previewable attachment offers no unsupported default-app open",
+    );
+
+    const desktopCaps = richMenuCapabilitiesFor({
+      workbenchHosted: true,
+      transportMode: "tauri",
+      capabilities: { workspacePathActions: true, workspaceFileRead: true, desktopAuthority: true },
+    });
+    assert(desktopCaps.attachmentOpen, "desktop tauri mode enables attachmentOpen");
+
+    const remotePcCaps = richMenuCapabilitiesFor({
+      workbenchHosted: true,
+      transportMode: "companion",
+      capabilities: { workspacePathActions: false, workspaceFileRead: true, desktopAuthority: true },
+    });
+    assert(remotePcCaps.attachmentOpen, "Remote PC companion with desktopAuthority enables attachmentOpen");
+
+    const pocketCaps = richMenuCapabilitiesFor({
+      workbenchHosted: false,
+      transportMode: "companion",
+      capabilities: { workspacePathActions: false, workspaceFileRead: false, desktopAuthority: false },
+    });
+    assert(!pocketCaps.attachmentOpen, "Pocket Companion without desktopAuthority disables attachmentOpen");
     passed += 1;
   }
 

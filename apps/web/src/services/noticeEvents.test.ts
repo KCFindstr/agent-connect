@@ -3,12 +3,16 @@ import type { DesktopNoticeClickedPayload } from "@acr/shared-types";
 
 import { DaemonClientError } from "./errors";
 import {
+  NOTICE_SW_CLICK_MESSAGE_TYPE,
+  NOTICE_SW_URL,
   deliverBrowserNotification,
+  ensureNotificationServiceWorker,
   getBrowserNotificationAvailability,
   onDesktopNoticeClicked,
   sanitizeNotificationText,
   type BrowserNotificationConstructorLike,
   type BrowserNotificationInstanceLike,
+  type BrowserServiceWorkerContainerLike,
 } from "./noticeEvents";
 
 function assert(condition: unknown, message: string): void {
@@ -206,6 +210,133 @@ export async function runNoticeEventsTests(): Promise<{ passed: number }> {
       noSwErr = error;
     }
     assert(noSwErr instanceof DaemonClientError && noSwErr.code === "SERVICE_UNAVAILABLE", "surfaces honest error when both constructor and SW fallback fail");
+    passed += 1;
+  }
+
+  // 5. Lazy `/sw-notices.js` registration, click message forwarding, and non-fatal Tauri/error handling.
+  {
+    class ThrowingMobileNotification implements BrowserNotificationInstanceLike {
+      static permission: NotificationPermission = "granted";
+      static async requestPermission(): Promise<NotificationPermission> {
+        return "granted";
+      }
+      onclick: ((this: unknown, ev?: unknown) => unknown) | null = null;
+      constructor() {
+        throw new TypeError("Illegal constructor. Use ServiceWorkerRegistration.showNotification()");
+      }
+    }
+
+    const registeredCalls: Array<{ scriptURL: string; scope?: string }> = [];
+    const shownCalls: Array<{ title: string; options?: NotificationOptions }> = [];
+    const messageListeners: Array<(event: MessageEvent) => void> = [];
+    let focusedCount = 0;
+
+    const mockSw: BrowserServiceWorkerContainerLike = {
+      getRegistration: async () => undefined,
+      register: async (scriptURL, options) => {
+        registeredCalls.push({ scriptURL, scope: options?.scope });
+        return {
+          showNotification: async (title, opts) => {
+            shownCalls.push({ title, options: opts });
+          },
+        };
+      },
+      addEventListener: (type, listener) => {
+        if (type === "message") messageListeners.push(listener);
+      },
+    };
+
+    const clicks: DesktopNoticeClickedPayload[] = [];
+    const unsub = onDesktopNoticeClicked((payload) => clicks.push(payload));
+    try {
+      const first = await deliverBrowserNotification(
+        {
+          kind: "turn_finished",
+          title: "Ready",
+          body: "Done",
+          seatId: "seat-9",
+          threadKey: "seat-9:child:c-1",
+        },
+        {
+          isSecureContext: true,
+          Notification: ThrowingMobileNotification,
+          document: { hidden: true, hasFocus: () => false },
+          focusWindow: () => {
+            focusedCount += 1;
+          },
+          serviceWorker: mockSw,
+        },
+      );
+      const second = await deliverBrowserNotification(
+        { kind: "approval", title: "Approve", body: "Run", seatId: "seat-9", approvalId: "apr-1" },
+        {
+          isSecureContext: true,
+          Notification: ThrowingMobileNotification,
+          document: { hidden: true, hasFocus: () => false },
+          focusWindow: () => {
+            focusedCount += 1;
+          },
+          serviceWorker: mockSw,
+        },
+      );
+      assert(first.shown && second.shown, "both mobile notifications delivered via lazily registered SW");
+      assert(
+        registeredCalls.length === 1 &&
+          registeredCalls[0]?.scriptURL === NOTICE_SW_URL &&
+          registeredCalls[0]?.scope === "/",
+        "lazily registers /sw-notices.js once per ServiceWorkerContainer",
+      );
+      assert(shownCalls.length === 2, "both notifications forwarded to registration.showNotification");
+      assert(messageListeners.length === 1, "attaches exactly one SW message listener");
+
+      // Valid SW click message forwards to desktop notice click listeners and focuses window.
+      messageListeners[0]?.({
+        data: {
+          type: NOTICE_SW_CLICK_MESSAGE_TYPE,
+          payload: shownCalls[0]?.options?.data,
+        },
+      } as MessageEvent);
+      // Unrelated or malformed SW messages are safely ignored.
+      messageListeners[0]?.({ data: { type: "other", payload: { kind: "approval" } } } as MessageEvent);
+      messageListeners[0]?.({ data: { type: NOTICE_SW_CLICK_MESSAGE_TYPE, payload: { kind: "bogus" } } } as MessageEvent);
+
+      assert(focusedCount === 1, "SW click message focuses the window");
+      assert(
+        clicks.length === 1 &&
+          clicks[0]?.kind === "turn_finished" &&
+          clicks[0]?.seatId === "seat-9" &&
+          clicks[0]?.threadKey === "seat-9:child:c-1",
+        "SW click message emits validated click payload",
+      );
+    } finally {
+      unsub();
+    }
+
+    // Tauri mode never registers a Service Worker.
+    let tauriRegistered = 0;
+    const tauriReg = await ensureNotificationServiceWorker({
+      isSecureContext: true,
+      isTauri: true,
+      serviceWorker: {
+        register: async () => {
+          tauriRegistered += 1;
+          return { showNotification: async () => {} };
+        },
+      },
+    });
+    assert(tauriReg === null && tauriRegistered === 0, "Tauri mode skips Service Worker registration");
+
+    // Failed registration is non-fatal (returns null from helper and SERVICE_UNAVAILABLE from delivery).
+    const failedReg = await ensureNotificationServiceWorker({
+      isSecureContext: true,
+      serviceWorker: {
+        getRegistration: async () => undefined,
+        register: async () => {
+          throw new Error("SW blocked");
+        },
+      },
+    });
+    assert(failedReg === null, "failed SW registration returns null non-fatally");
     passed += 1;
   }
 

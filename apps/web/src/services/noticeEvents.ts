@@ -11,13 +11,41 @@ import type {
 import { DaemonClientError } from "./errors";
 
 export const DESKTOP_NOTICE_CLICKED_EVENT = "acr://desktop-notice-clicked";
+export const NOTICE_SW_URL = "/sw-notices.js";
+export const NOTICE_SW_CLICK_MESSAGE_TYPE = "acr-notice-clicked";
 
 export type DesktopNoticeClickListener = (payload: DesktopNoticeClickedPayload) => void;
 
 const clickListeners = new Set<DesktopNoticeClickListener>();
+const listenedServiceWorkers = new WeakSet<BrowserServiceWorkerContainerLike>();
+const registeredServiceWorkers = new WeakMap<
+  BrowserServiceWorkerContainerLike,
+  Promise<BrowserServiceWorkerRegistrationLike | null>
+>();
+
+const VALID_NOTICE_KINDS: ReadonlySet<string> = new Set([
+  "approval",
+  "question",
+  "turn_finished",
+  "turn_failed",
+  "cli_limit",
+  "long_chain",
+  "mention",
+]);
+
+function isDesktopNoticeClickedPayload(value: unknown): value is DesktopNoticeClickedPayload {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.kind !== "string" || !VALID_NOTICE_KINDS.has(candidate.kind)) return false;
+  if (candidate.seatId !== undefined && typeof candidate.seatId !== "string") return false;
+  if (candidate.approvalId !== undefined && typeof candidate.approvalId !== "string") return false;
+  if (candidate.threadKey !== undefined && typeof candidate.threadKey !== "string") return false;
+  return true;
+}
 
 export function onDesktopNoticeClicked(listener: DesktopNoticeClickListener): () => void {
   clickListeners.add(listener);
+  attachNotificationServiceWorkerListener();
   return () => {
     clickListeners.delete(listener);
   };
@@ -57,21 +85,36 @@ export interface BrowserNotificationConstructorLike {
   new (title: string, options?: NotificationOptions): BrowserNotificationInstanceLike;
 }
 
+export interface BrowserServiceWorkerRegistrationLike {
+  showNotification?: (title: string, options?: NotificationOptions) => Promise<void>;
+}
+
+export interface BrowserServiceWorkerContainerLike {
+  register?: (
+    scriptURL: string,
+    options?: { scope?: string },
+  ) => Promise<BrowserServiceWorkerRegistrationLike>;
+  getRegistration?: (scope?: string) => Promise<BrowserServiceWorkerRegistrationLike | undefined>;
+  ready?: Promise<BrowserServiceWorkerRegistrationLike>;
+  addEventListener?: (type: string, listener: (event: MessageEvent) => void) => void;
+  removeEventListener?: (type: string, listener: (event: MessageEvent) => void) => void;
+}
+
 export interface BrowserNotificationEnv {
   isSecureContext?: boolean;
+  isTauri?: boolean;
   Notification?: BrowserNotificationConstructorLike;
   document?: { hidden?: boolean; hasFocus?: () => boolean };
   focusWindow?: () => void;
-  serviceWorker?: {
-    getRegistration?: () => Promise<{
-      showNotification?: (title: string, options?: NotificationOptions) => Promise<void>;
-    } | undefined>;
-  };
+  serviceWorker?: BrowserServiceWorkerContainerLike;
 }
 
 function defaultEnv(): BrowserNotificationEnv {
   return {
     isSecureContext: typeof window !== "undefined" ? Boolean(window.isSecureContext) : false,
+    isTauri:
+      typeof window !== "undefined" &&
+      ("__TAURI_INTERNALS__" in window || "__TAURI__" in window),
     Notification:
       typeof window !== "undefined" && typeof Notification !== "undefined"
         ? (Notification as unknown as BrowserNotificationConstructorLike)
@@ -84,13 +127,83 @@ function defaultEnv(): BrowserNotificationEnv {
     },
     serviceWorker:
       typeof navigator !== "undefined" && "serviceWorker" in navigator
-        ? navigator.serviceWorker
+        ? (navigator.serviceWorker as unknown as BrowserServiceWorkerContainerLike)
         : undefined,
   };
 }
 
+/**
+ * Attaches a single `"message"` listener on `navigator.serviceWorker` to route
+ * `{ type: "acr-notice-clicked", payload }` messages from `/sw-notices.js` into
+ * `emitDesktopNoticeClicked`. Safe no-op in Tauri, insecure contexts, or SSR/Node.
+ */
+export function attachNotificationServiceWorkerListener(
+  env: Pick<BrowserNotificationEnv, "isSecureContext" | "isTauri" | "serviceWorker" | "focusWindow"> = defaultEnv(),
+): void {
+  if (!env.isSecureContext || env.isTauri || !env.serviceWorker) return;
+  if (typeof env.serviceWorker.addEventListener !== "function") return;
+  if (listenedServiceWorkers.has(env.serviceWorker)) return;
+  listenedServiceWorkers.add(env.serviceWorker);
+  env.serviceWorker.addEventListener("message", (event: MessageEvent) => {
+    const data = event?.data as { type?: unknown; payload?: unknown } | null | undefined;
+    if (!data || data.type !== NOTICE_SW_CLICK_MESSAGE_TYPE) return;
+    if (!isDesktopNoticeClickedPayload(data.payload)) return;
+    env.focusWindow?.();
+    emitDesktopNoticeClicked(data.payload);
+  });
+}
+
+/**
+ * Lazily ensures `/sw-notices.js` is registered in a browser secure context (non-Tauri).
+ * Non-fatal: returns `null` if Service Workers are unavailable or registration fails.
+ */
+export async function ensureNotificationServiceWorker(
+  env: Pick<BrowserNotificationEnv, "isSecureContext" | "isTauri" | "serviceWorker" | "focusWindow"> = defaultEnv(),
+): Promise<BrowserServiceWorkerRegistrationLike | null> {
+  if (!env.isSecureContext || env.isTauri || !env.serviceWorker) return null;
+  const sw = env.serviceWorker;
+  attachNotificationServiceWorkerListener(env);
+
+  const existingPromise = registeredServiceWorkers.get(sw);
+  if (existingPromise) return existingPromise;
+
+  const pending = (async (): Promise<BrowserServiceWorkerRegistrationLike | null> => {
+    try {
+      if (typeof sw.getRegistration === "function") {
+        const scoped = await sw.getRegistration(NOTICE_SW_URL);
+        if (scoped && typeof scoped.showNotification === "function") {
+          return scoped;
+        }
+        const root = await sw.getRegistration();
+        if (root && typeof root.showNotification === "function") {
+          return root;
+        }
+      }
+      if (typeof sw.register === "function") {
+        const registered = await sw.register(NOTICE_SW_URL, { scope: "/" });
+        if (registered && typeof registered.showNotification === "function") {
+          return registered;
+        }
+        if (sw.ready) {
+          const ready = await sw.ready;
+          if (ready && typeof ready.showNotification === "function") {
+            return ready;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: SW registration can fail in restricted browser modes or demo sandboxes.
+    }
+    registeredServiceWorkers.delete(sw);
+    return null;
+  })();
+
+  registeredServiceWorkers.set(sw, pending);
+  return pending;
+}
+
 export function getBrowserNotificationAvailability(
-  env: Pick<BrowserNotificationEnv, "isSecureContext" | "Notification"> = defaultEnv(),
+  env: Pick<BrowserNotificationEnv, "isSecureContext" | "Notification" | "serviceWorker"> = defaultEnv(),
 ): BrowserNotificationAvailability {
   if (!env.Notification) return "unsupported";
   if (!env.isSecureContext) return "insecure_context";
@@ -109,9 +222,10 @@ export function buildClickPayload(request: DesktopNotificationRequest): DesktopN
 /**
  * Deliver a browser notification on Remote Companion (both Remote PC and Pocket Companion).
  * - Never silently drops notifications via an artificial 6/min rate limit.
- * - Falls back to `ServiceWorkerRegistration.showNotification` when `new Notification(...)` throws
- *   (e.g. Android Chrome / mobile PWAs).
- * - Wires click handling to focus the window and jump to the triggering seat / approval / thread.
+ * - Lazily registers `/sw-notices.js` and falls back to `ServiceWorkerRegistration.showNotification`
+ *   when `new Notification(...)` throws (e.g. Android Chrome / mobile PWAs).
+ * - Wires click handling (direct `onclick` and SW `acr-notice-clicked` messages) to focus the
+ *   window and jump to the triggering seat / approval / thread.
  */
 export async function deliverBrowserNotification(
   request: DesktopNotificationRequest,
@@ -170,16 +284,14 @@ export async function deliverBrowserNotification(
     return { shown: true };
   } catch (constructError) {
     // Mobile Chrome / Android WebViews throw on `new Notification(...)` and require a Service Worker registration.
-    if (typeof env.serviceWorker?.getRegistration === "function") {
+    const registration = await ensureNotificationServiceWorker(env);
+    if (registration && typeof registration.showNotification === "function") {
       try {
-        const registration = await env.serviceWorker.getRegistration();
-        if (registration && typeof registration.showNotification === "function") {
-          await registration.showNotification(cleanTitle, {
-            body: cleanBody,
-            data: clickPayload,
-          });
-          return { shown: true };
-        }
+        await registration.showNotification(cleanTitle, {
+          body: cleanBody,
+          data: clickPayload,
+        });
+        return { shown: true };
       } catch (swError) {
         const detail = swError instanceof Error ? swError.message : String(swError);
         throw new DaemonClientError("SERVICE_UNAVAILABLE", `Browser notification failed: ${detail}`);
