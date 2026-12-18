@@ -1129,6 +1129,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     getWorkingTreeChanges: (query) => respond(() => review.getWorkingTreeChanges(query)),
     getWorkingTreeFileDiff: (query) => respond(() => review.getWorkingTreeFileDiff(query)),
     listGitBranches: (query) => respond(() => review.listGitBranches(query)),
+    listGitCommits: (query) => respond(() => review.listGitCommits(query)),
+    getGitCommitDetail: (query) => respond(() => review.getGitCommitDetail(query)),
+    getGitCommitFileDiff: (query) => respond(() => review.getGitCommitFileDiff(query)),
     runGitAction: (request) => respond(() => review.runGitAction(request)),
     searchProjectFiles: ({ projectId, seatId, query, limit = 50 }) => respond(() => {
       if (!world.snapshot.projects.some((project) => project.id === projectId) ||

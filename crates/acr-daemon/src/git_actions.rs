@@ -108,12 +108,11 @@ where
     Ok(buf)
 }
 
-async fn exec_git_bytes(
+/// A Git process rooted at `normalized_root`; the caller appends the subcommand and its arguments.
+fn git_process(
     normalized_root: &Path,
-    args: &[&str],
-    timeout: Duration,
     restricted_readonly: bool,
-) -> CoreResult<(Option<i32>, Vec<u8>, Vec<u8>)> {
+) -> CoreResult<tokio::process::Command> {
     let exe = git_binary()?;
     let mut command = tokio::process::Command::new(&exe);
     command.current_dir(normalized_root).args([
@@ -143,7 +142,6 @@ async fn exec_git_bytes(
         ]);
     }
     command
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .stdin(Stdio::null())
@@ -152,7 +150,17 @@ async fn exec_git_bytes(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
+    Ok(command)
+}
 
+async fn exec_git_bytes(
+    normalized_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    restricted_readonly: bool,
+) -> CoreResult<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    let mut command = git_process(normalized_root, restricted_readonly)?;
+    command.args(args);
     tokio::time::timeout(timeout, async move {
         let mut child = command
             .spawn()
@@ -438,7 +446,10 @@ pub async fn list_git_branches(repo_root: PathBuf) -> CoreResult<Vec<GitBranchIn
     Ok(branches)
 }
 
+mod history;
 mod push;
+
+pub(crate) use history::{git_commit_detail, git_commit_file_diff, list_git_commits};
 
 async fn delete_contained_async(
     canonical_root: &Path,

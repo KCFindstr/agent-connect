@@ -111,6 +111,74 @@ export interface GitBranchInfo {
   isCurrent: boolean;
 }
 
+export interface GitCommitHistoryQuery extends WorkingTreeQuery {
+  /** Page size, clamped by the daemon to 1..=100; defaults to 30. */
+  limit?: number;
+  /** Commits to skip from HEAD, for "load more". */
+  skip?: number;
+}
+
+/** `head` marks a detached HEAD; an attached HEAD is its current `local` branch instead. */
+export type GitRefKind = "head" | "local" | "remote" | "tag";
+
+export interface GitRefDecoration {
+  kind: GitRefKind;
+  /** Short name: `main`, `origin/main`, `v0.1.1`, or `HEAD`. */
+  name: string;
+  /** The checked-out branch, the detached HEAD, or the current branch's upstream. */
+  isCurrent: boolean;
+}
+
+export interface GitCommitSummary {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  subject: string;
+  authorName: string;
+  /** ISO-8601 author date. */
+  authoredAt: string;
+  refs: GitRefDecoration[];
+  isHead: boolean;
+  /** Reachable from the upstream; `false` for outgoing commits and when there is no upstream. */
+  onUpstream: boolean;
+}
+
+export interface GitCommitHistory {
+  git: boolean;
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  commits: GitCommitSummary[];
+  hasMore: boolean;
+}
+
+export interface GitCommitQuery extends WorkingTreeQuery {
+  /** 7 to 40 hex digits (or a full 64-digit SHA-256 id). */
+  sha: string;
+}
+
+export interface GitCommitFileQuery extends GitCommitQuery {
+  path: string;
+}
+
+export interface GitCommitFile {
+  path: string;
+  oldPath: string | null;
+  status: "added" | "modified" | "deleted" | "renamed";
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface GitCommitDetail {
+  sha: string;
+  parents: string[];
+  /** Changes against the first parent, or the empty tree for a root commit. */
+  files: GitCommitFile[];
+  truncated: boolean;
+}
+
 export type GitDiscardScope = "unstaged" | "all";
 
 export interface GitPushTarget {

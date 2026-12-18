@@ -1,11 +1,12 @@
-import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFile, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
+import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFile, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFile, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 
 import { pruneRewoundChatEntries } from "../chatHistory";
 import { DaemonClientError } from "../errors";
 import type { ClientEventEmitter } from "../emitter";
 import { seatThreadKey } from "../threadKeys";
+import { createDemoGitHistory, demoCommitDetail, demoCommitFileDiff, demoCommitPage, pushDemoCommit, type DemoGitHistory } from "./gitHistory";
 import type { createDemoHistory } from "./history";
-import type { createDemoWorld } from "./world";
+import { demoGitBranch, type createDemoWorld } from "./world";
 
 const patches: { file: TurnFileChange; diff: string }[] = [
   {
@@ -39,7 +40,7 @@ function sideChange(
 
 export function createDemoReview(world: ReturnType<typeof createDemoWorld>, history: ReturnType<typeof createDemoHistory>, events: Pick<ClientEventEmitter, "emit">, busy: (seatId: SeatId) => boolean) {
   const rewound = new Map<string, string>();
-  const gitStateByRepo = new Map<string, { branch: string; branches: string[]; files: WorkingTreeFile[] }>();
+  const gitStateByRepo = new Map<string, { branch: string; branches: string[]; files: WorkingTreeFile[]; history: DemoGitHistory }>();
   const seat = (seatId: SeatId) => {
     const item = world.snapshot.seats.find((candidate) => candidate.seatId === seatId);
     if (!item) throw new DaemonClientError("NOT_FOUND", "Unknown seat");
@@ -48,9 +49,11 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
   const ensureRepoState = (projectId: string) => {
     let state = gitStateByRepo.get(projectId);
     if (!state) {
+      const branch = demoGitBranch(projectId);
       state = {
-        branch: "main",
-        branches: ["main", "feat/review-polish"],
+        branch,
+        branches: [...new Set(["main", branch, "feat/review-polish"])],
+        history: createDemoGitHistory(projectId, branch),
         files: patches.map(({ file }, index) => {
           const status = file.kind === "added" ? "untracked" : file.kind;
           return {
@@ -177,6 +180,19 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       }
       return fileDiff(query.path);
     },
+    listGitCommits({ limit, skip, ...query }: GitCommitHistoryQuery): GitCommitHistory {
+      if (!workingTree(query).git) return { git: false, branch: null, upstream: null, ahead: 0, behind: 0, commits: [], hasMore: false };
+      const state = ensureRepoState(query.projectId);
+      return demoCommitPage(state.history, state.branch, limit, skip);
+    },
+    getGitCommitDetail({ sha, ...query }: GitCommitQuery): GitCommitDetail {
+      if (!workingTree(query).git) throw new DaemonClientError("NOT_FOUND", "This folder isn't a Git repository");
+      return demoCommitDetail(ensureRepoState(query.projectId).history, sha);
+    },
+    getGitCommitFileDiff({ sha, path, ...query }: GitCommitFileQuery): FileDiff {
+      if (!workingTree(query).git) throw new DaemonClientError("NOT_FOUND", "This folder isn't a Git repository");
+      return demoCommitFileDiff(ensureRepoState(query.projectId).history, sha, path);
+    },
     listGitBranches(query: WorkingTreeQuery): GitBranchInfo[] {
       const tree = workingTree(query);
       if (!tree.git) return [];
@@ -246,12 +262,20 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
           const msg = action.message.trim();
           if (!msg) throw new DaemonClientError("INVALID_INPUT", "Commit message cannot be empty");
           if (!state.files.some((file) => file.staged)) throw new DaemonClientError("INVALID_INPUT", "No staged changes to commit");
+          const committed = pushDemoCommit(state.history, msg, state.files.filter((file) => file.staged).map((file) => {
+            const side = file.stagedChange ?? file;
+            const status: GitCommitFile["status"] = side.status === "untracked" ? "added" : side.status === "conflicted" ? "modified" : side.status;
+            return {
+              file: { path: file.path, oldPath: side.oldPath, status, additions: side.additions, deletions: side.deletions, binary: side.binary },
+              diff: patches.find((item) => item.file.path === file.path)?.diff ?? "",
+            };
+          }));
           state.files = state.files.flatMap((file) => {
             if (!file.staged) return [file];
             if (file.unstaged) return [{ ...file, staged: false, stagedChange: null }];
             return [];
           });
-          return { ok: true, message: "Committed changes", commitSha: "a1b2c3d", branch: state.branch };
+          return { ok: true, message: "Committed changes", commitSha: committed.sha.slice(0, 7), branch: state.branch };
         }
         case "preview_push": {
           const branch = state.branch ?? "main";

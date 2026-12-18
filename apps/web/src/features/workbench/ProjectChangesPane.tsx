@@ -15,6 +15,7 @@ import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx } f
 import type { GuildTabItem } from "../../ui";
 import { TurnGroup, WorkingTreeScopedSections, useWorkingTree } from "../inspector/ChangesSection";
 import { GitCommitBox, GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
+import { GitCommitsSection } from "../inspector/GitCommitsSection";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
 interface ProjectTurnItem {
@@ -151,6 +152,7 @@ function WorkingTreeCard({
           <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
         </>
       )}
+      {tree?.git ? <GitCommitsSection projectId={projectId} seatId={seat?.seatId} refreshKey={revision} /> : null}
     </section>
   );
 }

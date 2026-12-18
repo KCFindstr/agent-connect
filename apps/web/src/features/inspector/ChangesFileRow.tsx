@@ -1,0 +1,163 @@
+/**
+ * One changed file with its kind, path and line counts; its unified diff loads the first time the row
+ * opens. Shared by the turn, uncommitted and commit lists of the Changes view.
+ */
+import type { FileDiff, ProjectId, WorkingTreeFile } from "@acr/shared-types";
+import { ChevronDown } from "lucide-react";
+import type { ReactElement, ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+
+import { useI18n } from "../../i18n";
+import { toDaemonClientError } from "../../services";
+import type { JewelTone } from "../../ui";
+import { GuildBadge, cx } from "../../ui";
+import type { DiffReviewTarget } from "../shared/DiffBlock";
+import { DiffBlock } from "../shared/DiffBlock";
+import { pathBasename } from "../shared/richMedia";
+
+type WorkingTreeStatus = WorkingTreeFile["status"];
+
+const KIND_TONE: Readonly<Record<WorkingTreeStatus, JewelTone>> = {
+  added: "mint",
+  modified: "sky",
+  deleted: "rose",
+  renamed: "lavender",
+  untracked: "gold",
+  conflicted: "rose",
+};
+
+function FilePath({ path, oldPath }: { path: string; oldPath: string | null }): ReactElement {
+  const cut = path.lastIndexOf("/");
+  return (
+    <span className="flex min-w-0 flex-1 font-mono text-[12px]" title={oldPath ? `${oldPath} → ${path}` : path} dir="ltr">
+      {cut > 0 ? <span className="min-w-0 truncate text-ink-muted">{path.slice(0, cut + 1)}</span> : null}
+      <span className="max-w-full flex-none truncate font-bold text-ink">{path.slice(cut + 1)}</span>
+    </span>
+  );
+}
+
+/** What an open file row shows: its diff, or why there is none. */
+export function FileDiffBody({
+  binary,
+  pruned,
+  error,
+  diff,
+  reviewTarget,
+}: {
+  binary: boolean;
+  pruned: boolean;
+  error: string | null;
+  diff: FileDiff | null;
+  reviewTarget?: DiffReviewTarget;
+}): ReactElement | null {
+  const { t } = useI18n();
+  if (binary) return null;
+  if (pruned || diff?.pruned) return <p className="text-[11.5px] text-ink-muted">{t("changes.pruned")}</p>;
+  if (error) return <p className="text-[12px] text-rose-deep">{error}</p>;
+  if (diff === null) return <p className="text-[12px] text-ink-muted">{t("common.loading")}</p>;
+  return (
+    <>
+      <DiffBlock unifiedDiff={diff.diff} reviewTarget={reviewTarget} />
+      {diff.truncated ? <p className="mt-1 text-[11.5px] text-ink-muted">{t("changes.truncated")}</p> : null}
+    </>
+  );
+}
+
+/** One file: kind, path and counts; its diff loads the first time it opens, unless it is no longer kept. */
+export function FileRow({
+  path,
+  oldPath,
+  kind,
+  additions,
+  deletions,
+  binary,
+  pruned = false,
+  load,
+  refreshKey,
+  reviewKey,
+  projectId,
+  actions,
+}: {
+  path: string;
+  oldPath: string | null;
+  kind: WorkingTreeStatus;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  pruned?: boolean;
+  load: () => Promise<FileDiff>;
+  /** Incremented when the parent working tree refreshes, invalidating cached patches. */
+  refreshKey?: number;
+  reviewKey: string;
+  projectId: ProjectId;
+  actions?: ReactNode;
+}): ReactElement {
+  const { t } = useI18n();
+  const bodyId = useId();
+  const [open, setOpen] = useState(false);
+  const [diffState, setDiffState] = useState<{ rev: number | undefined; diff: FileDiff | null; error: string | null }>({
+    rev: refreshKey,
+    diff: null,
+    error: null,
+  });
+  const diff = diffState.rev === refreshKey ? diffState.diff : null;
+  const error = diffState.rev === refreshKey ? diffState.error : null;
+  const loadRef = useRef(load);
+  loadRef.current = load;
+
+  useEffect(() => {
+    if (!open || binary || pruned) return undefined;
+    if (diffState.rev === refreshKey && (diffState.diff !== null || diffState.error !== null)) return undefined;
+    let cancelled = false;
+    loadRef.current()
+      .then((next) => {
+        if (!cancelled) setDiffState({ rev: refreshKey, diff: next, error: null });
+      })
+      .catch((caught: unknown) => {
+        if (!cancelled) setDiffState({ rev: refreshKey, diff: null, error: toDaemonClientError(caught).message });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, binary, pruned, refreshKey, diffState.rev, diffState.diff, diffState.error]);
+
+  const toggle = (): void => {
+    const next = !open;
+    if (next && diff === null && error !== null) {
+      setDiffState({ rev: refreshKey, diff: null, error: null });
+    }
+    setOpen(next);
+  };
+  return (
+    <li className="min-w-0">
+      <div className="flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          onClick={toggle}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+        >
+          <GuildBadge size="sm" tone={KIND_TONE[kind]} title={t(`changes.kind.${kind}`)} className="w-5 flex-none justify-center px-0">
+            {t(`changes.kindShort.${kind}`)}
+          </GuildBadge>
+          <FilePath path={path} oldPath={oldPath} />
+          {binary ? (
+            <span className="flex-none text-[11.5px] text-ink-muted">{t("changes.binary")}</span>
+          ) : (
+            <span className="flex-none font-mono text-[11.5px] font-bold tabular-nums">
+              <span className="text-mint-deep">+{additions}</span> <span className="text-rose-deep">−{deletions}</span>
+            </span>
+          )}
+          <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("flex-none text-gold-deep transition-transform", open && "rotate-180")} />
+        </button>
+        {actions}
+      </div>
+      {open ? (
+        <div id={bodyId} className="pb-1.5 ps-1.5">
+          <FileDiffBody binary={binary} pruned={pruned} error={error} diff={diff} reviewTarget={{ reviewKey, title: pathBasename(path), relPath: path, projectId }} />
+        </div>
+      ) : null}
+    </li>
+  );
+}

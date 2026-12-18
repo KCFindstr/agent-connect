@@ -116,6 +116,51 @@ impl DaemonHandle {
         crate::git_actions::list_git_branches(folder).await
     }
 
+    pub async fn list_git_commits(
+        &self,
+        principal: &Principal,
+        query: &GitCommitHistoryQuery,
+    ) -> CoreResult<GitCommitHistory> {
+        self.require_desktop(principal, None)?;
+        let skip = query.skip.unwrap_or(0);
+        if skip > GIT_HISTORY_MAX_SKIP {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Commit history page is too deep",
+            ));
+        }
+        let folder = self
+            .mention_folder(&query.tree.project_id, query.tree.seat_id.as_deref())
+            .await?;
+        crate::git_actions::list_git_commits(folder, skip, query.page_size()).await
+    }
+
+    pub async fn get_git_commit_detail(
+        &self,
+        principal: &Principal,
+        query: &GitCommitQuery,
+    ) -> CoreResult<GitCommitDetail> {
+        self.require_desktop(principal, None)?;
+        let folder = self
+            .mention_folder(&query.tree.project_id, query.tree.seat_id.as_deref())
+            .await?;
+        crate::git_actions::git_commit_detail(folder, &query.sha).await
+    }
+
+    pub async fn get_git_commit_file_diff(
+        &self,
+        principal: &Principal,
+        query: &GitCommitFileQuery,
+    ) -> CoreResult<FileDiff> {
+        self.require_desktop(principal, None)?;
+        path_segments(&query.path)?;
+        let tree = &query.commit.tree;
+        let folder = self
+            .mention_folder(&tree.project_id, tree.seat_id.as_deref())
+            .await?;
+        crate::git_actions::git_commit_file_diff(folder, &query.commit.sha, &query.path).await
+    }
+
     pub async fn run_git_action(
         &self,
         principal: &Principal,
@@ -290,6 +335,72 @@ mod tests {
                 .code,
             RejectionCode::Forbidden
         );
+        let history = GitCommitHistoryQuery {
+            tree: query.clone(),
+            limit: Some(500),
+            skip: None,
+        };
+        assert_eq!(history.page_size(), GIT_HISTORY_MAX_LIMIT);
+        let commit = GitCommitQuery {
+            tree: query.clone(),
+            sha: "abcdef1".into(),
+        };
+        let commit_file = GitCommitFileQuery {
+            commit: commit.clone(),
+            path: "src/main.rs".into(),
+        };
+        let forbidden = |error: CoreError| error.to_wire_rejection().code;
+        assert_eq!(
+            forbidden(daemon.list_git_commits(&agent, &history).await.unwrap_err()),
+            RejectionCode::Forbidden
+        );
+        assert_eq!(
+            forbidden(
+                daemon
+                    .get_git_commit_detail(&agent, &commit)
+                    .await
+                    .unwrap_err()
+            ),
+            RejectionCode::Forbidden
+        );
+        assert_eq!(
+            forbidden(
+                daemon
+                    .get_git_commit_file_diff(&agent, &commit_file)
+                    .await
+                    .unwrap_err()
+            ),
+            RejectionCode::Forbidden
+        );
+        let too_deep = GitCommitHistoryQuery {
+            skip: Some(GIT_HISTORY_MAX_SKIP + 1),
+            ..history
+        };
+        assert_eq!(
+            forbidden(
+                daemon
+                    .list_git_commits(&Principal::Desktop, &too_deep)
+                    .await
+                    .unwrap_err()
+            ),
+            RejectionCode::InvalidInput
+        );
+        let traversal = GitCommitFileQuery {
+            path: "../secret".into(),
+            ..commit_file
+        };
+        assert!(daemon
+            .get_git_commit_file_diff(&Principal::Desktop, &traversal)
+            .await
+            .is_err());
+        let wire: GitCommitFileQuery = serde_json::from_value(serde_json::json!({
+            "projectId": "p", "seatId": "s", "sha": "abcdef1", "path": "a.txt"
+        }))
+        .unwrap();
+        assert_eq!(wire.commit.tree.seat_id.as_deref(), Some("s"));
+        let wire: GitCommitHistoryQuery =
+            serde_json::from_value(serde_json::json!({ "projectId": "p" })).unwrap();
+        assert_eq!((wire.limit, wire.skip, wire.page_size()), (None, None, 30));
         let stale_req = GitActionRequest {
             tree: query,
             action: GitAction::StageAll,

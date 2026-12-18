@@ -711,6 +711,39 @@ pub async fn list_git_branches(
 }
 
 #[tauri::command]
+pub async fn list_git_commits(
+    daemon: State<'_, DaemonHandle>,
+    query: GitCommitHistoryQuery,
+) -> Result<GitCommitHistory, CoreRejection> {
+    daemon
+        .list_git_commits(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_git_commit_detail(
+    daemon: State<'_, DaemonHandle>,
+    query: GitCommitQuery,
+) -> Result<GitCommitDetail, CoreRejection> {
+    daemon
+        .get_git_commit_detail(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_git_commit_file_diff(
+    daemon: State<'_, DaemonHandle>,
+    query: GitCommitFileQuery,
+) -> Result<FileDiff, CoreRejection> {
+    daemon
+        .get_git_commit_file_diff(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn run_git_action(
     daemon: State<'_, DaemonHandle>,
     request: GitActionRequest,

@@ -212,6 +212,118 @@ pub struct GitBranchInfo {
     pub is_current: bool,
 }
 
+/// Default page size for [`GitCommitHistoryQuery`].
+pub const GIT_HISTORY_DEFAULT_LIMIT: u32 = 30;
+/// Largest page [`GitCommitHistoryQuery::limit`] is clamped to.
+pub const GIT_HISTORY_MAX_LIMIT: u32 = 100;
+/// Deepest page [`GitCommitHistoryQuery::skip`] may ask for.
+pub const GIT_HISTORY_MAX_SKIP: u32 = 100_000;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitHistoryQuery {
+    #[serde(flatten)]
+    pub tree: WorkingTreeQuery,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub skip: Option<u32>,
+}
+
+impl GitCommitHistoryQuery {
+    /// The requested page size, clamped to `1..=GIT_HISTORY_MAX_LIMIT`.
+    pub fn page_size(&self) -> u32 {
+        self.limit
+            .unwrap_or(GIT_HISTORY_DEFAULT_LIMIT)
+            .clamp(1, GIT_HISTORY_MAX_LIMIT)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRefKind {
+    /// A detached `HEAD`; an attached one is the current `Local` branch instead.
+    Head,
+    Local,
+    Remote,
+    Tag,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRefDecoration {
+    pub kind: GitRefKind,
+    /// Short name: `main`, `origin/main`, `v0.1.1`, or `HEAD`.
+    pub name: String,
+    /// The checked-out branch, the detached `HEAD`, or the current branch's upstream.
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitSummary {
+    pub sha: String,
+    pub short_sha: String,
+    pub parents: Vec<String>,
+    pub subject: String,
+    pub author_name: String,
+    pub authored_at: String,
+    pub refs: Vec<GitRefDecoration>,
+    pub is_head: bool,
+    /// Reachable from the upstream; `false` for outgoing commits and when there is no upstream.
+    pub on_upstream: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitHistory {
+    pub git: bool,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub commits: Vec<GitCommitSummary>,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitQuery {
+    #[serde(flatten)]
+    pub tree: WorkingTreeQuery,
+    pub sha: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitFileQuery {
+    #[serde(flatten)]
+    pub commit: GitCommitQuery,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    /// `added`, `modified`, `deleted` or `renamed`.
+    pub status: WorkingTreeStatus,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitDetail {
+    pub sha: String,
+    pub parents: Vec<String>,
+    /// Changes against the first parent (or the empty tree for a root commit).
+    pub files: Vec<GitCommitFile>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitDiscardScope {

@@ -170,6 +170,9 @@ try {
   const gitChangesMod = await server.ssrLoadModule("/src/features/inspector/gitChangesModel.test.tsx");
   console.log(`PASS gitChangesModel.test.tsx (${gitChangesMod.runGitChangesModelTests().passed} groups)`);
 
+  const gitCommitsMod = await server.ssrLoadModule("/src/features/inspector/gitCommitsModel.test.tsx");
+  console.log(`PASS gitCommitsModel.test.tsx (${(await gitCommitsMod.runGitCommitsModelTests()).passed} groups)`);
+
   const splitMod = await server.ssrLoadModule("/src/features/inspector/splitLayout.test.tsx");
   console.log(`PASS splitLayout.test.tsx (${splitMod.runSplitLayoutTests().passed} groups)`);
 

@@ -28,9 +28,10 @@ use acr_core::persona::{CustomPersona, SeatPersona, SeatPersonaRecord};
 use acr_core::policy::Principal;
 use acr_core::project_actions::{ProjectAction, SaveProjectAction};
 use acr_core::review::{
-    FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest,
-    RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges,
-    WorkingTreeFileQuery, WorkingTreeQuery,
+    FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail,
+    GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint,
+    RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery,
+    WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery,
 };
 use acr_core::runtime::SeatRuntimeSnapshot;
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
@@ -239,6 +240,18 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
         .route(
             "/api/v1/projects/{project_id}/git/action",
             post(run_git_action_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/git/commits",
+            post(list_git_commits_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/git/commit",
+            post(get_git_commit_detail_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/git/commit/diff",
+            post(get_git_commit_file_diff_handler),
         )
         // Phase 3: Confined artifacts & inline HTML frames
         .route(
@@ -1232,6 +1245,54 @@ async fn run_git_action_handler(
     state
         .daemon
         .run_git_action(&principal, body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn list_git_commits_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(mut body): Json<GitCommitHistoryQuery>,
+) -> Result<Json<GitCommitHistory>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    body.tree.project_id = project_id;
+    state
+        .daemon
+        .list_git_commits(&principal, &body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn get_git_commit_detail_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(mut body): Json<GitCommitQuery>,
+) -> Result<Json<GitCommitDetail>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    body.tree.project_id = project_id;
+    state
+        .daemon
+        .get_git_commit_detail(&principal, &body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn get_git_commit_file_diff_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(mut body): Json<GitCommitFileQuery>,
+) -> Result<Json<FileDiff>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    body.commit.tree.project_id = project_id;
+    state
+        .daemon
+        .get_git_commit_file_diff(&principal, &body)
         .await
         .map(Json)
         .map_err(map_error_response)

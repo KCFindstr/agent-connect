@@ -583,6 +583,28 @@ export const isGitBranchList: Guard<import("@acr/shared-types").GitBranchInfo[]>
   (v): v is import("@acr/shared-types").GitBranchInfo => isRecord(v) && isStr(v.name) && isBool(v.isCurrent),
 );
 
+const isGitRefKind = oneOf<import("@acr/shared-types").GitRefKind>(["head", "local", "remote", "tag"]);
+const isCommitStatus = oneOf<import("@acr/shared-types").GitCommitFile["status"]>(["added", "modified", "deleted", "renamed"]);
+const isHexId = (v: unknown): v is string => isStr(v) && /^[0-9a-fA-F]{7,64}$/.test(v);
+
+const isGitRefDecoration = (v: unknown): v is import("@acr/shared-types").GitRefDecoration =>
+  isRecord(v) && isGitRefKind(v.kind) && isNeStr(v.name) && isBool(v.isCurrent);
+
+const isGitCommitSummary = (v: unknown): v is import("@acr/shared-types").GitCommitSummary =>
+  isRecord(v) && isHexId(v.sha) && isHexId(v.shortSha) && arrayOf(isHexId)(v.parents) && isStr(v.subject) &&
+  isStr(v.authorName) && isStr(v.authoredAt) && arrayOf(isGitRefDecoration)(v.refs) && isBool(v.isHead) && isBool(v.onUpstream);
+
+export const isGitCommitHistory: Guard<import("@acr/shared-types").GitCommitHistory> = (v): v is import("@acr/shared-types").GitCommitHistory =>
+  isRecord(v) && isBool(v.git) && isOptStr(v.branch) && isOptStr(v.upstream) && isCount(v.ahead) && isCount(v.behind) &&
+  arrayOf(isGitCommitSummary)(v.commits) && isBool(v.hasMore);
+
+const isGitCommitFile = (v: unknown): v is import("@acr/shared-types").GitCommitFile =>
+  isRecord(v) && isNeStr(v.path) && isOptStr(v.oldPath) && isCommitStatus(v.status) && isCount(v.additions) &&
+  isCount(v.deletions) && isBool(v.binary);
+
+export const isGitCommitDetail: Guard<import("@acr/shared-types").GitCommitDetail> = (v): v is import("@acr/shared-types").GitCommitDetail =>
+  isRecord(v) && isHexId(v.sha) && arrayOf(isHexId)(v.parents) && arrayOf(isGitCommitFile)(v.files) && isBool(v.truncated);
+
 export const isGitActionResult: Guard<import("@acr/shared-types").GitActionResult> = (v): v is import("@acr/shared-types").GitActionResult =>
   isRecord(v) && isBool(v.ok) && isStr(v.message);
 

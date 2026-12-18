@@ -28,6 +28,11 @@ export function projectDiffReviewKey(projectId: ProjectId, relPath: string, scop
   return scope ? `diff:project:${projectId}:uncommitted:${scope}:${relPath}` : `diff:project:${projectId}:uncommitted:${relPath}`;
 }
 
+/** A file's diff inside a commit, in a seat's worktree or the project's main checkout. */
+export function commitDiffReviewKey(projectId: ProjectId, seatId: SeatId | undefined, sha: string, relPath: string): string {
+  return seatId ? diffReviewKey(seatId, `commit:${sha}`, relPath) : `diff:project:${projectId}:commit:${sha}:${relPath}`;
+}
+
 export function readViewerReview(key: string): ViewerReviewDraft {
   return reviews.get(key) ?? EMPTY;
 }

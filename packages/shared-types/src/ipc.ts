@@ -1,4 +1,4 @@
-import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "./review";
+import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "./review";
 import type { SearchQuery, SearchPage, ChatHistoryAroundQuery, ChatHistoryAroundWireResult } from "./history";
 import type { ActivityPageQuery, ApprovalHistoryQuery, ApprovalHistoryWireRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, TurnQuery, TurnRow, TurnStats, UsageQuery, UsageRow } from "./history";
 import type { AppDiagnostics, SeatBriefing, TranscriptQuery, TurnTranscript } from "./inspection";
@@ -600,6 +600,9 @@ export interface TauriIpcContract {
   get_working_tree_changes: { args: { query: WorkingTreeQuery }; result: WorkingTreeChanges };
   get_working_tree_file_diff: { args: { query: WorkingTreeFileQuery }; result: FileDiff };
   list_git_branches: { args: { query: WorkingTreeQuery }; result: GitBranchInfo[] };
+  list_git_commits: { args: { query: GitCommitHistoryQuery }; result: GitCommitHistory };
+  get_git_commit_detail: { args: { query: GitCommitQuery }; result: GitCommitDetail };
+  get_git_commit_file_diff: { args: { query: GitCommitFileQuery }; result: FileDiff };
   run_git_action: { args: { request: GitActionRequest }; result: GitActionResult };
   search_project_files: { args: { request: SearchProjectFilesRequest }; result: SearchProjectFilesResult };
   set_seat_awake: { args: { seatId: SeatId; awake: boolean; expectedDaemonEpoch: DaemonEpoch }; result: void };
@@ -1082,6 +1085,9 @@ export interface CompanionHttpContract {
   "POST /api/v1/projects/:projectId/git/changes": { request: WorkingTreeQuery; response: WorkingTreeChanges };
   "POST /api/v1/projects/:projectId/git/diff": { request: WorkingTreeFileQuery; response: FileDiff };
   "POST /api/v1/projects/:projectId/git/branches": { request: WorkingTreeQuery; response: GitBranchInfo[] };
+  "POST /api/v1/projects/:projectId/git/commits": { request: GitCommitHistoryQuery; response: GitCommitHistory };
+  "POST /api/v1/projects/:projectId/git/commit": { request: GitCommitQuery; response: GitCommitDetail };
+  "POST /api/v1/projects/:projectId/git/commit/diff": { request: GitCommitFileQuery; response: FileDiff };
   "POST /api/v1/projects/:projectId/git/action": { request: GitActionRequest; response: GitActionResult };
   // ── Phase 3: Artifacts, actions CRUD, history, harnesses, setup & settings ──
   "GET /api/v1/projects/:projectId/artifacts/:artifactId": { response: { mime: string; bytes: Uint8Array } };

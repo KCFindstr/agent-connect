@@ -69,6 +69,11 @@ export const DEMO_SETTINGS: GuildSettings = {
 const DEMO_GIT_BRANCHES: Readonly<Record<ProjectId, string>> = { [POD_CORE]: DEMO_BRANCH, [POD_ART]: DEMO_ART_BRANCH };
 const DEFAULT_BRANCH = "main";
 
+/** The branch a demo pod's repository starts on. */
+export function demoGitBranch(projectId: ProjectId): string {
+  return DEMO_GIT_BRANCHES[projectId] ?? DEFAULT_BRANCH;
+}
+
 /**
  * Simulated host repository facts: Hybrid-Isolated pods give every live seat its own worktree; shared
  * modes keep one main checkout plus a scratch worktree per seat that is mid-turn.
@@ -76,13 +81,13 @@ const DEFAULT_BRANCH = "main";
 function demoRepoFacts(world: DemoWorld, pod: ProjectPod): WorkspaceRepoFacts {
   if (pod.repoPath === null) return { gitBranch: null, activeWorktreeCount: 0 };
   if (!pod.useWorktrees) {
-    return { gitBranch: DEMO_GIT_BRANCHES[pod.id] ?? DEFAULT_BRANCH, activeWorktreeCount: 0 };
+    return { gitBranch: demoGitBranch(pod.id), activeWorktreeCount: 0 };
   }
   const seats = world.snapshot.seats.filter((seat) => seat.projectId === pod.id && seat.lifecycleState !== "retired");
   const busy = seats.filter((seat) => world.snapshot.runtimes.some((runtime) => runtime.seatId === seat.seatId && runtime.activeOperation !== null));
   const activeWorktreeCount =
     pod.collaborationMode === "hybrid_isolated" ? seats.length : seats.length > 0 ? 1 + busy.length : 0;
-  return { gitBranch: DEMO_GIT_BRANCHES[pod.id] ?? DEFAULT_BRANCH, activeWorktreeCount };
+  return { gitBranch: demoGitBranch(pod.id), activeWorktreeCount };
 }
 
 /** Recompute every pod's `ProjectWorkspaceSummary` from the live projects, seats, boards, and ledgers. */

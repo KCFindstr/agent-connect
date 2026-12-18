@@ -63,6 +63,8 @@ import {
   isFileDiff,
   isGitActionResult,
   isGitBranchList,
+  isGitCommitDetail,
+  isGitCommitHistory,
   isHarnessSignInResult,
   isHostPathCompletion,
   isInlineHtmlPreviewHandle,
@@ -1106,6 +1108,18 @@ export function createCompanionClient(): DaemonClient {
       desktopAccessAvailable
         ? send("POST /api/v1/projects/:projectId/git/branches", { params: { projectId: query.projectId }, body: query }, isGitBranchList)
         : unsupported(TRANSPORT, "Git branch actions"),
+    listGitCommits: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/commits", { params: { projectId: query.projectId }, body: query }, isGitCommitHistory)
+        : unsupported(TRANSPORT, "Git commit history"),
+    getGitCommitDetail: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/commit", { params: { projectId: query.projectId }, body: query }, isGitCommitDetail)
+        : unsupported(TRANSPORT, "Git commit history"),
+    getGitCommitFileDiff: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/commit/diff", { params: { projectId: query.projectId }, body: query }, isFileDiff)
+        : unsupported(TRANSPORT, "Git commit history"),
     runGitAction: (request) =>
       desktopAccessAvailable
         ? send(
