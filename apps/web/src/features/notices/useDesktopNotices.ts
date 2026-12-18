@@ -7,12 +7,14 @@ import { translateCurrent, useLocaleStore } from "../../i18n";
 import {
   DESKTOP_NOTICE_CLICKED_EVENT,
   childThreadKey,
+  isSummaryOperation,
   isTauriAvailable,
   listenTauriEvent,
   onDesktopNoticeClicked,
   podThreadKey,
   seatThreadKey,
 } from "../../services";
+import type { TransportCapabilities } from "../../services/types";
 import {
   findPod,
   findRuntime,
@@ -402,10 +404,24 @@ function clearPendingIncomingForSeat(seatId: SeatId): void {
   }
 }
 
+/** Fallback turn outcome when turn history is unavailable (e.g. summary-only Pocket Companion). */
+export function resolveTurnEndFallback(
+  operation: Pick<OperationRecord, "opId" | "state" | "terminalAt">,
+  capabilities: Pick<TransportCapabilities, "turnHistory" | "runtimeDetail">,
+): Pick<TurnRow, "state" | "durationMs"> | null {
+  if (operation.terminalAt !== null) return { state: operation.state, durationMs: null };
+  if (operation.state === "cancelling") return { state: "interrupted", durationMs: null };
+  if (!capabilities.turnHistory && (capabilities.runtimeDetail === "summary" || isSummaryOperation(operation))) {
+    return { state: "completed", durationMs: null };
+  }
+  return null;
+}
+
 /** How a turn ended, from the turn history where there is one. */
 async function readEnd(seatId: SeatId, operation: OperationRecord): Promise<Pick<TurnRow, "state" | "durationMs"> | null> {
   if (operation.terminalAt !== null) return { state: operation.state, durationMs: null };
-  if (useGuildStore.getState().capabilities.turnHistory) {
+  const capabilities = useGuildStore.getState().capabilities;
+  if (capabilities.turnHistory) {
     try {
       const page = await getClient().listTurns({ seatId, limit: RECENT_TURNS });
       const row = page.items.find(({ opId }) => opId === operation.opId);
@@ -414,7 +430,7 @@ async function readEnd(seatId: SeatId, operation: OperationRecord): Promise<Pick
       return null;
     }
   }
-  return operation.state === "cancelling" ? { state: "interrupted", durationMs: null } : null;
+  return resolveTurnEndFallback(operation, capabilities);
 }
 
 async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<void> {

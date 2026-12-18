@@ -3,8 +3,11 @@ import type { DesktopNoticeClickedPayload } from "@acr/shared-types";
 
 import { DaemonClientError } from "./errors";
 import {
+  NOTICE_HASH_PREFIX,
   NOTICE_SW_CLICK_MESSAGE_TYPE,
+  NOTICE_SW_READY_MESSAGE_TYPE,
   NOTICE_SW_URL,
+  attachNotificationServiceWorkerListener,
   deliverBrowserNotification,
   ensureNotificationServiceWorker,
   getBrowserNotificationAvailability,
@@ -13,6 +16,7 @@ import {
   type BrowserNotificationConstructorLike,
   type BrowserNotificationInstanceLike,
   type BrowserServiceWorkerContainerLike,
+  type BrowserServiceWorkerRegistrationLike,
 } from "./noticeEvents";
 
 function assert(condition: unknown, message: string): void {
@@ -337,6 +341,190 @@ export async function runNoticeEventsTests(): Promise<{ passed: number }> {
       },
     });
     assert(failedReg === null, "failed SW registration returns null non-fatally");
+    passed += 1;
+  }
+
+  // 6. Waits for SW activation (`active !== null` / `sw.ready`) before calling `showNotification`.
+  {
+    class ThrowingMobileNotification implements BrowserNotificationInstanceLike {
+      static permission: NotificationPermission = "granted";
+      static async requestPermission(): Promise<NotificationPermission> {
+        return "granted";
+      }
+      onclick: ((this: unknown, ev?: unknown) => unknown) | null = null;
+      constructor() {
+        throw new TypeError("Illegal constructor. Use ServiceWorkerRegistration.showNotification()");
+      }
+    }
+
+    const events: string[] = [];
+    let resolveReady!: (reg: BrowserServiceWorkerRegistrationLike) => void;
+    const readyPromise = new Promise<BrowserServiceWorkerRegistrationLike>((resolve) => {
+      resolveReady = resolve;
+    });
+
+    const installingReg: BrowserServiceWorkerRegistrationLike = {
+      active: null,
+      installing: {
+        state: "installing",
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      showNotification: async () => {
+        events.push("installing-showNotification-BAD");
+      },
+    };
+
+    const activeReg: BrowserServiceWorkerRegistrationLike = {
+      active: { state: "activated" },
+      installing: null,
+      showNotification: async (title) => {
+        events.push(`active-showNotification:${title}`);
+      },
+    };
+
+    const deliveryPromise = deliverBrowserNotification(
+      { kind: "turn_finished", title: "Ready after activate", body: "Done" },
+      {
+        isSecureContext: true,
+        Notification: ThrowingMobileNotification,
+        document: { hidden: true, hasFocus: () => false },
+        serviceWorker: {
+          getRegistration: async () => undefined,
+          register: async () => {
+            events.push("registered-installing");
+            return installingReg;
+          },
+          ready: readyPromise,
+        },
+      },
+    );
+
+    // Flush microtasks: `showNotification` must NOT have been called while `active === null`.
+    await Promise.resolve();
+    await Promise.resolve();
+    assert(
+      events.length === 1 && events[0] === "registered-installing",
+      "does not call showNotification while registration.active is null",
+    );
+
+    // Once SW activates and `sw.ready` resolves with `active !== null`, `showNotification` fires.
+    resolveReady(activeReg);
+    const res = await deliveryPromise;
+    assert(
+      res.shown && events.join(",") === "registered-installing,active-showNotification:Ready after activate",
+      "waits for active registration via sw.ready before calling showNotification",
+    );
+
+    // Also verifies `statechange` -> `"activated"` path when `sw.ready` is absent.
+    const stateListeners: Array<() => void> = [];
+    const worker = {
+      state: "installing",
+      addEventListener: (type: string, cb: () => void) => {
+        if (type === "statechange") stateListeners.push(cb);
+      },
+      removeEventListener: () => {},
+    };
+    const stateReg: BrowserServiceWorkerRegistrationLike = {
+      active: null,
+      installing: worker,
+      showNotification: async () => {},
+    };
+    const statePromise = ensureNotificationServiceWorker({
+      isSecureContext: true,
+      swActivationTimeoutMs: 500,
+      serviceWorker: {
+        getRegistration: async () => undefined,
+        register: async () => stateReg,
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    worker.state = "activated";
+    stateReg.active = worker;
+    for (const cb of stateListeners) cb();
+    const resolvedStateReg = await statePromise;
+    assert(resolvedStateReg === stateReg, "resolves once installing worker transitions to activated");
+    passed += 1;
+  }
+
+  // 7. Cold-start click preservation: `acr-notice-ready` handshake and `#acr-notice=` URL hash fallback.
+  {
+    const clicks: DesktopNoticeClickedPayload[] = [];
+    const unsub = onDesktopNoticeClicked((payload) => clicks.push(payload));
+    try {
+      // 7a. SW `acr-notice-ready` handshake replays pending cold-start click.
+      const postedToController: unknown[] = [];
+      const swListeners: Array<(event: MessageEvent) => void> = [];
+      const coldPayload: DesktopNoticeClickedPayload = {
+        kind: "approval",
+        seatId: "seat-cold",
+        approvalId: "apr-cold",
+        threadKey: "seat-cold",
+      };
+      const coldSw: BrowserServiceWorkerContainerLike = {
+        controller: {
+          postMessage: (msg) => {
+            postedToController.push(msg);
+            if ((msg as { type?: string })?.type === NOTICE_SW_READY_MESSAGE_TYPE) {
+              for (const fn of swListeners) {
+                fn({ data: { type: NOTICE_SW_CLICK_MESSAGE_TYPE, payload: coldPayload } } as MessageEvent);
+              }
+            }
+          },
+        },
+        addEventListener: (type, listener) => {
+          if (type === "message") swListeners.push(listener);
+        },
+      };
+
+      attachNotificationServiceWorkerListener({
+        isSecureContext: true,
+        serviceWorker: coldSw,
+      });
+      assert(
+        postedToController.length === 1 &&
+          (postedToController[0] as { type?: string }).type === NOTICE_SW_READY_MESSAGE_TYPE,
+        "posts acr-notice-ready to SW controller on attach",
+      );
+      assert(
+        clicks.length === 1 && clicks[0]?.approvalId === "apr-cold" && clicks[0]?.seatId === "seat-cold",
+        "receives pending cold-start click target via acr-notice-ready handshake",
+      );
+
+      // 7b. Cold-start URL hash fallback (`#acr-notice=...`) delivers payload and clears the hash.
+      let hashCleared = false;
+      const hashPayload: DesktopNoticeClickedPayload = {
+        kind: "turn_finished",
+        threadKey: "pod:pod-core",
+      };
+      const hashSwPosted: unknown[] = [];
+      attachNotificationServiceWorkerListener({
+        isSecureContext: true,
+        locationHash: `${NOTICE_HASH_PREFIX}${encodeURIComponent(JSON.stringify(hashPayload))}`,
+        clearLocationHash: () => {
+          hashCleared = true;
+        },
+        serviceWorker: {
+          controller: {
+            postMessage: (msg) => hashSwPosted.push(msg),
+          },
+          addEventListener: () => {},
+        },
+      });
+      assert(hashCleared, "clears cold-start #acr-notice hash after consuming it");
+      assert(
+        clicks.length === 2 && clicks[1]?.threadKey === "pod:pod-core",
+        "cold-start URL hash fallback delivers click target",
+      );
+      assert(
+        hashSwPosted.length === 1 &&
+          (hashSwPosted[0] as { clearOnly?: boolean }).clearOnly === true,
+        "signals SW to clear pending click without duplicating hash delivery",
+      );
+    } finally {
+      unsub();
+    }
     passed += 1;
   }
 

@@ -168,11 +168,18 @@ function toApprovalRecord(summary: CompanionPendingApprovalSummary, createdAt: s
   };
 }
 
+/** Prefix identifying synthetic summary-only operations adapted from `CompanionSeatSummary.activeTurnId`. */
+export const SUMMARY_OP_ID_PREFIX = "summary-turn:";
+
+export function isSummaryOperation(operation: Pick<OperationRecord, "opId">): boolean {
+  return operation.opId.startsWith(SUMMARY_OP_ID_PREFIX);
+}
+
 function toSummaryOperation(seat: CompanionSeatSummary, remote: CompanionCampusSnapshot): OperationRecord | null {
-  const turnId = seat.activeTurnId;
+  const turnId = seat.activeTurnId?.trim();
   if (!turnId) return null;
   return {
-    opId: "",
+    opId: `${SUMMARY_OP_ID_PREFIX}${seat.seatId}:${turnId}`,
     seatId: seat.seatId,
     clientRequestId: "",
     kind: "user_prompt",

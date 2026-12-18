@@ -51,6 +51,10 @@ export interface MarkdownRichContext {
   seatId?: SeatId;
   /** Verified workspace-relative directory of the source Markdown file (e.g. `docs` for `docs/guide.md`). */
   baseDir?: string;
+  /** Verified workspace-relative path of the source Markdown file (used to scope inline HTML `<base href>`). */
+  sourceRelPath?: string;
+  /** Keep inline HTML fences strictly offline even on trusted projects (standalone file previews). */
+  strictOffline?: boolean;
 }
 
 /** Compact chat type scale, used when the caller does not supply its own. */
@@ -67,6 +71,8 @@ interface RenderEnv {
   t: TranslateFn;
   projectId?: ProjectId;
   seatId?: SeatId;
+  sourceRelPath?: string;
+  strictOffline?: boolean;
   interactive: boolean;
   canOpenLocalFiles: boolean;
   verifiedPaths: ReadonlySet<string>;
@@ -490,6 +496,8 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
             interactive={env.interactive}
             {...(env.projectId ? { projectId: env.projectId } : {})}
             {...(env.seatId ? { seatId: env.seatId } : {})}
+            {...(env.strictOffline ? { strictOffline: true } : {})}
+            {...(env.sourceRelPath ? { sourceRelPath: env.sourceRelPath } : {})}
           />
         ) : (
           <CodeBlock key={key} code={block.code} lang={block.lang} />
@@ -581,14 +589,26 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
   const { t } = useI18n();
   const projectId = richContext?.projectId;
   const seatId = richContext?.seatId;
+  const sourceRelPath = richContext?.sourceRelPath;
+  const strictOffline = richContext?.strictOffline;
   const interactive = useUiStore((state) => state.workbenchHosted);
   const canOpenLocalFiles = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
   const resolved = useResolvedRefs(refs, projectId);
   const verifiedPaths = useVerifiedPaths(blocks, projectId, seatId, interactive);
   return useMemo(
-    () => ({ t, interactive, canOpenLocalFiles, verifiedPaths, resolved, ...(projectId ? { projectId } : {}), ...(seatId ? { seatId } : {}) }),
-    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId],
+    () => ({
+      t,
+      interactive,
+      canOpenLocalFiles,
+      verifiedPaths,
+      resolved,
+      ...(projectId ? { projectId } : {}),
+      ...(seatId ? { seatId } : {}),
+      ...(sourceRelPath ? { sourceRelPath } : {}),
+      ...(strictOffline ? { strictOffline: true } : {}),
+    }),
+    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId, sourceRelPath, strictOffline],
   );
 }
 
@@ -628,7 +648,9 @@ function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps)
     previous.className === next.className &&
     previous.richContext?.projectId === next.richContext?.projectId &&
     previous.richContext?.seatId === next.richContext?.seatId &&
-    previous.richContext?.baseDir === next.richContext?.baseDir
+    previous.richContext?.baseDir === next.richContext?.baseDir &&
+    previous.richContext?.sourceRelPath === next.richContext?.sourceRelPath &&
+    previous.richContext?.strictOffline === next.richContext?.strictOffline
   );
 }
 

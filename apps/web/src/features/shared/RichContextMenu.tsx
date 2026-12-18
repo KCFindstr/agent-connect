@@ -17,7 +17,7 @@ import { useGuildStore, useUiStore } from "../../stores";
 import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
 import { GuildButton, GuildMenu, GuildMenuList, cx } from "../../ui";
 import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
-import { RICH_MENU_ACTIONS, currentRichMenuCapabilities, resolveMenuArtifact, richMenuActions, runRichMenuAction } from "./richMenu";
+import { RICH_MENU_ACTIONS, currentRichMenuCapabilities, resolveMenuArtifact, richMenuActions, richMenuCapabilitiesFor, runRichMenuAction } from "./richMenu";
 
 const MARGIN_PX = 8;
 
@@ -79,11 +79,20 @@ export function buildRichMenuEntries(
 }
 
 function useRichMenuCapabilities(): RichMenuCapabilities {
-  const workbench = useUiStore((state) => state.workbenchHosted);
-  const nativeOpen = useGuildStore((state) => state.capabilities.workspacePathActions);
-  const resolvePath = useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
-  const attachmentOpen = useGuildStore((state) => state.capabilities.desktopAuthority || state.transportMode !== "companion");
-  return useMemo(() => ({ workbench, nativeOpen, resolvePath, attachmentOpen }), [workbench, nativeOpen, resolvePath, attachmentOpen]);
+  const workbenchHosted = useUiStore((state) => state.workbenchHosted);
+  const workspacePathActions = useGuildStore((state) => state.capabilities.workspacePathActions);
+  const workspaceFileRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
+  const desktopAuthority = useGuildStore((state) => state.capabilities.desktopAuthority);
+  const transportMode = useGuildStore((state) => state.transportMode);
+  return useMemo(
+    () =>
+      richMenuCapabilitiesFor({
+        workbenchHosted,
+        transportMode,
+        capabilities: { workspacePathActions, workspaceFileRead, desktopAuthority },
+      }),
+    [workbenchHosted, transportMode, workspacePathActions, workspaceFileRead, desktopAuthority],
+  );
 }
 
 function hasOpenModal(): boolean {

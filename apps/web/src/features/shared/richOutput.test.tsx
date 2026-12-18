@@ -10,7 +10,7 @@ import { buildMentionDirectory, mentionHandle, resolveMention } from "../../serv
 import { createDemoSandboxClient } from "../../services/demoSandbox";
 import { ArtifactView, ExternalAssetsBar } from "./artifactPreview";
 import { CodeLinesView, countCodeLines } from "./HighlightedCode";
-import { extractHtmlTitle, inlineHtmlFilename } from "./InlineHtmlArtifact";
+import { buildInlineHtmlPreviewRequest, extractHtmlTitle, inlineHtmlFilename } from "./InlineHtmlArtifact";
 import { MarkdownLite } from "./MarkdownLite";
 import { parseMarkdown } from "./markdownParser";
 import { EMPTY_RESOLVED_REFS, collectMarkdownRefs, markdownRefsSignature, resolveMarkdownRefs } from "./markdownRefs";
@@ -180,6 +180,54 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert(bytes !== null && bytes.length === 2 && bytes[0] === 104 && bytes[1] === 105, "base64 decode");
     assert(base64ToBytes("***") === null, "malformed base64");
     assert(pathExtension("src/a.test.TS") === "ts" && pathExtension("Dockerfile") === "", "path extension");
+    passed += 1;
+  }
+
+  // 9. Standalone Markdown inline HTML embeds propagate `strictOffline` and `sourceRelPath` and never inherit project trust.
+  {
+    const strictReq = buildInlineHtmlPreviewRequest({
+      projectId: "pod-core",
+      seatId: "seat-a",
+      html: '<script src="https://cdn.example.com/app.js"></script><img src="images/chart.png">',
+      allowExternal: true,
+      strictOffline: true,
+      sourceRelPath: "docs/guide.md",
+    });
+    assert(
+      strictReq.strictOffline === true &&
+        strictReq.allowExternal === false &&
+        strictReq.sourceRelPath === "docs/guide.md" &&
+        strictReq.seatId === "seat-a",
+      "buildInlineHtmlPreviewRequest forces allowExternal=false and forwards strictOffline & sourceRelPath",
+    );
+
+    const normalReq = buildInlineHtmlPreviewRequest({
+      projectId: "pod-core",
+      html: "<p>chat</p>",
+      allowExternal: true,
+    });
+    assert(
+      normalReq.strictOffline === undefined && normalReq.allowExternal === true && normalReq.sourceRelPath === undefined,
+      "normal chat inline HTML request omits strictOffline and preserves opt-in",
+    );
+
+    const demo = createDemoSandboxClient();
+    try {
+      const snap = await demo.getCampusSnapshot();
+      const trustedPod = snap.projects.find((p) => p.trusted) ?? snap.projects[0]!;
+      const handle = await demo.registerInlineHtmlPreview(
+        buildInlineHtmlPreviewRequest({
+          projectId: trustedPod.id,
+          html: '<script src="https://cdn.example.com/app.js"></script>',
+          allowExternal: false,
+          strictOffline: true,
+          sourceRelPath: "docs/guide.md",
+        }),
+      );
+      assert(handle.hasExternalUrls && !handle.externalAllowed, "strictOffline inline HTML preview stays offline even on a trusted project");
+    } finally {
+      demo.dispose();
+    }
     passed += 1;
   }
 

@@ -901,25 +901,52 @@ pub(crate) fn require_main_window(label: &str) -> Result<(), CoreRejection> {
     .to_wire_rejection())
 }
 
+const MAX_ROUTING_ID_CHARS: usize = 128;
+const MAX_THREAD_KEY_CHARS: usize = 512;
+
+fn is_disallowed_notification_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+        )
+}
+
 fn plain_text(value: &str, max: usize) -> String {
     value
         .chars()
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    ch,
-                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
-                )
-        })
+        .filter(|ch| !is_disallowed_notification_char(*ch))
         .take(max)
         .collect()
 }
 
 fn sanitize_optional_routing_id(value: Option<String>) -> Option<String> {
     value
-        .map(|raw| plain_text(&raw, 128))
+        .map(|raw| plain_text(&raw, MAX_ROUTING_ID_CHARS))
         .map(|clean| clean.trim().to_string())
         .filter(|clean| !clean.is_empty())
+}
+
+/// Validates a composite notification `thread_key` (e.g. `child:<seatId>:<childId>` or
+/// `pod:<projectId>`). Rejects/omits keys with control/bidi characters or exceeding
+/// `MAX_THREAD_KEY_CHARS` instead of silently truncating them into a wrong target.
+fn sanitize_optional_thread_key(value: Option<String>) -> Option<String> {
+    let raw = value?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut scalar_count = 0usize;
+    for ch in trimmed.chars() {
+        if is_disallowed_notification_char(ch) {
+            return None;
+        }
+        scalar_count += 1;
+        if scalar_count > MAX_THREAD_KEY_CHARS {
+            return None;
+        }
+    }
+    Some(trimmed.to_owned())
 }
 
 fn build_click_payload(
@@ -932,7 +959,7 @@ fn build_click_payload(
         kind,
         seat_id: sanitize_optional_routing_id(seat_id),
         approval_id: sanitize_optional_routing_id(approval_id),
-        thread_key: sanitize_optional_routing_id(thread_key),
+        thread_key: sanitize_optional_thread_key(thread_key),
     }
 }
 
@@ -1174,7 +1201,7 @@ fn deliver_platform_notification(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn show_desktop_notification(
+pub(crate) async fn show_desktop_notification(
     window: WebviewWindow,
     kind: DesktopNotificationKind,
     title: String,
@@ -1197,13 +1224,28 @@ pub(crate) fn show_desktop_notification(
         })?;
         visible && !minimized && has_focus
     };
+    if !forced && focused {
+        let result = DesktopNotificationResult {
+            shown: false,
+            reason: Some(Suppression::Focused),
+        };
+        tracing::debug!(?kind, reason = ?result.reason, "desktop notification suppressed");
+        return Ok(result);
+    }
     let clean_title = plain_text(&title, 80);
     let clean_body = plain_text(&body, 200);
     let click_payload = build_click_payload(kind, seat_id, approval_id, thread_key);
     let app = window.app_handle().clone();
-    let result = evaluate_desktop_notification(focused, forced, || {
-        deliver_platform_notification(&app, &clean_title, &clean_body, click_payload)
-    })?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        evaluate_desktop_notification(focused, forced, || {
+            deliver_platform_notification(&app, &clean_title, &clean_body, click_payload)
+        })
+    })
+    .await
+    .map_err(|err| {
+        tracing::warn!(%err, "desktop notification worker task failed");
+        unavailable()
+    })??;
     if !result.shown {
         tracing::debug!(?kind, reason = ?result.reason, "desktop notification suppressed");
     }
@@ -1339,6 +1381,36 @@ mod tests {
         assert_eq!(json["seatId"], "seat-alpha");
         assert!(json.get("approvalId").is_none());
         assert_eq!(json["threadKey"], "child:seat-alpha:sub-1");
+
+        // Long composite `child:<128-char-seat>:<128-char-child>` key is preserved verbatim.
+        let long_seat = "s".repeat(128);
+        let long_child = "c".repeat(128);
+        let composite_key = format!("child:{long_seat}:{long_child}");
+        let long_payload = build_click_payload(
+            DesktopNotificationKind::TurnFinished,
+            Some(long_seat.clone()),
+            None,
+            Some(composite_key.clone()),
+        );
+        assert_eq!(long_payload.thread_key.as_deref(), Some(composite_key.as_str()));
+
+        // Overlong keys (>512 chars) and keys with control/bidi chars return None instead of silently truncating.
+        let overlong = format!("child:{}", "x".repeat(MAX_THREAD_KEY_CHARS));
+        let overlong_payload = build_click_payload(
+            DesktopNotificationKind::TurnFinished,
+            None,
+            None,
+            Some(overlong),
+        );
+        assert_eq!(overlong_payload.thread_key, None);
+
+        let dirty_key_payload = build_click_payload(
+            DesktopNotificationKind::TurnFinished,
+            None,
+            None,
+            Some("child:seat-1:\u{202e}sub-1".to_string()),
+        );
+        assert_eq!(dirty_key_payload.thread_key, None);
     }
 
     #[test]

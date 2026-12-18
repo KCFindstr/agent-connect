@@ -13,11 +13,16 @@ import { DaemonClientError } from "./errors";
 export const DESKTOP_NOTICE_CLICKED_EVENT = "acr://desktop-notice-clicked";
 export const NOTICE_SW_URL = "/sw-notices.js";
 export const NOTICE_SW_CLICK_MESSAGE_TYPE = "acr-notice-clicked";
+export const NOTICE_SW_READY_MESSAGE_TYPE = "acr-notice-ready";
+export const NOTICE_HASH_PREFIX = "#acr-notice=";
+
+const SW_ACTIVATION_TIMEOUT_MS = 5_000;
 
 export type DesktopNoticeClickListener = (payload: DesktopNoticeClickedPayload) => void;
 
 const clickListeners = new Set<DesktopNoticeClickListener>();
 const listenedServiceWorkers = new WeakSet<BrowserServiceWorkerContainerLike>();
+const readyNotifiedServiceWorkers = new WeakSet<BrowserServiceWorkerContainerLike>();
 const registeredServiceWorkers = new WeakMap<
   BrowserServiceWorkerContainerLike,
   Promise<BrowserServiceWorkerRegistrationLike | null>
@@ -85,11 +90,22 @@ export interface BrowserNotificationConstructorLike {
   new (title: string, options?: NotificationOptions): BrowserNotificationInstanceLike;
 }
 
+export interface BrowserServiceWorkerLike {
+  state?: string;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+  postMessage?: (message: unknown) => void;
+}
+
 export interface BrowserServiceWorkerRegistrationLike {
+  active?: BrowserServiceWorkerLike | null;
+  installing?: BrowserServiceWorkerLike | null;
+  waiting?: BrowserServiceWorkerLike | null;
   showNotification?: (title: string, options?: NotificationOptions) => Promise<void>;
 }
 
 export interface BrowserServiceWorkerContainerLike {
+  controller?: BrowserServiceWorkerLike | null;
   register?: (
     scriptURL: string,
     options?: { scope?: string },
@@ -107,6 +123,9 @@ export interface BrowserNotificationEnv {
   document?: { hidden?: boolean; hasFocus?: () => boolean };
   focusWindow?: () => void;
   serviceWorker?: BrowserServiceWorkerContainerLike;
+  locationHash?: string;
+  clearLocationHash?: () => void;
+  swActivationTimeoutMs?: number;
 }
 
 function defaultEnv(): BrowserNotificationEnv {
@@ -129,36 +148,200 @@ function defaultEnv(): BrowserNotificationEnv {
       typeof navigator !== "undefined" && "serviceWorker" in navigator
         ? (navigator.serviceWorker as unknown as BrowserServiceWorkerContainerLike)
         : undefined,
+    locationHash: typeof window !== "undefined" ? window.location?.hash : undefined,
+    clearLocationHash: () => {
+      if (
+        typeof window !== "undefined" &&
+        window.location?.hash?.startsWith(NOTICE_HASH_PREFIX) &&
+        typeof window.history?.replaceState === "function"
+      ) {
+        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      }
+    },
   };
+}
+
+/**
+ * Reads and clears a cold-start `#acr-notice=<json>` hash set by `/sw-notices.js` when a
+ * notification tap opened a brand-new window.
+ */
+export function consumeColdStartNoticeHash(
+  env: Pick<BrowserNotificationEnv, "locationHash" | "clearLocationHash"> = defaultEnv(),
+): DesktopNoticeClickedPayload | null {
+  const hash = env.locationHash;
+  if (!hash || !hash.startsWith(NOTICE_HASH_PREFIX)) return null;
+  const encoded = hash.slice(NOTICE_HASH_PREFIX.length);
+  env.clearLocationHash?.();
+  if (!encoded || encoded.length > 2048) return null;
+  try {
+    const parsed: unknown = JSON.parse(decodeURIComponent(encoded));
+    return isDesktopNoticeClickedPayload(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function notifyServiceWorkerClientReady(
+  sw: BrowserServiceWorkerContainerLike,
+  clearOnly: boolean,
+): void {
+  const message = clearOnly
+    ? { type: NOTICE_SW_READY_MESSAGE_TYPE, clearOnly: true }
+    : { type: NOTICE_SW_READY_MESSAGE_TYPE };
+  if (typeof sw.controller?.postMessage === "function") {
+    try {
+      sw.controller.postMessage(message);
+      return;
+    } catch {
+      // Fall through to active registration lookup.
+    }
+  }
+  if (typeof sw.getRegistration === "function") {
+    void sw
+      .getRegistration(NOTICE_SW_URL)
+      .then((reg) => reg ?? sw.getRegistration?.())
+      .then((reg) => {
+        if (typeof reg?.active?.postMessage === "function") {
+          reg.active.postMessage(message);
+        }
+      })
+      .catch(() => undefined);
+  }
 }
 
 /**
  * Attaches a single `"message"` listener on `navigator.serviceWorker` to route
  * `{ type: "acr-notice-clicked", payload }` messages from `/sw-notices.js` into
- * `emitDesktopNoticeClicked`. Safe no-op in Tauri, insecure contexts, or SSR/Node.
+ * `emitDesktopNoticeClicked`. When click listeners are registered, also consumes any cold-start
+ * URL hash and sends `{ type: "acr-notice-ready" }` so cold-start clicks are delivered after mount.
  */
 export function attachNotificationServiceWorkerListener(
-  env: Pick<BrowserNotificationEnv, "isSecureContext" | "isTauri" | "serviceWorker" | "focusWindow"> = defaultEnv(),
+  env: Pick<
+    BrowserNotificationEnv,
+    "isSecureContext" | "isTauri" | "serviceWorker" | "focusWindow" | "locationHash" | "clearLocationHash"
+  > = defaultEnv(),
 ): void {
-  if (!env.isSecureContext || env.isTauri || !env.serviceWorker) return;
-  if (typeof env.serviceWorker.addEventListener !== "function") return;
-  if (listenedServiceWorkers.has(env.serviceWorker)) return;
-  listenedServiceWorkers.add(env.serviceWorker);
-  env.serviceWorker.addEventListener("message", (event: MessageEvent) => {
-    const data = event?.data as { type?: unknown; payload?: unknown } | null | undefined;
-    if (!data || data.type !== NOTICE_SW_CLICK_MESSAGE_TYPE) return;
-    if (!isDesktopNoticeClickedPayload(data.payload)) return;
-    env.focusWindow?.();
-    emitDesktopNoticeClicked(data.payload);
+  if (!env.isSecureContext || env.isTauri) return;
+
+  if (env.serviceWorker && typeof env.serviceWorker.addEventListener === "function") {
+    if (!listenedServiceWorkers.has(env.serviceWorker)) {
+      listenedServiceWorkers.add(env.serviceWorker);
+      env.serviceWorker.addEventListener("message", (event: MessageEvent) => {
+        const data = event?.data as { type?: unknown; payload?: unknown } | null | undefined;
+        if (!data || data.type !== NOTICE_SW_CLICK_MESSAGE_TYPE) return;
+        if (!isDesktopNoticeClickedPayload(data.payload)) return;
+        env.focusWindow?.();
+        emitDesktopNoticeClicked(data.payload);
+      });
+    }
+  }
+
+  if (clickListeners.size === 0) return;
+
+  const coldStartFromHash = consumeColdStartNoticeHash(env);
+  if (coldStartFromHash) {
+    emitDesktopNoticeClicked(coldStartFromHash);
+  }
+
+  if (env.serviceWorker && !readyNotifiedServiceWorkers.has(env.serviceWorker)) {
+    readyNotifiedServiceWorkers.add(env.serviceWorker);
+    notifyServiceWorkerClientReady(env.serviceWorker, coldStartFromHash !== null);
+  }
+}
+
+function isRegistrationActive(
+  reg: BrowserServiceWorkerRegistrationLike | undefined | null,
+): boolean {
+  if (!reg || typeof reg.showNotification !== "function") return false;
+  if (reg.active !== undefined) return reg.active !== null;
+  if (reg.installing || reg.waiting) return false;
+  return true;
+}
+
+async function waitForActiveRegistration(
+  sw: BrowserServiceWorkerContainerLike,
+  reg: BrowserServiceWorkerRegistrationLike | undefined | null,
+  timeoutMs: number,
+): Promise<BrowserServiceWorkerRegistrationLike | null> {
+  if (reg && isRegistrationActive(reg)) return reg;
+
+  const pendingWorker = reg?.installing ?? reg?.waiting ?? null;
+  const hasReady = sw.ready !== undefined && typeof sw.ready.then === "function";
+  if (!pendingWorker && !hasReady) return null;
+
+  return new Promise<BrowserServiceWorkerRegistrationLike | null>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onStateChange: (() => void) | null = null;
+
+    const finish = (value: BrowserServiceWorkerRegistrationLike | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (pendingWorker && onStateChange && typeof pendingWorker.removeEventListener === "function") {
+        pendingWorker.removeEventListener("statechange", onStateChange);
+      }
+      resolve(value);
+    };
+
+    timer = setTimeout(() => finish(null), timeoutMs);
+
+    if (hasReady) {
+      sw.ready!.then(
+        (readyReg) => {
+          if (readyReg && isRegistrationActive(readyReg)) {
+            finish(readyReg);
+          } else if (!pendingWorker) {
+            finish(null);
+          }
+        },
+        () => {
+          if (!pendingWorker) finish(null);
+        },
+      );
+    }
+
+    if (pendingWorker && reg) {
+      const checkWorkerState = (): void => {
+        if (pendingWorker.state === "activated") {
+          if (typeof reg.showNotification === "function" && (reg.active === undefined || reg.active !== null)) {
+            finish(reg);
+          } else if (!hasReady) {
+            finish(null);
+          }
+        } else if (pendingWorker.state === "redundant") {
+          if (!hasReady) finish(null);
+        }
+      };
+
+      if (pendingWorker.state === "activated" || pendingWorker.state === "redundant") {
+        checkWorkerState();
+        return;
+      }
+      if (typeof pendingWorker.addEventListener === "function") {
+        onStateChange = checkWorkerState;
+        pendingWorker.addEventListener("statechange", onStateChange);
+      } else if (!hasReady) {
+        finish(null);
+      }
+    }
   });
 }
 
 /**
- * Lazily ensures `/sw-notices.js` is registered in a browser secure context (non-Tauri).
- * Non-fatal: returns `null` if Service Workers are unavailable or registration fails.
+ * Lazily ensures `/sw-notices.js` is registered and active in a browser secure context (non-Tauri).
+ * Waits for activation (`reg.active` / `sw.ready` / `statechange` -> `"activated"`) before
+ * returning a registration so `showNotification` never fails on a freshly installing worker.
+ * Non-fatal: returns `null` if Service Workers are unavailable or registration/activation fails.
  */
 export async function ensureNotificationServiceWorker(
-  env: Pick<BrowserNotificationEnv, "isSecureContext" | "isTauri" | "serviceWorker" | "focusWindow"> = defaultEnv(),
+  env: Pick<
+    BrowserNotificationEnv,
+    "isSecureContext" | "isTauri" | "serviceWorker" | "focusWindow" | "locationHash" | "clearLocationHash" | "swActivationTimeoutMs"
+  > = defaultEnv(),
 ): Promise<BrowserServiceWorkerRegistrationLike | null> {
   if (!env.isSecureContext || env.isTauri || !env.serviceWorker) return null;
   const sw = env.serviceWorker;
@@ -167,30 +350,21 @@ export async function ensureNotificationServiceWorker(
   const existingPromise = registeredServiceWorkers.get(sw);
   if (existingPromise) return existingPromise;
 
+  const timeoutMs = env.swActivationTimeoutMs ?? SW_ACTIVATION_TIMEOUT_MS;
   const pending = (async (): Promise<BrowserServiceWorkerRegistrationLike | null> => {
     try {
+      let registration: BrowserServiceWorkerRegistrationLike | undefined;
       if (typeof sw.getRegistration === "function") {
-        const scoped = await sw.getRegistration(NOTICE_SW_URL);
-        if (scoped && typeof scoped.showNotification === "function") {
-          return scoped;
-        }
-        const root = await sw.getRegistration();
-        if (root && typeof root.showNotification === "function") {
-          return root;
+        registration = (await sw.getRegistration(NOTICE_SW_URL)) ?? (await sw.getRegistration());
+        if (registration && isRegistrationActive(registration)) {
+          return registration;
         }
       }
-      if (typeof sw.register === "function") {
-        const registered = await sw.register(NOTICE_SW_URL, { scope: "/" });
-        if (registered && typeof registered.showNotification === "function") {
-          return registered;
-        }
-        if (sw.ready) {
-          const ready = await sw.ready;
-          if (ready && typeof ready.showNotification === "function") {
-            return ready;
-          }
-        }
+      if (!registration && typeof sw.register === "function") {
+        registration = await sw.register(NOTICE_SW_URL, { scope: "/" });
       }
+      const active = await waitForActiveRegistration(sw, registration, timeoutMs);
+      if (active) return active;
     } catch {
       // Non-fatal: SW registration can fail in restricted browser modes or demo sandboxes.
     }

@@ -1,9 +1,10 @@
 /** What counts as news between two snapshots, and which notices are switched off. */
-import type { ApprovalRecord, AuthState, CampusSnapshot, HarnessKind, OperationKind, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
+import type { ApprovalRecord, AuthState, CampusSnapshot, CompanionCampusSnapshot, HarnessKind, OperationKind, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
 import { NOTICE_KINDS, isNoticeOn, isReplyAlertOn, parseNoticesOff, parseReplyAlertsOn, setReplyAlertOn } from "../../stores/noticeChoices";
 import { useGuildStore, useUiStore } from "../../stores";
 import { usePocketStore } from "../companion/pocketStore";
+import { adaptCompanionSnapshot, isSummaryOperation } from "../../services/companionSnapshot";
 import { createDemoWorld } from "../../services/demo/world";
 import { POD_ART, POD_CORE, SEAT_CLAUDE, SEAT_GPT } from "../../services/demo/constants";
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services/threadKeys";
@@ -14,6 +15,7 @@ import {
   isSeatTurnRunning,
   isThreadTurnActive,
   navigateToNoticeTarget,
+  resolveTurnEndFallback,
   turnNoticeTarget,
 } from "./useDesktopNotices";
 
@@ -318,6 +320,84 @@ export function runNoticeDiffTests(): { passed: number } {
         mobileTab: prevUi.mobileTab,
       });
     }
+    passed += 1;
+  }
+
+  // Summary-only Pocket Companion sessions: unique summary opIds, distinct dedupe keys, and completed turn fallback.
+  {
+    const { snapshot: demo } = createDemoWorld("en");
+    const seat = demo.seats.find((s) => s.seatId === SEAT_GPT)!;
+    const project = demo.projects.find((p) => p.id === seat.projectId)!;
+    const makeSummarySnapshot = (activeTurnId: string | null): CampusSnapshot => {
+      const raw: CompanionCampusSnapshot = {
+        daemonEpoch: 7,
+        desktopAccess: false,
+        projects: [
+          {
+            id: project.id,
+            defaultApprovalMode: project.defaultApprovalMode,
+            trusted: project.trusted,
+            name: project.name,
+            accentColor: project.accentColor,
+            shapeGlyph: project.shapeGlyph,
+            collaborationMode: project.collaborationMode,
+            agentWakes: project.agentWakes,
+            agentTurnsPerMinute: project.agentTurnsPerMinute,
+            useWorktrees: project.useWorktrees,
+            coordinatorSeatId: project.coordinatorSeatId,
+            policyRevision: project.policyRevision,
+          },
+        ],
+        seats: [{ ...seat, activeTurnId }],
+        pendingApprovals: [],
+        generatedAt: "2026-12-18T00:00:00.000Z",
+      };
+      return adaptCompanionSnapshot(raw);
+    };
+
+    const running1 = makeSummarySnapshot("turn-101");
+    const idle1 = makeSummarySnapshot(null);
+    const running2 = makeSummarySnapshot("turn-102");
+    const idle2 = makeSummarySnapshot(null);
+
+    const activeOp1 = running1.runtimes[0]?.activeOperation;
+    if (!activeOp1) throw new Error("noticeDiff.test: expected summary activeOperation");
+    assert(
+      activeOp1.opId.length > 0 && isSummaryOperation(activeOp1),
+      "summary operation carries a stable non-empty opId derived from activeTurnId",
+    );
+
+    const seen = new Set<string>();
+    const ended1 = noticesBetween(running1, idle1);
+    assert(ended1.length === 1 && ended1[0]?.kind === "turn_ended", "first summary turn end detected");
+    assert(rememberNotice(seen, ended1[0]!.key), "first summary turn end key is remembered");
+
+    const ended2 = noticesBetween(running2, idle2);
+    assert(ended2.length === 1 && ended2[0]?.kind === "turn_ended", "second summary turn end detected");
+    assert(ended2[0]!.key !== ended1[0]!.key && rememberNotice(seen, ended2[0]!.key), "subsequent summary turn ends do not collide on `turn:`");
+
+    // Back-to-back replacement without an idle frame between turns also emits the first turn ending.
+    const replaced = noticesBetween(running1, running2);
+    assert(
+      replaced.length === 1 && replaced[0]?.kind === "turn_ended" && replaced[0].operation.opId === activeOp1.opId,
+      "back-to-back summary turns with distinct activeTurnIds detect the prior turn ending",
+    );
+
+    // Summary-only Pocket Companion resolves cleared summary turns as completed (never null) so parked replies flush and notices fire.
+    const summaryCaps = { turnHistory: false, runtimeDetail: "summary" as const };
+    const fullCaps = { turnHistory: true, runtimeDetail: "full" as const };
+    assert(
+      resolveTurnEndFallback(activeOp1, summaryCaps)?.state === "completed",
+      "summary-only Pocket Companion resolves cleared turn as completed",
+    );
+    assert(
+      resolveTurnEndFallback({ opId: "op-full-1", state: "accepted", terminalAt: null }, fullCaps) === null,
+      "full desktop transport without terminalAt still relies on turnHistory instead of guessing",
+    );
+    assert(
+      resolveTurnEndFallback({ opId: activeOp1.opId, state: "cancelling", terminalAt: null }, summaryCaps)?.state === "interrupted",
+      "cancelling operation still resolves as interrupted",
+    );
     passed += 1;
   }
 

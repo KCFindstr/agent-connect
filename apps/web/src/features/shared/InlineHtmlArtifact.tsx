@@ -7,7 +7,7 @@
  *
  * The preview sits flush in the message flow, with tools revealed on hover or keyboard focus.
  */
-import type { InlineHtmlPreviewHandle, ProjectId, SeatId, WhiteboardArtifact } from "@acr/shared-types";
+import type { InlineHtmlPreviewHandle, ProjectId, RegisterInlineHtmlPreviewRequest, SeatId, WhiteboardArtifact } from "@acr/shared-types";
 import { Check, Code2, Copy, Eye, Maximize2, PanelRightOpen, Pin } from "lucide-react";
 import type { MouseEvent, ReactElement, Ref } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -164,11 +164,43 @@ export interface InlineHtmlArtifactProps {
   autoExpand: boolean;
   projectId?: ProjectId;
   seatId?: SeatId;
+  /** Keep external HTTPS assets strictly disabled even on trusted projects (standalone file previews). */
+  strictOffline?: boolean;
+  /** Verified workspace-relative source document path for scoping `<base href>`. */
+  sourceRelPath?: string;
   /** The workbench can host the pinned artifact tab (Pin / Open to Side). */
   interactive: boolean;
 }
 
-export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, interactive }: InlineHtmlArtifactProps): ReactElement {
+/** Builds the inline HTML preview registration request, enforcing `strictOffline` when requested. */
+export function buildInlineHtmlPreviewRequest(input: {
+  projectId: ProjectId;
+  seatId?: SeatId;
+  html: string;
+  allowExternal: boolean;
+  strictOffline?: boolean;
+  sourceRelPath?: string;
+}): RegisterInlineHtmlPreviewRequest {
+  return {
+    projectId: input.projectId,
+    html: input.html,
+    allowExternal: input.strictOffline ? false : input.allowExternal,
+    ...(input.seatId ? { seatId: input.seatId } : {}),
+    ...(input.strictOffline ? { strictOffline: true } : {}),
+    ...(input.sourceRelPath ? { sourceRelPath: input.sourceRelPath } : {}),
+  };
+}
+
+export function InlineHtmlArtifact({
+  code,
+  lang,
+  autoExpand,
+  projectId,
+  seatId,
+  strictOffline,
+  sourceRelPath,
+  interactive,
+}: InlineHtmlArtifactProps): ReactElement {
   const { t } = useI18n();
   const protocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
   const sessionGen = useGuildStore((state) => state.sessionGen);
@@ -178,14 +210,18 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
   const [hovered, setHovered] = useState(false);
   const expanded = autoExpand || disclosed;
   const [mode, setMode] = useState<HtmlViewMode>("rendered");
-  const previewScope = `${sessionGen}\0${projectId ?? ""}\0${seatId ?? ""}\0${contentKey(code)}`;
+  const previewScope = `${sessionGen}\0${projectId ?? ""}\0${seatId ?? ""}\0${strictOffline ? "1" : "0"}\0${sourceRelPath ?? ""}\0${contentKey(code)}`;
   const [measured, setMeasured] = useState<{ scope: string; height: number } | null>(null);
   const height = measured?.scope === previewScope ? measured.height : INITIAL_FRAME_HEIGHT;
   const [theme, setTheme] = useState<InlineHtmlTheme | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [allowExternalState, setAllowExternalState] = useState<{ scope: string; code: string } | null>(null);
-  const allowExternal = allowExternalState !== null && allowExternalState.scope === previewScope && allowExternalState.code === code;
+  const allowExternal =
+    !strictOffline &&
+    allowExternalState !== null &&
+    allowExternalState.scope === previewScope &&
+    allowExternalState.code === code;
   const [regState, setRegState] = useState<{
     scope: string;
     code: string;
@@ -239,7 +275,16 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
     setRegState({ scope: previewScope, code, allowExternal, handle: null, failed: false, busy: true });
     let pending: Promise<InlineHtmlPreviewHandle>;
     try {
-      pending = getClient().registerInlineHtmlPreview({ projectId, html: code, allowExternal, ...(seatId ? { seatId } : {}) });
+      pending = getClient().registerInlineHtmlPreview(
+        buildInlineHtmlPreviewRequest({
+          projectId,
+          seatId,
+          html: code,
+          allowExternal,
+          strictOffline,
+          sourceRelPath,
+        }),
+      );
     } catch (error) {
       pending = Promise.reject(error);
     }
@@ -256,10 +301,11 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
     return () => {
       alive = false;
     };
-  }, [needsFrame, useProtocol, sessionGen, projectId, seatId, code, allowExternal, previewScope]);
+  }, [needsFrame, useProtocol, sessionGen, projectId, seatId, strictOffline, sourceRelPath, code, allowExternal, previewScope]);
 
-  // Desktop only: the srcDoc fallback can never load remote assets, so it never offers the opt-in.
-  const offerExternal = handle !== null && handle.url !== "" && handle.hasExternalUrls && !handle.externalAllowed;
+  // Desktop only: the srcDoc fallback and strict-offline standalone previews never offer the remote opt-in.
+  const offerExternal =
+    !strictOffline && handle !== null && handle.url !== "" && handle.hasExternalUrls && !handle.externalAllowed;
   const externalBar = offerExternal ? (
     <ExternalAssetsBar busy={registering} onAllow={() => setAllowExternalState({ scope: previewScope, code })} />
   ) : null;

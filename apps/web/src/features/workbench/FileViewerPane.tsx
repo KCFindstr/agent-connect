@@ -154,7 +154,13 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
           text={preview.text}
           reviewKey={reviewKey}
           target={target}
-          richContext={{ projectId, ...(seatId ? { seatId } : {}), ...(baseDir ? { baseDir } : {}) }}
+          richContext={{
+            projectId,
+            ...(seatId ? { seatId } : {}),
+            ...(baseDir ? { baseDir } : {}),
+            ...(workspaceRelPath ? { sourceRelPath: workspaceRelPath } : {}),
+            strictOffline: true,
+          }}
         />
       );
     case "html":

@@ -99,13 +99,19 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
   } else if (content.kind === "markdown" && mode === "source") {
     body = <CommentableSource artifact={artifact} code={content.text} lang="markdown" />;
   } else if (content.kind === "markdown") {
-    const baseDir = artifact.provenance?.kind === "generated" ? undefined : (workspaceDocumentDirectory(relPath) ?? undefined);
+    const isGenerated = artifact.provenance?.kind === "generated";
+    const baseDir = isGenerated ? undefined : (workspaceDocumentDirectory(relPath) ?? undefined);
+    const seatId = isGenerated ? undefined : (artifact.pinnedBySeatId ?? undefined);
     body = (
       <CommentableMarkdown
         text={content.text}
         reviewKey={reviewKey}
         target={commentTarget}
-        richContext={{ projectId: artifact.projectId, ...(baseDir ? { baseDir } : {}) }}
+        richContext={{
+          projectId: artifact.projectId,
+          ...(seatId ? { seatId } : {}),
+          ...(baseDir ? { baseDir } : {}),
+        }}
       />
     );
   } else if (content.kind === "text") {

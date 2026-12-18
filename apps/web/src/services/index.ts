@@ -18,7 +18,7 @@ export {
 export { nextResourceGen } from "./resourceGen";
 export { createCompanionClient } from "./companionClient";
 export { dispatchDaemonEvent } from "./daemonEvents";
-export { adaptCompanionSnapshot } from "./companionSnapshot";
+export { SUMMARY_OP_ID_PREFIX, adaptCompanionSnapshot, isSummaryOperation } from "./companionSnapshot";
 export {
   REMOTE_APPROVE_BLOCK_MESSAGE,
   isRemoteApprovalModeTransitionAllowed,
@@ -37,10 +37,13 @@ export {
 } from "./wireGuards";
 export {
   DESKTOP_NOTICE_CLICKED_EVENT,
+  NOTICE_HASH_PREFIX,
   NOTICE_SW_CLICK_MESSAGE_TYPE,
+  NOTICE_SW_READY_MESSAGE_TYPE,
   NOTICE_SW_URL,
   attachNotificationServiceWorkerListener,
   buildClickPayload,
+  consumeColdStartNoticeHash,
   deliverBrowserNotification,
   emitDesktopNoticeClicked,
   ensureNotificationServiceWorker,
@@ -54,6 +57,7 @@ export type {
   BrowserNotificationEnv,
   BrowserNotificationInstanceLike,
   BrowserServiceWorkerContainerLike,
+  BrowserServiceWorkerLike,
   BrowserServiceWorkerRegistrationLike,
   DesktopNoticeClickListener,
 } from "./noticeEvents";
