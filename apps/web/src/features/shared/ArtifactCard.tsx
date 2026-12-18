@@ -37,6 +37,7 @@ import {
 import { copyToClipboard } from "./clipboard";
 import { formatBytes, useFormatters } from "./format";
 import { mentionArtifactInChat } from "./mentionInChat";
+import { openRichContextMenu } from "./RichContextMenu";
 import { WorkspacePathButtons } from "./workspacePathActions";
 
 export interface ArtifactViewState {
@@ -206,7 +207,10 @@ export function ArtifactCard({
   const isHtml = isHtmlArtifactMeta(artifact.mimeType, relPath);
 
   return (
-    <li className={cx("flex flex-col gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-2.5", className)}>
+    <li
+      onContextMenu={(event) => openRichContextMenu(event, { kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact })}
+      className={cx("flex flex-col gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-2.5", className)}
+    >
       <header className="flex items-start gap-2">
         <ArtifactKindIcon artifact={artifact} />
         <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">{artifact.title}</h4>

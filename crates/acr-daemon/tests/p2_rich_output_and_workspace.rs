@@ -499,11 +499,14 @@ async fn check_workspace_paths_filters_traversals_caps_batch_and_caches() {
                 "out_link/leak.txt".into(),
                 "does/not/exist.ts".into(),
                 "README.md".into(),
+                "out_link".into(),
+                "src".into(),
             ],
         )
         .await
         .unwrap();
-    assert_eq!(verified, vec!["src/a.rs", "README.md"]);
+    // Folders verify with a trailing `/`; a link to a folder outside the workspace never does.
+    assert_eq!(verified, vec!["src/a.rs", "README.md", "src/"]);
 
     // Verify short-TTL cache returns cached entry cleanly
     fs::remove_file(repo.join("README.md")).unwrap();

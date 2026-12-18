@@ -2,12 +2,15 @@
  * Compact inline chips for interactive rich Markdown links: agents, workspace files, pinned
  * artifacts, and external URLs. Chips render as buttons when the workbench can open their target and
  * as static labels otherwise (for example on the Remote Companion), so a click never goes nowhere.
+ * File, folder, artifact and link chips also carry the shared right-click menu.
  */
-import { Bot, ExternalLink, FileCode2, Layers, User } from "lucide-react";
+import { Bot, ExternalLink, FileCode2, Folder, Layers, User } from "lucide-react";
 import type { MouseEvent, ReactElement, ReactNode, Ref } from "react";
 
 import { cx, familyAccentColor, resolvePortraitFamily } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
+import { openRichContextMenu } from "./RichContextMenu";
+import type { RichMenuTarget } from "./richMenu";
 
 export type ChipOpenHandler = (event: MouseEvent<HTMLElement>) => void;
 
@@ -19,6 +22,8 @@ interface ChipShellProps {
   ariaExpanded?: boolean;
   ariaHasPopup?: "dialog" | "listbox" | "menu";
   buttonRef?: Ref<HTMLButtonElement>;
+  /** Right-click shows the shared menu for this target (static chips included). */
+  menuTarget?: RichMenuTarget;
   className: string;
   children: ReactNode;
 }
@@ -31,9 +36,11 @@ function ChipShell({
   ariaExpanded,
   ariaHasPopup,
   buttonRef,
+  menuTarget,
   className,
   children,
 }: ChipShellProps): ReactElement {
+  const onContextMenu = menuTarget ? (event: MouseEvent<HTMLElement>) => openRichContextMenu(event, menuTarget) : undefined;
   if (interactive && onOpen) {
     return (
       <button
@@ -44,13 +51,18 @@ function ChipShell({
         aria-expanded={ariaExpanded}
         aria-haspopup={ariaHasPopup}
         onClick={onOpen}
+        onContextMenu={onContextMenu}
         className={cx("rc-chip cursor-pointer", className)}
       >
         {children}
       </button>
     );
   }
-  return <span title={title} className={cx("rc-chip", className)}>{children}</span>;
+  return (
+    <span title={title} onContextMenu={onContextMenu} className={cx("rc-chip", className)}>
+      {children}
+    </span>
+  );
 }
 
 export interface AgentChipProps {
@@ -107,30 +119,34 @@ export interface TargetChipProps {
   interactive: boolean;
   onOpen?: ChipOpenHandler;
   title?: string;
+  menuTarget?: RichMenuTarget;
 }
 
-/** Workspace file chip. */
-export function FileChip({ label, interactive, onOpen, title }: TargetChipProps): ReactElement {
+/** Workspace file (or folder) chip. */
+export function FileChip({ label, interactive, onOpen, title, menuTarget }: TargetChipProps): ReactElement {
+  const folder = menuTarget?.kind === "file" && menuTarget.directory === true;
   return (
     <ChipShell
       interactive={interactive}
       onOpen={onOpen}
       title={title}
+      menuTarget={menuTarget}
       className="border-sky/45 bg-sky/10 text-sky-deep hover:border-sky/70 hover:bg-sky/20"
     >
-      <FileCode2 aria-hidden="true" />
+      {folder ? <Folder aria-hidden="true" /> : <FileCode2 aria-hidden="true" />}
       <bdi className="min-w-0 truncate">{label}</bdi>
     </ChipShell>
   );
 }
 
 /** Pinned artifact chip. */
-export function ArtifactChip({ label, interactive, onOpen, title }: TargetChipProps): ReactElement {
+export function ArtifactChip({ label, interactive, onOpen, title, menuTarget }: TargetChipProps): ReactElement {
   return (
     <ChipShell
       interactive={interactive}
       onOpen={onOpen}
       title={title}
+      menuTarget={menuTarget}
       className="border-mint/50 bg-mint/10 text-mint-deep hover:border-mint/75 hover:bg-mint/20"
     >
       <Layers aria-hidden="true" />
@@ -139,13 +155,24 @@ export function ArtifactChip({ label, interactive, onOpen, title }: TargetChipPr
   );
 }
 
-/** Inline `code` that resolved to a real workspace file: still reads as code, but opens the file. */
-export function FileCodeLink({ children, onOpen, title }: { children: ReactNode; onOpen: ChipOpenHandler; title?: string }): ReactElement {
+/** Inline `code` that resolved to a real workspace file or folder: still reads as code, but opens it. */
+export function FileCodeLink({
+  children,
+  onOpen,
+  title,
+  menuTarget,
+}: {
+  children: ReactNode;
+  onOpen: ChipOpenHandler;
+  title?: string;
+  menuTarget?: RichMenuTarget;
+}): ReactElement {
   return (
     <button
       type="button"
       title={title}
       onClick={onOpen}
+      onContextMenu={menuTarget ? (event) => openRichContextMenu(event, menuTarget) : undefined}
       className={cx(
         "inline cursor-pointer rounded-md bg-vellum px-1 py-px text-start font-mono text-[0.9em] text-sky-deep",
         "underline decoration-sky/55 decoration-dotted underline-offset-2 hover:bg-sky/15 hover:decoration-solid",
@@ -176,6 +203,7 @@ export function ExternalRichLink({ url, children }: { url: string; children: Rea
       rel="noopener noreferrer"
       onClick={open}
       onAuxClick={openMiddle}
+      onContextMenu={(event) => openRichContextMenu(event, { kind: "external", url })}
       className="font-semibold text-sky-deep underline decoration-sky/50 underline-offset-2 hover:decoration-sky-deep"
     >
       {children}

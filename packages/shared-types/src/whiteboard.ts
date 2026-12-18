@@ -126,6 +126,8 @@ export interface WorkspaceFileView {
   binary: boolean;
   text?: string;
   base64?: string;
+  /** The path names a directory: nothing is read, and viewers offer the OS file manager instead. */
+  isDirectory?: boolean;
 }
 
 /** Handle returned when registering an inline HTML preview with the desktop `acr-artifact` protocol. */

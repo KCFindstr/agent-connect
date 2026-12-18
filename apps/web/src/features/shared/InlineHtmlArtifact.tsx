@@ -73,7 +73,7 @@ export function inlineHtmlFilename(title: string | null, html: string): string {
   return `${slug || "inline-preview"}-${contentKey(html).slice(0, 8)}.html`;
 }
 
-interface HtmlFrameProps {
+export interface HtmlFrameProps {
   title: string;
   html: string;
   handle: InlineHtmlPreviewHandle | null;
@@ -83,7 +83,7 @@ interface HtmlFrameProps {
 }
 
 /** The sandboxed frame: protocol URL when registered, strict-CSP `srcDoc` otherwise. */
-function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef }: HtmlFrameProps): ReactElement {
+export function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef }: HtmlFrameProps): ReactElement {
   const url = handle?.url ?? "";
   const srcDoc = useMemo(() => (url ? "" : buildSandboxedHtmlSrcDoc(html, escapeToken, inline)), [url, html, escapeToken, inline]);
   const params = inline

@@ -1,0 +1,122 @@
+import type { PromptAttachment, WhiteboardArtifact } from "@acr/shared-types";
+
+import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
+import { richMenuActions } from "./richMenu";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`richMenu.test.ts assertion failed: ${msg}`);
+}
+
+function same(actual: readonly RichMenuActionId[], expected: readonly RichMenuActionId[], msg: string): void {
+  assert(actual.join(",") === expected.join(","), `${msg}: expected [${expected.join(", ")}], got [${actual.join(", ")}]`);
+}
+
+/** Desktop app: workbench, OS open, path resolution and attachment open. */
+const DESKTOP: RichMenuCapabilities = { workbench: true, nativeOpen: true, resolvePath: true, attachmentOpen: true };
+/** Remote Companion with a Remote PC file grant: reads (and resolves) paths but never reaches the host OS. */
+const REMOTE: RichMenuCapabilities = { workbench: true, nativeOpen: false, resolvePath: true, attachmentOpen: false };
+/** Phone companion or demo: nothing beyond copying. */
+const BARE: RichMenuCapabilities = { workbench: false, nativeOpen: false, resolvePath: false, attachmentOpen: false };
+
+function artifact(provenance: WhiteboardArtifact["provenance"], relPath: string): WhiteboardArtifact {
+  return {
+    artifactId: "art-1",
+    projectId: "pod-alpha",
+    title: "Report",
+    sha256: "b".repeat(64),
+    byteSize: 64,
+    mimeType: "text/markdown",
+    ...(provenance ? { provenance } : {}),
+    sourceBranch: null,
+    sourceCommitSha: null,
+    sourceRelPath: relPath,
+    pinnedBySeatId: null,
+    createdAt: "2026-12-07T00:00:00.000Z",
+  };
+}
+
+const ATTACHMENT: PromptAttachment = {
+  attachmentId: "att-1",
+  name: "notes.pdf",
+  mime: "application/pdf",
+  kind: "pdf",
+  sizeBytes: 100,
+  width: null,
+  height: null,
+  available: true,
+  createdAt: "2026-12-07T00:00:00.000Z",
+};
+
+export function runRichMenuTests(): { passed: number } {
+  let passed = 0;
+
+  // 1. Workspace files: desktop gets everything; the Remote Companion never reaches the host OS.
+  {
+    const file: RichMenuTarget = { kind: "file", path: "docs/guide.md", projectId: "pod-alpha", seatId: "seat-a" };
+    same(richMenuActions(file, DESKTOP), ["openPreview", "openDefaultApp", "revealInExplorer", "copyPath", "copyRelativePath"], "desktop file");
+    same(richMenuActions(file, REMOTE), ["openPreview", "copyPath", "copyRelativePath"], "remote file");
+    same(richMenuActions(file, BARE), ["copyRelativePath"], "bare host file");
+    same(richMenuActions(file, DESKTOP, { omit: ["openPreview"] }), ["openDefaultApp", "revealInExplorer", "copyPath", "copyRelativePath"], "pane menu omits the preview it already shows");
+    passed += 1;
+  }
+
+  // 2. Runnable scripts and executables never offer the default app.
+  {
+    for (const path of ["tools/run.js", "build.mjs", "x.cjs", "setup.py", "a.rb", "b.php", "c.lua", "d.ps1", "e.bat", "f.exe", "g.sh", "h.lnk", "i.jar", "j.hta"]) {
+      const actions = richMenuActions({ kind: "file", path, projectId: "pod-alpha" }, DESKTOP);
+      assert(!actions.includes("openDefaultApp"), `${path} must not open with the default app`);
+      assert(actions.includes("revealInExplorer"), `${path} can still be revealed`);
+    }
+    passed += 1;
+  }
+
+  // 3. Folders: no preview or default app; file manager and terminal on the desktop only.
+  {
+    const folder: RichMenuTarget = { kind: "file", path: "src/features", projectId: "pod-alpha", directory: true };
+    same(richMenuActions(folder, DESKTOP), ["revealInExplorer", "openInTerminal", "copyPath", "copyRelativePath"], "desktop folder");
+    same(richMenuActions(folder, REMOTE), ["copyPath", "copyRelativePath"], "remote folder");
+    passed += 1;
+  }
+
+  // 4. Absolute local paths have no relative form; a path without a project cannot reach the OS.
+  {
+    const absolute: RichMenuTarget = { kind: "file", path: "C:/Temp/out.txt", projectId: "pod-alpha" };
+    same(richMenuActions(absolute, DESKTOP), ["openPreview", "openDefaultApp", "revealInExplorer", "copyPath"], "absolute desktop path");
+    same(richMenuActions(absolute, BARE), ["copyPath"], "absolute path is copied as written");
+    const unscoped: RichMenuTarget = { kind: "file", path: "docs/guide.md" };
+    same(richMenuActions(unscoped, DESKTOP), ["openPreview", "copyRelativePath"], "no project, no OS or full path");
+    passed += 1;
+  }
+
+  // 5. Artifacts: repository files map to the workspace; generated ones only live in the blob store.
+  {
+    const target: RichMenuTarget = { kind: "artifact", artifactId: "art-1", projectId: "pod-alpha" };
+    const repo = artifact({ kind: "repository", branch: "main", commitSha: "abc", relPath: "docs/report.md" }, "docs/report.md");
+    same(
+      richMenuActions(target, DESKTOP, { artifact: repo }),
+      ["openPreview", "openDefaultApp", "revealInExplorer", "copyPath", "copyRelativePath", "mentionInChat"],
+      "desktop repository artifact",
+    );
+    same(richMenuActions(target, REMOTE, { artifact: repo }), ["openPreview", "copyPath", "copyRelativePath", "mentionInChat"], "remote repository artifact");
+    const generated = artifact({ kind: "generated", producer: "guild", relPath: "out/report.md" }, "out/report.md");
+    same(richMenuActions(target, DESKTOP, { artifact: generated }), ["openPreview", "copyRelativePath", "mentionInChat"], "generated artifact stays in the app");
+    const script = artifact({ kind: "repository", branch: "main", commitSha: "abc", relPath: "scripts/deploy.ps1" }, "scripts/deploy.ps1");
+    assert(!richMenuActions(target, DESKTOP, { artifact: script }).includes("openDefaultApp"), "script artifacts never open with the default app");
+    same(richMenuActions(target, DESKTOP), ["openPreview"], "unresolved artifact only previews");
+    same(richMenuActions(target, BARE, { artifact: repo }), ["copyRelativePath"], "bare host artifact");
+    passed += 1;
+  }
+
+  // 6. Attachments and links.
+  {
+    const attachment: RichMenuTarget = { kind: "attachment", attachment: ATTACHMENT, previewable: false };
+    same(richMenuActions(attachment, DESKTOP), ["openDefaultApp"], "pdf attachment opens with the OS");
+    same(richMenuActions({ ...attachment, previewable: true }, DESKTOP), ["openPreview", "openDefaultApp"], "previewable attachment");
+    same(richMenuActions({ ...attachment, previewable: true }, REMOTE), ["openPreview"], "remote attachment previews only");
+    same(richMenuActions({ kind: "attachment", attachment: { ...ATTACHMENT, available: false }, previewable: true }, DESKTOP), [], "gone attachment offers nothing");
+    same(richMenuActions({ kind: "external", url: "https://example.com" }, BARE), ["openLink", "copyLink"], "links everywhere");
+    passed += 1;
+  }
+
+  return { passed };
+}

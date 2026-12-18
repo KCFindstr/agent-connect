@@ -3,7 +3,8 @@
  *
  * Coalesces concurrent requests within a microtask per `(projectId, seatId)`, chunks IPC calls
  * to `<= MAX_CHECK_WORKSPACE_PATHS` (32), deduplicates in-flight lookups, and caches both hits
- * and misses for a short TTL (15s) so chat scrolling never spams `check_workspace_paths`.
+ * and misses for a short TTL (15s) so chat scrolling never spams `check_workspace_paths`. The daemon
+ * marks folders with a trailing `/`, so the cache also knows which verified paths are folders.
  */
 import { MAX_CHECK_WORKSPACE_PATHS } from "@acr/shared-types";
 import type { ProjectId, SeatId } from "@acr/shared-types";
@@ -24,8 +25,11 @@ export interface WorkspacePathCacheOptions {
 
 interface CacheEntry {
   exists: boolean;
+  directory: boolean;
   expiresAt: number;
 }
+
+export type WorkspacePathKind = "file" | "directory" | "missing";
 
 interface PendingBatch {
   client: WorkspacePathCheckClient;
@@ -40,6 +44,8 @@ interface PendingBatch {
 export interface WorkspacePathCache {
   /** Synchronous cache lookup: `true` verified, `false` missing, `undefined` uncached/expired. */
   getCached(projectId: ProjectId, relPath: string, seatId?: SeatId): boolean | undefined;
+  /** Synchronous kind lookup for a cached path, `undefined` when uncached/expired. */
+  getCachedKind(projectId: ProjectId, relPath: string, seatId?: SeatId): WorkspacePathKind | undefined;
   /** Verifies candidate relative paths in `<= 32` chunks, returning the set of normalized verified paths. */
   verifyPaths(
     client: WorkspacePathCheckClient,
@@ -74,25 +80,27 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
 
   const projectGenOf = (projectId: ProjectId): number => projectGenerations.get(projectId) ?? 0;
 
-  const setCacheEntry = (key: string, exists: boolean, expiresAt: number): void => {
+  const setCacheEntry = (key: string, exists: boolean, directory: boolean, expiresAt: number): void => {
     if (cache.has(key)) {
       cache.delete(key);
     } else if (cache.size >= maxEntries) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
-    cache.set(key, { exists, expiresAt });
+    cache.set(key, { exists, directory: exists && directory, expiresAt });
   };
 
-  const getFreshEntry = (key: string): boolean | undefined => {
+  const getFreshCacheEntry = (key: string): CacheEntry | undefined => {
     const entry = cache.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now()) {
       cache.delete(key);
       return undefined;
     }
-    return entry.exists;
+    return entry;
   };
+
+  const getFreshEntry = (key: string): boolean | undefined => getFreshCacheEntry(key)?.exists;
 
   const flushBatch = (scope: string): void => {
     const batch = pendingBatches.get(scope);
@@ -112,20 +120,21 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
         .checkWorkspacePaths(batch.projectId, chunk, batch.seatId)
         .then((verified) => {
           const stillFresh = flushGlobalGen === globalGeneration && projectGenOf(batch.projectId) === flushProjectGen;
-          const verifiedSet = new Set<string>();
+          // Normalized verified path -> whether the daemon marked it as a folder (`src/features/`).
+          const verifiedKinds = new Map<string, boolean>();
           if (stillFresh) {
             for (const raw of verified) {
               const norm = normalizeSafeRelativePath(raw, { allowSpaces: true });
-              if (norm) verifiedSet.add(norm);
+              if (norm) verifiedKinds.set(norm, raw.endsWith("/"));
             }
           }
           const expiresAt = now() + ttlMs;
           for (const path of chunk) {
-            const exists = stillFresh && verifiedSet.has(path);
+            const exists = stillFresh && verifiedKinds.has(path);
             const key = entryKey(scope, path);
             const tracked = batch.promises.get(path);
             if (stillFresh) {
-              setCacheEntry(key, exists, expiresAt);
+              setCacheEntry(key, exists, verifiedKinds.get(path) === true, expiresAt);
             }
             if (tracked !== undefined && inFlight.get(key) === tracked) {
               inFlight.delete(key);
@@ -201,6 +210,14 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
       const normalized = normalizeSafeRelativePath(relPath, { allowSpaces: true });
       if (!normalized) return false;
       return getFreshEntry(entryKey(scopeKey(projectId, seatId), normalized));
+    },
+
+    getCachedKind: (projectId, relPath, seatId) => {
+      const normalized = normalizeSafeRelativePath(relPath, { allowSpaces: true });
+      if (!normalized) return undefined;
+      const entry = getFreshCacheEntry(entryKey(scopeKey(projectId, seatId), normalized));
+      if (!entry) return undefined;
+      return entry.exists ? (entry.directory ? "directory" : "file") : "missing";
     },
 
     verifyPaths: async (client, projectId, candidates, seatId) => {

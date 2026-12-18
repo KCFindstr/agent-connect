@@ -184,6 +184,10 @@ pub struct WorkspaceFileView {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
+    /// The path names a containment-verified directory: no bytes are read, and viewers offer to
+    /// open it in the OS file manager instead of previewing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_directory: bool,
 }
 
 /// Cursor-paginated Whiteboard communications page (`before_seq` -> older posts).

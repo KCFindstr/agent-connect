@@ -1,0 +1,113 @@
+import { MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
+import type { WorkspaceFileView } from "@acr/shared-types";
+
+import {
+  classifyDocumentPreview,
+  classifyWorkspaceFile,
+  defaultPreviewMode,
+  filePreviewCanFullscreen,
+  filePreviewHasSourceToggle,
+  locateSourceLines,
+  previewCanFullscreen,
+  previewHasSource,
+} from "./documentPreview";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`documentPreview.test.ts assertion failed: ${msg}`);
+}
+
+function view(partial: Partial<WorkspaceFileView> & Pick<WorkspaceFileView, "relPath" | "mimeType">): WorkspaceFileView {
+  return { byteSize: 10, binary: false, truncated: false, ...partial };
+}
+
+export function runDocumentPreviewTests(): { passed: number } {
+  let passed = 0;
+
+  // 1. One classifier: MIME decides media, then the path picks SVG, HTML or Markdown.
+  {
+    const cases: Array<[string, string, string]> = [
+      ["text/markdown", "notes.txt", "markdown"],
+      ["text/plain", "README.md", "markdown"],
+      ["text/plain", "guide.MARKDOWN", "markdown"],
+      ["text/plain", "page.mdx", "markdown"],
+      ["text/html; charset=utf-8", "x", "html"],
+      ["text/plain", "index.htm", "html"],
+      ["application/xhtml+xml", "doc", "html"],
+      ["image/svg+xml", "logo", "svg"],
+      ["text/plain", "icon.svg", "svg"],
+      ["image/png", "shot.png", "image"],
+      ["video/mp4", "clip.mp4", "video"],
+      ["audio/mpeg", "song.mp3", "audio"],
+      ["text/x-rust", "lib.rs", "text"],
+      ["application/json", "data.json", "text"],
+      ["", "Makefile", "text"],
+    ];
+    for (const [mime, path, expected] of cases) {
+      const got = classifyDocumentPreview(mime, path);
+      assert(got === expected, `${mime} ${path}: expected ${expected}, got ${got}`);
+    }
+    passed += 1;
+  }
+
+  // 2. Viewer controls per kind.
+  {
+    assert(previewHasSource("markdown") && previewHasSource("html") && previewHasSource("svg"), "documents have source");
+    assert(!previewHasSource("image") && !previewHasSource("text") && !previewHasSource("video"), "media and text have no toggle");
+    assert(previewCanFullscreen("html") && previewCanFullscreen("svg") && previewCanFullscreen("image") && previewCanFullscreen("video"), "visual kinds go full screen");
+    assert(!previewCanFullscreen("audio") && !previewCanFullscreen("text") && !previewCanFullscreen("markdown"), "audio and text stay in the pane");
+    assert(defaultPreviewMode() === "rendered", "default is rendered");
+    assert(defaultPreviewMode(12) === "source", "a link to a line opens the source");
+    passed += 1;
+  }
+
+  // 3. Workspace files: folders, documents, media budget and size limits.
+  {
+    assert(classifyWorkspaceFile(view({ relPath: "src", mimeType: "inode/directory", isDirectory: true, byteSize: 0 })).kind === "directory", "folder view");
+
+    const md = classifyWorkspaceFile(view({ relPath: "docs/a.md", mimeType: "text/markdown", text: "# Hi" }));
+    assert(md.kind === "markdown" && md.text === "# Hi" && filePreviewHasSourceToggle(md) && !filePreviewCanFullscreen(md), "markdown renders with a toggle");
+
+    const html = classifyWorkspaceFile(view({ relPath: "out/report.html", mimeType: "text/html", text: "<p>x</p>" }));
+    assert(html.kind === "html" && html.renderable && filePreviewHasSourceToggle(html) && filePreviewCanFullscreen(html), "small html renders");
+
+    const cut = classifyWorkspaceFile(view({ relPath: "out/report.html", mimeType: "text/html", text: "<p>x", truncated: true }));
+    assert(cut.kind === "html" && !cut.renderable && !filePreviewHasSourceToggle(cut) && !filePreviewCanFullscreen(cut), "truncated html is source only");
+
+    const big = classifyWorkspaceFile(view({ relPath: "big.html", mimeType: "text/html", text: "a".repeat(MAX_INLINE_HTML_BYTES + 1) }));
+    assert(big.kind === "html" && !big.renderable, "html over the inline limit is source only");
+
+    const svg = classifyWorkspaceFile(view({ relPath: "logo.svg", mimeType: "image/svg+xml", text: "<svg/>" }));
+    assert(svg.kind === "svg" && svg.renderable && filePreviewHasSourceToggle(svg) && filePreviewCanFullscreen(svg), "svg renders as an image with source");
+
+    const png = classifyWorkspaceFile(view({ relPath: "a.png", mimeType: "image/png", binary: true, base64: "AAAA" }));
+    assert(png.kind === "image" && png.base64 === "AAAA" && filePreviewCanFullscreen(png), "image preview");
+
+    const mp4 = classifyWorkspaceFile(view({ relPath: "a.mp4", mimeType: "video/mp4", binary: true, base64: "AAAA" }));
+    assert(mp4.kind === "video" && filePreviewCanFullscreen(mp4), "video plays");
+
+    const mp3 = classifyWorkspaceFile(view({ relPath: "a.mp3", mimeType: "audio/mpeg", binary: true, base64: "AAAA" }));
+    assert(mp3.kind === "audio" && !filePreviewCanFullscreen(mp3), "audio plays in the pane");
+
+    const huge = classifyWorkspaceFile(view({ relPath: "a.webm", mimeType: "video/webm", binary: true, truncated: true }));
+    assert(huge.kind === "tooLarge" && huge.media === "video", "media over the budget says so");
+
+    const bin = classifyWorkspaceFile(view({ relPath: "a.bin", mimeType: "application/octet-stream", binary: true }));
+    assert(bin.kind === "binary", "other binaries are not shown");
+
+    const code = classifyWorkspaceFile(view({ relPath: "main.rs", mimeType: "text/x-rust", text: "fn main() {}" }));
+    assert(code.kind === "text" && !filePreviewHasSourceToggle(code), "code is plain source");
+    passed += 1;
+  }
+
+  // 4. A passage picked from rendered Markdown maps back to its source lines.
+  {
+    const source = "# Title\r\n\r\nFirst para\nsecond line\n\n- item";
+    assert(JSON.stringify(locateSourceLines(source, "First para\nsecond line")) === JSON.stringify({ startLine: 3, endLine: 4 }), "exact match");
+    assert(JSON.stringify(locateSourceLines(source, "item")) === JSON.stringify({ startLine: 6, endLine: 6 }), "single line");
+    assert(locateSourceLines(source, "   ") === null, "blank selection");
+    assert(locateSourceLines(source, "not there") === null, "missing passage");
+    passed += 1;
+  }
+
+  return { passed };
+}

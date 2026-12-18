@@ -20,7 +20,7 @@ export interface WorkspacePathTarget {
   seatId?: SeatId;
 }
 
-export type WorkspacePathActionId = "copyFullPath" | "openInEditor" | "revealInFolder";
+export type WorkspacePathActionId = "copyFullPath" | "openInEditor" | "revealInFolder" | "openInTerminal";
 
 export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon: LucideIcon; labelKey: TranslationKey; menuLabelKey: TranslationKey }[] = [
   { id: "copyFullPath", icon: ClipboardCopy, labelKey: "artifacts.copyFullPath", menuLabelKey: "workbench.tabMenu.copyFullPath" },
@@ -28,16 +28,22 @@ export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon:
   { id: "revealInFolder", icon: FolderOpen, labelKey: "artifacts.revealInFolder", menuLabelKey: "workbench.tabMenu.revealInFolder" },
 ];
 
-export function workspacePathActions(relPath: string) {
-  const filename = (relPath.split(/[\\/]/).at(-1) ?? "").toLowerCase();
+/** True when the shared allowlist lets the OS default app open this file (never executables or runnable scripts). */
+export function canOpenWithDefaultApp(path: string): boolean {
+  const filename = (path.split(/[\\/]/).at(-1) ?? "").toLowerCase();
   const dot = filename.lastIndexOf(".");
-  const canOpen = workspaceOpenFormats.filenames.includes(filename) || (dot > 0 && workspaceOpenFormats.extensions.includes(filename.slice(dot + 1)));
+  return workspaceOpenFormats.filenames.includes(filename) || (dot > 0 && workspaceOpenFormats.extensions.includes(filename.slice(dot + 1)));
+}
+
+export function workspacePathActions(relPath: string) {
+  const canOpen = canOpenWithDefaultApp(relPath);
   return WORKSPACE_PATH_ACTIONS.filter(({ id }) => id !== "openInEditor" || canOpen);
 }
 
 const OPEN_MODE: Readonly<Record<Exclude<WorkspacePathActionId, "copyFullPath">, WorkspacePathMode>> = {
   openInEditor: "editor",
   revealInFolder: "reveal",
+  openInTerminal: "terminal",
 };
 
 export function useWorkspacePathActionsEnabled(): boolean {

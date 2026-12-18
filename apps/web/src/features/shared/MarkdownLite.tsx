@@ -40,6 +40,7 @@ import {
   resolveMarkdownRefs,
 } from "./markdownRefs";
 import { AgentChip, ArtifactChip, ExternalRichLink, FileChip, FileCodeLink } from "./RichChips";
+import type { RichMenuTarget } from "./richMenu";
 import { pathBasename } from "./richMedia";
 import { workspacePathCache } from "./workspacePathCache";
 
@@ -195,6 +196,24 @@ function openTarget(env: RenderEnv, target: RichLinkTarget, title?: string): (ev
   };
 }
 
+/** Right-click menu target for a file link; verified folders are marked so they offer folder actions. */
+function fileMenuTarget(env: RenderEnv, relPath: string, startLine?: number, endLine?: number): RichMenuTarget {
+  const directory = env.projectId !== undefined && workspacePathCache.getCachedKind(env.projectId, relPath, env.seatId) === "directory";
+  return {
+    kind: "file",
+    path: relPath,
+    ...(env.projectId ? { projectId: env.projectId } : {}),
+    ...(env.seatId ? { seatId: env.seatId } : {}),
+    ...(directory ? { directory } : {}),
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+function artifactMenuTarget(env: RenderEnv, artifactId: string, title?: string): RichMenuTarget {
+  return { kind: "artifact", artifactId, ...(env.projectId ? { projectId: env.projectId } : {}), ...(title ? { title } : {}) };
+}
+
 function fileLabelSuffix(startLine?: number, endLine?: number): string {
   if (startLine === undefined) return "";
   return endLine !== undefined && endLine !== startLine ? `:${startLine}-${endLine}` : `:${startLine}`;
@@ -231,6 +250,7 @@ function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: Re
           interactive={env.interactive}
           onOpen={openTarget(env, target)}
           title={withShiftHint(env, env.t("richOutput.link.openFile", { path }))}
+          menuTarget={fileMenuTarget(env, target.relPath, target.startLine, target.endLine)}
         />
       );
     }
@@ -243,6 +263,7 @@ function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: Re
           interactive={env.interactive}
           onOpen={openTarget(env, target, env.resolved.artifacts.get(target.artifactId))}
           title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
+          menuTarget={artifactMenuTarget(env, target.artifactId, env.resolved.artifacts.get(target.artifactId))}
         />
       );
     }
@@ -304,6 +325,7 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
               key={key}
               onOpen={openTarget(env, target)}
               title={withShiftHint(env, env.t("richOutput.link.openFile", { path: node.text }))}
+              menuTarget={fileMenuTarget(env, candidate.relPath, candidate.startLine, candidate.endLine)}
             >
               <BidiSafeText text={node.text} />
             </FileCodeLink>,
@@ -374,6 +396,7 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
             interactive={env.interactive}
             onOpen={openTarget(env, { kind: "artifact", artifactId: node.artifactId }, title)}
             title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
+            menuTarget={artifactMenuTarget(env, node.artifactId, title)}
           />,
         );
         break;
@@ -431,6 +454,7 @@ function StandaloneArtifact({ artifactId, label, env }: { artifactId: string; la
         interactive={env.interactive}
         onOpen={openTarget(env, { kind: "artifact", artifactId })}
         title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
+        menuTarget={artifactMenuTarget(env, artifactId)}
       />
     </p>
   );

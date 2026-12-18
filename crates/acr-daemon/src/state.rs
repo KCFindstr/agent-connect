@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use acr_core::activity::{ActivityEntry, ActivityKind};
 use acr_core::artifact_fs::{
-    check_contained_workspace_file, is_text_artifact_mime, publish_content_addressed_blob,
+    check_contained_workspace_entry, is_text_artifact_mime, publish_content_addressed_blob,
     read_contained_workspace_artifact, read_contained_workspace_prefix, resolve_artifact_mime_type,
-    sanitize_generated_artifact_filename, MAX_PINNED_ARTIFACT_BYTES,
+    sanitize_generated_artifact_filename, ContainedEntryKind, MAX_PINNED_ARTIFACT_BYTES,
 };
 use acr_core::command_registry::{complete_entries_utf16, is_terminal_command};
 use acr_core::commands::{
@@ -65,8 +65,9 @@ use crate::worktree::WorktreeManager;
 
 mod workspace_launch;
 use workspace_launch::{
-    is_workspace_root_rel_path, open_workspace_root_in_editor, open_workspace_root_in_explorer,
-    open_workspace_root_in_terminal, validate_workspace_root_dir,
+    is_default_app_open_allowed, is_workspace_root_rel_path, open_workspace_root_in_editor,
+    open_workspace_root_in_explorer, open_workspace_root_in_terminal, reveal_workspace_path,
+    validate_workspace_root_dir,
 };
 
 /// Maximum allowed size (10 MiB) for a user-uploaded whiteboard artifact.
@@ -271,6 +272,22 @@ struct DesktopFileTarget {
     root: PathBuf,
     rel_path: String,
     enforce_remote_host_blocklist: bool,
+}
+
+/// MIME type reported for a folder in a `WorkspaceFileView`.
+const WORKSPACE_DIRECTORY_MIME: &str = "inode/directory";
+
+/// Images, video and audio that viewers play from bytes share the pinned-artifact byte budget;
+/// text-like media (SVG) stays on the text budget.
+fn is_previewable_media_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    (base.starts_with("image/") || base.starts_with("video/") || base.starts_with("audio/"))
+        && !is_text_artifact_mime(&base)
 }
 
 fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
@@ -1955,6 +1972,8 @@ impl DaemonHandle {
             .map_err(|err| CoreError::Storage(err.to_string()))?
     }
 
+    /// Absolute path of a workspace file or folder (or an explicit desktop path), after the same
+    /// no-follow containment and Remote PC blocklist checks as a file read.
     pub async fn resolve_workspace_full_path(
         &self,
         principal: &Principal,
@@ -1962,14 +1981,30 @@ impl DaemonHandle {
         seat_id: Option<&str>,
         rel_path: &str,
     ) -> CoreResult<String> {
+        self.resolve_workspace_entry(principal, project_id, seat_id, rel_path)
+            .await
+            .map(|(path, _)| path)
+    }
+
+    async fn resolve_workspace_entry(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        rel_path: &str,
+    ) -> CoreResult<(String, ContainedEntryKind)> {
         self.require_desktop(principal, None)?;
         if is_workspace_root_rel_path(rel_path) {
             let root = self
                 .resolve_validated_workspace_root(principal, project_id, seat_id)
                 .await?;
-            return root.into_os_string().into_string().map_err(|_| {
-                CoreError::rejected(RejectionCode::InvalidInput, "workspace path is not Unicode")
-            });
+            return root
+                .into_os_string()
+                .into_string()
+                .map(|path| (path, ContainedEntryKind::Directory))
+                .map_err(|_| {
+                    CoreError::rejected(RejectionCode::InvalidInput, "workspace path is not Unicode")
+                });
         }
         let target = self
             .resolve_desktop_file_target(principal, project_id, seat_id, rel_path)
@@ -1980,15 +2015,17 @@ impl DaemonHandle {
             Vec::new()
         };
         tokio::task::spawn_blocking(move || {
-            let resolved =
-                acr_core::artifact_fs::resolve_contained_workspace_path(&target.root, &target.rel_path)?;
+            let (resolved, kind) = acr_core::artifact_fs::resolve_contained_workspace_entry(
+                &target.root,
+                &target.rel_path,
+            )?;
             if target.enforce_remote_host_blocklist {
                 acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
                     Path::new(&resolved),
                     &blocked_roots,
                 )?;
             }
-            Ok(resolved)
+            Ok((resolved, kind))
         })
         .await
         .map_err(|err| CoreError::Storage(err.to_string()))?
@@ -2003,124 +2040,79 @@ impl DaemonHandle {
         mode: WorkspacePathMode,
     ) -> CoreResult<()> {
         self.require_local_host(principal, None)?;
-        match mode {
-            WorkspacePathMode::WorkspaceEditor | WorkspacePathMode::Terminal => {
-                if !is_workspace_root_rel_path(rel_path) {
-                    return Err(CoreError::rejected(
-                        RejectionCode::InvalidInput,
-                        "workspace root actions must target the checkout root",
-                    ));
-                }
-                let root = self
-                    .resolve_validated_workspace_root(principal, project_id, seat_id)
-                    .await?;
-                return tokio::task::spawn_blocking(move || match mode {
-                    WorkspacePathMode::WorkspaceEditor => open_workspace_root_in_editor(&root),
-                    WorkspacePathMode::Terminal => open_workspace_root_in_terminal(&root),
-                    WorkspacePathMode::Editor | WorkspacePathMode::Reveal => unreachable!(),
-                })
-                .await
-                .map_err(|err| CoreError::Storage(err.to_string()))?;
-            }
-            WorkspacePathMode::Reveal if is_workspace_root_rel_path(rel_path) => {
-                let root = self
-                    .resolve_validated_workspace_root(principal, project_id, seat_id)
-                    .await?;
-                return tokio::task::spawn_blocking(move || open_workspace_root_in_explorer(&root))
-                    .await
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-            }
-            WorkspacePathMode::Editor if is_workspace_root_rel_path(rel_path) => {
+        if is_workspace_root_rel_path(rel_path) {
+            if mode == WorkspacePathMode::Editor {
                 return Err(CoreError::rejected(
                     RejectionCode::InvalidInput,
                     "artifact relative path must reference a file",
                 ));
             }
-            WorkspacePathMode::Editor | WorkspacePathMode::Reveal => {}
+            let root = self
+                .resolve_validated_workspace_root(principal, project_id, seat_id)
+                .await?;
+            return tokio::task::spawn_blocking(move || match mode {
+                WorkspacePathMode::WorkspaceEditor => open_workspace_root_in_editor(&root),
+                WorkspacePathMode::Terminal => open_workspace_root_in_terminal(&root),
+                WorkspacePathMode::Reveal => open_workspace_root_in_explorer(&root),
+                WorkspacePathMode::Editor => unreachable!(),
+            })
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
         }
-        let path = self
-            .resolve_workspace_full_path(principal, project_id, seat_id, rel_path)
+        if mode == WorkspacePathMode::WorkspaceEditor {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "workspace root actions must target the checkout root",
+            ));
+        }
+        let (path, kind) = self
+            .resolve_workspace_entry(principal, project_id, seat_id, rel_path)
             .await?;
-        let mut command = match mode {
-            WorkspacePathMode::Editor => {
-                #[derive(Deserialize)]
-                struct OpenFormats<'a> {
-                    #[serde(borrow)]
-                    extensions: Vec<&'a str>,
-                    #[serde(borrow)]
-                    filenames: Vec<&'a str>,
-                }
-                let path = std::path::Path::new(&path);
-                let filename = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_ascii_lowercase);
-                let extension = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(str::to_ascii_lowercase);
-                let supported: OpenFormats<'_> = serde_json::from_str(include_str!(
-                    "../../../packages/shared-types/src/workspaceOpenFormats.json"
-                ))?;
-                let can_open = filename
-                    .as_deref()
-                    .is_some_and(|name| supported.filenames.contains(&name))
-                    || extension
-                        .as_deref()
-                        .is_some_and(|ext| supported.extensions.contains(&ext));
-                if !can_open {
+        match (mode, kind) {
+            (WorkspacePathMode::Reveal, kind) => {
+                tokio::task::spawn_blocking(move || reveal_workspace_path(Path::new(&path), kind))
+                    .await
+                    .map_err(|err| CoreError::Storage(err.to_string()))?
+            }
+            (WorkspacePathMode::Terminal, ContainedEntryKind::Directory) => {
+                tokio::task::spawn_blocking(move || {
+                    open_workspace_root_in_terminal(Path::new(&path))
+                })
+                .await
+                .map_err(|err| CoreError::Storage(err.to_string()))?
+            }
+            (WorkspacePathMode::Terminal, ContainedEntryKind::File) => Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "a terminal can only open in a folder",
+            )),
+            (WorkspacePathMode::Editor, ContainedEntryKind::Directory) => Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "folders open in the file explorer, not a default app",
+            )),
+            (WorkspacePathMode::Editor, ContainedEntryKind::File) => {
+                if !is_default_app_open_allowed(Path::new(&path))? {
                     return Err(CoreError::rejected(
                         RejectionCode::InvalidInput,
                         "This file format cannot be opened with its default app",
                     ));
                 }
                 #[cfg(windows)]
-                let command = {
+                let mut command = {
                     let mut command = std::process::Command::new("rundll32.exe");
                     command.arg("url.dll,FileProtocolHandler");
                     command
                 };
                 #[cfg(target_os = "macos")]
-                let command = std::process::Command::new("/usr/bin/open");
+                let mut command = std::process::Command::new("/usr/bin/open");
                 #[cfg(all(not(windows), not(target_os = "macos")))]
-                let command = std::process::Command::new("xdg-open");
-                command
+                let mut command = std::process::Command::new("xdg-open");
+                command.arg(path).spawn().map_err(|err| {
+                    CoreError::Storage(format!("could not open workspace path: {err}"))
+                })?;
+                Ok(())
             }
-            WorkspacePathMode::Reveal => {
-                #[cfg(windows)]
-                let command = {
-                    use std::os::windows::process::CommandExt;
-                    let raw_select = windows_explorer_select_raw_arg(&path)?;
-                    let mut command = std::process::Command::new("explorer.exe");
-                    command.raw_arg(raw_select);
-                    command
-                };
-                #[cfg(target_os = "macos")]
-                let command = {
-                    let mut command = std::process::Command::new("open");
-                    command.arg("-R").arg(&path);
-                    command
-                };
-                #[cfg(all(not(windows), not(target_os = "macos")))]
-                let command = {
-                    let mut command = std::process::Command::new("xdg-open");
-                    let parent = std::path::Path::new(&path)
-                        .parent()
-                        .ok_or_else(|| CoreError::NotFound("workspace parent directory".into()))?;
-                    command.arg(parent);
-                    command
-                };
-                command
-            }
-            WorkspacePathMode::WorkspaceEditor | WorkspacePathMode::Terminal => unreachable!(),
-        };
-        if mode == WorkspacePathMode::Editor {
-            command.arg(path);
+            (WorkspacePathMode::WorkspaceEditor, _) => unreachable!(),
         }
-        command
-            .spawn()
-            .map_err(|err| CoreError::Storage(format!("could not open workspace path: {err}")))?;
-        Ok(())
     }
 
     /// Reads a containment-verified regular file from the project or seat workspace, returning
@@ -2280,7 +2272,7 @@ impl DaemonHandle {
             Vec::new()
         };
         let path_mime = resolve_artifact_mime_type(None, &target.rel_path, &[]);
-        let default_cap = if path_mime.starts_with("image/") && !is_text_artifact_mime(&path_mime) {
+        let default_cap = if is_previewable_media_mime(&path_mime) {
             MAX_PINNED_ARTIFACT_BYTES
         } else {
             DEFAULT_WORKSPACE_FILE_BYTES
@@ -2313,14 +2305,54 @@ impl DaemonHandle {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?
         };
-        let mut prefix = read_prefix(
+        let mut prefix = match read_prefix(
             cap,
             target.root.clone(),
             target.rel_path.clone(),
             target.enforce_remote_host_blocklist,
             blocked_roots.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(prefix) => prefix,
+            // A folder never reads as a file; report it as one (no listing, no bytes) so viewers can
+            // offer the OS file manager. Any other failure keeps the original file error.
+            Err(file_err) => {
+                let root = target.root.clone();
+                let rel_path = target.rel_path.clone();
+                let enforce_blocklist = target.enforce_remote_host_blocklist;
+                let blocked = blocked_roots.clone();
+                let directory = tokio::task::spawn_blocking(move || {
+                    let normalized =
+                        acr_core::artifact_fs::check_contained_workspace_dir(&root, &rel_path)?;
+                    if enforce_blocklist {
+                        let canonical_root = root
+                            .canonicalize()
+                            .map_err(|err| CoreError::Storage(err.to_string()))?;
+                        acr_core::artifact_fs::check_remote_host_file_allowed_with_data_dirs(
+                            &canonical_root.join(&normalized),
+                            &blocked,
+                        )?;
+                    }
+                    Ok::<_, CoreError>(normalized)
+                })
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                return match directory {
+                    Ok(normalized) => Ok(WorkspaceFileView {
+                        rel_path: normalized,
+                        mime_type: WORKSPACE_DIRECTORY_MIME.to_owned(),
+                        byte_size: 0,
+                        truncated: false,
+                        binary: false,
+                        text: None,
+                        base64: None,
+                        is_directory: true,
+                    }),
+                    Err(_) => Err(file_err),
+                };
+            }
+        };
         let sniff_bytes = if prefix.truncated {
             match std::str::from_utf8(&prefix.bytes) {
                 Ok(_) => prefix.bytes.as_slice(),
@@ -2334,8 +2366,7 @@ impl DaemonHandle {
         if max_bytes.is_none()
             && cap < MAX_PINNED_ARTIFACT_BYTES
             && prefix.truncated
-            && mime.starts_with("image/")
-            && !is_text_artifact_mime(&mime)
+            && is_previewable_media_mime(&mime)
             && u64::try_from(prefix.total_byte_size).unwrap_or(u64::MAX) <= MAX_PINNED_ARTIFACT_BYTES
         {
             prefix = read_prefix(
@@ -2368,6 +2399,7 @@ impl DaemonHandle {
                     binary: false,
                     text: Some(text),
                     base64: None,
+                    is_directory: false,
                 });
             }
         }
@@ -2382,6 +2414,7 @@ impl DaemonHandle {
             binary: true,
             text: None,
             base64,
+            is_directory: false,
         })
     }
 
@@ -2439,7 +2472,7 @@ impl DaemonHandle {
                 misses
                     .into_iter()
                     .map(|(idx, raw)| {
-                        let verified = check_contained_workspace_file(&root_for_task, &raw).ok();
+                        let verified = check_contained_workspace_entry(&root_for_task, &raw).ok();
                         (idx, raw, verified)
                     })
                     .collect::<Vec<_>>()
@@ -4538,5 +4571,133 @@ mod acp_control_command_tests {
         assert_eq!(view.mime_type, "image/png");
         assert_eq!(view.byte_size as usize, png_bytes.len());
         assert!(view.base64.is_some(), "image preview must include base64 payload");
+    }
+
+    #[tokio::test]
+    async fn read_workspace_file_gives_video_and_audio_the_media_budget() {
+        let outside_dir =
+            std::env::temp_dir().join(format!("acr-media-preview-ext-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let over_text_cap = (DEFAULT_WORKSPACE_FILE_BYTES as usize) + 64 * 1024;
+        let mut mp4 = b"\0\0\0\x18ftypmp42".to_vec();
+        mp4.resize(over_text_cap, 0x11);
+        let mut mp3 = b"ID3\x04\0\0".to_vec();
+        mp3.resize(over_text_cap, 0x22);
+        let text = "x".repeat(over_text_cap);
+        let mut oversized_video = b"\0\0\0\x18ftypmp42".to_vec();
+        oversized_video.resize((MAX_PINNED_ARTIFACT_BYTES as usize) + 1, 0x33);
+        std::fs::write(outside_dir.join("clip.mp4"), &mp4).unwrap();
+        std::fs::write(outside_dir.join("voice.mp3"), &mp3).unwrap();
+        std::fs::write(outside_dir.join("notes.txt"), &text).unwrap();
+        std::fs::write(outside_dir.join("huge.webm"), &oversized_video).unwrap();
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let project: ProjectId = "proj-starter-guild".into();
+        let read = |name: &str| {
+            let path = outside_dir.join(name).to_string_lossy().into_owned();
+            let daemon = &daemon;
+            let project = &project;
+            async move {
+                daemon
+                    .read_workspace_file(&Principal::Desktop, project, None, &path, None)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        for (name, mime, len) in [("clip.mp4", "video/mp4", mp4.len()), ("voice.mp3", "audio/mpeg", mp3.len())] {
+            let view = read(name).await;
+            assert!(view.binary && !view.truncated, "{name} plays whole up to the media budget");
+            assert_eq!(view.mime_type, mime);
+            assert_eq!(view.byte_size as usize, len);
+            assert!(view.base64.is_some(), "{name} carries its bytes");
+            assert!(!view.is_directory);
+        }
+        let text_view = read("notes.txt").await;
+        assert!(text_view.truncated, "text stays on the small text budget");
+        let huge = read("huge.webm").await;
+        assert!(huge.truncated && huge.base64.is_none(), "media over the budget is not sent");
+
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn folders_report_as_folders_and_never_reach_a_default_app_or_file_reader() {
+        let outside_dir =
+            std::env::temp_dir().join(format!("acr-folder-view-ext-{}", Uuid::new_v4()));
+        let folder = outside_dir.join("docs folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(outside_dir.join("main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(outside_dir.join("run.js"), b"WScript.Echo(1)").unwrap();
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let project: ProjectId = "proj-starter-guild".into();
+        let folder_path = folder.to_string_lossy().into_owned();
+        let file_path = outside_dir.join("main.rs").to_string_lossy().into_owned();
+        let script_path = outside_dir.join("run.js").to_string_lossy().into_owned();
+
+        let view = daemon
+            .read_workspace_file(&Principal::Desktop, &project, None, &folder_path, None)
+            .await
+            .unwrap();
+        assert!(view.is_directory, "a folder reads back as a folder");
+        assert_eq!(view.mime_type, WORKSPACE_DIRECTORY_MIME);
+        assert_eq!(view.rel_path, "docs folder");
+        assert!(view.text.is_none() && view.base64.is_none() && view.byte_size == 0);
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(wire["isDirectory"], serde_json::Value::Bool(true));
+        let file_view = daemon
+            .read_workspace_file(&Principal::Desktop, &project, None, &file_path, None)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(&file_view).unwrap().get("isDirectory").is_none(),
+            "files keep the old wire shape"
+        );
+
+        let resolved = daemon
+            .resolve_workspace_full_path(&Principal::Desktop, &project, None, &folder_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            Path::new(&resolved).canonicalize().unwrap(),
+            folder.canonicalize().unwrap()
+        );
+
+        let invalid = |result: CoreResult<()>| {
+            matches!(
+                result,
+                Err(CoreError::Rejected {
+                    code: RejectionCode::InvalidInput,
+                    ..
+                })
+            )
+        };
+        assert!(invalid(
+            daemon
+                .open_workspace_path(&Principal::Desktop, &project, None, &folder_path, WorkspacePathMode::Editor)
+                .await
+        ));
+        assert!(invalid(
+            daemon
+                .open_workspace_path(&Principal::Desktop, &project, None, &file_path, WorkspacePathMode::Terminal)
+                .await
+        ));
+        assert!(invalid(
+            daemon
+                .open_workspace_path(&Principal::Desktop, &project, None, &script_path, WorkspacePathMode::Editor)
+                .await
+        ));
+        assert!(invalid(
+            daemon
+                .open_workspace_path(&Principal::Desktop, &project, None, &folder_path, WorkspacePathMode::WorkspaceEditor)
+                .await
+        ));
+
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

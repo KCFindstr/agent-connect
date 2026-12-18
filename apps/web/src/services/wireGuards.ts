@@ -271,7 +271,8 @@ export const isWorkspaceFileView: Guard<WorkspaceFileView> = (v): v is Workspace
   isRecord(v) && isNeStr(v.relPath) && isNeStr(v.mimeType) && isCount(v.byteSize) &&
   isBool(v.truncated) && isBool(v.binary) &&
   (v.text === undefined || isStr(v.text)) &&
-  (v.base64 === undefined || isStr(v.base64));
+  (v.base64 === undefined || isStr(v.base64)) &&
+  (v.isDirectory === undefined || isBool(v.isDirectory));
 
 export const isWorkspacePathList: Guard<string[]> = arrayOf(isNeStr);
 

@@ -229,5 +229,28 @@ export async function runWorkspacePathCacheTests(): Promise<{ passed: number }> 
     passed += 1;
   }
 
+  // Folders come back with a trailing `/`: they verify like files and remember their kind.
+  {
+    const client: WorkspacePathCheckClient = {
+      capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true },
+      checkWorkspacePaths: async (_projectId, relPaths) =>
+        relPaths.flatMap((path) => (path === "src/features" ? ["src/features/"] : path === "src/main.ts" ? [path] : [])),
+    };
+    const kindCache = createWorkspacePathCache({ ttlMs: 15_000 });
+    const verified = await kindCache.verifyPaths(client, "pod-1", ["src/features", "src/main.ts", "gone"]);
+    assert(verified.has("src/features") && verified.has("src/main.ts") && !verified.has("gone"), "folder and file both verify");
+    assert(kindCache.getCachedKind("pod-1", "src/features") === "directory", "folder kind cached");
+    assert(kindCache.getCachedKind("pod-1", "./src/features/") === "directory", "folder kind found by an equivalent spelling");
+    assert(kindCache.getCachedKind("pod-1", "src/main.ts") === "file", "file kind cached");
+    assert(kindCache.getCachedKind("pod-1", "gone") === "missing", "missing kind cached");
+    assert(kindCache.getCachedKind("pod-1", "never-asked") === undefined, "unknown path has no kind");
+    assert(kindCache.getCachedKind("pod-1", "src/features", "seat-a") === undefined, "kinds stay scoped per seat");
+
+    const folderView = { relPath: "src", mimeType: "inode/directory", byteSize: 0, binary: false, truncated: false, isDirectory: true };
+    assert(isWorkspaceFileView(folderView), "folder view passes the wire guard");
+    assert(!isWorkspaceFileView({ ...folderView, isDirectory: "yes" }), "non-boolean isDirectory is rejected");
+    passed += 1;
+  }
+
   return { passed };
 }

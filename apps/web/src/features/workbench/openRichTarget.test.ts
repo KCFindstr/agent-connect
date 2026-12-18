@@ -1,6 +1,9 @@
 import { createInitialWorkbenchState } from "./workbenchReducer";
 import { openRichTarget } from "./openRichTarget";
 import { useGuildStore, useUiStore } from "../../stores";
+import { NO_TRANSPORT_CAPABILITIES } from "../../services/capabilities";
+import type { WorkspacePathTarget } from "../shared/workspacePathActions";
+import { workspacePathCache } from "../shared/workspacePathCache";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`openRichTarget.test.ts assertion failed: ${msg}`);
@@ -13,6 +16,7 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
   const prevBoards = useGuildStore.getState().whiteboardsByProject;
   const prevSnapshot = useGuildStore.getState().snapshot;
   const prevTransport = useGuildStore.getState().transportMode;
+  const prevCapabilities = useGuildStore.getState().capabilities;
 
   try {
     useUiStore.setState({ workbench: createInitialWorkbenchState() });
@@ -185,9 +189,78 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
       assert(tab?.kind === "file" && tab.focusLine === 4, "absolute path and line reach the file viewer");
       passed += 1;
     }
+
+    // Folder links: the desktop app shows them in the OS file manager; the Remote Companion leaves
+    // the click alone. Neither opens a (broken) preview tab.
+    {
+      const fileTabCount = (): number => useUiStore.getState().workbench.groups.flatMap((group) => group.tabs).filter((tab) => tab.kind === "file").length;
+      const revealed: WorkspacePathTarget[] = [];
+      const probed: string[] = [];
+      const revealFolder = async (folder: WorkspacePathTarget): Promise<void> => {
+        revealed.push(folder);
+      };
+      const revealedCount = (): number => revealed.length;
+      const probedCount = (): number => probed.length;
+      const probeKind = async (_projectId: string, path: string): Promise<"directory" | "file"> => {
+        probed.push(path);
+        return path === "docs/guides" || path === "assets" ? "directory" : "file";
+      };
+      const folderOptions = { projectId: "pod-alpha", seatId: "seat-claude", probeKind, revealFolder };
+
+      useGuildStore.setState({
+        transportMode: "tauri",
+        capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true, workspacePathActions: true },
+      });
+      const before = fileTabCount();
+      assert(await openRichTarget({ kind: "file", relPath: "docs/guides/" }, folderOptions), "desktop accepts a folder link");
+      assert(
+        revealedCount() === 1 && revealed[0]?.relPath === "docs/guides" && revealed[0].projectId === "pod-alpha" && revealed[0].seatId === "seat-claude",
+        "desktop reveals the folder itself, scoped to the seat",
+      );
+      assert(fileTabCount() === before, "a folder never opens a preview tab");
+
+      probed.length = 0;
+      assert(await openRichTarget({ kind: "file", relPath: "src/app.ts" }, folderOptions), "file name opens");
+      assert(probedCount() === 0, "a name with an extension is never probed");
+      assert(fileTabCount() === before + 1 && revealedCount() === 1, "file names open a tab, not the file manager");
+
+      assert(await openRichTarget({ kind: "file", relPath: "Makefile" }, folderOptions), "extensionless file opens");
+      assert(probed.includes("Makefile") && fileTabCount() === before + 2, "extensionless names are probed and open as files");
+
+      // A verified folder from the batch path check is known without a probe.
+      await workspacePathCache.verifyPaths(
+        {
+          capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true },
+          checkWorkspacePaths: async (_projectId, relPaths) => relPaths.map((path) => `${path}/`),
+        },
+        "pod-alpha",
+        ["assets"],
+        "seat-claude",
+      );
+      probed.length = 0;
+      assert(await openRichTarget({ kind: "file", relPath: "assets" }, folderOptions), "cached folder accepted");
+      assert(probedCount() === 0 && revealedCount() === 2 && revealed[1]?.relPath === "assets", "cached folder kind skips the probe");
+
+      // Remote Companion: no OS access, so a folder click does nothing (no tab, no reveal).
+      useGuildStore.setState({
+        transportMode: "companion",
+        capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true, workspacePathActions: false },
+      });
+      const remoteBefore = fileTabCount();
+      assert(!(await openRichTarget({ kind: "file", relPath: "docs/guides" }, folderOptions)), "companion declines a folder link");
+      assert(!(await openRichTarget({ kind: "file", relPath: "assets" }, folderOptions)), "companion declines a cached folder");
+      assert(revealedCount() === 2 && fileTabCount() === remoteBefore, "companion neither reveals nor opens a tab");
+      passed += 1;
+    }
   } finally {
+    workspacePathCache.clear();
     useUiStore.setState({ workbench: prevWorkbench });
-    useGuildStore.setState({ whiteboardsByProject: prevBoards, snapshot: prevSnapshot, transportMode: prevTransport });
+    useGuildStore.setState({
+      whiteboardsByProject: prevBoards,
+      snapshot: prevSnapshot,
+      transportMode: prevTransport,
+      capabilities: prevCapabilities,
+    });
   }
 
   return { passed };

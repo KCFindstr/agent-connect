@@ -14,6 +14,7 @@ import { cx } from "../../ui";
 import type { HtmlViewMode } from "../shared/artifactPreview";
 import { ArtifactFullscreenModal, useArtifactContent } from "../shared/artifactPreview";
 import { formatBytes } from "../shared/format";
+import { openRichContextMenu } from "../shared/RichContextMenu";
 import { FILE_CARD, FileThumb } from "../shared/SentFiles";
 import { openRichTarget } from "../workbench/openRichTarget";
 import type { QuestAttachmentRef } from "./questAttachments";
@@ -123,7 +124,12 @@ function QuestAttachmentCard({
   };
 
   return (
-    <li className="min-w-0">
+    <li
+      className="min-w-0"
+      onContextMenu={(event) =>
+        openRichContextMenu(event, { kind: "artifact", artifactId: attachment.artifactId, projectId, ...(artifact ? { artifact } : {}), title: name })
+      }
+    >
       <div
         className={cx(
           FILE_CARD,

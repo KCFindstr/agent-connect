@@ -822,28 +822,131 @@ pub fn check_contained_workspace_file(workspace_root: &Path, rel_path: &str) -> 
     Ok(clean_segments.join("/"))
 }
 
-/// Resolves a regular workspace file after a fresh no-follow containment check.
-pub fn resolve_contained_workspace_path(
+/// What a containment-verified workspace path names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainedEntryKind {
+    File,
+    Directory,
+}
+
+/// Opens a directory strictly below `root_dir` one pinned handle at a time. Every component is
+/// opened relative to its parent's handle without following symlinks, junctions or other reparse
+/// points, so the result can never escape `root_dir`.
+fn open_contained_directory(
+    root_dir: &Path,
+    clean_segments: &[String],
+) -> CoreResult<PinnedContainmentRoot> {
+    validate_clean_relative_segments(clean_segments)?;
+    if !root_dir.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace_root must be an absolute path",
+        ));
+    }
+    let mut current = PinnedContainmentRoot::open(root_dir)?;
+    for seg in clean_segments {
+        current = current.open_child_dir(seg)?;
+    }
+    Ok(current)
+}
+
+/// Checks containment for a workspace directory without listing or reading it, returning its
+/// normalized relative path. Uses the same trusted-root model as [`check_contained_workspace_file`].
+pub fn check_contained_workspace_dir(workspace_root: &Path, rel_path: &str) -> CoreResult<String> {
+    let clean_segments = validate_relative_artifact_segments(rel_path)?;
+    let canonical_root = fs::canonicalize(workspace_root).map_err(|e| {
+        CoreError::rejected(
+            RejectionCode::NotFound,
+            format!("cannot canonicalize workspace root: {e}"),
+        )
+    })?;
+    open_contained_directory(&canonical_root, &clean_segments)?;
+    Ok(clean_segments.join("/"))
+}
+
+/// Checks a workspace path that may name a regular file or a directory. Directories come back with
+/// a trailing `/` (`src/features/`) so batch callers can tell them apart from files.
+pub fn check_contained_workspace_entry(
     workspace_root: &Path,
     rel_path: &str,
 ) -> CoreResult<String> {
-    reject_symlink_or_reparse_ancestors_inner(workspace_root, true)?;
-    let segments = validate_relative_artifact_segments(rel_path)?;
-    let (_file, _meta) = open_contained_regular_file_checked(workspace_root, &segments)?;
+    match check_contained_workspace_file(workspace_root, rel_path) {
+        Ok(path) => Ok(path),
+        Err(file_err) => match check_contained_workspace_dir(workspace_root, rel_path) {
+            Ok(dir) => Ok(format!("{dir}/")),
+            Err(_) => Err(file_err),
+        },
+    }
+}
+
+/// Absolute display path of a pinned directory handle, mirroring the file branch below.
+fn resolved_contained_dir_path(
+    _dir: &PinnedContainmentRoot,
+    workspace_root: &Path,
+    segments: &[String],
+) -> CoreResult<PathBuf> {
     #[cfg(windows)]
-    let path = normalize_windows_verbatim_prefix(&final_path_for_handle(&_file)?)?;
+    {
+        let _ = (workspace_root, segments);
+        normalize_windows_verbatim_prefix(&final_path_for_handle(&_dir.root_handle)?)
+    }
     #[cfg(not(windows))]
-    let path = {
+    {
         let root = workspace_root
             .canonicalize()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         let candidate = root.join(segments.join("/"));
         reject_symlink_or_reparse_ancestors_inner(&candidate, true)?;
-        candidate
+        Ok(candidate)
+    }
+}
+
+/// Resolves a regular workspace file or a directory after a fresh no-follow containment check,
+/// returning its absolute path and kind. Files keep priority: a directory is only tried when the
+/// path does not open as a regular file, and the file error is reported when neither matches.
+pub fn resolve_contained_workspace_entry(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> CoreResult<(String, ContainedEntryKind)> {
+    reject_symlink_or_reparse_ancestors_inner(workspace_root, true)?;
+    let segments = validate_relative_artifact_segments(rel_path)?;
+    let (path, kind) = match open_contained_regular_file_checked(workspace_root, &segments) {
+        Ok((_file, _meta)) => {
+            #[cfg(windows)]
+            let path = normalize_windows_verbatim_prefix(&final_path_for_handle(&_file)?)?;
+            #[cfg(not(windows))]
+            let path = {
+                let root = workspace_root
+                    .canonicalize()
+                    .map_err(|error| CoreError::Storage(error.to_string()))?;
+                let candidate = root.join(segments.join("/"));
+                reject_symlink_or_reparse_ancestors_inner(&candidate, true)?;
+                candidate
+            };
+            (path, ContainedEntryKind::File)
+        }
+        Err(file_err) => {
+            let Ok(dir) = open_contained_directory(workspace_root, &segments) else {
+                return Err(file_err);
+            };
+            (
+                resolved_contained_dir_path(&dir, workspace_root, &segments)?,
+                ContainedEntryKind::Directory,
+            )
+        }
     };
-    path.into_os_string().into_string().map_err(|_| {
+    let path = path.into_os_string().into_string().map_err(|_| {
         CoreError::rejected(RejectionCode::InvalidInput, "workspace path is not Unicode")
-    })
+    })?;
+    Ok((path, kind))
+}
+
+/// Resolves a regular workspace file or directory after a fresh no-follow containment check.
+pub fn resolve_contained_workspace_path(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> CoreResult<String> {
+    resolve_contained_workspace_entry(workspace_root, rel_path).map(|(path, _)| path)
 }
 
 /// Returns true when the resolved MIME type represents UTF-8 displayable text/code/markup.
@@ -4067,5 +4170,80 @@ mod tests {
         )
         .expect_err("opened handle inside blocked data_dir must be rejected");
         assert_eq!(err.to_wire_rejection().code, RejectionCode::Forbidden);
+    }
+
+    fn link_dir_for_test(link_path: &Path, target_dir: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/D",
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("mklink /J must execute on Windows");
+            assert!(status.success(), "mklink /J must succeed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target_dir, link_path).expect("create dir symlink");
+        }
+    }
+
+    #[test]
+    fn resolves_contained_directories_with_the_same_containment_as_files() {
+        let tmp = TempDirGuard::new("acr-contained-dir");
+        let root = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("src/features")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(outside.join("leak.txt"), b"nope").unwrap();
+        link_dir_for_test(&root.join("escape"), &outside);
+
+        let canonical_root = root.canonicalize().unwrap();
+        let (dir_path, dir_kind) = resolve_contained_workspace_entry(&root, "src/features").unwrap();
+        assert_eq!(dir_kind, ContainedEntryKind::Directory);
+        assert_eq!(
+            Path::new(&dir_path).canonicalize().unwrap(),
+            canonical_root.join("src").join("features")
+        );
+        assert!(!dir_path.starts_with(r"\\?\"), "display path drops the verbatim prefix");
+
+        let (file_path, file_kind) = resolve_contained_workspace_entry(&root, "src/main.rs").unwrap();
+        assert_eq!(file_kind, ContainedEntryKind::File);
+        assert_eq!(
+            Path::new(&file_path).canonicalize().unwrap(),
+            canonical_root.join("src").join("main.rs")
+        );
+        assert_eq!(
+            resolve_contained_workspace_path(&root, "src/features/").unwrap(),
+            dir_path,
+            "a trailing slash still names the directory"
+        );
+
+        // A symlink / junction to a directory outside the root is never followed, as a leaf or as
+        // an ancestor, and traversal or an empty path never resolves to the root itself.
+        for rejected in ["escape", "escape/", "escape/leak.txt", "../outside", "..", ".", "", "src/missing"] {
+            assert!(
+                resolve_contained_workspace_entry(&root, rejected).is_err(),
+                "`{rejected}` must not resolve"
+            );
+            assert!(
+                check_contained_workspace_entry(&root, rejected).is_err(),
+                "`{rejected}` must not check out"
+            );
+        }
+
+        assert_eq!(check_contained_workspace_entry(&root, "src/main.rs").unwrap(), "src/main.rs");
+        assert_eq!(check_contained_workspace_entry(&root, "./src/features").unwrap(), "src/features/");
+        assert_eq!(check_contained_workspace_dir(&root, "src").unwrap(), "src");
+        assert!(check_contained_workspace_dir(&root, "src/main.rs").is_err(), "a file is not a directory");
+        assert!(check_contained_workspace_file(&root, "src/features").is_err(), "a directory is not a file");
     }
 }

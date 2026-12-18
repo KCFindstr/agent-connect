@@ -1,0 +1,230 @@
+/**
+ * Right-click menus for files, folders, artifacts, attachments and links, and the `⋯` menu of the
+ * preview panes, both built from `richMenuActions`. One host (mounted once by the app shell) shows
+ * the menu at the pointer, clamps it inside the window, and dismisses it on Escape, an outside
+ * press, scroll, resize, blur or a modal opening, like the seat and workbench tab menus.
+ */
+import { MoreHorizontal } from "lucide-react";
+import type { MouseEvent as ReactMouseEvent, ReactElement } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { create } from "zustand";
+
+import { isImeComposing, useFocusScopeStore, useRegisterFocusScope } from "../../hooks";
+import type { TranslateFn } from "../../i18n";
+import { useI18n } from "../../i18n";
+import { useGuildStore, useUiStore } from "../../stores";
+import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
+import { GuildButton, GuildMenu, GuildMenuList, cx } from "../../ui";
+import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
+import { RICH_MENU_ACTIONS, currentRichMenuCapabilities, resolveMenuArtifact, richMenuActions, runRichMenuAction } from "./richMenu";
+
+const MARGIN_PX = 8;
+
+interface RichContextMenuRequest {
+  id: number;
+  x: number;
+  y: number;
+  target: RichMenuTarget;
+  opener: HTMLElement | null;
+}
+
+interface RichContextMenuState {
+  request: RichContextMenuRequest | null;
+  open: (request: Omit<RichContextMenuRequest, "id">) => void;
+  close: () => void;
+}
+
+let nextRequestId = 1;
+
+export const useRichContextMenuStore = create<RichContextMenuState>()((set) => ({
+  request: null,
+  open: (request) => set({ request: { ...request, id: nextRequestId++ } }),
+  close: () => set({ request: null }),
+}));
+
+export interface RichMenuEntryOptions {
+  omit?: readonly RichMenuActionId[];
+  /** Pane-specific entries appended after the shared ones (for example "Copy contents"). */
+  extra?: readonly GuildMenuItem[];
+}
+
+/** Menu entries for a target, grouped (open / OS / copy / chat) with separators between groups. */
+export function buildRichMenuEntries(
+  t: TranslateFn,
+  target: RichMenuTarget,
+  caps: RichMenuCapabilities,
+  options: RichMenuEntryOptions = {},
+): GuildMenuEntry[] {
+  const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
+  const ids = richMenuActions(target, caps, { ...(artifact ? { artifact } : {}), ...(options.omit ? { omit: options.omit } : {}) });
+  const entries: GuildMenuEntry[] = [];
+  let lastGroup: number | null = null;
+  for (const id of ids) {
+    const { icon: Icon, labelKey, group } = RICH_MENU_ACTIONS[id];
+    if (lastGroup !== null && group !== lastGroup) entries.push({ kind: "separator", id: `sep-${id}` });
+    lastGroup = group;
+    entries.push({
+      id,
+      label: t(labelKey),
+      icon: <Icon size={13} className="text-oak" />,
+      onSelect: () => void runRichMenuAction(id, target, caps),
+    });
+  }
+  if (options.extra && options.extra.length > 0) {
+    if (entries.length > 0) entries.push({ kind: "separator", id: "sep-extra" });
+    entries.push(...options.extra);
+  }
+  return entries;
+}
+
+function useRichMenuCapabilities(): RichMenuCapabilities {
+  const workbench = useUiStore((state) => state.workbenchHosted);
+  const nativeOpen = useGuildStore((state) => state.capabilities.workspacePathActions);
+  const resolvePath = useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
+  const attachmentOpen = useGuildStore((state) => state.capabilities.desktopAuthority || state.transportMode !== "companion");
+  return useMemo(() => ({ workbench, nativeOpen, resolvePath, attachmentOpen }), [workbench, nativeOpen, resolvePath, attachmentOpen]);
+}
+
+function hasOpenModal(): boolean {
+  return useFocusScopeStore.getState().stack.some((entry) => entry.scope === "modal");
+}
+
+/** Text the user selected inside `element`: right-clicking it keeps the native Copy menu. */
+function hasSelectionWithin(element: HTMLElement): boolean {
+  const selection = typeof window !== "undefined" ? window.getSelection() : null;
+  if (!selection || selection.isCollapsed || selection.toString().trim() === "") return false;
+  return (selection.anchorNode !== null && element.contains(selection.anchorNode)) || (selection.focusNode !== null && element.contains(selection.focusNode));
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable='true']") !== null);
+}
+
+/**
+ * `onContextMenu` handler: shows the rich menu for `target` instead of the browser's. Falls back to
+ * the native menu when an inner element already took the event, text is selected, the target is
+ * editable, a modal is open, or the target offers nothing on this host.
+ */
+export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget): void {
+  if (event.defaultPrevented || hasOpenModal() || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
+  const caps = currentRichMenuCapabilities();
+  const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
+  if (richMenuActions(target, caps, artifact ? { artifact } : {}).length === 0) return;
+  event.preventDefault();
+  const opener = event.currentTarget;
+  // The context-menu key and Shift+F10 report (0, 0): anchor under the element instead.
+  const fromKeyboard = event.clientX === 0 && event.clientY === 0;
+  const rect = opener.getBoundingClientRect();
+  useRichContextMenuStore.getState().open({
+    x: fromKeyboard ? rect.left : event.clientX,
+    y: fromKeyboard ? rect.bottom : event.clientY,
+    target,
+    opener,
+  });
+}
+
+/** App-level host; mount once. */
+export function RichContextMenuHost(): ReactElement | null {
+  const request = useRichContextMenuStore((state) => state.request);
+  return request ? <RichContextMenuBody key={request.id} request={request} /> : null;
+}
+
+function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): ReactElement | null {
+  const { t } = useI18n();
+  const caps = useRichMenuCapabilities();
+  const close = useRichContextMenuStore((state) => state.close);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
+  const modalOpen = useFocusScopeStore((state) => state.stack.some((entry) => entry.scope === "modal"));
+  useRegisterFocusScope("composer", true);
+  const entries = useMemo(() => buildRichMenuEntries(t, request.target, caps), [t, request.target, caps]);
+  const empty = entries.length === 0;
+
+  useEffect(() => {
+    if (modalOpen || empty) close();
+  }, [modalOpen, empty, close]);
+
+  // Measure, then clamp inside the window so a right-click near an edge never clips the menu.
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const viewport = document.documentElement;
+    const width = menu?.offsetWidth ?? 0;
+    const height = menu?.offsetHeight ?? 0;
+    setPlace({
+      left: Math.max(MARGIN_PX, Math.min(request.x, viewport.clientWidth - width - MARGIN_PX)),
+      top: Math.max(MARGIN_PX, Math.min(request.y, viewport.clientHeight - height - MARGIN_PX)),
+    });
+  }, [request]);
+
+  useEffect(() => {
+    menuRef.current?.querySelector<HTMLElement>("[role='menuitem']:not(:disabled)")?.focus({ preventScroll: true });
+    const dismissOutside = (event: Event): void => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      close();
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || isImeComposing(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      if (request.opener?.isConnected) request.opener.focus({ preventScroll: true });
+    };
+    // Scrolling or resizing moves the anchor away from what was right-clicked.
+    document.addEventListener("pointerdown", dismissOutside, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", dismissOutside, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", dismissOutside, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [close, request.opener]);
+
+  if (empty) return null;
+  return createPortal(
+    <div
+      ref={menuRef}
+      onContextMenu={(event) => event.preventDefault()}
+      className={cx("pcr-menu", place === null && "invisible")}
+      style={{ left: place?.left ?? request.x, top: place?.top ?? request.y }}
+    >
+      <GuildMenuList label={t("richMenu.label")} items={entries} onAfterSelect={close} />
+    </div>,
+    document.body,
+  );
+}
+
+/** The `⋯` button for a preview pane header: the shared actions for its target plus pane extras. */
+export function RichMenuButton({ target, omit, extra }: { target: RichMenuTarget } & RichMenuEntryOptions): ReactElement | null {
+  const { t } = useI18n();
+  const caps = useRichMenuCapabilities();
+  // Re-read the board so an artifact target picks up its provenance once the whiteboard loads.
+  useGuildStore((state) => (target.kind === "artifact" && target.projectId ? state.whiteboardsByProject[target.projectId] : undefined));
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const entries = buildRichMenuEntries(t, target, caps, { ...(omit ? { omit } : {}), ...(extra ? { extra } : {}) });
+  if (entries.length === 0) return null;
+  return (
+    <>
+      <GuildButton
+        ref={anchorRef}
+        size="xs"
+        variant="ghost"
+        iconOnly
+        aria-label={t("richMenu.more")}
+        title={t("richMenu.more")}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <MoreHorizontal />
+      </GuildButton>
+      <GuildMenu open={open} onClose={() => setOpen(false)} anchorRef={anchorRef} align="end" label={t("richMenu.more")} items={entries} restoreFocusOnSelect />
+    </>
+  );
+}

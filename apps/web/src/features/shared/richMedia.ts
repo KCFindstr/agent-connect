@@ -81,6 +81,24 @@ export function useBase64ObjectUrl(base64: string | null, mimeType: string): str
   return url;
 }
 
+/**
+ * `blob:` URL for text content such as an SVG document, created only while `text` is set and
+ * revoked whenever it changes or the caller unmounts. An SVG shown through `<img>` never runs scripts.
+ */
+export function useTextObjectUrl(text: string | null, mimeType: string): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (text === null) {
+      setUrl(null);
+      return undefined;
+    }
+    const next = URL.createObjectURL(new Blob([text], { type: mimeType }));
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [text, mimeType]);
+  return url;
+}
+
 /** True for MIME types an `<img>` element can show. */
 export function isImageMime(mimeType: string): boolean {
   return (mimeType.split(";")[0]?.trim().toLowerCase() ?? "").startsWith("image/");

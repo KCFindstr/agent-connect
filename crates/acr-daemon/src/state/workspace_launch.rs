@@ -1,4 +1,4 @@
-use super::{CoreError, CoreResult, Path, PathBuf, RejectionCode};
+use super::{ContainedEntryKind, CoreError, CoreResult, Path, PathBuf, RejectionCode};
 
 pub(super) fn is_workspace_root_rel_path(rel_path: &str) -> bool {
     let trimmed = rel_path.trim();
@@ -103,6 +103,83 @@ fn find_windows_exe_in_path(exe_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// True when `path`'s file name or extension is on the shared default-app allowlist
+/// (`workspaceOpenFormats.json`), which leaves out executables and runnable scripts.
+pub(super) fn is_default_app_open_allowed(path: &Path) -> CoreResult<bool> {
+    #[derive(serde::Deserialize)]
+    struct OpenFormats<'a> {
+        #[serde(borrow)]
+        extensions: Vec<&'a str>,
+        #[serde(borrow)]
+        filenames: Vec<&'a str>,
+    }
+    let supported: OpenFormats<'_> = serde_json::from_str(include_str!(
+        "../../../../packages/shared-types/src/workspaceOpenFormats.json"
+    ))?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    Ok(filename
+        .as_deref()
+        .is_some_and(|name| supported.filenames.contains(&name))
+        || extension
+            .as_deref()
+            .is_some_and(|ext| supported.extensions.contains(&ext)))
+}
+
+/// OS file manager command for a resolved workspace path: a folder opens itself, while a file is
+/// selected inside its parent folder.
+pub(super) fn workspace_reveal_command(
+    path: &Path,
+    kind: ContainedEntryKind,
+) -> CoreResult<std::process::Command> {
+    if kind == ContainedEntryKind::Directory {
+        #[cfg(windows)]
+        let program = "explorer.exe";
+        #[cfg(target_os = "macos")]
+        let program = "/usr/bin/open";
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let program = "xdg-open";
+        let mut command = std::process::Command::new(program);
+        command.arg(path);
+        return Ok(command);
+    }
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let raw_select = super::windows_explorer_select_raw_arg(&path.to_string_lossy())?;
+        let mut command = std::process::Command::new("explorer.exe");
+        command.raw_arg(raw_select);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let command = {
+        let parent = path
+            .parent()
+            .ok_or_else(|| CoreError::NotFound("workspace parent directory".into()))?;
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(parent);
+        command
+    };
+    Ok(command)
+}
+
+pub(super) fn reveal_workspace_path(path: &Path, kind: ContainedEntryKind) -> CoreResult<()> {
+    spawn_detached(&mut workspace_reveal_command(path, kind)?)
+        .map_err(|err| CoreError::Storage(format!("could not open workspace path: {err}")))
 }
 
 pub(super) fn open_workspace_root_in_explorer(root: &Path) -> CoreResult<()> {
@@ -351,5 +428,69 @@ pub(super) fn open_workspace_root_in_terminal(root: &Path) -> CoreResult<()> {
             }
         }
         open_workspace_root_in_explorer(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_of(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn reveal_opens_folders_themselves_and_selects_files_in_their_parent() {
+        #[cfg(windows)]
+        let (dir, file) = (r"C:\work space\repo\src", r"C:\work space\repo\src\main.rs");
+        #[cfg(not(windows))]
+        let (dir, file) = ("/work space/repo/src", "/work space/repo/src/main.rs");
+
+        let folder = workspace_reveal_command(Path::new(dir), ContainedEntryKind::Directory).unwrap();
+        assert_eq!(args_of(&folder), vec![dir.to_owned()], "a folder opens as itself, never `/select`");
+        let selected = workspace_reveal_command(Path::new(file), ContainedEntryKind::File).unwrap();
+
+        #[cfg(windows)]
+        {
+            assert_eq!(folder.get_program(), "explorer.exe");
+            assert_eq!(selected.get_program(), "explorer.exe");
+            assert_eq!(args_of(&selected), vec![format!("/select,\"{file}\"")]);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(folder.get_program(), "/usr/bin/open");
+            assert_eq!(args_of(&selected), vec!["-R".to_owned(), file.to_owned()]);
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            assert_eq!(folder.get_program(), "xdg-open");
+            assert_eq!(selected.get_program(), "xdg-open");
+            assert_eq!(args_of(&selected), vec![dir.to_owned()], "a file opens its parent folder");
+        }
+    }
+
+    #[test]
+    fn default_app_allowlist_keeps_executables_and_runnable_scripts_out() {
+        for allowed in [
+            "notes.md", "report.HTML", "app.tsx", "main.go", "Lib.KT", "styles.scss", "page.vue",
+            "query.graphql", "schema.proto", "service.dockerfile", "Dockerfile", ".env.example",
+            "data.csv", "deck.pptx", "book.epub", "bundle.tar", "archive.7z", "song.flac",
+            "clip.mkv", "photo.heic", "server.log", "setup.cfg", "stats.r",
+        ] {
+            assert!(is_default_app_open_allowed(Path::new(allowed)).unwrap(), "{allowed} should open");
+        }
+        // Windows runs these (WSH, the Python or Ruby launcher, cmd, PowerShell, mshta) on "open".
+        for blocked in [
+            "run.exe", "setup.msi", "build.bat", "build.cmd", "tool.com", "script.ps1", "macro.vbs",
+            "job.wsf", "install.sh", "env.bash", "rc.zsh", "Thing.app", "image.dmg", "pkg.pkg",
+            "lib.dll", "lib.so", "lib.dylib", "saver.scr", "link.lnk", "keys.reg", "app.jar",
+            "page.hta", "script.js", "module.mjs", "module.cjs", "tool.py", "tool.pyw", "tool.rb",
+            "index.php", "init.lua", "tool.pl", "script.jse", "script.vbe", "panel.cpl", "README",
+        ] {
+            assert!(!is_default_app_open_allowed(Path::new(blocked)).unwrap(), "{blocked} must not open");
+        }
     }
 }

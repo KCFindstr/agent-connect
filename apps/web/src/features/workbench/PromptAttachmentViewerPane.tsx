@@ -2,10 +2,11 @@
  * In-app preview pane & modal fallback for chat prompt attachments (`SentFiles`).
  * Reuses the exact same `classifyArtifact` + `ArtifactView` + `CodeLinesView` + `MarkdownLite`
  * pipeline as Whiteboard artifacts, with an "Open externally" action for desktop hosts and direct
- * external fallback for unsupported binary formats (such as PDF under Tauri CSP).
+ * external fallback for unsupported binary formats (such as PDF under Tauri CSP). The pane header
+ * keeps Rendered / Source and full screen; copying and the OS default app sit in its `⋯` menu.
  */
 import type { PromptAttachment } from "@acr/shared-types";
-import { Code2, Copy, ExternalLink, Eye, File, FileAudio, FileImage, FileText, FileVideo, Maximize2, ShieldCheck } from "lucide-react";
+import { ClipboardCopy, ExternalLink, File, FileAudio, FileImage, FileText, FileVideo, Maximize2, ShieldCheck } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
@@ -20,6 +21,8 @@ import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { MarkdownLite } from "../shared/MarkdownLite";
+import { RichMenuButton } from "../shared/RichContextMenu";
+import { PreviewModeToggle } from "../shared/RichDocumentPreview";
 import { pathExtension } from "../shared/richMedia";
 import { inferAttachmentKind } from "../whiteboard/questAttachments";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
@@ -213,25 +216,7 @@ export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): Reac
       <span title={title} className="pcr-display min-w-[5rem] flex-1 truncate text-[13.5px] text-ink">
         {title}
       </span>
-      {displayMime || displayBytes !== null ? (
-        <GuildBadge size="sm" tone="neutral" variant="outline" title={displayMime ?? undefined} className="max-w-[36%] min-w-0 shrink font-mono">
-          <span className="min-w-0 truncate">
-            {[displayMime, displayBytes !== null ? formatBytes(locale, displayBytes) : null].filter(Boolean).join(" · ")}
-          </span>
-        </GuildBadge>
-      ) : null}
-      {copyableText !== null ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-label={t("common.copy")}
-          title={t("common.copy")}
-          onClick={() => copyToClipboard(copyableText)}
-        >
-          <Copy />
-        </GuildButton>
-      ) : null}
+      {hasSourceToggle ? <PreviewModeToggle mode={mode} onChange={setMode} /> : null}
       {allowFullscreen ? (
         <GuildButton
           size="xs"
@@ -244,54 +229,40 @@ export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): Reac
           <Maximize2 />
         </GuildButton>
       ) : null}
-      {canOpenExternally ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-label={t("composer.files.openExternally")}
-          title={t("composer.files.openExternally")}
-          onClick={() => openExternally(attachmentId, title)}
-        >
-          <ExternalLink />
-        </GuildButton>
-      ) : null}
+      <RichMenuButton
+        target={{ kind: "attachment", attachment: { attachmentId, name: title, available: true }, previewable: false }}
+        extra={
+          copyableText !== null
+            ? [
+                {
+                  id: "copyContents",
+                  label: t("richMenu.copyContents"),
+                  icon: <ClipboardCopy size={13} className="text-oak" />,
+                  onSelect: () => copyToClipboard(copyableText),
+                },
+              ]
+            : undefined
+        }
+      />
     </>
   );
 
   return (
     <WorkbenchPaneLayout header={header} scroll={false} padded={false}>
-      {content.kind === "html" || hasSourceToggle ? (
-        <div className="flex min-w-0 flex-none items-center justify-end gap-1.5 border-b border-gold/25 px-3 py-1">
+      {displayMime || displayBytes !== null || content.kind === "html" ? (
+        <div className="flex min-w-0 flex-none items-center gap-1.5 border-b border-gold/25 px-3 py-1">
+          {displayMime || displayBytes !== null ? (
+            <GuildBadge size="sm" tone="neutral" variant="outline" title={displayMime ?? undefined} className="min-w-0 shrink font-mono">
+              <span className="min-w-0 truncate">
+                {[displayMime, displayBytes !== null ? formatBytes(locale, displayBytes) : null].filter(Boolean).join(" · ")}
+              </span>
+            </GuildBadge>
+          ) : null}
           {content.kind === "html" ? (
-            <GuildBadge size="sm" tone="mint" variant="outline" icon={<ShieldCheck size={12} strokeWidth={2.4} />} title={t("whiteboard.artifacts.sandboxedHint")} className="me-auto">
+            <GuildBadge size="sm" tone="mint" variant="outline" icon={<ShieldCheck size={12} strokeWidth={2.4} />} title={t("whiteboard.artifacts.sandboxedHint")} className="flex-none">
               {t("whiteboard.artifacts.sandboxed")}
             </GuildBadge>
           ) : null}
-          <div role="group" className="inline-flex flex-none items-center">
-            <GuildButton
-              size="xs"
-              variant={mode === "rendered" ? "sky" : "ghost"}
-              iconOnly
-              aria-pressed={mode === "rendered"}
-              aria-label={t("richOutput.html.preview")}
-              title={t("richOutput.html.preview")}
-              onClick={() => setMode("rendered")}
-            >
-              <Eye />
-            </GuildButton>
-            <GuildButton
-              size="xs"
-              variant={mode === "source" ? "sky" : "ghost"}
-              iconOnly
-              aria-pressed={mode === "source"}
-              aria-label={t("richOutput.html.source")}
-              title={t("richOutput.html.source")}
-              onClick={() => setMode("source")}
-            >
-              <Code2 />
-            </GuildButton>
-          </div>
         </div>
       ) : null}
       {fullscreenOpen && (content.kind === "video" || content.kind === "html") ? null : (
@@ -381,12 +352,7 @@ export function PromptAttachmentPreviewModal({
                 {t("whiteboard.artifacts.sandboxed")}
               </GuildBadge>
             ) : null}
-            <GuildButton size="xs" variant={mode === "rendered" ? "sky" : "ghost"} onClick={() => setMode("rendered")}>
-              {t("richOutput.html.preview")}
-            </GuildButton>
-            <GuildButton size="xs" variant={mode === "source" ? "sky" : "ghost"} onClick={() => setMode("source")}>
-              {t("richOutput.html.source")}
-            </GuildButton>
+            <PreviewModeToggle mode={mode} onChange={setMode} />
           </div>
         ) : null}
         <AttachmentContentBody

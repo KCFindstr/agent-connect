@@ -2,13 +2,20 @@
  * Pure rich-link target router for Phase 2 interactive Markdown output.
  *
  * Routes `agent`, `file`, `artifact`, and `external` targets into the Guild Workbench
- * (`useUiStore.openWorkbenchTab`, with `openBeside` split support) or `openExternalUrl`.
+ * (`useUiStore.openWorkbenchTab`, with `openBeside` split support) or `openExternalUrl`. A `file`
+ * target that names a folder opens in the OS file manager on the desktop app instead of a preview
+ * tab, and does nothing where the OS cannot be reached (Remote Companion, demo).
  */
 import type { ProjectId, SeatId } from "@acr/shared-types";
 
 import { isAllowedExternalUrl, openExternalUrl } from "../../services/externalLinks";
 import { findSeat, useGuildStore, useUiStore } from "../../stores";
+import { getClient } from "../../stores/guild/support";
 import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath, type RichLinkTarget } from "../shared/markdownParser";
+import type { WorkspacePathKind } from "../shared/workspacePathCache";
+import { workspacePathCache } from "../shared/workspacePathCache";
+import type { WorkspacePathTarget } from "../shared/workspacePathActions";
+import { runWorkspacePathAction } from "../shared/workspacePathActions";
 import { resolveWorkbenchContext } from "./workbenchOpeners";
 
 export type { RichLinkTarget };
@@ -24,6 +31,44 @@ export interface OpenRichTargetOptions {
   title?: string;
   /** Injectable external URL opener for deterministic unit tests. */
   openExternal?: (url: string) => Promise<boolean>;
+  /** Injectable file/folder probe for unit tests (defaults to a 1-byte `readWorkspaceFile`). */
+  probeKind?: (projectId: ProjectId, path: string, seatId: SeatId | undefined) => Promise<WorkspacePathKind | null>;
+  /** Injectable folder opener for unit tests (defaults to the OS file manager). */
+  revealFolder?: (target: WorkspacePathTarget) => Promise<void>;
+}
+
+/** A final segment with an extension (`main.ts`, `.env.local`) reads as a file without asking the daemon. */
+function looksLikeFileName(path: string): boolean {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  return base.lastIndexOf(".") > 0 && !base.endsWith(".");
+}
+
+async function probeWorkspaceKind(projectId: ProjectId, path: string, seatId: SeatId | undefined): Promise<WorkspacePathKind | null> {
+  try {
+    const view = await getClient().readWorkspaceFile(projectId, path, { ...(seatId ? { seatId } : {}), maxBytes: 1 });
+    return view.isDirectory === true ? "directory" : "file";
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a file link names a folder: verified paths come from the batch path cache, names with an
+ * extension are files, and other names are probed once. Unknown stays a file, whose tab still
+ * explains a folder if one slips through.
+ */
+async function isFolderTarget(
+  path: string,
+  absolute: boolean,
+  projectId: ProjectId | undefined,
+  seatId: SeatId | undefined,
+  options: OpenRichTargetOptions,
+): Promise<boolean> {
+  if (projectId === undefined) return false;
+  const cached = absolute ? undefined : workspacePathCache.getCachedKind(projectId, path, seatId);
+  if (cached !== undefined && cached !== "missing") return cached === "directory";
+  if (looksLikeFileName(path) || !useGuildStore.getState().capabilities.workspaceFileRead) return false;
+  return (await (options.probeKind ?? probeWorkspaceKind)(projectId, path, seatId)) === "directory";
 }
 
 function fileBasename(relPath: string): string {
@@ -94,6 +139,14 @@ export async function openRichTarget(
       const context = resolveWorkbenchContext();
       const projectId = options.projectId ?? context.projectId ?? undefined;
       const seatId = options.seatId;
+      if (await isFolderTarget(safePath, absolute !== null, projectId, seatId, options)) {
+        // A folder never opens a preview tab: the desktop app shows it in the OS file manager, and
+        // hosts without OS access (Remote Companion) leave the click alone.
+        if (projectId === undefined || !useGuildStore.getState().capabilities.workspacePathActions) return false;
+        const folder: WorkspacePathTarget = { projectId, relPath: safePath, ...(seatId ? { seatId } : {}) };
+        await (options.revealFolder ?? ((target) => runWorkspacePathAction("revealInFolder", target)))(folder);
+        return true;
+      }
       const focusLine =
         target.startLine !== undefined && Number.isSafeInteger(target.startLine) && target.startLine > 0
           ? target.startLine

@@ -21,6 +21,8 @@ import { ImageRegionAnnotator } from "../review/ImageRegionAnnotator";
 import { artifactReviewKey } from "../review/reviewDraftStore";
 import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import artifactHeightReporter from "./artifactHeightReporter.js?raw";
+import type { PreviewMode } from "./documentPreview";
+import { classifyDocumentPreview, isHtmlDocumentMeta, normalizeMime } from "./documentPreview";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
 
@@ -31,7 +33,7 @@ export type ArtifactContent =
   | { kind: "image" | "video" | "audio"; url: string }
   | { kind: "unavailable" };
 
-export type HtmlViewMode = "rendered" | "source";
+export type HtmlViewMode = PreviewMode;
 
 /** Strict iframe sandbox policy for HTML artifacts: scripts run in an opaque origin with no access to Tauri IPC, parent DOM, cookies, storage, popups, forms, or top-level navigation. */
 export const HTML_ARTIFACT_SANDBOX = "allow-scripts";
@@ -129,17 +131,9 @@ export function isArtifactEscapeMessage(data: unknown, expectedToken: string): b
   );
 }
 
-const MARKDOWN_PATH = /\.(md|markdown|mdx)$/i;
-const HTML_PATH = /\.(html?|xhtml)$/i;
-
-function normalizeMime(rawMime: string): string {
-  return rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
-}
-
 /** True when an artifact's MIME type or path identifies an HTML/XHTML document. */
 export function isHtmlArtifactMeta(rawMime: string, relPath: string): boolean {
-  const mime = normalizeMime(rawMime);
-  return mime === "text/html" || mime === "application/xhtml+xml" || HTML_PATH.test(relPath);
+  return isHtmlDocumentMeta(rawMime, relPath);
 }
 
 /** True when an artifact can meaningfully open in the fullscreen viewer (audio has nothing to enlarge). */
@@ -237,20 +231,23 @@ export function buildSandboxedHtmlSrcDoc(rawHtml: string, escapeToken?: string, 
   return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${clean}</body></html>`;
 }
 
-/** How to show these bytes: media by MIME type, UTF-8 HTML as sandboxed HTML, markdown or plain text otherwise. */
+/**
+ * How to show these bytes (the shared `classifyDocumentPreview`): media by MIME type (an SVG served as
+ * `image/svg+xml` shows as an image), UTF-8 HTML as sandboxed HTML, Markdown or plain text otherwise.
+ */
 export function classifyArtifact(
   rawMime: string,
   relPath: string,
   bytes: Uint8Array,
 ): ArtifactContent | { kind: "media"; media: "image" | "video" | "audio" } {
-  const mime = normalizeMime(rawMime);
-  const family = mime.split("/")[0];
-  if (family === "image" || family === "video" || family === "audio") return { kind: "media", media: family };
+  const kind = classifyDocumentPreview(rawMime, relPath);
+  if (kind === "image" || kind === "video" || kind === "audio") return { kind: "media", media: kind };
+  if (kind === "svg" && normalizeMime(rawMime) === "image/svg+xml") return { kind: "media", media: "image" };
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (text.includes("\u0000")) return { kind: "unavailable" };
-    if (isHtmlArtifactMeta(mime, relPath)) return { kind: "html", html: text };
-    return { kind: mime === "text/markdown" || MARKDOWN_PATH.test(relPath) ? "markdown" : "text", text };
+    if (kind === "html") return { kind: "html", html: text };
+    return { kind: kind === "markdown" ? "markdown" : "text", text };
   } catch {
     return { kind: "unavailable" };
   }

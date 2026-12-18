@@ -14,6 +14,7 @@ import {
   PromptAttachmentPreviewModal,
 } from "../workbench/PromptAttachmentViewerPane";
 import { formatBytes } from "./format";
+import { openRichContextMenu } from "./RichContextMenu";
 
 const ICON: Readonly<Record<AttachmentKind, typeof File>> = { image: FileImage, audio: FileAudio, video: FileVideo, pdf: FileText, text: FileText, other: File };
 
@@ -66,22 +67,26 @@ function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElemen
   const canOpen = previewable || canOpenExternally;
   const [modalOpen, setModalOpen] = useState(false);
 
+  const preview = (beside: boolean): void => {
+    if (workbenchHosted) {
+      useUiStore.getState().openWorkbenchTab(
+        {
+          kind: "attachment",
+          title: attachment.name,
+          attachmentId: attachment.attachmentId,
+          attachmentMime: attachment.mime,
+          attachmentSizeBytes: attachment.sizeBytes,
+        },
+        { preview: !beside, openBeside: beside },
+      );
+      return;
+    }
+    setModalOpen(true);
+  };
+
   const open = (event: MouseEvent<HTMLButtonElement>): void => {
     if (previewable) {
-      if (workbenchHosted) {
-        useUiStore.getState().openWorkbenchTab(
-          {
-            kind: "attachment",
-            title: attachment.name,
-            attachmentId: attachment.attachmentId,
-            attachmentMime: attachment.mime,
-            attachmentSizeBytes: attachment.sizeBytes,
-          },
-          { preview: !event.shiftKey, openBeside: event.shiftKey },
-        );
-        return;
-      }
-      setModalOpen(true);
+      preview(event.shiftKey);
       return;
     }
     void getClient()
@@ -91,7 +96,7 @@ function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElemen
       );
   };
   return (
-    <li className="min-w-0">
+    <li className="min-w-0" onContextMenu={(event) => openRichContextMenu(event, { kind: "attachment", attachment, previewable, onPreview: () => preview(false) })}>
       <button
         type="button"
         disabled={!canOpen}

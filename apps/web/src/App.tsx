@@ -19,6 +19,7 @@ import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey, useIdeShortcuts } from "./features/palette";
 import { useInterfaceScale } from "./features/settings/useInterfaceScale";
 import { useWindowFullscreen } from "./features/settings/windowFullscreen";
+import { RichContextMenuHost } from "./features/shared/RichContextMenu";
 import { useAutoUpdateCheck } from "./features/updates/useAutoUpdateCheck";
 import { workbenchRightInsetPx } from "./features/workbench/workbenchChrome";
 import { isDesktopViewport, useViewport } from "./hooks";
@@ -103,6 +104,7 @@ function GuildApp(): ReactElement {
       <PanelErrorBoundary name="modals">
         <ModalLayer canvas={canvas} campus={!showPocketCompanion} />
       </PanelErrorBoundary>
+      <RichContextMenuHost />
       {lockPreview && transportMode !== "companion" ? <CompanionUnlockGate /> : null}
     </>
   );

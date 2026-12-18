@@ -282,6 +282,12 @@ try {
   const openRichTargetRes = await openRichTargetMod.runOpenRichTargetTests();
   console.log(`PASS openRichTarget.test.ts (${openRichTargetRes.passed} groups)`);
 
+  const documentPreviewMod = await server.ssrLoadModule("/src/features/shared/documentPreview.test.ts");
+  console.log(`PASS documentPreview.test.ts (${documentPreviewMod.runDocumentPreviewTests().passed} groups)`);
+
+  const richMenuMod = await server.ssrLoadModule("/src/features/shared/richMenu.test.ts");
+  console.log(`PASS richMenu.test.ts (${richMenuMod.runRichMenuTests().passed} groups)`);
+
   const richOutputMod = await server.ssrLoadModule("/src/features/shared/richOutput.test.tsx");
   const richOutputRes = await richOutputMod.runRichOutputTests();
   console.log(`PASS richOutput.test.tsx (${richOutputRes.passed} groups)`);
