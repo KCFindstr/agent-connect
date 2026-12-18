@@ -1148,6 +1148,66 @@ fn deliver_platform_notification(
     Ok(())
 }
 
+/// Maximum number of concurrent Linux desktop notification response waiters kept alive.
+/// When exceeded, the oldest waiter is cancelled and its notification handle is closed cleanly.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+const MAX_LINUX_NOTIFICATION_WAITERS: usize = 8;
+
+/// Maximum lifetime of a Linux notification action listener if the D-Bus daemon drops close signals.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+const LINUX_NOTIFICATION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+struct BoundedNotificationWaiterQueue {
+    cap: usize,
+    next_id: u64,
+    waiters: std::collections::VecDeque<(u64, tokio::sync::oneshot::Sender<()>)>,
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+impl BoundedNotificationWaiterQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            next_id: 1,
+            waiters: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Registers a new waiter, cancelling and evicting the oldest waiter(s) if at capacity.
+    fn register(&mut self) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        while self.waiters.len() >= self.cap {
+            if let Some((_, oldest_tx)) = self.waiters.pop_front() {
+                let _ = oldest_tx.send(());
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiters.push_back((id, tx));
+        (id, rx)
+    }
+
+    /// Removes a settled waiter without signalling cancellation.
+    fn remove(&mut self, id: u64) {
+        if let Some(pos) = self.waiters.iter().position(|(entry_id, _)| *entry_id == id) {
+            self.waiters.remove(pos);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.waiters.len()
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_notification_waiters() -> &'static Mutex<BoundedNotificationWaiterQueue> {
+    static WAITERS: std::sync::OnceLock<Mutex<BoundedNotificationWaiterQueue>> =
+        std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| Mutex::new(BoundedNotificationWaiterQueue::new(MAX_LINUX_NOTIFICATION_WAITERS)))
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn deliver_platform_notification(
     app: &AppHandle,
@@ -1172,19 +1232,31 @@ fn deliver_platform_notification(
         )
         .to_wire_rejection()
     })?;
+    let (waiter_id, cancel_rx) = linux_notification_waiters()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .register();
     let app_for_click = app.clone();
-    std::thread::spawn(move || {
-        if let Err(err) = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-            if matches!(
-                response,
-                &notify_rust::NotificationResponse::Default
-                    | &notify_rust::NotificationResponse::Action(_)
-            ) {
-                emit_desktop_notice_clicked(&app_for_click, click_payload);
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = handle.wait_for_action_async(|response: &notify_rust::NotificationResponse| {
+                if matches!(
+                    response,
+                    &notify_rust::NotificationResponse::Default
+                        | &notify_rust::NotificationResponse::Action(_)
+                ) {
+                    emit_desktop_notice_clicked(&app_for_click, click_payload);
+                }
+            }) => {}
+            _ = cancel_rx => {
+                handle.close_async().await;
             }
-        }) {
-            tracing::debug!(%err, "Linux notification action listener ended");
+            _ = tokio::time::sleep(LINUX_NOTIFICATION_WAIT_TIMEOUT) => {}
         }
+        linux_notification_waiters()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(waiter_id);
     });
     Ok(())
 }
@@ -1449,6 +1521,32 @@ mod tests {
         // Real delivery errors propagate honestly instead of reporting Ok(shown=true).
         let err = evaluate_desktop_notification(false, true, || Err(unavailable())).unwrap_err();
         assert_eq!(err.code, RejectionCode::ServiceUnavailable);
+    }
+
+    #[test]
+    fn bounded_notification_waiter_queue_evicts_and_cancels_oldest() {
+        let mut queue = BoundedNotificationWaiterQueue::new(MAX_LINUX_NOTIFICATION_WAITERS);
+        let mut receivers = Vec::new();
+        for _ in 0..MAX_LINUX_NOTIFICATION_WAITERS {
+            let (id, rx) = queue.register();
+            receivers.push((id, rx));
+        }
+        assert_eq!(queue.len(), MAX_LINUX_NOTIFICATION_WAITERS);
+        assert!(receivers[0].1.try_recv().is_err());
+
+        // Pushing past capacity evicts and signals cancellation to the oldest waiter.
+        let (extra_id, mut extra_rx) = queue.register();
+        assert_eq!(queue.len(), MAX_LINUX_NOTIFICATION_WAITERS);
+        assert!(
+            receivers[0].1.try_recv().is_ok(),
+            "evicted oldest waiter must receive cancellation signal"
+        );
+        assert!(receivers[1].1.try_recv().is_err());
+
+        // Removing a settled waiter shrinks the queue without signalling remaining waiters.
+        queue.remove(extra_id);
+        assert_eq!(queue.len(), MAX_LINUX_NOTIFICATION_WAITERS - 1);
+        assert!(extra_rx.try_recv().is_err());
     }
 
     #[cfg(target_os = "windows")]

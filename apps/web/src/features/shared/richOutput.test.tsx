@@ -228,6 +228,31 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     } finally {
       demo.dispose();
     }
+
+    // Outside-workspace absolute Markdown files (`disableWorkspaceRelativeImages: true`) do not
+    // resolve relative image paths against the unrelated project workspace root.
+    const outsideAbsMd = renderToStaticMarkup(
+      <MarkdownLite
+        text="![Chart](chart.png) and ![External](https://example.com/a.png)"
+        richContext={{ projectId: "pod-core", disableWorkspaceRelativeImages: true, strictOffline: true }}
+      />,
+    );
+    assert(
+      outsideAbsMd.includes("Chart") && !outsideAbsMd.includes('role="status"'),
+      "disableWorkspaceRelativeImages degrades relative image to plain text instead of mounting InlineWorkspaceImage",
+    );
+    assert(
+      outsideAbsMd.includes("External image") && outsideAbsMd.includes("example.com"),
+      "external image chips still render safely when disableWorkspaceRelativeImages is set",
+    );
+
+    const normalWsMd = renderToStaticMarkup(
+      <MarkdownLite
+        text="![Chart](chart.png)"
+        richContext={{ projectId: "pod-core", baseDir: "docs" }}
+      />,
+    );
+    assert(normalWsMd.includes('role="status"'), "workspace-relative Markdown files still mount InlineWorkspaceImage");
     passed += 1;
   }
 

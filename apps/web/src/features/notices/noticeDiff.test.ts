@@ -11,7 +11,11 @@ import { childThreadKey, podThreadKey, seatThreadKey } from "../../services/thre
 import { mentionNoticeTitle } from "./mentionNoticeTitle";
 import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whiteboardMentionNotices } from "./noticeDiff";
 import {
+  clearPendingNoticeClick,
+  enqueueOrNavigateNoticeClick,
   finishedSubagentThreadKeys,
+  flushPendingNoticeClick,
+  isNoticeNavigationReady,
   isSeatTurnRunning,
   isThreadTurnActive,
   navigateToNoticeTarget,
@@ -323,12 +327,19 @@ export function runNoticeDiffTests(): { passed: number } {
     passed += 1;
   }
 
-  // Summary-only Pocket Companion sessions: unique summary opIds, distinct dedupe keys, and completed turn fallback.
+  // Summary-only Pocket Companion sessions: unique summary opIds, explicit settled outcomes, and Project Talk routing.
   {
     const { snapshot: demo } = createDemoWorld("en");
     const seat = demo.seats.find((s) => s.seatId === SEAT_GPT)!;
     const project = demo.projects.find((p) => p.id === seat.projectId)!;
-    const makeSummarySnapshot = (activeTurnId: string | null): CampusSnapshot => {
+    const makeSummarySnapshot = (
+      patch: Partial<
+        Pick<
+          CompanionCampusSnapshot["seats"][number],
+          "activeTurnId" | "lastTurnId" | "lastTurnOutcome" | "liveTurnKind" | "liveTurnThreadKey"
+        >
+      >,
+    ): CampusSnapshot => {
       const raw: CompanionCampusSnapshot = {
         daemonEpoch: 7,
         desktopAccess: false,
@@ -348,23 +359,36 @@ export function runNoticeDiffTests(): { passed: number } {
             policyRevision: project.policyRevision,
           },
         ],
-        seats: [{ ...seat, activeTurnId }],
+        seats: [{ ...seat, activeTurnId: null, ...patch }],
         pendingApprovals: [],
         generatedAt: "2026-12-18T00:00:00.000Z",
       };
       return adaptCompanionSnapshot(raw);
     };
 
-    const running1 = makeSummarySnapshot("turn-101");
-    const idle1 = makeSummarySnapshot(null);
-    const running2 = makeSummarySnapshot("turn-102");
-    const idle2 = makeSummarySnapshot(null);
+    const running1 = makeSummarySnapshot({ activeTurnId: "turn-101" });
+    const idle1 = makeSummarySnapshot({ activeTurnId: null, lastTurnId: "turn-101", lastTurnOutcome: "completed" });
+    const running2 = makeSummarySnapshot({
+      activeTurnId: "turn-102",
+      liveTurnKind: "project_talk",
+      liveTurnThreadKey: podThreadKey(project.id),
+    });
+    const idle2 = makeSummarySnapshot({ activeTurnId: null, lastTurnId: "turn-102", lastTurnOutcome: "completed" });
 
     const activeOp1 = running1.runtimes[0]?.activeOperation;
     if (!activeOp1) throw new Error("noticeDiff.test: expected summary activeOperation");
     assert(
       activeOp1.opId.length > 0 && isSummaryOperation(activeOp1),
       "summary operation carries a stable non-empty opId derived from activeTurnId",
+    );
+
+    const activeOp2 = running2.runtimes[0]?.activeOperation;
+    if (!activeOp2) throw new Error("noticeDiff.test: expected project_talk summary activeOperation");
+    assert(activeOp2.kind === "project_talk", "summary operation preserves liveTurnKind=project_talk");
+    const talkTarget = turnNoticeTarget(seat.seatId, project.id, activeOp2);
+    assert(
+      talkTarget.threadKey === podThreadKey(project.id) && talkTarget.seatId === undefined,
+      "Pocket project_talk turn completion routes to podThreadKey",
     );
 
     const seen = new Set<string>();
@@ -383,21 +407,129 @@ export function runNoticeDiffTests(): { passed: number } {
       "back-to-back summary turns with distinct activeTurnIds detect the prior turn ending",
     );
 
-    // Summary-only Pocket Companion resolves cleared summary turns as completed (never null) so parked replies flush and notices fire.
+    // Summary-only Pocket Companion respects explicit settled outcome and NEVER assumes completed on failed/cancelled/unknown.
     const summaryCaps = { turnHistory: false, runtimeDetail: "summary" as const };
     const fullCaps = { turnHistory: true, runtimeDetail: "full" as const };
     assert(
-      resolveTurnEndFallback(activeOp1, summaryCaps)?.state === "completed",
-      "summary-only Pocket Companion resolves cleared turn as completed",
+      resolveTurnEndFallback(activeOp1, summaryCaps, { lastTurnId: "turn-101", lastTurnOutcome: "completed" })?.state === "completed",
+      "matching completed lastTurnOutcome resolves as completed",
     );
     assert(
-      resolveTurnEndFallback({ opId: "op-full-1", state: "accepted", terminalAt: null }, fullCaps) === null,
+      resolveTurnEndFallback(activeOp1, summaryCaps, { lastTurnId: "turn-101", lastTurnOutcome: "failed" })?.state === "failed",
+      "matching failed lastTurnOutcome resolves as failed, never completed",
+    );
+    assert(
+      resolveTurnEndFallback(activeOp1, summaryCaps, { lastTurnId: "turn-101", lastTurnOutcome: "cancelled" })?.state === "interrupted",
+      "matching cancelled lastTurnOutcome resolves as interrupted (silent), never completed",
+    );
+    assert(
+      resolveTurnEndFallback(activeOp1, summaryCaps, { lastTurnId: "turn-other", lastTurnOutcome: "completed" }) === null,
+      "mismatched lastTurnId stays unknown instead of misreporting completed",
+    );
+    assert(
+      resolveTurnEndFallback(activeOp1, summaryCaps, null) === null,
+      "missing lastTurnOutcome stays unknown instead of misreporting completed",
+    );
+    assert(
+      resolveTurnEndFallback({ opId: "op-full-1", state: "accepted", terminalAt: null, harnessTurnId: "t1" }, fullCaps) === null,
       "full desktop transport without terminalAt still relies on turnHistory instead of guessing",
     );
     assert(
-      resolveTurnEndFallback({ opId: activeOp1.opId, state: "cancelling", terminalAt: null }, summaryCaps)?.state === "interrupted",
+      resolveTurnEndFallback({ opId: activeOp1.opId, state: "cancelling", terminalAt: null, harnessTurnId: "turn-101" }, summaryCaps)?.state === "interrupted",
       "cancelling operation still resolves as interrupted",
     );
+    passed += 1;
+  }
+
+  // Cold-start deferral until shell is unlocked & hosted, plus Pocket overlay dismissal on navigation.
+  {
+    const prevUi = useUiStore.getState();
+    const prevGuild = useGuildStore.getState();
+    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const { snapshot: demo } = createDemoWorld("en");
+    try {
+      // Desktop cold start: Companion locked -> queued until unlocked AND workbenchHosted becomes true.
+      Object.defineProperty(globalThis, "window", { value: { innerWidth: 1280 }, configurable: true, writable: true });
+      useGuildStore.setState({ transportMode: "companion", connectionState: "connected", snapshot: demo });
+      useUiStore.setState({
+        companionUnlocked: false,
+        workbenchHosted: false,
+        inspectorOpen: false,
+        selectedSeatId: null,
+        projectTalkPodId: null,
+      });
+      assert(!isNoticeNavigationReady(), "locked Companion is not ready to navigate");
+      assert(
+        !enqueueOrNavigateNoticeClick({ kind: "turn_finished", threadKey: podThreadKey(POD_CORE) }),
+        "click while locked is deferred",
+      );
+      assert(useUiStore.getState().projectTalkPodId === null, "deferred click does not navigate while locked");
+
+      // Unlocked on desktop, but workbench not mounted yet -> still deferred.
+      useUiStore.setState({ companionUnlocked: true, workbenchHosted: false });
+      assert(!isNoticeNavigationReady() && !flushPendingNoticeClick(), "desktop click waits for workbenchHosted");
+      assert(useUiStore.getState().projectTalkPodId === null, "still deferred until workbenchHosted");
+
+      // Once workbench mounts -> deferred click flushes and opens a Project Talk workbench tab.
+      useUiStore.setState({ workbenchHosted: true });
+      assert(isNoticeNavigationReady() && flushPendingNoticeClick(), "flushes pending click once unlocked and hosted");
+      const openedProjectTalkTab = Object.values(useUiStore.getState().workbench.groups).some((group) =>
+        group.tabs.some((tab) => tab.kind === "project_talk" && tab.projectId === POD_CORE),
+      );
+      assert(openedProjectTalkTab, "flushed click navigates to Project Talk inside the hosted workbench");
+      assert(!flushPendingNoticeClick(), "pending click is consumed once");
+
+      // Pocket phone layout: following a notification dismisses conflicting overlays (Settings, Stats, Whiteboard, Search).
+      Object.defineProperty(globalThis, "window", { value: { innerWidth: 390 }, configurable: true, writable: true });
+      useUiStore.setState({
+        companionUnlocked: true,
+        workbenchHosted: false,
+        mobileTab: "squad",
+        settingsOpen: true,
+        statsOpen: true,
+        whiteboardPodId: POD_CORE,
+        searchOpen: true,
+      });
+      assert(isNoticeNavigationReady(), "unlocked phone Pocket layout is ready even with workbenchHosted=false");
+      assert(
+        enqueueOrNavigateNoticeClick({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-pocket" }),
+        "phone notification navigates immediately when unlocked",
+      );
+      const afterPocket = useUiStore.getState();
+      assert(
+        afterPocket.mobileTab === "approvals" &&
+          !afterPocket.settingsOpen &&
+          !afterPocket.statsOpen &&
+          afterPocket.whiteboardPodId === null &&
+          !afterPocket.searchOpen,
+        "Pocket notification navigation dismisses open shell overlays before switching tab",
+      );
+    } finally {
+      clearPendingNoticeClick();
+      if (prevWindow) {
+        Object.defineProperty(globalThis, "window", prevWindow);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+      useGuildStore.setState({
+        transportMode: prevGuild.transportMode,
+        connectionState: prevGuild.connectionState,
+        snapshot: prevGuild.snapshot,
+      });
+      useUiStore.setState({
+        companionUnlocked: prevUi.companionUnlocked,
+        workbenchHosted: prevUi.workbenchHosted,
+        workbench: prevUi.workbench,
+        inspectorOpen: prevUi.inspectorOpen,
+        selectedSeatId: prevUi.selectedSeatId,
+        projectTalkPodId: prevUi.projectTalkPodId,
+        mobileTab: prevUi.mobileTab,
+        settingsOpen: prevUi.settingsOpen,
+        statsOpen: prevUi.statsOpen,
+        whiteboardPodId: prevUi.whiteboardPodId,
+        searchOpen: prevUi.searchOpen,
+      });
+    }
     passed += 1;
   }
 

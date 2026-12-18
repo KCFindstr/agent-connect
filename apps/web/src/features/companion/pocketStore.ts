@@ -32,8 +32,10 @@ export function chatTargetKey(target: PocketChatTarget): string {
   }
 }
 
-/** Jump to a Pocket tab, optionally retargeting the chat thread first. */
+/** Jump to a Pocket tab, dismissing any open shell overlays and optionally retargeting the chat thread first. */
 export function goToPocketTab(tab: MobileTab, chatTarget?: PocketChatTarget): void {
   if (chatTarget) usePocketStore.getState().setChatTarget(chatTarget);
-  useUiStore.getState().setMobileTab(tab);
+  const ui = useUiStore.getState();
+  ui.dismissShellOverlays();
+  ui.setMobileTab(tab);
 }

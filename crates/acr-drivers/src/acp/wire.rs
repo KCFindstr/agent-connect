@@ -1330,10 +1330,19 @@ fn handle_suppressed_update_steps(
     let seq = state.alloc_suppressed_update_steps_seq(key);
     let resolved_steps = super::antigravity::extract_antigravity_task_list(raw_input)
         .or_else(|| super::antigravity::extract_antigravity_task_list(args));
-    if seq > 0 && !unsuccessful_terminal {
-        if let Some(items) = resolved_steps {
+    if seq > 0 {
+        if unsuccessful_terminal {
+            if seq == state.last_published_checklist_seq && seq > state.last_confirmed_checklist_seq
+            {
+                state.last_published_checklist_seq = state.last_confirmed_checklist_seq;
+            }
+        } else if let Some(items) = resolved_steps {
             if seq >= state.last_published_checklist_seq {
                 state.last_published_checklist_seq = seq;
+                if is_terminal && is_success {
+                    state.last_confirmed_checklist_seq =
+                        state.last_confirmed_checklist_seq.max(seq);
+                }
                 let turn_id = state
                     .active_turn_id
                     .clone()
@@ -1341,6 +1350,8 @@ fn handle_suppressed_update_steps(
                 out.events
                     .push(antigravity_task_list_event(fence, origin, now, turn_id, items));
             }
+        } else if is_terminal && is_success && seq == state.last_published_checklist_seq {
+            state.last_confirmed_checklist_seq = state.last_confirmed_checklist_seq.max(seq);
         }
     }
     if is_terminal {
@@ -1437,12 +1448,18 @@ fn maybe_publish_provisional_card_update_steps(
     let (is_terminal, is_success) = is_terminal_acp_status(status);
     if is_terminal && !is_success {
         card.provisional_steps = None;
+        if seq == state.last_published_checklist_seq && seq > state.last_confirmed_checklist_seq {
+            state.last_published_checklist_seq = state.last_confirmed_checklist_seq;
+        }
         return;
     }
     if let Some(items) = resolved_steps {
         card.provisional_steps = None;
         if seq >= state.last_published_checklist_seq {
             state.last_published_checklist_seq = seq;
+            if is_terminal && is_success {
+                state.last_confirmed_checklist_seq = state.last_confirmed_checklist_seq.max(seq);
+            }
             let turn_id = state
                 .active_turn_id
                 .clone()
@@ -1450,6 +1467,8 @@ fn maybe_publish_provisional_card_update_steps(
             out.events
                 .push(antigravity_task_list_event(fence, origin, now, turn_id, items));
         }
+    } else if is_terminal && is_success && seq == state.last_published_checklist_seq {
+        state.last_confirmed_checklist_seq = state.last_confirmed_checklist_seq.max(seq);
     }
 }
 
@@ -1562,10 +1581,11 @@ pub struct AcpNormalizerState {
     /// orphan `update_steps` updates cannot claim a fresh checklist sequence in a subsequent turn.
     pub retired_provisional_checklist_keys: std::collections::HashSet<ToolCallKey>,
     pub retired_provisional_checklist_queue: std::collections::VecDeque<ToolCallKey>,
-    /// Per-turn monotonic checklist sequence counter and highest published checklist barrier
-    /// (bumped on live `update_steps` calls and live ACP `Plan` snapshots).
+    /// Per-turn monotonic checklist sequence counter and highest published / confirmed checklist
+    /// barriers (bumped on live `update_steps` calls and live ACP `Plan` snapshots).
     pub next_checklist_seq: u64,
     pub last_published_checklist_seq: u64,
+    pub last_confirmed_checklist_seq: u64,
     pub vendor: super::AcpVendor,
     pub is_antigravity: bool,
     pub trusted_commands: bool,
@@ -1657,6 +1677,7 @@ impl AcpNormalizerState {
         }
         self.next_checklist_seq = self.next_checklist_seq.saturating_add(1);
         self.last_published_checklist_seq = self.next_checklist_seq;
+        self.last_confirmed_checklist_seq = self.next_checklist_seq;
     }
 
     /// Records a retired suppressed `update_steps` key across turns so delayed updates and
@@ -1742,6 +1763,7 @@ impl AcpNormalizerState {
         self.suppressed_update_steps.clear();
         self.next_checklist_seq = 0;
         self.last_published_checklist_seq = 0;
+        self.last_confirmed_checklist_seq = 0;
     }
 
     /// Atomically revokes all pending permissions (flipping their lock-free revocation flags)
@@ -5314,6 +5336,82 @@ mod antigravity_wire_tests {
         assert!(state
             .suppressed_update_steps
             .contains_key(&tool_call_key(&format!("tc-cap-{MAX_SUPPRESSED_UPDATE_STEPS}"))));
+    }
+
+    #[test]
+    fn failed_newer_pending_update_steps_restores_checklist_barrier_for_earlier_call() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+
+        // Call A opens without steps (seq 1).
+        let open_a = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-steps-a",
+                "name": "update_steps",
+                "status": "in_progress"
+            })),
+        );
+        assert!(task_list_statuses(&open_a).is_empty());
+
+        // Newer call B publishes pending steps while in_progress (seq 2; not yet confirmed).
+        let pending_b = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-steps-b",
+                "name": "update_steps",
+                "status": "in_progress",
+                "rawInput": {
+                    "steps": [{ "title": "Speculative step B", "status": "in_progress" }]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&pending_b),
+            vec![vec![acr_core::runtime::TaskListItemStatus::InProgress]]
+        );
+        assert_eq!(state.last_published_checklist_seq, 2);
+        assert_eq!(state.last_confirmed_checklist_seq, 0);
+
+        // Call B fails -> barrier rolls back to last_confirmed_checklist_seq (0).
+        let failed_b = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-steps-b",
+                "name": "update_steps",
+                "status": "failed"
+            })),
+        );
+        assert!(task_list_statuses(&failed_b).is_empty());
+        assert_eq!(state.last_published_checklist_seq, 0);
+        assert_eq!(state.last_confirmed_checklist_seq, 0);
+
+        // Earlier live call A completes with steps -> publishes cleanly and advances both seqs to 1.
+        let done_a = normalize_acp_frame(
+            &fence,
+            &mut state,
+            &update_frame(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-steps-a",
+                "name": "update_steps",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [{ "title": "Completed step A", "status": "done" }]
+                }
+            })),
+        );
+        assert_eq!(
+            task_list_statuses(&done_a),
+            vec![vec![acr_core::runtime::TaskListItemStatus::Completed]]
+        );
+        assert_eq!(state.last_published_checklist_seq, 1);
+        assert_eq!(state.last_confirmed_checklist_seq, 1);
     }
 
     #[test]

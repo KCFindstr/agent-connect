@@ -68,6 +68,10 @@ export interface RichMenuCapabilities {
   nativeOpen: boolean;
   /** The daemon resolves a workspace path to its absolute form (desktop or a Remote PC grant). */
   resolvePath: boolean;
+  /** The active transport can read workspace files into a workbench preview tab. */
+  workspaceFileRead: boolean;
+  /** The active transport can read pinned whiteboard artifacts into a workbench preview tab. */
+  artifactPreview: boolean;
   /** Prompt attachments can be handed to the OS default app. */
   attachmentOpen: boolean;
 }
@@ -96,12 +100,17 @@ export function canOpenPromptAttachmentExternally(
 export function richMenuCapabilitiesFor(input: {
   workbenchHosted: boolean;
   transportMode: TransportMode;
-  capabilities: Pick<TransportCapabilities, "workspacePathActions" | "workspaceFileRead" | "desktopAuthority">;
+  capabilities: Pick<
+    TransportCapabilities,
+    "workspacePathActions" | "workspaceFileRead" | "artifactPreview" | "desktopAuthority"
+  >;
 }): RichMenuCapabilities {
   return {
     workbench: input.workbenchHosted,
     nativeOpen: input.capabilities.workspacePathActions,
     resolvePath: input.capabilities.workspacePathActions || input.capabilities.workspaceFileRead,
+    workspaceFileRead: input.capabilities.workspaceFileRead,
+    artifactPreview: input.capabilities.artifactPreview,
     attachmentOpen: canOpenPromptAttachmentExternally(input.transportMode, input.capabilities.desktopAuthority),
   };
 }
@@ -144,7 +153,7 @@ export function richMenuActions(
     case "file": {
       const absolute = normalizeAbsoluteLocalPath(target.path) !== null;
       const located = target.projectId !== undefined;
-      if (!target.directory && caps.workbench) out.push("openPreview");
+      if (!target.directory && caps.workbench && caps.workspaceFileRead) out.push("openPreview");
       if (!target.directory && caps.nativeOpen && located && canOpenWithDefaultApp(target.path)) out.push("openDefaultApp");
       if (caps.nativeOpen && located) out.push("revealInExplorer");
       if (target.directory && caps.nativeOpen && located) out.push("openInTerminal");
@@ -153,7 +162,7 @@ export function richMenuActions(
       break;
     }
     case "artifact": {
-      if (caps.workbench) out.push("openPreview");
+      if (caps.workbench && caps.artifactPreview) out.push("openPreview");
       const artifact = options.artifact;
       if (!artifact) break;
       const workspacePath = artifactWorkspacePath(artifact);

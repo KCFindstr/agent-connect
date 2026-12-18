@@ -249,6 +249,31 @@ export async function runWorkspacePathCacheTests(): Promise<{ passed: number }> 
     const folderView = { relPath: "src", mimeType: "inode/directory", byteSize: 0, binary: false, truncated: false, isDirectory: true };
     assert(isWorkspaceFileView(folderView), "folder view passes the wire guard");
     assert(!isWorkspaceFileView({ ...folderView, isDirectory: "yes" }), "non-boolean isDirectory is rejected");
+
+    // On-demand absolute path kind probing caches directory vs file and avoids repeat reads.
+    let probeReads = 0;
+    const probeReadCount = (): number => probeReads;
+    const absClient: WorkspacePathCheckClient = {
+      capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true },
+      checkWorkspacePaths: async () => [],
+      readWorkspaceFile: async (_projectId, path) => {
+        probeReads += 1;
+        if (path === "C:/work/assets") {
+          return { relPath: "assets", mimeType: "inode/directory", byteSize: 0, binary: false, truncated: false, isDirectory: true };
+        }
+        return { relPath: "notes.txt", mimeType: "text/plain", byteSize: 10, binary: false, truncated: true, text: "a" };
+      },
+    };
+    const absCache = createWorkspacePathCache({ ttlMs: 15_000 });
+    assert(absCache.getCachedKind("pod-1", "C:/work/assets") === undefined, "uncached absolute path starts undefined");
+    const [dirKind, dirKindDup] = await Promise.all([
+      absCache.probeAbsoluteKind(absClient, "pod-1", "C:\\work\\assets"),
+      absCache.probeAbsoluteKind(absClient, "pod-1", "C:/work/assets"),
+    ]);
+    assert(dirKind === "directory" && dirKindDup === "directory" && probeReadCount() === 1, "concurrent absolute folder probes coalesce and resolve directory");
+    assert(absCache.getCachedKind("pod-1", "C:/work/assets") === "directory", "probed absolute folder kind is cached");
+    const fileKind = await absCache.probeAbsoluteKind(absClient, "pod-1", "C:/work/notes.txt");
+    assert(fileKind === "file" && absCache.getCachedKind("pod-1", "C:/work/notes.txt") === "file" && probeReadCount() === 2, "probed absolute file kind is cached");
     passed += 1;
   }
 

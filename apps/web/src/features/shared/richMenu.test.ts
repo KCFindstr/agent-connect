@@ -11,12 +11,33 @@ function same(actual: readonly RichMenuActionId[], expected: readonly RichMenuAc
   assert(actual.join(",") === expected.join(","), `${msg}: expected [${expected.join(", ")}], got [${actual.join(", ")}]`);
 }
 
-/** Desktop app: workbench, OS open, path resolution and attachment open. */
-const DESKTOP: RichMenuCapabilities = { workbench: true, nativeOpen: true, resolvePath: true, attachmentOpen: true };
+/** Desktop app: workbench, OS open, path resolution, preview reads and attachment open. */
+const DESKTOP: RichMenuCapabilities = {
+  workbench: true,
+  nativeOpen: true,
+  resolvePath: true,
+  workspaceFileRead: true,
+  artifactPreview: true,
+  attachmentOpen: true,
+};
 /** Remote Companion with a Remote PC file grant: reads (and resolves) paths but never reaches the host OS. */
-const REMOTE: RichMenuCapabilities = { workbench: true, nativeOpen: false, resolvePath: true, attachmentOpen: false };
-/** Phone companion or demo: nothing beyond copying. */
-const BARE: RichMenuCapabilities = { workbench: false, nativeOpen: false, resolvePath: false, attachmentOpen: false };
+const REMOTE: RichMenuCapabilities = {
+  workbench: true,
+  nativeOpen: false,
+  resolvePath: true,
+  workspaceFileRead: true,
+  artifactPreview: true,
+  attachmentOpen: false,
+};
+/** Phone companion or bare host: nothing beyond copying. */
+const BARE: RichMenuCapabilities = {
+  workbench: false,
+  nativeOpen: false,
+  resolvePath: false,
+  workspaceFileRead: false,
+  artifactPreview: false,
+  attachmentOpen: false,
+};
 
 function artifact(provenance: WhiteboardArtifact["provenance"], relPath: string): WhiteboardArtifact {
   return {
@@ -118,12 +139,12 @@ export function runRichMenuTests(): { passed: number } {
     passed += 1;
   }
 
-  // 7. Host capability builder excludes demo mode from attachmentOpen even when desktopAuthority is true.
+  // 7. Host capability builder excludes demo mode from attachmentOpen and gates previews on transport read capabilities.
   {
     const demoCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
       transportMode: "demo",
-      capabilities: { workspacePathActions: false, workspaceFileRead: true, desktopAuthority: true },
+      capabilities: { workspacePathActions: false, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
     });
     assert(!demoCaps.attachmentOpen, "demo mode disables attachmentOpen");
     assert(!canOpenPromptAttachmentExternally("demo", true), "canOpenPromptAttachmentExternally returns false in demo mode");
@@ -141,23 +162,35 @@ export function runRichMenuTests(): { passed: number } {
     const desktopCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
       transportMode: "tauri",
-      capabilities: { workspacePathActions: true, workspaceFileRead: true, desktopAuthority: true },
+      capabilities: { workspacePathActions: true, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
     });
-    assert(desktopCaps.attachmentOpen, "desktop tauri mode enables attachmentOpen");
+    assert(desktopCaps.attachmentOpen && desktopCaps.workspaceFileRead && desktopCaps.artifactPreview, "desktop tauri mode enables attachmentOpen and previews");
 
     const remotePcCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
       transportMode: "companion",
-      capabilities: { workspacePathActions: false, workspaceFileRead: true, desktopAuthority: true },
+      capabilities: { workspacePathActions: false, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
     });
     assert(remotePcCaps.attachmentOpen, "Remote PC companion with desktopAuthority enables attachmentOpen");
 
-    const pocketCaps = richMenuCapabilitiesFor({
-      workbenchHosted: false,
+    // Companion session without workspaceFileRead / artifactPreview never offers Open Preview even when workbench is hosted.
+    const restrictedCompanionCaps = richMenuCapabilitiesFor({
+      workbenchHosted: true,
       transportMode: "companion",
-      capabilities: { workspacePathActions: false, workspaceFileRead: false, desktopAuthority: false },
+      capabilities: { workspacePathActions: false, workspaceFileRead: false, artifactPreview: false, desktopAuthority: false },
     });
-    assert(!pocketCaps.attachmentOpen, "Pocket Companion without desktopAuthority disables attachmentOpen");
+    assert(!restrictedCompanionCaps.attachmentOpen && !restrictedCompanionCaps.workspaceFileRead && !restrictedCompanionCaps.artifactPreview, "restricted Companion disables attachmentOpen and preview reads");
+    same(
+      richMenuActions({ kind: "file", path: "docs/guide.md", projectId: "pod-alpha" }, restrictedCompanionCaps),
+      ["copyRelativePath"],
+      "Companion without workspaceFileRead hides file Open Preview",
+    );
+    const repo = artifact({ kind: "repository", branch: "main", commitSha: "abc", relPath: "docs/report.md" }, "docs/report.md");
+    same(
+      richMenuActions({ kind: "artifact", artifactId: "art-1", projectId: "pod-alpha" }, restrictedCompanionCaps, { artifact: repo }),
+      ["copyRelativePath", "mentionInChat"],
+      "Companion without artifactPreview hides artifact Open Preview",
+    );
     passed += 1;
   }
 

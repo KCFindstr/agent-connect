@@ -129,7 +129,8 @@ interface FileBodyProps extends FileFocus {
 function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, seatId, relPath, reviewKey, target, focusLine, focusEndLine, focusNonce }: FileBodyProps): ReactElement {
   const { t } = useI18n();
   const title = pathBasename(file.relPath);
-  const workspaceRelPath = normalizeAbsoluteLocalPath(relPath) ? undefined : file.relPath;
+  const isAbsoluteLocal = normalizeAbsoluteLocalPath(relPath) !== null;
+  const workspaceRelPath = isAbsoluteLocal ? undefined : file.relPath;
   const baseDir = workspaceDocumentDirectory(workspaceRelPath) ?? undefined;
   const source = (text: string, lang: string): ReactElement => (
     <CommentableFileText
@@ -159,6 +160,7 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
             ...(seatId ? { seatId } : {}),
             ...(baseDir ? { baseDir } : {}),
             ...(workspaceRelPath ? { sourceRelPath: workspaceRelPath } : {}),
+            ...(isAbsoluteLocal ? { disableWorkspaceRelativeImages: true } : {}),
             strictOffline: true,
           }}
         />

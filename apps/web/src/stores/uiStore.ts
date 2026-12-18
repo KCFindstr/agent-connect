@@ -231,6 +231,7 @@ export interface UiActions {
   setInterfaceScale: (percent: number) => void;
   setDevWalkOnDrop: (enabled: boolean) => void;
   setMobileTab: (tab: MobileTab) => void;
+  dismissShellOverlays: () => void;
   setCompanionUnlocked: (unlocked: boolean) => void;
   setCompanionLockPreview: (locked: boolean) => void;
   openWorkbenchTab: (tab: OpenWorkbenchTabInput, options?: OpenWorkbenchTabOptions) => void;
@@ -921,6 +922,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setInterfaceScale: (percent) => setPersisted({ interfaceScale: clampInterfaceScale(percent) }),
   setDevWalkOnDrop: (enabled) => setPersisted({ devWalkOnDrop: DEV_TOGGLES_ENABLED && enabled }),
   setMobileTab: (tab) => set({ mobileTab: tab }),
+  dismissShellOverlays: () => set({ ...SHELL_ALL_RESET }),
   setCompanionUnlocked: (unlocked) => set(unlocked ? { companionUnlocked: true, companionLockPreview: false } : { companionUnlocked: false }),
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
   openWorkbenchTab: (tab, options) =>

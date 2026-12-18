@@ -14,10 +14,13 @@ import { isImeComposing, useFocusScopeStore, useRegisterFocusScope } from "../..
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
+import { getClient } from "../../stores/guild/support";
 import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
 import { GuildButton, GuildMenu, GuildMenuList, cx } from "../../ui";
+import { normalizeAbsoluteLocalPath } from "./markdownParser";
 import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
 import { RICH_MENU_ACTIONS, currentRichMenuCapabilities, resolveMenuArtifact, richMenuActions, richMenuCapabilitiesFor, runRichMenuAction } from "./richMenu";
+import { workspacePathCache } from "./workspacePathCache";
 
 const MARGIN_PX = 8;
 
@@ -82,6 +85,7 @@ function useRichMenuCapabilities(): RichMenuCapabilities {
   const workbenchHosted = useUiStore((state) => state.workbenchHosted);
   const workspacePathActions = useGuildStore((state) => state.capabilities.workspacePathActions);
   const workspaceFileRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
+  const artifactPreview = useGuildStore((state) => state.capabilities.artifactPreview);
   const desktopAuthority = useGuildStore((state) => state.capabilities.desktopAuthority);
   const transportMode = useGuildStore((state) => state.transportMode);
   return useMemo(
@@ -89,9 +93,9 @@ function useRichMenuCapabilities(): RichMenuCapabilities {
       richMenuCapabilitiesFor({
         workbenchHosted,
         transportMode,
-        capabilities: { workspacePathActions, workspaceFileRead, desktopAuthority },
+        capabilities: { workspacePathActions, workspaceFileRead, artifactPreview, desktopAuthority },
       }),
-    [workbenchHosted, transportMode, workspacePathActions, workspaceFileRead, desktopAuthority],
+    [workbenchHosted, transportMode, workspacePathActions, workspaceFileRead, artifactPreview, desktopAuthority],
   );
 }
 
@@ -145,9 +149,53 @@ function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): 
   const close = useRichContextMenuStore((state) => state.close);
   const menuRef = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
+  const [probedDir, setProbedDir] = useState<{ requestId: number; directory: boolean } | null>(null);
   const modalOpen = useFocusScopeStore((state) => state.stack.some((entry) => entry.scope === "modal"));
   useRegisterFocusScope("composer", true);
-  const entries = useMemo(() => buildRichMenuEntries(t, request.target, caps), [t, request.target, caps]);
+
+  const absProbeTarget =
+    request.target.kind === "file" &&
+    request.target.directory === undefined &&
+    request.target.projectId !== undefined &&
+    caps.workspaceFileRead &&
+    normalizeAbsoluteLocalPath(request.target.path) !== null
+      ? request.target
+      : null;
+
+  useEffect(() => {
+    if (!absProbeTarget || absProbeTarget.projectId === undefined) return undefined;
+    const cachedKind = workspacePathCache.getCachedKind(absProbeTarget.projectId, absProbeTarget.path, absProbeTarget.seatId);
+    if (cachedKind !== undefined) {
+      if (cachedKind === "directory" || cachedKind === "file") {
+        setProbedDir({ requestId: request.id, directory: cachedKind === "directory" });
+      }
+      return undefined;
+    }
+    let alive = true;
+    try {
+      void workspacePathCache
+        .probeAbsoluteKind(getClient(), absProbeTarget.projectId, absProbeTarget.path, absProbeTarget.seatId)
+        .then((kind) => {
+          if (alive && (kind === "directory" || kind === "file")) {
+            setProbedDir({ requestId: request.id, directory: kind === "directory" });
+          }
+        });
+    } catch {
+      // Client unavailable: keep initial target classification.
+    }
+    return () => {
+      alive = false;
+    };
+  }, [absProbeTarget, request.id]);
+
+  const effectiveTarget = useMemo<RichMenuTarget>(() => {
+    if (request.target.kind === "file" && probedDir !== null && probedDir.requestId === request.id) {
+      return { ...request.target, directory: probedDir.directory };
+    }
+    return request.target;
+  }, [request.target, request.id, probedDir]);
+
+  const entries = useMemo(() => buildRichMenuEntries(t, effectiveTarget, caps), [t, effectiveTarget, caps]);
   const empty = entries.length === 0;
 
   useEffect(() => {

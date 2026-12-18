@@ -130,6 +130,16 @@ impl CompanionProjectSummary {
     }
 }
 
+/// Outcome of the latest settled turn on a seat, exposed in summary-only Companion snapshots so
+/// Pocket Companion never misreports failed or cancelled turns as completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionTurnOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
 /// Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +148,14 @@ pub struct CompanionSeatSummary {
     pub seat: SeatInstance,
     #[serde(default)]
     pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_outcome: Option<CompanionTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_kind: Option<crate::runtime::OperationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_thread_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_task_list: Option<crate::runtime::LiveTaskList>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

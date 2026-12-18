@@ -980,15 +980,50 @@ impl DaemonHandle {
         Ok(snapshot)
     }
 
-    pub async fn companion_snapshot(&self) -> CoreResult<CompanionCampusSnapshot> {
-        let mut snap = self.store.load_companion_snapshot().await?;
-        snap.require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
-        snap.seat_model = true;
-        snap.project_approval_mode = true;
+    async fn hydrate_companion_seat_summaries(&self, snap: &mut CompanionCampusSnapshot) {
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
             if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
+                if let Some(ref op) = runtime.active_operation {
+                    if op.terminal_at.is_none() {
+                        s.live_turn_kind = Some(op.kind);
+                        s.live_turn_thread_key = Some(match (&op.kind, &op.target_thread) {
+                            (acr_core::runtime::OperationKind::ProjectTalk, _) => {
+                                format!("pod:{}", s.seat.project_id)
+                            }
+                            (_, acr_core::runtime::ThreadScope::Child { child_id, .. }) => {
+                                format!("child:{}:{}", s.seat.seat_id, child_id)
+                            }
+                            _ => s.seat.seat_id.clone(),
+                        });
+                    } else if s.last_turn_id.is_none() {
+                        let outcome = match op.state {
+                            acr_core::runtime::OperationState::Completed => {
+                                Some(acr_core::store::CompanionTurnOutcome::Completed)
+                            }
+                            acr_core::runtime::OperationState::Interrupted => {
+                                Some(acr_core::store::CompanionTurnOutcome::Cancelled)
+                            }
+                            acr_core::runtime::OperationState::Failed
+                            | acr_core::runtime::OperationState::Indeterminate => {
+                                Some(acr_core::store::CompanionTurnOutcome::Failed)
+                            }
+                            _ => None,
+                        };
+                        if let Some(outcome) = outcome {
+                            let tid = op
+                                .harness_turn_id
+                                .as_deref()
+                                .filter(|t| !t.trim().is_empty())
+                                .unwrap_or(&op.op_id);
+                            if !tid.trim().is_empty() {
+                                s.last_turn_id = Some(tid.to_owned());
+                                s.last_turn_outcome = Some(outcome);
+                            }
+                        }
+                    }
+                }
                 s.active_task_list = runtime.active_task_list;
                 s.background_tasks = runtime.background_tasks;
                 s.prompt_options = runtime.prompt_options;
@@ -997,6 +1032,14 @@ impl DaemonHandle {
             }
             s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
+    }
+
+    pub async fn companion_snapshot(&self) -> CoreResult<CompanionCampusSnapshot> {
+        let mut snap = self.store.load_companion_snapshot().await?;
+        snap.require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
+        snap.seat_model = true;
+        snap.project_approval_mode = true;
+        self.hydrate_companion_seat_summaries(&mut snap).await;
         self.add_companion_workspaces(&mut snap).await?;
         Ok(snap)
     }
@@ -1076,18 +1119,7 @@ impl DaemonHandle {
         snap.project_approval_mode = snap.seat_model && seat_scope.is_none();
         snap.desktop_access = principal.has_desktop_authority();
         snap.keep_awake_available = snap.desktop_access && cfg!(windows);
-        let active_turns = self.runtime.live_active_turn_ids().await;
-        for s in &mut snap.seats {
-            s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
-            if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
-                s.active_task_list = runtime.active_task_list;
-                s.background_tasks = runtime.background_tasks;
-                s.prompt_options = runtime.prompt_options;
-                s.model_change = runtime.model_change;
-                s.next_scheduled_wake_at = runtime.next_scheduled_wake_at;
-            }
-            s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
-        }
+        self.hydrate_companion_seat_summaries(&mut snap).await;
         self.add_companion_workspaces(&mut snap).await?;
         if snap.desktop_access {
             snap.full_snapshot = Some(self.campus_snapshot().await?);
@@ -4699,5 +4731,89 @@ mod acp_control_command_tests {
         ));
 
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn companion_snapshot_exposes_settled_turn_outcomes_without_assuming_success() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let seats = daemon.store().list_seats().await.unwrap();
+        assert!(seats.len() >= 3, "starter campus should have at least 3 seats");
+        let seat_ok = &seats[0].seat_id;
+        let seat_fail = &seats[1].seat_id;
+        let seat_cancel = &seats[2].seat_id;
+        let now = Utc::now().to_rfc3339();
+        let now_ms = Utc::now().timestamp_millis();
+
+        sqlx::query(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms) VALUES ('root-test', ?, ?)",
+        )
+        .bind(&now)
+        .bind(now_ms)
+        .execute(daemon.store().pool())
+        .await
+        .unwrap();
+
+        let insert_settled = |op_id: &str, seat_id: &str, turn_id: &str, state: &str| {
+            sqlx::query(
+                "INSERT INTO operations (
+                    op_id, seat_id, principal_id, client_request_id, request_digest,
+                    root_causal_id, kind, state, harness_turn_id, daemon_epoch, created_at,
+                    created_at_ms, terminal_at, terminal_at_ms
+                 ) VALUES (?, ?, 'desktop', ?, 'digest', 'root-test', 'user_prompt', ?, ?, 1, ?, ?, ?, ?)",
+            )
+            .bind(op_id)
+            .bind(seat_id)
+            .bind(format!("req-{op_id}"))
+            .bind(state)
+            .bind(turn_id)
+            .bind(&now)
+            .bind(now_ms)
+            .bind(&now)
+            .bind(now_ms)
+        };
+
+        insert_settled("op-ok", seat_ok, "turn-ok", "completed")
+            .execute(daemon.store().pool())
+            .await
+            .unwrap();
+        insert_settled("op-fail", seat_fail, "turn-fail", "failed")
+            .execute(daemon.store().pool())
+            .await
+            .unwrap();
+        insert_settled("op-cancel", seat_cancel, "turn-cancel", "interrupted")
+            .execute(daemon.store().pool())
+            .await
+            .unwrap();
+
+        let remote_principal = Principal::RemoteDevice {
+            device_id: "dev-pocket".into(),
+            scopes: vec!["companion:read".into()],
+        };
+        let snap = daemon
+            .companion_snapshot_for_principal(&remote_principal)
+            .await
+            .unwrap();
+        let find = |id: &str| snap.seats.iter().find(|s| s.seat.seat_id == id).unwrap();
+
+        assert_eq!(find(seat_ok).last_turn_id.as_deref(), Some("turn-ok"));
+        assert_eq!(
+            find(seat_ok).last_turn_outcome,
+            Some(acr_core::store::CompanionTurnOutcome::Completed)
+        );
+        assert_eq!(find(seat_fail).last_turn_id.as_deref(), Some("turn-fail"));
+        assert_eq!(
+            find(seat_fail).last_turn_outcome,
+            Some(acr_core::store::CompanionTurnOutcome::Failed)
+        );
+        assert_eq!(
+            find(seat_cancel).last_turn_id.as_deref(),
+            Some("turn-cancel")
+        );
+        assert_eq!(
+            find(seat_cancel).last_turn_outcome,
+            Some(acr_core::store::CompanionTurnOutcome::Cancelled)
+        );
     }
 }

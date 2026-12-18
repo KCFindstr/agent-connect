@@ -10,12 +10,13 @@ import { MAX_CHECK_WORKSPACE_PATHS } from "@acr/shared-types";
 import type { ProjectId, SeatId } from "@acr/shared-types";
 
 import type { DaemonClient } from "../../services/types";
-import { normalizeSafeRelativePath } from "./markdownParser";
+import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath } from "./markdownParser";
 
 export const DEFAULT_WORKSPACE_PATH_TTL_MS = 15_000;
 const DEFAULT_MAX_ENTRIES = 2048;
 
-export type WorkspacePathCheckClient = Pick<DaemonClient, "checkWorkspacePaths" | "capabilities">;
+export type WorkspacePathCheckClient = Pick<DaemonClient, "checkWorkspacePaths" | "capabilities"> &
+  Partial<Pick<DaemonClient, "readWorkspaceFile">>;
 
 export interface WorkspacePathCacheOptions {
   ttlMs?: number;
@@ -44,8 +45,15 @@ interface PendingBatch {
 export interface WorkspacePathCache {
   /** Synchronous cache lookup: `true` verified, `false` missing, `undefined` uncached/expired. */
   getCached(projectId: ProjectId, relPath: string, seatId?: SeatId): boolean | undefined;
-  /** Synchronous kind lookup for a cached path, `undefined` when uncached/expired. */
+  /** Synchronous kind lookup for a cached relative or absolute path, `undefined` when uncached/expired. */
   getCachedKind(projectId: ProjectId, relPath: string, seatId?: SeatId): WorkspacePathKind | undefined;
+  /** On-demand kind probe for an absolute local path (reads at most 1 byte; directories return `isDirectory`). */
+  probeAbsoluteKind(
+    client: WorkspacePathCheckClient,
+    projectId: ProjectId,
+    absPath: string,
+    seatId?: SeatId,
+  ): Promise<WorkspacePathKind>;
   /** Verifies candidate relative paths in `<= 32` chunks, returning the set of normalized verified paths. */
   verifyPaths(
     client: WorkspacePathCheckClient,
@@ -74,6 +82,7 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
 
   const cache = new Map<string, CacheEntry>();
   const inFlight = new Map<string, Promise<boolean>>();
+  const inFlightKind = new Map<string, Promise<WorkspacePathKind>>();
   const pendingBatches = new Map<string, PendingBatch>();
   let globalGeneration = 0;
   const projectGenerations = new Map<ProjectId, number>();
@@ -213,11 +222,43 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
     },
 
     getCachedKind: (projectId, relPath, seatId) => {
-      const normalized = normalizeSafeRelativePath(relPath, { allowSpaces: true });
+      const normalized = normalizeAbsoluteLocalPath(relPath) ?? normalizeSafeRelativePath(relPath, { allowSpaces: true });
       if (!normalized) return undefined;
       const entry = getFreshCacheEntry(entryKey(scopeKey(projectId, seatId), normalized));
       if (!entry) return undefined;
       return entry.exists ? (entry.directory ? "directory" : "file") : "missing";
+    },
+
+    probeAbsoluteKind: async (client, projectId, absPath, seatId) => {
+      const normalized = normalizeAbsoluteLocalPath(absPath);
+      if (!normalized || !client.capabilities.workspaceFileRead || typeof client.readWorkspaceFile !== "function") {
+        return "missing";
+      }
+      const key = entryKey(scopeKey(projectId, seatId), normalized);
+      const cached = getFreshCacheEntry(key);
+      if (cached) return cached.exists ? (cached.directory ? "directory" : "file") : "missing";
+      const existing = inFlightKind.get(key);
+      if (existing) return existing;
+
+      const startGlobalGen = globalGeneration;
+      const startProjectGen = projectGenOf(projectId);
+      const pending = client
+        .readWorkspaceFile(projectId, normalized, { ...(seatId ? { seatId } : {}), maxBytes: 1 })
+        .then((view): WorkspacePathKind => {
+          const kind: WorkspacePathKind = view.isDirectory === true ? "directory" : "file";
+          if (startGlobalGen === globalGeneration && projectGenOf(projectId) === startProjectGen) {
+            setCacheEntry(key, true, kind === "directory", now() + ttlMs);
+          }
+          return kind;
+        })
+        .catch((): WorkspacePathKind => "missing")
+        .finally(() => {
+          if (inFlightKind.get(key) === pending) {
+            inFlightKind.delete(key);
+          }
+        });
+      inFlightKind.set(key, pending);
+      return pending;
     },
 
     verifyPaths: async (client, projectId, candidates, seatId) => {
@@ -267,6 +308,9 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
       for (const key of [...inFlight.keys()]) {
         if (key.startsWith(prefix)) inFlight.delete(key);
       }
+      for (const key of [...inFlightKind.keys()]) {
+        if (key.startsWith(prefix)) inFlightKind.delete(key);
+      }
       for (const [scope, batch] of [...pendingBatches.entries()]) {
         if (!scope.startsWith(prefix)) continue;
         pendingBatches.delete(scope);
@@ -280,6 +324,7 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
     clear: () => {
       cache.clear();
       inFlight.clear();
+      inFlightKind.clear();
       for (const batch of pendingBatches.values()) {
         for (const callbacks of batch.resolvers.values()) {
           for (const resolve of callbacks) resolve(false);

@@ -16,7 +16,7 @@ import type {
 } from "./harnessHealth";
 import type { HarnessKind, ModelDefaults } from "./domain";
 import type { CompanionSeatPersona, CustomPersona, HealthProblem, SeatPersona, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
-import type { ModelChange, PromptOptions } from "./runtime";
+import type { ModelChange, OperationKind, PromptOptions } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
 import type { AutoWakeOverride, AutoWakeSettings, WakePromptTemplate } from "./autoWake";
@@ -172,9 +172,16 @@ export interface CompanionProjectSummary {
   rugBounds?: ProjectRugBounds | null;
 }
 
+/** Settled outcome of the latest completed/failed/cancelled turn on a seat in summary Companion snapshots. */
+export type CompanionTurnOutcome = "completed" | "failed" | "cancelled";
+
 /** Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07). */
 export interface CompanionSeatSummary extends SeatInstance {
   activeTurnId?: string | null;
+  lastTurnId?: string | null;
+  lastTurnOutcome?: CompanionTurnOutcome | null;
+  liveTurnKind?: OperationKind | null;
+  liveTurnThreadKey?: string | null;
   activeTaskList?: LiveTaskList | null;
   backgroundTasks?: BackgroundTaskSummary[];
   promptOptions?: PromptOptions | null;

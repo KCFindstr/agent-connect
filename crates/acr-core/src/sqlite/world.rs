@@ -3489,21 +3489,68 @@ impl SqliteStore {
             });
         }
 
+        let mut settled_turns: HashMap<String, (String, crate::store::CompanionTurnOutcome)> =
+            HashMap::new();
+        let settled_rows = sqlx::query(
+            "SELECT seat_id, turn_id, state
+             FROM (
+               SELECT seat_id,
+                      COALESCE(NULLIF(harness_turn_id, ''), op_id) AS turn_id,
+                      state,
+                      ROW_NUMBER() OVER (PARTITION BY seat_id ORDER BY terminal_at_ms DESC, rowid DESC) AS rn
+               FROM operations
+               WHERE terminal_at_ms IS NOT NULL
+                 AND state IN ('completed', 'failed', 'interrupted', 'indeterminate')
+             )
+             WHERE rn = 1",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for row in settled_rows {
+            let seat_id: String = row
+                .try_get("seat_id")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let turn_id: String = row
+                .try_get("turn_id")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let state: String = row
+                .try_get("state")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if turn_id.trim().is_empty() {
+                continue;
+            }
+            let outcome = match state.as_str() {
+                "completed" => crate::store::CompanionTurnOutcome::Completed,
+                "interrupted" => crate::store::CompanionTurnOutcome::Cancelled,
+                "failed" | "indeterminate" => crate::store::CompanionTurnOutcome::Failed,
+                _ => continue,
+            };
+            settled_turns.insert(seat_id, (turn_id, outcome));
+        }
+
         let companion_seats: Vec<crate::store::CompanionSeatSummary> = seats
             .into_iter()
-            .map(|seat| crate::store::CompanionSeatSummary {
-                workspace: None,
-                persona: personas
-                    .get(&seat.seat_id)
-                    .and_then(|record| record.persona.as_ref())
-                    .map(crate::persona::SeatPersona::companion),
-                seat,
-                active_turn_id: None,
-                active_task_list: None,
-                background_tasks: Vec::new(),
-                prompt_options: None,
-                model_change: Default::default(),
-                next_scheduled_wake_at: None,
+            .map(|seat| {
+                let last_turn = settled_turns.get(&seat.seat_id);
+                crate::store::CompanionSeatSummary {
+                    workspace: None,
+                    persona: personas
+                        .get(&seat.seat_id)
+                        .and_then(|record| record.persona.as_ref())
+                        .map(crate::persona::SeatPersona::companion),
+                    active_turn_id: None,
+                    last_turn_id: last_turn.map(|(tid, _)| tid.clone()),
+                    last_turn_outcome: last_turn.map(|(_, outcome)| *outcome),
+                    live_turn_kind: None,
+                    live_turn_thread_key: None,
+                    seat,
+                    active_task_list: None,
+                    background_tasks: Vec::new(),
+                    prompt_options: None,
+                    model_change: Default::default(),
+                    next_scheduled_wake_at: None,
+                }
             })
             .collect();
 

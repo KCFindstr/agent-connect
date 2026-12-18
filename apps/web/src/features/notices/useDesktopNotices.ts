@@ -1,5 +1,13 @@
 /** Desktop notifications while the window is in the background, plus turn-end in-app reply alerts and sounds. */
-import type { CampusSnapshot, DesktopNoticeClickedPayload, OperationRecord, ProjectId, SeatId, TurnRow } from "@acr/shared-types";
+import type {
+  CampusSnapshot,
+  CompanionSeatSummary,
+  DesktopNoticeClickedPayload,
+  OperationRecord,
+  ProjectId,
+  SeatId,
+  TurnRow,
+} from "@acr/shared-types";
 import { useEffect } from "react";
 
 import { isSubagentIdle } from "../../campus/CharacterLayer";
@@ -107,6 +115,7 @@ interface PendingIncoming {
 const pendingIncomingByThread = new Map<string, PendingIncoming>();
 const lastSeatSoundAt = new Map<string, number>();
 const lastSeatDesktopNoticeAt = new Map<string, number>();
+let pendingNoticeClick: DesktopNoticeClickedPayload | null = null;
 
 function recordRecent(map: Map<string, number>, key: string, now = Date.now()): void {
   map.set(key, now);
@@ -167,6 +176,50 @@ function isPocketPhoneLayout(): boolean {
     typeof window !== "undefined" &&
     window.innerWidth < POCKET_PHONE_BREAKPOINT_PX
   );
+}
+
+/**
+ * True when the app shell is unlocked, hydrated, and mounted to handle notification click
+ * navigation (phone Pocket layout or hosted desktop/tablet workbench).
+ */
+export function isNoticeNavigationReady(): boolean {
+  const guild = useGuildStore.getState();
+  const ui = useUiStore.getState();
+  if (guild.snapshot === null) return false;
+  if (guild.transportMode === "companion" && (!ui.companionUnlocked || guild.connectionState === "unauthorized")) {
+    return false;
+  }
+  const phoneViewport =
+    guild.transportMode !== "tauri" &&
+    typeof window !== "undefined" &&
+    window.innerWidth < POCKET_PHONE_BREAKPOINT_PX;
+  return phoneViewport || ui.workbenchHosted;
+}
+
+/**
+ * Handles an incoming notification click: navigates immediately when the shell is unlocked and
+ * ready, or queues the latest payload to flush once hydration/unlock/workbench mounting finishes.
+ */
+export function enqueueOrNavigateNoticeClick(payload: DesktopNoticeClickedPayload): boolean {
+  if (!isNoticeNavigationReady()) {
+    pendingNoticeClick = payload;
+    return false;
+  }
+  pendingNoticeClick = null;
+  return navigateToNoticeTarget(payload);
+}
+
+/** Flushes a deferred cold-start notification click once the shell becomes ready. */
+export function flushPendingNoticeClick(): boolean {
+  if (!pendingNoticeClick || !isNoticeNavigationReady()) return false;
+  const payload = pendingNoticeClick;
+  pendingNoticeClick = null;
+  return navigateToNoticeTarget(payload);
+}
+
+/** Clears any queued cold-start notification click (used on unmount / test cleanup). */
+export function clearPendingNoticeClick(): void {
+  pendingNoticeClick = null;
 }
 
 function openIncomingThread(target: ParsedChatThreadKey): void {
@@ -406,13 +459,20 @@ function clearPendingIncomingForSeat(seatId: SeatId): void {
 
 /** Fallback turn outcome when turn history is unavailable (e.g. summary-only Pocket Companion). */
 export function resolveTurnEndFallback(
-  operation: Pick<OperationRecord, "opId" | "state" | "terminalAt">,
+  operation: Pick<OperationRecord, "opId" | "state" | "terminalAt" | "harnessTurnId">,
   capabilities: Pick<TransportCapabilities, "turnHistory" | "runtimeDetail">,
+  seatSummary?: Pick<CompanionSeatSummary, "lastTurnId" | "lastTurnOutcome"> | null,
 ): Pick<TurnRow, "state" | "durationMs"> | null {
   if (operation.terminalAt !== null) return { state: operation.state, durationMs: null };
   if (operation.state === "cancelling") return { state: "interrupted", durationMs: null };
   if (!capabilities.turnHistory && (capabilities.runtimeDetail === "summary" || isSummaryOperation(operation))) {
-    return { state: "completed", durationMs: null };
+    const turnId = operation.harnessTurnId?.trim();
+    const lastTurnId = seatSummary?.lastTurnId?.trim();
+    if (!turnId || !lastTurnId || turnId !== lastTurnId) return null;
+    if (seatSummary?.lastTurnOutcome === "completed") return { state: "completed", durationMs: null };
+    if (seatSummary?.lastTurnOutcome === "failed") return { state: "failed", durationMs: null };
+    if (seatSummary?.lastTurnOutcome === "cancelled") return { state: "interrupted", durationMs: null };
+    return null;
   }
   return null;
 }
@@ -420,7 +480,7 @@ export function resolveTurnEndFallback(
 /** How a turn ended, from the turn history where there is one. */
 async function readEnd(seatId: SeatId, operation: OperationRecord): Promise<Pick<TurnRow, "state" | "durationMs"> | null> {
   if (operation.terminalAt !== null) return { state: operation.state, durationMs: null };
-  const capabilities = useGuildStore.getState().capabilities;
+  const { capabilities, snapshot } = useGuildStore.getState();
   if (capabilities.turnHistory) {
     try {
       const page = await getClient().listTurns({ seatId, limit: RECENT_TURNS });
@@ -430,7 +490,8 @@ async function readEnd(seatId: SeatId, operation: OperationRecord): Promise<Pick
       return null;
     }
   }
-  return resolveTurnEndFallback(operation, capabilities);
+  const seatSummary = findSeat(snapshot, seatId) as CompanionSeatSummary | undefined;
+  return resolveTurnEndFallback(operation, capabilities, seatSummary);
 }
 
 async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<void> {
@@ -448,20 +509,18 @@ async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<v
     flushPendingIncomingForSeat(seatId);
     return;
   }
+  const target = turnNoticeTarget(seatId, seat.projectId, operation);
+  const alertKey = operation.kind === "project_talk" && target.threadKey ? target.threadKey : seatId;
   // The sandbox plays its own sound.
   if (finished && transportMode !== "demo") {
-    recordRecent(lastSeatSoundAt, seatId);
+    recordRecent(lastSeatSoundAt, alertKey);
     playSound("complete");
   }
   const project = findPod(snapshot, seat.projectId)?.name ?? "";
   const took = end?.durationMs == null ? "" : formatDuration(currentLocale(), end.durationMs);
   const kind = finished ? "turn_finished" : "turn_failed";
-  const target = turnNoticeTarget(seatId, seat.projectId, operation);
   if (finished) {
-    recordRecent(
-      lastSeatDesktopNoticeAt,
-      operation.kind === "project_talk" && target.threadKey ? target.threadKey : seatId,
-    );
+    recordRecent(lastSeatDesktopNoticeAt, alertKey);
   }
   show(
     kind,
@@ -623,13 +682,13 @@ export function useDesktopNotices(): void {
     }
 
     const stopBrowserClick = onDesktopNoticeClicked((payload) => {
-      navigateToNoticeTarget(payload);
+      enqueueOrNavigateNoticeClick(payload);
     });
     let disposed = false;
     let stopTauriClick: (() => void) | null = null;
     if (isTauriAvailable()) {
       void listenTauriEvent<DesktopNoticeClickedPayload>(DESKTOP_NOTICE_CLICKED_EVENT, (payload) => {
-        navigateToNoticeTarget(payload);
+        enqueueOrNavigateNoticeClick(payload);
       }).then((unlisten) => {
         if (disposed) {
           unlisten?.();
@@ -651,6 +710,16 @@ export function useDesktopNotices(): void {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
       clearAllPendingIncoming();
+      clearPendingNoticeClick();
     };
   }, []);
+
+  const hasSnapshot = useGuildStore((state) => state.snapshot !== null);
+  const transportMode = useGuildStore((state) => state.transportMode);
+  const connectionState = useGuildStore((state) => state.connectionState);
+  const companionUnlocked = useUiStore((state) => state.companionUnlocked);
+  const workbenchHosted = useUiStore((state) => state.workbenchHosted);
+  useEffect(() => {
+    flushPendingNoticeClick();
+  }, [hasSnapshot, transportMode, connectionState, companionUnlocked, workbenchHosted]);
 }

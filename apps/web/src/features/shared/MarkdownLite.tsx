@@ -55,6 +55,8 @@ export interface MarkdownRichContext {
   sourceRelPath?: string;
   /** Keep inline HTML fences strictly offline even on trusted projects (standalone file previews). */
   strictOffline?: boolean;
+  /** Do not resolve relative workspace images against the active project root (e.g. outside-workspace absolute Markdown files). */
+  disableWorkspaceRelativeImages?: boolean;
 }
 
 /** Compact chat type scale, used when the caller does not supply its own. */
@@ -73,6 +75,7 @@ interface RenderEnv {
   seatId?: SeatId;
   sourceRelPath?: string;
   strictOffline?: boolean;
+  disableWorkspaceRelativeImages?: boolean;
   interactive: boolean;
   canOpenLocalFiles: boolean;
   verifiedPaths: ReadonlySet<string>;
@@ -360,6 +363,10 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
           }, env, key));
           break;
         }
+        if (node.source.kind === "workspace" && env.disableWorkspaceRelativeImages) {
+          out.push(<BidiSafeText key={key} text={node.alt || pathBasename(node.source.relPath)} />);
+          break;
+        }
         out.push(
           <InlineWorkspaceImage
             key={key}
@@ -591,6 +598,7 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
   const seatId = richContext?.seatId;
   const sourceRelPath = richContext?.sourceRelPath;
   const strictOffline = richContext?.strictOffline;
+  const disableWorkspaceRelativeImages = richContext?.disableWorkspaceRelativeImages;
   const interactive = useUiStore((state) => state.workbenchHosted);
   const canOpenLocalFiles = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
@@ -607,8 +615,9 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
       ...(seatId ? { seatId } : {}),
       ...(sourceRelPath ? { sourceRelPath } : {}),
       ...(strictOffline ? { strictOffline: true } : {}),
+      ...(disableWorkspaceRelativeImages ? { disableWorkspaceRelativeImages: true } : {}),
     }),
-    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId, sourceRelPath, strictOffline],
+    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId, sourceRelPath, strictOffline, disableWorkspaceRelativeImages],
   );
 }
 
@@ -650,7 +659,8 @@ function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps)
     previous.richContext?.seatId === next.richContext?.seatId &&
     previous.richContext?.baseDir === next.richContext?.baseDir &&
     previous.richContext?.sourceRelPath === next.richContext?.sourceRelPath &&
-    previous.richContext?.strictOffline === next.richContext?.strictOffline
+    previous.richContext?.strictOffline === next.richContext?.strictOffline &&
+    previous.richContext?.disableWorkspaceRelativeImages === next.richContext?.disableWorkspaceRelativeImages
   );
 }
 

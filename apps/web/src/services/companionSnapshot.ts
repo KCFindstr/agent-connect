@@ -178,11 +178,18 @@ export function isSummaryOperation(operation: Pick<OperationRecord, "opId">): bo
 function toSummaryOperation(seat: CompanionSeatSummary, remote: CompanionCampusSnapshot): OperationRecord | null {
   const turnId = seat.activeTurnId?.trim();
   if (!turnId) return null;
+  const childPrefix = `child:${seat.seatId}:`;
+  const threadKey = seat.liveTurnThreadKey?.trim() ?? "";
+  const targetThread =
+    threadKey.startsWith(childPrefix) && threadKey.length > childPrefix.length
+      ? ({ kind: "child", childId: threadKey.slice(childPrefix.length), nativeThreadId: null } as const)
+      : undefined;
   return {
     opId: `${SUMMARY_OP_ID_PREFIX}${seat.seatId}:${turnId}`,
     seatId: seat.seatId,
     clientRequestId: "",
-    kind: "user_prompt",
+    kind: seat.liveTurnKind ?? "user_prompt",
+    ...(targetThread ? { targetThread } : {}),
     state: "accepted",
     harnessTurnId: turnId,
     daemonEpoch: remote.daemonEpoch,
