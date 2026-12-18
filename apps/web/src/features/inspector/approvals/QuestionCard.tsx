@@ -83,6 +83,7 @@ function QuestionField({
   onToggleFreeform,
   onFreeform,
   onEnter,
+  onClear,
 }: {
   question: InteractiveQuestion;
   selected: readonly string[];
@@ -95,6 +96,8 @@ function QuestionField({
   onToggleFreeform: () => void;
   onFreeform: (value: string) => void;
   onEnter: () => void;
+  /** Takes the answer back to blank; only optional single-choice questions show it. */
+  onClear: () => void;
 }): ReactElement {
   const { t } = useI18n();
   const promptId = useId();
@@ -191,8 +194,13 @@ function QuestionField({
         ) : null}
       </legend>
       {hasOptions ? (
-        <span className="text-[11px] font-bold text-ink-muted">
+        <span className="flex items-center gap-2 text-[11px] font-bold text-ink-muted">
           {t(question.multiSelect ? "approvals.questions.multi" : "approvals.questions.single")}
+          {question.optional === true && !question.multiSelect && (selected.length > 0 || freeformEnabled) ? (
+            <GuildButton size="xs" variant="ghost" disabled={disabled} onClick={onClear}>
+              {t("approvals.questions.clear")}
+            </GuildButton>
+          ) : null}
         </span>
       ) : null}
       {hasOptions ? (
@@ -391,6 +399,15 @@ export interface QuestionCardProps {
   view: ApprovalFullPayloadView | undefined;
 }
 
+/** The draft with one question's answer taken back to blank: no option picked and no text. */
+export function clearedQuestionDraft(current: QuestionDraft, questionId: string): QuestionDraft {
+  return {
+    selected: { ...current.selected, [questionId]: [] },
+    freeform: { ...current.freeform, [questionId]: "" },
+    freeformEnabled: { ...current.freeformEnabled, [questionId]: false },
+  };
+}
+
 /** Every question is answered, except those marked optional, which may be left blank. */
 export function questionsComplete(
   questions: readonly InteractiveQuestion[],
@@ -498,6 +515,10 @@ export function QuestionCard({
     });
   };
 
+  const clear = (question: InteractiveQuestion): void => {
+    updateDraft((current) => clearedQuestionDraft(current, question.questionId));
+  };
+
   const type = (question: InteractiveQuestion, value: string): void => {
     updateDraft((current) => {
       const qid = question.questionId;
@@ -591,6 +612,7 @@ export function QuestionCard({
             onToggleFreeform={() => toggleFreeform(question)}
             onFreeform={(value) => type(question, value)}
             onEnter={() => void submit()}
+            onClear={() => clear(question)}
           />
         ))}
       </fieldset>

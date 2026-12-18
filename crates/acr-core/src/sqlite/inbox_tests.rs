@@ -1409,3 +1409,18 @@ async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
         other => panic!("expected AgentExchange, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn mentions_right_after_chinese_or_japanese_text_reach_the_seat() {
+    let store = store().await;
+    let mut tx = store.pool().begin().await.unwrap();
+    for (text, expected) in [
+        ("请问@seat-gpt-lead 看一下", vec![B]),
+        ("これを@seat-gpt-lead、見て", vec![B]),
+        ("mail@seat-gpt-lead please", vec![]),
+        ("snake_@seat-gpt-lead", vec![]),
+    ] {
+        let targets = super::mention_targets(&mut tx, POD, text).await.unwrap();
+        assert_eq!(targets, expected, "{text}");
+    }
+}

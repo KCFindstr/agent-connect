@@ -4,7 +4,7 @@ import type { AnswerRules, InteractiveQuestion } from "@acr/shared-types";
 import { translate } from "../../../i18n";
 import { isPendingRequestPayload } from "../../../services/wireGuards";
 import { getQuestionDraft, seedQuestionDraft, setQuestionDraft } from "../../../stores";
-import { answerFor, questionsComplete } from "./QuestionCard";
+import { answerFor, clearedQuestionDraft, questionsComplete } from "./QuestionCard";
 import { answerProblem, defaultQuestionDraft, matchesAnswerFormat } from "./answerRules";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -23,6 +23,29 @@ const question = (questionId: string, optional?: boolean): InteractiveQuestion =
 
 export function runQuestionFormTests(): { passed: number } {
   let passed = 0;
+
+  {
+    const choice: InteractiveQuestion = {
+      ...question("color", true),
+      options: [
+        { id: "r", label: "Red", description: "" },
+        { id: "b", label: "Blue", description: "" },
+      ],
+      allowFreeform: true,
+    };
+    const picked = { selected: { color: ["b"] }, freeform: { color: "teal" }, freeformEnabled: { color: false } };
+    const cleared = clearedQuestionDraft(picked, "color");
+    assert(
+      answerFor(choice, cleared.selected.color ?? [], cleared.freeform.color ?? "", cleared.freeformEnabled.color ?? false).length === 0,
+      "a cleared optional choice goes back to unanswered",
+    );
+    const typed = clearedQuestionDraft({ selected: {}, freeform: { color: "teal" }, freeformEnabled: { color: true } }, "color");
+    assert(
+      answerFor(choice, typed.selected.color ?? [], typed.freeform.color ?? "", typed.freeformEnabled.color ?? false).length === 0,
+      "clearing also drops a typed answer",
+    );
+    passed += 1;
+  }
 
   const questions = [question("name"), question("notes", true)];
   const answers = (values: Record<string, string[]>) => (q: InteractiveQuestion) => values[q.questionId] ?? [];

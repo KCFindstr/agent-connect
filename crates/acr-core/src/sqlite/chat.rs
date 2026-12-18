@@ -343,7 +343,7 @@ pub(super) async fn write_chat_entry_with_session(
             // Live-only status summaries are broadcast over events and never stored in SQLite.
         }
         ChatContent::Activity { .. } => {
-            let body = serde_json::to_string(&entry.content)?;
+            let body = encode_activity_body(&entry.content)?;
             write_message(conn, epoch, seq, entry, "activity", &body).await?;
         }
         ChatContent::ScheduledWake { .. } => {
@@ -469,6 +469,47 @@ pub(super) async fn reposition_user_chat_entry_tx(
     Ok(Some(new_seq))
 }
 
+/// Builds up to v0.1.1 know only the first three activity kinds and fail a whole history page on
+/// any other. A failed compaction is therefore stored as `compacted` with `"failed": true`, which
+/// those builds read as a finished compaction instead of an error.
+fn encode_activity_body(content: &ChatContent) -> CoreResult<String> {
+    let ChatContent::Activity {
+        activity: ChatActivityKind::CompactionFailed,
+        attempt,
+        max_attempts,
+    } = content
+    else {
+        return Ok(serde_json::to_string(content)?);
+    };
+    let mut body = serde_json::to_value(ChatContent::Activity {
+        activity: ChatActivityKind::Compacted,
+        attempt: *attempt,
+        max_attempts: *max_attempts,
+    })?;
+    if let Some(map) = body.as_object_mut() {
+        map.insert("failed".into(), serde_json::Value::Bool(true));
+    }
+    Ok(body.to_string())
+}
+
+fn decode_activity_body(body: &str) -> Option<ChatContent> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let failed = value.get("failed").and_then(serde_json::Value::as_bool) == Some(true);
+    match serde_json::from_value::<ChatContent>(value).ok()? {
+        ChatContent::Activity {
+            activity: ChatActivityKind::Compacted,
+            attempt,
+            max_attempts,
+        } if failed => Some(ChatContent::Activity {
+            activity: ChatActivityKind::CompactionFailed,
+            attempt,
+            max_attempts,
+        }),
+        content @ ChatContent::Activity { .. } => Some(content),
+        _ => None,
+    }
+}
+
 async fn write_message(
     conn: &mut SqliteConnection,
     epoch: DaemonEpoch,
@@ -582,12 +623,8 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
         Some("status") => ChatContent::Status {
             text: row.try_get("content_md").map_err(storage)?,
         },
-        Some("activity") => {
-            serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
-                .ok()
-                .filter(|content| matches!(content, ChatContent::Activity { .. }))
-                .ok_or_else(|| CoreError::Storage("invalid chat activity".into()))?
-        }
+        Some("activity") => decode_activity_body(row.try_get("content_md").map_err(storage)?)
+            .ok_or_else(|| CoreError::Storage("invalid chat activity".into()))?,
         Some("scheduled_wake") => {
             serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
                 .ok()
@@ -1217,6 +1254,37 @@ fn agent_exchange_visibility_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_compactions_are_stored_in_a_form_older_builds_can_read() {
+        let failed = ChatContent::Activity {
+            activity: ChatActivityKind::CompactionFailed,
+            attempt: None,
+            max_attempts: None,
+        };
+        let body = encode_activity_body(&failed).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // v0.1.1 knows only these activity kinds and fails the whole page on any other.
+        assert!(matches!(
+            stored["activity"].as_str(),
+            Some("compacting" | "compacted" | "retrying")
+        ));
+        assert_eq!(decode_activity_body(&body), Some(failed.clone()));
+        // Rows written before this change used the new kind directly.
+        assert_eq!(
+            decode_activity_body(r#"{"kind":"activity","activity":"compaction_failed"}"#),
+            Some(failed)
+        );
+        let done = ChatContent::Activity {
+            activity: ChatActivityKind::Compacted,
+            attempt: None,
+            max_attempts: None,
+        };
+        assert_eq!(
+            decode_activity_body(&encode_activity_body(&done).unwrap()),
+            Some(done)
+        );
+    }
 
     #[test]
     fn user_delivery_separates_canceled_queue_from_stopped_and_failed_turns() {

@@ -16585,4 +16585,50 @@ async fn codex_net_watermark_starts_from_the_legacy_gross_watermark() {
         .map(|s| s.input_tokens)
         .sum();
     assert_eq!(next_input, 30);
+
+    let turn_totals = |samples: Vec<UsageSample>, turn: &str| {
+        samples
+            .into_iter()
+            .filter(|s| s.seat_id == "seat-gpt-lead" && s.harness_turn_id == turn)
+            .fold((0, 0, 0), |acc, s| {
+                (
+                    acc.0 + s.input_tokens,
+                    acc.1 + s.output_tokens,
+                    acc.2 + s.cache_read_tokens,
+                )
+            })
+    };
+
+    // Downgraded to v0.1.1, which reads and writes only the old key: fresh input 180 -> 200 and
+    // cached reads 950 -> 1050, so it should count 120 gross input, not the whole thread again.
+    let downgraded = UsageSample {
+        id: "legacy-2".into(),
+        harness_turn_id: "t-downgraded".into(),
+        source_frame_id: "codex-thread-resumed-cum".into(),
+        input_tokens: 1250,
+        output_tokens: 80,
+        cache_read_tokens: 1050,
+        ..legacy.clone()
+    };
+    daemon
+        .store()
+        .record_usage_sample(&downgraded)
+        .await
+        .unwrap();
+    let samples = daemon.store().list_usage_samples(50).await.unwrap();
+    assert_eq!(turn_totals(samples, "t-downgraded"), (120, 20, 100));
+
+    // Upgraded again: the new key is behind, so it goes on from the old key's newer totals.
+    let upgraded = UsageSample {
+        id: "net-3".into(),
+        harness_turn_id: "t-upgraded".into(),
+        source_frame_id: "codex-thread-resumed-net-cum".into(),
+        input_tokens: 220,
+        output_tokens: 90,
+        cache_read_tokens: 1050,
+        ..legacy
+    };
+    daemon.store().record_usage_sample(&upgraded).await.unwrap();
+    let samples = daemon.store().list_usage_samples(50).await.unwrap();
+    assert_eq!(turn_totals(samples, "t-upgraded"), (20, 10, 0));
 }

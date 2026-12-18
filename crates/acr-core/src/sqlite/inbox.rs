@@ -1590,6 +1590,36 @@ async fn chain_from_row(
     })
 }
 
+/// Letters of scripts written without spaces between words (Han, kana, Thai and the like), after
+/// which an `@` still starts a mention. Mirrors `NO_SPACE_SCRIPTS` in the web composer.
+fn is_written_without_spaces(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x0E00..=0x0FFF // Thai, Lao, Tibetan
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x1950..=0x19FF // Tai Le, New Tai Lue, Khmer symbols
+            | 0x1A20..=0x1AAF // Tai Tham
+            | 0x1B00..=0x1B7F // Balinese
+            | 0x2E80..=0x2FDF // CJK radicals
+            | 0x3005..=0x3007
+            | 0x3021..=0x3029
+            | 0x3038..=0x303B
+            | 0x3040..=0x312F // Hiragana, Katakana, Bopomofo
+            | 0x31A0..=0x31BF // Bopomofo extended
+            | 0x31F0..=0x31FF // Katakana extensions
+            | 0x3400..=0x4DBF // CJK extension A
+            | 0x4E00..=0x9FFF // CJK unified ideographs
+            | 0xA000..=0xA4CF // Yi
+            | 0xA980..=0xA9FF // Javanese, Myanmar extended B
+            | 0xAA60..=0xAADF // Myanmar extended A, Tai Viet
+            | 0xF900..=0xFAFF // CJK compatibility ideographs
+            | 0xFF66..=0xFF9F // halfwidth katakana
+            | 0x1AFF0..=0x1B16F // kana supplement and extensions
+            | 0x20000..=0x323AF // CJK extensions B and later
+    )
+}
+
 pub(super) async fn mention_targets(
     conn: &mut SqliteConnection,
     project: &str,
@@ -1635,15 +1665,19 @@ pub(super) async fn mention_targets(
         .collect();
     let mut targets = Vec::new();
     for (offset, _) in text.match_indices('@') {
+        // Same rule as the composer: `name@example.com` is no mention, but `请问@Claude` is.
         if text[..offset]
             .chars()
             .next_back()
-            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            .is_some_and(|ch| (ch.is_alphanumeric() || ch == '_') && !is_written_without_spaces(ch))
         {
             continue;
         }
         let token = text[offset + 1..]
-            .split(|ch: char| ch.is_whitespace() || ch == '@')
+            .split(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(ch, '@' | '，' | '。' | '、' | '！' | '？' | '；' | '：')
+            })
             .next()
             .unwrap_or_default()
             .trim_end_matches([

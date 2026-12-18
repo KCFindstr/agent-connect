@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use acr_core::redaction::redact_sensitive_text;
+use acr_core::redaction::{is_sensitive_key, redact_sensitive_text};
 use acr_core::runtime::{
     AnswerFormat, AnswerRules, AnswerValueType, InteractiveQuestion, InteractiveQuestionOption,
 };
@@ -197,9 +197,26 @@ pub fn elicitation_form(
     rest.sort();
     names.extend(rest);
 
+    // Past the cap only optional fields are left out: dropping a required one would let an
+    // accept go out without it.
+    let mut optional_left = MAX_ELICITATION_FIELDS.saturating_sub(
+        names
+            .iter()
+            .filter(|name| required.contains(name.as_str()))
+            .count(),
+    );
+    names.retain(|name| {
+        if required.contains(name.as_str()) {
+            return true;
+        }
+        let keep = optional_left > 0;
+        optional_left = optional_left.saturating_sub(1);
+        keep
+    });
+
     let mut questions = Vec::new();
     let mut fields = Vec::new();
-    for name in names.into_iter().take(MAX_ELICITATION_FIELDS) {
+    for name in names {
         let prop = &properties[name.as_str()];
         let declared = prop.get("type").and_then(Value::as_str).unwrap_or("string");
         let (kind, options) = match declared {
@@ -245,13 +262,20 @@ pub fn elicitation_form(
         };
         let lower = format!("{name} {prompt}").to_ascii_lowercase();
         let is_secret = prop.get("format").and_then(Value::as_str) == Some("password")
+            || is_sensitive_key(name)
+            || is_sensitive_key(title)
             || [
                 "password",
                 "api key",
                 "api_key",
+                "apikey",
                 "secret",
                 "passphrase",
                 "token",
+                "private key",
+                "access key",
+                "credential",
+                "authorization",
             ]
             .iter()
             .any(|word| lower.contains(word));
@@ -308,22 +332,26 @@ pub fn elicitation_content(
                 values
                     .iter()
                     .filter(|value| !value.trim().is_empty())
-                    .map(|value| {
-                        if field.secret {
-                            value.as_str()
-                        } else {
-                            value.trim()
+                    .map(|raw| {
+                        let raw = raw.as_str();
+                        let value = if field.secret { raw } else { raw.trim() };
+                        // An offered id is matched as sent, spaces included, then trimmed;
+                        // a label stands for its option's id.
+                        for candidate in [raw, value] {
+                            if let Some(option) =
+                                field.options.iter().find(|option| *option == candidate)
+                            {
+                                return option.as_str();
+                            }
                         }
-                    })
-                    .map(|value| {
-                        // A label stands for its option's id.
-                        if field.options.iter().any(|option| option == value) {
-                            return value;
-                        }
-                        field
-                            .option_labels
+                        [raw, value]
                             .iter()
-                            .position(|label| label == value)
+                            .find_map(|candidate| {
+                                field
+                                    .option_labels
+                                    .iter()
+                                    .position(|label| label == candidate)
+                            })
                             .and_then(|idx| field.options.get(idx))
                             .map_or(value, String::as_str)
                     })
@@ -634,6 +662,59 @@ mod tests {
             &answers(&[("color", &["r"]), ("password", &["  "])])
         )
         .is_err());
+    }
+
+    #[test]
+    fn key_and_credential_fields_are_secret() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "apiKey": {"type": "string", "default": "k"},
+                "authorization": {"type": "string"},
+                "private_key": {"type": "string"},
+                "awsAccess": {"type": "string", "title": "AWS access key"},
+                "name": {"type": "string", "default": "Ada"}
+            }
+        });
+        let (questions, fields) = elicitation_form(&schema, &[]);
+        for id in ["apiKey", "authorization", "private_key", "awsAccess"] {
+            let question = questions.iter().find(|q| q.question_id == id).unwrap();
+            assert!(question.is_secret, "{id}");
+            assert!(question.default_answers.is_empty(), "{id}");
+            assert!(fields.iter().find(|f| f.id == id).unwrap().secret, "{id}");
+        }
+        let name = questions.iter().find(|q| q.question_id == "name").unwrap();
+        assert!(!name.is_secret);
+    }
+
+    #[test]
+    fn oversized_forms_keep_every_required_field() {
+        let mut properties = serde_json::Map::new();
+        for idx in 0..40 {
+            properties.insert(format!("f{idx:02}"), json!({"type": "string"}));
+        }
+        let schema = json!({"type": "object", "properties": properties, "required": ["f35"]});
+        let (questions, fields) = elicitation_form(&schema, &[]);
+        assert_eq!(questions.len(), MAX_ELICITATION_FIELDS);
+        assert!(fields
+            .iter()
+            .any(|field| field.id == "f35" && field.required));
+        // The required field can't be skipped, so an incomplete accept is refused.
+        assert!(elicitation_content(&fields, &answers(&[])).is_err());
+    }
+
+    #[test]
+    fn offered_ids_with_spaces_are_sent_as_offered() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"color": {"type": "string", "enum": [" blue ", "red"]}},
+            "required": ["color"]
+        });
+        let (_, fields) = elicitation_form(&schema, &[]);
+        let content = elicitation_content(&fields, &answers(&[("color", &[" blue "])])).unwrap();
+        assert_eq!(Value::Object(content), json!({"color": " blue "}));
+        let content = elicitation_content(&fields, &answers(&[("color", &[" red "])])).unwrap();
+        assert_eq!(Value::Object(content), json!({"color": "red"}));
     }
 
     #[test]

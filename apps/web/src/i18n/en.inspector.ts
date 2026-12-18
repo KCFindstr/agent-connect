@@ -452,6 +452,7 @@ export const enInspector = {
   "approvals.questions.hide": "Hide",
   "approvals.questions.incomplete": "Answer every question to continue.",
   "approvals.questions.incompleteRequired": "Answer every required question to continue.",
+  "approvals.questions.clear": "Clear",
   "approvals.questions.optional": "Optional",
   "approvals.questions.tooShort": "Use at least {min} characters.",
   "approvals.questions.tooLong": "Use at most {max} characters.",

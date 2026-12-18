@@ -341,64 +341,73 @@ impl SqliteStore {
                         }
                     };
 
-                    // Codex watermarks written before v0.1.2 counted cached input inside
-                    // `input_tokens`. Their successor key starts from that row with the cache
-                    // reads taken out, so resumed threads neither drop nor recount input. The old
-                    // row stays as it was for older app versions.
-                    let prev = match prev {
-                        Some(row) => Some((row, false)),
-                        None => match sample
-                            .source_frame_id
-                            .strip_suffix(CODEX_NET_WATERMARK_SUFFIX)
-                            .filter(|_| sample.harness == crate::domain::HarnessKind::Codex)
-                        {
-                            Some(thread) => {
-                                let legacy = sqlx::query(
-                                    "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd
-                                     FROM usage_samples
-                                     WHERE seat_id = ?
-                                       AND harness_turn_id = '__watermark__'
-                                       AND child_key = ?
-                                       AND source_frame_id = ?",
-                                )
-                                .bind(&sample.seat_id)
-                                .bind(&child_key)
-                                .bind(format!("{thread}{CODEX_GROSS_WATERMARK_SUFFIX}"))
-                                .fetch_optional(&mut *tx)
-                                .await;
-                                match legacy {
-                                    Ok(row) => row.map(|row| (row, true)),
-                                    Err(e) => {
-                                        let _ = tx.rollback().await;
-                                        return Err(CoreError::Storage(e.to_string()));
-                                    }
+                    // Codex watermarks written before v0.1.2 (`-cum`) count cached input inside
+                    // `input_tokens`. This build keeps both keys up to date, so either one can be
+                    // the newer after a downgrade and re-upgrade: it starts from whichever is
+                    // further along, with the cache reads taken out of the old one's input.
+                    let legacy_frame = sample
+                        .source_frame_id
+                        .strip_suffix(CODEX_NET_WATERMARK_SUFFIX)
+                        .filter(|_| sample.harness == crate::domain::HarnessKind::Codex)
+                        .map(|thread| format!("{thread}{CODEX_GROSS_WATERMARK_SUFFIX}"));
+                    let legacy = match &legacy_frame {
+                        Some(frame) => {
+                            let found = sqlx::query(
+                                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd
+                                 FROM usage_samples
+                                 WHERE seat_id = ?
+                                   AND harness_turn_id = '__watermark__'
+                                   AND child_key = ?
+                                   AND source_frame_id = ?",
+                            )
+                            .bind(&sample.seat_id)
+                            .bind(&child_key)
+                            .bind(frame)
+                            .fetch_optional(&mut *tx)
+                            .await;
+                            match found {
+                                Ok(row) => row,
+                                Err(e) => {
+                                    let _ = tx.rollback().await;
+                                    return Err(CoreError::Storage(e.to_string()));
                                 }
                             }
-                            None => None,
-                        },
+                        }
+                        None => None,
                     };
 
-                    let (prev_in, prev_out, prev_cr, prev_cw, prev_cost) = match prev {
-                        Some((row, gross_input)) => (
-                            {
-                                let input = row.get::<i64, _>("input_tokens").max(0);
-                                if gross_input {
-                                    input
-                                        .saturating_sub(row.get::<i64, _>("cache_read_tokens"))
-                                        .max(0)
-                                } else {
-                                    input
-                                }
+                    let watermark = |row: &sqlx::sqlite::SqliteRow, gross_input: bool| {
+                        let input = row.get::<i64, _>("input_tokens").max(0);
+                        let cache_read = row.get::<i64, _>("cache_read_tokens").max(0);
+                        (
+                            if gross_input {
+                                input.saturating_sub(cache_read).max(0)
+                            } else {
+                                input
                             },
                             row.get::<i64, _>("output_tokens").max(0),
-                            row.get::<i64, _>("cache_read_tokens").max(0),
+                            cache_read,
                             row.get::<i64, _>("cache_write_tokens").max(0),
                             row.get::<Option<f64>, _>("estimated_cost_usd")
                                 .filter(|v| v.is_finite() && *v > 0.0)
                                 .unwrap_or(0.0),
-                        ),
-                        None => (0, 0, 0, 0, 0.0),
+                        )
                     };
+                    let (prev_in, prev_out, prev_cr, prev_cw, prev_cost) = [
+                        prev.as_ref().map(|row| watermark(row, false)),
+                        legacy.as_ref().map(|row| watermark(row, true)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .fold((0, 0, 0, 0, 0.0_f64), |acc, wm| {
+                        (
+                            acc.0.max(wm.0),
+                            acc.1.max(wm.1),
+                            acc.2.max(wm.2),
+                            acc.3.max(wm.3),
+                            acc.4.max(wm.4),
+                        )
+                    });
 
                     let new_in = sample.input_tokens.max(0);
                     let new_out = sample.output_tokens.max(0);
@@ -432,49 +441,53 @@ impl SqliteStore {
                         (None, false) => None,
                     };
 
-                    let wm_id = format!(
-                        "wm:{}:{}:{}",
-                        sample.seat_id, child_key, sample.source_frame_id
+                    // The old key is kept current too, so an older build that resumes this
+                    // thread doesn't count again what this one already counted.
+                    let frames = std::iter::once((&sample.source_frame_id, wm_in)).chain(
+                        legacy_frame.as_ref().map(|frame| (frame, wm_in.saturating_add(wm_cr))),
                     );
-                    let q_wm = sqlx::query(
-                        "INSERT INTO usage_samples (id, seat_id, harness, model_slug, actual_model, connection_id, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-                         VALUES (?, ?, ?, ?, ?, ?, '__watermark__', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                         ON CONFLICT(seat_id, harness_turn_id, child_key, source_frame_id) DO UPDATE SET
-                           input_tokens = MAX(input_tokens, excluded.input_tokens),
-                           output_tokens = MAX(output_tokens, excluded.output_tokens),
-                           cache_read_tokens = MAX(cache_read_tokens, excluded.cache_read_tokens),
-                           cache_write_tokens = MAX(cache_write_tokens, excluded.cache_write_tokens),
-                           estimated_cost_usd = CASE
-                             WHEN excluded.estimated_cost_usd IS NULL THEN estimated_cost_usd
-                             WHEN estimated_cost_usd IS NULL THEN excluded.estimated_cost_usd
-                             ELSE MAX(estimated_cost_usd, excluded.estimated_cost_usd)
-                           END,
-                           observed_at = excluded.observed_at,
-                           observed_at_ms = excluded.observed_at_ms",
-                    )
-                    .bind(&wm_id)
-                    .bind(&sample.seat_id)
-                    .bind(&harness_str)
-                    .bind(&sample.model_slug)
-                    .bind(&sample.actual_model)
-                    .bind(&connection_id)
-                    .bind(&child_key)
-                    .bind(&sample.source_frame_id)
-                    .bind(&mode_str)
-                    .bind(wm_in)
-                    .bind(wm_out)
-                    .bind(wm_cr)
-                    .bind(wm_cw)
-                    .bind(wm_cost_opt)
-                    .bind(&obs_rfc)
-                    .bind(obs_ms);
-                    if let Err(err) = check_deadline(deadline) {
-                        let _ = tx.rollback().await;
-                        return Err(err);
-                    }
-                    if let Err(e) = q_wm.execute(&mut *tx).await {
-                        let _ = tx.rollback().await;
-                        return Err(CoreError::Storage(e.to_string()));
+                    for (frame, frame_in) in frames {
+                        let wm_id = format!("wm:{}:{}:{}", sample.seat_id, child_key, frame);
+                        let q_wm = sqlx::query(
+                            "INSERT INTO usage_samples (id, seat_id, harness, model_slug, actual_model, connection_id, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
+                             VALUES (?, ?, ?, ?, ?, ?, '__watermark__', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             ON CONFLICT(seat_id, harness_turn_id, child_key, source_frame_id) DO UPDATE SET
+                               input_tokens = MAX(input_tokens, excluded.input_tokens),
+                               output_tokens = MAX(output_tokens, excluded.output_tokens),
+                               cache_read_tokens = MAX(cache_read_tokens, excluded.cache_read_tokens),
+                               cache_write_tokens = MAX(cache_write_tokens, excluded.cache_write_tokens),
+                               estimated_cost_usd = CASE
+                                 WHEN excluded.estimated_cost_usd IS NULL THEN estimated_cost_usd
+                                 WHEN estimated_cost_usd IS NULL THEN excluded.estimated_cost_usd
+                                 ELSE MAX(estimated_cost_usd, excluded.estimated_cost_usd)
+                               END,
+                               observed_at = excluded.observed_at,
+                               observed_at_ms = excluded.observed_at_ms",
+                        )
+                        .bind(&wm_id)
+                        .bind(&sample.seat_id)
+                        .bind(&harness_str)
+                        .bind(&sample.model_slug)
+                        .bind(&sample.actual_model)
+                        .bind(&connection_id)
+                        .bind(&child_key)
+                        .bind(frame)
+                        .bind(&mode_str)
+                        .bind(frame_in)
+                        .bind(wm_out)
+                        .bind(wm_cr)
+                        .bind(wm_cw)
+                        .bind(wm_cost_opt)
+                        .bind(&obs_rfc)
+                        .bind(obs_ms);
+                        if let Err(err) = check_deadline(deadline) {
+                            let _ = tx.rollback().await;
+                            return Err(err);
+                        }
+                        if let Err(e) = q_wm.execute(&mut *tx).await {
+                            let _ = tx.rollback().await;
+                            return Err(CoreError::Storage(e.to_string()));
+                        }
                     }
 
                     if delta_in > 0

@@ -454,6 +454,7 @@ export const zhCNInspector = {
   "approvals.questions.hide": "隐藏",
   "approvals.questions.incomplete": "请回答所有问题后再继续。",
   "approvals.questions.incompleteRequired": "请回答所有必答问题后再继续。",
+  "approvals.questions.clear": "清除",
   "approvals.questions.optional": "可选",
   "approvals.questions.tooShort": "请至少输入 {min} 个字符。",
   "approvals.questions.tooLong": "最多输入 {max} 个字符。",
