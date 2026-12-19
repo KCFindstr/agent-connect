@@ -2013,28 +2013,23 @@ mod tests {
         let db = dir.join("guild.sqlite");
         let store = SqliteStore::open(&db, false).await.unwrap();
 
-        let steps = [
-            MigrationStep {
-                version: 1,
-                name: "0001_init",
-                sql: INITIAL_SCHEMA_SQL,
-                min_app_version: "0.1.0",
-            },
-            MigrationStep {
-                version: 2,
-                name: "0002_test_table",
-                sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
-                min_app_version: "0.1.0",
-            },
-            MigrationStep {
-                version: 3,
-                name: "0003_test_seed",
-                sql: "INSERT INTO migration_probe (id, label) VALUES (1, 'upgraded');",
-                min_app_version: "0.1.0",
-            },
-        ];
+        let v_next = SCHEMA_VERSION + 1;
+        let v_next2 = SCHEMA_VERSION + 2;
+        let mut steps = MIGRATIONS.to_vec();
+        steps.push(MigrationStep {
+            version: v_next,
+            name: "test_table",
+            sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+            min_app_version: "0.1.0",
+        });
+        steps.push(MigrationStep {
+            version: v_next2,
+            name: "test_seed",
+            sql: "INSERT INTO migration_probe (id, label) VALUES (1, 'upgraded');",
+            min_app_version: "0.1.0",
+        });
 
-        apply_pending_migrations(store.pool(), Some(&db), 1, &steps)
+        apply_pending_migrations(store.pool(), Some(&db), SCHEMA_VERSION, &steps)
             .await
             .unwrap();
 
@@ -2048,22 +2043,22 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(user_version, 3);
+        assert_eq!(user_version, i64::from(v_next2));
 
         let recorded: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
                 .fetch_all(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(recorded, vec![1, 2, 3]);
+        assert_eq!(recorded, (1..=i64::from(v_next2)).collect::<Vec<_>>());
 
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        for prefix in [".bak-v1-", ".bak-v2-"] {
+        for prefix in [format!(".bak-v{SCHEMA_VERSION}-"), format!(".bak-v{v_next}-")] {
             assert!(
-                names.iter().any(|name| name.contains(prefix)),
+                names.iter().any(|name| name.contains(&prefix)),
                 "every step must back up first: {names:?}"
             );
         }
@@ -2485,9 +2480,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("guild.sqlite");
 
+        // Seed a genuine v1 database using only `MIGRATIONS[..1]`, then reopen on current version.
         {
-            let store = SqliteStore::open(&db, false).await.unwrap();
-            store.close().await;
+            std::fs::write(&db, b"").unwrap();
+            let pool = open_raw_sqlite_pool(&db).await;
+            prepare_schema(&pool, Some(&db), &MIGRATIONS[..1], APP_VERSION)
+                .await
+                .unwrap();
+            pool.close().await;
         }
         let store = SqliteStore::open(&db, false).await.unwrap();
         let (mig_name, mig_checksum): (String, String) =
@@ -2497,6 +2497,11 @@ mod tests {
                 .unwrap();
         assert_eq!(mig_name, "0001_init");
         assert_eq!(mig_checksum, migration_checksum(INITIAL_SCHEMA_SQL));
+        let user_version: i64 = sqlx::query_scalar("PRAGMA user_version;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(user_version, i64::from(SCHEMA_VERSION));
         store.close().await;
 
         let backup_count = std::fs::read_dir(&dir)

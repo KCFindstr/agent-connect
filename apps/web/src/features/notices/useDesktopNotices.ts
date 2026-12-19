@@ -109,6 +109,7 @@ export function finishedSubagentThreadKeys(previous: CampusSnapshot | null, curr
 interface PendingIncoming {
   entryId: string;
   fallbackText: string;
+  turnId?: string;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -402,19 +403,42 @@ function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText:
   }
 }
 
+function activeTurnIdForThread(snapshot: CampusSnapshot | null, threadKey: string): string | undefined {
+  if (!snapshot) return undefined;
+  const parsed = parseChatThreadKey(threadKey);
+  if (!parsed) return undefined;
+  const seatId = parsed.kind === "pod" ? projectCoordinator(snapshot, parsed.projectId)?.seatId : parsed.seatId;
+  if (!seatId) return undefined;
+  const activeOp = findRuntime(snapshot, seatId)?.activeOperation;
+  if (activeOp && activeOp.terminalAt === null) {
+    return activeOp.harnessTurnId?.trim() || activeOp.opId;
+  }
+  const seatSummary = findSeat(snapshot, seatId) as CompanionSeatSummary | undefined;
+  return seatSummary?.activeTurnId?.trim() || undefined;
+}
+
+function pendingMatchesTurn(pending: PendingIncoming, turnId?: string): boolean {
+  return !turnId || !pending.turnId || pending.turnId === turnId;
+}
+
 function queueIncomingNotice(threadKey: string, entryId: string, text: string): void {
   clearPendingIncoming(threadKey);
   if (!isReplyAlertOn()) return;
-  const snapshot = useGuildStore.getState().snapshot;
+  const { snapshot, chatByThread } = useGuildStore.getState();
+  const matched = (chatByThread[threadKey] ?? []).find((candidate) => candidate.id === entryId);
+  const turnId =
+    (matched && "turnId" in matched && typeof matched.turnId === "string" && matched.turnId.trim()) ||
+    activeTurnIdForThread(snapshot, threadKey);
   // While the turn is actively running, park only the latest reply and wait for turn end.
   if (isThreadTurnActive(snapshot, threadKey)) {
-    pendingIncomingByThread.set(threadKey, { entryId, fallbackText: text, timer: null });
+    pendingIncomingByThread.set(threadKey, { entryId, fallbackText: text, ...(turnId ? { turnId } : {}), timer: null });
     return;
   }
   // If no turn is running (e.g. a final chat_upsert arrived right after turn_ended), coalesce briefly before alerting.
   const entry: PendingIncoming = {
     entryId,
     fallbackText: text,
+    ...(turnId ? { turnId } : {}),
     timer: null,
   };
   entry.timer = setTimeout(() => {
@@ -431,9 +455,10 @@ function flushPendingIncomingForThread(threadKey: string): void {
   deliverIncomingNotice(threadKey, pending.entryId, pending.fallbackText);
 }
 
-function flushPendingIncomingForSeat(seatId: SeatId): void {
+function flushPendingIncomingForSeat(seatId: SeatId, turnId?: string): void {
   const snapshot = useGuildStore.getState().snapshot;
   for (const [threadKey, pending] of [...pendingIncomingByThread.entries()]) {
+    if (!pendingMatchesTurn(pending, turnId)) continue;
     const parsed = parseChatThreadKey(threadKey);
     if (!parsed) continue;
     if (parsed.kind === "seat" && parsed.seatId === seatId) {
@@ -444,9 +469,10 @@ function flushPendingIncomingForSeat(seatId: SeatId): void {
   }
 }
 
-function clearPendingIncomingForSeat(seatId: SeatId): void {
+function clearPendingIncomingForSeat(seatId: SeatId, turnId?: string): void {
   const snapshot = useGuildStore.getState().snapshot;
-  for (const threadKey of [...pendingIncomingByThread.keys()]) {
+  for (const [threadKey, pending] of [...pendingIncomingByThread.entries()]) {
+    if (!pendingMatchesTurn(pending, turnId)) continue;
     const parsed = parseChatThreadKey(threadKey);
     if (!parsed) continue;
     if (parsed.kind === "seat" && parsed.seatId === seatId) {
@@ -564,14 +590,15 @@ function deliverTurnOutcome(
   const { snapshot, transportMode } = useGuildStore.getState();
   const seat = findSeat(snapshot, seatId);
   const state = end?.state;
+  const opTurnId = operation.harnessTurnId?.trim() || operation.opId;
   if (state !== "completed" && !skipReplyActions) {
-    clearPendingIncomingForSeat(seatId);
+    clearPendingIncomingForSeat(seatId, opTurnId);
   }
   if (!seat || (state !== "completed" && state !== "failed" && state !== "indeterminate")) return;
   const finished = state === "completed";
   if (finished && !startedByUser(operation)) {
     // Autonomous or peer-woken turn finished: deliver its unread reply alert once at turn end.
-    if (!skipReplyActions) flushPendingIncomingForSeat(seatId);
+    if (!skipReplyActions) flushPendingIncomingForSeat(seatId, opTurnId);
     return;
   }
   const target = turnNoticeTarget(seatId, seat.projectId, operation);
@@ -593,7 +620,7 @@ function deliverTurnOutcome(
     [project, took].filter((part) => part !== "").join(" · "),
     target,
   );
-  if (finished && !skipReplyActions) flushPendingIncomingForSeat(seatId);
+  if (finished && !skipReplyActions) flushPendingIncomingForSeat(seatId, opTurnId);
 }
 
 async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<void> {
@@ -703,7 +730,7 @@ export function useDesktopNotices(): void {
         }
         for (const item of expired) {
           if (!seatHasNewerActiveTurn(snapshot, item.seatId, item.turnId)) {
-            clearPendingIncomingForSeat(item.seatId);
+            clearPendingIncomingForSeat(item.seatId, item.turnId);
           }
         }
       }

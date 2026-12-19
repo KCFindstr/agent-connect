@@ -1260,6 +1260,12 @@ const MAX_STARTED_TOOL_CARDS: usize = 512;
 /// Maximum active suppressed Antigravity `update_steps` calls tracked within a turn.
 const MAX_SUPPRESSED_UPDATE_STEPS: usize = 256;
 
+fn fnv1a64(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
 /// Classifies an ACP tool status string into `(is_terminal, is_success)`.
 fn is_terminal_acp_status(status: Option<&str>) -> (bool, bool) {
     match status {
@@ -1304,7 +1310,8 @@ fn try_handle_antigravity_update_steps(
     }
     let resolved_steps = super::antigravity::extract_antigravity_task_list(raw_input)
         .or_else(|| super::antigravity::extract_antigravity_task_list(args));
-    let already_suppressed = state.suppressed_update_steps.contains_key(tool_call_id);
+    let key = fnv1a64(tool_call_id);
+    let already_suppressed = state.suppressed_update_steps.contains_key(&key);
     if !already_suppressed
         && (state.started_tool_cards.contains_key(tool_call_id)
             || !super::antigravity::is_antigravity_update_steps(
@@ -1324,19 +1331,17 @@ fn try_handle_antigravity_update_steps(
     }
     if origin != EventOrigin::LiveTurn {
         if is_terminal {
-            state.suppressed_update_steps.remove(tool_call_id);
+            state.suppressed_update_steps.remove(&key);
         } else if !already_suppressed
             && state.suppressed_update_steps.len() < MAX_SUPPRESSED_UPDATE_STEPS
         {
             // Sequence `0` keeps non-live calls suppressed without publishing into a live turn.
-            state
-                .suppressed_update_steps
-                .insert(tool_call_id.to_owned(), 0);
+            state.suppressed_update_steps.insert(key, 0);
         }
         return true;
     }
 
-    let seq = state.alloc_suppressed_update_steps_seq(tool_call_id);
+    let seq = state.alloc_suppressed_update_steps_seq(key);
     if seq > 0 && !unsuccessful_terminal {
         if let Some(items) = resolved_steps {
             if seq >= state.last_published_checklist_seq {
@@ -1352,7 +1357,7 @@ fn try_handle_antigravity_update_steps(
         }
     }
     if is_terminal {
-        state.suppressed_update_steps.remove(tool_call_id);
+        state.suppressed_update_steps.remove(&key);
     }
     true
 }
@@ -1455,9 +1460,9 @@ pub struct AcpNormalizerState {
     /// terminal `tool_call_update` (timer fired, daemon exited) only ends the background task and
     /// must not emit a second `ToolCompleted`, which would add a nameless card to a later turn.
     pub settled_bg_tool_calls: std::collections::HashSet<String>,
-    /// Active suppressed Antigravity `update_steps` calls (`toolCallId` -> monotonic sequence,
-    /// or `0` for non-live calls so they stay suppressed without publishing into a live turn).
-    pub suppressed_update_steps: HashMap<String, u64>,
+    /// Active suppressed Antigravity `update_steps` calls (FNV-1a 64-bit `toolCallId` hash ->
+    /// monotonic sequence, or `0` for non-live calls so they stay suppressed without publishing).
+    pub suppressed_update_steps: HashMap<u64, u64>,
     /// Per-turn monotonic checklist sequence counter and highest published checklist barrier
     /// (bumped on live `update_steps` calls and live ACP `Plan` snapshots).
     pub next_checklist_seq: u64,
@@ -1503,8 +1508,8 @@ pub struct AcpNormalizerState {
 }
 
 impl AcpNormalizerState {
-    fn alloc_suppressed_update_steps_seq(&mut self, tool_call_id: &str) -> u64 {
-        if let Some(&seq) = self.suppressed_update_steps.get(tool_call_id) {
+    fn alloc_suppressed_update_steps_seq(&mut self, key: u64) -> u64 {
+        if let Some(&seq) = self.suppressed_update_steps.get(&key) {
             return seq;
         }
         self.next_checklist_seq = self.next_checklist_seq.saturating_add(1);
@@ -1514,13 +1519,12 @@ impl AcpNormalizerState {
                 .suppressed_update_steps
                 .iter()
                 .min_by_key(|(_, &s)| s)
-                .map(|(k, _)| k.clone())
+                .map(|(&k, _)| k)
             {
                 self.suppressed_update_steps.remove(&oldest);
             }
         }
-        self.suppressed_update_steps
-            .insert(tool_call_id.to_owned(), seq);
+        self.suppressed_update_steps.insert(key, seq);
         seq
     }
 
@@ -4198,7 +4202,7 @@ mod antigravity_wire_tests {
         )
         .events
         .is_empty());
-        assert!(state.suppressed_update_steps.contains_key("tc-late"));
+        assert!(state.suppressed_update_steps.contains_key(&fnv1a64("tc-late")));
 
         let progress = send_update(
             &fence,
