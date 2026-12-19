@@ -2306,32 +2306,38 @@ impl SqliteStore {
             })?;
         let row_id = res.last_insert_rowid();
 
-        let cutoff_ms: Option<i64> = sqlx::query_scalar(
-            "SELECT created_at_ms FROM (
-                 SELECT created_at_ms FROM build_undo_log
+        let excess_rows = sqlx::query(
+            "SELECT is_wall, id FROM (
+                 SELECT 0 AS is_wall, id, created_at_ms FROM build_undo_log
                  UNION ALL
-                 SELECT created_at_ms FROM town_wall_undo_log
+                 SELECT 1 AS is_wall, id, created_at_ms FROM town_wall_undo_log
              )
-             ORDER BY created_at_ms DESC
-             LIMIT 1 OFFSET ?",
+             ORDER BY created_at_ms DESC, id DESC
+             LIMIT -1 OFFSET ?",
         )
         .bind(MAX_BUILD_UNDO_ENTRIES)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|e| CoreError::Storage(format!("failed computing build undo cutoff: {e}")))?;
-        if let Some(cutoff_ms) = cutoff_ms {
-            sqlx::query("DELETE FROM build_undo_log WHERE created_at_ms <= ?")
-                .bind(cutoff_ms)
+        .map_err(|e| {
+            CoreError::Storage(format!("failed finding excess build undo entries: {e}"))
+        })?;
+        for row in excess_rows {
+            let is_wall: i64 = row
+                .try_get("is_wall")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let excess_id: i64 = row
+                .try_get("id")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let delete_sql = if is_wall != 0 {
+                "DELETE FROM town_wall_undo_log WHERE id = ?"
+            } else {
+                "DELETE FROM build_undo_log WHERE id = ?"
+            };
+            sqlx::query(delete_sql)
+                .bind(excess_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| CoreError::Storage(format!("failed trimming build_undo_log: {e}")))?;
-            sqlx::query("DELETE FROM town_wall_undo_log WHERE created_at_ms <= ?")
-                .bind(cutoff_ms)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    CoreError::Storage(format!("failed trimming town_wall_undo_log: {e}"))
-                })?;
+                .map_err(|e| CoreError::Storage(format!("failed trimming build undo log: {e}")))?;
         }
 
         let undo_id = if is_wall_log {
@@ -2359,14 +2365,14 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let base_row = sqlx::query(
             "SELECT id, description, inverse_request_json, created_at, created_at_ms
-             FROM build_undo_log ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+             FROM build_undo_log ORDER BY id DESC LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         let wall_row = sqlx::query(
             "SELECT id, description, inverse_request_json, created_at, created_at_ms
-             FROM town_wall_undo_log ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+             FROM town_wall_undo_log ORDER BY id DESC LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await

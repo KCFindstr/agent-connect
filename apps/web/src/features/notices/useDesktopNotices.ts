@@ -407,6 +407,18 @@ function activeTurnIdForThread(snapshot: CampusSnapshot | null, threadKey: strin
   if (!snapshot) return undefined;
   const parsed = parseChatThreadKey(threadKey);
   if (!parsed) return undefined;
+  if (parsed.kind === "child") {
+    const activeOp = findRuntime(snapshot, parsed.seatId)?.activeOperation;
+    if (
+      activeOp &&
+      activeOp.terminalAt === null &&
+      activeOp.targetThread?.kind === "child" &&
+      activeOp.targetThread.childId === parsed.childId
+    ) {
+      return activeOp.harnessTurnId?.trim() || activeOp.opId;
+    }
+    return undefined;
+  }
   const seatId = parsed.kind === "pod" ? projectCoordinator(snapshot, parsed.projectId)?.seatId : parsed.seatId;
   if (!seatId) return undefined;
   const activeOp = findRuntime(snapshot, seatId)?.activeOperation;
@@ -424,7 +436,6 @@ function pendingMatchesTurn(pending: PendingIncoming, turnId?: string): boolean 
 /** True only when the thread is still active on the same turn that produced `pending` (not a newer turn). */
 function isPendingTurnStillActive(snapshot: CampusSnapshot | null, threadKey: string, pending: PendingIncoming): boolean {
   if (!isThreadTurnActive(snapshot, threadKey)) return false;
-  if (threadKey.startsWith("child:")) return true;
   if (!pending.turnId) return true;
   const activeTurnId = activeTurnIdForThread(snapshot, threadKey);
   return !activeTurnId || activeTurnId === pending.turnId;
