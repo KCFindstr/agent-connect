@@ -42,6 +42,7 @@ export interface BtwActions {
   dismissBtw: (seatId: SeatId) => void;
   openBtw: (seatId: SeatId) => void;
   applyBtwEvent: (event: BtwUpdatedEvent) => void;
+  interruptActive: (reason?: string) => void;
   resetAll: () => void;
 }
 
@@ -87,7 +88,29 @@ function dropPendingForSeat(seatId: SeatId): void {
 function bufferEarlyEvent(event: BtwUpdatedEvent): void {
   const queued = pendingEventsByBtwId.get(event.btwId);
   if (queued) {
-    if (queued.length < MAX_PENDING_EVENTS) queued.push(event);
+    const prev = queued[queued.length - 1];
+    if (
+      prev &&
+      prev.phase === "streaming" &&
+      event.phase === "streaming" &&
+      !event.toolActivity &&
+      event.deltaText !== undefined &&
+      prev.forkedFromSession === event.forkedFromSession
+    ) {
+      queued[queued.length - 1] = { ...prev, deltaText: (prev.deltaText ?? "") + event.deltaText };
+      return;
+    }
+    if (queued.length < MAX_PENDING_EVENTS) {
+      queued.push(event);
+      return;
+    }
+    if (isTerminal(event.phase)) {
+      const dropIndex = queued.findIndex((item) => !isTerminal(item.phase));
+      if (dropIndex >= 0) {
+        queued.splice(dropIndex, 1);
+        queued.push(event);
+      }
+    }
     return;
   }
   pendingEventsByBtwId.set(event.btwId, [event]);
@@ -207,10 +230,11 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
         retire(btwId);
         return;
       }
-      if (current.phase === "cancelled") {
-        // Stopped before the id was known: tell the daemon now; later events find a terminal entry.
+      if (isTerminal(current.phase)) {
+        // Stopped or interrupted before the id was known: tell the daemon now; later events find a terminal entry.
         cancelQuietly(btwId);
-        patchSeat(seatId, (entry) => ({ ...entry, btwId, forkedFromSession: result.forkedFromSession }));
+        retire(btwId);
+        patchSeat(seatId, (entry) => (entry.requestSeq === seq ? { ...entry, btwId, forkedFromSession: result.forkedFromSession } : entry));
         return;
       }
       dropPendingForSeat(seatId);
@@ -232,8 +256,9 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
         return;
       }
       try {
-        const { cancelled } = await getClient().cancelBtwQuestion(btwId);
-        if (cancelled) patchSeat(seatId, (current) => (stillCurrent(current) ? { ...current, phase: "cancelled" } : current));
+        await getClient().cancelBtwQuestion(btwId);
+        // Settle even when `{ cancelled: false }` (already finished on daemon after a missed terminal event).
+        patchSeat(seatId, (current) => (stillCurrent(current) ? { ...current, phase: "cancelled" } : current));
       } catch (error: unknown) {
         patchSeat(seatId, (current) =>
           stillCurrent(current) ? { ...current, phase: "failed", error: readableError(error) } : current,
@@ -265,6 +290,22 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
       }
       // Only a seat still waiting for its own `btwId` may hold events back for it.
       if (entry.btwId === null && entry.phase === "starting") bufferEarlyEvent(event);
+    },
+
+    interruptActive: (reason) => {
+      pendingEventsByBtwId.clear();
+      const message = reason?.trim() || translateCurrent("btw.error.disconnected");
+      set((state) => {
+        let changed = false;
+        const nextBySeat: Record<SeatId, BtwEntry> = { ...state.bySeat };
+        for (const [seatId, entry] of Object.entries(state.bySeat)) {
+          if (!isBtwActive(entry)) continue;
+          if (entry.btwId) retire(entry.btwId);
+          nextBySeat[seatId] = { ...entry, phase: "failed", error: message };
+          changed = true;
+        }
+        return changed ? { bySeat: nextBySeat } : state;
+      });
     },
 
     resetAll: () => {

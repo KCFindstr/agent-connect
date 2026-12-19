@@ -172,6 +172,52 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     await tick();
     assert(entry() === undefined && cancels.join() === "b6", "a call that outlives the reset is stopped, not shown");
     passed += 1;
+
+    // Early buffer saturation: >512 early deltas AND >512 non-coalescable tool frames never drop a terminal event.
+    reset();
+    void btw().startBtw(SEAT, "many deltas");
+    for (let i = 0; i < 600; i += 1) {
+      btw().applyBtwEvent(event("b7", "streaming", { deltaText: "x" }));
+    }
+    btw().applyBtwEvent(event("b7", "completed", { finalText: "done-deltas" }));
+    starts[0]!.resolve({ btwId: "b7", seatId: SEAT, forkedFromSession: true });
+    await tick();
+    assert(entry()?.phase === "completed" && entry()?.text === "done-deltas", "terminal event preserved past 512 early deltas");
+
+    reset();
+    void btw().startBtw(SEAT, "many tools");
+    for (let i = 0; i < 550; i += 1) {
+      btw().applyBtwEvent(event("b8", "streaming", { toolActivity: `Read file-${i}.ts` }));
+    }
+    btw().applyBtwEvent(event("b8", "failed", { error: "tool boom" }));
+    starts[0]!.resolve({ btwId: "b8", seatId: SEAT, forkedFromSession: true });
+    await tick();
+    assert(entry()?.phase === "failed" && entry()?.error === "tool boom", "terminal failed event preserved even when 550 tool frames fill the buffer");
+    passed += 1;
+
+    // Transient disconnect settles active cards (keeping partial text), and `{ cancelled: false }` from Stop settles a stranded card.
+    reset();
+    void btw().startBtw(SEAT, "stream interrupted");
+    starts[0]!.resolve({ btwId: "b9", seatId: SEAT, forkedFromSession: true });
+    await tick();
+    btw().applyBtwEvent(event("b9", "streaming", { deltaText: "partial answer" }));
+    btw().interruptActive();
+    assert(
+      entry()?.phase === "failed" && entry()?.text === "partial answer" && Boolean(entry()?.error),
+      "interruptActive settles streaming cards to failed while retaining partial text",
+    );
+    btw().applyBtwEvent(event("b9", "streaming", { deltaText: " ignored" }));
+    assert(entry()?.text === "partial answer", "interrupted card ignores subsequent late deltas");
+
+    reset();
+    void btw().startBtw(SEAT, "stop already finished");
+    starts[0]!.resolve({ btwId: "b10", seatId: SEAT, forkedFromSession: true });
+    await tick();
+    btw().applyBtwEvent(event("b10", "streaming", { deltaText: "still open" }));
+    cancelReply = () => Promise.resolve({ cancelled: false });
+    await btw().cancelBtw(SEAT);
+    assert(entry()?.phase === "cancelled", "Stop returning { cancelled: false } settles a stranded streaming card");
+    passed += 1;
   } finally {
     btw().resetAll();
     if (previous) installClient(previous, () => undefined);

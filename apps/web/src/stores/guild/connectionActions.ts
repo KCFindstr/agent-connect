@@ -674,6 +674,7 @@ export function createConnectionActions(
         // fail-closed on confirmed epoch & remote approval policy while keeping rendered snapshot,
         // whiteboards, drafts, and hydration state mounted so the UI never flashes/resets (#6).
         if (event.transientDisconnect && !event.credentialChanged && get().snapshot !== null) {
+          useBtwStore.getState().interruptActive();
           set((state) => ({
             sessionGen: nextGen,
             capabilities: nextCaps,

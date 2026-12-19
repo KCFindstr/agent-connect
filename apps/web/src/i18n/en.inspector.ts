@@ -836,6 +836,7 @@ export const enInspector = {
   "btw.ask.placeholder": "Ask a read-only side question…",
   "btw.ask.send": "Ask",
   "btw.error.generic": "The side question failed.",
+  "btw.error.disconnected": "Connection interrupted while answering.",
   "btw.composer.send": "Ask side question now",
   "btw.composer.hint": "Runs now as a read-only side question, never queued.",
 } as const satisfies Readonly<Record<string, string>>;

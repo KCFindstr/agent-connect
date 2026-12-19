@@ -838,6 +838,7 @@ export const zhCNInspector = {
   "btw.ask.placeholder": "顺便问一个只读问题…",
   "btw.ask.send": "提问",
   "btw.error.generic": "顺便一问失败了。",
+  "btw.error.disconnected": "回答过程中连接已中断。",
   "btw.composer.send": "立即顺便一问",
   "btw.composer.hint": "立即作为只读顺便一问运行，不进队列。",
 } as const satisfies Readonly<Record<keyof typeof enInspector, string>>;
