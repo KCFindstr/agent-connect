@@ -77,14 +77,14 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
   useEffect(() => {
     if (!active) return undefined;
     const unsubClient = getClient().subscribe((event) => { if (event.kind === "desktop_resynced") refresh(); });
-    const unsubTree = subscribeWorkingTreeChanged((changedProjectId, changedSeatId) => {
-      if (changedProjectId === projectId && changedSeatId === seatId) refresh();
+    const unsubTree = subscribeWorkingTreeChanged((changedProjectId) => {
+      if (changedProjectId === projectId) refresh();
     });
     return () => {
       unsubClient();
       unsubTree();
     };
-  }, [active, projectId, seatId, refresh]);
+  }, [active, projectId, refresh]);
   useEffect(() => {
     if (!active) return undefined;
     let cancelled = false;

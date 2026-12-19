@@ -1,5 +1,5 @@
 import { DEMO_REVIEW_FILES, demoReviewPatch } from "../../services/demo/reviewFixtures";
-import { diffOldPath, diffTargetOf } from "../workbench/diffViewerSource";
+import { diffOldPath, diffTargetOf, resolveDiffOldPath } from "../workbench/diffViewerSource";
 import { findTextMatches, groupFindMatches, markFindRanges } from "./codeFind";
 import { diffRanges, displayColumns } from "./DiffBlock";
 import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
@@ -321,6 +321,20 @@ export function runDiffInlineModelTests(): { passed: number } {
       diffSource: { kind: "worktree", scope: "staged" },
     });
     assert(tabTarget?.oldPath === "dir/café.ts", "diffTargetOf preserves structured oldPath");
+    const leadingSpaceRename = [
+      "diff --git a/ old.ts b/new.ts",
+      "rename from  old.ts",
+      "rename to new.ts",
+    ].join("\n");
+    assert(diffOldPath(leadingSpaceRename, "new.ts") === " old.ts", "leading space in unquoted rename path is preserved");
+    assert(
+      resolveDiffOldPath(tabTarget, null) === "dir/café.ts",
+      "resolveDiffOldPath uses persisted target.oldPath hint before diff loads",
+    );
+    assert(
+      resolveDiffOldPath(tabTarget, { diff: "--- a/dir/coffee.ts\n+++ b/dir/coffee.ts\n@@ -1 +1 @@\n-a\n+b\n" }) === null,
+      "non-rename loaded patch overrides stale persisted target.oldPath",
+    );
     passed += 1;
   }
 

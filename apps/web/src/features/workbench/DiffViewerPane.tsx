@@ -17,7 +17,7 @@ import { useSeat, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { GuildMenuItem } from "../../ui";
 import { GuildBadge, GuildButton } from "../../ui";
-import { splitWorkingTreeFiles, useGitActionRunner, type WorkingTreeScopedFile } from "../inspector/GitActionsBar";
+import { splitWorkingTreeFiles, useGitActionRunner } from "../inspector/GitActionsBar";
 import { writeClipboardText } from "../shared/clipboard";
 import type { DiffCommands, DiffLayout, DiffSideContents } from "../shared/DiffBlock";
 import { DiffBlock, diffKeyCommand } from "../shared/DiffBlock";
@@ -25,7 +25,7 @@ import { RichMenuButton } from "../shared/RichContextMenu";
 import { pathBasename } from "../shared/richMedia";
 import { useClientQuery } from "../shared/useClientQuery";
 import type { DiffTarget } from "./diffViewerSource";
-import { diffOldPath, diffSourceIsGit, diffTargetOf, diffTargetReviewKey, loadDiffContents, loadDiffTarget } from "./diffViewerSource";
+import { diffOldPath, diffSourceIsGit, diffTargetOf, diffTargetReviewKey, loadDiffContents, loadDiffTarget, resolveDiffOldPath } from "./diffViewerSource";
 import { useElementWidth } from "./useElementWidth";
 import { findWorkbenchTabGroup } from "./workbenchSelectors";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
@@ -76,7 +76,7 @@ function usableContents(contents: DiffFileContents | null): DiffSideContents | n
 }
 
 /** Stage (from Unstaged) or Unstage (from Staged), then follow the file if it still has a change in the opposite scope. */
-function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null; onMutated: () => void }): ReactElement | null {
+function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null }): ReactElement | null {
   const { t } = useI18n();
   const repo = useMemo(() => ({ projectId: target.projectId, ...(target.seatId ? { seatId: target.seatId } : {}) }), [target.projectId, target.seatId]);
   const noop = useCallback(() => {}, []);
@@ -90,11 +90,12 @@ function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; t
     const ok = await run(staging ? { kind: "stage_files", paths: [target.relPath] } : { kind: "unstage_files", paths: unstagePaths });
     if (!ok) return;
     const nextScope = staging ? "staged" : "unstaged";
-    let matched: WorkingTreeScopedFile | null = null;
+    let nextTarget: { relPath: string; oldPath: string | null } | null = null;
+    let needsProbe = false;
     try {
       const tree = await getClient().getWorkingTreeChanges(repo);
       const candidates = splitWorkingTreeFiles(tree.files)[nextScope];
-      matched =
+      const matched =
         candidates.find((entry) => entry.file.path === target.relPath) ??
         candidates.find(
           (entry) =>
@@ -102,20 +103,38 @@ function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; t
             (oldPath !== null && (entry.file.path === oldPath || entry.oldPath === oldPath)),
         ) ??
         null;
+      if (matched) {
+        nextTarget = { relPath: matched.file.path, oldPath: matched.oldPath };
+      } else if (tree.truncated) {
+        needsProbe = true;
+      }
     } catch {
-      onMutated();
-      return;
+      needsProbe = true;
+    }
+    if (needsProbe) {
+      try {
+        const probe = await getClient().getWorkingTreeFileDiff({
+          ...repo,
+          path: target.relPath,
+          scope: nextScope,
+        });
+        if (!probe.pruned && (probe.diff.trim() !== "" || probe.truncated)) {
+          nextTarget = { relPath: target.relPath, oldPath: diffOldPath(probe.diff, target.relPath) };
+        }
+      } catch {
+        nextTarget = null;
+      }
     }
     const ui = useUiStore.getState();
     const group = findWorkbenchTabGroup(ui.workbench, tab.id);
-    if (matched) {
+    if (nextTarget) {
       ui.openWorkbenchTab(
         {
           kind: "diff",
-          title: pathBasename(matched.file.path),
+          title: pathBasename(nextTarget.relPath),
           projectId: target.projectId,
-          relPath: matched.file.path,
-          ...(matched.oldPath ? { oldPath: matched.oldPath } : {}),
+          relPath: nextTarget.relPath,
+          ...(nextTarget.oldPath ? { oldPath: nextTarget.oldPath } : {}),
           diffSource: { kind: "worktree", scope: nextScope },
           ...(target.seatId ? { seatId: target.seatId } : {}),
         },
@@ -154,11 +173,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const diff = query.data ?? (lastRef.current?.key === baseKey ? lastRef.current.diff : null);
 
   const hasPatch = diff !== null && !diff.pruned && diff.diff.trim() !== "";
-  const oldPath = useMemo(() => {
-    if (!target) return null;
-    if (target.oldPath && target.oldPath !== target.relPath) return target.oldPath;
-    return diff ? diffOldPath(diff.diff, target.relPath) : null;
-  }, [target, diff]);
+  const oldPath = useMemo(() => resolveDiffOldPath(target, diff), [target, diff]);
   const canLoadContents = git && query.data !== null && hasPatch && !diff.truncated && query.error === null;
   const contentsQuery = useClientQuery(
     `diff-contents\u0001${syncKey}\u0001${oldPath ?? ""}`,
@@ -228,7 +243,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
       ) : null}
       {target ? (
         <>
-          <StageToggle tab={tab} target={target} oldPath={oldPath} onMutated={refresh} />
+          <StageToggle tab={tab} target={target} oldPath={oldPath} />
           <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} disabled={query.loading} onClick={refresh}>
             <RotateCw className={query.loading ? "animate-spin" : undefined} />
           </GuildButton>

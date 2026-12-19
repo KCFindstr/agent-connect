@@ -8,7 +8,6 @@ import type { DiffFileContents, FileDiff, ProjectId, SeatId } from "@acr/shared-
 import type { DaemonClient } from "../../services";
 import { useUiStore } from "../../stores";
 import { commitDiffReviewKey, diffReviewKey, projectDiffReviewKey } from "../review/reviewDraftStore";
-import { diffHeaderPath } from "../shared/diffInlineModel";
 import { pathBasename } from "../shared/richMedia";
 import type { WorkbenchDiffSource, WorkbenchTab } from "./workbenchTypes";
 
@@ -84,11 +83,11 @@ const GIT_ESCAPE_BYTES: Readonly<Record<string, number>> = {
   v: 11,
 };
 
-/** Decode a git C-quoted path (e.g. `"dir/caf\303\251.ts"`), or return the trimmed path as-is. */
+/** Decode a git C-quoted path (e.g. `"dir/caf\303\251.ts"`), preserving significant leading/trailing spaces. */
 function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) return trimmed;
-  const inner = trimmed.slice(1, -1);
+  const clean = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+  if (!(clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2)) return clean;
+  const inner = clean.slice(1, -1);
   const bytes: number[] = [];
   const encoder = new TextEncoder();
   for (let i = 0; i < inner.length; i += 1) {
@@ -130,12 +129,21 @@ export function diffOldPath(unifiedDiff: string, relPath: string): string | null
     if (!line.startsWith("--- ")) continue;
     const rawHeader = line.slice(4).split("\t")[0] ?? "";
     const decoded = unquoteGitPath(rawHeader);
-    const named = decoded === "" || decoded === "/dev/null"
-      ? diffHeaderPath(line)
-      : (/^[ab]\//.test(decoded) ? decoded.slice(2) : decoded);
-    return named !== null && named !== relPath ? named : null;
+    if (decoded === "" || decoded === "/dev/null") return null;
+    const named = /^[ab]\//.test(decoded) ? decoded.slice(2) : decoded;
+    return named !== "" && named !== relPath ? named : null;
   }
   return null;
+}
+
+/**
+ * Revalidates a diff tab's pre-rename path once a non-empty patch has loaded, falling back to the
+ * persisted `target.oldPath` hint only before the patch loads or when its diff text is empty.
+ */
+export function resolveDiffOldPath(target: DiffTarget | null, diff: Pick<FileDiff, "diff"> | null): string | null {
+  if (!target) return null;
+  if (diff && diff.diff.trim() !== "") return diffOldPath(diff.diff, target.relPath);
+  return target.oldPath && target.oldPath !== target.relPath ? target.oldPath : null;
 }
 
 /** Both sides of a git-backed diff (null for turn diffs, which keep no file snapshots to read). */
