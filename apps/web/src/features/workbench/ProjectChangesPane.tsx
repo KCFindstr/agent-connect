@@ -13,8 +13,8 @@ import { findRuntime, seatsInPod, useGuildStore, useUiStore } from "../../stores
 import { getClient } from "../../stores/guild/support";
 import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx } from "../../ui";
 import type { GuildTabItem } from "../../ui";
-import { TurnGroup, WorkingTreeScopedSections, useWorkingTree } from "../inspector/ChangesSection";
-import { GitCommitBox, GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
+import { TurnGroup, WorkingTreeBody, useWorkingTree } from "../inspector/ChangesSection";
+import { GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
 import { GitCommitsSection } from "../inspector/GitCommitsSection";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
@@ -98,7 +98,6 @@ function WorkingTreeCard({
   label: string;
   active: boolean;
 }): ReactElement {
-  const { t } = useI18n();
   const { tree, loading, revision, refresh } = useWorkingTree(projectId, seat?.seatId, active);
   const target = useMemo(() => (seat ? { projectId, seatId: seat.seatId } : { projectId }), [projectId, seat]);
   const { busy, run } = useGitActionRunner(target, refresh);
@@ -133,25 +132,16 @@ function WorkingTreeCard({
         onRunAction={run}
         leading={leading}
       />
-      {tree === null ? (
-        <p className="py-4 text-center text-[12.5px] text-ink-muted">{loading ? t("common.loading") : t("changes.failed")}</p>
-      ) : !tree.git ? (
-        <p className="py-4 text-center text-[12.5px] text-ink-muted">{t("changes.noGit")}</p>
-      ) : tree.files.length === 0 && !tree.truncated ? (
-        <p className="py-4 text-center text-[12.5px] text-ink-muted">{t("changes.clean")}</p>
-      ) : (
-        <>
-          <WorkingTreeScopedSections
-            projectId={projectId}
-            seatId={seat?.seatId}
-            tree={tree}
-            revision={revision}
-            busy={busy}
-            onRunAction={run}
-          />
-          <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
-        </>
-      )}
+      <WorkingTreeBody
+        projectId={projectId}
+        seatId={seat?.seatId}
+        tree={tree}
+        loading={loading}
+        revision={revision}
+        busy={busy}
+        onRunAction={run}
+        compact
+      />
       {tree?.git ? <GitCommitsSection projectId={projectId} seatId={seat?.seatId} refreshKey={revision} /> : null}
     </section>
   );

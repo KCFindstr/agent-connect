@@ -30,6 +30,8 @@ interface RichContextMenuRequest {
   y: number;
   target: RichMenuTarget;
   opener: HTMLElement | null;
+  /** Caller-specific entries after the shared ones (for example "Open in Diff Viewer"). */
+  extra?: readonly GuildMenuItem[];
 }
 
 interface RichContextMenuState {
@@ -119,11 +121,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * the native menu when an inner element already took the event, text is selected, the target is
  * editable, a modal is open, or the target offers nothing on this host.
  */
-export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget): void {
+export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget, options: Pick<RichMenuEntryOptions, "extra"> = {}): void {
   if (event.defaultPrevented || hasOpenModal() || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
   const caps = currentRichMenuCapabilities();
   const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
-  if (richMenuActions(target, caps, artifact ? { artifact } : {}).length === 0) return;
+  const extra = options.extra && options.extra.length > 0 ? options.extra : undefined;
+  if (!extra && richMenuActions(target, caps, artifact ? { artifact } : {}).length === 0) return;
   event.preventDefault();
   const opener = event.currentTarget;
   // The context-menu key and Shift+F10 report (0, 0): anchor under the element instead.
@@ -134,6 +137,7 @@ export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target:
     y: fromKeyboard ? rect.bottom : event.clientY,
     target,
     opener,
+    ...(extra ? { extra } : {}),
   });
 }
 
@@ -195,7 +199,10 @@ function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): 
     return request.target;
   }, [request.target, request.id, probedDir]);
 
-  const entries = useMemo(() => buildRichMenuEntries(t, effectiveTarget, caps), [t, effectiveTarget, caps]);
+  const entries = useMemo(
+    () => buildRichMenuEntries(t, effectiveTarget, caps, request.extra ? { extra: request.extra } : {}),
+    [t, effectiveTarget, caps, request.extra],
+  );
   const empty = entries.length === 0;
 
   useEffect(() => {

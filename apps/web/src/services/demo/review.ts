@@ -6,18 +6,14 @@ import type { ClientEventEmitter } from "../emitter";
 import { seatThreadKey } from "../threadKeys";
 import { createDemoGitHistory, demoCommitDetail, demoCommitFileDiff, demoCommitPage, pushDemoCommit, type DemoGitHistory } from "./gitHistory";
 import type { createDemoHistory } from "./history";
+import { DEMO_REVIEW_FILES, demoReviewPatch } from "./reviewFixtures";
 import { demoGitBranch, type createDemoWorld } from "./world";
 
-const patches: { file: TurnFileChange; diff: string }[] = [
-  {
-    file: { path: "src/config.ts", oldPath: null, kind: "modified", additions: 2, deletions: 1, binary: false, truncated: false, pruned: false },
-    diff: "diff --git a/src/config.ts b/src/config.ts\n--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,3 @@\n export const config = {\n-  attempts: 1 };\n+  attempts: 3,\n+  timeoutMs: 1500 };\n",
-  },
-  {
-    file: { path: "tests/smoke.test.ts", oldPath: null, kind: "added", additions: 3, deletions: 0, binary: false, truncated: false, pruned: false },
-    diff: "diff --git a/tests/smoke.test.ts b/tests/smoke.test.ts\nnew file mode 100644\n--- /dev/null\n+++ b/tests/smoke.test.ts\n@@ -0,0 +1,3 @@\n+test('loads the workspace configuration', () => {\n+  expect(config.attempts).toBe(3);\n+});\n",
-  },
-];
+const patches: { file: TurnFileChange; diff: string }[] = DEMO_REVIEW_FILES.map((entry) => {
+  const { diff, additions, deletions } = demoReviewPatch(entry);
+  const kind = entry.oldText === null ? "added" : "modified";
+  return { file: { path: entry.path, oldPath: null, kind, additions, deletions, binary: false, truncated: false, pruned: false }, diff };
+});
 
 export const demoRewindSupport = (harness: string): RewindSupport => ({
   conversation: harness === "codex" || harness === "claude_code",
@@ -115,10 +111,11 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       })),
     };
   };
-  const fileDiff = (path: string): FileDiff => {
+  const fileDiff = (path: string, ignoreWhitespace = false): FileDiff => {
     const patch = patches.find(({ file }) => file.path === path);
     if (!patch) throw new DaemonClientError("NOT_FOUND", "No change for that workspace file");
-    return { diff: patch.diff, truncated: patch.file.truncated, pruned: false };
+    const entry = ignoreWhitespace ? DEMO_REVIEW_FILES.find((item) => item.path === path) : undefined;
+    return { diff: entry ? demoReviewPatch(entry, true).diff : patch.diff, truncated: patch.file.truncated, pruned: false };
   };
 
   return {
@@ -178,7 +175,7 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       ) {
         throw new DaemonClientError("NOT_FOUND", "No change for that workspace file");
       }
-      return fileDiff(query.path);
+      return fileDiff(query.path, query.ignoreWhitespace === true);
     },
     listGitCommits({ limit, skip, ...query }: GitCommitHistoryQuery): GitCommitHistory {
       if (!workingTree(query).git) return { git: false, headSha: null, branch: null, upstream: null, ahead: 0, behind: 0, commits: [], hasMore: false };
@@ -208,6 +205,8 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
         };
       }
       const scope = query.scope ?? "combined";
+      const tracked = workingTree(query).files.find((item) => item.path === query.path);
+      const fixture = tracked ? DEMO_REVIEW_FILES.find((item) => item.path === query.path) : undefined;
       const [oldLabel, newLabel] =
         scope === "staged"
           ? ["HEAD", "Index"]
@@ -215,8 +214,8 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
             ? ["Index", "Working Tree"]
             : ["HEAD", "Working Tree"];
       return {
-        oldText: null,
-        newText: null,
+        oldText: fixture?.oldText ?? null,
+        newText: fixture?.newText ?? null,
         oldLabel,
         newLabel,
         oldTruncated: false,

@@ -1,8 +1,12 @@
 import type { WorkingTreeChanges, WorkingTreeFile } from "@acr/shared-types";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import type { TranslateFn } from "../../i18n";
 import { translate } from "../../i18n/translate";
-import { WorkingTreeScopedSections } from "./ChangesSection";
+import { buildRichMenuEntries } from "../shared/RichContextMenu";
+import { richMenuCapabilitiesFor } from "../shared/richMenu";
+import { changedFileMenu } from "./ChangesFileRow";
+import { WorkingTreeBody, WorkingTreeScopedSections } from "./ChangesSection";
 import { GitCommitBox, GitWorkingTreeHeader, splitWorkingTreeFiles } from "./GitActionsBar";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -94,6 +98,42 @@ export function runGitChangesModelTests(): { passed: number } {
   const emptyTruncatedTree: WorkingTreeChanges = { git: true, branch: "main", files: [], truncated: true };
   const emptyTruncatedCommitHtml = renderToStaticMarkup(<GitCommitBox tree={emptyTruncatedTree} busy={false} onRunAction={noopRun} />);
   assert(emptyTruncatedCommitHtml.includes(translate("en", "git.truncatedCommitWarning")), "empty truncated tree still warns about full repo commit");
+  passed += 1;
+
+  // 4. Both Changes views (inspector and workbench) share WorkingTreeBody: commit box first, then Staged / Unstaged.
+  const bodyHtml = renderToStaticMarkup(
+    <WorkingTreeBody projectId="proj-1" tree={tree} loading={false} revision={1} busy={false} onRunAction={noopRun} />,
+  );
+  const commitAt = bodyHtml.indexOf(translate("en", "git.commitPlaceholder"));
+  const stagedAt = bodyHtml.indexOf('data-git-scope="staged"');
+  assert(commitAt >= 0 && stagedAt > commitAt && bodyHtml.indexOf('data-git-scope="unstaged"') > stagedAt, "commit box renders above the staged and unstaged cards");
+  const cleanHtml = renderToStaticMarkup(
+    <WorkingTreeBody projectId="proj-1" tree={{ ...tree, files: [] }} loading={false} revision={1} busy={false} onRunAction={noopRun} compact />,
+  );
+  assert(cleanHtml.includes(translate("en", "changes.clean")) && !cleanHtml.includes(translate("en", "git.commitPlaceholder")), "a clean tree shows only its note");
+  passed += 1;
+
+  // 5. Right-clicking a changed file: the shared file menu for its workspace path, plus Open in Diff Viewer.
+  const t: TranslateFn = (key, params) => translate("en", key, params);
+  const viewerTarget = { projectId: "proj-1", seatId: "seat-1", relPath: "src/app.ts", source: { kind: "worktree", scope: "staged" } } as const;
+  const menu = changedFileMenu(t, { path: "src/app.ts", projectId: "proj-1", viewerTarget });
+  assert(
+    menu.target.kind === "file" && menu.target.path === "src/app.ts" && menu.target.projectId === "proj-1" && menu.target.seatId === "seat-1",
+    "menu targets the file's workspace path in its seat's checkout",
+  );
+  assert(menu.extra.length === 1 && menu.extra[0]?.label === translate("en", "changes.openInViewer"), "adds Open in Diff Viewer");
+  assert(changedFileMenu(t, { path: "a.bin", projectId: "proj-1" }).extra.length === 0, "no viewer entry without a viewer target");
+  const caps = richMenuCapabilitiesFor({
+    workbenchHosted: true,
+    transportMode: "tauri",
+    capabilities: { workspacePathActions: true, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
+  });
+  const entries = buildRichMenuEntries(t, menu.target, caps, { extra: menu.extra });
+  const last = entries[entries.length - 1];
+  assert(
+    entries.some((entry) => entry.id === "copyRelativePath") && entries[entries.length - 2]?.kind === "separator" && last?.id === "openInDiffViewer",
+    "shared path actions first, then the viewer entry after a separator",
+  );
   passed += 1;
 
   return { passed };

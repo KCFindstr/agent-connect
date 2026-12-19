@@ -302,6 +302,9 @@ try {
   const richOutputRes = await richOutputMod.runRichOutputTests();
   console.log(`PASS richOutput.test.tsx (${richOutputRes.passed} groups)`);
 
+  const viewerChromeMod = await server.ssrLoadModule("/src/features/shared/viewerChrome.test.tsx");
+  console.log(`PASS viewerChrome.test.tsx (${viewerChromeMod.runViewerChromeTests().passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const autoWakeMod = await server.ssrLoadModule("/src/features/auto-wake/autoWakeResolve.test.ts");
   const autoWakeRes = autoWakeMod.runAutoWakeResolveTests();

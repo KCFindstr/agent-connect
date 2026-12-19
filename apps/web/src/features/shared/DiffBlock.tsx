@@ -3,14 +3,19 @@
  * path or the diff's own headers), word-level emphasis inside paired deleted / added lines, Unified or
  * Split layout, line wrap, previous / next change navigation and one-click copy.
  *
+ * Given both files' `contents`, unchanged regions between hunks become expandable bars (20 lines up /
+ * down, or all), "Full file" reveals everything, and both files are highlighted whole so colours stay
+ * right across hunk edges. `fullViewer` adds the workbench chrome: find (Ctrl+F), an overview ruler,
+ * F7 / Shift+F7 change navigation and Original / Modified headers in Split layout.
+ *
  * With a `reviewTarget`, rows that map to a file line become commentable in both layouts: press or drag
  * a gutter (old or new side) to comment on lines, or select text for a one-click substring comment.
  * Everything renders as React text nodes; nothing is injected as markup.
  */
 import type { ProjectId } from "@acr/shared-types";
-import { Check, ChevronDown, ChevronUp, Columns2, Copy, Rows2, WrapText } from "lucide-react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactElement, RefObject } from "react";
-import { Fragment, memo, useCallback, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronUp, ChevronsUpDown, Columns2, Copy, FoldVertical, Pilcrow, Rows2, Search, UnfoldVertical, WrapText } from "lucide-react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactElement, RefObject } from "react";
+import { Fragment, memo, useCallback, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { cx, useLatestRef } from "../../ui";
@@ -19,11 +24,30 @@ import type { LineCommentTarget } from "../review/useViewerLineComments";
 import { useViewerLineComments } from "../review/useViewerLineComments";
 import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import { BidiSafeText, hasHiddenControls } from "./bidiSafe";
+import type { FindMark, FindRange } from "./codeFind";
+import { findMarkClass, markFindRanges } from "./codeFind";
+import { CodeFindBar, isFindShortcut, useCodeFind } from "./CodeFindBar";
 import type { DiffHunkLine, DiffSplitRow } from "./diffHunkModel";
 import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
-import type { DiffToken } from "./diffInlineModel";
-import { diffLanguage, diffLineContent, highlightDiffLines, inlineChangesForLines, overlayInlineRanges } from "./diffInlineModel";
+import type { DiffGap, DiffGapView, DiffToken, FullFileContext, GapExpansionState } from "./diffInlineModel";
+import {
+  GAP_EXPAND_STEP,
+  buildDiffDisplay,
+  buildFullFileContext,
+  diffFindRows,
+  diffLanguage,
+  diffLineContent,
+  expandGapAll,
+  expandGapDown,
+  expandGapUp,
+  fullFileLineTokens,
+  highlightDiffLines,
+  inlineChangesForLines,
+  overlayInlineRanges,
+} from "./diffInlineModel";
+import { DiffOverviewRuler, rulerRuns } from "./DiffOverviewRuler";
 import { ConsoleHeaderButton, useCopyFeedback } from "./HighlightedCode";
+import type { HighlightLanguage, HighlightToken } from "./highlightCode";
 import { highlightLanguageLabel } from "./highlightCode";
 
 export interface DiffStats {
@@ -100,6 +124,21 @@ export interface DiffReviewTarget {
   projectId?: ProjectId;
 }
 
+/** Both sides of the file around the patch, for expanding unchanged regions and whole-file highlighting. */
+export interface DiffSideContents {
+  oldText: string | null;
+  newText: string | null;
+  /** Names for the Split headers, such as `HEAD` / `Index` / `Working Tree` or short commit ids. */
+  oldLabel?: string;
+  newLabel?: string;
+}
+
+/** Imperative commands the hosting pane forwards keyboard shortcuts to. */
+export interface DiffCommands {
+  navigate: (step: 1 | -1) => void;
+  openFind: () => void;
+}
+
 export interface DiffBlockProps {
   unifiedDiff: string;
   className?: string;
@@ -113,6 +152,24 @@ export interface DiffBlockProps {
   onLayoutChange?: (layout: DiffLayout) => void;
   /** Fill the parent and own the scroll (the workbench diff viewer). */
   fill?: boolean;
+  /** Workbench chrome: find bar, overview ruler, keyboard navigation and Split side headers. */
+  fullViewer?: boolean;
+  /** Whole old / new file text; enables expandable unchanged regions and "Full file". */
+  contents?: DiffSideContents | null;
+  /** Shows the ignore-whitespace toggle; the caller re-fetches the patch. */
+  ignoreWhitespace?: boolean;
+  onIgnoreWhitespaceChange?: (next: boolean) => void;
+  /** Receives navigation / find commands for shortcuts handled by the hosting pane. */
+  commandsRef?: RefObject<DiffCommands | null>;
+}
+
+/** The diff command a key press asks for: F7 / Alt+F5 (next), Shift+F7 / Shift+Alt+F5 (previous), Ctrl+F / Cmd+F (find). */
+export function diffKeyCommand(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">): "next" | "prev" | "find" | null {
+  if (isFindShortcut(event)) return "find";
+  if (event.ctrlKey || event.metaKey) return null;
+  if (event.key === "F7" && !event.altKey) return event.shiftKey ? "prev" : "next";
+  if (event.key === "F5" && event.altKey) return event.shiftKey ? "prev" : "next";
+  return null;
 }
 
 function rowClass(line: DiffHunkLine): string {
@@ -176,13 +233,15 @@ function DiffGutter({ side, text, target, kind, selected, commented, onPointerDo
   );
 }
 
-/** Syntax colour plus word emphasis; plain unchanged runs stay bare text nodes to keep the DOM small. */
-function DiffTokens({ tokens, reveal }: { tokens: readonly DiffToken[]; reveal: boolean }): ReactElement {
+type PaintedToken = DiffToken & { find?: FindMark };
+
+/** Syntax colour, word emphasis and find marks; plain unmarked runs stay bare text nodes to keep the DOM small. */
+function DiffTokens({ tokens, reveal }: { tokens: readonly PaintedToken[]; reveal: boolean }): ReactElement {
   return (
     <>
       {tokens.map((token, index) => {
         const text = reveal ? <BidiSafeText text={token.text} /> : token.text;
-        const className = cx(token.kind !== "plain" && `hl-${token.kind}`, token.changed && "rc-diff-word");
+        const className = cx(token.kind !== "plain" && `hl-${token.kind}`, token.changed && "rc-diff-word", findMarkClass(token.find));
         return className ? (
           <span key={index} className={className}>
             {text}
@@ -196,19 +255,29 @@ function DiffTokens({ tokens, reveal }: { tokens: readonly DiffToken[]; reveal: 
 }
 
 interface DiffModel {
-  lines: readonly DiffHunkLine[];
-  tokens: ReadonlyMap<number, readonly DiffToken[]>;
-  /** Line `index` of each change run's first row -> its change number. */
-  changeStarts: ReadonlyMap<number, number>;
-  changeCount: number;
+  /** Tokens per line `index`; filled lazily for revealed context rows so row identity stays stable. */
+  tokens: Map<number, readonly DiffToken[]>;
+  context: FullFileContext | null;
   added: number;
   removed: number;
   reveal: boolean;
   digits: number;
+  language: HighlightLanguage;
 }
 
 function lineTokens(model: DiffModel, line: DiffHunkLine): readonly DiffToken[] {
-  return model.tokens.get(line.index) ?? [{ kind: "plain", text: diffLineContent(line), changed: false }];
+  const known = model.tokens.get(line.index);
+  if (known) return known;
+  const full = model.context && line.index >= model.context.base ? fullFileLineTokens(model.context, line) : null;
+  const tokens: DiffToken[] = full
+    ? full.map((token) => ({ kind: token.kind, text: token.text, changed: false }))
+    : [{ kind: "plain", text: diffLineContent(line), changed: false }];
+  model.tokens.set(line.index, tokens);
+  return tokens;
+}
+
+function paint(tokens: readonly DiffToken[], ranges: readonly FindRange[] | undefined): readonly PaintedToken[] {
+  return ranges ? markFindRanges(tokens, ranges) : tokens;
 }
 
 interface RowCallbacks {
@@ -219,7 +288,7 @@ interface RowCallbacks {
 
 interface UnifiedRowProps extends RowCallbacks {
   line: DiffHunkLine;
-  tokens: readonly DiffToken[];
+  tokens: readonly PaintedToken[];
   reveal: boolean;
   change: number | undefined;
   selected: boolean;
@@ -247,10 +316,43 @@ const UnifiedRow = memo(function UnifiedRow({ line, tokens, reveal, change, comm
   );
 });
 
+type GapDirection = "up" | "down" | "all";
+
+/** A collapsed unchanged region: hidden line count, the hunk's section text, and expand buttons in the gutters. */
+const GapRow = memo(function GapRow({ view, onExpand }: { view: DiffGapView; onExpand: (gap: DiffGap, direction: GapDirection) => void }): ReactElement {
+  const { t } = useI18n();
+  const { gap, hidden, section } = view;
+  const small = hidden <= GAP_EXPAND_STEP;
+  const button = (direction: GapDirection, label: string, icon: ReactElement, text?: string): ReactElement => (
+    <button key={direction} type="button" className="rc-diff-gap-btn" aria-label={label} title={label} onClick={() => onExpand(gap, direction)}>
+      {icon}
+      {text ? <span>{text}</span> : null}
+    </button>
+  );
+  const step = String(GAP_EXPAND_STEP);
+  return (
+    <div className="rc-diff-row rc-diff-gap" data-kind="gap" data-gap={gap.id}>
+      <span className="rc-diff-gap-actions">
+        {small
+          ? button("all", t("diff.gap.expandAll", { count: hidden }), <ChevronsUpDown />)
+          : [
+              gap.edge !== "end" ? button("up", t("diff.gap.expandUp", { count: GAP_EXPAND_STEP }), <ChevronUp />, step) : null,
+              gap.edge !== "start" ? button("down", t("diff.gap.expandDown", { count: GAP_EXPAND_STEP }), <ChevronDown />, step) : null,
+              button("all", t("diff.gap.expandAll", { count: hidden }), <ChevronsUpDown />, t("diff.gap.all")),
+            ]}
+      </span>
+      <span className="rc-diff-gap-label">
+        <span aria-hidden="true">···</span> {t(hidden === 1 ? "diff.gap.hidden.one" : "diff.gap.hidden", { count: hidden })} <span aria-hidden="true">···</span>
+        {section ? <span className="rc-diff-gap-section">{section}</span> : null}
+      </span>
+    </div>
+  );
+});
+
 interface SplitCellProps extends RowCallbacks {
   side: DiffSide;
   line: DiffHunkLine | null;
-  tokens: readonly DiffToken[] | null;
+  tokens: readonly PaintedToken[] | null;
   reveal: boolean;
   selected: boolean;
   commented: boolean;
@@ -290,12 +392,17 @@ function SplitCell({ side, line, tokens, reveal, commentable, selected, commente
 interface SplitRowProps extends RowCallbacks {
   row: DiffSplitRow;
   model: DiffModel;
+  gaps: ReadonlyMap<number, DiffGapView>;
+  findRanges: ReadonlyMap<number, readonly FindRange[]>;
+  onExpand: (gap: DiffGap, direction: GapDirection) => void;
   selectedRange: SelectedRange;
   commentedLines: ReadonlySet<number> | undefined;
 }
 
-function SplitRow({ row, model, selectedRange, commentedLines, ...callbacks }: SplitRowProps): ReactElement {
+function SplitRow({ row, model, gaps, findRanges, onExpand, selectedRange, commentedLines, ...callbacks }: SplitRowProps): ReactElement {
   if (row.kind === "full") {
+    const gap = gaps.get(row.line.index);
+    if (gap) return <GapRow view={gap} onExpand={onExpand} />;
     return (
       <div className={cx("rc-diff-row", rowClass(row.line))} data-kind={row.line.kind}>
         <span className="rc-diff-code rc-diff-full" data-kind={row.line.kind}>
@@ -322,6 +429,8 @@ function SplitRow({ row, model, selectedRange, commentedLines, ...callbacks }: S
   const oldSlot = slot(row.old, "old");
   const newSlot = slot(row.new, "new");
   const commentable = callbacks.commentable;
+  const cellTokens = (line: DiffHunkLine | null): readonly PaintedToken[] | null =>
+    line ? paint(lineTokens(model, line), findRanges.get(line.index)) : null;
   return (
     <div
       className="rc-diff-row rc-diff-row--split"
@@ -331,7 +440,7 @@ function SplitRow({ row, model, selectedRange, commentedLines, ...callbacks }: S
       <SplitCell
         side="old"
         line={row.old}
-        tokens={row.old ? lineTokens(model, row.old) : null}
+        tokens={cellTokens(row.old)}
         reveal={model.reveal}
         selected={inSelection(selectedRange, oldSlot)}
         commented={oldSlot !== null && (commentedLines?.has(oldSlot) ?? false)}
@@ -340,7 +449,7 @@ function SplitRow({ row, model, selectedRange, commentedLines, ...callbacks }: S
       <SplitCell
         side="new"
         line={row.new}
-        tokens={row.new ? lineTokens(model, row.new) : null}
+        tokens={cellTokens(row.new)}
         reveal={model.reveal}
         selected={inSelection(selectedRange, newSlot)}
         commented={newSlot !== null && (commentedLines?.has(newSlot) ?? false)}
@@ -432,37 +541,96 @@ function visibleDiffLines(lines: readonly DiffHunkLine[]): readonly DiffHunkLine
   return lines.slice(start);
 }
 
-function buildDiffModel(allLines: readonly DiffHunkLine[], unifiedDiff: string, path: string | undefined): DiffModel & { language: ReturnType<typeof diffLanguage> } {
-  const lines = visibleDiffLines(allLines);
-  const syntax = highlightDiffLines(allLines, path);
+function buildDiffModel(allLines: readonly DiffHunkLine[], unifiedDiff: string, path: string | undefined, context: FullFileContext | null): DiffModel {
+  let syntax: Map<number, HighlightToken[]> | null = null;
+  const hunkSyntax = (): Map<number, HighlightToken[]> => (syntax ??= highlightDiffLines(allLines, path));
   const inline = inlineChangesForLines(allLines);
   const tokens = new Map<number, readonly DiffToken[]>();
   let added = 0;
   let removed = 0;
-  for (const line of lines) {
+  for (const line of allLines) {
     if (line.kind === "add") added += 1;
     else if (line.kind === "del") removed += 1;
     else if (line.kind !== "context") continue;
-    const base = syntax.get(line.index);
+    const base = (context ? fullFileLineTokens(context, line) : null) ?? hunkSyntax().get(line.index);
     const ranges = inline.get(line.index);
     if (base || ranges) tokens.set(line.index, overlayInlineRanges(base ?? [{ kind: "plain", text: diffLineContent(line) }], ranges));
   }
-  const blocks = diffChangeBlocks(lines);
   return {
-    lines,
     tokens,
-    changeStarts: new Map(blocks.map((block, index) => [block.start, index])),
-    changeCount: blocks.length,
+    context,
     added,
     removed,
     reveal: hasHiddenControls(unifiedDiff),
-    digits: digitsFor(lines),
+    digits: context
+      ? Math.max(2, String(Math.max(context.oldLines.length, context.newLines.length)).length)
+      : digitsFor(allLines),
     language: diffLanguage(allLines, path),
   };
 }
 
+/** Everything the surface renders for one patch: the model, the rows after expansion, and change anchors. */
+interface DiffView {
+  model: DiffModel;
+  lines: readonly DiffHunkLine[];
+  gaps: ReadonlyMap<number, DiffGapView>;
+  changeStarts: ReadonlyMap<number, number>;
+  changeCount: number;
+  /** Whole-file contents line up with the patch and some unchanged lines exist to reveal. */
+  canShowFull: boolean;
+  showFull: boolean;
+  toggleFull: () => void;
+  expand: (gap: DiffGap, direction: GapDirection) => void;
+  labels: { old: string; new: string } | null;
+}
+
+const NO_GAPS: ReadonlyMap<number, DiffGapView> = new Map();
+
+function useDiffView(allLines: readonly DiffHunkLine[], unifiedDiff: string, path: string | undefined, contents: DiffSideContents | null): DiffView {
+  const oldText = contents?.oldText ?? null;
+  const newText = contents?.newText ?? null;
+  const hasContents = contents != null && (oldText !== null || newText !== null);
+  const context = useMemo(
+    () => (hasContents ? buildFullFileContext(allLines, oldText, newText, diffLanguage(allLines, path)) : null),
+    [hasContents, allLines, oldText, newText, path],
+  );
+  const model = useMemo(() => buildDiffModel(allLines, unifiedDiff, path, context), [allLines, unifiedDiff, path, context]);
+  // Expansion belongs to one patch: a refresh or a whitespace toggle starts collapsed again.
+  const [expansion, setExpansion] = useState<{ owner: FullFileContext | null; state: GapExpansionState }>({ owner: null, state: {} });
+  const state = expansion.owner === context ? expansion.state : {};
+  const [showFullChoice, setShowFull] = useState(false);
+  const canShowFull = context !== null && context.gaps.some((gap) => gap.count > 0);
+  const showFull = canShowFull && showFullChoice;
+  const display = useMemo(
+    () => (context ? buildDiffDisplay(allLines, context, state, showFull) : { lines: visibleDiffLines(allLines), gaps: NO_GAPS }),
+    [allLines, context, state, showFull],
+  );
+  const nav = useMemo(() => {
+    const blocks = diffChangeBlocks(display.lines);
+    return { changeStarts: new Map(blocks.map((block, index) => [block.start, index])), changeCount: blocks.length };
+  }, [display.lines]);
+  const expand = useCallback(
+    (gap: DiffGap, direction: GapDirection) =>
+      setExpansion((previous) => {
+        const base = previous.owner === context ? previous.state : {};
+        const next = direction === "up" ? expandGapUp(base, gap) : direction === "down" ? expandGapDown(base, gap) : expandGapAll(base, gap);
+        return { owner: context, state: next };
+      }),
+    [context],
+  );
+  const toggleFull = useCallback(() => {
+    setShowFull((value) => !value);
+    // Collapsing returns to the plain hunks rather than to earlier partial expansions.
+    setExpansion({ owner: context, state: {} });
+  }, [context]);
+  const oldLabel = contents?.oldLabel ?? "";
+  const newLabel = contents?.newLabel ?? "";
+  const labels = oldLabel || newLabel ? { old: oldLabel, new: newLabel } : null;
+  return { model, lines: display.lines, gaps: display.gaps, ...nav, canShowFull, showFull, toggleFull, expand, labels };
+}
+
 interface DiffToolbarProps {
-  model: DiffModel & { language: ReturnType<typeof diffLanguage> };
+  view: DiffView;
   unifiedDiff: string;
   layout: DiffLayout;
   onLayout: (layout: DiffLayout) => void;
@@ -470,16 +638,20 @@ interface DiffToolbarProps {
   onWrap: () => void;
   current: number;
   onNavigate: (step: 1 | -1) => void;
+  onFind: (() => void) | null;
+  ignoreWhitespace: boolean | undefined;
+  onIgnoreWhitespaceChange: ((next: boolean) => void) | undefined;
 }
 
-function DiffToolbar({ model, unifiedDiff, layout, onLayout, wrap, onWrap, current, onNavigate }: DiffToolbarProps): ReactElement {
+function DiffToolbar({ view, unifiedDiff, layout, onLayout, wrap, onWrap, current, onNavigate, onFind, ignoreWhitespace, onIgnoreWhitespaceChange }: DiffToolbarProps): ReactElement {
   const { t } = useI18n();
   const { copied, copy } = useCopyFeedback();
-  const hasChanges = model.changeCount > 0;
+  const { model, changeCount } = view;
+  const hasChanges = changeCount > 0;
   const position =
     current >= 0
-      ? t("diff.nav.position", { current: current + 1, total: model.changeCount })
-      : t(model.changeCount === 1 ? "diff.nav.count.one" : "diff.nav.count", { count: model.changeCount });
+      ? t("diff.nav.position", { current: current + 1, total: changeCount })
+      : t(changeCount === 1 ? "diff.nav.count.one" : "diff.nav.count", { count: changeCount });
   return (
     <div className="rc-diff-toolbar pcr-wood-grain @container flex min-w-0 flex-none items-center gap-1.5 px-2 py-0.5 text-[11px] font-bold text-parchment-elevated">
       {model.language !== "plain" ? (
@@ -492,11 +664,11 @@ function DiffToolbar({ model, unifiedDiff, layout, onLayout, wrap, onWrap, curre
       <span className="ms-auto" />
       {hasChanges ? (
         <span className="flex flex-none items-center" role="group" aria-label={t("diff.nav.label")}>
-          <ConsoleHeaderButton icon={<ChevronUp />} title={t("diff.nav.prev")} onClick={() => onNavigate(-1)} />
+          <ConsoleHeaderButton icon={<ChevronUp />} title={t(onFind ? "diff.nav.prevKey" : "diff.nav.prev")} onClick={() => onNavigate(-1)} />
           <span className="min-w-[2.6rem] px-0.5 text-center font-mono text-[10.5px] tabular-nums opacity-85" aria-live="polite">
             {position}
           </span>
-          <ConsoleHeaderButton icon={<ChevronDown />} title={t("diff.nav.next")} onClick={() => onNavigate(1)} />
+          <ConsoleHeaderButton icon={<ChevronDown />} title={t(onFind ? "diff.nav.nextKey" : "diff.nav.next")} onClick={() => onNavigate(1)} />
         </span>
       ) : null}
       <span className="flex flex-none items-center" role="group" aria-label={t("diff.layout.label")}>
@@ -515,6 +687,23 @@ function DiffToolbar({ model, unifiedDiff, layout, onLayout, wrap, onWrap, curre
           onClick={() => onLayout("split")}
         />
       </span>
+      {view.canShowFull ? (
+        <ConsoleHeaderButton
+          icon={view.showFull ? <FoldVertical /> : <UnfoldVertical />}
+          label={view.showFull ? t("diff.fullFile.collapse") : t("diff.fullFile.show")}
+          labelClassName="@max-[46rem]:sr-only"
+          pressed={view.showFull}
+          onClick={view.toggleFull}
+        />
+      ) : null}
+      {onIgnoreWhitespaceChange ? (
+        <ConsoleHeaderButton
+          icon={<Pilcrow />}
+          title={t("diff.ignoreWhitespace")}
+          pressed={ignoreWhitespace === true}
+          onClick={() => onIgnoreWhitespaceChange(!ignoreWhitespace)}
+        />
+      ) : null}
       <ConsoleHeaderButton
         icon={<WrapText />}
         label={wrap ? t("diff.wrap.on") : t("diff.wrap.off")}
@@ -523,6 +712,7 @@ function DiffToolbar({ model, unifiedDiff, layout, onLayout, wrap, onWrap, curre
         pressed={wrap}
         onClick={onWrap}
       />
+      {onFind ? <ConsoleHeaderButton icon={<Search />} title={t("find.open")} onClick={onFind} /> : null}
       <ConsoleHeaderButton
         icon={copied ? <Check /> : <Copy />}
         title={copied ? t("richOutput.code.copied") : t("diff.copy")}
@@ -532,8 +722,25 @@ function DiffToolbar({ model, unifiedDiff, layout, onLayout, wrap, onWrap, curre
   );
 }
 
-interface DiffSurfaceProps extends Omit<DiffBlockProps, "reviewTarget" | "layout" | "defaultLayout" | "onLayoutChange"> {
-  lines: readonly DiffHunkLine[];
+/** Original / Modified captions over the two Split columns, pinned while scrolling. */
+function SplitSideHeaders({ labels }: { labels: DiffView["labels"] }): ReactElement {
+  const { t } = useI18n();
+  const cell = (caption: string, label: string | undefined, side: DiffSide): ReactElement => (
+    <span className="rc-diff-sidehead-cell" data-side={side}>
+      <span className="opacity-75">{caption}</span>
+      {label ? <span className="rc-diff-sidehead-ref">{label}</span> : null}
+    </span>
+  );
+  return (
+    <div className="rc-diff-row rc-diff-row--split rc-diff-sidehead" aria-hidden="true">
+      {cell(t("diff.side.original"), labels?.old, "old")}
+      {cell(t("diff.side.modified"), labels?.new, "new")}
+    </div>
+  );
+}
+
+interface DiffSurfaceProps extends Pick<DiffBlockProps, "unifiedDiff" | "className" | "fill" | "fullViewer" | "ignoreWhitespace" | "onIgnoreWhitespaceChange" | "commandsRef"> {
+  view: DiffView;
   layout: DiffLayout;
   onLayout: (layout: DiffLayout) => void;
   bodyRef: RefObject<HTMLDivElement | null>;
@@ -545,12 +752,15 @@ interface DiffSurfaceProps extends Omit<DiffBlockProps, "reviewTarget" | "layout
 
 function DiffSurface({
   unifiedDiff,
-  lines,
+  view,
   className,
-  path,
   layout,
   onLayout,
   fill = false,
+  fullViewer = false,
+  ignoreWhitespace,
+  onIgnoreWhitespaceChange,
+  commandsRef,
   bodyRef,
   selectedRange,
   commentedLines,
@@ -561,9 +771,11 @@ function DiffSurface({
   // Split halves are narrow, so they wrap unless the reader says otherwise.
   const wrap = wrapChoice ?? layout === "split";
   const [current, setCurrent] = useState(-1);
-  const model = useMemo(() => buildDiffModel(lines, unifiedDiff, path), [lines, unifiedDiff, path]);
-  const splitRows = useMemo(() => (layout === "split" ? buildSplitRows(model.lines) : null), [layout, model.lines]);
+  const { model, lines, gaps, changeStarts, changeCount, expand } = view;
+  const splitRows = useMemo(() => (layout === "split" ? buildSplitRows(lines) : null), [layout, lines]);
   const widths = useMemo(() => (splitRows ? splitWidths(splitRows) : null), [splitRows]);
+  const findRows = useMemo(() => (fullViewer ? diffFindRows(lines) : []), [fullViewer, lines]);
+  const find = useCodeFind(findRows, bodyRef);
 
   const commentable = onGutterPointerDown !== undefined;
   const downRef = useLatestRef(onGutterPointerDown);
@@ -571,78 +783,158 @@ function DiffSurface({
   const handleDown = useCallback<GutterDown>((line, event) => downRef.current?.(line, event), [downRef]);
   const handleEnter = useCallback<GutterEnter>((line) => enterRef.current?.(line), [enterRef]);
 
-  const navigate = (step: 1 | -1): void => {
-    if (model.changeCount === 0) return;
-    const next = current < 0 ? (step > 0 ? 0 : model.changeCount - 1) : (current + step + model.changeCount) % model.changeCount;
-    setCurrent(next);
-    bodyRef.current?.querySelector(`[data-change="${next}"]`)?.scrollIntoView({ block: "center", inline: "nearest" });
+  const jump = useCallback(
+    (change: number): void => {
+      setCurrent(change);
+      bodyRef.current?.querySelector(`[data-change="${change}"]`)?.scrollIntoView({ block: "center", inline: "nearest" });
+    },
+    [bodyRef],
+  );
+  const navigate = useCallback(
+    (step: 1 | -1): void => {
+      if (changeCount === 0) return;
+      const from = Math.min(current, changeCount - 1);
+      jump(from < 0 ? (step > 0 ? 0 : changeCount - 1) : (from + step + changeCount) % changeCount);
+    },
+    [changeCount, current, jump],
+  );
+  const showFind = find.show;
+  useImperativeHandle(commandsRef, () => ({ navigate, openFind: showFind }), [navigate, showFind]);
+
+  const sideHeaders = fullViewer && splitRows !== null;
+  const ruler = useMemo(() => {
+    if (!fullViewer) return null;
+    let change: number | null = null;
+    const rows = splitRows
+      ? splitRows.map((row) => {
+          if (row.kind !== "pair") return { del: false, add: false, change: null };
+          if (row.change !== null) change = row.change;
+          const del = row.old?.kind === "del";
+          const add = row.new?.kind === "add";
+          return { del, add, change: del || add ? change : null };
+        })
+      : lines.map((line) => {
+          const start = changeStarts.get(line.index);
+          if (start !== undefined) change = start;
+          const del = line.kind === "del";
+          const add = line.kind === "add";
+          return { del, add, change: del || add ? change : null };
+        });
+    return { runs: rulerRuns(rows), total: rows.length };
+  }, [fullViewer, splitRows, lines, changeStarts]);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (!fullViewer || event.defaultPrevented) return;
+    const command = diffKeyCommand(event);
+    if (command === null) return;
+    event.preventDefault();
+    if (command === "find") find.show();
+    else navigate(command === "next" ? 1 : -1);
   };
 
-  if (model.lines.length === 0) return null;
+  if (lines.length === 0) return null;
   const style: CSSProperties & Record<string, string> = {
     unicodeBidi: "isolate",
     "--rc-diff-digits": String(model.digits),
     ...(widths ? { "--rc-split-old-w": `calc(${widths.old}ch + 2.4rem)`, "--rc-split-new-w": `calc(${widths.new}ch + 2.4rem)` } : {}),
   };
   const callbacks: RowCallbacks = { commentable, onGutterPointerDown: handleDown, onGutterPointerEnter: handleEnter };
+  const body = (
+    <div
+      ref={bodyRef}
+      style={style}
+      data-layout={layout}
+      data-wrap={wrap ? "true" : undefined}
+      tabIndex={fullViewer ? 0 : undefined}
+      className={cx(
+        "rc-diff-body pcr-scroll relative font-mono text-[12px] leading-[1.55]",
+        sideHeaders ? "pb-1.5" : "py-1.5",
+        fill ? "min-h-0 flex-1 overflow-auto" : "overflow-x-auto",
+        fullViewer && "min-w-0 outline-none",
+      )}
+    >
+      {sideHeaders ? <SplitSideHeaders labels={view.labels} /> : null}
+      {splitRows
+        ? splitRows.map((row) => (
+            <SplitRow
+              key={row.kind === "full" ? `f:${row.line.index}` : `${row.kind}:${row.old?.index ?? "_"}:${row.new?.index ?? "_"}`}
+              row={row}
+              model={model}
+              gaps={gaps}
+              findRanges={find.ranges}
+              onExpand={expand}
+              selectedRange={selectedRange}
+              commentedLines={commentedLines}
+              {...callbacks}
+            />
+          ))
+        : lines.map((line) => {
+            const gap = gaps.get(line.index);
+            if (gap) return <GapRow key={line.index} view={gap} onExpand={expand} />;
+            const slots = [line.oldLine !== null ? viewerLine(line.index, "old") : null, line.newLine !== null ? viewerLine(line.index, "new") : null];
+            return (
+              <UnifiedRow
+                key={line.index}
+                line={line}
+                tokens={paint(lineTokens(model, line), find.ranges.get(line.index))}
+                reveal={model.reveal}
+                change={changeStarts.get(line.index)}
+                selected={slots.some((n) => inSelection(selectedRange, n))}
+                commented={slots.some((n) => n !== null && (commentedLines?.has(n) ?? false))}
+                {...callbacks}
+              />
+            );
+          })}
+    </div>
+  );
   return (
-    <div dir="ltr" className={cx("rc-code rc-diff rounded-xl border-2 border-oak bg-oak-deep", fill && "flex min-h-0 flex-1 flex-col", className)}>
+    <div
+      dir="ltr"
+      onKeyDown={fullViewer ? onKeyDown : undefined}
+      className={cx("rc-code rc-diff rounded-xl border-2 border-oak bg-oak-deep", fill && "flex min-h-0 flex-1 flex-col", className)}
+    >
       <DiffToolbar
-        model={model}
+        view={view}
         unifiedDiff={unifiedDiff}
         layout={layout}
         onLayout={onLayout}
         wrap={wrap}
         onWrap={() => setWrapChoice(!wrap)}
-        current={current}
+        current={Math.min(current, changeCount - 1)}
         onNavigate={navigate}
+        onFind={fullViewer ? find.show : null}
+        ignoreWhitespace={ignoreWhitespace}
+        onIgnoreWhitespaceChange={onIgnoreWhitespaceChange}
       />
-      <div
-        ref={bodyRef}
-        style={style}
-        data-layout={layout}
-        data-wrap={wrap ? "true" : undefined}
-        className={cx(
-          "rc-diff-body pcr-scroll py-1.5 font-mono text-[12px] leading-[1.55]",
-          fill ? "min-h-0 flex-1 overflow-auto" : "overflow-x-auto",
-        )}
-      >
-        {splitRows
-          ? splitRows.map((row) => (
-              <SplitRow
-                key={row.kind === "full" ? `f:${row.line.index}` : `${row.kind}:${row.old?.index ?? "_"}:${row.new?.index ?? "_"}`}
-                row={row}
-                model={model}
-                selectedRange={selectedRange}
-                commentedLines={commentedLines}
-                {...callbacks}
-              />
-            ))
-          : model.lines.map((line) => {
-              const slots = [line.oldLine !== null ? viewerLine(line.index, "old") : null, line.newLine !== null ? viewerLine(line.index, "new") : null];
-              return (
-                <UnifiedRow
-                  key={line.index}
-                  line={line}
-                  tokens={lineTokens(model, line)}
-                  reveal={model.reveal}
-                  change={model.changeStarts.get(line.index)}
-                  selected={slots.some((n) => inSelection(selectedRange, n))}
-                  commented={slots.some((n) => n !== null && (commentedLines?.has(n) ?? false))}
-                  {...callbacks}
-                />
-              );
-            })}
-      </div>
+      {fullViewer && ruler ? (
+        <div className="relative flex min-h-0 flex-1">
+          {body}
+          <DiffOverviewRuler
+            bodyRef={bodyRef}
+            runs={ruler.runs}
+            total={ruler.total}
+            rowOffset={sideHeaders ? 1 : 0}
+            activeChange={current}
+            layoutKey={`${layout}:${wrap ? 1 : 0}:${lines.length}`}
+            onJump={jump}
+          />
+          <CodeFindBar find={find} returnFocusRef={bodyRef} className="end-6" />
+        </div>
+      ) : (
+        body
+      )}
     </div>
   );
 }
 
 type CommentRange = Pick<DraftLineComment, "startLine" | "endLine" | "diffSides">;
 
+/** Maps review slots to file lines and back, over the rows currently rendered (revealed context included). */
 function diffRanges(lines: readonly DiffHunkLine[]) {
+  const byIndex = new Map<number, DiffHunkLine>();
+  for (const line of lines) byIndex.set(line.index, line);
   const position = (viewer: number) => {
-    const row = lines[Math.floor((viewer - 1) / 2)];
+    const row = byIndex.get(Math.floor((viewer - 1) / 2));
     return viewer % 2
       ? { side: "old" as const, line: row?.oldLine }
       : { side: "new" as const, line: row?.newLine };
@@ -657,11 +949,10 @@ function diffRanges(lines: readonly DiffHunkLine[]) {
     toViewerRange(comment: CommentRange): CommentRange | null {
       const sides = comment.diffSides;
       if (!sides) return null;
-      const locate = (line: number, side: DiffSide) =>
-        lines.findIndex((row) => (side === "old" ? row.oldLine : row.newLine) === line);
+      const locate = (line: number, side: DiffSide) => lines.find((row) => (side === "old" ? row.oldLine : row.newLine) === line)?.index;
       const start = locate(comment.startLine, sides.start);
       const end = locate(comment.endLine, sides.end);
-      return start < 0 || end < 0 ? null
+      return start === undefined || end === undefined ? null
         : { startLine: viewerLine(start, sides.start), endLine: viewerLine(end, sides.end), diffSides: sides };
     },
   };
@@ -671,28 +962,19 @@ function sameSplitSide(anchor: number, target: number): boolean {
   return anchor % 2 === target % 2;
 }
 
-function ReviewableDiff({
-  lines,
-  layout,
-  onLayout,
-  reviewTarget,
-  ...props
-}: Omit<DiffBlockProps, "reviewTarget" | "layout" | "defaultLayout" | "onLayoutChange"> & {
-  lines: readonly DiffHunkLine[];
-  layout: DiffLayout;
-  onLayout: (layout: DiffLayout) => void;
-  reviewTarget: DiffReviewTarget;
-}): ReactElement {
+type SurfaceInput = Omit<DiffSurfaceProps, "bodyRef" | "selectedRange" | "commentedLines" | "onGutterPointerDown" | "onGutterPointerEnter">;
+
+function ReviewableDiff({ reviewTarget, ...props }: SurfaceInput & { reviewTarget: DiffReviewTarget }): ReactElement {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const { reviewKey, title, relPath, projectId } = reviewTarget;
   const target = useMemo<LineCommentTarget>(() => ({ targetKind: "diff", title, ...(relPath === undefined ? {} : { relPath }) }), [title, relPath]);
-  const ranges = useMemo(() => diffRanges(lines), [lines]);
+  const ranges = useMemo(() => diffRanges(props.view.lines), [props.view.lines]);
   const review = useViewerLineComments({
     reviewKey,
     target,
     containerRef: bodyRef,
     contentKey: props.unifiedDiff,
-    allowGutterTarget: layout === "split" ? sameSplitSide : undefined,
+    allowGutterTarget: props.layout === "split" ? sameSplitSide : undefined,
     ...ranges,
   });
   const { className, fill } = props;
@@ -701,10 +983,6 @@ function ReviewableDiff({
       <DiffSurface
         {...props}
         className={undefined}
-        path={props.path ?? relPath}
-        lines={lines}
-        layout={layout}
-        onLayout={onLayout}
         bodyRef={bodyRef}
         selectedRange={review.selectedRange}
         commentedLines={review.commentedLines}
@@ -717,18 +995,20 @@ function ReviewableDiff({
   );
 }
 
-function PlainDiff(
-  props: Omit<DiffBlockProps, "reviewTarget" | "layout" | "defaultLayout" | "onLayoutChange"> & {
-    lines: readonly DiffHunkLine[];
-    layout: DiffLayout;
-    onLayout: (layout: DiffLayout) => void;
-  },
-): ReactElement | null {
+function PlainDiff(props: SurfaceInput): ReactElement | null {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   return <DiffSurface {...props} bodyRef={bodyRef} />;
 }
 
-export function DiffBlock({ reviewTarget, layout: controlledLayout, defaultLayout = "unified", onLayoutChange, ...props }: DiffBlockProps): ReactElement | null {
+export function DiffBlock({
+  reviewTarget,
+  layout: controlledLayout,
+  defaultLayout = "unified",
+  onLayoutChange,
+  path,
+  contents = null,
+  ...props
+}: DiffBlockProps): ReactElement | null {
   const [ownLayout, setOwnLayout] = useState<DiffLayout>(defaultLayout);
   const layout = controlledLayout ?? ownLayout;
   const onLayout = useCallback(
@@ -738,7 +1018,8 @@ export function DiffBlock({ reviewTarget, layout: controlledLayout, defaultLayou
     },
     [controlledLayout, onLayoutChange],
   );
-  const lines = useMemo(() => parseUnifiedDiffLines(props.unifiedDiff), [props.unifiedDiff]);
-  if (reviewTarget) return <ReviewableDiff {...props} lines={lines} layout={layout} onLayout={onLayout} reviewTarget={reviewTarget} />;
-  return <PlainDiff {...props} lines={lines} layout={layout} onLayout={onLayout} />;
+  const allLines = useMemo(() => parseUnifiedDiffLines(props.unifiedDiff), [props.unifiedDiff]);
+  const view = useDiffView(allLines, props.unifiedDiff, path ?? reviewTarget?.relPath, contents);
+  if (reviewTarget) return <ReviewableDiff {...props} view={view} layout={layout} onLayout={onLayout} reviewTarget={reviewTarget} />;
+  return <PlainDiff {...props} view={view} layout={layout} onLayout={onLayout} />;
 }

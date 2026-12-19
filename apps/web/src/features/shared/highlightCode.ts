@@ -25,6 +25,7 @@ import javascript from "refractor/javascript";
 import json from "refractor/json";
 import jsx from "refractor/jsx";
 import kotlin from "refractor/kotlin";
+import makefile from "refractor/makefile";
 import markdown from "refractor/markdown";
 import markup from "refractor/markup";
 import php from "refractor/php";
@@ -41,7 +42,7 @@ import typescript from "refractor/typescript";
 import yaml from "refractor/yaml";
 
 for (const syntax of [
-  bash, c, cpp, csharp, css, diff, docker, go, graphql, ini, java, javascript, json, jsx, kotlin, markdown, markup, php,
+  bash, c, cpp, csharp, css, diff, docker, go, graphql, ini, java, javascript, json, jsx, kotlin, makefile, markdown, markup, php,
   powershell, python, ruby, rust, scss, sql, swift, toml, tsx, typescript, yaml,
 ]) {
   refractor.register(syntax);
@@ -107,6 +108,7 @@ export type HighlightLanguage =
   | "dockerfile"
   | "diff"
   | "ini"
+  | "makefile"
   | "plain";
 
 type Grammar = Exclude<HighlightLanguage, "html" | "xml" | "shell" | "dockerfile" | "plain"> | "markup" | "bash" | "docker";
@@ -142,6 +144,7 @@ const GRAMMAR: Readonly<Record<Exclude<HighlightLanguage, "plain">, Grammar>> = 
   dockerfile: "docker",
   diff: "diff",
   ini: "ini",
+  makefile: "makefile",
 };
 
 const LANGUAGE_LABELS: Readonly<Record<HighlightLanguage, string>> = {
@@ -175,6 +178,7 @@ const LANGUAGE_LABELS: Readonly<Record<HighlightLanguage, string>> = {
   dockerfile: "Dockerfile",
   diff: "Diff",
   ini: "INI",
+  makefile: "Makefile",
   plain: "Text",
 };
 
@@ -209,6 +213,7 @@ const ALIASES: Readonly<Record<string, HighlightLanguage>> = {
   docker: "dockerfile", dockerfile: "dockerfile", containerfile: "dockerfile",
   diff: "diff", patch: "diff",
   ini: "ini", cfg: "ini", editorconfig: "ini", gitconfig: "ini", npmrc: "ini",
+  makefile: "makefile", make: "makefile", mk: "makefile", mak: "makefile",
 };
 
 export function normalizeHighlightLang(lang?: string): HighlightLanguage {
@@ -237,6 +242,8 @@ const FILE_NAME_LANGUAGES: Readonly<Record<string, HighlightLanguage>> = {
   ".editorconfig": "ini",
   ".npmrc": "ini",
   "tsconfig.json": "json",
+  makefile: "makefile",
+  gnumakefile: "makefile",
 };
 
 /** Language for a repo-relative or absolute file path, by file name first and then extension. */

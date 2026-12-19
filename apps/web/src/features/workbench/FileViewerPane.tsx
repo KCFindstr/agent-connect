@@ -27,7 +27,8 @@ import { CodeLinesView } from "../shared/HighlightedCode";
 import { normalizeAbsoluteLocalPath, workspaceDocumentDirectory } from "../shared/markdownParser";
 import { RichMenuButton } from "../shared/RichContextMenu";
 import { CommentableMarkdown, PreviewModeToggle, SandboxedHtmlDocument } from "../shared/RichDocumentPreview";
-import { pathBasename, pathExtension, useBase64ObjectUrl, useTextObjectUrl } from "../shared/richMedia";
+import { languageForPath } from "../shared/highlightCode";
+import { pathBasename, useBase64ObjectUrl, useTextObjectUrl } from "../shared/richMedia";
 import { useClientQuery } from "../shared/useClientQuery";
 import { runWorkspacePathAction } from "../shared/workspacePathActions";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
@@ -80,6 +81,7 @@ function CommentableFileText({
         focusNonce={focusNonce}
         ariaLabel={file.relPath}
         className="flex-1"
+        toolbar
         containerRef={containerRef}
         selectedRange={review.selectedRange}
         commentedLines={review.commentedLines}
@@ -188,7 +190,7 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
         </div>
       );
     case "text":
-      return source(preview.text, pathExtension(file.relPath));
+      return source(preview.text, languageForPath(file.relPath));
     case "image":
       return (
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-vellum/45 p-4">

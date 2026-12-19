@@ -2,31 +2,38 @@
  * Syntax-highlighted code surfaces built from `highlightCode` tokens as plain React nodes (no HTML
  * injection): the compact chat `CodeBlock` (language, line count, 1-click copy) and the line-numbered
  * `CodeLinesView` used by the workbench file and artifact viewers. Every viewer row carries
- * `data-line={n}` so line-range and comment tools can anchor to it later.
+ * `data-line={n}` so line-range and comment tools can anchor to it later. With `toolbar`, the viewer
+ * gets a compact band: language, line count, wrap, find (Ctrl+F) and copy.
  */
-import { Check, Copy } from "lucide-react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactElement, ReactNode, RefObject } from "react";
+import { Check, Copy, Search, WrapText } from "lucide-react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactElement, ReactNode, RefObject } from "react";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { cx, useLatestRef } from "../../ui";
 import { BidiSafeText, hasHiddenControls } from "./bidiSafe";
 import { writeClipboardText } from "./clipboard";
+import type { FindMark, FindRow } from "./codeFind";
+import { findMarkClass, markFindRanges } from "./codeFind";
+import { CodeFindBar, isFindShortcut, useCodeFind } from "./CodeFindBar";
 import type { HighlightToken } from "./highlightCode";
-import { highlightCode, splitHighlightLines } from "./highlightCode";
+import { highlightCode, highlightLanguageLabel, normalizeHighlightLang, splitHighlightLines } from "./highlightCode";
 
-/** Renders highlight tokens; plain runs stay bare text nodes so long files keep a small DOM. */
-export function HighlightTokens({ tokens, revealControls }: { tokens: readonly HighlightToken[]; revealControls: boolean }): ReactElement {
+type MarkedToken = HighlightToken & { find?: FindMark };
+
+/** Renders highlight tokens (and find marks); plain runs stay bare text nodes so long files keep a small DOM. */
+export function HighlightTokens({ tokens, revealControls }: { tokens: readonly MarkedToken[]; revealControls: boolean }): ReactElement {
   return (
     <>
       {tokens.map((token, index) => {
         const text = revealControls ? <BidiSafeText text={token.text} /> : token.text;
-        return token.kind === "plain" ? (
-          <Fragment key={index}>{text}</Fragment>
-        ) : (
-          <span key={index} className={`hl-${token.kind}`}>
+        const className = cx(token.kind !== "plain" && `hl-${token.kind}`, findMarkClass(token.find));
+        return className ? (
+          <span key={index} className={className}>
             {text}
           </span>
+        ) : (
+          <Fragment key={index}>{text}</Fragment>
         );
       })}
     </>
@@ -180,11 +187,13 @@ export interface CodeLinesViewProps {
   onGutterPointerEnter?: (line: number) => void;
   /** Receives the scroll container, for selection tools that need to find rows inside it. */
   containerRef?: RefObject<HTMLDivElement | null>;
+  /** Adds the viewer band: language and line count, then wrap, find (Ctrl+F) and copy. */
+  toolbar?: boolean;
 }
 
 interface CodeLineRowProps {
   lineNumber: number;
-  tokens: readonly HighlightToken[];
+  tokens: readonly MarkedToken[];
   revealControls: boolean;
   focused: boolean;
   selected: boolean;
@@ -235,6 +244,14 @@ const CodeLineRow = memo(function CodeLineRow({
  * `min-w-full w-max` sheet so long lines scroll horizontally cleanly without clipping while the
  * sticky line-number gutter remains pinned.
  */
+const NO_FIND_ROWS: readonly FindRow[] = [];
+
+function lineText(tokens: readonly HighlightToken[]): string {
+  let text = "";
+  for (const token of tokens) text += token.text;
+  return text;
+}
+
 export function CodeLinesView({
   code,
   lang,
@@ -248,7 +265,10 @@ export function CodeLinesView({
   onGutterPointerDown,
   onGutterPointerEnter,
   containerRef,
+  toolbar = false,
 }: CodeLinesViewProps): ReactElement {
+  const { t } = useI18n();
+  const { copied, copy } = useCopyFeedback();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const setScroller = useCallback(
     (node: HTMLDivElement | null) => {
@@ -268,6 +288,9 @@ export function CodeLinesView({
     return split;
   }, [code, lang]);
   const revealControls = useMemo(() => hasHiddenControls(code), [code]);
+  const [wrap, setWrap] = useState(false);
+  const findRows = useMemo(() => (toolbar ? lines.map((tokens, row) => ({ row, text: lineText(tokens) })) : NO_FIND_ROWS), [toolbar, lines]);
+  const find = useCodeFind(findRows, scrollerRef);
   const first = focusStart !== undefined && focusStart > 0 ? focusStart : undefined;
   const last = first === undefined ? undefined : Math.max(first, focusEnd ?? first);
 
@@ -287,7 +310,7 @@ export function CodeLinesView({
   }, [first, last, focusNonce, lines]);
 
   const style: CSSProperties & Record<"--rc-digits", string> = { "--rc-digits": String(Math.max(2, String(lines.length).length)) };
-  return (
+  const scroller = (
     <div
       ref={setScroller}
       dir="ltr"
@@ -295,18 +318,22 @@ export function CodeLinesView({
       role="region"
       aria-label={ariaLabel}
       style={style}
-      className={cx("rc-code pcr-scroll min-h-0 overflow-auto bg-oak-deep py-1.5 font-mono text-[12.5px] leading-[20px]", className)}
+      className={cx(
+        "rc-code pcr-scroll min-h-0 overflow-auto bg-oak-deep py-1.5 font-mono text-[12.5px] leading-[20px]",
+        toolbar ? "flex-1 outline-none" : className,
+      )}
     >
-      <div className="rc-lines-inner min-w-full w-max">
+      <div className="rc-lines-inner min-w-full w-max" data-wrap={wrap ? "true" : undefined}>
         {lines.map((tokens, index) => {
           const lineNumber = index + 1;
           const focused = first !== undefined && last !== undefined && lineNumber >= first && lineNumber <= last;
           const selected = selectedRange != null && lineNumber >= selectedRange.startLine && lineNumber <= selectedRange.endLine;
+          const ranges = find.ranges.get(index);
           return (
             <CodeLineRow
               key={lineNumber}
               lineNumber={lineNumber}
-              tokens={tokens}
+              tokens={ranges ? markFindRanges(tokens, ranges) : tokens}
               revealControls={revealControls}
               focused={focused}
               selected={selected}
@@ -317,6 +344,37 @@ export function CodeLinesView({
             />
           );
         })}
+      </div>
+    </div>
+  );
+  if (!toolbar) return scroller;
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.defaultPrevented || !isFindShortcut(event)) return;
+    event.preventDefault();
+    find.show();
+  };
+  const language = normalizeHighlightLang(lang);
+  return (
+    <div dir="ltr" className={cx("rc-code flex min-h-0 flex-col bg-oak-deep", className)} onKeyDown={onKeyDown} data-code-viewer="">
+      <div className="rc-code-toolbar pcr-wood-grain @container flex min-w-0 flex-none items-center gap-1.5 px-2 py-0.5 text-[11px] font-bold text-parchment-elevated">
+        <span className="rc-diff-lang flex-none rounded px-1.5 font-mono text-[10.5px] tracking-wide uppercase">{highlightLanguageLabel(language)}</span>
+        <span className="min-w-0 truncate opacity-70">{t("richOutput.code.lines", { count: lines.length })}</span>
+        <span className="ms-auto" />
+        <ConsoleHeaderButton
+          icon={<WrapText />}
+          label={wrap ? t("diff.wrap.on") : t("diff.wrap.off")}
+          labelClassName="@max-[26rem]:sr-only"
+          title={t("diff.wrap.title")}
+          pressed={wrap}
+          onClick={() => setWrap(!wrap)}
+        />
+        <ConsoleHeaderButton icon={<Search />} title={t("find.open")} pressed={find.open} onClick={find.show} />
+        <ConsoleHeaderButton icon={copied ? <Check /> : <Copy />} title={copied ? t("richOutput.code.copied") : t("codeViewer.copyFile")} onClick={() => copy(code)} />
+      </div>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {scroller}
+        <CodeFindBar find={find} returnFocusRef={scrollerRef} />
       </div>
     </div>
   );

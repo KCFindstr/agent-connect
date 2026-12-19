@@ -22,10 +22,10 @@ import { ArtifactFullscreenModal, ArtifactView, canOpenArtifactFullscreen, useAr
 import { ArtifactKindIcon, resolveArtifactProvenance } from "../shared/ArtifactCard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
+import { languageForPath } from "../shared/highlightCode";
 import { workspaceDocumentDirectory } from "../shared/markdownParser";
 import { RichMenuButton } from "../shared/RichContextMenu";
 import { CommentableMarkdown, PreviewModeToggle } from "../shared/RichDocumentPreview";
-import { pathExtension } from "../shared/richMedia";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
 function artifactCommentTarget({ artifactId, sourceRelPath, title }: WhiteboardArtifact): LineCommentTarget {
@@ -44,6 +44,7 @@ function CommentableSource({ artifact, code, lang }: { artifact: WhiteboardArtif
         lang={lang}
         ariaLabel={artifact.title}
         className="flex-1"
+        toolbar
         containerRef={containerRef}
         selectedRange={review.selectedRange}
         commentedLines={review.commentedLines}
@@ -115,7 +116,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
       />
     );
   } else if (content.kind === "text") {
-    body = <CommentableSource artifact={artifact} code={content.text} lang={pathExtension(relPath)} />;
+    body = <CommentableSource artifact={artifact} code={content.text} lang={languageForPath(relPath)} />;
   } else {
     body = (
       <div className="flex min-h-0 flex-1 flex-col p-2">

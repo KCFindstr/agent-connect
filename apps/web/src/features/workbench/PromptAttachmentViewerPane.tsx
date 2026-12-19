@@ -20,11 +20,11 @@ import { ArtifactView, classifyArtifact } from "../shared/artifactPreview";
 import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
+import { languageForPath } from "../shared/highlightCode";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { RichMenuButton } from "../shared/RichContextMenu";
 import { canOpenPromptAttachmentExternally } from "../shared/richMenu";
 import { PreviewModeToggle } from "../shared/RichDocumentPreview";
-import { pathExtension } from "../shared/richMedia";
 import { inferAttachmentKind } from "../whiteboard/questAttachments";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
@@ -151,7 +151,7 @@ function AttachmentContentBody({
     );
   }
   if (content.kind === "text") {
-    return <CodeLinesView code={content.text} lang={pathExtension(title)} ariaLabel={title} className="flex-1" />;
+    return <CodeLinesView code={content.text} lang={languageForPath(title)} ariaLabel={title} className="flex-1" />;
   }
   if (content.kind === "unavailable") {
     return (

@@ -1,9 +1,20 @@
+import { DEMO_REVIEW_FILES, demoReviewPatch } from "../../services/demo/reviewFixtures";
+import { findTextMatches, groupFindMatches, markFindRanges } from "./codeFind";
 import { displayColumns } from "./DiffBlock";
 import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
 import {
   INLINE_DIFF_MAX_CHARS,
+  buildDiffDisplay,
+  buildFullFileContext,
+  computeDiffGaps,
+  diffFindRows,
   diffHeaderPath,
   diffLanguage,
+  expandGapAll,
+  expandGapDown,
+  expandGapUp,
+  fullFileLineTokens,
+  gapHiddenCount,
   highlightDiffLines,
   inlineChangesForLines,
   inlineDiff,
@@ -141,6 +152,113 @@ export function runDiffInlineModelTests(): { passed: number } {
       same(overlay.map((t) => `${t.kind}:${t.text}:${t.changed ? 1 : 0}`), ["keyword:con:0", "keyword:st:1", "plain: x = :0", "plain:12:1", "plain:;:0"]),
       "overlay splits tokens at range edges",
     );
+    passed += 1;
+  }
+
+
+  // 5. Unchanged regions: gaps before, between and after hunks, validated against both files' sizes.
+  const numbered = (count: number, edit: (n: number) => string | string[] = (n) => `const v${n} = ${n};`): string =>
+    `${Array.from({ length: count }, (_, i) => edit(i + 1)).flat().join("\n")}\n`;
+  const twoHunkOld = numbered(60);
+  const twoHunkNew = numbered(60, (n) => (n === 5 ? "const v5 = 500;" : n === 50 ? ["const v50 = 5000;", "const extra = 1;"] : `const v${n} = ${n};`));
+  const twoHunkPatch = [
+    "diff --git a/src/v.ts b/src/v.ts",
+    "--- a/src/v.ts",
+    "+++ b/src/v.ts",
+    "@@ -2,7 +2,7 @@",
+    ...[2, 3, 4].map((n) => ` const v${n} = ${n};`),
+    "-const v5 = 5;",
+    "+const v5 = 500;",
+    ...[6, 7, 8].map((n) => ` const v${n} = ${n};`),
+    "@@ -47,7 +47,8 @@ function tail()",
+    ...[47, 48, 49].map((n) => ` const v${n} = ${n};`),
+    "-const v50 = 50;",
+    "+const v50 = 5000;",
+    "+const extra = 1;",
+    ...[51, 52, 53].map((n) => ` const v${n} = ${n};`),
+  ].join("\n");
+  const twoHunkLines = parseUnifiedDiffLines(twoHunkPatch);
+  {
+    const gaps = computeDiffGaps(twoHunkLines, 60, 61);
+    assert(
+      same(gaps?.map((g) => [g.id, g.edge, g.oldStart, g.newStart, g.count]), [["g0", "start", 1, 1, 1], ["g1", "middle", 9, 9, 38], ["g2", "end", 54, 55, 7]]),
+      `gaps ${JSON.stringify(gaps)}`,
+    );
+    assert(computeDiffGaps(twoHunkLines, 59, 61) === null, "line totals that disagree with the patch disable expansion");
+    assert(computeDiffGaps(parseUnifiedDiffLines(`${twoHunkPatch}\ndiff --git a/b b/b\n+++ b/b\n@@ -1 +1 @@\n-a\n+b`), 60, 61) === null, "multi-file patches never expand");
+    const created = computeDiffGaps(parseUnifiedDiffLines("--- /dev/null\n+++ b/n.ts\n@@ -0,0 +1,2 @@\n+a\n+b"), 0, 2);
+    assert(same(created?.map((g) => g.count), [0, 0]), "a new file has nothing hidden around its only hunk");
+    passed += 1;
+  }
+
+  // 6. Expansion: up / down / all clamp to the gap, and the display swaps hunk headers for bars and revealed rows.
+  {
+    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew, "typescript");
+    assert(context !== null, "contents that match the patch give a context");
+    const middle = context.gaps[1]!;
+    const up = expandGapUp({}, middle);
+    assert(same(up.g1, { top: 0, bottom: 20 }) && gapHiddenCount(middle, up.g1, false) === 18, "expand up reveals 20 lines above the next hunk");
+    const both = expandGapDown(up, middle);
+    assert(same(both.g1, { top: 20, bottom: 18 }) && gapHiddenCount(middle, both.g1, false) === 0, "expand down clamps so the two ends never overlap");
+    assert(same(expandGapAll({}, middle).g1, { top: 38, bottom: 0 }) && gapHiddenCount(middle, undefined, true) === 0, "expand all and full file hide nothing");
+
+    const display = buildDiffDisplay(twoHunkLines, context, up, false);
+    const bars = [...display.gaps.values()].map((view) => `${view.gap.id}:${view.hidden}:${view.section}`);
+    assert(same(bars, ["g0:1:", "g1:18:function tail()", "g2:7:"]), `bars ${bars.join(",")}`);
+    assert(display.lines.every((line) => line.kind !== "header") && display.lines.filter((line) => line.kind === "hunk").every((line) => display.gaps.has(line.index)), "preamble dropped and every hunk header became a bar");
+    const revealed = display.lines.filter((line) => line.index >= context.base);
+    assert(revealed.length === 20 && revealed[0]?.oldLine === 27 && revealed[0].newLine === 27 && revealed[0].text === " const v27 = 27;", "revealed rows carry both line numbers and the new text");
+    assert(revealed.every((line) => line.index === context.base + (line.newLine ?? 0)), "revealed rows have stable, unique indexes");
+    assert(diffChangeBlocks(display.lines).length === 2, "revealed context never merges change runs");
+
+    const full = buildDiffDisplay(twoHunkLines, context, {}, true);
+    assert(full.gaps.size === 0 && full.lines.filter((line) => line.newLine !== null).length === 61 && full.lines.length === 63, "full file shows every new line plus the deletions, with no bars");
+    passed += 1;
+  }
+
+  // 7. Whole-file highlighting: a block comment opened before the hunk still colours the hunk's context.
+  {
+    const oldText = "/* a long\ncomment 2\ncomment 3\ncomment 4\ncomment 5\nend */\nconst x = 1;\n";
+    const newText = oldText.replace("const x = 1;", "const x = 2;");
+    const lines = parseUnifiedDiffLines("@@ -4,4 +4,4 @@\n comment 4\n comment 5\n end */\n-const x = 1;\n+const x = 2;");
+    const context = buildFullFileContext(lines, oldText, newText, "typescript");
+    assert(context !== null, "context builds");
+    const inside = lines[1]!;
+    assert(fullFileLineTokens(context, inside)?.[0]?.kind === "comment", "whole-file tokens know line 4 sits inside a comment");
+    assert((highlightDiffLines(lines, "a.ts").get(1) ?? [])[0]?.kind !== "comment", "hunk-only highlighting cannot know that");
+    assert((fullFileLineTokens(context, lines[4]!) ?? []).some((t) => t.kind === "keyword" && t.text === "const"), "old-side deletion uses the old file's tokens");
+    const stale = buildFullFileContext(lines, oldText, newText.replace("comment 4", "comment four"), "typescript");
+    assert(stale !== null && fullFileLineTokens(stale, inside) === null, "a line that differs from the file falls back to hunk tokens");
+    passed += 1;
+  }
+
+  // 8. Find: case folding, several hits per row, the active hit, token splitting, and which rows are searched.
+  {
+    const rows = [{ row: 0, text: "Foo foo FOO" }, { row: 3, text: "bar" }];
+    const loose = findTextMatches(rows, "foo", false);
+    assert(same(loose.map((m) => [m.row, m.start, m.end]), [[0, 0, 3], [0, 4, 7], [0, 8, 11]]), "case-insensitive hits");
+    assert(same(findTextMatches(rows, "foo", true).map((m) => m.start), [4]) && findTextMatches(rows, "", false).length === 0, "case-sensitive hit; empty query finds nothing");
+    const grouped = groupFindMatches(loose, 1).get(0) ?? [];
+    assert(same(grouped.map((r) => r.active), [false, true, false]), "only the active hit is flagged");
+    const marked = markFindRanges([{ kind: "keyword", text: "Foo " }, { kind: "plain", text: "foo FOO" }], grouped);
+    assert(same(marked.map((t) => `${t.kind}:${t.text}:${t.find ?? 0}`), ["keyword:Foo:1", "keyword: :0", "plain:foo:2", "plain: :0", "plain:FOO:1"]), "marks split tokens and keep colours");
+    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew, "typescript")!;
+    const display = buildDiffDisplay(twoHunkLines, context, {}, false);
+    const searched = diffFindRows(display.lines);
+    assert(searched.length === display.lines.length - display.gaps.size && searched.every((r) => r.row >= 0), "bars are never searched");
+    assert(findTextMatches(searched, "5000", false).length === 1, "finds inside added lines");
+    passed += 1;
+  }
+
+  // 9. Demo fixture: two hunks far apart (35+ unchanged lines between), real contents, and a whitespace-only edit.
+  {
+    const entry = DEMO_REVIEW_FILES.find((file) => file.path === "src/config.ts")!;
+    const patch = demoReviewPatch(entry);
+    const lines = parseUnifiedDiffLines(patch.diff);
+    const context = buildFullFileContext(lines, entry.oldText, entry.newText, "typescript");
+    assert(context !== null && lines.filter((l) => l.kind === "hunk").length >= 2, "demo config diff has 2+ hunks that match its contents");
+    assert(context.gaps.some((gap) => gap.edge === "middle" && gap.count >= 35), "demo hunks are separated by 35+ unchanged lines");
+    assert(demoReviewPatch(entry, true).deletions < patch.deletions, "ignoring whitespace drops the indent-only edit");
     passed += 1;
   }
 

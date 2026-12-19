@@ -1,18 +1,22 @@
 /**
  * One changed file with its kind, path and line counts; its unified diff loads the first time the row
- * opens. Shared by the turn, uncommitted and commit lists of the Changes view.
+ * opens. Shared by the turn, uncommitted and commit lists of the Changes view. Right-clicking the row
+ * shows the shared file menu for its workspace path, plus "Open in Diff Viewer".
  */
 import type { FileDiff, ProjectId, WorkingTreeFile } from "@acr/shared-types";
 import { ChevronDown, FileDiff as FileDiffIcon } from "lucide-react";
-import type { ReactElement, ReactNode } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactElement, ReactNode } from "react";
 import { useEffect, useId, useRef, useState } from "react";
 
+import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
-import type { JewelTone } from "../../ui";
+import type { GuildMenuItem, JewelTone } from "../../ui";
 import { GuildBadge, GuildButton, cx } from "../../ui";
 import type { DiffReviewTarget } from "../shared/DiffBlock";
 import { DiffBlock } from "../shared/DiffBlock";
+import { openRichContextMenu } from "../shared/RichContextMenu";
+import type { RichMenuTarget } from "../shared/richMenu";
 import { pathBasename } from "../shared/richMedia";
 import type { DiffTarget } from "../workbench/diffViewerSource";
 import { openDiffViewer } from "../workbench/diffViewerSource";
@@ -36,6 +40,26 @@ function FilePath({ path, oldPath }: { path: string; oldPath: string | null }): 
       <span className="max-w-full flex-none truncate font-bold text-ink">{path.slice(cut + 1)}</span>
     </span>
   );
+}
+
+/** The right-click menu for a changed file: its workspace path's shared actions, plus the full diff viewer when it has one. */
+export function changedFileMenu(
+  t: TranslateFn,
+  { path, projectId, viewerTarget }: { path: string; projectId: ProjectId; viewerTarget?: DiffTarget | null },
+): { target: RichMenuTarget; extra: GuildMenuItem[] } {
+  const seatId = viewerTarget?.seatId;
+  const target: RichMenuTarget = { kind: "file", path, projectId, ...(seatId ? { seatId } : {}), directory: false };
+  const extra: GuildMenuItem[] = viewerTarget
+    ? [
+        {
+          id: "openInDiffViewer",
+          label: t("changes.openInViewer"),
+          icon: <FileDiffIcon size={13} className="text-oak" />,
+          onSelect: () => openDiffViewer(viewerTarget),
+        },
+      ]
+    : [];
+  return { target, extra };
 }
 
 /** What an open file row shows: its diff, or why there is none. */
@@ -133,9 +157,17 @@ export function FileRow({
     }
     setOpen(next);
   };
+  const canView = viewerTarget !== undefined && !binary && !pruned;
+  const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    const menu = changedFileMenu(t, { path, projectId, viewerTarget: canView ? viewerTarget : null });
+    openRichContextMenu(event, menu.target, { extra: menu.extra });
+  };
   return (
     <li className="min-w-0">
-      <div className="group flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
+      <div
+        className="group flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10"
+        onContextMenu={onContextMenu}
+      >
         <button
           type="button"
           aria-expanded={open}
@@ -156,7 +188,7 @@ export function FileRow({
           )}
           <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("flex-none text-gold-deep transition-transform", open && "rotate-180")} />
         </button>
-        {viewerTarget && !binary && !pruned ? (
+        {canView && viewerTarget ? (
           <GuildButton
             size="xs"
             variant="ghost"

@@ -406,33 +406,51 @@ export function WorkingTreeScopedSections({
   );
 }
 
-function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }): ReactElement {
+/**
+ * What sits under a working tree's header: a short note when there is nothing to list, otherwise the
+ * commit message box first and the Staged / Unstaged cards below it, as in VS Code's Source Control.
+ */
+export function WorkingTreeBody({
+  projectId,
+  seatId,
+  tree,
+  loading,
+  revision,
+  busy,
+  onRunAction,
+  compact = false,
+}: {
+  projectId: ProjectId;
+  seatId?: SeatId;
+  tree: WorkingTreeChanges | null;
+  loading: boolean;
+  revision: number;
+  busy: boolean;
+  onRunAction: ReturnType<typeof useGitActionRunner>["run"];
+  /** Tighter empty-state padding for the stacked project cards. */
+  compact?: boolean;
+}): ReactElement {
   const { t } = useI18n();
+  const note = (text: string): ReactElement => <p className={cx("text-center text-[12.5px] text-ink-muted", compact ? "py-4" : "py-6")}>{text}</p>;
+  if (tree === null) return note(loading ? t("common.loading") : t("changes.failed"));
+  if (!tree.git) return note(t("changes.noGit"));
+  if (tree.files.length === 0 && !tree.truncated) return note(t("changes.clean"));
+  return (
+    <>
+      <GitCommitBox tree={tree} busy={busy} onRunAction={onRunAction} />
+      <WorkingTreeScopedSections projectId={projectId} seatId={seatId} tree={tree} revision={revision} busy={busy} onRunAction={onRunAction} />
+    </>
+  );
+}
+
+function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }): ReactElement {
   const { tree, loading, revision, refresh } = useWorkingTree(seat.projectId, seat.seatId, active);
   const target = useMemo(() => ({ projectId: seat.projectId, seatId: seat.seatId }), [seat.projectId, seat.seatId]);
   const { busy, run } = useGitActionRunner(target, refresh);
   return (
     <div className="flex flex-col gap-1.5">
       <GitWorkingTreeHeader target={target} tree={tree} loading={loading} busy={busy} onRefresh={refresh} onRunAction={run} />
-      {tree === null ? (
-        <p className="py-6 text-center text-[12.5px] text-ink-muted">{loading ? t("common.loading") : t("changes.failed")}</p>
-      ) : !tree.git ? (
-        <p className="py-6 text-center text-[12.5px] text-ink-muted">{t("changes.noGit")}</p>
-      ) : tree.files.length === 0 && !tree.truncated ? (
-        <p className="py-6 text-center text-[12.5px] text-ink-muted">{t("changes.clean")}</p>
-      ) : (
-        <>
-          <WorkingTreeScopedSections
-            projectId={seat.projectId}
-            seatId={seat.seatId}
-            tree={tree}
-            revision={revision}
-            busy={busy}
-            onRunAction={run}
-          />
-          <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
-        </>
-      )}
+      <WorkingTreeBody projectId={seat.projectId} seatId={seat.seatId} tree={tree} loading={loading} revision={revision} busy={busy} onRunAction={run} />
       {tree?.git ? <GitCommitsSection projectId={seat.projectId} seatId={seat.seatId} refreshKey={revision} /> : null}
     </div>
   );
