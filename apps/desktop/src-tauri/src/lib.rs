@@ -185,6 +185,7 @@ pub fn run() {
             ipc_commands::list_git_commits,
             ipc_commands::get_git_commit_detail,
             ipc_commands::get_git_commit_file_diff,
+            ipc_commands::get_diff_file_contents,
             ipc_commands::run_git_action,
             ipc_commands::search_project_files,
             ipc_commands::set_seat_awake,

@@ -744,6 +744,17 @@ pub async fn get_git_commit_file_diff(
 }
 
 #[tauri::command]
+pub async fn get_diff_file_contents(
+    daemon: State<'_, DaemonHandle>,
+    query: DiffFileContentsQuery,
+) -> Result<DiffFileContents, CoreRejection> {
+    daemon
+        .get_diff_file_contents(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn run_git_action(
     daemon: State<'_, DaemonHandle>,
     request: GitActionRequest,

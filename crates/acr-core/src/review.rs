@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_DIFF_LIMIT: usize = 256 * 1024;
 pub const TURN_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+/// Maximum byte length loaded per side when serving full diff file contents for inline expansion.
+pub const MAX_DIFF_FILE_CONTENT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RewindSupport {
@@ -155,6 +157,8 @@ pub struct WorkingTreeFileQuery {
     pub path: String,
     #[serde(default)]
     pub scope: WorkingTreeDiffScope,
+    #[serde(default)]
+    pub ignore_whitespace: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -301,6 +305,44 @@ pub struct GitCommitFileQuery {
     #[serde(flatten)]
     pub commit: GitCommitQuery,
     pub path: String,
+    #[serde(default)]
+    pub ignore_whitespace: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum DiffFileContentsSource {
+    Worktree {
+        #[serde(default)]
+        scope: WorkingTreeDiffScope,
+    },
+    Commit {
+        sha: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFileContentsQuery {
+    #[serde(flatten)]
+    pub tree: WorkingTreeQuery,
+    #[serde(flatten)]
+    pub source: DiffFileContentsSource,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFileContents {
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    pub old_label: String,
+    pub new_label: String,
+    pub old_truncated: bool,
+    pub new_truncated: bool,
+    pub is_binary: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -393,4 +435,83 @@ pub struct GitActionResult {
     pub message: String,
     pub commit_sha: Option<String>,
     pub branch: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_file_contents_query_roundtrips_worktree_and_commit_shapes() {
+        let wt: DiffFileContentsQuery = serde_json::from_value(serde_json::json!({
+            "projectId": "proj-1",
+            "seatId": "seat-1",
+            "source": "worktree",
+            "scope": "staged",
+            "path": "src/main.rs",
+            "oldPath": "src/old.rs"
+        }))
+        .unwrap();
+        assert_eq!(wt.tree.project_id, "proj-1");
+        assert_eq!(wt.tree.seat_id.as_deref(), Some("seat-1"));
+        assert_eq!(
+            wt.source,
+            DiffFileContentsSource::Worktree {
+                scope: WorkingTreeDiffScope::Staged
+            }
+        );
+        assert_eq!(wt.path, "src/main.rs");
+        assert_eq!(wt.old_path.as_deref(), Some("src/old.rs"));
+
+        let wt_default: DiffFileContentsQuery = serde_json::from_value(serde_json::json!({
+            "projectId": "proj-1",
+            "source": "worktree",
+            "path": "README.md"
+        }))
+        .unwrap();
+        assert_eq!(
+            wt_default.source,
+            DiffFileContentsSource::Worktree {
+                scope: WorkingTreeDiffScope::Combined
+            }
+        );
+        assert_eq!(wt_default.old_path, None);
+
+        let commit: DiffFileContentsQuery = serde_json::from_value(serde_json::json!({
+            "projectId": "proj-1",
+            "source": "commit",
+            "sha": "0123456",
+            "path": "a.txt"
+        }))
+        .unwrap();
+        assert_eq!(
+            commit.source,
+            DiffFileContentsSource::Commit {
+                sha: "0123456".to_string()
+            }
+        );
+
+        let contents = DiffFileContents {
+            old_text: Some("a\n".into()),
+            new_text: None,
+            old_label: "HEAD".into(),
+            new_label: "Working Tree".into(),
+            old_truncated: false,
+            new_truncated: true,
+            is_binary: false,
+        };
+        let wire = serde_json::to_value(&contents).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "oldText": "a\n",
+                "newText": null,
+                "oldLabel": "HEAD",
+                "newLabel": "Working Tree",
+                "oldTruncated": false,
+                "newTruncated": true,
+                "isBinary": false
+            })
+        );
+    }
 }

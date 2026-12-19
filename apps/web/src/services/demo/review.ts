@@ -1,4 +1,4 @@
-import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFile, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFile, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
+import type { DiffFileContents, DiffFileContentsQuery, FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFile, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFile, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 
 import { pruneRewoundChatEntries } from "../chatHistory";
 import { DaemonClientError } from "../errors";
@@ -192,6 +192,37 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
     getGitCommitFileDiff({ sha, path, ...query }: GitCommitFileQuery): FileDiff {
       if (!workingTree(query).git) throw new DaemonClientError("NOT_FOUND", "This folder isn't a Git repository");
       return demoCommitFileDiff(ensureRepoState(query.projectId).history, sha, path);
+    },
+    getDiffFileContents(query: DiffFileContentsQuery): DiffFileContents {
+      if (!workingTree(query).git) throw new DaemonClientError("NOT_FOUND", "This folder isn't a Git repository");
+      if (query.source === "commit") {
+        const detail = demoCommitDetail(ensureRepoState(query.projectId).history, query.sha);
+        return {
+          oldText: null,
+          newText: null,
+          oldLabel: detail.parents[0]?.slice(0, 7) ?? "",
+          newLabel: detail.sha.slice(0, 7),
+          oldTruncated: false,
+          newTruncated: false,
+          isBinary: false,
+        };
+      }
+      const scope = query.scope ?? "combined";
+      const [oldLabel, newLabel] =
+        scope === "staged"
+          ? ["HEAD", "Index"]
+          : scope === "unstaged"
+            ? ["Index", "Working Tree"]
+            : ["HEAD", "Working Tree"];
+      return {
+        oldText: null,
+        newText: null,
+        oldLabel,
+        newLabel,
+        oldTruncated: false,
+        newTruncated: false,
+        isBinary: false,
+      };
     },
     listGitBranches(query: WorkingTreeQuery): GitBranchInfo[] {
       const tree = workingTree(query);

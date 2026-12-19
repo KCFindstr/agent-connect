@@ -1,7 +1,11 @@
-use acr_core::artifact_fs::read_no_follow_bounded;
+use acr_core::artifact_fs::{
+    is_symlink_or_reparse, read_no_follow_bounded, reject_symlink_or_reparse_ancestors_existing,
+    PinnedContainmentRoot,
+};
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::policy::Principal;
 use acr_core::review::*;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::{file_mentions::path_segments, repository_inspection::ReviewGit, DaemonHandle};
@@ -101,7 +105,8 @@ impl DaemonHandle {
             .mention_folder(&query.tree.project_id, query.tree.seat_id.as_deref())
             .await?;
         let git = ReviewGit::open(folder).await?.ok_or_else(file_not_found)?;
-        git.file_diff(&query.path, query.scope).await
+        git.file_diff(&query.path, query.scope, query.ignore_whitespace)
+            .await
     }
 
     pub async fn list_git_branches(
@@ -158,7 +163,44 @@ impl DaemonHandle {
         let folder = self
             .mention_folder(&tree.project_id, tree.seat_id.as_deref())
             .await?;
-        crate::git_actions::git_commit_file_diff(folder, &query.commit.sha, &query.path).await
+        crate::git_actions::git_commit_file_diff(
+            folder,
+            &query.commit.sha,
+            &query.path,
+            query.ignore_whitespace,
+        )
+        .await
+    }
+
+    pub async fn get_diff_file_contents(
+        &self,
+        principal: &Principal,
+        query: &DiffFileContentsQuery,
+    ) -> CoreResult<DiffFileContents> {
+        self.require_desktop(principal, None)?;
+        path_segments(&query.path)?;
+        if let Some(old_path) = query.old_path.as_deref() {
+            path_segments(old_path)?;
+        }
+        let folder = self
+            .mention_folder(&query.tree.project_id, query.tree.seat_id.as_deref())
+            .await?;
+        match &query.source {
+            DiffFileContentsSource::Worktree { scope } => {
+                let git = ReviewGit::open(folder).await?.ok_or_else(file_not_found)?;
+                git.diff_file_contents(&query.path, query.old_path.as_deref(), *scope)
+                    .await
+            }
+            DiffFileContentsSource::Commit { sha } => {
+                crate::git_actions::git_commit_diff_file_contents(
+                    folder,
+                    sha,
+                    &query.path,
+                    query.old_path.as_deref(),
+                )
+                .await
+            }
+        }
     }
 
     pub async fn run_git_action(
@@ -196,6 +238,128 @@ impl DaemonHandle {
 
 pub(crate) fn file_not_found() -> CoreError {
     CoreError::rejected(RejectionCode::NotFound, "No change for that workspace file")
+}
+
+pub(crate) enum BoundedBlob {
+    Missing,
+    Truncated { binary: bool },
+    Bytes(Vec<u8>),
+}
+
+const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let probe = &bytes[..bytes.len().min(BINARY_PROBE_BYTES)];
+    if probe.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(probe) {
+        Ok(_) => false,
+        Err(err) if err.error_len().is_none() => false,
+        Err(_) => probe
+            .iter()
+            .any(|&b| b <= 0x07 || (0x0E..=0x1F).contains(&b)),
+    }
+}
+
+pub(crate) fn finalize_diff_file_contents(
+    old: BoundedBlob,
+    new: BoundedBlob,
+    old_label: String,
+    new_label: String,
+) -> DiffFileContents {
+    let old_binary = match &old {
+        BoundedBlob::Bytes(bytes) => is_binary_bytes(bytes),
+        BoundedBlob::Truncated { binary } => *binary,
+        BoundedBlob::Missing => false,
+    };
+    let new_binary = match &new {
+        BoundedBlob::Bytes(bytes) => is_binary_bytes(bytes),
+        BoundedBlob::Truncated { binary } => *binary,
+        BoundedBlob::Missing => false,
+    };
+    let old_truncated = matches!(old, BoundedBlob::Truncated { .. });
+    let new_truncated = matches!(new, BoundedBlob::Truncated { .. });
+    if old_binary || new_binary {
+        return DiffFileContents {
+            old_text: None,
+            new_text: None,
+            old_label,
+            new_label,
+            old_truncated,
+            new_truncated,
+            is_binary: true,
+        };
+    }
+    let decode = |blob: BoundedBlob| -> Option<String> {
+        match blob {
+            BoundedBlob::Missing | BoundedBlob::Truncated { .. } => None,
+            BoundedBlob::Bytes(bytes) => Some(match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            }),
+        }
+    };
+    DiffFileContents {
+        old_text: decode(old),
+        new_text: decode(new),
+        old_label,
+        new_label,
+        old_truncated,
+        new_truncated,
+        is_binary: false,
+    }
+}
+
+pub(crate) fn read_working_tree_blob(root: &Path, name: &str) -> CoreResult<BoundedBlob> {
+    let parts = path_segments(name)?;
+    let path = parts
+        .iter()
+        .fold(PathBuf::from(root), |p, part| p.join(part));
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BoundedBlob::Missing),
+        Err(_) => return Err(file_not_found()),
+    };
+    if is_symlink_or_reparse(&meta) || reject_symlink_or_reparse_ancestors_existing(&path).is_err()
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Refusing to follow symlink outside workspace",
+        ));
+    }
+    if !meta.is_file() {
+        return Ok(BoundedBlob::Missing);
+    }
+    let pinned = PinnedContainmentRoot::open(root).map_err(|_| file_not_found())?;
+    let owned_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+    let (file, _) = match pinned.open_contained_regular_file(&owned_parts) {
+        Ok(opened) => opened,
+        Err(CoreError::Rejected {
+            code: RejectionCode::NotFound,
+            ..
+        }) => return Ok(BoundedBlob::Missing),
+        Err(err) => return Err(err),
+    };
+    if meta.len() > MAX_DIFF_FILE_CONTENT_BYTES as u64 {
+        let mut probe = Vec::new();
+        file.take(BINARY_PROBE_BYTES as u64)
+            .read_to_end(&mut probe)
+            .map_err(|_| file_not_found())?;
+        return Ok(BoundedBlob::Truncated {
+            binary: is_binary_bytes(&probe),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DIFF_FILE_CONTENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| file_not_found())?;
+    if bytes.len() > MAX_DIFF_FILE_CONTENT_BYTES {
+        return Ok(BoundedBlob::Truncated {
+            binary: is_binary_bytes(&bytes),
+        });
+    }
+    Ok(BoundedBlob::Bytes(bytes))
 }
 
 pub(crate) fn untracked_content(root: &Path, name: &str) -> CoreResult<Option<Vec<u8>>> {
@@ -348,6 +512,15 @@ mod tests {
         let commit_file = GitCommitFileQuery {
             commit: commit.clone(),
             path: "src/main.rs".into(),
+            ignore_whitespace: false,
+        };
+        let contents_query = DiffFileContentsQuery {
+            tree: query.clone(),
+            source: DiffFileContentsSource::Worktree {
+                scope: WorkingTreeDiffScope::Combined,
+            },
+            path: "src/main.rs".into(),
+            old_path: None,
         };
         let forbidden = |error: CoreError| error.to_wire_rejection().code;
         assert_eq!(
@@ -367,6 +540,15 @@ mod tests {
             forbidden(
                 daemon
                     .get_git_commit_file_diff(&agent, &commit_file)
+                    .await
+                    .unwrap_err()
+            ),
+            RejectionCode::Forbidden
+        );
+        assert_eq!(
+            forbidden(
+                daemon
+                    .get_diff_file_contents(&agent, &contents_query)
                     .await
                     .unwrap_err()
             ),
@@ -393,6 +575,19 @@ mod tests {
             .get_git_commit_file_diff(&Principal::Desktop, &traversal)
             .await
             .is_err());
+        let bad_contents = DiffFileContentsQuery {
+            old_path: Some("../secret".into()),
+            ..contents_query
+        };
+        assert_eq!(
+            forbidden(
+                daemon
+                    .get_diff_file_contents(&Principal::Desktop, &bad_contents)
+                    .await
+                    .unwrap_err()
+            ),
+            RejectionCode::InvalidInput
+        );
         let wire: GitCommitFileQuery = serde_json::from_value(serde_json::json!({
             "projectId": "p", "seatId": "s", "sha": "abcdef1", "path": "a.txt"
         }))

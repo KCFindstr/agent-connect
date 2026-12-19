@@ -9,8 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use acr_core::review::{
-    FileDiff, GitCommitDetail, GitCommitFile, GitCommitHistory, GitCommitSummary, GitRefDecoration,
-    GitRefKind, WorkingTreeStatus, FILE_DIFF_LIMIT,
+    DiffFileContents, FileDiff, GitCommitDetail, GitCommitFile, GitCommitHistory,
+    GitCommitSummary, GitRefDecoration, GitRefKind, WorkingTreeStatus, FILE_DIFF_LIMIT,
+    MAX_DIFF_FILE_CONTENT_BYTES,
 };
 
 use super::*;
@@ -635,6 +636,7 @@ pub(crate) async fn git_commit_file_diff(
     folder: PathBuf,
     sha: &str,
     path: &str,
+    ignore_whitespace: bool,
 ) -> CoreResult<FileDiff> {
     if !valid_commit_sha(sha) {
         return Err(invalid_input(
@@ -652,16 +654,16 @@ pub(crate) async fn git_commit_file_diff(
         .into_iter()
         .find(|file| file.path == path)
         .ok_or_else(|| not_found("No change for that file in this commit"))?;
-    let mut args = diff_tree_args(
-        &sha,
-        &parents,
-        &[
-            "--patch",
-            "--unified=3",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ],
-    );
+    let mut extra = vec![
+        "--patch",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    if ignore_whitespace {
+        extra.push("-w");
+    }
+    let mut args = diff_tree_args(&sha, &parents, &extra);
     args.push("--");
     args.push(&file.path);
     if let Some(old_path) = &file.old_path {
@@ -677,6 +679,63 @@ pub(crate) async fn git_commit_file_diff(
     );
     diff.truncated |= output.truncated;
     Ok(diff)
+}
+
+async fn read_commit_blob(
+    root: &Path,
+    rev: &str,
+    path: &str,
+) -> CoreResult<crate::review::BoundedBlob> {
+    use crate::review::{is_binary_bytes, BoundedBlob};
+    let spec = format!("{rev}:{path}");
+    let output = run_history(
+        root,
+        &["cat-file", "blob", &spec],
+        MAX_DIFF_FILE_CONTENT_BYTES,
+    )
+    .await?;
+    if output.truncated {
+        return Ok(BoundedBlob::Truncated {
+            binary: is_binary_bytes(&output.stdout),
+        });
+    }
+    if !output.ok {
+        return Ok(BoundedBlob::Missing);
+    }
+    Ok(BoundedBlob::Bytes(output.stdout))
+}
+
+pub(crate) async fn git_commit_diff_file_contents(
+    folder: PathBuf,
+    sha: &str,
+    path: &str,
+    old_path: Option<&str>,
+) -> CoreResult<DiffFileContents> {
+    use crate::review::{finalize_diff_file_contents, BoundedBlob};
+    if !valid_commit_sha(sha) {
+        return Err(invalid_input(
+            "Commit id must be 7 to 40 hexadecimal digits",
+        ));
+    }
+    path_segments(path)?;
+    if let Some(old) = old_path {
+        path_segments(old)?;
+    }
+    let root = open_history_repo(folder)
+        .await?
+        .ok_or_else(|| not_found("This folder isn't a Git repository"))?;
+    let (full_sha, parents) = resolve_commit(&root, sha).await?;
+    let old_label = parents
+        .first()
+        .map(|parent| parent.chars().take(7).collect())
+        .unwrap_or_default();
+    let new_label: String = full_sha.chars().take(7).collect();
+    let old = match parents.first() {
+        Some(parent) => read_commit_blob(&root, parent, old_path.unwrap_or(path)).await?,
+        None => BoundedBlob::Missing,
+    };
+    let new = read_commit_blob(&root, &full_sha, path).await?;
+    Ok(finalize_diff_file_contents(old, new, old_label, new_label))
 }
 
 #[cfg(test)]
@@ -1004,16 +1063,52 @@ mod tests {
         assert_eq!(root.files[0].status, WorkingTreeStatus::Added);
         assert_eq!((root.files[0].additions, root.files[0].deletions), (1, 0));
 
-        let diff = git_commit_file_diff(repo.clone(), &second, "a.txt")
+        let diff = git_commit_file_diff(repo.clone(), &second, "a.txt", false)
             .await
             .unwrap();
         assert!(diff.diff.contains("diff --git a/a.txt b/a.txt"));
         assert!(diff.diff.contains("+two"));
         assert!(!diff.diff.contains("b.txt"));
-        let root_diff = git_commit_file_diff(repo.clone(), &first, "a.txt")
+        let root_diff = git_commit_file_diff(repo.clone(), &first, "a.txt", false)
             .await
             .unwrap();
         assert!(root_diff.diff.contains("+one"));
+
+        // Commit diff file contents: normal commit, root commit, rename, binary.
+        let second_contents = git_commit_diff_file_contents(repo.clone(), &second, "a.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(second_contents.old_label, &first[..7]);
+        assert_eq!(second_contents.new_label, &second[..7]);
+        assert_eq!(second_contents.old_text.as_deref(), Some("one\n"));
+        assert_eq!(second_contents.new_text.as_deref(), Some("one\ntwo\n"));
+        assert!(!second_contents.is_binary);
+
+        let root_contents = git_commit_diff_file_contents(repo.clone(), &first, "a.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(root_contents.old_label, "");
+        assert_eq!(root_contents.new_label, &first[..7]);
+        assert_eq!(root_contents.old_text, None);
+        assert_eq!(root_contents.new_text.as_deref(), Some("one\n"));
+
+        let rename_contents = git_commit_diff_file_contents(
+            repo.clone(),
+            &rename.sha,
+            &detail.files[0].path,
+            detail.files[0].old_path.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rename_contents.old_text.as_deref(), Some("one\ntwo\n"));
+        assert!(rename_contents.new_text.is_some());
+
+        let binary_contents = git_commit_diff_file_contents(repo.clone(), &fourth, "c.bin", None)
+            .await
+            .unwrap();
+        assert!(binary_contents.is_binary);
+        assert_eq!(binary_contents.old_text, None);
+        assert_eq!(binary_contents.new_text, None);
 
         let code = |error: CoreError| error.to_wire_rejection().code;
         for bad in ["--all", "HEAD", "abc", "abc1234~1"] {
@@ -1033,13 +1128,13 @@ mod tests {
         );
         assert_eq!(
             code(
-                git_commit_file_diff(repo.clone(), &second, "c.bin")
+                git_commit_file_diff(repo.clone(), &second, "c.bin", false)
                     .await
                     .unwrap_err()
             ),
             RejectionCode::NotFound
         );
-        assert!(git_commit_file_diff(repo.clone(), &second, "../a.txt")
+        assert!(git_commit_file_diff(repo.clone(), &second, "../a.txt", false)
             .await
             .is_err());
 
@@ -1076,5 +1171,33 @@ mod tests {
         fs::create_dir(&nested).unwrap();
         let history = list_git_commits(nested, 0, 30).await.unwrap();
         assert!(!history.git);
+    }
+
+    #[tokio::test]
+    async fn commit_diff_ignore_whitespace_and_truncates_oversized_blobs() {
+        let scratch = Scratch::new().unwrap();
+        let repo = init_repo(&scratch, "repo").await;
+        commit_file(&repo, "ws.txt", "hello world\n", "base").await;
+        let ws_sha = commit_file(&repo, "ws.txt", "hello    world   \n", "ws only").await;
+
+        let normal = git_commit_file_diff(repo.clone(), &ws_sha, "ws.txt", false)
+            .await
+            .unwrap();
+        assert!(normal.diff.contains("-hello world"));
+        let ignored = git_commit_file_diff(repo.clone(), &ws_sha, "ws.txt", true)
+            .await
+            .unwrap();
+        assert!(!ignored.diff.contains("-hello world"));
+
+        let huge_body = "a".repeat(MAX_DIFF_FILE_CONTENT_BYTES + 256);
+        let huge_sha = commit_file(&repo, "huge.txt", &huge_body, "huge").await;
+        let huge_contents = git_commit_diff_file_contents(repo.clone(), &huge_sha, "huge.txt", None)
+            .await
+            .unwrap();
+        assert!(!huge_contents.is_binary);
+        assert!(!huge_contents.old_truncated);
+        assert!(huge_contents.new_truncated);
+        assert_eq!(huge_contents.old_text, None);
+        assert_eq!(huge_contents.new_text, None);
     }
 }

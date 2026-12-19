@@ -516,6 +516,7 @@ export function createTauriClient(): DaemonClient {
     listGitCommits: (query) => invokeFenced("list_git_commits", { query }),
     getGitCommitDetail: (query) => invokeFenced("get_git_commit_detail", { query }),
     getGitCommitFileDiff: (query) => invokeFenced("get_git_commit_file_diff", { query }),
+    getDiffFileContents: (query) => invokeFenced("get_diff_file_contents", { query }),
     runGitAction: async (request) => {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("run_git_action", { request: { ...request, expectedDaemonEpoch } }, expectedDaemonEpoch);

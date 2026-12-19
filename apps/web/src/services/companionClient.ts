@@ -60,6 +60,7 @@ import {
   isCustomPersona,
   isCustomPersonaList,
   isDeleteCustomPersonaResponse,
+  isDiffFileContents,
   isFileDiff,
   isGitActionResult,
   isGitBranchList,
@@ -1120,6 +1121,10 @@ export function createCompanionClient(): DaemonClient {
       desktopAccessAvailable
         ? send("POST /api/v1/projects/:projectId/git/commit/diff", { params: { projectId: query.projectId }, body: query }, isFileDiff)
         : unsupported(TRANSPORT, "Git commit history"),
+    getDiffFileContents: (query) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/projects/:projectId/git/diff-contents", { params: { projectId: query.projectId }, body: query }, isDiffFileContents)
+        : unsupported(TRANSPORT, "File change review"),
     runGitAction: (request) =>
       desktopAccessAvailable
         ? send(

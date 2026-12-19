@@ -230,7 +230,7 @@ fn git_command(exe: &Path, scratch: &Path) -> tokio::process::Command {
 
 enum GitOutput {
     Finished(bool, Vec<u8>),
-    TooLong,
+    TooLong(Vec<u8>),
 }
 
 pub(crate) async fn run_git(
@@ -239,7 +239,7 @@ pub(crate) async fn run_git(
 ) -> CoreResult<(bool, Vec<u8>)> {
     match run_git_bounded(command, limit).await? {
         GitOutput::Finished(ok, bytes) => Ok((ok, bytes)),
-        GitOutput::TooLong => Err(unavailable()),
+        GitOutput::TooLong(_) => Err(unavailable()),
     }
 }
 
@@ -255,7 +255,10 @@ async fn run_git_bounded(
         .await
         .map_err(|_| unavailable())?;
     if bytes.len() as u64 > limit {
-        return Ok(GitOutput::TooLong);
+        bytes.truncate(bytes.len().min(8 * 1024));
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Ok(GitOutput::TooLong(bytes));
     }
     let status = child.wait().await.map_err(|_| unavailable())?;
     Ok(GitOutput::Finished(status.success(), bytes))
@@ -332,7 +335,7 @@ pub(crate) async fn list_project_files(root: &Path) -> CoreResult<Option<(Vec<u8
 fn file_catalog_output(output: GitOutput) -> CoreResult<Option<(Vec<u8>, bool)>> {
     match output {
         GitOutput::Finished(true, bytes) => Ok(Some((bytes, false))),
-        GitOutput::TooLong => Ok(None),
+        GitOutput::TooLong(_) => Ok(None),
         GitOutput::Finished(false, _) => Err(unavailable()),
     }
 }
@@ -340,7 +343,9 @@ fn file_catalog_output(output: GitOutput) -> CoreResult<Option<(Vec<u8>, bool)>>
 #[cfg(test)]
 #[test]
 fn oversized_git_file_list_selects_folder_walk() {
-    assert!(file_catalog_output(GitOutput::TooLong).unwrap().is_none());
+    assert!(file_catalog_output(GitOutput::TooLong(Vec::new()))
+        .unwrap()
+        .is_none());
 }
 
 pub async fn inspect_repository(input: &str) -> CoreResult<RepositoryInspection> {
@@ -487,7 +492,7 @@ async fn inspect_bounded(
                 Some(dirty)
             }
             // Any listed change is a change, however long the list.
-            Ok(Ok(GitOutput::TooLong)) => Some(true),
+            Ok(Ok(GitOutput::TooLong(_))) => Some(true),
             _ => None,
         };
         Ok(result)
@@ -804,7 +809,27 @@ impl ReviewGit {
     ) -> CoreResult<Option<Vec<u8>>> {
         match tokio::time::timeout(Duration::from_secs(2), run_git_bounded(command, bytes)).await {
             Ok(Ok(GitOutput::Finished(true, data))) => Ok(Some(data)),
-            Ok(Ok(GitOutput::TooLong)) => Ok(None),
+            Ok(Ok(GitOutput::TooLong(_))) => Ok(None),
+            _ => Err(unavailable()),
+        }
+    }
+
+    async fn cat_file_blob(&self, spec: &str) -> CoreResult<crate::review::BoundedBlob> {
+        use crate::review::{is_binary_bytes, BoundedBlob};
+        use acr_core::review::MAX_DIFF_FILE_CONTENT_BYTES;
+        let mut command = self.command()?;
+        command.args(["cat-file", "blob", spec]);
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            run_git_bounded(command, MAX_DIFF_FILE_CONTENT_BYTES as u64),
+        )
+        .await
+        {
+            Ok(Ok(GitOutput::Finished(true, bytes))) => Ok(BoundedBlob::Bytes(bytes)),
+            Ok(Ok(GitOutput::Finished(false, _))) => Ok(BoundedBlob::Missing),
+            Ok(Ok(GitOutput::TooLong(prefix))) => Ok(BoundedBlob::Truncated {
+                binary: is_binary_bytes(&prefix),
+            }),
             _ => Err(unavailable()),
         }
     }
@@ -913,6 +938,7 @@ impl ReviewGit {
         &self,
         path: &str,
         scope: acr_core::review::WorkingTreeDiffScope,
+        ignore_whitespace: bool,
     ) -> CoreResult<acr_core::review::FileDiff> {
         use acr_core::review::{WorkingTreeDiffScope, WorkingTreeStatus, FILE_DIFF_LIMIT};
         let status = self.status().await?.ok_or_else(unavailable)?;
@@ -926,8 +952,11 @@ impl ReviewGit {
                     return Err(crate::review::file_not_found());
                 };
                 let mut command = self.diff_command()?;
-                command.args(["--cached", "--unified=3", "--patch", "--"]);
-                command.arg(&file.path);
+                command.args(["--cached", "--unified=3", "--patch"]);
+                if ignore_whitespace {
+                    command.arg("-w");
+                }
+                command.arg("--").arg(&file.path);
                 if let Some(old_path) = &staged_change.old_path {
                     command.arg(old_path);
                 }
@@ -948,8 +977,11 @@ impl ReviewGit {
                     .map_err(|_| unavailable())?;
                 }
                 let mut command = self.diff_command()?;
-                command.args(["--unified=3", "--patch", "--"]);
-                command.arg(&file.path);
+                command.args(["--unified=3", "--patch"]);
+                if ignore_whitespace {
+                    command.arg("-w");
+                }
+                command.arg("--").arg(&file.path);
                 if let Some(old_path) = &unstaged_change.old_path {
                     command.arg(old_path);
                 }
@@ -976,6 +1008,9 @@ impl ReviewGit {
                     command.arg("--cached");
                 }
                 command.args(["--unified=3", "--patch"]);
+                if ignore_whitespace {
+                    command.arg("-w");
+                }
                 if self.git.has_head {
                     command.arg("HEAD");
                 }
@@ -984,6 +1019,65 @@ impl ReviewGit {
                     command.arg(old_path);
                 }
                 self.bounded_diff(command, FILE_DIFF_LIMIT).await
+            }
+        }
+    }
+
+    pub(crate) async fn diff_file_contents(
+        &self,
+        path: &str,
+        old_path: Option<&str>,
+        scope: acr_core::review::WorkingTreeDiffScope,
+    ) -> CoreResult<acr_core::review::DiffFileContents> {
+        use crate::review::{finalize_diff_file_contents, read_working_tree_blob, BoundedBlob};
+        use acr_core::review::WorkingTreeDiffScope;
+        let old_ref_path = old_path.unwrap_or(path);
+        let read_worktree = |rel_path: String| {
+            let root = self.git.workspace.clone();
+            async move {
+                tokio::task::spawn_blocking(move || read_working_tree_blob(&root, &rel_path))
+                    .await
+                    .map_err(|_| unavailable())?
+            }
+        };
+        match scope {
+            WorkingTreeDiffScope::Staged => {
+                let old = if self.git.has_head {
+                    self.cat_file_blob(&format!("HEAD:{old_ref_path}")).await?
+                } else {
+                    BoundedBlob::Missing
+                };
+                let new = self.cat_file_blob(&format!(":{path}")).await?;
+                Ok(finalize_diff_file_contents(
+                    old,
+                    new,
+                    "HEAD".to_owned(),
+                    "Index".to_owned(),
+                ))
+            }
+            WorkingTreeDiffScope::Unstaged => {
+                let old = self.cat_file_blob(&format!(":{old_ref_path}")).await?;
+                let new = read_worktree(path.to_owned()).await?;
+                Ok(finalize_diff_file_contents(
+                    old,
+                    new,
+                    "Index".to_owned(),
+                    "Working Tree".to_owned(),
+                ))
+            }
+            WorkingTreeDiffScope::Combined => {
+                let old = if self.git.has_head {
+                    self.cat_file_blob(&format!("HEAD:{old_ref_path}")).await?
+                } else {
+                    BoundedBlob::Missing
+                };
+                let new = read_worktree(path.to_owned()).await?;
+                Ok(finalize_diff_file_contents(
+                    old,
+                    new,
+                    "HEAD".to_owned(),
+                    "Working Tree".to_owned(),
+                ))
             }
         }
     }
@@ -1278,7 +1372,8 @@ mod tests {
         assert!(git
             .file_diff(
                 "untracked.txt",
-                acr_core::review::WorkingTreeDiffScope::Unstaged
+                acr_core::review::WorkingTreeDiffScope::Unstaged,
+                false
             )
             .await
             .unwrap()
@@ -1287,14 +1382,16 @@ mod tests {
         assert!(git
             .file_diff(
                 "untracked.txt",
-                acr_core::review::WorkingTreeDiffScope::Staged
+                acr_core::review::WorkingTreeDiffScope::Staged,
+                false
             )
             .await
             .is_err());
         assert!(git
             .file_diff(
                 "../outside",
-                acr_core::review::WorkingTreeDiffScope::Unstaged
+                acr_core::review::WorkingTreeDiffScope::Unstaged,
+                false
             )
             .await
             .is_err());
@@ -1423,7 +1520,7 @@ mod tests {
         status.args(["status", "--porcelain=v1"]);
         assert!(matches!(
             run_git_bounded(status, 1).await.unwrap(),
-            GitOutput::TooLong
+            GitOutput::TooLong(_)
         ));
     }
 
@@ -1541,18 +1638,147 @@ mod tests {
         assert_eq!((unstaged.additions, unstaged.deletions), (2, 0));
 
         let staged_diff = git
-            .file_diff("dual.txt", WorkingTreeDiffScope::Staged)
+            .file_diff("dual.txt", WorkingTreeDiffScope::Staged, false)
             .await
             .unwrap();
         assert!(staged_diff.diff.contains("+staged-line"));
         assert!(!staged_diff.diff.contains("+unstaged-1"));
 
         let unstaged_diff = git
-            .file_diff("dual.txt", WorkingTreeDiffScope::Unstaged)
+            .file_diff("dual.txt", WorkingTreeDiffScope::Unstaged, false)
             .await
             .unwrap();
         assert!(unstaged_diff.diff.contains("+unstaged-1"));
         assert!(unstaged_diff.diff.contains("+unstaged-2"));
         assert!(!unstaged_diff.diff.contains("+staged-line"));
+
+        // Diff file contents across staged, unstaged, and combined scopes.
+        let staged_contents = git
+            .diff_file_contents("dual.txt", None, WorkingTreeDiffScope::Staged)
+            .await
+            .unwrap();
+        assert_eq!(staged_contents.old_label, "HEAD");
+        assert_eq!(staged_contents.new_label, "Index");
+        assert_eq!(staged_contents.old_text.as_deref(), Some("line1\n"));
+        assert_eq!(
+            staged_contents.new_text.as_deref(),
+            Some("line1\nstaged-line\n")
+        );
+        assert!(!staged_contents.is_binary);
+
+        let unstaged_contents = git
+            .diff_file_contents("dual.txt", None, WorkingTreeDiffScope::Unstaged)
+            .await
+            .unwrap();
+        assert_eq!(unstaged_contents.old_label, "Index");
+        assert_eq!(unstaged_contents.new_label, "Working Tree");
+        assert_eq!(
+            unstaged_contents.old_text.as_deref(),
+            Some("line1\nstaged-line\n")
+        );
+        assert_eq!(
+            unstaged_contents.new_text.as_deref(),
+            Some("line1\nstaged-line\nunstaged-1\nunstaged-2\n")
+        );
+
+        let combined_contents = git
+            .diff_file_contents("dual.txt", None, WorkingTreeDiffScope::Combined)
+            .await
+            .unwrap();
+        assert_eq!(combined_contents.old_label, "HEAD");
+        assert_eq!(combined_contents.new_label, "Working Tree");
+        assert_eq!(combined_contents.old_text.as_deref(), Some("line1\n"));
+        assert_eq!(
+            combined_contents.new_text.as_deref(),
+            Some("line1\nstaged-line\nunstaged-1\nunstaged-2\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_diff_ignore_whitespace_and_contents_edge_cases() {
+        use acr_core::review::{WorkingTreeDiffScope, MAX_DIFF_FILE_CONTENT_BYTES};
+        let temp = Scratch::new().unwrap();
+        let workspace = temp.0.join("repo");
+        fs::create_dir(&workspace).unwrap();
+        let exe = git_binary().unwrap();
+        let run = |args: &[&str]| {
+            let mut command = git_command(&exe, &workspace);
+            command.args(args);
+            command
+        };
+        assert!(run_git(run(&["init"]), 4096).await.unwrap().0);
+        assert!(
+            run_git(run(&["config", "user.email", "t@example.com"]), 4096)
+                .await
+                .unwrap()
+                .0
+        );
+        assert!(run_git(run(&["config", "user.name", "Test"]), 4096)
+            .await
+            .unwrap()
+            .0);
+        fs::write(workspace.join("ws.txt"), "hello world\n").unwrap();
+        fs::write(workspace.join("gone.txt"), "old body\n").unwrap();
+        assert!(run_git(run(&["add", "."]), 4096).await.unwrap().0);
+        assert!(run_git(run(&["commit", "-m", "init"]), 4096)
+            .await
+            .unwrap()
+            .0);
+
+        // Whitespace-only edit, deleted file, untracked file, binary file, oversized file.
+        fs::write(workspace.join("ws.txt"), "hello    world   \n").unwrap();
+        fs::remove_file(workspace.join("gone.txt")).unwrap();
+        fs::write(workspace.join("brand-new.txt"), "fresh\n").unwrap();
+        fs::write(workspace.join("pic.bin"), b"\x89PNG\r\n\x1a\n\x00\x01\x02").unwrap();
+        fs::write(
+            workspace.join("huge.txt"),
+            "x".repeat(MAX_DIFF_FILE_CONTENT_BYTES + 128),
+        )
+        .unwrap();
+
+        let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
+
+        let normal = git
+            .file_diff("ws.txt", WorkingTreeDiffScope::Unstaged, false)
+            .await
+            .unwrap();
+        assert!(normal.diff.contains("-hello world"));
+        let ignored = git
+            .file_diff("ws.txt", WorkingTreeDiffScope::Unstaged, true)
+            .await
+            .unwrap();
+        assert!(!ignored.diff.contains("-hello world"));
+
+        let deleted = git
+            .diff_file_contents("gone.txt", None, WorkingTreeDiffScope::Combined)
+            .await
+            .unwrap();
+        assert_eq!(deleted.old_text.as_deref(), Some("old body\n"));
+        assert_eq!(deleted.new_text, None);
+        assert!(!deleted.is_binary);
+
+        let untracked = git
+            .diff_file_contents("brand-new.txt", None, WorkingTreeDiffScope::Unstaged)
+            .await
+            .unwrap();
+        assert_eq!(untracked.old_text, None);
+        assert_eq!(untracked.new_text.as_deref(), Some("fresh\n"));
+
+        let binary = git
+            .diff_file_contents("pic.bin", None, WorkingTreeDiffScope::Combined)
+            .await
+            .unwrap();
+        assert!(binary.is_binary);
+        assert_eq!(binary.old_text, None);
+        assert_eq!(binary.new_text, None);
+
+        let huge = git
+            .diff_file_contents("huge.txt", None, WorkingTreeDiffScope::Combined)
+            .await
+            .unwrap();
+        assert!(!huge.is_binary);
+        assert!(!huge.old_truncated);
+        assert!(huge.new_truncated);
+        assert_eq!(huge.new_text, None);
     }
 }

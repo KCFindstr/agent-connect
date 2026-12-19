@@ -76,6 +76,7 @@ export type WorkingTreeDiffScope = "combined" | "staged" | "unstaged";
 export interface WorkingTreeFileQuery extends WorkingTreeQuery {
   path: string;
   scope?: WorkingTreeDiffScope;
+  ignoreWhitespace?: boolean;
 }
 
 export interface WorkingTreeSideChange {
@@ -161,6 +162,31 @@ export interface GitCommitQuery extends WorkingTreeQuery {
 
 export interface GitCommitFileQuery extends GitCommitQuery {
   path: string;
+  ignoreWhitespace?: boolean;
+}
+
+export type DiffFileContentsQuery =
+  | (WorkingTreeQuery & {
+      source: "worktree";
+      scope?: WorkingTreeDiffScope;
+      path: string;
+      oldPath?: string | null;
+    })
+  | (WorkingTreeQuery & {
+      source: "commit";
+      sha: string;
+      path: string;
+      oldPath?: string | null;
+    });
+
+export interface DiffFileContents {
+  oldText: string | null;
+  newText: string | null;
+  oldLabel: string;
+  newLabel: string;
+  oldTruncated: boolean;
+  newTruncated: boolean;
+  isBinary: boolean;
 }
 
 export interface GitCommitFile {

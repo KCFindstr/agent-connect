@@ -449,7 +449,9 @@ pub async fn list_git_branches(repo_root: PathBuf) -> CoreResult<Vec<GitBranchIn
 mod history;
 mod push;
 
-pub(crate) use history::{git_commit_detail, git_commit_file_diff, list_git_commits};
+pub(crate) use history::{
+    git_commit_detail, git_commit_diff_file_contents, git_commit_file_diff, list_git_commits,
+};
 
 async fn delete_contained_async(
     canonical_root: &Path,

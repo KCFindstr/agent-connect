@@ -28,10 +28,10 @@ use acr_core::persona::{CustomPersona, SeatPersona, SeatPersonaRecord};
 use acr_core::policy::Principal;
 use acr_core::project_actions::{ProjectAction, SaveProjectAction};
 use acr_core::review::{
-    FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail,
-    GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint,
-    RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery,
-    WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery,
+    DiffFileContents, DiffFileContentsQuery, FileDiff, GitActionRequest, GitActionResult,
+    GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery,
+    GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery,
+    TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery,
 };
 use acr_core::runtime::SeatRuntimeSnapshot;
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
@@ -252,6 +252,10 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
         .route(
             "/api/v1/projects/{project_id}/git/commit/diff",
             post(get_git_commit_file_diff_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/git/diff-contents",
+            post(get_diff_file_contents_handler),
         )
         // Phase 3: Confined artifacts & inline HTML frames
         .route(
@@ -1293,6 +1297,22 @@ async fn get_git_commit_file_diff_handler(
     state
         .daemon
         .get_git_commit_file_diff(&principal, &body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn get_diff_file_contents_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(mut body): Json<DiffFileContentsQuery>,
+) -> Result<Json<DiffFileContents>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    body.tree.project_id = project_id;
+    state
+        .daemon
+        .get_diff_file_contents(&principal, &body)
         .await
         .map(Json)
         .map_err(map_error_response)

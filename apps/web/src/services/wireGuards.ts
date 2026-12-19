@@ -577,6 +577,18 @@ export const isTurnChangeSetList: Guard<import("@acr/shared-types").TurnChangeSe
 export const isFileDiff: Guard<import("@acr/shared-types").FileDiff> = (v): v is import("@acr/shared-types").FileDiff =>
   isRecord(v) && isStr(v.diff) && isBool(v.truncated) && isBool(v.pruned);
 
+export const isDiffFileContents: Guard<import("@acr/shared-types").DiffFileContents> = (
+  v,
+): v is import("@acr/shared-types").DiffFileContents =>
+  isRecord(v) &&
+  (v.oldText === null || isStr(v.oldText)) &&
+  (v.newText === null || isStr(v.newText)) &&
+  isStr(v.oldLabel) &&
+  isStr(v.newLabel) &&
+  isBool(v.oldTruncated) &&
+  isBool(v.newTruncated) &&
+  isBool(v.isBinary);
+
 export const isWorkingTreeChanges: Guard<import("@acr/shared-types").WorkingTreeChanges> = (v): v is import("@acr/shared-types").WorkingTreeChanges =>
   isRecord(v) && isBool(v.git) && Array.isArray(v.files) && isBool(v.truncated);
 

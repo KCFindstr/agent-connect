@@ -1,7 +1,7 @@
 import type { BuiltinWakePrompt, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
 export type { ParsedToolCommand, ParsedToolOutput, ToolField } from "@acr/shared-types";
 export type { AutoWakeActiveHours, AutoWakeAudience, AutoWakeLayer, AutoWakeOverride, AutoWakePrompt, AutoWakeSettings, BuiltinWakePrompt, ResolvedAutoWake, WakePromptTemplate } from "@acr/shared-types";
-import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
+import type { DiffFileContents, DiffFileContentsQuery, FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, StoppedChains } from "@acr/shared-types";
 import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, SeatBriefing, TranscriptQuery, TurnQuery, TurnRow, TurnStats, TurnTranscript, UsageQuery, UsageRow } from "@acr/shared-types";
 import type { ApprovalModeOutcome, CreateSeatPresetDraft, ForkSeatRequest, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
@@ -491,6 +491,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   listGitCommits(query: GitCommitHistoryQuery): Promise<GitCommitHistory>;
   getGitCommitDetail(query: GitCommitQuery): Promise<GitCommitDetail>;
   getGitCommitFileDiff(query: GitCommitFileQuery): Promise<FileDiff>;
+  getDiffFileContents(query: DiffFileContentsQuery): Promise<DiffFileContents>;
   runGitAction(request: Omit<GitActionRequest, "expectedDaemonEpoch">): Promise<GitActionResult>;
   searchProjectFiles(request: SearchProjectFilesRequest): Promise<SearchProjectFilesResult>;
   setSeatAwake(seatId: SeatId, awake: boolean): Promise<void>;

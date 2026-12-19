@@ -1134,6 +1134,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     listGitCommits: (query) => respond(() => review.listGitCommits(query)),
     getGitCommitDetail: (query) => respond(() => review.getGitCommitDetail(query)),
     getGitCommitFileDiff: (query) => respond(() => review.getGitCommitFileDiff(query)),
+    getDiffFileContents: (query) => respond(() => review.getDiffFileContents(query)),
     runGitAction: (request) => respond(() => review.runGitAction(request)),
     searchProjectFiles: ({ projectId, seatId, query, limit = 50 }) => respond(() => {
       if (!world.snapshot.projects.some((project) => project.id === projectId) ||
