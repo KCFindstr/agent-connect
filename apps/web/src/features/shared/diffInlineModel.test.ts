@@ -1,3 +1,4 @@
+import { displayColumns } from "./DiffBlock";
 import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
 import {
   INLINE_DIFF_MAX_CHARS,
@@ -38,6 +39,14 @@ export function runDiffInlineModelTests(): { passed: number } {
     assert(same(inlineDiff("alpha beta gamma", "zzz yyy xxx"), { old: [], new: [] }), "unrelated lines have no emphasis");
     const long = "x".repeat(INLINE_DIFF_MAX_CHARS + 1);
     assert(inlineDiff(long, `${long}y`).new.length === 0, "over-long lines skip emphasis");
+    // Pathological 20x950-char single-token replacements must complete quickly and fall back safely.
+    const bigLines: string[] = ["@@ -1,20 +1,20 @@"];
+    for (let i = 0; i < 20; i += 1) bigLines.push(`-${"a".repeat(950)}`);
+    for (let i = 0; i < 20; i += 1) bigLines.push(`+${"b".repeat(950)}`);
+    const t0 = performance.now();
+    const bigInline = inlineChangesForLines(parseUnifiedDiffLines(bigLines.join("\n")));
+    const elapsedMs = performance.now() - t0;
+    assert(elapsedMs < 100 && bigInline.size === 0, `pathological single-token diff took ${elapsedMs.toFixed(1)}ms, size=${bigInline.size}`);
     passed += 1;
   }
 
@@ -81,14 +90,24 @@ export function runDiffInlineModelTests(): { passed: number } {
       "-gone",
     ].join("\n"));
     const shape = buildSplitRows(lines).map((row) =>
-      row.kind === "full" ? `full:${row.line.index}` : `${row.old?.index ?? "_"}|${row.new?.index ?? "_"}${row.change === null ? "" : `#${row.change}`}`,
+      row.kind === "full"
+        ? `full:${row.line.index}`
+        : row.kind === "notice"
+          ? `notice:${row.old?.index ?? "_"}|${row.new?.index ?? "_"}`
+          : `${row.old?.index ?? "_"}|${row.new?.index ?? "_"}${row.change === null ? "" : `#${row.change}`}`,
     );
     assert(same(shape, ["full:0", "1|1", "2|4#0", "3|_", "5|5", "_|6#1", "full:7", "8|_#2"]), `split shape ${shape.join(",")}`);
     const starts = diffChangeBlocks(lines).map((b) => b.start);
     assert(same(starts, [2, 6, 8]), "unified change anchors match the split numbering");
-    const marker = buildSplitRows(parseUnifiedDiffLines("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b"));
-    assert(marker.length === 3 && marker[1]?.kind === "pair" && marker[1].old?.index === 1 && marker[1].new?.index === 3, "no-newline marker keeps a pair together");
-    assert(marker[2]?.kind === "full" && marker[2].line.index === 2, "marker follows its pair as a full row");
+    // Per-side no-newline markers distinguish adding vs removing a trailing newline in Split view.
+    const addedNl = buildSplitRows(parseUnifiedDiffLines("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b"));
+    assert(addedNl.length === 3 && addedNl[1]?.kind === "pair" && addedNl[1].old?.index === 1 && addedNl[1].new?.index === 3, "no-newline marker keeps a pair together");
+    assert(addedNl[2]?.kind === "notice" && addedNl[2].old?.index === 2 && addedNl[2].new === null, "old-side no-newline marker stays on old side");
+    const removedNl = buildSplitRows(parseUnifiedDiffLines("@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file"));
+    assert(removedNl[2]?.kind === "notice" && removedNl[2].old === null && removedNl[2].new?.index === 3, "new-side no-newline marker stays on new side");
+    // Tab-stop and CJK column width estimation.
+    assert(displayColumns("\tab") === 6 && displayColumns("a\tb") === 5, "tabs advance to 4-column stops");
+    assert(displayColumns("中文a") === 5, "CJK glyphs count as 2 columns");
     passed += 1;
   }
 

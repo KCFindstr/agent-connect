@@ -125,7 +125,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   else if (diff) {
     body =
       diff.diff.trim() === "" ? (
-        <Note>{t("diffViewer.empty")}</Note>
+        <Note>{t(diff.truncated ? "changes.truncated" : "diffViewer.empty")}</Note>
       ) : (
         <>
           {query.error !== null ? (

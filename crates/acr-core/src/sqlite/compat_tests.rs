@@ -14,7 +14,7 @@ const ADDITIVE_NEXT: MigrationStep = MigrationStep {
           ALTER TABLE messages ADD COLUMN future_note TEXT;
           ALTER TABLE messages ADD COLUMN future_flag INTEGER NOT NULL DEFAULT 7;
           CREATE INDEX future_messages ON messages(future_note);",
-    min_app_version: "0.1.0",
+    min_app_version: "0.1.1",
 };
 const BREAKING_NEXT: MigrationStep = MigrationStep {
     version: SCHEMA_VERSION + 2,
@@ -228,7 +228,7 @@ async fn databases_without_a_compatibility_number_get_one_unless_they_are_newer(
     let store = SqliteStore::open(&db.path(), false).await.unwrap();
     assert_eq!(
         stored(store.pool(), MIN_APP_VERSION_KEY).await.as_deref(),
-        Some("0.1.0")
+        Some(MIGRATIONS.last().unwrap().min_app_version)
     );
     store.close().await;
     assert!(db.backups().is_empty());

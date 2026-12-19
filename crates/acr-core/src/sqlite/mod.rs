@@ -560,7 +560,8 @@ const MIGRATIONS: &[MigrationStep] = &[
         version: 3,
         name: "0003_town_walls",
         sql: "CREATE TABLE IF NOT EXISTS town_walls (side TEXT NOT NULL CHECK (side IN ('nw', 'ne')), slot INTEGER NOT NULL, style TEXT NOT NULL, PRIMARY KEY (side, slot));",
-        min_app_version: "0.1.0",
+        // Wall edits persist `BuildEditRequest::SetWall` inside `build_undo_log`, which older 0.1.0 builds cannot deserialize.
+        min_app_version: "0.1.1",
     },
 ];
 
@@ -2028,13 +2029,13 @@ mod tests {
             version: v_next,
             name: "test_table",
             sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
-            min_app_version: "0.1.0",
+            min_app_version: MIGRATIONS.last().unwrap().min_app_version,
         });
         steps.push(MigrationStep {
             version: v_next2,
             name: "test_seed",
             sql: "INSERT INTO migration_probe (id, label) VALUES (1, 'upgraded');",
-            min_app_version: "0.1.0",
+            min_app_version: MIGRATIONS.last().unwrap().min_app_version,
         });
 
         apply_pending_migrations(store.pool(), Some(&db), SCHEMA_VERSION, &steps)

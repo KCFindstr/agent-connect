@@ -28,6 +28,13 @@ export interface InlinePairChanges {
 
 /** Lines longer than this skip word emphasis (minified code would only produce noise and cost). */
 export const INLINE_DIFF_MAX_CHARS = 1000;
+/** Tokens longer than this skip character-level refinement. */
+const INLINE_CHAR_DIFF_MAX_CHARS = 300;
+const INLINE_WORD_MAX_EDIT_LENGTH = 200;
+const INLINE_CHAR_MAX_EDIT_LENGTH = 120;
+/** Per-patch aggregate budgets so huge diffs degrade gracefully to line-only highlighting. */
+const INLINE_PATCH_MAX_PAIRS = 250;
+const INLINE_PATCH_MAX_CHARS = 48 * 1024;
 
 /** Content of a parsed diff line, without its one-character `+` / `-` / space prefix. */
 export function diffLineContent(line: DiffHunkLine): string {
@@ -59,7 +66,8 @@ const WHITESPACE = /\s/;
 export function inlineDiff(oldText: string, newText: string): InlinePairChanges {
   const none: InlinePairChanges = { old: [], new: [] };
   if (oldText === newText || oldText.length > INLINE_DIFF_MAX_CHARS || newText.length > INLINE_DIFF_MAX_CHARS) return none;
-  const parts = diffWordsWithSpace(oldText, newText);
+  const parts = diffWordsWithSpace(oldText, newText, { maxEditLength: INLINE_WORD_MAX_EDIT_LENGTH });
+  if (!parts) return none;
   const result: InlinePairChanges = { old: [], new: [] };
   let oldPos = 0;
   let newPos = 0;
@@ -68,10 +76,16 @@ export function inlineDiff(oldText: string, newText: string): InlinePairChanges 
     const part = parts[i]!;
     const next = parts[i + 1];
     // A lone token swap (`-foo123 +foo124`): emphasise only the characters that differ.
-    if (part.removed && next?.added && !WHITESPACE.test(part.value) && !WHITESPACE.test(next.value)) {
-      const chars = diffChars(part.value, next.value);
-      const common = chars.reduce((sum, c) => (c.added || c.removed ? sum : sum + c.value.length), 0);
-      if (common * 2 >= Math.min(part.value.length, next.value.length)) {
+    if (
+      part.removed &&
+      next?.added &&
+      Math.max(part.value.length, next.value.length) <= INLINE_CHAR_DIFF_MAX_CHARS &&
+      !WHITESPACE.test(part.value) &&
+      !WHITESPACE.test(next.value)
+    ) {
+      const chars = diffChars(part.value, next.value, { maxEditLength: INLINE_CHAR_MAX_EDIT_LENGTH });
+      const common = chars ? chars.reduce((sum, c) => (c.added || c.removed ? sum : sum + c.value.length), 0) : 0;
+      if (chars && common * 2 >= Math.min(part.value.length, next.value.length)) {
         let o = oldPos;
         let n = newPos;
         for (const c of chars) {
@@ -106,12 +120,21 @@ export function inlineDiff(oldText: string, newText: string): InlinePairChanges 
 /** Word emphasis for every paired deletion / addition, keyed by line `index`. */
 export function inlineChangesForLines(lines: readonly DiffHunkLine[]): Map<number, InlineRange[]> {
   const out = new Map<number, InlineRange[]>();
+  let pairedLines = 0;
+  let pairedChars = 0;
   for (const block of diffChangeBlocks(lines)) {
     const pairs = Math.min(block.dels.length, block.adds.length);
     for (let i = 0; i < pairs; i += 1) {
       const del = block.dels[i]!;
       const add = block.adds[i]!;
-      const changes = inlineDiff(diffLineContent(del), diffLineContent(add));
+      const oldText = diffLineContent(del);
+      const newText = diffLineContent(add);
+      if (pairedLines >= INLINE_PATCH_MAX_PAIRS || pairedChars + oldText.length + newText.length > INLINE_PATCH_MAX_CHARS) {
+        return out;
+      }
+      pairedLines += 1;
+      pairedChars += oldText.length + newText.length;
+      const changes = inlineDiff(oldText, newText);
       if (changes.old.length > 0) out.set(del.index, changes.old);
       if (changes.new.length > 0) out.set(add.index, changes.new);
     }

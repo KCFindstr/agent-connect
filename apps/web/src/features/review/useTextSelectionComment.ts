@@ -29,6 +29,43 @@ function lineNumber(line: Element | null): number {
   return Number.isSafeInteger(value) && value > 0 ? value : 1;
 }
 
+function extractSameSideSplitText(
+  container: HTMLElement,
+  firstLine: Element,
+  lastLine: Element,
+  side: string,
+  startContainer: Node,
+  startOffset: number,
+  endContainer: Node,
+  endOffset: number,
+): string | null {
+  const cells = Array.from(container.querySelectorAll(`[data-line-text][data-side="${side}"]`));
+  const startIndex = cells.indexOf(firstLine);
+  const endIndex = cells.indexOf(lastLine);
+  if (startIndex < 0 || endIndex < 0) return null;
+  const from = Math.min(startIndex, endIndex);
+  const to = Math.max(startIndex, endIndex);
+  const lines: string[] = [];
+  for (let i = from; i <= to; i += 1) {
+    const cell = cells[i]!;
+    if (cell.getAttribute("data-kind") === "empty") continue;
+    if (cell === firstLine && cell.contains(startContainer)) {
+      const part = document.createRange();
+      part.selectNodeContents(cell);
+      part.setStart(startContainer, startOffset);
+      lines.push(part.toString());
+    } else if (cell === lastLine && cell.contains(endContainer)) {
+      const part = document.createRange();
+      part.selectNodeContents(cell);
+      part.setEnd(endContainer, endOffset);
+      lines.push(part.toString());
+    } else {
+      lines.push(cell.textContent ?? "");
+    }
+  }
+  return lines.join("\n");
+}
+
 function readSelection(container: HTMLElement, range: Range, selected: string): TextSelectionComment | null {
   if (selected.trim().length === 0) return null;
   const { startContainer, endContainer, startOffset, endOffset } = range;
@@ -50,6 +87,13 @@ function readSelection(container: HTMLElement, range: Range, selected: string): 
   if (lastLine && lastLine !== firstLine && endOffset === 0 && lastRoot && !lastRoot.contains(endContainer)) {
     const prev = lastLine.previousElementSibling?.closest("[data-line]");
     if (prev && container.contains(prev)) lastLine = prev;
+  }
+  // In Split diff view, DOM order interleaves old and new cells per row; keep only the selected side's cells.
+  const firstSide = firstLine?.getAttribute("data-side");
+  const lastSide = lastLine?.getAttribute("data-side");
+  if (firstLine && lastLine && firstLine !== lastLine && firstSide && firstSide === lastSide) {
+    const sideText = extractSameSideSplitText(container, firstLine, lastLine, firstSide, startContainer, startOffset, endContainer, endOffset);
+    if (sideText !== null && sideText.trim().length > 0) selected = sideText;
   }
   const beforeRoot = lineTextRoot(firstLine) ?? container;
   let prefix = "";

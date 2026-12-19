@@ -678,11 +678,13 @@ export class TileMapLayer {
     const length = Math.min(sun.length, maxLength);
     const y = ROOM_HEIGHTS.decal * 0.8;
     let index = 0;
-    for (let seg = b.minGz; seg + 1 <= b.maxGz && index < MAX_SUN_SHAFTS; seg += 2) {
-      // Sunlight only pours through window segments.
-      if (resolveWallStyle(this.wallStyles, "nw", wallSlotOf(seg)) !== "wall_window") continue;
-      const gz0 = seg + 0.45;
+    for (let slot = wallSlotOf(b.minGz); slot * 2 < b.maxGz && index < MAX_SUN_SHAFTS; slot += 1) {
+      // Sunlight only pours through window segments, aligned to the same absolute even slots as wallSpritesInSpan.
+      if (resolveWallStyle(this.wallStyles, "nw", slot) !== "wall_window") continue;
+      const seg = slot * 2;
+      const gz0 = Math.max(b.minGz, seg + 0.45);
       const gz1 = Math.min(b.maxGz, seg + 1.55);
+      if (gz1 - gz0 <= 0.05) continue;
       const drift = Math.min(sun.drift, b.maxGz - gz1);
       const p0 = { x: b.minGx, y, z: gz0 };
       const p1 = { x: b.minGx, y, z: gz1 };

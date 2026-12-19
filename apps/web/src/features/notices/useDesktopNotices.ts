@@ -421,6 +421,14 @@ function pendingMatchesTurn(pending: PendingIncoming, turnId?: string): boolean 
   return !turnId || !pending.turnId || pending.turnId === turnId;
 }
 
+/** True only when the thread is still active on the same turn that produced `pending` (not a newer turn). */
+function isPendingTurnStillActive(snapshot: CampusSnapshot | null, threadKey: string, pending: PendingIncoming): boolean {
+  if (!isThreadTurnActive(snapshot, threadKey)) return false;
+  if (!pending.turnId) return true;
+  const activeTurnId = activeTurnIdForThread(snapshot, threadKey);
+  return !activeTurnId || activeTurnId === pending.turnId;
+}
+
 function queueIncomingNotice(threadKey: string, entryId: string, text: string): void {
   clearPendingIncoming(threadKey);
   if (!isReplyAlertOn()) return;
@@ -443,7 +451,7 @@ function queueIncomingNotice(threadKey: string, entryId: string, text: string): 
   };
   entry.timer = setTimeout(() => {
     entry.timer = null;
-    if (isThreadTurnActive(useGuildStore.getState().snapshot, threadKey)) return;
+    if (isPendingTurnStillActive(useGuildStore.getState().snapshot, threadKey, entry)) return;
     deliverIncomingNotice(threadKey, entry.entryId, entry.fallbackText);
   }, IDLE_REPLY_COALESCE_MS);
   pendingIncomingByThread.set(threadKey, entry);
@@ -741,9 +749,9 @@ export function useDesktopNotices(): void {
       for (const childKey of finishedSubagentThreadKeys(previous.snapshot, snapshot)) {
         flushPendingIncomingForThread(childKey);
       }
-      // If a thread started a new turn while a late-coalesce timer was armed, pause the timer until turn end.
+      // Pause a late-coalesce timer only if the same turn is still active; a newer turn must not orphan it.
       for (const [threadKey, pending] of pendingIncomingByThread.entries()) {
-        if (pending.timer !== null && isThreadTurnActive(snapshot, threadKey)) {
+        if (pending.timer !== null && isPendingTurnStillActive(snapshot, threadKey, pending)) {
           cancelPendingTimer(pending);
         }
       }

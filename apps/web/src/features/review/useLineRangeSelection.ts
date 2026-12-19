@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 
 import { normalizeLineRange } from "./commentSelection";
 
-export function useLineRangeSelection() {
+export function useLineRangeSelection(allowTarget?: (anchor: number, target: number) => boolean) {
   const anchor = useRef<number | null>(null);
   const dragAnchor = useRef<number | null>(null);
+  const allowRef = useRef(allowTarget);
+  allowRef.current = allowTarget;
   const [anchorLine, setAnchorLine] = useState<number | null>(null);
   const [range, setRange] = useState<ReturnType<typeof normalizeLineRange> | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -27,7 +29,8 @@ export function useLineRangeSelection() {
 
   function onGutterPointerDown(line: number, event: { shiftKey: boolean; preventDefault?: () => void }): void {
     event.preventDefault?.();
-    const from = event.shiftKey ? anchor.current ?? line : line;
+    const canExtend = event.shiftKey && anchor.current !== null && (!allowRef.current || allowRef.current(anchor.current, line));
+    const from = canExtend ? anchor.current! : line;
     anchor.current = from;
     dragAnchor.current = from;
     setAnchorLine(from);
@@ -36,7 +39,9 @@ export function useLineRangeSelection() {
   }
 
   function onGutterPointerEnter(line: number): void {
-    if (dragAnchor.current !== null) setRange(normalizeLineRange(dragAnchor.current, line));
+    if (dragAnchor.current !== null && (!allowRef.current || allowRef.current(dragAnchor.current, line))) {
+      setRange(normalizeLineRange(dragAnchor.current, line));
+    }
   }
 
   function clearRange(resetAnchor = false): void {

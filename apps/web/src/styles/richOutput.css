@@ -325,6 +325,7 @@
     flex: 1 0 auto;
     padding-inline: 1.35rem 1rem;
     white-space: pre;
+    tab-size: 4;
   }
   /* The +/- sign is generated content, so copying or quoting a line never picks it up. */
   .rc-diff-code[data-kind="add"]::before,
@@ -430,7 +431,12 @@
   .rc-diff-row--split > [data-kind="empty"] {
     background: repeating-linear-gradient(-45deg, var(--rc-diff-empty) 0 1px, transparent 1px 7px);
   }
-  .rc-diff-row--split > .rc-diff-gutter[data-kind="empty"] {
+  .rc-diff-row--split > [data-kind="notice"] {
+    color: var(--rc-gutter);
+    font-style: italic;
+  }
+  .rc-diff-row--split > .rc-diff-gutter[data-kind="empty"],
+  .rc-diff-row--split > .rc-diff-gutter[data-kind="notice"] {
     background-color: var(--rc-gutter-bg);
   }
   .rc-diff-row--split > .rc-diff-code[data-selected="true"] {

@@ -25,6 +25,8 @@ interface PopoverState {
   anchor: ViewportRect;
   startLine: number;
   endLine: number;
+  /** Snapshotted comment range at open time so live diff refreshes never shift an open draft's anchor. */
+  resolvedRange: CommentRange;
   selectedText?: string;
   contextBefore?: string;
   contextAfter?: string;
@@ -55,6 +57,10 @@ export interface ViewerLineCommentsOptions {
   target: LineCommentTarget;
   containerRef: RefObject<HTMLElement | null>;
   enabled?: boolean;
+  /** Changing content revision (e.g. a live turn diff refresh) resets uncommitted gutter ranges without shifting an open popover. */
+  contentKey?: string;
+  /** Constrains gutter range dragging / Shift+click extension (e.g. same side only in split diffs). */
+  allowGutterTarget?: (anchor: number, target: number) => boolean;
   /** For rendered content without numbered rows: maps selected text back to source lines (null keeps the row-derived lines). */
   resolveLines?: (selectedText: string) => { startLine: number; endLine: number } | null;
   toCommentRange?: (range: CommentRange) => CommentRange;
@@ -71,10 +77,20 @@ export interface ViewerLineComments {
   layer: ReactNode;
 }
 
-export function useViewerLineComments({ reviewKey, target, containerRef, enabled = true, resolveLines, toCommentRange, toViewerRange }: ViewerLineCommentsOptions): ViewerLineComments {
+export function useViewerLineComments({
+  reviewKey,
+  target,
+  containerRef,
+  enabled = true,
+  contentKey,
+  allowGutterTarget,
+  resolveLines,
+  toCommentRange,
+  toViewerRange,
+}: ViewerLineCommentsOptions): ViewerLineComments {
   const { t } = useI18n();
   const review = useViewerReview(reviewKey);
-  const { range, dragging, clearRange, onGutterPointerDown, onGutterPointerEnter } = useLineRangeSelection();
+  const { range, dragging, clearRange, onGutterPointerDown, onGutterPointerEnter } = useLineRangeSelection(allowGutterTarget);
   const selection = useTextSelectionComment(containerRef, enabled);
   const [popover, setPopover] = useState<PopoverState | null>(null);
   const wasDragging = useRef(false);
@@ -89,11 +105,18 @@ export function useViewerLineComments({ reviewKey, target, containerRef, enabled
   }, [reviewKey, enabled]);
 
   useEffect(() => {
+    if (contentKey === undefined) return;
+    clearRangeRef.current(true);
+    wasDragging.current = false;
+  }, [contentKey]);
+
+  useEffect(() => {
     if (wasDragging.current && !dragging && range && enabled) {
       const container = containerRef.current;
       const anchor = rowAnchor(container, range.endLine);
       if (anchor && container) {
-        const sides = toCommentRange?.(range).diffSides;
+        const resolvedRange = toCommentRange?.(range) ?? { startLine: range.startLine, endLine: range.endLine };
+        const sides = resolvedRange.diffSides;
         const side = sides?.start === sides?.end ? sides?.start : undefined;
         const last = viewerRow(container, range.endLine);
         let row = viewerRow(container, range.startLine);
@@ -108,7 +131,7 @@ export function useViewerLineComments({ reviewKey, target, containerRef, enabled
           if (row === last) break;
           row = row.nextElementSibling;
         }
-        setPopover({ anchor, ...range, selectedText: selectedText.slice(0, 500) });
+        setPopover({ anchor, ...range, resolvedRange, selectedText: selectedText.slice(0, 500) });
       }
     }
     wasDragging.current = dragging;
@@ -135,17 +158,17 @@ export function useViewerLineComments({ reviewKey, target, containerRef, enabled
   const openSelection = ({ anchorRect, startLine, endLine, selectedText, contextBefore, contextAfter }: TextSelectionComment): void => {
     clearRange();
     const lines = resolveLines?.(selectedText) ?? { startLine, endLine };
-    setPopover({ anchor: anchorRect, ...lines, selectedText, contextBefore, contextAfter });
+    const resolvedRange = toCommentRange?.(lines) ?? lines;
+    setPopover({ anchor: anchorRect, ...lines, resolvedRange, selectedText, contextBefore, contextAfter });
   };
 
   const submit = (body: string): void => {
     if (!popover) return;
-    const { selectedText, contextBefore, contextAfter } = popover;
-    const range = toCommentRange?.(popover) ?? { startLine: popover.startLine, endLine: popover.endLine };
+    const { selectedText, contextBefore, contextAfter, resolvedRange } = popover;
     addViewerComment(reviewKey, {
       ...target,
       id: randomId("rv"),
-      ...range,
+      ...resolvedRange,
       ...(selectedText ? { selectedText } : {}),
       ...(selectedText && contextBefore ? { contextBefore } : {}),
       ...(selectedText && contextAfter ? { contextAfter } : {}),
@@ -160,9 +183,9 @@ export function useViewerLineComments({ reviewKey, target, containerRef, enabled
       {popover === null ? <SelectionCommentTrigger selection={selection} onOpen={openSelection} /> : null}
       {popover !== null ? (
         <LineCommentPopover
-          key={`${reviewKey}:${popover.startLine}:${popover.endLine}:${popover.selectedText ?? ""}`}
+          key={`${reviewKey}:${popover.resolvedRange.startLine}:${popover.resolvedRange.endLine}:${popover.selectedText ?? ""}`}
           anchor={popover.anchor}
-          title={lineBadgeText(t, toCommentRange?.(popover) ?? popover)}
+          title={lineBadgeText(t, popover.resolvedRange)}
           selectedText={popover.selectedText}
           onSubmit={submit}
           onClose={close}

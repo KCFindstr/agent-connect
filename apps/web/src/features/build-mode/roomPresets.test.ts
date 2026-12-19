@@ -799,6 +799,11 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     };
     const unchanged = validateLayoutImport(exportLayoutSnapshot(snapWithRetained, "2026-12-01T00:00:00Z"), snapWithRetained);
     assert(unchanged.ok && unchanged.plan.edits.length === 0, "unchanged round-trip emits 0 edits");
+    const wallOnly = validateLayoutImport(
+      { ...exportLayoutSnapshot(snapWithRetained, "2026-12-01T00:00:00Z"), walls: [{ side: "nw", slot: 0, style: "wall_brick" }] },
+      snapWithRetained,
+    );
+    assert(wallOnly.ok && wallOnly.plan.edits.length === 1 && wallOnly.plan.requiredEditCount === 1 && wallOnly.plan.chunks[0]?.length === 1, "wall-only import reports wall edit in plan.edits and requiredEditCount");
 
     // Demo `set_tile` order independence: painting (0,0) does not reorder tiles and fallback seat home stays identical.
     const noPodSnap: CampusSnapshot = {

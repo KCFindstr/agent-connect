@@ -325,7 +325,7 @@ export function validateLayoutImport(
   }
   return {
     ok: true,
-    plan: { ...plan, chunks },
+    plan: { ...plan, edits, requiredEditCount: edits.length, chunks },
     tileCount: desiredTiles.size,
     decorCount: desiredDecor.length,
   };

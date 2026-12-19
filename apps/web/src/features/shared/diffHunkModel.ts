@@ -80,19 +80,22 @@ export function diffChangeBlocks(lines: readonly DiffHunkLine[]): DiffChangeBloc
 }
 
 /**
- * One row of the side-by-side view: a full-width header / hunk bar, or an old / new pair where a
- * missing side is a placeholder. `change` numbers the first row of each change run.
+ * One row of the side-by-side view: a full-width header / hunk bar, an old / new code pair where a
+ * missing side is a placeholder, or a per-side notice row (e.g. `\ No newline at end of file`).
+ * `change` numbers the first row of each change run.
  */
 export type DiffSplitRow =
   | { kind: "full"; line: DiffHunkLine }
-  | { kind: "pair"; old: DiffHunkLine | null; new: DiffHunkLine | null; change: number | null };
+  | { kind: "pair"; old: DiffHunkLine | null; new: DiffHunkLine | null; change: number | null }
+  | { kind: "notice"; old: DiffHunkLine | null; new: DiffHunkLine | null };
 
 /** Aligns a parsed diff for the split view: context on both sides, each run's i-th deletion beside its i-th addition. */
 export function buildSplitRows(lines: readonly DiffHunkLine[]): DiffSplitRow[] {
   const rows: DiffSplitRow[] = [];
   let dels: DiffHunkLine[] = [];
   let adds: DiffHunkLine[] = [];
-  let markers: DiffHunkLine[] = [];
+  let oldMarker: DiffHunkLine | null = null;
+  let newMarker: DiffHunkLine | null = null;
   let changes = 0;
   const flush = (): void => {
     const count = Math.max(dels.length, adds.length);
@@ -100,10 +103,11 @@ export function buildSplitRows(lines: readonly DiffHunkLine[]): DiffSplitRow[] {
       rows.push({ kind: "pair", old: dels[i] ?? null, new: adds[i] ?? null, change: i === 0 ? changes : null });
     }
     if (count > 0) changes += 1;
-    for (const line of markers) rows.push({ kind: "full", line });
+    if (oldMarker || newMarker) rows.push({ kind: "notice", old: oldMarker, new: newMarker });
     dels = [];
     adds = [];
-    markers = [];
+    oldMarker = null;
+    newMarker = null;
   };
   for (const line of lines) {
     if (line.kind === "del") {
@@ -111,8 +115,13 @@ export function buildSplitRows(lines: readonly DiffHunkLine[]): DiffSplitRow[] {
       dels.push(line);
     } else if (line.kind === "add") {
       adds.push(line);
-    } else if (isNoNewlineMarker(line) && dels.length + adds.length > 0) {
-      markers.push(line);
+    } else if (isNoNewlineMarker(line)) {
+      if (dels.length + adds.length > 0) {
+        if (adds.length > 0) newMarker = line;
+        else oldMarker = line;
+      } else {
+        rows.push({ kind: "notice", old: line, new: line });
+      }
     } else {
       flush();
       rows.push(line.kind === "context" ? { kind: "pair", old: line, new: line, change: null } : { kind: "full", line });

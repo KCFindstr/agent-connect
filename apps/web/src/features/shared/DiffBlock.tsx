@@ -303,6 +303,20 @@ function SplitRow({ row, model, selectedRange, commentedLines, ...callbacks }: S
       </div>
     );
   }
+  if (row.kind === "notice") {
+    return (
+      <div className="rc-diff-row rc-diff-row--split" data-kind="notice">
+        <span className="rc-diff-gutter" aria-hidden="true" data-side="old" data-kind={row.old ? "notice" : "empty"} />
+        <span className="rc-diff-code" data-side="old" data-kind={row.old ? "notice" : "empty"}>
+          {row.old ? <BidiSafeText text={row.old.text} /> : " "}
+        </span>
+        <span className="rc-diff-gutter" aria-hidden="true" data-side="new" data-kind={row.new ? "notice" : "empty"} />
+        <span className="rc-diff-code" data-side="new" data-kind={row.new ? "notice" : "empty"}>
+          {row.new ? <BidiSafeText text={row.new.text} /> : " "}
+        </span>
+      </div>
+    );
+  }
   const slot = (line: DiffHunkLine | null, side: DiffSide): number | null => (line === null ? null : viewerLine(line.index, side));
   const oldSlot = slot(row.old, "old");
   const newSlot = slot(row.new, "new");
@@ -335,19 +349,41 @@ function SplitRow({ row, model, selectedRange, commentedLines, ...callbacks }: S
   );
 }
 
-/** Widest content per side in monospace columns (tabs count as 4), so split columns line up when not wrapping. */
+function isWideCodePoint(cp: number): boolean {
+  return (
+    cp >= 0x1100 &&
+    (cp <= 0x115f ||
+      cp === 0x2329 ||
+      cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      cp >= 0x20000)
+  );
+}
+
+/** Monospace column width of `text` with `tab-size: 4` and East Asian / fullwidth glyphs counted as 2ch. */
+export function displayColumns(text: string): number {
+  let col = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (cp === 9) col += 4 - (col % 4);
+    else col += isWideCodePoint(cp) ? 2 : 1;
+  }
+  return col;
+}
+
+/** Widest content per side in monospace columns, so split columns line up when not wrapping. */
 function splitWidths(rows: readonly DiffSplitRow[]): { old: number; new: number } {
-  const width = (line: DiffHunkLine | null): number => {
-    if (line === null) return 0;
-    const content = diffLineContent(line);
-    let tabs = 0;
-    for (let i = 0; i < content.length; i += 1) if (content.charCodeAt(i) === 9) tabs += 1;
-    return content.length + tabs * 3;
-  };
+  const width = (line: DiffHunkLine | null): number => (line === null ? 0 : displayColumns(diffLineContent(line)));
   let oldMax = 0;
   let newMax = 0;
   for (const row of rows) {
-    if (row.kind !== "pair") continue;
+    if (row.kind === "full") continue;
     oldMax = Math.max(oldMax, width(row.old));
     newMax = Math.max(newMax, width(row.new));
   }
@@ -493,8 +529,10 @@ function DiffToolbar({ model, unifiedDiff, layout, onLayout, wrap, onWrap, curre
   );
 }
 
-interface DiffSurfaceProps extends Omit<DiffBlockProps, "reviewTarget"> {
+interface DiffSurfaceProps extends Omit<DiffBlockProps, "reviewTarget" | "layout" | "defaultLayout" | "onLayoutChange"> {
   lines: readonly DiffHunkLine[];
+  layout: DiffLayout;
+  onLayout: (layout: DiffLayout) => void;
   bodyRef: RefObject<HTMLDivElement | null>;
   selectedRange?: SelectedRange;
   commentedLines?: ReadonlySet<number>;
@@ -507,9 +545,8 @@ function DiffSurface({
   lines,
   className,
   path,
-  layout: controlledLayout,
-  defaultLayout = "unified",
-  onLayoutChange,
+  layout,
+  onLayout,
   fill = false,
   bodyRef,
   selectedRange,
@@ -517,8 +554,6 @@ function DiffSurface({
   onGutterPointerDown,
   onGutterPointerEnter,
 }: DiffSurfaceProps): ReactElement | null {
-  const [ownLayout, setOwnLayout] = useState<DiffLayout>(defaultLayout);
-  const layout = controlledLayout ?? ownLayout;
   const [wrapChoice, setWrapChoice] = useState<boolean | null>(null);
   // Split halves are narrow, so they wrap unless the reader says otherwise.
   const wrap = wrapChoice ?? layout === "split";
@@ -533,10 +568,6 @@ function DiffSurface({
   const handleDown = useCallback<GutterDown>((line, event) => downRef.current?.(line, event), [downRef]);
   const handleEnter = useCallback<GutterEnter>((line) => enterRef.current?.(line), [enterRef]);
 
-  const setLayout = (next: DiffLayout): void => {
-    if (controlledLayout === undefined) setOwnLayout(next);
-    onLayoutChange?.(next);
-  };
   const navigate = (step: 1 | -1): void => {
     if (model.changeCount === 0) return;
     const next = current < 0 ? (step > 0 ? 0 : model.changeCount - 1) : (current + step + model.changeCount) % model.changeCount;
@@ -557,7 +588,7 @@ function DiffSurface({
         model={model}
         unifiedDiff={unifiedDiff}
         layout={layout}
-        onLayout={setLayout}
+        onLayout={onLayout}
         wrap={wrap}
         onWrap={() => setWrapChoice(!wrap)}
         current={current}
@@ -576,7 +607,7 @@ function DiffSurface({
         {splitRows
           ? splitRows.map((row) => (
               <SplitRow
-                key={row.kind === "full" ? row.line.index : `${row.old?.index ?? "_"}:${row.new?.index ?? "_"}`}
+                key={row.kind === "full" ? `f:${row.line.index}` : `${row.kind}:${row.old?.index ?? "_"}:${row.new?.index ?? "_"}`}
                 row={row}
                 model={model}
                 selectedRange={selectedRange}
@@ -633,12 +664,34 @@ function diffRanges(lines: readonly DiffHunkLine[]) {
   };
 }
 
-function ReviewableDiff({ lines, reviewTarget, ...props }: Omit<DiffBlockProps, "reviewTarget"> & { lines: readonly DiffHunkLine[]; reviewTarget: DiffReviewTarget }): ReactElement {
+function sameSplitSide(anchor: number, target: number): boolean {
+  return anchor % 2 === target % 2;
+}
+
+function ReviewableDiff({
+  lines,
+  layout,
+  onLayout,
+  reviewTarget,
+  ...props
+}: Omit<DiffBlockProps, "reviewTarget" | "layout" | "defaultLayout" | "onLayoutChange"> & {
+  lines: readonly DiffHunkLine[];
+  layout: DiffLayout;
+  onLayout: (layout: DiffLayout) => void;
+  reviewTarget: DiffReviewTarget;
+}): ReactElement {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const { reviewKey, title, relPath, projectId } = reviewTarget;
   const target = useMemo<LineCommentTarget>(() => ({ targetKind: "diff", title, ...(relPath === undefined ? {} : { relPath }) }), [title, relPath]);
   const ranges = useMemo(() => diffRanges(lines), [lines]);
-  const review = useViewerLineComments({ reviewKey, target, containerRef: bodyRef, ...ranges });
+  const review = useViewerLineComments({
+    reviewKey,
+    target,
+    containerRef: bodyRef,
+    contentKey: props.unifiedDiff,
+    allowGutterTarget: layout === "split" ? sameSplitSide : undefined,
+    ...ranges,
+  });
   const { className, fill } = props;
   return (
     <div className={cx("min-w-0", fill && "flex min-h-0 flex-1 flex-col", className)}>
@@ -647,6 +700,8 @@ function ReviewableDiff({ lines, reviewTarget, ...props }: Omit<DiffBlockProps, 
         className={undefined}
         path={props.path ?? relPath}
         lines={lines}
+        layout={layout}
+        onLayout={onLayout}
         bodyRef={bodyRef}
         selectedRange={review.selectedRange}
         commentedLines={review.commentedLines}
@@ -659,13 +714,28 @@ function ReviewableDiff({ lines, reviewTarget, ...props }: Omit<DiffBlockProps, 
   );
 }
 
-function PlainDiff(props: Omit<DiffBlockProps, "reviewTarget"> & { lines: readonly DiffHunkLine[] }): ReactElement | null {
+function PlainDiff(
+  props: Omit<DiffBlockProps, "reviewTarget" | "layout" | "defaultLayout" | "onLayoutChange"> & {
+    lines: readonly DiffHunkLine[];
+    layout: DiffLayout;
+    onLayout: (layout: DiffLayout) => void;
+  },
+): ReactElement | null {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   return <DiffSurface {...props} bodyRef={bodyRef} />;
 }
 
-export function DiffBlock({ reviewTarget, ...props }: DiffBlockProps): ReactElement | null {
+export function DiffBlock({ reviewTarget, layout: controlledLayout, defaultLayout = "unified", onLayoutChange, ...props }: DiffBlockProps): ReactElement | null {
+  const [ownLayout, setOwnLayout] = useState<DiffLayout>(defaultLayout);
+  const layout = controlledLayout ?? ownLayout;
+  const onLayout = useCallback(
+    (next: DiffLayout) => {
+      if (controlledLayout === undefined) setOwnLayout(next);
+      onLayoutChange?.(next);
+    },
+    [controlledLayout, onLayoutChange],
+  );
   const lines = useMemo(() => parseUnifiedDiffLines(props.unifiedDiff), [props.unifiedDiff]);
-  if (reviewTarget) return <ReviewableDiff {...props} lines={lines} reviewTarget={reviewTarget} />;
-  return <PlainDiff {...props} lines={lines} />;
+  if (reviewTarget) return <ReviewableDiff {...props} lines={lines} layout={layout} onLayout={onLayout} reviewTarget={reviewTarget} />;
+  return <PlainDiff {...props} lines={lines} layout={layout} onLayout={onLayout} />;
 }
