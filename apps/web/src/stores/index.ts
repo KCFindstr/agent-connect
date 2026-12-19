@@ -117,5 +117,8 @@ export type {
   ParsedChatThreadKey,
 } from "./chatUnreadStore";
 
+export { MAX_BTW_TOOL_ACTIVITIES, askBtw, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
+export type { BtwActions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
+
 export * from "./selectors";
 export * from "./hooks";

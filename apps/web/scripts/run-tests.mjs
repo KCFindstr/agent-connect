@@ -155,6 +155,8 @@ try {
     ["/src/features/shared/ChatTimeline.test.ts", "runChatTimelineTests"],
     ["/src/features/review/peerDiffReview.test.ts", "runPeerDiffReviewTests"],
     ["/src/stores/liveTaskList.test.ts", "runLiveTaskListTests"],
+    ["/src/stores/btwStore.test.ts", "runBtwStoreTests"],
+    ["/src/features/inspector/btwPanel.test.tsx", "runBtwPanelTests"],
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
     ["/src/features/build-mode/wallsAndFurniture.test.ts", "runWallsAndFurnitureTests"],
   ]) {

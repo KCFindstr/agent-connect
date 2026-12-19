@@ -562,3 +562,22 @@ export function replaceRange(value: string, start: number, end: number, insert: 
   const next = `${value.slice(0, start)}${insert}${value.slice(end)}`;
   return { value: next, caret: start + insert.length };
 }
+
+const BTW_DRAFT = /^\/btw(?:\s+([\s\S]*))?$/i;
+
+/**
+ * The side question when Send should open a `/btw` card instead of a turn, `""` for a bare `/btw`, or
+ * `null` to send as usual. A catalog pick wins: another command spelled `/btw` (or an unresolved
+ * duplicate) is never taken over; the plain spelling is the fallback while the catalog is not loaded.
+ */
+export function btwQuestionFor(
+  draft: string,
+  match: CommandMatch | null,
+  { commandSeatId, plain, enabled }: { commandSeatId: string | null; plain: boolean; enabled: boolean },
+): string | null {
+  if (plain || commandSeatId === null || !enabled) return null;
+  if (match?.kind === "match") return match.entry.commandId === "btw" ? match.args.trim() : null;
+  if (match?.kind === "ambiguous") return null;
+  const found = BTW_DRAFT.exec(draft.trim());
+  return found ? (found[1] ?? "").trim() : null;
+}

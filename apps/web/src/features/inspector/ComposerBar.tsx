@@ -7,7 +7,7 @@
  * a running turn.
  */
 import type { DispatchTarget, QuickPromptTemplate, SeatId } from "@acr/shared-types";
-import { ArchiveRestore, AtSign, ListPlus, Paperclip, SendHorizontal, Sparkles, Square, Type, X } from "lucide-react";
+import { ArchiveRestore, AtSign, ListPlus, MessageCircleQuestion, Paperclip, SendHorizontal, Sparkles, Square, Type, X } from "lucide-react";
 import type { DragEvent, ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
@@ -44,6 +44,8 @@ export interface ComposerBarProps {
   autoFocus?: boolean;
   onSubmitted?: () => void;
   onEscape?: () => boolean;
+  /** A `/btw` side question was opened for this seat. */
+  onBtw?: (seatId: SeatId) => void;
   className?: string;
 }
 
@@ -57,12 +59,13 @@ export function ComposerBar({
   autoFocus = false,
   onSubmitted,
   onEscape,
+  onBtw,
   className,
 }: ComposerBarProps): ReactElement {
   const { t } = useI18n();
   const enterToSend = useUiStore((state) => state.enterToSend);
   const listId = useId();
-  const composer = useComposer({ target, commandSeatId, surface: compact ? "quick" : "panel", onSubmitted, onEscape });
+  const composer = useComposer({ target, commandSeatId, surface: compact ? "quick" : "panel", onSubmitted, onEscape, onBtw });
   const { suggestions, activeIndex } = composer;
   const open = suggestions !== null;
   const seatId = target.kind === "seat" ? target.seatId : null;
@@ -73,8 +76,15 @@ export function ComposerBar({
   const canStop = useGuildStore((state) => state.capabilities.interruptTurn);
   const interruptSeat = useGuildStore((state) => state.interruptSeat);
   const stopping = !compact && composer.running && composer.empty && canStop && seatId !== null;
-  const SendIcon = stopping ? Square : composer.running ? ListPlus : SendHorizontal;
-  const sendLabel = stopping ? t("inspector.interrupt") : composer.running ? t("composer.queue.add") : t(enterToSend ? "composer.send.enter" : "composer.send.ctrlEnter");
+  // `/btw` never waits in the queue: it runs at once beside the turn, so it never reads "Queue".
+  const SendIcon = stopping ? Square : composer.wouldAskBtw ? MessageCircleQuestion : composer.running ? ListPlus : SendHorizontal;
+  const sendLabel = stopping
+    ? t("inspector.interrupt")
+    : composer.wouldAskBtw
+      ? t("btw.composer.send")
+      : composer.running
+        ? t("composer.queue.add")
+        : t(enterToSend ? "composer.send.enter" : "composer.send.ctrlEnter");
   const hasFiles = (event: DragEvent): boolean => attachments.supported && event.dataTransfer.types.includes("Files");
   useAutosizeTextarea(composer.textareaRef, composer.value);
 
@@ -266,10 +276,10 @@ export function ComposerBar({
           onPrefillCompact={seat ? () => composer.prefill("/compact") : null}
         />
       )}
-      {composer.wouldInvokeCommand && suggestions?.kind !== "command" ? (
+      {(composer.wouldInvokeCommand || composer.wouldAskBtw) && suggestions?.kind !== "command" ? (
         // The plain-text escape stays reachable for the whole draft, arguments included (P1-07).
         <div className="flex flex-wrap items-center gap-1.5 px-1 leading-none">
-          <span className="text-[11px] font-bold text-ink-muted">{t("composer.willInvoke")}</span>
+          <span className="text-[11px] font-bold text-ink-muted">{t(composer.wouldAskBtw ? "btw.composer.hint" : "composer.willInvoke")}</span>
           <GuildButton size="xs" variant="ghost" leadingIcon={<Type />} disabled={composer.busy} onMouseDown={(event) => event.preventDefault()} onClick={composer.sendPlain}>
             {t("composer.sendPlain")}
           </GuildButton>

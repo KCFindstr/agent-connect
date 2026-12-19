@@ -28,7 +28,7 @@ import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention, sortMentionDirectory } from "../../../services";
-import { originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import { askBtw, originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
 import type { ScopeOrigin } from "../../../stores/guild/support";
 import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
@@ -39,6 +39,7 @@ import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy
 import type { SelectedCommand } from "./composerModel";
 import {
   argumentSpan,
+  btwQuestionFor,
   detectToken,
   filterArtifacts,
   filterCommands,
@@ -163,6 +164,8 @@ export interface ComposerOptions {
   onSubmitted?: () => void;
   /** Return true when Escape was handled (e.g. collapse the quick prompt). */
   onEscape?: () => boolean;
+  /** A `/btw` side question was opened for this seat (e.g. show the card it streams into). */
+  onBtw?: (seatId: SeatId) => void;
 }
 
 export interface ComposerController {
@@ -194,6 +197,8 @@ export interface ComposerController {
   submitFirstBatch: () => void;
   /** Send would invoke a `/` command (the plain-text escape must stay visible). */
   wouldInvokeCommand: boolean;
+  /** Send would open a read-only `/btw` side question now, beside any running turn, instead of queueing. */
+  wouldAskBtw: boolean;
   acceptCommand: (entry: CommandEntry) => void;
   acceptMention: (entry: MentionDirectoryEntry) => void;
   acceptFile: (file: ProjectFile) => void;
@@ -218,7 +223,7 @@ export interface ComposerController {
   };
 }
 
-export function useComposer({ target, commandSeatId, surface, onSubmitted, onEscape }: ComposerOptions): ComposerController {
+export function useComposer({ target, commandSeatId, surface, onSubmitted, onEscape, onBtw }: ComposerOptions): ComposerController {
   const { t } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
@@ -253,6 +258,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const hydration = useGuildStore((state) => state.hydration);
   const refreshCommandCatalog = useGuildStore((state) => state.refreshCommandCatalog);
   const canComplete = useGuildStore((state) => state.capabilities.commandCompletion);
+  const canAskBtw = useGuildStore((state) => state.capabilities.btwQuestion);
   const snapshot = useGuildStore((state) => state.snapshot);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const invokeSlashCommand = useGuildStore((state) => state.invokeSlashCommand);
@@ -314,6 +320,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     () => (commandSeatId && catalog ? matchCommandInvocation(value, runnable, activeSelection) : null),
     [commandSeatId, catalog, runnable, value, activeSelection],
   );
+  const wouldAskBtw = btwQuestionFor(value, invocation, { commandSeatId, plain: false, enabled: canAskBtw }) !== null;
   const token = useMemo(() => detectToken(value, caret), [value, caret]);
   const { items: files, truncated } = useProjectFiles(projectId, originSeatId, token.kind === "mention" && !dismissed ? token.query : null);
   const wantsArtifacts = (token.kind === "artifact" || token.kind === "mention") && !dismissed;
@@ -532,6 +539,31 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       const text = written.trim();
       if (!ready || (text === "" && current.files.length === 0 && !hasReviewContext(current)) || !tryAcquireDraftSendLock(draft)) return;
       const match = asPlainText ? null : invocation;
+      const btwQuestion = btwQuestionFor(text, match, { commandSeatId, plain: asPlainText, enabled: canAskBtw });
+      if (btwQuestion !== null && commandSeatId !== null) {
+        // A side question runs at once in a read-only fork: no turn, no queue, nothing in the chat.
+        releaseDraftSendLock(draft);
+        if (current.files.length || current.artifactMentions.length || hasReviewContext(current)) {
+          pushToast({ tone: "warning", title: t("composer.commandContext") });
+          return;
+        }
+        resetHistoryBrowse();
+        setSelected(null);
+        setAmbiguous(null);
+        if (btwQuestion === "") {
+          // A bare `/btw` hands focus to the card's own ask field, so the draft clears without refocusing.
+          writeDraft(draft, { text: "" });
+          setCaret(0);
+          setActiveIndex(0);
+          setDismissed(false);
+        } else {
+          applyValue("", 0);
+          recordPromptHistory(threadKey, written);
+        }
+        askBtw(commandSeatId, btwQuestion);
+        onBtw?.(commandSeatId);
+        return;
+      }
       if (match?.kind === "ambiguous") {
         releaseDraftSendLock(draft);
         // Same spelling, several commands: the user must pick, never guess.
@@ -630,7 +662,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         onSubmitted?.();
       }
     },
-    [ready, invocation, catalog, selected, applyValue, resetHistoryBrowse, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
+    [ready, invocation, catalog, selected, applyValue, resetHistoryBrowse, commandSeatId, canAskBtw, onBtw, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -792,6 +824,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     firstBatchCount: ready ? firstBatchCount : 0,
     submitFirstBatch: () => void send(!isNativeTurnInvocation, true),
     wouldInvokeCommand: invocation !== null,
+    wouldAskBtw,
     acceptCommand,
     acceptMention,
     acceptFile,

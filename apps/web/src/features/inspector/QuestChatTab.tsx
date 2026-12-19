@@ -21,6 +21,7 @@ import { draftKey } from "./composer/drafts";
 import { editResendChatMessage } from "./composer/editResendMessage";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
+import { BtwPanel } from "./BtwPanel";
 import { LiveTaskListBar } from "./LiveTaskListBar";
 import { UndoTurnButton, useRewindPoints } from "./UndoTurn";
 
@@ -144,6 +145,8 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
   const runtime = useRuntime(child ? null : seat.seatId);
   const taskList = runtime?.activeTaskList ?? null;
   const backgroundTasks = runtime?.backgroundTasks ?? [];
+  const canAskBtw = useGuildStore((state) => state.capabilities.btwQuestion);
+  const richContext = useMemo(() => ({ projectId: seat.projectId, seatId: seat.seatId }), [seat.projectId, seat.seatId]);
   if (!target) {
     return (
       <p role="note" className="w-full rounded-xl border-2 border-dashed border-lavender/60 px-2.5 py-1.5 text-[12px] text-ink-soft">
@@ -169,6 +172,7 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
       {child ? null : <LaunchRejectionNote seat={seat} />}
       {!child && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={seat.seatId} tasks={backgroundTasks} /> : null}
       {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} /> : null}
+      {!child && canAskBtw ? <BtwPanel seatId={seat.seatId} richContext={richContext} /> : null}
       <ComposerBar
         key={child?.childId ?? seat.seatId}
         target={target}

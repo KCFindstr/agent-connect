@@ -44,6 +44,7 @@ import { incomingToastKey, isNotifiableAgentMessage, useChatUnreadStore } from "
 import { useWhiteboardDraftStore } from "../../features/whiteboard/whiteboardDrafts";
 import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
+import { useBtwStore } from "../btwStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat } from "../selectors";
 import type { BuildOverlay } from "./buildOverlay";
@@ -277,6 +278,7 @@ export function createConnectionActions(
     settingsOverlay.clear();
     dismissRemoteLocaleSync();
     useWhiteboardDraftStore.getState().resetAll();
+    useBtwStore.getState().resetAll();
     return {
       snapshot: null,
       confirmedEpoch: null,
@@ -731,6 +733,9 @@ export function createConnectionActions(
             activeTaskList: event.taskList,
           })) };
         });
+        return;
+      case "btw_updated":
+        useBtwStore.getState().applyBtwEvent(event);
         return;
       case "seat_background_tasks_updated":
         set((state) => {

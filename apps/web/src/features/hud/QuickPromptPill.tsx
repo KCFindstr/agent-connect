@@ -180,6 +180,11 @@ export function QuickPromptPill(): ReactElement {
         compact
         autoFocus
         onSubmitted={() => setExpanded(false)}
+        // The side-question card lives above the seat's own composer: open it there.
+        onBtw={(seatId) => {
+          setExpanded(false);
+          useUiStore.getState().openInspector(seatId, { tab: "chat" });
+        }}
         onEscape={() => {
           setExpanded(false);
           return true;

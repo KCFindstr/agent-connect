@@ -19,6 +19,7 @@ import { draftKey } from "../inspector/composer/drafts";
 import { editResendChatMessage } from "../inspector/composer/editResendMessage";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
 import { BackgroundTasksBar } from "../inspector/BackgroundTasksBar";
+import { BtwPanel } from "../inspector/BtwPanel";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { pendingTurnSince } from "../shared/workSummary";
@@ -46,6 +47,7 @@ export function MobileChatTab(): ReactElement {
   const chosen = usePocketStore((state) => state.chatTarget);
   const setChatTarget = usePocketStore((state) => state.setChatTarget);
   const runtimeDetail = useGuildStore((state) => state.capabilities.runtimeDetail);
+  const canAskBtw = useGuildStore((state) => state.capabilities.btwQuestion);
   const seats = useMemo(() => liveSeats(snapshot), [snapshot]);
 
   const options = useMemo<GuildSelectOption<string>[]>(() => {
@@ -181,6 +183,7 @@ export function MobileChatTab(): ReactElement {
       <div className="sticky bottom-0 z-20 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
         {target.kind === "seat" && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={target.seatId} tasks={backgroundTasks} className="mb-2" /> : null}
         {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} className="mb-2" /> : null}
+        {target.kind === "seat" && canAskBtw ? <BtwPanel seatId={target.seatId} richContext={richContext} compact className="mb-2" /> : null}
         {composer.dispatch ? (
           <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />
         ) : (

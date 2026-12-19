@@ -77,7 +77,7 @@ function usableContents(contents: DiffFileContents | null): DiffSideContents | n
 }
 
 /** Stage (from Unstaged) or Unstage (from Staged), then follow the file if it still has a change in the opposite scope. */
-function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null }): ReactElement | null {
+function StageToggle({ tab, target, oldPath, disabled }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null; disabled: boolean }): ReactElement | null {
   const { t } = useI18n();
   const repo = useMemo(() => ({ projectId: target.projectId, ...(target.seatId ? { seatId: target.seatId } : {}) }), [target.projectId, target.seatId]);
   const noop = useCallback(() => {}, []);
@@ -147,7 +147,7 @@ function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: Diff
     if (group) useUiStore.getState().closeWorkbenchTab(group.id, tab.id);
   };
   return (
-    <GuildButton size="xs" variant="ghost" iconOnly aria-label={label} title={label} disabled={busy} onClick={() => void toggle()}>
+    <GuildButton size="xs" variant="ghost" iconOnly aria-label={label} title={label} disabled={busy || disabled} onClick={() => void toggle()}>
       {staging ? <Plus /> : <Minus />}
     </GuildButton>
   );
@@ -246,7 +246,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
       ) : null}
       {target ? (
         <>
-          <StageToggle tab={tab} target={target} oldPath={oldPath} />
+          <StageToggle tab={tab} target={target} oldPath={oldPath} disabled={diff === null} />
           <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} disabled={query.loading} onClick={refresh}>
             <RotateCw className={query.loading ? "animate-spin" : undefined} />
           </GuildButton>

@@ -447,21 +447,21 @@
   .rc-diff-toolbar {
     flex-wrap: wrap;
   }
-  @container (max-width: 46rem) {
+  @container (width < 46rem) {
     .rc-diff-toolbar .rc-tool-btn:has(> [class*="max-[46rem]:sr-only"]) {
       width: 1.625rem;
       gap: 0;
       padding-inline: 0;
     }
   }
-  @container (max-width: 38rem) {
+  @container (width < 38rem) {
     .rc-diff-toolbar .rc-tool-btn:has(> [class*="max-[38rem]:sr-only"]) {
       width: 1.625rem;
       gap: 0;
       padding-inline: 0;
     }
   }
-  @container (max-width: 30rem) {
+  @container (width < 30rem) {
     .rc-diff-toolbar .rc-tool-btn {
       width: 1.625rem;
       gap: 0;
