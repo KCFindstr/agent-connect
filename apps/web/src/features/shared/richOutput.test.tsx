@@ -65,6 +65,11 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert(html.includes('class="hl-keyword"'), "keywords highlighted");
     assert(html.includes("rc-code") && html.includes("2 lines"), "theme-aware surface with line count");
     assert(html.includes("Copy"), "copy button");
+    assert(html.includes("rc-viewer-card") && html.includes("rc-viewer-bar") && html.includes("rc-tool-btn"), "shares the viewer card, toolbar and pill button");
+    assert(html.includes('class="rc-viewer-chip flex-none">TypeScript<'), "language chip uses the viewer label");
+    assert(!html.includes("pcr-wood-grain"), "no console wood band over chat code");
+    const unknown = renderToStaticMarkup(<MarkdownLite text={"```mermaid\ngraph TD\n```"} />);
+    assert(unknown.includes(">mermaid<"), "unknown fence tags keep their own label");
     assert(!html.includes("<iframe"), "a plain code fence is never an embed");
     passed += 1;
   }

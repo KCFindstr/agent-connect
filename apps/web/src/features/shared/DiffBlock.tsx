@@ -49,7 +49,7 @@ import { DiffOverviewRuler, rulerRuns } from "./DiffOverviewRuler";
 import { useCopyFeedback } from "./HighlightedCode";
 import type { HighlightLanguage, HighlightToken } from "./highlightCode";
 import { highlightLanguageLabel } from "./highlightCode";
-import { VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
+import { VIEWER_CARD_CLASS, VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
 
 export interface DiffStats {
   added: number;
@@ -737,6 +737,7 @@ function DiffToolbar({ view, unifiedDiff, layout, onLayout, wrap, onWrap, curren
       <ViewerToolButton
         icon={copied ? <Check /> : <Copy />}
         title={copied ? t("richOutput.code.copied") : t("diff.copy")}
+        confirmed={copied}
         onClick={() => copy(unifiedDiff)}
       />
     </div>
@@ -915,7 +916,7 @@ function DiffSurface({
     <div
       dir="ltr"
       onKeyDown={fullViewer ? onKeyDown : undefined}
-      className={cx("rc-diff", fill ? "rc-diff--pane flex min-h-0 flex-1 flex-col" : "rc-diff--card", className)}
+      className={cx("rc-diff", fill ? "rc-diff--pane flex min-h-0 flex-1 flex-col" : VIEWER_CARD_CLASS, className)}
     >
       <DiffToolbar
         view={view}

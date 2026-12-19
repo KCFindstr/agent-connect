@@ -1,12 +1,12 @@
 /**
  * Syntax-highlighted code surfaces built from `highlightCode` tokens as plain React nodes (no HTML
- * injection): the compact chat `CodeBlock` (language, line count, 1-click copy) and the line-numbered
+ * injection): the compact chat `CodeBlock` (viewer card: language, line count, 1-click copy) and the line-numbered
  * `CodeLinesView` used by the workbench file and artifact viewers. Every viewer row carries
  * `data-line={n}` so line-range and comment tools can anchor to it later. With `toolbar`, the viewer
  * gets a compact band: language, line count, wrap, find (Ctrl+F) and copy.
  */
 import { Check, Copy, Search, WrapText } from "lucide-react";
-import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactElement, ReactNode, RefObject } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactElement, RefObject } from "react";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
@@ -18,7 +18,7 @@ import { findMarkClass, markFindRanges } from "./codeFind";
 import { CodeFindBar, isFindShortcut, useCodeFind } from "./CodeFindBar";
 import type { HighlightToken } from "./highlightCode";
 import { highlightCode, highlightLanguageLabel, normalizeHighlightLang, splitHighlightLines } from "./highlightCode";
-import { VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
+import { VIEWER_CARD_CLASS, VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
 
 type MarkedToken = HighlightToken & { find?: FindMark };
 
@@ -79,43 +79,6 @@ export function countCodeLines(code: string): number {
   return code.endsWith("\n") ? lines - 1 : lines;
 }
 
-/** Small icon + label button for the dark console header bands. */
-export function ConsoleHeaderButton({
-  icon,
-  label,
-  onClick,
-  title,
-  pressed,
-  labelClassName,
-}: {
-  icon: ReactNode;
-  label?: string;
-  onClick: () => void;
-  title?: string;
-  pressed?: boolean;
-  /** Lets narrow toolbars visually hide the label (e.g. a container-query `sr-only`). */
-  labelClassName?: string;
-}): ReactElement {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={title ?? label}
-      aria-label={label ? undefined : title}
-      aria-pressed={pressed}
-      className={cx(
-        "inline-flex flex-none items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-bold opacity-85 transition-colors",
-        "hover:bg-white/12 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-sky",
-        "[&>svg]:size-3.5",
-        pressed && "bg-white/14 opacity-100",
-      )}
-    >
-      {icon}
-      {label ? <span className={labelClassName}>{label}</span> : null}
-    </button>
-  );
-}
-
 export interface HighlightedPreProps {
   code: string;
   lang: string;
@@ -144,25 +107,36 @@ export interface CodeBlockProps {
   lang: string;
 }
 
-/** Chat code fence: language badge, line count, and copy, over a theme-aware highlighted body. */
+/** Chat code fence label: the known language's name, else the fence's own tag, else "Text". */
+function codeFenceLabel(lang: string): string {
+  const language = normalizeHighlightLang(lang);
+  return language === "plain" ? lang.trim() || highlightLanguageLabel(language) : highlightLanguageLabel(language);
+}
+
+/**
+ * Chat code fence in the shared viewer card: the paper toolbar (language chip, line count, pill copy)
+ * over the theme's dark, highlighted code sheet, matching the inline diff and the file viewer.
+ */
 export function CodeBlock({ code, lang }: CodeBlockProps): ReactElement {
   const { t } = useI18n();
   const { copied, copy } = useCopyFeedback();
   const lines = countCodeLines(code);
-  const label = lang.trim() || "text";
   return (
-    <div dir="ltr" className="rc-code overflow-hidden rounded-xl border-2 border-oak bg-oak-deep shadow-sm">
-      <div className="pcr-wood-grain flex min-w-0 items-center gap-2 px-2.5 py-0.5 text-[11px] font-bold text-parchment-elevated">
-        <span className="min-w-0 truncate font-mono tracking-wide uppercase">{label}</span>
-        <span className="flex-none opacity-70">{t("richOutput.code.lines", { count: lines })}</span>
+    <div dir="ltr" className={VIEWER_CARD_CLASS}>
+      <div className={cx("rc-code-block-bar", VIEWER_TOOLBAR_CLASS)}>
+        <ViewerLanguageChip label={codeFenceLabel(lang)} />
+        <span className="rc-viewer-meta min-w-0 truncate">{t("richOutput.code.lines", { count: lines })}</span>
         <span className="ms-auto" />
-        <ConsoleHeaderButton
+        <ViewerToolButton
           icon={copied ? <Check /> : <Copy />}
           label={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
+          confirmed={copied}
           onClick={() => copy(code)}
         />
       </div>
-      <HighlightedPre code={code} lang={lang} className="max-h-[26rem]" />
+      <div className="rc-code bg-oak-deep">
+        <HighlightedPre code={code} lang={lang} className="max-h-[26rem]" />
+      </div>
     </div>
   );
 }
@@ -371,7 +345,12 @@ export function CodeLinesView({
           onClick={() => setWrap(!wrap)}
         />
         <ViewerToolButton icon={<Search />} title={t("find.open")} pressed={find.open} onClick={find.show} />
-        <ViewerToolButton icon={copied ? <Check /> : <Copy />} title={copied ? t("richOutput.code.copied") : t("codeViewer.copyFile")} onClick={() => copy(code)} />
+        <ViewerToolButton
+          icon={copied ? <Check /> : <Copy />}
+          title={copied ? t("richOutput.code.copied") : t("codeViewer.copyFile")}
+          confirmed={copied}
+          onClick={() => copy(code)}
+        />
       </div>
       <div className="relative flex min-h-0 flex-1 flex-col">
         {scroller}

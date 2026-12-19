@@ -362,14 +362,16 @@
   }
 
   /*
-   * Viewer chrome (diff and code toolbars, find bar): the app's own paper surface, hairlines and UI
-   * sans font, so the band reads as part of the pane header above it. Only code, gutters and diff
-   * stats stay monospace. Modern and Cyberpunk variants follow at the end of this layer.
+   * Viewer chrome (diff and code toolbars, chat code fences, find bar): the app's own paper surface,
+   * hairlines and UI sans font, so the band reads as part of the pane header above it. Only code,
+   * gutters and diff stats stay monospace. Modern and Cyberpunk variants follow at the end of this layer.
+   * `overflow: clip` rounds the dark sheet's corners without making a scroller, so the bar stays sticky.
    */
-  .rc-diff {
+  .rc-diff,
+  .rc-viewer-card {
     overflow: clip;
   }
-  .rc-diff--card {
+  .rc-viewer-card {
     border: 1.5px solid color-mix(in srgb, var(--color-gold) 55%, transparent);
     border-radius: 0.75rem;
     background: var(--color-parchment-elevated);
@@ -477,7 +479,8 @@
     background: color-mix(in srgb, var(--color-gold) 16%, transparent);
     color: var(--color-ink);
   }
-  .rc-tool-btn[aria-pressed="true"] {
+  .rc-tool-btn[aria-pressed="true"],
+  .rc-tool-btn[data-confirmed] {
     background: color-mix(in srgb, var(--color-gold) 20%, transparent);
     color: var(--color-ink);
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-gold) 60%, transparent);
@@ -868,7 +871,7 @@
   }
 
   /* Viewer chrome, Modern: M3 surfaces, outline hairlines and container-tinted toggles, as on the app's tabs and menus. */
-  :root[data-guild-theme="modern"] .rc-diff--card {
+  :root[data-guild-theme="modern"] .rc-viewer-card {
     border: 1px solid var(--m3-outline-variant);
     border-radius: 14px;
     box-shadow: none;
@@ -890,7 +893,8 @@
     background: var(--m3-state-hover);
     color: var(--m3-on-surface);
   }
-  :root[data-guild-theme="modern"] .rc-tool-btn[aria-pressed="true"] {
+  :root[data-guild-theme="modern"] .rc-tool-btn[aria-pressed="true"],
+  :root[data-guild-theme="modern"] .rc-tool-btn[data-confirmed] {
     background: var(--m3-secondary-container);
     color: var(--m3-on-secondary-container);
     box-shadow: none;
@@ -923,7 +927,7 @@
   }
 
   /* Viewer chrome, Cyberpunk: square cuts, cyan hairlines and a signal-rail active segment. */
-  :root[data-guild-theme="cyberpunk"] .rc-diff--card {
+  :root[data-guild-theme="cyberpunk"] .rc-viewer-card {
     border-color: rgb(0 240 255 / 0.4);
     border-radius: 2px;
     box-shadow: 0 0 18px -12px rgb(0 240 255 / 0.6);
@@ -947,7 +951,8 @@
   :root[data-guild-theme="cyberpunk"] .rc-tool-btn:hover:not(:disabled) {
     background: rgb(0 240 255 / 0.1);
   }
-  :root[data-guild-theme="cyberpunk"] .rc-tool-btn[aria-pressed="true"] {
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn[aria-pressed="true"],
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn[data-confirmed] {
     background: rgb(0 240 255 / 0.12);
     color: var(--cy-cyan-hi);
     box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.45);
