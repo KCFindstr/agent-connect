@@ -22,6 +22,7 @@ import {
   navigateToNoticeTarget,
   pollPendingSummaryTurns,
   resolveTurnEndFallback,
+  seatHasNewerActiveTurn,
   turnNoticeTarget,
   type PendingSummaryTurn,
 } from "./useDesktopNotices";
@@ -394,7 +395,8 @@ export function runNoticeDiffTests(): { passed: number } {
       "cancelling operation still resolves as interrupted",
     );
 
-    // 2-snapshot Companion race: activeTurnId clears before lastTurnId catches up -> parked turn resolves once when lastTurnId arrives, or expires after TTL.
+    // 2-snapshot Companion race: activeTurnId clears before lastTurnId catches up -> parked turn resolves once when lastTurnId arrives;
+    // late outcomes past TTL expire without firing, and newer active turns prevent cross-turn reply clobbering.
     const idleLagging = makeSummarySnapshot({ activeTurnId: null, lastTurnId: null, lastTurnOutcome: null });
     const pendingTurns = new Map<string, PendingSummaryTurn>();
     pendingTurns.set(seat.seatId, { seatId: seat.seatId, turnId: "turn-101", operation: activeOp1, seenAt: 1_000 });
@@ -403,9 +405,12 @@ export function runNoticeDiffTests(): { passed: number } {
     const settledPoll = pollPendingSummaryTurns(pendingTurns, idle1, summaryCaps, 3_000);
     assert(settledPoll.resolved.length === 1 && settledPoll.resolved[0]?.end.state === "completed" && pendingTurns.size === 0, "resolves parked summary turn once matching lastTurnId arrives");
     assert(pollPendingSummaryTurns(pendingTurns, idle1, summaryCaps, 4_000).resolved.length === 0, "resolved summary turn does not fire twice");
-    pendingTurns.set(seat.seatId, { seatId: seat.seatId, turnId: "turn-lost", operation: { ...activeOp1, harnessTurnId: "turn-lost" }, seenAt: 1_000 });
-    const expiredPoll = pollPendingSummaryTurns(pendingTurns, idleLagging, summaryCaps, 1_000 + PENDING_SUMMARY_TURN_TTL_MS);
-    assert(expiredPoll.expired.length === 1 && expiredPoll.expired[0] === seat.seatId && pendingTurns.size === 0, "expires truly lost summary turn after TTL");
+    // Even if a matching outcome arrives at/after TTL, it expires instead of firing a stale notification.
+    pendingTurns.set(seat.seatId, { seatId: seat.seatId, turnId: "turn-101", operation: activeOp1, seenAt: 1_000 });
+    const expiredLatePoll = pollPendingSummaryTurns(pendingTurns, idle1, summaryCaps, 1_000 + PENDING_SUMMARY_TURN_TTL_MS);
+    assert(expiredLatePoll.resolved.length === 0 && expiredLatePoll.expired.length === 1 && expiredLatePoll.expired[0]?.turnId === "turn-101" && pendingTurns.size === 0, "expires late matching outcome after TTL without firing");
+    assert(!seatHasNewerActiveTurn(idle1, seat.seatId, "turn-101"), "idle seat has no newer active turn");
+    assert(seatHasNewerActiveTurn(running2, seat.seatId, "turn-101"), "detects newer active turn-102 so turn-101 never flushes/clears turn-102 replies");
     passed += 1;
   }
 

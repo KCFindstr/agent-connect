@@ -1467,11 +1467,13 @@ pub fn normalize_claude_frame(
                         let mut canonical_payload = serde_json::to_string_pretty(&redacted_input)
                             .unwrap_or_else(|_| redacted_input.to_string());
                         let session_grant_rules =
-                            format_claude_session_grant_rules(&session_permissions);
+                            redacted_claude_session_grant_rules(&session_permissions);
                         if !session_grant_rules.is_empty() {
+                            let serialized = serde_json::to_string(&session_grant_rules)
+                                .unwrap_or_else(|_| Value::Array(session_grant_rules).to_string());
                             canonical_payload
                                 .push_str("\n\nSession grant (if allowed for session): ");
-                            canonical_payload.push_str(&session_grant_rules.join(", "));
+                            canonical_payload.push_str(&serialized);
                         }
                         let risk_class = classify_claude_tool_risk(&tool_name, &canonical_payload);
                         if !state.try_register_control_request(
@@ -3714,9 +3716,9 @@ pub fn claude_session_permissions(tool_name: &str, suggestions: &[Value]) -> Vec
         .collect()
 }
 
-/// Formats filtered Claude `updatedPermissions` rules as concise human-readable entries (e.g.
-/// `mcp__computer-use` or `Bash(git status)`) so the approval payload & digest cover session scope.
-fn format_claude_session_grant_rules(session_permissions: &[Value]) -> Vec<String> {
+/// Extracts redacted rule objects from filtered Claude `updatedPermissions` so both the approval
+/// card and daemon action digest serialize unambiguous JSON boundaries for session grant scope.
+fn redacted_claude_session_grant_rules(session_permissions: &[Value]) -> Vec<Value> {
     let mut rules = Vec::new();
     for update in session_permissions {
         let Some(entries) = update.get("rules").and_then(Value::as_array) else {
@@ -3726,10 +3728,15 @@ fn format_claude_session_grant_rules(session_permissions: &[Value]) -> Vec<Strin
             let Some(tool) = rule.get("toolName").and_then(Value::as_str) else {
                 continue;
             };
-            let entry = match rule.get("ruleContent").and_then(Value::as_str) {
-                Some(content) => format!("{tool}({})", redact_sensitive_text(content)),
-                None => tool.to_owned(),
-            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("toolName".into(), Value::String(redact_sensitive_text(tool)));
+            if let Some(content) = rule.get("ruleContent").and_then(Value::as_str) {
+                obj.insert(
+                    "ruleContent".into(),
+                    Value::String(redact_sensitive_text(content)),
+                );
+            }
+            let entry = Value::Object(obj);
             if !rules.contains(&entry) {
                 rules.push(entry);
             }
@@ -5316,9 +5323,9 @@ mod session_permission_tests {
         };
         assert_eq!(payload.title, "Approve computer-use tool `screenshot`");
         assert!(
-            payload
-                .canonical_payload
-                .contains("Session grant (if allowed for session): mcp__computer-use__screenshot"),
+            payload.canonical_payload.contains(
+                r#"Session grant (if allowed for session): [{"toolName":"mcp__computer-use__screenshot"}]"#
+            ),
             "{}",
             payload.canonical_payload
         );
@@ -5329,15 +5336,15 @@ mod session_permission_tests {
             &mut state,
             "req-bash-session",
             "Bash",
-            json!([add_rules("Bash", Some("git status"), "localSettings")]),
+            json!([add_rules("Bash", Some("curl -H 'Authorization: Bearer sk-1234567890abcdef1234'"), "localSettings")]),
         );
         let [DriverEvent::ApprovalRequested { payload: bash_payload }] = &bash_events[..] else {
             panic!("{bash_events:?}");
         };
         assert!(
-            bash_payload
-                .canonical_payload
-                .contains("Session grant (if allowed for session): Bash(git status)"),
+            bash_payload.canonical_payload.contains(r#""toolName":"Bash""#)
+                && bash_payload.canonical_payload.contains(r#""ruleContent":"curl"#)
+                && !bash_payload.canonical_payload.contains("sk-1234567890abcdef1234"),
             "{}",
             bash_payload.canonical_payload
         );

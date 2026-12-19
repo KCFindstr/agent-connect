@@ -9,7 +9,7 @@ use crate::runtime::{
 };
 
 /// Newest SQLite schema step this app knows (the last entry of `MIGRATIONS` in `sqlite/mod.rs`).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
 

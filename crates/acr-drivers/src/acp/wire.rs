@@ -1326,7 +1326,6 @@ fn try_handle_antigravity_update_steps(
         if is_terminal {
             state.suppressed_update_steps.remove(tool_call_id);
         } else if !already_suppressed
-            && tool_call_id.len() <= 512
             && state.suppressed_update_steps.len() < MAX_SUPPRESSED_UPDATE_STEPS
         {
             // Sequence `0` keeps non-live calls suppressed without publishing into a live turn.
@@ -1510,20 +1509,18 @@ impl AcpNormalizerState {
         }
         self.next_checklist_seq = self.next_checklist_seq.saturating_add(1);
         let seq = self.next_checklist_seq;
-        if tool_call_id.len() <= 512 {
-            if self.suppressed_update_steps.len() >= MAX_SUPPRESSED_UPDATE_STEPS {
-                if let Some(oldest) = self
-                    .suppressed_update_steps
-                    .iter()
-                    .min_by_key(|(_, &s)| s)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.suppressed_update_steps.remove(&oldest);
-                }
+        if self.suppressed_update_steps.len() >= MAX_SUPPRESSED_UPDATE_STEPS {
+            if let Some(oldest) = self
+                .suppressed_update_steps
+                .iter()
+                .min_by_key(|(_, &s)| s)
+                .map(|(k, _)| k.clone())
+            {
+                self.suppressed_update_steps.remove(&oldest);
             }
-            self.suppressed_update_steps
-                .insert(tool_call_id.to_owned(), seq);
         }
+        self.suppressed_update_steps
+            .insert(tool_call_id.to_owned(), seq);
         seq
     }
 

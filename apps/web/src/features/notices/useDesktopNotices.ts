@@ -476,27 +476,43 @@ function isSummaryOnlyMode(
   return !capabilities.turnHistory && (capabilities.runtimeDetail === "summary" || isSummaryOperation(operation));
 }
 
-/** Checks parked summary-only turns against a fresh snapshot, returning resolved outcomes and expired seats. */
+/** True when the seat has already moved on to a different active turn than `turnId`. */
+export function seatHasNewerActiveTurn(snapshot: CampusSnapshot | null, seatId: SeatId, turnId: string): boolean {
+  if (!snapshot) return false;
+  const seatSummary = findSeat(snapshot, seatId) as CompanionSeatSummary | undefined;
+  const activeSummaryTurn = seatSummary?.activeTurnId?.trim();
+  if (activeSummaryTurn && activeSummaryTurn !== turnId) return true;
+  const activeOp = snapshot.runtimes.find((rt) => rt.seatId === seatId)?.activeOperation;
+  if (activeOp && activeOp.terminalAt === null) {
+    const activeOpTurn = activeOp.harnessTurnId?.trim() || activeOp.opId;
+    if (activeOpTurn !== turnId) return true;
+  }
+  return false;
+}
+
+/** Checks parked summary-only turns against a fresh snapshot, returning resolved outcomes and expired entries. */
 export function pollPendingSummaryTurns(
   pending: Map<SeatId, PendingSummaryTurn>,
   snapshot: CampusSnapshot,
   capabilities: Pick<TransportCapabilities, "turnHistory" | "runtimeDetail">,
   now: number = Date.now(),
 ): {
-  resolved: Array<{ seatId: SeatId; operation: OperationRecord; end: Pick<TurnRow, "state" | "durationMs"> }>;
-  expired: SeatId[];
+  resolved: Array<{ seatId: SeatId; turnId: string; operation: OperationRecord; end: Pick<TurnRow, "state" | "durationMs"> }>;
+  expired: Array<{ seatId: SeatId; turnId: string }>;
 } {
-  const resolved: Array<{ seatId: SeatId; operation: OperationRecord; end: Pick<TurnRow, "state" | "durationMs"> }> = [];
-  const expired: SeatId[] = [];
+  const resolved: Array<{ seatId: SeatId; turnId: string; operation: OperationRecord; end: Pick<TurnRow, "state" | "durationMs"> }> = [];
+  const expired: Array<{ seatId: SeatId; turnId: string }> = [];
   for (const [seatId, entry] of [...pending.entries()]) {
+    if (now - entry.seenAt >= PENDING_SUMMARY_TURN_TTL_MS) {
+      pending.delete(seatId);
+      expired.push({ seatId, turnId: entry.turnId });
+      continue;
+    }
     const seatSummary = findSeat(snapshot, seatId) as CompanionSeatSummary | undefined;
     const end = resolveTurnEndFallback(entry.operation, capabilities, seatSummary);
     if (end !== null) {
       pending.delete(seatId);
-      resolved.push({ seatId, operation: entry.operation, end });
-    } else if (now - entry.seenAt >= PENDING_SUMMARY_TURN_TTL_MS) {
-      pending.delete(seatId);
-      expired.push(seatId);
+      resolved.push({ seatId, turnId: entry.turnId, operation: entry.operation, end });
     }
   }
   return { resolved, expired };
@@ -539,18 +555,23 @@ async function readEnd(seatId: SeatId, operation: OperationRecord): Promise<Pick
   return resolveTurnEndFallback(operation, capabilities, seatSummary);
 }
 
-function deliverTurnOutcome(seatId: SeatId, operation: OperationRecord, end: Pick<TurnRow, "state" | "durationMs"> | null): void {
+function deliverTurnOutcome(
+  seatId: SeatId,
+  operation: OperationRecord,
+  end: Pick<TurnRow, "state" | "durationMs"> | null,
+  skipReplyActions = false,
+): void {
   const { snapshot, transportMode } = useGuildStore.getState();
   const seat = findSeat(snapshot, seatId);
   const state = end?.state;
-  if (state !== "completed") {
+  if (state !== "completed" && !skipReplyActions) {
     clearPendingIncomingForSeat(seatId);
   }
   if (!seat || (state !== "completed" && state !== "failed" && state !== "indeterminate")) return;
   const finished = state === "completed";
   if (finished && !startedByUser(operation)) {
     // Autonomous or peer-woken turn finished: deliver its unread reply alert once at turn end.
-    flushPendingIncomingForSeat(seatId);
+    if (!skipReplyActions) flushPendingIncomingForSeat(seatId);
     return;
   }
   const target = turnNoticeTarget(seatId, seat.projectId, operation);
@@ -572,7 +593,7 @@ function deliverTurnOutcome(seatId: SeatId, operation: OperationRecord, end: Pic
     [project, took].filter((part) => part !== "").join(" · "),
     target,
   );
-  if (finished) flushPendingIncomingForSeat(seatId);
+  if (finished && !skipReplyActions) flushPendingIncomingForSeat(seatId);
 }
 
 async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<void> {
@@ -662,18 +683,29 @@ export function useDesktopNotices(): void {
   useEffect(() => {
     const seen = new Set<string>();
     return useGuildStore.subscribe((state, previous) => {
-      if (state.hydration !== "ready" || previous.hydration !== "ready") return;
       const snapshot = state.snapshot;
-      if (!snapshot || snapshot.daemonEpoch !== previous.snapshot?.daemonEpoch || state.sessionGen !== previous.sessionGen) {
+      if (
+        state.hydration !== "ready" ||
+        !snapshot ||
+        snapshot.daemonEpoch !== previous.snapshot?.daemonEpoch ||
+        state.sessionGen !== previous.sessionGen
+      ) {
         seen.clear();
         clearAllPendingIncoming();
         pendingSummaryTurns.clear();
         return;
       }
+      if (previous.hydration !== "ready") return;
       if (pendingSummaryTurns.size > 0) {
         const { resolved, expired } = pollPendingSummaryTurns(pendingSummaryTurns, snapshot, state.capabilities);
-        for (const item of resolved) deliverTurnOutcome(item.seatId, item.operation, item.end);
-        for (const seatId of expired) clearPendingIncomingForSeat(seatId);
+        for (const item of resolved) {
+          deliverTurnOutcome(item.seatId, item.operation, item.end, seatHasNewerActiveTurn(snapshot, item.seatId, item.turnId));
+        }
+        for (const item of expired) {
+          if (!seatHasNewerActiveTurn(snapshot, item.seatId, item.turnId)) {
+            clearPendingIncomingForSeat(item.seatId);
+          }
+        }
       }
       for (const event of noticesBetween(previous.snapshot, snapshot)) {
         if (rememberNotice(seen, event.key)) report(event);

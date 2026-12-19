@@ -302,14 +302,6 @@ impl SqliteStore {
 
         // Check existing schema state BEFORE applying any DDL (B1, P0-02).
         prepare_schema(&pool, resolved_db_path.as_deref(), MIGRATIONS, APP_VERSION).await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_operations_seat_terminal
-             ON operations(seat_id, terminal_at_ms DESC)
-             WHERE terminal_at_ms IS NOT NULL",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let (daemon_epoch, store_id) = if run_daemon_startup {
             verify_schema_and_advance_epoch(&pool).await?
@@ -551,12 +543,20 @@ struct MigrationStep {
 /// Anything else is breaking (renames, removals, type changes, required columns, new rules on
 /// existing tables, or giving existing values a new meaning) and must raise `min_app_version` to
 /// the release that ships it. `compat_tests` checks the structure, but cannot see new meanings.
-const MIGRATIONS: &[MigrationStep] = &[MigrationStep {
-    version: 1,
-    name: "0001_init",
-    sql: INITIAL_SCHEMA_SQL,
-    min_app_version: "0.1.0",
-}];
+const MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        version: 1,
+        name: "0001_init",
+        sql: INITIAL_SCHEMA_SQL,
+        min_app_version: "0.1.0",
+    },
+    MigrationStep {
+        version: 2,
+        name: "0002_operations_seat_terminal_index",
+        sql: "CREATE INDEX IF NOT EXISTS idx_operations_seat_terminal ON operations(seat_id, terminal_at_ms DESC) WHERE terminal_at_ms IS NOT NULL;",
+        min_app_version: "0.1.0",
+    },
+];
 
 enum ExistingSchemaState {
     Empty,
@@ -1938,7 +1938,8 @@ mod tests {
                  ALTER TABLE tool_calls ADD COLUMN parent_tool_use_id TEXT;
                  DROP TRIGGER IF EXISTS trg_whiteboard_artifacts_immutable;
                  ALTER TABLE whiteboard_artifacts ADD COLUMN blob_path TEXT NOT NULL DEFAULT '';
-                 DELETE FROM daemon_meta WHERE key = 'acp_executable';",
+                 DELETE FROM daemon_meta WHERE key = 'acp_executable';
+                 UPDATE daemon_meta SET value = '1' WHERE key = 'schema_version';",
             )
             .execute(store.pool())
             .await
@@ -2388,13 +2389,14 @@ mod tests {
 
     #[tokio::test]
     async fn future_or_conflicting_schema_version_metadata_refuses_writes_and_preserves_user_version() {
-        // Case A: PRAGMA user_version = 2 while daemon_meta says schema_version = 1.
+        let higher = SCHEMA_VERSION + 1;
+        // Case A: PRAGMA user_version = higher while daemon_meta says current schema_version.
         let dir_a = std::env::temp_dir().join(format!("acr-db-fut-uv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir_a).unwrap();
         let db_a = dir_a.join("guild.sqlite");
         {
             let store = SqliteStore::open(&db_a, false).await.unwrap();
-            sqlx::raw_sql("PRAGMA user_version = 2;")
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {higher};")))
                 .execute(store.pool())
                 .await
                 .unwrap();
@@ -2414,21 +2416,22 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(uv, 2, "must not overwrite higher PRAGMA user_version back to 1");
+            assert_eq!(uv, i64::from(higher), "must not overwrite higher PRAGMA user_version");
             pool.close().await;
         }
         let _ = std::fs::remove_dir_all(&dir_a);
 
-        // Case B: schema_migrations records version = 2 while daemon_meta and user_version say 1.
+        // Case B: schema_migrations records higher version while daemon_meta and user_version say current.
         let dir_b = std::env::temp_dir().join(format!("acr-db-fut-mig-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir_b).unwrap();
         let db_b = dir_b.join("guild.sqlite");
         {
             let store = SqliteStore::open(&db_b, false).await.unwrap();
-            sqlx::raw_sql(
+            sqlx::query(
                 "INSERT INTO schema_migrations (version, name, checksum, applied_at, applied_at_ms)
-                 VALUES (2, '0002_future', 'deadbeef', '2026-01-01T00:00:00Z', 1);",
+                 VALUES (?, '0003_future', 'deadbeef', '2026-01-01T00:00:00Z', 1);",
             )
+            .bind(i64::from(higher))
             .execute(store.pool())
             .await
             .unwrap();

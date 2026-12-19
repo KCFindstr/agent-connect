@@ -4,22 +4,30 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+use crate::store::SCHEMA_VERSION;
+
 const V1: MigrationStep = MIGRATIONS[0];
-const ADDITIVE_V2: MigrationStep = MigrationStep {
-    version: 2,
-    name: "0002_additive",
+const ADDITIVE_NEXT: MigrationStep = MigrationStep {
+    version: SCHEMA_VERSION + 1,
+    name: "future_additive",
     sql: "CREATE TABLE future_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
           ALTER TABLE messages ADD COLUMN future_note TEXT;
           ALTER TABLE messages ADD COLUMN future_flag INTEGER NOT NULL DEFAULT 7;
           CREATE INDEX future_messages ON messages(future_note);",
     min_app_version: "0.1.0",
 };
-const BREAKING_V3: MigrationStep = MigrationStep {
-    version: 3,
-    name: "0003_breaking",
+const BREAKING_NEXT: MigrationStep = MigrationStep {
+    version: SCHEMA_VERSION + 2,
+    name: "future_breaking",
     sql: "ALTER TABLE messages RENAME COLUMN content_md TO body_md;",
     min_app_version: "0.3.0",
 };
+
+fn with_future_steps(extra: &[MigrationStep]) -> Vec<MigrationStep> {
+    let mut all = MIGRATIONS.to_vec();
+    all.extend_from_slice(extra);
+    all
+}
 
 struct TestDb(PathBuf);
 
@@ -107,15 +115,16 @@ async fn an_older_app_uses_a_newer_compatible_database_without_changing_its_vers
     let store = SqliteStore::open(&db.path(), false).await.unwrap();
     store.seed_starter_campus_if_empty().await.unwrap();
     store.close().await;
-    db.upgrade(&[V1, ADDITIVE_V2], "0.2.0").await.unwrap();
+    let additive_steps = with_future_steps(&[ADDITIVE_NEXT]);
+    db.upgrade(&additive_steps, "0.2.0").await.unwrap();
     let pool = db.raw().await;
     let before = version_records(&pool).await;
     pool.close().await;
-    assert_eq!(before.1, 2);
+    assert_eq!(before.1, i64::from(ADDITIVE_NEXT.version));
     let backups = db.backups();
     assert_eq!(backups.len(), 1);
 
-    // This app only knows v1. It starts, works, and leaves every version record alone.
+    // This app only knows up to SCHEMA_VERSION. It starts, works, and leaves every version record alone.
     let store = SqliteStore::open(&db.path(), false).await.unwrap();
     assert!(!store.list_seats().await.unwrap().is_empty());
     sqlx::query(
@@ -132,7 +141,7 @@ async fn an_older_app_uses_a_newer_compatible_database_without_changing_its_vers
     store.close().await;
 
     // The newer app takes it back as it is, with the old app's row.
-    db.upgrade(&[V1, ADDITIVE_V2], "0.2.0").await.unwrap();
+    db.upgrade(&additive_steps, "0.2.0").await.unwrap();
     let pool = db.raw().await;
     assert_eq!(version_records(&pool).await, before);
     let row: (String, Option<String>, i64) = sqlx::query_as(
@@ -153,7 +162,8 @@ async fn an_older_app_refuses_a_breaking_database_and_a_backup_brings_it_back() 
     store.seed_starter_campus_if_empty().await.unwrap();
     let seats = store.list_seats().await.unwrap().len();
     store.close().await;
-    db.upgrade(&[V1, ADDITIVE_V2, BREAKING_V3], "0.3.0")
+    let breaking_steps = with_future_steps(&[ADDITIVE_NEXT, BREAKING_NEXT]);
+    db.upgrade(&breaking_steps, "0.3.0")
         .await
         .unwrap();
     let pool = db.raw().await;
@@ -183,7 +193,10 @@ async fn an_older_app_refuses_a_breaking_database_and_a_backup_brings_it_back() 
     // One backup per step. Both came from before the breaking one, so this app opens either.
     let backups = db.backups();
     assert_eq!(backups.len(), 2, "{backups:?}");
-    for (backup, version) in backups.iter().zip([1, 2]) {
+    for (backup, version) in backups
+        .iter()
+        .zip([i64::from(SCHEMA_VERSION), i64::from(ADDITIVE_NEXT.version)])
+    {
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(append_db_suffix(&db.path(), suffix));
         }
@@ -220,7 +233,8 @@ async fn databases_without_a_compatibility_number_get_one_unless_they_are_newer(
     store.close().await;
     assert!(db.backups().is_empty());
 
-    db.upgrade(&[V1, ADDITIVE_V2], "0.2.0").await.unwrap();
+    let additive_steps = with_future_steps(&[ADDITIVE_NEXT]);
+    db.upgrade(&additive_steps, "0.2.0").await.unwrap();
     forget().await;
     let error = SqliteStore::open(&db.path(), false).await.err().unwrap();
     assert!(matches!(error, CoreError::NewerDatabase(_)), "{error:?}");
@@ -230,11 +244,15 @@ async fn databases_without_a_compatibility_number_get_one_unless_they_are_newer(
 async fn a_new_database_runs_every_step_without_backups() {
     let db = TestDb::new();
     std::fs::write(db.path(), b"").unwrap();
-    db.upgrade(&[V1, ADDITIVE_V2, BREAKING_V3], "0.3.0-rc.1")
+    let breaking_steps = with_future_steps(&[ADDITIVE_NEXT, BREAKING_NEXT]);
+    db.upgrade(&breaking_steps, "0.3.0-rc.1")
         .await
         .unwrap();
     let pool = db.raw().await;
-    assert_eq!(version_records(&pool).await.1, 3);
+    assert_eq!(
+        version_records(&pool).await.1,
+        i64::from(BREAKING_NEXT.version)
+    );
     assert_eq!(
         stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
         Some("0.3.0")
@@ -375,11 +393,11 @@ fn the_first_schema_step_is_frozen() {
 #[tokio::test]
 async fn the_step_check_accepts_additions_and_finds_breaking_changes() {
     assert_eq!(
-        breaking_changes(&[V1, ADDITIVE_V2]).await,
+        breaking_changes(&with_future_steps(&[ADDITIVE_NEXT])).await,
         Vec::<String>::new()
     );
     for sql in [
-        BREAKING_V3.sql,
+        BREAKING_NEXT.sql,
         "ALTER TABLE messages RENAME TO old_messages;",
         "ALTER TABLE seat_instances DROP COLUMN driver_id;",
         "DROP TABLE seat_rewind_resume;",
