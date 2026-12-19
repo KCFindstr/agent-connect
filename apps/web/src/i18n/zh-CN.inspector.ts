@@ -806,6 +806,7 @@ export const zhCNInspector = {
   "git.commits.failed": "无法加载提交记录。",
   "git.commits.loadMore": "加载更多",
   "git.commits.copySha": "复制提交 ID",
+  "git.commits.noSubject": "（无提交说明）",
   "git.commits.noFiles": "此提交没有文件更改。",
   "git.commits.merge": "合并提交",
   "git.commits.outgoing": "尚未推送",

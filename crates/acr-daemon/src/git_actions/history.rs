@@ -27,8 +27,8 @@ const SUBJECT_CHARS: usize = 300;
 const AUTHOR_CHARS: usize = 120;
 const REF_NAME_CHARS: usize = 255;
 const REFS_PER_COMMIT: usize = 32;
-/// `%H %h %P %an %aI %D %s`, NUL-separated, with `-z` separating commits by NUL too.
-const LOG_FORMAT: &str = "--format=format:%H%x00%h%x00%P%x00%an%x00%aI%x00%D%x00%s";
+/// `%H %h %P %an %aI %D %s`, NUL-separated, with `tformat:` + `-z` terminating every commit by NUL.
+const LOG_FORMAT: &str = "--format=tformat:%H%x00%h%x00%P%x00%an%x00%aI%x00%D%x00%s";
 const LOG_FIELDS: usize = 7;
 
 /// Variables that would point Git at another repository, inject configuration, or run programs.
@@ -199,14 +199,20 @@ pub(crate) fn parse_log_records(bytes: &[u8], truncated: bool) -> CoreResult<Vec
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
-    let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-    let complete = if truncated {
-        fields.len().saturating_sub(1) / LOG_FIELDS
-    } else if fields.len() % LOG_FIELDS == 0 {
-        fields.len() / LOG_FIELDS
+    let (fields, complete) = if truncated {
+        let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+        let complete = fields.len().saturating_sub(1) / LOG_FIELDS;
+        (fields, complete)
     } else {
-        return Err(unavailable("Unexpected Git log output"));
+        let Some(trimmed) = bytes.strip_suffix(b"\0") else {
+            return Err(unavailable("Unexpected Git log output"));
+        };
+        let fields: Vec<&[u8]> = trimmed.split(|&b| b == 0).collect();
+        if fields.len() % LOG_FIELDS != 0 {
+            return Err(unavailable("Unexpected Git log output"));
+        }
+        let complete = fields.len() / LOG_FIELDS;
+        (fields, complete)
     };
     let text = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
     fields
@@ -365,14 +371,15 @@ pub(crate) async fn list_git_commits(
         "--no-color",
         "--encoding=UTF-8",
         "--decorate=full",
+        "--abbrev=7",
         "-z",
         LOG_FORMAT,
         skip_arg.as_str(),
         max_arg.as_str(),
-        "HEAD",
+        head.as_str(),
         "--",
     ];
-    let range = upstream_ref.as_deref().map(|up| format!("{up}...HEAD"));
+    let range = upstream_ref.as_deref().map(|up| format!("{up}...{head}"));
     let counts = async {
         match &range {
             Some(range) => {
@@ -390,16 +397,17 @@ pub(crate) async fn list_git_commits(
         return Err(unavailable("Failed to read the Git commit history"));
     }
     let mut records = parse_log_records(&log.stdout, log.truncated)?;
-    if let Some((ahead, behind)) = counts.as_deref().and_then(parse_left_right_count) {
+    let parsed_counts = counts.as_deref().and_then(parse_left_right_count);
+    if let Some((ahead, behind)) = parsed_counts {
         history.ahead = ahead;
         history.behind = behind;
     }
 
     // Outgoing commits are the ones HEAD has and the upstream lacks.
-    let outgoing: Option<HashSet<String>> = match upstream_ref.as_deref() {
-        Some(_) if history.ahead == 0 => Some(HashSet::new()),
-        Some(up) if history.ahead <= OUTGOING_SCAN_LIMIT => {
-            let range = format!("{up}..HEAD");
+    let outgoing: Option<HashSet<String>> = match (upstream_ref.as_deref(), parsed_counts) {
+        (Some(_), Some((0, _))) => Some(HashSet::new()),
+        (Some(up), Some((ahead, _))) if ahead <= OUTGOING_SCAN_LIMIT => {
+            let range = format!("{up}..{head}");
             let max = format!("--max-count={OUTGOING_SCAN_LIMIT}");
             let scan =
                 run_history(&root, &["rev-list", &max, &range, "--"], LIST_OUTPUT_LIMIT).await?;
@@ -559,22 +567,33 @@ pub(crate) fn parse_numstat(bytes: &[u8]) -> HashMap<String, (u64, u64, bool)> {
     stats
 }
 
-async fn commit_files(
+async fn commit_name_status(
     root: &Path,
     sha: &str,
     parents: &[String],
 ) -> CoreResult<(Vec<GitCommitFile>, bool)> {
     let status_args = diff_tree_args(sha, parents, &["-z", "--name-status"]);
-    let numstat_args = diff_tree_args(sha, parents, &["-z", "--numstat"]);
-    let (status, numstat) = tokio::try_join!(
-        run_history(root, &status_args, LIST_OUTPUT_LIMIT),
-        run_history(root, &numstat_args, LIST_OUTPUT_LIMIT),
-    )?;
+    let status = run_history(root, &status_args, LIST_OUTPUT_LIMIT).await?;
     if !status.ok {
         return Err(unavailable("Failed to list the commit's files"));
     }
-    let mut files = parse_name_status(&status.stdout, status.truncated);
-    let mut truncated = status.truncated || numstat.truncated || !numstat.ok;
+    Ok((
+        parse_name_status(&status.stdout, status.truncated),
+        status.truncated,
+    ))
+}
+
+async fn commit_files(
+    root: &Path,
+    sha: &str,
+    parents: &[String],
+) -> CoreResult<(Vec<GitCommitFile>, bool)> {
+    let numstat_args = diff_tree_args(sha, parents, &["-z", "--numstat"]);
+    let ((mut files, status_truncated), numstat) = tokio::try_join!(
+        commit_name_status(root, sha, parents),
+        run_history(root, &numstat_args, LIST_OUTPUT_LIMIT),
+    )?;
+    let mut truncated = status_truncated || numstat.truncated || !numstat.ok;
     if numstat.ok {
         let stats = parse_numstat(&numstat.stdout);
         for file in &mut files {
@@ -627,7 +646,7 @@ pub(crate) async fn git_commit_file_diff(
         .ok_or_else(|| not_found("This folder isn't a Git repository"))?;
     let (sha, parents) = resolve_commit(&root, sha).await?;
     // Only a path the commit itself changed may be diffed.
-    let (files, _) = commit_files(&root, &sha, &parents).await?;
+    let (files, _) = commit_name_status(&root, &sha, &parents).await?;
     let file = files
         .into_iter()
         .find(|file| file.path == path)
@@ -688,12 +707,11 @@ mod tests {
             "Root",
             "2026-12-17T10:00:00Z",
             "",
-            "root commit",
+            "",
         ] {
             bytes.extend_from_slice(field.as_bytes());
             bytes.push(0);
         }
-        bytes.pop();
         let records = parse_log_records(&bytes, false).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].sha, sha_a);
@@ -703,13 +721,12 @@ mod tests {
         assert_eq!(records[0].subject, "fix: a | b, \"c\" ; d e -> f");
         assert!(records[1].parents.is_empty());
         assert_eq!(records[1].short_sha, "bbbbbbbbb");
+        assert_eq!(records[1].subject, "");
 
-        // A trailing separator (tformat) is accepted; misaligned output is rejected.
-        let mut trailing = bytes.clone();
-        trailing.push(0);
-        assert_eq!(parse_log_records(&trailing, false).unwrap().len(), 2);
+        // Missing trailing NUL or misaligned output is rejected when not truncated.
+        assert!(parse_log_records(&bytes[..bytes.len() - 1], false).is_err());
         assert!(parse_log_records(&bytes[..bytes.len() - 20], false).is_err());
-        // A cut-short stream keeps only whole records.
+        // A cut-short stream keeps only whole NUL-terminated records.
         assert_eq!(
             parse_log_records(&bytes[..bytes.len() - 5], true)
                 .unwrap()
@@ -1036,6 +1053,16 @@ mod tests {
             .iter()
             .any(|r| r.kind == GitRefKind::Head && r.is_current));
         assert!(detached.commits.iter().all(|c| !c.on_upstream));
+
+        // Empty commit messages and short `core.abbrev` user config still list cleanly.
+        git(&repo, &["checkout", "--quiet", "main"]).await;
+        git(&repo, &["config", "--local", "core.abbrev", "4"]).await;
+        fs::write(repo.join("empty-msg.txt"), "x\n").unwrap();
+        git(&repo, &["add", "--", "empty-msg.txt"]).await;
+        git(&repo, &["commit", "--allow-empty-message", "-m", ""]).await;
+        let empty_msg = list_git_commits(repo.clone(), 0, 5).await.unwrap();
+        assert_eq!(empty_msg.commits[0].subject, "");
+        assert!(empty_msg.commits[0].short_sha.len() >= 7);
     }
 
     #[tokio::test]

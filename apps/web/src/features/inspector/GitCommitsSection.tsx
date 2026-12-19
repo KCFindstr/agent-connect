@@ -298,6 +298,8 @@ export function CommitRow({ projectId, seatId, commit, hasUpstream, last }: { pr
   const marker = commitMarker(commit, hasUpstream);
   const when = new Date(commit.authoredAt);
   const fullDate = Number.isNaN(when.getTime()) ? commit.authoredAt : when.toLocaleString(locale);
+  const hasSubject = commit.subject.trim().length > 0;
+  const subjectLabel = hasSubject ? commit.subject : t("git.commits.noSubject");
   const copy = async (): Promise<void> => {
     try {
       await writeClipboardText(commit.sha);
@@ -313,8 +315,8 @@ export function CommitRow({ projectId, seatId, commit, hasUpstream, last }: { pr
       <TimelineDot marker={marker} />
       <div className="group flex w-full min-w-0 items-start gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
         <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 flex-col gap-0.5 text-left outline-none">
-          <span className={cx("w-full min-w-0 truncate text-[12px] text-ink", commit.isHead ? "font-extrabold" : "font-bold")} title={commit.subject}>
-            {commit.subject}
+          <span className={cx("w-full min-w-0 truncate text-[12px]", hasSubject ? "text-ink" : "italic text-ink-muted", commit.isHead ? "font-extrabold" : "font-bold")} title={subjectLabel}>
+            {subjectLabel}
           </span>
           <span className="flex w-full min-w-0 items-center gap-1.5 text-[11px] text-ink-muted">
             <span className="flex-none font-mono font-bold text-oak" dir="ltr">{commit.shortSha}</span>

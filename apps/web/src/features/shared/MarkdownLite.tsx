@@ -187,9 +187,11 @@ function inlineText(nodes: readonly MarkdownInlineNode[]): string {
       case "artifact_ref":
         out += node.raw;
         break;
-      case "directive":
-        out += node.attrs.title ?? node.raw;
+      case "directive": {
+        const label = directiveDisplay(node.name) ? (node.attrs.title ?? node.attrs.label ?? "").trim() : "";
+        out += label || node.raw;
         break;
+      }
     }
   }
   return out;

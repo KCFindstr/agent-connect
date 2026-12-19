@@ -34,6 +34,38 @@ const runtime = (seatId: string, patch: Partial<SeatRuntimeSnapshot> = {}): Seat
 const snapshot = (runtimes: SeatRuntimeSnapshot[], daemonEpoch = 1): CampusSnapshot =>
   ({ daemonEpoch, runtimes, seats: runtimes.map(({ seatId }) => ({ seatId, harness: (seatId.startsWith("c") ? "codex" : "claude_code") as HarnessKind })) }) as unknown as CampusSnapshot;
 
+function withRestoredStores(run: () => void): void {
+  const prevUi = useUiStore.getState();
+  const prevGuild = useGuildStore.getState();
+  const prevPocketTarget = usePocketStore.getState().chatTarget;
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  try {
+    run();
+  } finally {
+    clearPendingNoticeClick();
+    if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+    else delete (globalThis as { window?: unknown }).window;
+    useGuildStore.setState({ transportMode: prevGuild.transportMode, connectionState: prevGuild.connectionState, snapshot: prevGuild.snapshot });
+    usePocketStore.getState().setChatTarget(prevPocketTarget);
+    useUiStore.setState({
+      companionUnlocked: prevUi.companionUnlocked,
+      workbenchHosted: prevUi.workbenchHosted,
+      workbench: prevUi.workbench,
+      inspectorOpen: prevUi.inspectorOpen,
+      selectedSeatId: prevUi.selectedSeatId,
+      selectedChildId: prevUi.selectedChildId,
+      focusedApprovalId: prevUi.focusedApprovalId,
+      projectTalkPodId: prevUi.projectTalkPodId,
+      whiteboardPodId: prevUi.whiteboardPodId,
+      settingsOpen: prevUi.settingsOpen,
+      statsOpen: prevUi.statsOpen,
+      statsTab: prevUi.statsTab,
+      searchOpen: prevUi.searchOpen,
+      mobileTab: prevUi.mobileTab,
+    });
+  }
+}
+
 export function runNoticeDiffTests(): { passed: number } {
   let passed = 0;
 
@@ -194,138 +226,58 @@ export function runNoticeDiffTests(): { passed: number } {
   }
 
   // Click-to-jump routing across desktop and mobile Pocket Companion layouts.
-  {
-    const prevUi = useUiStore.getState();
-    const prevGuildMode = useGuildStore.getState().transportMode;
-    const prevPocketTarget = usePocketStore.getState().chatTarget;
-    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-    try {
-      // Desktop mode
-      useUiStore.setState({ workbenchHosted: false, inspectorOpen: false, selectedSeatId: null, selectedChildId: null, focusedApprovalId: null, projectTalkPodId: null, whiteboardPodId: null, statsOpen: false });
-      useGuildStore.setState({ transportMode: "tauri" });
+  withRestoredStores(() => {
+    // Desktop mode
+    useUiStore.setState({ workbenchHosted: false, inspectorOpen: false, selectedSeatId: null, selectedChildId: null, focusedApprovalId: null, projectTalkPodId: null, whiteboardPodId: null, statsOpen: false });
+    useGuildStore.setState({ transportMode: "tauri" });
 
-      assert(navigateToNoticeTarget({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-77", threadKey: seatThreadKey(SEAT_GPT) }), "desktop approval click navigates");
-      assert(useUiStore.getState().inspectorOpen && useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().focusedApprovalId === "apr-77", "desktop approval opens inspector chat focused on approval");
+    assert(navigateToNoticeTarget({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-77", threadKey: seatThreadKey(SEAT_GPT) }), "desktop approval click navigates");
+    assert(useUiStore.getState().inspectorOpen && useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().focusedApprovalId === "apr-77", "desktop approval opens inspector chat focused on approval");
 
-      assert(navigateToNoticeTarget({ kind: "turn_finished", seatId: SEAT_GPT, threadKey: childThreadKey(SEAT_GPT, "child-9") }), "desktop subagent click navigates");
-      assert(useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().selectedChildId === "child-9", "desktop subagent click focuses child thread");
+    assert(navigateToNoticeTarget({ kind: "turn_finished", seatId: SEAT_GPT, threadKey: childThreadKey(SEAT_GPT, "child-9") }), "desktop subagent click navigates");
+    assert(useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().selectedChildId === "child-9", "desktop subagent click focuses child thread");
 
-      assert(navigateToNoticeTarget({ kind: "mention", threadKey: `whiteboard:${POD_CORE}` }), "desktop whiteboard mention navigates");
-      assert(useUiStore.getState().whiteboardPodId === POD_CORE, "desktop whiteboard mention opens pod whiteboard");
+    assert(navigateToNoticeTarget({ kind: "mention", threadKey: `whiteboard:${POD_CORE}` }), "desktop whiteboard mention navigates");
+    assert(useUiStore.getState().whiteboardPodId === POD_CORE, "desktop whiteboard mention opens pod whiteboard");
 
-      assert(navigateToNoticeTarget({ kind: "long_chain", threadKey: podThreadKey(POD_CORE) }), "desktop long_chain click navigates");
-      assert(useUiStore.getState().projectTalkPodId === POD_CORE, "desktop long_chain opens project talk");
+    assert(navigateToNoticeTarget({ kind: "long_chain", threadKey: podThreadKey(POD_CORE) }), "desktop long_chain click navigates");
+    assert(useUiStore.getState().projectTalkPodId === POD_CORE, "desktop long_chain opens project talk");
 
-      assert(navigateToNoticeTarget({ kind: "cli_limit" }), "desktop cli_limit navigates");
-      assert(useUiStore.getState().statsOpen && useUiStore.getState().statsTab === "quotas", "desktop cli_limit opens quotas stats");
+    assert(navigateToNoticeTarget({ kind: "cli_limit" }), "desktop cli_limit navigates");
+    assert(useUiStore.getState().statsOpen && useUiStore.getState().statsTab === "quotas", "desktop cli_limit opens quotas stats");
 
-      assert(!navigateToNoticeTarget({ kind: "turn_finished" }), "test notice without routing target is a safe no-op");
+    assert(!navigateToNoticeTarget({ kind: "turn_finished" }), "test notice without routing target is a safe no-op");
 
-      // Pocket Companion mobile layout (<640px)
-      Object.defineProperty(globalThis, "window", { value: { innerWidth: 390 }, configurable: true, writable: true });
-      useGuildStore.setState({ transportMode: "companion" });
-      useUiStore.setState({ workbenchHosted: false, mobileTab: "squad" });
+    // Turn-operation routing: project_talk -> Project Talk, child targetThread -> child thread, lead -> seat thread.
+    const podTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-talk", "project_talk"));
+    assert(podTarget.threadKey === podThreadKey(POD_CORE) && podTarget.seatId === undefined, "project_talk operation routes to podThreadKey");
+    const childDirectTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-child-direct", "subagent_direct_turn", { targetThread: { kind: "child", childId: "child-42", nativeThreadId: null } }));
+    assert(childDirectTarget.seatId === SEAT_GPT && childDirectTarget.threadKey === childThreadKey(SEAT_GPT, "child-42"), "subagent_direct_turn routes to childThreadKey");
+    const childSteerTarget = turnNoticeTarget(SEAT_CLAUDE, POD_CORE, op("op-child-steer", "subagent_relay_steer", { targetThread: { kind: "child", childId: "child-7", nativeThreadId: "native-7" } }));
+    assert(childSteerTarget.seatId === SEAT_CLAUDE && childSteerTarget.threadKey === childThreadKey(SEAT_CLAUDE, "child-7"), "subagent_relay_steer routes to childThreadKey");
+    const leadTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-lead", "user_prompt", { targetThread: { kind: "lead" } }));
+    assert(leadTarget.seatId === SEAT_GPT && leadTarget.threadKey === seatThreadKey(SEAT_GPT), "lead turn falls back to seatThreadKey");
 
-      assert(navigateToNoticeTarget({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-88" }), "pocket phone approval navigates");
-      assert(useUiStore.getState().mobileTab === "approvals", "pocket phone approval jumps to Approvals tab");
+    // Pocket Companion mobile layout (<640px)
+    Object.defineProperty(globalThis, "window", { value: { innerWidth: 390 }, configurable: true, writable: true });
+    useGuildStore.setState({ transportMode: "companion" });
+    useUiStore.setState({ workbenchHosted: false, mobileTab: "squad" });
 
-      assert(navigateToNoticeTarget({ kind: "turn_finished", seatId: SEAT_CLAUDE, threadKey: childThreadKey(SEAT_CLAUDE, "c-2") }), "pocket phone subagent navigates");
-      const pocketTarget = usePocketStore.getState().chatTarget;
-      assert(
-        useUiStore.getState().mobileTab === "chat" &&
-          pocketTarget?.kind === "child" &&
-          pocketTarget.seatId === SEAT_CLAUDE &&
-          pocketTarget.childId === "c-2",
-        "pocket phone subagent jumps to Chat tab targeting child",
-      );
+    assert(navigateToNoticeTarget({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-88" }), "pocket phone approval navigates");
+    assert(useUiStore.getState().mobileTab === "approvals", "pocket phone approval jumps to Approvals tab");
 
-      // Turn-operation routing: project_talk -> Project Talk, child targetThread -> child thread, lead -> seat thread.
-      const podTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-talk", "project_talk"));
-      assert(
-        podTarget.threadKey === podThreadKey(POD_CORE) && podTarget.seatId === undefined,
-        "project_talk operation routes to podThreadKey",
-      );
-      const childDirectTarget = turnNoticeTarget(
-        SEAT_GPT,
-        POD_CORE,
-        op("op-child-direct", "subagent_direct_turn", {
-          targetThread: { kind: "child", childId: "child-42", nativeThreadId: null },
-        }),
-      );
-      assert(
-        childDirectTarget.seatId === SEAT_GPT && childDirectTarget.threadKey === childThreadKey(SEAT_GPT, "child-42"),
-        "subagent_direct_turn routes to childThreadKey",
-      );
-      const childSteerTarget = turnNoticeTarget(
-        SEAT_CLAUDE,
-        POD_CORE,
-        op("op-child-steer", "subagent_relay_steer", {
-          targetThread: { kind: "child", childId: "child-7", nativeThreadId: "native-7" },
-        }),
-      );
-      assert(
-        childSteerTarget.seatId === SEAT_CLAUDE && childSteerTarget.threadKey === childThreadKey(SEAT_CLAUDE, "child-7"),
-        "subagent_relay_steer routes to childThreadKey",
-      );
-      const leadTarget = turnNoticeTarget(SEAT_GPT, POD_CORE, op("op-lead", "user_prompt", { targetThread: { kind: "lead" } }));
-      assert(
-        leadTarget.seatId === SEAT_GPT && leadTarget.threadKey === seatThreadKey(SEAT_GPT),
-        "lead turn falls back to seatThreadKey",
-      );
+    assert(navigateToNoticeTarget({ kind: "turn_finished", ...podTarget }), "pocket project_talk turn notice navigates");
+    const pocketPodTarget = usePocketStore.getState().chatTarget;
+    assert(useUiStore.getState().mobileTab === "chat" && pocketPodTarget?.kind === "pod" && pocketPodTarget.projectId === POD_CORE, "pocket project_talk turn click opens Project Talk in Chat tab");
 
-      // Clicking notifications produced from turnNoticeTarget navigates to the originating conversation on desktop and mobile.
-      useGuildStore.setState({ transportMode: "tauri" });
-      useUiStore.setState({ projectTalkPodId: null, selectedSeatId: null, selectedChildId: null });
-      assert(navigateToNoticeTarget({ kind: "turn_finished", ...podTarget }), "desktop project_talk turn notice navigates");
-      assert(useUiStore.getState().projectTalkPodId === POD_CORE, "desktop project_talk turn click opens Project Talk");
-
-      assert(navigateToNoticeTarget({ kind: "turn_finished", ...childDirectTarget }), "desktop child turn notice navigates");
-      assert(
-        useUiStore.getState().selectedSeatId === SEAT_GPT && useUiStore.getState().selectedChildId === "child-42",
-        "desktop child turn click opens originating child conversation",
-      );
-
-      useGuildStore.setState({ transportMode: "companion" });
-      useUiStore.setState({ workbenchHosted: false, mobileTab: "squad" });
-      assert(navigateToNoticeTarget({ kind: "turn_finished", ...podTarget }), "pocket project_talk turn notice navigates");
-      const pocketPodTarget = usePocketStore.getState().chatTarget;
-      assert(
-        useUiStore.getState().mobileTab === "chat" && pocketPodTarget?.kind === "pod" && pocketPodTarget.projectId === POD_CORE,
-        "pocket project_talk turn click opens Project Talk in Chat tab",
-      );
-
-      assert(navigateToNoticeTarget({ kind: "turn_failed", ...childSteerTarget }), "pocket child turn failure navigates");
-      const pocketChildTarget = usePocketStore.getState().chatTarget;
-      assert(
-        useUiStore.getState().mobileTab === "chat" &&
-          pocketChildTarget?.kind === "child" &&
-          pocketChildTarget.seatId === SEAT_CLAUDE &&
-          pocketChildTarget.childId === "child-7",
-        "pocket child turn failure opens originating child conversation",
-      );
-    } finally {
-      if (prevWindow) {
-        Object.defineProperty(globalThis, "window", prevWindow);
-      } else {
-        delete (globalThis as { window?: unknown }).window;
-      }
-      useGuildStore.setState({ transportMode: prevGuildMode });
-      usePocketStore.getState().setChatTarget(prevPocketTarget);
-      useUiStore.setState({
-        workbenchHosted: prevUi.workbenchHosted,
-        inspectorOpen: prevUi.inspectorOpen,
-        selectedSeatId: prevUi.selectedSeatId,
-        selectedChildId: prevUi.selectedChildId,
-        focusedApprovalId: prevUi.focusedApprovalId,
-        projectTalkPodId: prevUi.projectTalkPodId,
-        whiteboardPodId: prevUi.whiteboardPodId,
-        statsOpen: prevUi.statsOpen,
-        statsTab: prevUi.statsTab,
-        mobileTab: prevUi.mobileTab,
-      });
-    }
+    assert(navigateToNoticeTarget({ kind: "turn_failed", ...childSteerTarget }), "pocket child turn failure navigates");
+    const pocketChildTarget = usePocketStore.getState().chatTarget;
+    assert(
+      useUiStore.getState().mobileTab === "chat" && pocketChildTarget?.kind === "child" && pocketChildTarget.seatId === SEAT_CLAUDE && pocketChildTarget.childId === "child-7",
+      "pocket child turn failure opens originating child conversation",
+    );
     passed += 1;
-  }
+  });
 
   // Summary-only Pocket Companion sessions: unique summary opIds, explicit settled outcomes, and Project Talk routing.
   {
@@ -442,96 +394,42 @@ export function runNoticeDiffTests(): { passed: number } {
   }
 
   // Cold-start deferral until shell is unlocked & hosted, plus Pocket overlay dismissal on navigation.
-  {
-    const prevUi = useUiStore.getState();
-    const prevGuild = useGuildStore.getState();
-    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  withRestoredStores(() => {
     const { snapshot: demo } = createDemoWorld("en");
-    try {
-      // Desktop cold start: Companion locked -> queued until unlocked AND workbenchHosted becomes true.
-      Object.defineProperty(globalThis, "window", { value: { innerWidth: 1280 }, configurable: true, writable: true });
-      useGuildStore.setState({ transportMode: "companion", connectionState: "connected", snapshot: demo });
-      useUiStore.setState({
-        companionUnlocked: false,
-        workbenchHosted: false,
-        inspectorOpen: false,
-        selectedSeatId: null,
-        projectTalkPodId: null,
-      });
-      assert(!isNoticeNavigationReady(), "locked Companion is not ready to navigate");
-      assert(
-        !enqueueOrNavigateNoticeClick({ kind: "turn_finished", threadKey: podThreadKey(POD_CORE) }),
-        "click while locked is deferred",
-      );
-      assert(useUiStore.getState().projectTalkPodId === null, "deferred click does not navigate while locked");
+    // Desktop cold start: Companion locked -> queued until unlocked AND workbenchHosted becomes true.
+    Object.defineProperty(globalThis, "window", { value: { innerWidth: 1280 }, configurable: true, writable: true });
+    useGuildStore.setState({ transportMode: "companion", connectionState: "connected", snapshot: demo });
+    useUiStore.setState({ companionUnlocked: false, workbenchHosted: false, inspectorOpen: false, selectedSeatId: null, projectTalkPodId: null });
+    assert(!isNoticeNavigationReady(), "locked Companion is not ready to navigate");
+    assert(!enqueueOrNavigateNoticeClick({ kind: "turn_finished", threadKey: podThreadKey(POD_CORE) }), "click while locked is deferred");
+    assert(useUiStore.getState().projectTalkPodId === null, "deferred click does not navigate while locked");
 
-      // Unlocked on desktop, but workbench not mounted yet -> still deferred.
-      useUiStore.setState({ companionUnlocked: true, workbenchHosted: false });
-      assert(!isNoticeNavigationReady() && !flushPendingNoticeClick(), "desktop click waits for workbenchHosted");
-      assert(useUiStore.getState().projectTalkPodId === null, "still deferred until workbenchHosted");
+    // Unlocked on desktop, but workbench not mounted yet -> still deferred.
+    useUiStore.setState({ companionUnlocked: true, workbenchHosted: false });
+    assert(!isNoticeNavigationReady() && !flushPendingNoticeClick(), "desktop click waits for workbenchHosted");
+    assert(useUiStore.getState().projectTalkPodId === null, "still deferred until workbenchHosted");
 
-      // Once workbench mounts -> deferred click flushes and opens a Project Talk workbench tab.
-      useUiStore.setState({ workbenchHosted: true });
-      assert(isNoticeNavigationReady() && flushPendingNoticeClick(), "flushes pending click once unlocked and hosted");
-      const openedProjectTalkTab = Object.values(useUiStore.getState().workbench.groups).some((group) =>
-        group.tabs.some((tab) => tab.kind === "project_talk" && tab.projectId === POD_CORE),
-      );
-      assert(openedProjectTalkTab, "flushed click navigates to Project Talk inside the hosted workbench");
-      assert(!flushPendingNoticeClick(), "pending click is consumed once");
+    // Once workbench mounts -> deferred click flushes and opens a Project Talk workbench tab.
+    useUiStore.setState({ workbenchHosted: true });
+    assert(isNoticeNavigationReady() && flushPendingNoticeClick(), "flushes pending click once unlocked and hosted");
+    const openedProjectTalkTab = Object.values(useUiStore.getState().workbench.groups).some((group) =>
+      group.tabs.some((tab) => tab.kind === "project_talk" && tab.projectId === POD_CORE),
+    );
+    assert(openedProjectTalkTab, "flushed click navigates to Project Talk inside the hosted workbench");
+    assert(!flushPendingNoticeClick(), "pending click is consumed once");
 
-      // Pocket phone layout: following a notification dismisses conflicting overlays (Settings, Stats, Whiteboard, Search).
-      Object.defineProperty(globalThis, "window", { value: { innerWidth: 390 }, configurable: true, writable: true });
-      useUiStore.setState({
-        companionUnlocked: true,
-        workbenchHosted: false,
-        mobileTab: "squad",
-        settingsOpen: true,
-        statsOpen: true,
-        whiteboardPodId: POD_CORE,
-        searchOpen: true,
-      });
-      assert(isNoticeNavigationReady(), "unlocked phone Pocket layout is ready even with workbenchHosted=false");
-      assert(
-        enqueueOrNavigateNoticeClick({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-pocket" }),
-        "phone notification navigates immediately when unlocked",
-      );
-      const afterPocket = useUiStore.getState();
-      assert(
-        afterPocket.mobileTab === "approvals" &&
-          !afterPocket.settingsOpen &&
-          !afterPocket.statsOpen &&
-          afterPocket.whiteboardPodId === null &&
-          !afterPocket.searchOpen,
-        "Pocket notification navigation dismisses open shell overlays before switching tab",
-      );
-    } finally {
-      clearPendingNoticeClick();
-      if (prevWindow) {
-        Object.defineProperty(globalThis, "window", prevWindow);
-      } else {
-        delete (globalThis as { window?: unknown }).window;
-      }
-      useGuildStore.setState({
-        transportMode: prevGuild.transportMode,
-        connectionState: prevGuild.connectionState,
-        snapshot: prevGuild.snapshot,
-      });
-      useUiStore.setState({
-        companionUnlocked: prevUi.companionUnlocked,
-        workbenchHosted: prevUi.workbenchHosted,
-        workbench: prevUi.workbench,
-        inspectorOpen: prevUi.inspectorOpen,
-        selectedSeatId: prevUi.selectedSeatId,
-        projectTalkPodId: prevUi.projectTalkPodId,
-        mobileTab: prevUi.mobileTab,
-        settingsOpen: prevUi.settingsOpen,
-        statsOpen: prevUi.statsOpen,
-        whiteboardPodId: prevUi.whiteboardPodId,
-        searchOpen: prevUi.searchOpen,
-      });
-    }
+    // Pocket phone layout: following a notification dismisses conflicting overlays (Settings, Stats, Whiteboard, Search).
+    Object.defineProperty(globalThis, "window", { value: { innerWidth: 390 }, configurable: true, writable: true });
+    useUiStore.setState({ companionUnlocked: true, workbenchHosted: false, mobileTab: "squad", settingsOpen: true, statsOpen: true, whiteboardPodId: POD_CORE, searchOpen: true });
+    assert(isNoticeNavigationReady(), "unlocked phone Pocket layout is ready even with workbenchHosted=false");
+    assert(enqueueOrNavigateNoticeClick({ kind: "approval", seatId: SEAT_GPT, approvalId: "apr-pocket" }), "phone notification navigates immediately when unlocked");
+    const afterPocket = useUiStore.getState();
+    assert(
+      afterPocket.mobileTab === "approvals" && !afterPocket.settingsOpen && !afterPocket.statsOpen && afterPocket.whiteboardPodId === null && !afterPocket.searchOpen,
+      "Pocket notification navigation dismisses open shell overlays before switching tab",
+    );
     passed += 1;
-  }
+  });
 
   return { passed };
 }

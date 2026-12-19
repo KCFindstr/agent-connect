@@ -804,6 +804,7 @@ export const enInspector = {
   "git.commits.failed": "Couldn't load the commits.",
   "git.commits.loadMore": "Load more",
   "git.commits.copySha": "Copy commit ID",
+  "git.commits.noSubject": "(no commit message)",
   "git.commits.noFiles": "No file changes in this commit.",
   "git.commits.merge": "Merge commit",
   "git.commits.outgoing": "Not pushed yet",

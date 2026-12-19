@@ -418,67 +418,14 @@ pub struct CommandExecutionApprovalParams {
     /// unknown decision shape never drops the whole approval.
     #[serde(default)]
     pub available_decisions: Option<Value>,
-    #[serde(default)]
-    pub proposed_execpolicy_amendment: Option<Value>,
-    #[serde(default)]
-    pub proposed_network_policy_amendments: Option<Value>,
-}
-
-/// One entry of a Codex `availableDecisions` list (`CommandExecutionApprovalDecision`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodexCommandDecision {
-    Accept,
-    AcceptForSession,
-    /// Saves a prefix rule in the user's Codex exec policy, so it outlives the session.
-    AcceptWithExecpolicyAmendment(Vec<String>),
-    /// Saves a host rule in the user's Codex network policy, so it outlives the session.
-    ApplyNetworkPolicyAmendment { host: String, action: String },
-    Decline,
-    Cancel,
-    Unknown,
-}
-
-impl CodexCommandDecision {
-    pub fn parse(value: &Value) -> Self {
-        if let Some(name) = value.as_str() {
-            return match name {
-                "accept" => Self::Accept,
-                "acceptForSession" => Self::AcceptForSession,
-                "decline" => Self::Decline,
-                "cancel" => Self::Cancel,
-                _ => Self::Unknown,
-            };
-        }
-        if let Some(rule) = value
-            .pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
-            .and_then(Value::as_array)
-        {
-            let parts: Option<Vec<String>> =
-                rule.iter().map(|part| part.as_str().map(String::from)).collect();
-            return parts
-                .filter(|parts| !parts.is_empty())
-                .map_or(Self::Unknown, Self::AcceptWithExecpolicyAmendment);
-        }
-        if let Some(rule) = value.pointer("/applyNetworkPolicyAmendment/network_policy_amendment") {
-            let host = rule.get("host").and_then(Value::as_str);
-            let action = rule.get("action").and_then(Value::as_str);
-            if let (Some(host), Some(action @ ("allow" | "deny"))) = (host, action) {
-                return Self::ApplyNetworkPolicyAmendment {
-                    host: host.to_owned(),
-                    action: action.to_owned(),
-                };
-            }
-        }
-        Self::Unknown
-    }
 }
 
 /// The choices a command approval offers, following Codex's `availableDecisions` when it sends
 /// them. Each offered `choice_id` is the exact Codex decision string sent back.
 ///
-/// Persistent amendments (`acceptWithExecpolicyAmendment`, `applyNetworkPolicyAmendment`, and the
-/// `proposed*Amendment` fields behind them) write standing rules into the user's Codex policy
-/// files, so they are not offered: grants here last at most for the session.
+/// Persistent amendments (`acceptWithExecpolicyAmendment`, `applyNetworkPolicyAmendment`) write
+/// standing rules into the user's Codex policy files, so they are not offered: grants here last at
+/// most for the session.
 pub fn codex_command_choices(params: &CommandExecutionApprovalParams) -> Vec<OfferedApprovalChoice> {
     let Some(listed) = params
         .available_decisions
@@ -490,15 +437,10 @@ pub fn codex_command_choices(params: &CommandExecutionApprovalParams) -> Vec<Off
     };
     let standard = standard_codex_choices();
     let mut choices: Vec<OfferedApprovalChoice> = Vec::new();
-    for decision in listed.iter().map(CodexCommandDecision::parse) {
-        let id = match decision {
-            CodexCommandDecision::Accept => "accept",
-            CodexCommandDecision::AcceptForSession => "acceptForSession",
-            CodexCommandDecision::Decline => "decline",
-            CodexCommandDecision::Cancel => "cancel",
-            CodexCommandDecision::AcceptWithExecpolicyAmendment(_)
-            | CodexCommandDecision::ApplyNetworkPolicyAmendment { .. }
-            | CodexCommandDecision::Unknown => continue,
+    for decision in listed {
+        let Some(id @ ("accept" | "acceptForSession" | "decline" | "cancel")) = decision.as_str()
+        else {
+            continue;
         };
         if choices.iter().any(|choice| choice.choice_id == id) {
             continue;
@@ -4873,31 +4815,6 @@ mod approval_persistence_tests {
     }
 
     #[test]
-    fn command_decisions_parse_every_codex_shape() {
-        assert_eq!(CodexCommandDecision::parse(&json!("accept")), CodexCommandDecision::Accept);
-        assert_eq!(CodexCommandDecision::parse(&json!("acceptForSession")), CodexCommandDecision::AcceptForSession);
-        assert_eq!(CodexCommandDecision::parse(&json!("decline")), CodexCommandDecision::Decline);
-        assert_eq!(CodexCommandDecision::parse(&json!("cancel")), CodexCommandDecision::Cancel);
-        assert_eq!(
-            CodexCommandDecision::parse(&json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", "status"] } })),
-            CodexCommandDecision::AcceptWithExecpolicyAmendment(vec!["git".into(), "status".into()])
-        );
-        assert_eq!(
-            CodexCommandDecision::parse(&json!({ "applyNetworkPolicyAmendment": { "network_policy_amendment": { "host": "example.com", "action": "deny" } } })),
-            CodexCommandDecision::ApplyNetworkPolicyAmendment { host: "example.com".into(), action: "deny".into() }
-        );
-        for malformed in [
-            json!("acceptAlways"),
-            json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": [] } }),
-            json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", 1] } }),
-            json!({ "applyNetworkPolicyAmendment": { "network_policy_amendment": { "host": "example.com", "action": "maybe" } } }),
-            json!(42),
-        ] {
-            assert_eq!(CodexCommandDecision::parse(&malformed), CodexCommandDecision::Unknown, "{malformed}");
-        }
-    }
-
-    #[test]
     fn permissions_for_the_session_grant_the_requested_profile() {
         let mut state = state();
         frame(
@@ -4915,32 +4832,6 @@ mod approval_persistence_tests {
             build_validated_codex_approval_response(pending, Some("decline"), ApprovalChoice::RejectOnce).unwrap(),
             json!({ "permissions": {}, "scope": "turn" })
         );
-    }
-
-    #[test]
-    fn granular_approval_policy_matches_the_codex_schema() {
-        let policy = AskForApproval::Granular {
-            granular: GranularApproval {
-                sandbox_approval: true,
-                rules: true,
-                mcp_elicitations: true,
-                skill_approval: false,
-                request_permissions: true,
-            },
-        };
-        let wire = serde_json::to_value(&policy).unwrap();
-        assert_eq!(
-            wire,
-            json!({ "granular": { "sandbox_approval": true, "rules": true, "mcp_elicitations": true,
-                                  "skill_approval": false, "request_permissions": true } })
-        );
-        // A reply naming a granular policy (optional fields left out) reads back.
-        let parsed: AskForApproval = serde_json::from_value(
-            json!({ "granular": { "sandbox_approval": false, "rules": true, "mcp_elicitations": true } }),
-        )
-        .unwrap();
-        assert!(matches!(parsed, AskForApproval::Granular { granular } if !granular.sandbox_approval && !granular.request_permissions));
-        assert!(matches!(serde_json::from_value::<AskForApproval>(json!("on-request")).unwrap(), AskForApproval::Simple(mode) if mode == "on-request"));
     }
 
     #[test]

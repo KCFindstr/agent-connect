@@ -89,6 +89,8 @@ export async function runGitCommitsModelTests(): Promise<{ passed: number }> {
   assert(rowHtml.includes(translate("en", "git.commits.moreRefs", { count: 2 })), "extra refs fold into +N");
   assert(rowHtml.includes('data-commit-marker="head"'), "HEAD gets its own marker");
   assert(rowHtml.includes(translate("en", "git.commits.copySha")), "row offers copying the commit id");
+  const emptyRowHtml = renderToStaticMarkup(<CommitRow projectId="proj-1" commit={commit(SHA_A, { subject: "   " })} hasUpstream last />);
+  assert(emptyRowHtml.includes(translate("en", "git.commits.noSubject")), "empty commit subject renders fallback label");
   const pillHtml = renderToStaticMarkup(<SyncPill history={{ ...first, ahead: 2, behind: 1 }} />);
   assert(pillHtml.includes("origin/main") && pillHtml.includes("↑2") && pillHtml.includes("↓1"), "sync pill shows upstream and counts");
   assert(renderToStaticMarkup(<SyncPill history={{ ...first, upstream: null }} />) === "", "no upstream, no pill");
