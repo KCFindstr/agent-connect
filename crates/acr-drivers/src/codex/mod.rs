@@ -1768,6 +1768,27 @@ impl AgentDriver for CodexDriver {
                 .await?;
 
             let mut next_id = 2i64;
+            let cfg_id = CodexRequestId::Int(next_id);
+            next_id += 1;
+            let config_val = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                cfg_id.clone(),
+                &CodexOutboundRequest {
+                    id: cfg_id,
+                    method: "config/read",
+                    params: Some(json!({
+                        "cwd": req.canonical_cwd,
+                        "includeLayers": true,
+                    })),
+                },
+                RPC_TIMEOUT,
+                false,
+                "config/read",
+            )
+            .await?;
+            let disable_mcp_config = codex_btw_disable_mcp_config(&config_val)?;
+
             let mut forked_from_session = false;
             let mut thread_resp: Option<Value> = None;
 
@@ -1779,7 +1800,11 @@ impl AgentDriver for CodexDriver {
             {
                 let fid = CodexRequestId::Int(next_id);
                 next_id += 1;
-                let fork_params = build_codex_btw_thread_fork_params(&req, source_tid);
+                let fork_params = build_codex_btw_thread_fork_params(
+                    &req,
+                    source_tid,
+                    disable_mcp_config.clone(),
+                );
                 match call_rpc_with_timeout(
                     &writer,
                     &pending,
@@ -1821,7 +1846,10 @@ impl AgentDriver for CodexDriver {
                         &CodexOutboundRequest {
                             id: sid,
                             method: "thread/start",
-                            params: Some(build_codex_btw_thread_start_params(&req)),
+                            params: Some(build_codex_btw_thread_start_params(
+                                &req,
+                                disable_mcp_config,
+                            )),
                         },
                         RPC_TIMEOUT,
                         false,
@@ -1994,9 +2022,34 @@ impl AgentDriver for CodexDriver {
     }
 }
 
+pub(crate) fn codex_btw_disable_mcp_config(
+    config_read: &Value,
+) -> DriverResult<Option<HashMap<String, Value>>> {
+    let Some(servers) = config_read
+        .pointer("/config/mcp_servers")
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    let mut overrides = HashMap::new();
+    for (name, entry) in servers {
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if name.is_empty() || name.contains('.') {
+            return Err(DriverError::Protocol(format!(
+                "Codex /btw cannot safely disable inherited MCP server `{name}`"
+            )));
+        }
+        overrides.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
+    }
+    Ok((!overrides.is_empty()).then_some(overrides))
+}
+
 pub(crate) fn build_codex_btw_thread_fork_params(
     req: &crate::btw::BtwDriverRequest,
     source_thread_id: &str,
+    config: Option<HashMap<String, Value>>,
 ) -> ThreadResumeParams {
     ThreadResumeParams {
         thread_id: source_thread_id.to_string(),
@@ -2006,7 +2059,7 @@ pub(crate) fn build_codex_btw_thread_fork_params(
         approvals_reviewer: None,
         sandbox: Some("read-only".to_string()),
         developer_instructions: None,
-        config: None,
+        config,
         exclude_turns: Some(true),
         ephemeral: Some(true),
     }
@@ -2014,6 +2067,7 @@ pub(crate) fn build_codex_btw_thread_fork_params(
 
 pub(crate) fn build_codex_btw_thread_start_params(
     req: &crate::btw::BtwDriverRequest,
+    config: Option<HashMap<String, Value>>,
 ) -> ThreadStartParams {
     ThreadStartParams {
         cwd: Some(req.canonical_cwd.clone()),
@@ -2022,7 +2076,7 @@ pub(crate) fn build_codex_btw_thread_start_params(
         approvals_reviewer: None,
         sandbox: Some("read-only".to_string()),
         developer_instructions: None,
-        config: None,
+        config,
         ephemeral: Some(true),
     }
 }
@@ -4496,15 +4550,15 @@ async fn refuse_unhandled_codex_requests(
 
 fn codex_btw_runtime_args(cwd: &std::path::Path) -> Vec<String> {
     // Force project trust to `untrusted` across all ancestors so repo `.codex/` configs cannot
-    // run, and disable user-level hooks, plugins, and MCP servers so `/btw` stays read-only.
+    // run, and disable user-level hooks and plugins. Inherited MCP servers are read via
+    // `config/read` and explicitly disabled via dotted `mcp_servers.<name>.enabled=false`
+    // overrides on `thread/fork` and `thread/start`.
     let mut args = codex_runtime_args(cwd, false);
     args.extend([
         "-c".into(),
         "features.hooks=false".into(),
         "-c".into(),
         "features.plugins=false".into(),
-        "-c".into(),
-        "mcp_servers={}".into(),
     ]);
     args
 }
@@ -5372,18 +5426,47 @@ mod fork_bootstrap_tests {
             claude_resume_at: None,
             port_base: 4301,
         };
-        let fork = serde_json::to_value(build_codex_btw_thread_fork_params(&req, "thread-parent"))
-            .unwrap();
+        let disable_cfg = codex_btw_disable_mcp_config(&json!({
+            "config": {
+                "mcp_servers": {
+                    "unity": { "command": "unity", "enabled": true },
+                    "node_repl": { "command": "node_repl" },
+                    "already_off": { "command": "off", "enabled": false }
+                }
+            }
+        }))
+        .unwrap()
+        .expect("enabled MCP servers must be explicitly disabled");
+        assert_eq!(disable_cfg.get("mcp_servers.unity.enabled"), Some(&json!(false)));
+        assert_eq!(disable_cfg.get("mcp_servers.node_repl.enabled"), Some(&json!(false)));
+        assert!(!disable_cfg.contains_key("mcp_servers.already_off.enabled"));
+        assert!(codex_btw_disable_mcp_config(&json!({
+            "config": { "mcp_servers": { "bad.dotted": { "enabled": true } } }
+        }))
+        .is_err());
+
+        let fork = serde_json::to_value(build_codex_btw_thread_fork_params(
+            &req,
+            "thread-parent",
+            Some(disable_cfg.clone()),
+        ))
+        .unwrap();
         assert_eq!(fork["threadId"], "thread-parent");
         assert_eq!(fork["ephemeral"], true);
         assert_eq!(fork["sandbox"], "read-only");
         assert_eq!(fork["approvalPolicy"], "never");
         assert_eq!(fork["excludeTurns"], true);
+        assert_eq!(fork["config"]["mcp_servers.unity.enabled"], false);
 
-        let start = serde_json::to_value(build_codex_btw_thread_start_params(&req)).unwrap();
+        let start = serde_json::to_value(build_codex_btw_thread_start_params(
+            &req,
+            Some(disable_cfg),
+        ))
+        .unwrap();
         assert_eq!(start["ephemeral"], true);
         assert_eq!(start["sandbox"], "read-only");
         assert_eq!(start["approvalPolicy"], "never");
+        assert_eq!(start["config"]["mcp_servers.node_repl.enabled"], false);
 
         let turn = serde_json::to_value(build_codex_btw_turn_start_params(&req, "thread-child"))
             .unwrap();
@@ -5397,7 +5480,6 @@ mod fork_bootstrap_tests {
         let args = codex_btw_runtime_args(Path::new("/tmp/repo"));
         assert!(args.windows(2).any(|w| w == ["-c", "features.hooks=false"]));
         assert!(args.windows(2).any(|w| w == ["-c", "features.plugins=false"]));
-        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
         assert!(args
             .iter()
             .any(|arg| arg.starts_with("projects={") && arg.contains("trust_level=\"untrusted\"")));

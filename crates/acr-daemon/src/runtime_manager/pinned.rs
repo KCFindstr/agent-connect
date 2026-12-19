@@ -636,6 +636,8 @@ impl RuntimeManager {
             LiveSessionHandle {
                 session: Arc::clone(&res.session),
                 fence: res.fence.clone(),
+                canonical_cwd: res.cwd.clone(),
+                trust_profile: res.trust_profile,
                 active_turn_id: Arc::clone(&live_turn_id),
                 steer_inflight: Arc::new(Mutex::new(())),
                 steer_boundary_tx: None,

@@ -2329,7 +2329,52 @@ impl AgentDriver for GenericAcpDriver {
             }
 
             // Fail closed unless the side session is established in a restricted mode (`plan` or
-            // `default` where every tool requires driver permission approval).
+            // `default` where every tool requires driver permission approval), checking BOTH
+            // `configOptions` (category/id `"mode"`) AND legacy `modes`.
+            if let Some((config_id, desired_mode)) =
+                resolve_acp_btw_config_mode_action(&config_options)?
+            {
+                let cid = AcpRequestId::Int(next_id);
+                next_id += 1;
+                let mode_resp = call_rpc_with_timeout(
+                    &writer,
+                    &pending,
+                    cid.clone(),
+                    &AcpRequest {
+                        jsonrpc: "2.0",
+                        id: cid,
+                        method: "session/set_config_option",
+                        params: json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": desired_mode,
+                        }),
+                    },
+                    Duration::from_secs(10),
+                    false,
+                    "session/set_config_option",
+                )
+                .await
+                .map_err(|err| {
+                    DriverError::Protocol(format!(
+                        "ACP /btw failed to establish restricted mode `{desired_mode}` via configOption `{config_id}`: {err}"
+                    ))
+                })?;
+                if let Some(options) = mode_resp.get("configOptions").and_then(Value::as_array) {
+                    config_options.clone_from(options);
+                    if let Some(opt) = find_acp_mode_config_option(&config_options) {
+                        if opt.get("currentValue").and_then(Value::as_str) != Some(desired_mode) {
+                            return Err(DriverError::Protocol(format!(
+                                "ACP /btw configOption `{config_id}` remained at {:?} instead of `{desired_mode}`",
+                                opt.get("currentValue").and_then(Value::as_str)
+                            )));
+                        }
+                    }
+                }
+                if let Some(modes) = mode_resp.get("modes") {
+                    mode_state = modes.clone();
+                }
+            }
             if let Some(desired_mode) = resolve_acp_btw_mode_action(&mode_state)? {
                 let mid = AcpRequestId::Int(next_id);
                 next_id += 1;
@@ -2464,6 +2509,73 @@ fn acp_btw_frame_matches_session(
         .unwrap_or_else(|e| e.into_inner())
         .as_deref()
         == Some(frame_sid)
+}
+
+fn find_acp_mode_config_option(config_options: &[Value]) -> Option<&Value> {
+    config_options.iter().find(|opt| {
+        opt.get("category").and_then(Value::as_str) == Some("mode")
+            || opt.get("id").and_then(Value::as_str) == Some("mode")
+    })
+}
+
+fn collect_acp_config_option_values<'a>(option: &'a Value) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let Some(entries) = option.get("options").and_then(Value::as_array) else {
+        return values;
+    };
+    for entry in entries {
+        if let Some(v) = entry.get("value").and_then(Value::as_str) {
+            values.push(v);
+        }
+        if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+            for child in nested {
+                if let Some(v) = child.get("value").and_then(Value::as_str) {
+                    values.push(v);
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Decides which `session/set_config_option` call (if any) is needed when the ACP peer advertises
+/// session modes through `configOptions` (`category == "mode"` or `id == "mode"`). Fails closed
+/// when a permissive mode (such as `auto`) cannot be switched to `plan` or `default`.
+fn resolve_acp_btw_config_mode_action(
+    config_options: &[Value],
+) -> DriverResult<Option<(String, &'static str)>> {
+    let Some(opt) = find_acp_mode_config_option(config_options) else {
+        return Ok(None);
+    };
+    let config_id = opt
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mode")
+        .to_string();
+    let current = opt.get("currentValue").and_then(Value::as_str);
+    let values = collect_acp_config_option_values(opt);
+    let has_plan = values.contains(&"plan");
+    let has_default = values.contains(&"default");
+
+    if has_plan {
+        if current == Some("plan") {
+            return Ok(None);
+        }
+        return Ok(Some((config_id, "plan")));
+    }
+    if current == Some("default") {
+        return Ok(None);
+    }
+    if current.is_none() && values.is_empty() {
+        return Ok(None);
+    }
+    if has_default {
+        return Ok(Some((config_id, "default")));
+    }
+    Err(DriverError::Protocol(format!(
+        "ACP /btw cannot establish a restricted mode via configOption `{config_id}` (currentValue={current:?})"
+    )))
 }
 
 /// Decides which `session/set_mode` call (if any) is needed to enforce a restricted read-only
@@ -6300,6 +6412,45 @@ mod acp_fork_tests {
         .is_err());
         // No modes advertised at all: safe (falls back to permission gate).
         assert_eq!(resolve_acp_btw_mode_action(&json!({})).unwrap(), None);
+
+        // `configOptions` category `"mode"` enforces the same fail-closed policy.
+        assert_eq!(
+            resolve_acp_btw_config_mode_action(&[json!({
+                "id": "session_mode",
+                "category": "mode",
+                "currentValue": "auto",
+                "options": [{ "value": "default" }, { "value": "plan" }, { "value": "auto" }]
+            })])
+            .unwrap(),
+            Some(("session_mode".to_string(), "plan"))
+        );
+        assert_eq!(
+            resolve_acp_btw_config_mode_action(&[json!({
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "auto",
+                "options": [{ "group": "Modes", "options": [{ "value": "default" }, { "value": "auto" }] }]
+            })])
+            .unwrap(),
+            Some(("mode".to_string(), "default"))
+        );
+        assert_eq!(
+            resolve_acp_btw_config_mode_action(&[json!({
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "plan",
+                "options": [{ "value": "plan" }, { "value": "auto" }]
+            })])
+            .unwrap(),
+            None
+        );
+        assert!(resolve_acp_btw_config_mode_action(&[json!({
+            "id": "mode",
+            "category": "mode",
+            "currentValue": "auto",
+            "options": [{ "value": "auto" }]
+        })])
+        .is_err());
     }
 
     #[test]

@@ -52,6 +52,8 @@ mod pinned;
 struct LiveSessionHandle {
     session: Arc<dyn DriverSession>,
     fence: SessionFence,
+    canonical_cwd: String,
+    trust_profile: acr_core::domain::TrustProfile,
     active_turn_id: Arc<RwLock<Option<String>>>,
     steer_inflight: Arc<Mutex<()>>,
     /// Synchronizes the running turn's `ChatCapture` at a mid-turn steer boundary so pre-steer
@@ -442,6 +444,7 @@ impl RuntimeManager {
             .map(|s| s.seat_id)
             .collect();
         self.mark_seats_resume_invalidated(&seat_ids).await;
+        self.cancel_btws_for_project(project_id).await;
     }
 
     /// Clears a single seat's cached resume binding and stopped snapshot session ID after its
@@ -1001,8 +1004,10 @@ impl RuntimeManager {
         let lock = self.seat_supervisor_lock(seat_id).await;
         let _guard = lock.lock_owned().await;
         self.retirement_signals.lock().await.remove(seat_id);
+        let _policy_guard = self.lock_project_policy(&existing.project_id).await;
         let (seat, promoted) = self.store.finish_managed_seat_retirement(seat_id).await?;
         self.cancel_btws_for_seat(seat_id).await;
+        drop(_policy_guard);
         self.resume_bindings.write().await.remove(seat_id);
         self.reflect_managed_seat(&seat).await;
         if let Some(promoted) = promoted {
@@ -2692,6 +2697,8 @@ impl RuntimeManager {
             LiveSessionHandle {
                 session: Arc::clone(&session),
                 fence: fence.clone(),
+                canonical_cwd: cwd.clone(),
+                trust_profile,
                 active_turn_id: Arc::clone(&live_turn_id),
                 steer_inflight: Arc::new(Mutex::new(())),
                 steer_boundary_tx: Some(steer_boundary_tx),
@@ -6999,6 +7006,8 @@ mod health_tests {
             LiveSessionHandle {
                 session: session.clone(),
                 fence: fence.clone(),
+                canonical_cwd: String::new(),
+                trust_profile: acr_core::domain::TrustProfile::Untrusted,
                 active_turn_id: active.clone(),
                 steer_inflight: Arc::new(Mutex::new(())),
                 steer_boundary_tx: None,
@@ -7167,6 +7176,8 @@ mod approval_mode_tests {
                 LiveSessionHandle {
                     session: session.clone(),
                     fence,
+                    canonical_cwd: String::new(),
+                    trust_profile: acr_core::domain::TrustProfile::Untrusted,
                     active_turn_id: Arc::new(RwLock::new(Some("fixture-turn".into()))),
                     steer_inflight: Arc::new(Mutex::new(())),
                     steer_boundary_tx: None,

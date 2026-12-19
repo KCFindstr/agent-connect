@@ -124,22 +124,30 @@ impl RuntimeManager {
         );
         let canonical_cwd = self.resolve_btw_workspace_cwd(&seat, &project).await?;
 
+        let path_matches = |a: &str, b: &str| {
+            a == b
+                || acr_core::sqlite::world::repo_paths_equal(
+                    std::path::Path::new(a),
+                    std::path::Path::new(b),
+                )
+        };
+
         let (mut source_session_id, mut claude_resume_at) = if seat.trust_profile == trust_profile {
             if let Some((session, prev_cwd, prev_trust)) =
                 self.store.load_latest_resume_tuple(&seat.seat_id).await?
             {
-                let cwd_matches = prev_cwd == canonical_cwd
-                    || acr_core::sqlite::world::repo_paths_equal(
-                        std::path::Path::new(&prev_cwd),
-                        std::path::Path::new(&canonical_cwd),
-                    );
-                if cwd_matches && prev_trust == trust_profile {
+                if path_matches(&prev_cwd, &canonical_cwd) && prev_trust == trust_profile {
                     (Some(session), None)
                 } else {
                     (None, None)
                 }
             } else if let Some(previous) = self.store.load_seat_fork_origin(&seat.seat_id).await? {
-                if previous.trust_profile == trust_profile {
+                let origin_matches_workspace = path_matches(&previous.canonical_cwd, &canonical_cwd)
+                    || project
+                        .repo_path
+                        .as_deref()
+                        .is_some_and(|root| path_matches(&previous.canonical_cwd, root));
+                if previous.trust_profile == trust_profile && origin_matches_workspace {
                     let session = if previous.resume_at.is_some() {
                         previous.source_session
                     } else {
@@ -158,9 +166,19 @@ impl RuntimeManager {
 
         if source_session_id.is_none() && seat.trust_profile == trust_profile {
             if let Some(live) = self.live_sessions.read().await.get(&seat.seat_id) {
-                if let Some(sid) = live.fence.harness_session_id.clone() {
-                    if !sid.trim().is_empty() {
-                        source_session_id = Some(sid);
+                let is_invalidated = self
+                    .invalidated_resume_connections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&live.fence.connection_id);
+                if !is_invalidated
+                    && live.trust_profile == trust_profile
+                    && path_matches(&live.canonical_cwd, &canonical_cwd)
+                {
+                    if let Some(sid) = live.fence.harness_session_id.clone() {
+                        if !sid.trim().is_empty() {
+                            source_session_id = Some(sid);
+                        }
                     }
                 }
             }
@@ -893,5 +911,144 @@ mod tests {
             "mismatched trust/cwd resume session must not be passed as source_session_id"
         );
         let _ = std::fs::remove_dir_all(&foreign_dir);
+    }
+
+    #[tokio::test]
+    async fn btw_rejects_invalidated_live_session_and_cancels_on_project_rebind() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let seats = daemon.store().list_seats().await.unwrap();
+        let seat = seats
+            .iter()
+            .find(|s| s.harness != HarnessKind::Byok)
+            .expect("seeded non-BYOK seat")
+            .clone();
+        let fake_driver = Arc::new(acr_drivers::FakeDriver::new(seat.harness));
+        let _ = daemon.runtime().register_driver(fake_driver.clone()).await;
+
+        let current_cwd = daemon
+            .runtime()
+            .worktrees
+            .ensure_app_folder(&seat.project_id)
+            .await
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let plan = fake_driver
+            .prepare_launch(acr_drivers::protocol::DriverLaunchRequest {
+                connection_id: "conn-live-invalid".into(),
+                seat_id: seat.seat_id.clone(),
+                harness: seat.harness,
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 1,
+                canonical_cwd: current_cwd.clone(),
+                model_slug: seat.model_slug.clone(),
+                effort: seat.effort.clone(),
+                approval_mode: seat.approval_mode,
+                autonomy_mode: seat.autonomy_mode,
+                collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+                trust_profile: acr_core::domain::TrustProfile::Untrusted,
+                resume_binding: None,
+                mcp_config_path: None,
+                world_skill_dir: None,
+                port_base: 43200,
+                env_allowlist: std::collections::BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let (session, _channels) = fake_driver.spawn_session(plan).await.unwrap();
+        let mut live_fence = session.fence().clone();
+        live_fence.harness_session_id = Some("live-sess-123".into());
+        let briefing = daemon
+            .runtime()
+            .seat_briefing(&seat.seat_id)
+            .await
+            .unwrap()
+            .next_launch;
+        daemon.runtime().live_sessions.write().await.insert(
+            seat.seat_id.clone(),
+            LiveSessionHandle {
+                session: session.into(),
+                fence: live_fence.clone(),
+                canonical_cwd: current_cwd.clone(),
+                trust_profile: acr_core::domain::TrustProfile::Untrusted,
+                active_turn_id: Arc::new(RwLock::new(None)),
+                steer_inflight: Arc::new(Mutex::new(())),
+                steer_boundary_tx: None,
+                briefing,
+                isolate_project_config: true,
+                policy_stop: Arc::new(Notify::new()),
+            },
+        );
+
+        // 1) Valid live session with matching cwd & trust is eligible for /btw fork.
+        let valid_started = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "Valid live fork".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            valid_started.forked_from_session,
+            "matching non-invalidated live session should be reused for /btw"
+        );
+
+        // 2) Marking the live connection invalidated prevents /btw from reusing its session.
+        daemon
+            .runtime()
+            .invalidated_resume_connections
+            .lock()
+            .unwrap()
+            .insert(live_fence.connection_id.clone(), std::time::Instant::now());
+        let invalidated_started = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "After invalidation".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !invalidated_started.forked_from_session,
+            "invalidated live session must not be reused for /btw"
+        );
+        daemon.runtime().live_sessions.write().await.remove(&seat.seat_id);
+
+        // 3) Rebinding the project (`invalidate_project_resume_bindings`) cancels active /btw.
+        let mut rx = daemon.subscribe_events();
+        let slow = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "slow: rebind test".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        daemon
+            .runtime()
+            .invalidate_project_resume_bindings(&seat.project_id)
+            .await;
+        let mut saw_cancelled = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(DaemonEvent::BtwUpdated { btw_id, phase, .. })) =
+                tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+            {
+                if btw_id == slow.btw_id && phase == BtwPhase::Cancelled {
+                    saw_cancelled = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_cancelled,
+            "project rebind (invalidate_project_resume_bindings) must cancel active /btw"
+        );
     }
 }
