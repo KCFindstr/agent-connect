@@ -118,7 +118,25 @@ const CLI_VERSIONS: Readonly<Record<HarnessKind, string>> = {
 
 function catalog(seatId: SeatId, harness: HarnessKind, cached: boolean, revision: number, locale: Locale): CommandCatalog {
   const all = buildCommands(locale);
-  const entries = [...all[harness], ...all.guild].map((entry) =>
+  const btwEntry: CommandEntry = {
+    commandId: "btw",
+    displayName: "/btw",
+    nativeSpelling: "/btw",
+    description: "Ask a quick read-only side question without interrupting the current task",
+    source: "guild",
+    execClass: "guild_reimplemented",
+    availability: "available",
+    argHint: "question",
+    argSchema: { kind: "freeform", hint: "question" },
+    hasShellPreExec: false,
+    unverified: false,
+    schedulingPolicy: "immediate_control",
+  };
+  const entries = [
+    ...all[harness],
+    ...(harness === "byok" ? [] : [btwEntry]),
+    ...all.guild,
+  ].map((entry) =>
     cached && entry.availability === "available" ? { ...entry, availability: "cached_offline" as const } : entry,
   );
   return {

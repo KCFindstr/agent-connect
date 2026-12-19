@@ -59,5 +59,6 @@ export const NO_TRANSPORT_CAPABILITIES: Readonly<TransportCapabilities> = Object
   settingsEdit: false,
   harnessSignIn: false,
   harnessExecutablePath: false,
+  btwQuestion: false,
   runtimeDetail: "summary",
 });

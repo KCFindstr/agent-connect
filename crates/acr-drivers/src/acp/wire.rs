@@ -955,6 +955,88 @@ pub fn evaluate_acp_permission(
     }
 }
 
+/// Strict read-only permission gate for ephemeral `/btw` ACP runs:
+/// - ONLY selects a unique `allow_once` option when `tool_call` is strictly a low-risk
+///   `read` or `search` call with zero shell-like input, zero MCP markers, and all referenced
+///   paths contained within `bound_worktree_root`.
+/// - Unconditionally rejects (`reject_once`, else `None` -> cancelled) every write, edit,
+///   delete, move, rename, execute, fetch, MCP, out-of-worktree, or unknown tool call.
+pub fn evaluate_acp_btw_permission(
+    bound_worktree_root: &Path,
+    params: &AcpRequestPermissionParams,
+) -> Option<String> {
+    let mut seen_ids = std::collections::HashSet::new();
+    if params
+        .options
+        .iter()
+        .any(|o| o.option_id.is_empty() || !seen_ids.insert(o.option_id.as_str()))
+    {
+        return None;
+    }
+    let reject_once = params
+        .options
+        .iter()
+        .find(|o| o.kind == "reject_once")
+        .map(|o| o.option_id.clone());
+
+    let allow_once_matches: Vec<&AcpPermissionOption> = params
+        .options
+        .iter()
+        .filter(|o| o.kind == "allow_once")
+        .collect();
+    let unique_allow_once =
+        (allow_once_matches.len() == 1).then(|| allow_once_matches[0].option_id.clone());
+    let Some(allow_id) = unique_allow_once else {
+        return reject_once;
+    };
+
+    if classify_acr_world_mcp_permission(&params.tool_call) != WorldMcpClassification::NotWorldMcp
+        || has_shell_like_input(&params.tool_call)
+    {
+        return reject_once;
+    }
+    let title = params
+        .tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let name = params
+        .tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if title.starts_with("mcp") || name.starts_with("mcp") {
+        return reject_once;
+    }
+
+    let kind = params
+        .tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(kind, "read" | "search") {
+        return reject_once;
+    }
+
+    match extract_tool_call_paths(&params.tool_call) {
+        Some(paths) if !paths.is_empty() => {
+            if paths
+                .iter()
+                .all(|p| is_path_contained_in_worktree(bound_worktree_root, p))
+            {
+                return Some(allow_id);
+            }
+            reject_once
+        }
+        Some(_) if kind == "search" => Some(allow_id),
+        _ => reject_once,
+    }
+}
+
 fn targets_preapproved_world_tool(call: &Value) -> bool {
     let title = call
         .get("title")
@@ -3930,6 +4012,83 @@ mod protected_config_tests {
             }],
         };
         assert_eq!(preapproved_world_option(&params).as_deref(), Some("once"));
+
+        let root = std::env::temp_dir().join(format!("acr-btw-perm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let inside_file = root.join("src").join("main.rs");
+        std::fs::write(&inside_file, "fn main() {}\n").unwrap();
+        let opts = vec![
+            AcpPermissionOption {
+                option_id: "allow-1".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            },
+            AcpPermissionOption {
+                option_id: "reject-1".into(),
+                name: "Reject once".into(),
+                kind: "reject_once".into(),
+            },
+        ];
+        let eval = |tool_call: Value| {
+            evaluate_acp_btw_permission(
+                &root,
+                &AcpRequestPermissionParams {
+                    session_id: "s".into(),
+                    tool_call,
+                    options: opts.clone(),
+                },
+            )
+        };
+        assert_eq!(
+            eval(json!({
+                "kind": "read",
+                "title": "Read src/main.rs",
+                "locations": [{ "path": inside_file.to_string_lossy() }]
+            }))
+            .as_deref(),
+            Some("allow-1")
+        );
+        assert_eq!(
+            eval(json!({ "kind": "search", "title": "Search workspace" })).as_deref(),
+            Some("allow-1")
+        );
+        assert_eq!(
+            eval(json!({
+                "kind": "edit",
+                "title": "Edit src/main.rs",
+                "locations": [{ "path": inside_file.to_string_lossy() }]
+            }))
+            .as_deref(),
+            Some("reject-1")
+        );
+        assert_eq!(
+            eval(json!({
+                "kind": "execute",
+                "title": "Run shell command",
+                "rawInput": { "command": "rm -rf ." }
+            }))
+            .as_deref(),
+            Some("reject-1")
+        );
+        assert_eq!(
+            eval(json!({
+                "kind": "read",
+                "title": "Read outside",
+                "locations": [{ "path": "../outside.txt" }]
+            }))
+            .as_deref(),
+            Some("reject-1")
+        );
+        assert_eq!(
+            eval(json!({
+                "kind": "read",
+                "title": "MCP Tool read_file",
+                "locations": [{ "path": inside_file.to_string_lossy() }]
+            }))
+            .as_deref(),
+            Some("reject-1")
+        );
+        let _ = std::fs::remove_dir_all(&root);
 
         let bad_params = AcpRequestPermissionParams {
             session_id: "fixture".into(),

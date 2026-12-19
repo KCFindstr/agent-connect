@@ -59,9 +59,9 @@ use crate::transport::{
 use self::subagent_transcript::AgySubagentTailerManager;
 use self::wire::{
     acp_config_effort, acp_prompt_usage, acp_reported_model, build_acp_permission_cancelled_reply,
-    build_acp_permission_selected_reply, normalize_acp_frame, resolve_acp_permission_option,
-    AcpInboundFrame, AcpInitializeResult, AcpNormalizerState, AcpNotification, AcpRequest,
-    AcpRequestId,
+    build_acp_permission_selected_reply, evaluate_acp_btw_permission, normalize_acp_frame,
+    resolve_acp_permission_option, AcpInboundFrame, AcpInitializeResult, AcpNormalizerState,
+    AcpNotification, AcpRequest, AcpRequestId, AcpRequestPermissionParams,
 };
 
 pub const AGY_PINNED_VERSION: &str = "1.5.30";
@@ -1969,6 +1969,354 @@ impl AgentDriver for GenericAcpDriver {
                 })
             }
         }
+    }
+
+    async fn run_btw(
+        &self,
+        req: crate::btw::BtwDriverRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        use crate::btw::{format_btw_prompt, BtwDriverEvent};
+        let resolved = self.resolve_executable()?;
+        let cwd = PathBuf::from(&req.canonical_cwd);
+        let args = self.vendor.base_args_for_mode(ApprovalMode::Manual);
+        let mut proc = spawn_supervised_stdio(
+            format!("btw-acp-{}", req.btw_id),
+            &resolved.canonical_path,
+            &args,
+            &cwd,
+            req.port_base,
+            &BTreeMap::new(),
+        )?;
+
+        let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
+        let pending: PendingRpcTable<AcpRequestId> = PendingRpcTable::default();
+        let pending_reader = pending.clone();
+        let pending_close = pending.clone();
+        let writer_for_reader = writer.clone();
+        let events_for_reader = events.clone();
+        let cwd_for_reader = cwd.clone();
+        let accumulated = Arc::new(std::sync::Mutex::new(String::new()));
+        let accumulated_reader = Arc::clone(&accumulated);
+
+        let reader_task = spawn_ndjson_reader(
+            proc.stdout,
+            move |line| {
+                let pending_reader = pending_reader.clone();
+                let writer_for_reader = writer_for_reader.clone();
+                let events_for_reader = events_for_reader.clone();
+                let cwd_for_reader = cwd_for_reader.clone();
+                let accumulated_reader = Arc::clone(&accumulated_reader);
+                async move {
+                    let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) else {
+                        return Ok(());
+                    };
+                    if let (Some(id), None) = (frame.id.clone(), frame.method.as_deref()) {
+                        let res = match frame.error {
+                            Some(err) if err.code == -32000 => Err(DriverError::AuthRequired),
+                            Some(err) => Err(DriverError::Protocol(format!(
+                                "acp rpc error {}: {}",
+                                err.code, err.message
+                            ))),
+                            None => Ok(frame.result.unwrap_or(Value::Null)),
+                        };
+                        pending_reader.resolve(&id, res).await;
+                    } else if let (Some(id), Some("session/request_permission")) =
+                        (frame.id.clone(), frame.method.as_deref())
+                    {
+                        let reply = frame
+                            .params
+                            .and_then(|p| serde_json::from_value::<AcpRequestPermissionParams>(p).ok())
+                            .and_then(|perm| evaluate_acp_btw_permission(&cwd_for_reader, &perm))
+                            .map(|opt_id| build_acp_permission_selected_reply(id.clone(), opt_id))
+                            .unwrap_or_else(|| build_acp_permission_cancelled_reply(id));
+                        let _ = writer_for_reader.send_json(&reply).await;
+                    } else if frame.method.as_deref() == Some("session/update") {
+                        if let Some(update) = frame.params.as_ref().and_then(|p| p.get("update")) {
+                            match update
+                                .get("sessionUpdate")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                            {
+                                "agent_message_chunk" => {
+                                    if let Some(text) =
+                                        update.pointer("/content/text").and_then(Value::as_str)
+                                    {
+                                        if !text.is_empty() {
+                                            accumulated_reader
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push_str(text);
+                                            let _ = events_for_reader
+                                                .send(BtwDriverEvent::Delta {
+                                                    text: text.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
+                                "tool_call" => {
+                                    if let Some(label) = update
+                                        .get("title")
+                                        .or_else(|| update.get("name"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let _ = events_for_reader
+                                            .send(BtwDriverEvent::ToolActivity {
+                                                label: label.to_string(),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            },
+            move |err| async move {
+                let reason = err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "ACP /btw stdout closed".to_string());
+                pending_close.fail_all(&reason).await;
+            },
+        );
+
+        let _tasks = crate::health::ProbeTasks([
+            reader_task.abort_handle(),
+            writer_task.abort_handle(),
+            proc.stderr_task.abort_handle(),
+        ]);
+
+        let result: DriverResult<()> = async {
+            let init_val = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                AcpRequestId::Int(1),
+                &AcpRequest {
+                    jsonrpc: "2.0",
+                    id: AcpRequestId::Int(1),
+                    method: "initialize",
+                    params: build_initialize_params(),
+                },
+                ACP_RPC_TIMEOUT,
+                false,
+                "initialize",
+            )
+            .await?;
+            let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
+                DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
+            })?;
+            init.validate()?;
+
+            let mut next_id = 2i64;
+            let mut forked_from_session = false;
+            let mut session_resp: Option<Value> = None;
+
+            if init.supports_fork() {
+                if let Some(source_sid) = req
+                    .source_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let fid = AcpRequestId::Int(next_id);
+                    next_id += 1;
+                    match call_rpc_with_timeout(
+                        &writer,
+                        &pending,
+                        fid.clone(),
+                        &AcpRequest {
+                            jsonrpc: "2.0",
+                            id: fid,
+                            method: "session/fork",
+                            params: json!({
+                                "sessionId": source_sid,
+                                "cwd": req.canonical_cwd,
+                                "mcpServers": [],
+                            }),
+                        },
+                        ACP_RPC_TIMEOUT,
+                        false,
+                        "session/fork",
+                    )
+                    .await
+                    {
+                        Ok(resp)
+                            if resp
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty()) =>
+                        {
+                            forked_from_session = true;
+                            session_resp = Some(resp);
+                        }
+                        Ok(_) => {
+                            tracing::warn!("ACP /btw session/fork missing sessionId; falling back to session/new");
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "ACP /btw session/fork failed; falling back to session/new"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let session_resp = match session_resp {
+                Some(resp) => resp,
+                None => {
+                    let nid = AcpRequestId::Int(next_id);
+                    next_id += 1;
+                    call_rpc_with_timeout(
+                        &writer,
+                        &pending,
+                        nid.clone(),
+                        &AcpRequest {
+                            jsonrpc: "2.0",
+                            id: nid,
+                            method: "session/new",
+                            params: json!({
+                                "cwd": req.canonical_cwd,
+                                "mcpServers": [],
+                            }),
+                        },
+                        ACP_RPC_TIMEOUT,
+                        false,
+                        "session/new",
+                    )
+                    .await?
+                }
+            };
+
+            let session_id = session_resp
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DriverError::Protocol("ACP /btw missing sessionId".into()))?
+                .to_string();
+
+            // Prefer `"plan"` mode when advertised so the agent stays read-only at the prompt layer too.
+            let has_plan_mode = session_resp
+                .pointer("/modes/availableModes")
+                .and_then(Value::as_array)
+                .is_some_and(|modes| {
+                    modes
+                        .iter()
+                        .any(|m| m.get("id").and_then(Value::as_str) == Some("plan"))
+                });
+            if has_plan_mode {
+                let mid = AcpRequestId::Int(next_id);
+                next_id += 1;
+                let _ = call_rpc_with_timeout(
+                    &writer,
+                    &pending,
+                    mid.clone(),
+                    &AcpRequest {
+                        jsonrpc: "2.0",
+                        id: mid,
+                        method: "session/set_mode",
+                        params: json!({ "sessionId": session_id, "modeId": "plan" }),
+                    },
+                    Duration::from_secs(10),
+                    false,
+                    "session/set_mode",
+                )
+                .await;
+            }
+
+            let _ = events
+                .send(BtwDriverEvent::Started {
+                    forked_from_session,
+                })
+                .await;
+
+            if *cancel.borrow() {
+                return Ok(());
+            }
+
+            let pid = AcpRequestId::Int(next_id);
+            next_id += 1;
+            let prompt_req = AcpRequest {
+                jsonrpc: "2.0",
+                id: pid.clone(),
+                method: "session/prompt",
+                params: json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": format_btw_prompt(&req.prompt) }],
+                }),
+            };
+            let prompt_fut = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                pid,
+                &prompt_req,
+                Duration::from_secs(115),
+                false,
+                "session/prompt",
+            );
+
+            tokio::select! {
+                _ = cancel.changed() => {
+                    let _ = writer
+                        .send_json(&AcpNotification {
+                            jsonrpc: "2.0",
+                            method: "session/cancel",
+                            params: json!({ "sessionId": session_id }),
+                        })
+                        .await;
+                }
+                res = prompt_fut => {
+                    let val = res?;
+                    match acp_stop_reason_outcome(&val) {
+                        TurnOutcome::Failed { error_message } => {
+                            return Err(DriverError::Protocol(error_message));
+                        }
+                        _ => {
+                            let final_text = accumulated
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let _ = events
+                                .send(BtwDriverEvent::Completed {
+                                    final_text: Some(final_text),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            if init.supports_close() {
+                let cid = AcpRequestId::Int(next_id);
+                let _ = call_rpc_with_timeout(
+                    &writer,
+                    &pending,
+                    cid.clone(),
+                    &AcpRequest {
+                        jsonrpc: "2.0",
+                        id: cid,
+                        method: "session/close",
+                        params: json!({ "sessionId": session_id }),
+                    },
+                    Duration::from_secs(3),
+                    true,
+                    "session/close",
+                )
+                .await;
+            }
+
+            Ok(())
+        }
+        .await;
+
+        let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
+        result
     }
 }
 

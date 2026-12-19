@@ -302,6 +302,18 @@ export interface CompanionHealthResponse {
 }
 
 /** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
+export type BtwPhase = "starting" | "streaming" | "completed" | "cancelled" | "failed";
+
+export interface BtwStartResult {
+  btwId: string;
+  seatId: SeatId;
+  forkedFromSession: boolean;
+}
+
+export interface BtwCancelResult {
+  cancelled: boolean;
+}
+
 export type SeatNoticeCode = "smart_unavailable" | "project_settings_changed" | "codex_read_only_sandbox";
 
 export type DaemonEvent =
@@ -328,6 +340,18 @@ export type DaemonEvent =
   | { kind: "activity_logged"; entry: ActivityWireEntry; daemonEpoch?: DaemonEpoch }
   | { kind: "campus_updated"; daemonEpoch: DaemonEpoch; reason: string }
   | { kind: "seat_task_list_updated"; seatId: SeatId; taskList: LiveTaskList | null }
+  | {
+      kind: "btw_updated";
+      daemonEpoch: DaemonEpoch;
+      btwId: string;
+      seatId: SeatId;
+      phase: BtwPhase;
+      deltaText?: string;
+      finalText?: string;
+      toolActivity?: string;
+      error?: string;
+      forkedFromSession: boolean;
+    }
   | { kind: "seat_background_tasks_updated"; seatId: SeatId; tasks: BackgroundTaskSummary[] }
   | {
       kind: "seat_runtime_updated";
@@ -895,6 +919,14 @@ export interface TauriIpcContract {
     args: InterruptTurnPayload;
     result: InterruptTurnResponse;
   };
+  start_btw_question: {
+    args: { seatId: SeatId; prompt: string; expectedDaemonEpoch?: DaemonEpoch };
+    result: BtwStartResult;
+  };
+  cancel_btw_question: {
+    args: { btwId: string };
+    result: BtwCancelResult;
+  };
   query_usage: { args: { query: UsageQuery }; result: HistoryPage<UsageRow> };
   list_turns: { args: { query: TurnQuery }; result: HistoryPage<TurnRow> };
   turn_stats: { args: { query: TurnQuery }; result: TurnStats };
@@ -976,6 +1008,17 @@ export interface CompanionHttpContract {
       clientRequestId?: string;
     };
     response: InterruptTurnResponse;
+  };
+  "POST /api/v1/seats/:seatId/btw": {
+    request: {
+      prompt: string;
+      expectedDaemonEpoch?: DaemonEpoch;
+    };
+    response: BtwStartResult;
+  };
+  "POST /api/v1/btw/:btwId/cancel": {
+    request: Record<string, never>;
+    response: BtwCancelResult;
   };
   "GET /api/v1/approvals/:approvalId/payload": {
     response: ApprovalFullPayloadView;

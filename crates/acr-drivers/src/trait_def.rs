@@ -309,6 +309,19 @@ pub trait AgentDriver: Send + Sync {
         &self,
         plan: VerifiedLaunchPlan,
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)>;
+
+    /// Executes a single-turn, read-only ephemeral `/btw` side question concurrently with any
+    /// active lead session. Harnesses that do not support `/btw` return `DriverError::Unsupported`.
+    async fn run_btw(
+        &self,
+        _req: crate::btw::BtwDriverRequest,
+        _events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        _cancel: watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        Err(crate::protocol::DriverError::Unsupported(
+            "Ephemeral /btw side questions are not supported by this harness".into(),
+        ))
+    }
 }
 
 pub(crate) fn append_file_mentions(text: &mut String, mentions: &[acr_core::policy::FileMention]) {

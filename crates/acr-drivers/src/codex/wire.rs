@@ -246,6 +246,8 @@ pub struct ThreadStartParams {
     pub developer_instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<HashMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -268,6 +270,8 @@ pub struct ThreadResumeParams {
     pub config: Option<HashMap<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_turns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

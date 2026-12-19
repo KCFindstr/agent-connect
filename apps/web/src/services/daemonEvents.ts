@@ -35,6 +35,7 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
     case "harness_sign_in_updated":
     case "prompt_queue_updated":
     case "seat_task_list_updated":
+    case "btw_updated":
     case "seat_background_tasks_updated":
       emitter.emit(event);
       return;
@@ -113,6 +114,7 @@ export function fencedEventEpoch(event: DaemonEvent): number | null {
     case "project_actions_updated":
     case "project_action_run_updated":
     case "prompt_queue_updated":
+    case "btw_updated":
     case "seat_notice":
     case "turn_policy_interrupted":
     case "harness_health_updated":

@@ -733,6 +733,7 @@ async fn event_permitted_for_scope_live_with_access(
         DaemonEvent::PromptQueueUpdated { seat_id, .. }
         | DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
         | DaemonEvent::SeatTaskListUpdated { seat_id, .. }
+        | DaemonEvent::BtwUpdated { seat_id, .. }
         | DaemonEvent::SeatBackgroundTasksUpdated { seat_id, .. }
         | DaemonEvent::SeatSpeechBubble { seat_id, .. }
         | DaemonEvent::SeatEmote { seat_id, .. }
@@ -2007,6 +2008,14 @@ pub fn build_companion_router(
         .route(
             "/api/v1/seats/{seat_id}/interrupt",
             post(interrupt_seat_turn_handler),
+        )
+        .route(
+            "/api/v1/seats/{seat_id}/btw",
+            post(start_btw_question_handler),
+        )
+        .route(
+            "/api/v1/btw/{btw_id}/cancel",
+            post(cancel_btw_question_handler),
         )
         .route(
             "/api/v1/approvals/{approval_id}/payload",
@@ -3606,6 +3615,68 @@ async fn interrupt_seat_turn_handler(
         .await
         .map_err(map_error_response)?;
     Ok(Json(CompanionInterruptResponse { interrupted }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionStartBtwRequest {
+    prompt: String,
+    #[serde(default)]
+    expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
+}
+
+async fn start_btw_question_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    Json(body): Json<CompanionStartBtwRequest>,
+) -> Result<Json<acr_core::btw::BtwStartResult>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let result = state
+        .daemon
+        .start_btw_question(
+            &principal,
+            &seat_id,
+            body.prompt,
+            body.expected_daemon_epoch,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(result))
+}
+
+async fn cancel_btw_question_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(btw_id): Path<String>,
+) -> Result<Json<acr_core::btw::BtwCancelResult>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let result = state
+        .daemon
+        .cancel_btw_question(&principal, &btw_id)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(result))
 }
 
 async fn set_seat_approval_mode_handler(

@@ -1623,6 +1623,87 @@ impl DaemonHandle {
             .await
     }
 
+    /// Starts an ephemeral read-only `/btw` side question on `seat_id` without touching SQLite
+    /// chat/operation state or blocking any active turn.
+    pub async fn start_btw_question(
+        &self,
+        principal: &Principal,
+        seat_id: &SeatId,
+        prompt: String,
+        expected_daemon_epoch: Option<DaemonEpoch>,
+    ) -> CoreResult<acr_core::btw::BtwStartResult> {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "Side questions require desktop or Companion authority",
+            ));
+        }
+        if expected_daemon_epoch.is_some_and(|epoch| epoch != self.daemon_epoch()) {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "stale daemonEpoch",
+            ));
+        }
+        self.verify_remote_principal_active(principal).await?;
+        let seat = self.store.get_seat(seat_id).await?;
+        if let Principal::RemoteDevice { scopes, .. } = principal {
+            if !acr_core::policy::scopes_permit_action(scopes, "companion:write") {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    "Companion device grant lacks companion:write scope",
+                ));
+            }
+            let (proj_allow, seat_allow) = extract_resource_scopes(principal);
+            if let Some(allowed) = proj_allow {
+                if !allowed.iter().any(|p| p == &seat.project_id) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "Companion device grant does not include target seat's project",
+                    ));
+                }
+            }
+            if let Some(allowed) = seat_allow {
+                if !allowed.iter().any(|s| s == seat_id) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "Companion device grant does not include target seat",
+                    ));
+                }
+            }
+        }
+        self.runtime.start_btw_question(&seat, prompt).await
+    }
+
+    /// Cancels an active ephemeral `/btw` side question if authorized for `principal`.
+    pub async fn cancel_btw_question(
+        &self,
+        principal: &Principal,
+        btw_id: &str,
+    ) -> CoreResult<acr_core::btw::BtwCancelResult> {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "Cancelling side questions requires desktop or Companion authority",
+            ));
+        }
+        self.verify_remote_principal_active(principal).await?;
+        if let Principal::RemoteDevice { scopes, .. } = principal {
+            if !acr_core::policy::scopes_permit_action(scopes, "companion:write") {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    "Companion device grant lacks companion:write scope",
+                ));
+            }
+        }
+        self.runtime.cancel_btw_question(principal, btw_id).await
+    }
+
     /// Desktop-only Companion passphrase setup (FE-P0-05).
     pub fn set_companion_passphrase(&self, passphrase: &str) -> CoreResult<bool> {
         self.companion_auth.set_passphrase(passphrase)?;
@@ -3774,6 +3855,7 @@ pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) ->
         acr_core::domain::HarnessKind::Codex => {
             entries.extend(acr_drivers::codex::default_codex_commands());
             entries.push(acr_core::command_registry::native_plan_command(false));
+            entries.push(acr_core::command_registry::native_btw_command());
         }
         acr_core::domain::HarnessKind::ClaudeCode => {
             entries.extend(acr_drivers::claude::wire::build_claude_command_catalog(
@@ -3786,10 +3868,14 @@ pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) ->
                 &[],
             ));
             entries.push(acr_core::command_registry::native_plan_command(false));
+            entries.push(acr_core::command_registry::native_btw_command());
         }
-        // ACP agents only gain `/plan` when their live handshake advertises a plan mode, so
-        // the baseline offers nothing native until discovery replaces it.
-        acr_core::domain::HarnessKind::Acp | acr_core::domain::HarnessKind::Byok => {}
+        // ACP agents only gain `/plan` when their live handshake advertises a plan mode,
+        // while `/btw` is always available via the daemon's read-only ephemeral fork.
+        acr_core::domain::HarnessKind::Acp => {
+            entries.push(acr_core::command_registry::native_btw_command());
+        }
+        acr_core::domain::HarnessKind::Byok => {}
     }
     CommandCatalog {
         seat_id: seat.seat_id.clone(),
@@ -3841,6 +3927,20 @@ pub(crate) fn filter_and_insert_command_catalog(
         }
         true
     });
+    let prev_had_btw = map.get(&catalog.seat_id).is_some_and(|existing| {
+        existing
+            .visible
+            .entries
+            .iter()
+            .any(|entry| entry.command_id == "btw")
+    });
+    if (prev_had_btw || !catalog.cached)
+        && !catalog.entries.iter().any(|entry| entry.command_id == "btw")
+    {
+        catalog
+            .entries
+            .push(acr_core::command_registry::native_btw_command());
+    }
     map.insert(
         catalog.seat_id.clone(),
         SeatCommandCatalog {

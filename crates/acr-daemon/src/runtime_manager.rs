@@ -44,6 +44,7 @@ use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
 
 mod auto_wake;
+mod btw;
 mod forks;
 mod inbox;
 mod pinned;
@@ -153,6 +154,8 @@ pub struct RuntimeManager {
     agy_quota_refresh: Arc<std::sync::Mutex<AgyQuotaRefreshState>>,
     /// In-memory fast-path gate avoiding DB work in `sweep_scheduled_wakes` when idle or off.
     scheduled_wake_gate: RwLock<auto_wake::ScheduledWakeGate>,
+    /// Active ephemeral read-only `/btw` side questions keyed by `btw_id`.
+    active_btws: Arc<Mutex<HashMap<String, btw::ActiveBtw>>>,
 }
 
 #[derive(Default)]
@@ -244,6 +247,7 @@ impl RuntimeManager {
             invalidated_resume_connections: std::sync::Mutex::new(HashMap::new()),
             agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
+            active_btws: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

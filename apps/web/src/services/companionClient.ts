@@ -56,6 +56,8 @@ import {
   isApprovalHistoryPage,
   isArtifactMentionList,
   isBuildUndoEntry,
+  isBtwCancelResult,
+  isBtwStartResult,
   isCompletionCandidateList,
   isCustomPersona,
   isCustomPersonaList,
@@ -233,6 +235,7 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   settingsEdit: false,
   harnessSignIn: false,
   harnessExecutablePath: false,
+  btwQuestion: false,
   runtimeDetail: "summary",
 });
 
@@ -305,6 +308,7 @@ export function createCompanionClient(): DaemonClient {
     ...CAPABILITIES,
     get quotaHistory() { return quotaHistoryAvailable; },
     get seatModel() { return seatModelAvailable; },
+    get btwQuestion() { return seatModelAvailable; },
     get projectApprovalMode() { return projectApprovalModeAvailable; },
     get desktopAuthority() { return desktopAccessAvailable; },
     get directoryCompletion() { return desktopAccessAvailable; },
@@ -1165,6 +1169,27 @@ export function createCompanionClient(): DaemonClient {
           },
         },
         isInterruptResponse,
+      ),
+    startBtwQuestion: (seatId, prompt) =>
+      send(
+        "POST /api/v1/seats/:seatId/btw",
+        {
+          params: { seatId },
+          body: {
+            prompt,
+            expectedDaemonEpoch: lastSnapshotEpoch ?? undefined,
+          },
+        },
+        isBtwStartResult,
+      ),
+    cancelBtwQuestion: (btwId) =>
+      send(
+        "POST /api/v1/btw/:btwId/cancel",
+        {
+          params: { btwId },
+          body: {},
+        },
+        isBtwCancelResult,
       ),
     setPodCollaborationMode: (projectId, collaborationMode) => updateProject({ projectId, collaborationMode }).then(() => undefined),
     updateProject,

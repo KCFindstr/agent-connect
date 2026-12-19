@@ -455,6 +455,18 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
   switch (v.kind) {
     case "campus_updated": return isCount(v.daemonEpoch) && isStr(v.reason);
     case "seat_task_list_updated": return isNeStr(v.seatId) && (v.taskList === null || isLiveTaskList(v.taskList));
+    case "btw_updated":
+      return (
+        isCount(v.daemonEpoch) &&
+        isNeStr(v.btwId) &&
+        isNeStr(v.seatId) &&
+        isBtwPhase(v.phase) &&
+        isBool(v.forkedFromSession) &&
+        (v.deltaText === undefined || isStr(v.deltaText)) &&
+        (v.finalText === undefined || isStr(v.finalText)) &&
+        (v.toolActivity === undefined || isStr(v.toolActivity)) &&
+        (v.error === undefined || isStr(v.error))
+      );
     case "seat_background_tasks_updated": return isNeStr(v.seatId) && arrayOf(isBackgroundTaskSummary)(v.tasks);
     case "seat_runtime_updated": return isNeStr(v.seatId) && isStr(v.derivedAnimation);
     case "approval_requested": return isNeStr(v.approvalId) && isNeStr(v.seatId) && isStr(v.title);
@@ -576,6 +588,24 @@ export const isTurnChangeSetList: Guard<import("@acr/shared-types").TurnChangeSe
 
 export const isFileDiff: Guard<import("@acr/shared-types").FileDiff> = (v): v is import("@acr/shared-types").FileDiff =>
   isRecord(v) && isStr(v.diff) && isBool(v.truncated) && isBool(v.pruned);
+
+const isBtwPhase = oneOf<import("@acr/shared-types").BtwPhase>([
+  "starting",
+  "streaming",
+  "completed",
+  "cancelled",
+  "failed",
+]);
+
+export const isBtwStartResult: Guard<import("@acr/shared-types").BtwStartResult> = (
+  v,
+): v is import("@acr/shared-types").BtwStartResult =>
+  isRecord(v) && isNeStr(v.btwId) && isNeStr(v.seatId) && isBool(v.forkedFromSession);
+
+export const isBtwCancelResult: Guard<import("@acr/shared-types").BtwCancelResult> = (
+  v,
+): v is import("@acr/shared-types").BtwCancelResult =>
+  isRecord(v) && isBool(v.cancelled);
 
 export const isDiffFileContents: Guard<import("@acr/shared-types").DiffFileContents> = (
   v,

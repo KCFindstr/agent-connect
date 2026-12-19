@@ -5,6 +5,7 @@
 //! and emits `FencedDriverEvent` envelopes bound to `(connection_id, daemon_epoch, conn_gen)`.
 
 pub mod acp;
+pub mod btw;
 pub mod byok;
 pub mod claude;
 pub mod codex;
@@ -33,6 +34,7 @@ use acr_core::domain::HarnessKind;
 use acr_core::error::CoreError;
 
 pub use acp::{AcpVendor, GenericAcpDriver};
+pub use btw::{format_btw_prompt, BtwDriverEvent, BtwDriverRequest};
 pub use byok::{
     ByokApiDriver, ByokSecretProvider, FailClosedByokSecretProvider, StaticByokSecretProvider,
 };

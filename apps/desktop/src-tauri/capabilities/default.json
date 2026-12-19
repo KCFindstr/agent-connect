@@ -129,6 +129,8 @@
     "allow-create-pairing-challenge",
     "allow-cancel-pairing-challenge",
     "allow-interrupt-turn",
+    "allow-start-btw-question",
+    "allow-cancel-btw-question",
     "allow-list-activity",
     "allow-query-usage",
     "allow-list-turns",

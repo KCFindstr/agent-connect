@@ -134,6 +134,7 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   settingsEdit: true,
   harnessSignIn: true,
   harnessExecutablePath: false,
+  btwQuestion: true,
   runtimeDetail: "full",
 });
 
@@ -608,6 +609,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
   let ambientTimer: ReturnType<typeof setInterval> | null = null;
   let ambientTick = 0;
   let settingsChangedAgain = false;
+  let demoBtwSeq = 0;
+  const activeDemoBtws = new Map<string, { seatId: SeatId; cancel: () => void }>();
 
   // Blocked agents get no bubble, as in the app: the seal over them and the "Blocked" state say it.
   const emitSeedHints = (locale: Locale): void => {
@@ -1438,6 +1441,117 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         }
         return { interrupted: running !== null };
       }),
+    startBtwQuestion: (seatId, prompt) =>
+      respond(() => {
+        const seat = requireSeat(ctx, seatId);
+        const trimmed = prompt.trim();
+        if (!trimmed) {
+          throw new DaemonClientError("INVALID_INPUT", "Side question prompt cannot be empty");
+        }
+        if (seat.harness === "byok") {
+          throw new DaemonClientError("INVALID_INPUT", "Ephemeral /btw side questions are not supported for BYOK seats");
+        }
+        // Cancel any prior in-flight demo /btw on this seat.
+        for (const [existingId, active] of activeDemoBtws) {
+          if (active.seatId === seatId) {
+            active.cancel();
+            activeDemoBtws.delete(existingId);
+          }
+        }
+        const btwId = `btw-demo-${++demoBtwSeq}`;
+        const daemonEpoch = world.snapshot.daemonEpoch;
+        const forkedFromSession = true;
+        const timers: ReturnType<typeof setTimeout>[] = [];
+        let settled = false;
+        const clearAll = () => {
+          for (const t of timers) clearTimeout(t);
+          timers.length = 0;
+        };
+        const cancel = () => {
+          if (settled) return;
+          settled = true;
+          clearAll();
+          emitter.emit({
+            kind: "btw_updated",
+            daemonEpoch,
+            btwId,
+            seatId,
+            phase: "cancelled",
+            forkedFromSession,
+          });
+        };
+        activeDemoBtws.set(btwId, { seatId, cancel });
+        emitter.emit({
+          kind: "btw_updated",
+          daemonEpoch,
+          btwId,
+          seatId,
+          phase: "starting",
+          forkedFromSession,
+        });
+        const chunks = [
+          "Checked `src/config.ts` in a read-only fork — ",
+          `regarding **${trimmed.slice(0, 80)}**:\n\n`,
+          "- Default retry attempts are set to `3` with a `1500ms` timeout.\n",
+          "- No files or active turns were modified.",
+        ];
+        const fullText = chunks.join("");
+        timers.push(
+          setTimeout(() => {
+            if (settled) return;
+            emitter.emit({
+              kind: "btw_updated",
+              daemonEpoch,
+              btwId,
+              seatId,
+              phase: "streaming",
+              toolActivity: "Read src/config.ts",
+              forkedFromSession,
+            });
+          }, 90),
+        );
+        chunks.forEach((deltaText, idx) => {
+          timers.push(
+            setTimeout(() => {
+              if (settled) return;
+              emitter.emit({
+                kind: "btw_updated",
+                daemonEpoch,
+                btwId,
+                seatId,
+                phase: "streaming",
+                deltaText,
+                forkedFromSession,
+              });
+            }, 180 + idx * 90),
+          );
+        });
+        timers.push(
+          setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            activeDemoBtws.delete(btwId);
+            emitter.emit({
+              kind: "btw_updated",
+              daemonEpoch,
+              btwId,
+              seatId,
+              phase: "completed",
+              finalText: fullText,
+              forkedFromSession,
+            });
+          }, 180 + chunks.length * 90 + 60),
+        );
+        return { btwId, seatId, forkedFromSession };
+      }),
+    cancelBtwQuestion: (btwId) =>
+      respond(() => {
+        const active = activeDemoBtws.get(btwId);
+        if (!active) return { cancelled: false };
+        activeDemoBtws.delete(btwId);
+        active.cancel();
+        return { cancelled: true };
+      }),
     setPodCollaborationMode: (projectId, collaborationMode) => respond(() => void applyProjectUpdate({ projectId, collaborationMode })),
     updateProject: (request) => respond(() => applyProjectUpdate(request)),
     acceptProjectSettingsChange: ({ projectId, expectedHash }) => respond(() => {
@@ -2068,6 +2182,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     },
     resume: () => undefined,
     dispose: () => {
+      for (const active of activeDemoBtws.values()) active.cancel();
+      activeDemoBtws.clear();
       unsubscribeLocale();
       if (ambientTimer !== null) clearInterval(ambientTimer);
       ambientTimer = null;

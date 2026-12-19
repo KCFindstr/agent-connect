@@ -984,6 +984,50 @@ impl AgentDriver for FakeDriver {
             },
         ))
     }
+
+    async fn run_btw(
+        &self,
+        req: crate::btw::BtwDriverRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        use crate::btw::BtwDriverEvent;
+        let forked_from_session = req.source_session_id.is_some();
+        let _ = events
+            .send(BtwDriverEvent::Started {
+                forked_from_session,
+            })
+            .await;
+        if *cancel.borrow() {
+            return Ok(());
+        }
+        let _ = events
+            .send(BtwDriverEvent::ToolActivity {
+                label: "Read src/lib.rs".into(),
+            })
+            .await;
+        if req.prompt.starts_with("slow:") {
+            tokio::select! {
+                _ = cancel.changed() => return Ok(()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        }
+        if *cancel.borrow() {
+            return Ok(());
+        }
+        let reply = format!("fake-btw: {}", req.prompt.trim());
+        let _ = events
+            .send(BtwDriverEvent::Delta {
+                text: reply.clone(),
+            })
+            .await;
+        let _ = events
+            .send(BtwDriverEvent::Completed {
+                final_text: Some(reply),
+            })
+            .await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

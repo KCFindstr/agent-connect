@@ -268,6 +268,8 @@ pub fn run() {
             ipc_commands::create_pairing_challenge,
             ipc_commands::cancel_pairing_challenge,
             ipc_commands::interrupt_turn,
+            ipc_commands::start_btw_question,
+            ipc_commands::cancel_btw_question,
             ipc_commands::list_activity,
             ipc_commands::query_usage,
             ipc_commands::list_turns,

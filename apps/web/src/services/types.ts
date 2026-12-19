@@ -7,6 +7,7 @@ import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHis
 import type { ApprovalModeOutcome, CreateSeatPresetDraft, ForkSeatRequest, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RestoreSeatRequest, RunProjectAction, SaveProjectAction } from "@acr/shared-types";
 import type { SeatRelocationRequest } from "@acr/shared-types";
+export type { BtwCancelResult, BtwPhase, BtwStartResult };
 export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-types";
 /**
  * Service-layer contracts for the unified daemon client.
@@ -17,6 +18,9 @@ export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-
  */
 import type {
   ActivityWireEntry,
+  BtwCancelResult,
+  BtwPhase,
+  BtwStartResult,
   CoreRejection,
   CustomPersona,
   HarnessKind,
@@ -233,6 +237,8 @@ export interface TransportCapabilities {
   harnessSignIn: boolean;
   /** Setting or resetting a CLI executable override via host path completion (without native file dialog). */
   harnessExecutablePath: boolean;
+  /** Ephemeral read-only `/btw` side questions that run concurrently with any active turn. */
+  btwQuestion: boolean;
   /**
    * `full`: the snapshot carries all five runtime axes. `summary`: the transport only sends a scoped
    * summary, so transport / binding / operation are unknown and must render as such.
@@ -413,6 +419,7 @@ export type DaemonClientEvent =
   | { kind: "desktop_resynced" }
   | { kind: "connection"; state: ConnectionState }
   | Extract<DaemonEvent, { kind: "seat_task_list_updated" }>
+  | Extract<DaemonEvent, { kind: "btw_updated" }>
   | Extract<DaemonEvent, { kind: "seat_background_tasks_updated" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
@@ -528,6 +535,10 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
 
   /** Stop the seat's in-flight turn (`interrupt_turn` / `POST /seats/:seatId/interrupt`). */
   interruptTurn(payload: InterruptTurnPayload): Promise<InterruptTurnResponse>;
+  /** Start an ephemeral read-only `/btw` side question without touching chat history or active turns. */
+  startBtwQuestion(seatId: SeatId, prompt: string): Promise<BtwStartResult>;
+  /** Cancel an active `/btw` side question. */
+  cancelBtwQuestion(btwId: string): Promise<BtwCancelResult>;
   setPodCollaborationMode(projectId: ProjectId, mode: CollaborationMode): Promise<void>;
   /**
    * Patch a project's identity / budget caps. Omitted keys stay unchanged; an explicit `null` clears a

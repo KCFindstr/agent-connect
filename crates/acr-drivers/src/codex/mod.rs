@@ -1092,6 +1092,7 @@ impl CodexDriver {
                                 developer_instructions: world_instructions.clone(),
                                 config: thread_config.clone(),
                                 exclude_turns: Some(true),
+                                ephemeral: None,
                             }),
                         },
                         RPC_TIMEOUT,
@@ -1135,6 +1136,7 @@ impl CodexDriver {
                             sandbox: Some(sandbox.to_string()),
                             developer_instructions: world_instructions,
                             config: thread_config,
+                            ephemeral: None,
                         }),
                     },
                     RPC_TIMEOUT,
@@ -1166,6 +1168,7 @@ impl CodexDriver {
                             developer_instructions: world_instructions,
                             config: thread_config,
                             exclude_turns: None,
+                            ephemeral: None,
                         }),
                     },
                     RPC_TIMEOUT,
@@ -1649,6 +1652,413 @@ impl AgentDriver for CodexDriver {
             channels.launch_details = Some(launch_details);
             (session, channels)
         })
+    }
+
+    async fn run_btw(
+        &self,
+        req: crate::btw::BtwDriverRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        use crate::btw::BtwDriverEvent;
+        let resolved = self.resolve_executable()?;
+        let cwd = PathBuf::from(&req.canonical_cwd);
+        let args = codex_runtime_args(
+            &cwd,
+            req.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+        );
+        let mut proc = spawn_supervised_stdio(
+            format!("btw-codex-{}", req.btw_id),
+            &resolved.canonical_path,
+            &args,
+            &cwd,
+            req.port_base,
+            &BTreeMap::new(),
+        )?;
+
+        let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
+        let pending: PendingRpcTable<CodexRequestId> = PendingRpcTable::default();
+        let pending_reader = pending.clone();
+        let pending_close = pending.clone();
+        let (notif_tx, mut notif_rx) = mpsc::channel::<CodexInboundFrame>(256);
+        let writer_for_reader = writer.clone();
+
+        let reader_task = crate::transport::spawn_ndjson_reader(
+            proc.stdout,
+            move |line| {
+                let pending_reader = pending_reader.clone();
+                let notif_tx = notif_tx.clone();
+                let writer_for_reader = writer_for_reader.clone();
+                async move {
+                    if let Ok(frame) = serde_json::from_str::<CodexInboundFrame>(&line) {
+                        if let (Some(id), None) = (frame.id.clone(), frame.method.as_deref()) {
+                            let res = match frame.error {
+                                Some(err) => Err(DriverError::Protocol(format!(
+                                    "codex rpc error {}: {}",
+                                    err.code, err.message
+                                ))),
+                                None => Ok(frame.result.unwrap_or(Value::Null)),
+                            };
+                            pending_reader.resolve(&id, res).await;
+                        } else if let (Some(id), Some(_method)) =
+                            (frame.id.clone(), frame.method.as_deref())
+                        {
+                            // Fail-closed decline any unexpected server approval/input request.
+                            let _ = writer_for_reader
+                                .send_json(&CodexOutboundResponse {
+                                    id,
+                                    result: json!({ "decision": "decline" }),
+                                })
+                                .await;
+                        } else if frame.method.is_some() {
+                            let _ = notif_tx.send(frame).await;
+                        }
+                    }
+                    Ok(())
+                }
+            },
+            move |err| async move {
+                let reason = err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Codex /btw stdout closed".to_string());
+                pending_close.fail_all(&reason).await;
+            },
+        );
+
+        let _tasks = crate::health::ProbeTasks([
+            reader_task.abort_handle(),
+            writer_task.abort_handle(),
+            proc.stderr_task.abort_handle(),
+        ]);
+
+        let result: DriverResult<()> = async {
+            let init_val = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                CodexRequestId::Int(1),
+                &CodexOutboundRequest {
+                    id: CodexRequestId::Int(1),
+                    method: "initialize",
+                    params: Some(InitializeParams {
+                        client_info: ClientInfo {
+                            name: "agent-connect".to_string(),
+                            title: Some("Agent Connect".to_string()),
+                            version: env!("CARGO_PKG_VERSION").to_string(),
+                        },
+                        capabilities: Some(InitializeCapabilities {
+                            experimental_api: true,
+                        }),
+                    }),
+                },
+                RPC_TIMEOUT,
+                false,
+                "initialize",
+            )
+            .await?;
+            let init: InitializeResult = serde_json::from_value(init_val).map_err(|err| {
+                DriverError::Protocol(format!("invalid codex initialize result: {err}"))
+            })?;
+            if init.user_agent.trim().is_empty() {
+                return Err(DriverError::Protocol(
+                    "Codex initialize missing userAgent".into(),
+                ));
+            }
+            writer
+                .send_json(&CodexOutboundNotification::<Value> {
+                    method: "initialized",
+                    params: None,
+                })
+                .await?;
+
+            let mut next_id = 2i64;
+            let mut forked_from_session = false;
+            let mut thread_resp: Option<Value> = None;
+
+            if let Some(source_tid) = req
+                .source_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fid = CodexRequestId::Int(next_id);
+                next_id += 1;
+                let fork_params = build_codex_btw_thread_fork_params(&req, source_tid);
+                match call_rpc_with_timeout(
+                    &writer,
+                    &pending,
+                    fid.clone(),
+                    &CodexOutboundRequest {
+                        id: fid,
+                        method: "thread/fork",
+                        params: Some(fork_params),
+                    },
+                    RPC_TIMEOUT,
+                    false,
+                    "thread/fork",
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        forked_from_session = true;
+                        thread_resp = Some(resp);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            source_thread = %source_tid,
+                            "Codex /btw thread/fork failed; falling back to ephemeral thread/start"
+                        );
+                    }
+                }
+            }
+
+            let thread_resp = match thread_resp {
+                Some(resp) => resp,
+                None => {
+                    let sid = CodexRequestId::Int(next_id);
+                    next_id += 1;
+                    call_rpc_with_timeout(
+                        &writer,
+                        &pending,
+                        sid.clone(),
+                        &CodexOutboundRequest {
+                            id: sid,
+                            method: "thread/start",
+                            params: Some(build_codex_btw_thread_start_params(&req)),
+                        },
+                        RPC_TIMEOUT,
+                        false,
+                        "thread/start",
+                    )
+                    .await?
+                }
+            };
+
+            let thread_id = thread_resp
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .or_else(|| thread_resp.get("threadId").and_then(Value::as_str))
+                .ok_or_else(|| DriverError::Protocol("Codex /btw missing thread id".into()))?
+                .to_string();
+
+            let _ = events
+                .send(BtwDriverEvent::Started {
+                    forked_from_session,
+                })
+                .await;
+
+            if *cancel.borrow() {
+                return Ok(());
+            }
+
+            let tid = CodexRequestId::Int(next_id);
+            next_id += 1;
+            let turn_params = build_codex_btw_turn_start_params(&req, &thread_id);
+            let _ = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                tid.clone(),
+                &CodexOutboundRequest {
+                    id: tid,
+                    method: "turn/start",
+                    params: Some(turn_params),
+                },
+                RPC_TIMEOUT,
+                false,
+                "turn/start",
+            )
+            .await?;
+
+            let mut accumulated = String::new();
+            loop {
+                if *cancel.borrow() {
+                    break;
+                }
+                let maybe_frame = tokio::select! {
+                    _ = cancel.changed() => break,
+                    f = notif_rx.recv() => f,
+                };
+                let Some(frame) = maybe_frame else {
+                    if !accumulated.is_empty() {
+                        let _ = events
+                            .send(BtwDriverEvent::Completed {
+                                final_text: Some(accumulated.clone()),
+                            })
+                            .await;
+                    }
+                    break;
+                };
+                let method = frame.method.as_deref().unwrap_or("");
+                let params = frame.params.as_ref().unwrap_or(&Value::Null);
+                match method {
+                    "item/agentMessage/delta" => {
+                        if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                            if !delta.is_empty() {
+                                accumulated.push_str(delta);
+                                let _ = events
+                                    .send(BtwDriverEvent::Delta {
+                                        text: delta.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    "item/started" => {
+                        if let Some(label) = codex_btw_tool_activity_label(params) {
+                            let _ = events.send(BtwDriverEvent::ToolActivity { label }).await;
+                        }
+                    }
+                    "item/completed" => {
+                        if accumulated.is_empty() {
+                            if params.pointer("/item/type").and_then(Value::as_str)
+                                == Some("agentMessage")
+                            {
+                                if let Some(text) =
+                                    params.pointer("/item/text").and_then(Value::as_str)
+                                {
+                                    if !text.is_empty() {
+                                        accumulated.push_str(text);
+                                        let _ = events
+                                            .send(BtwDriverEvent::Delta {
+                                                text: text.to_string(),
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "turn/completed" => {
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        if status == "failed" {
+                            let msg = params
+                                .pointer("/turn/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Codex /btw turn failed");
+                            return Err(DriverError::Protocol(msg.to_string()));
+                        }
+                        let _ = events
+                            .send(BtwDriverEvent::Completed {
+                                final_text: Some(accumulated.clone()),
+                            })
+                            .await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            let uid = CodexRequestId::Int(next_id);
+            let _ = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                uid.clone(),
+                &CodexOutboundRequest {
+                    id: uid,
+                    method: "thread/unsubscribe",
+                    params: Some(ThreadIdOnlyParams { thread_id }),
+                },
+                Duration::from_secs(3),
+                true,
+                "thread/unsubscribe",
+            )
+            .await;
+
+            Ok(())
+        }
+        .await;
+
+        let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
+        result
+    }
+}
+
+pub(crate) fn build_codex_btw_thread_fork_params(
+    req: &crate::btw::BtwDriverRequest,
+    source_thread_id: &str,
+) -> ThreadResumeParams {
+    ThreadResumeParams {
+        thread_id: source_thread_id.to_string(),
+        cwd: Some(req.canonical_cwd.clone()),
+        model: (!req.model_slug.is_empty()).then(|| req.model_slug.clone()),
+        approval_policy: Some(self::wire::AskForApproval::Simple("never".to_string())),
+        approvals_reviewer: None,
+        sandbox: Some("read-only".to_string()),
+        developer_instructions: None,
+        config: None,
+        exclude_turns: Some(true),
+        ephemeral: Some(true),
+    }
+}
+
+pub(crate) fn build_codex_btw_thread_start_params(
+    req: &crate::btw::BtwDriverRequest,
+) -> ThreadStartParams {
+    ThreadStartParams {
+        cwd: Some(req.canonical_cwd.clone()),
+        model: (!req.model_slug.is_empty()).then(|| req.model_slug.clone()),
+        approval_policy: Some(self::wire::AskForApproval::Simple("never".to_string())),
+        approvals_reviewer: None,
+        sandbox: Some("read-only".to_string()),
+        developer_instructions: None,
+        config: None,
+        ephemeral: Some(true),
+    }
+}
+
+pub(crate) fn build_codex_btw_turn_start_params(
+    req: &crate::btw::BtwDriverRequest,
+    thread_id: &str,
+) -> TurnStartParams {
+    TurnStartParams {
+        thread_id: thread_id.to_string(),
+        input: vec![CodexUserInput::Text {
+            text: crate::btw::format_btw_prompt(&req.prompt),
+            text_elements: Vec::new(),
+        }],
+        client_user_message_id: None,
+        cwd: Some(req.canonical_cwd.clone()),
+        model: (!req.model_slug.is_empty()).then(|| req.model_slug.clone()),
+        effort: req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned),
+        summary: None,
+        approval_policy: Some(self::wire::AskForApproval::Simple("never".to_string())),
+        approvals_reviewer: None,
+        sandbox_policy: Some(json!({
+            "type": "readOnly",
+            "networkAccess": false,
+        })),
+        collaboration_mode: None,
+    }
+}
+
+fn codex_btw_tool_activity_label(params: &Value) -> Option<String> {
+    let item = params.get("item")?;
+    let item_type = item.get("type").and_then(Value::as_str)?;
+    match item_type {
+        "commandExecution" => {
+            let cmd = item
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            Some(match cmd {
+                Some(c) => format!("Inspect: {c}"),
+                None => "Inspect workspace".to_string(),
+            })
+        }
+        "mcpToolCall" => {
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            Some(format!("Tool {tool}"))
+        }
+        _ => None,
     }
 }
 
@@ -4890,5 +5300,42 @@ mod fork_bootstrap_tests {
         assert_eq!(fence.harness_session_id.as_deref(), Some("fresh-thread-3"));
         assert_eq!(bound_sid.as_deref(), Some("fresh-thread-3"));
         assert!(fell_back);
+    }
+
+    #[test]
+    fn codex_btw_params_enforce_ephemeral_read_only_and_never_approval() {
+        let req = crate::btw::BtwDriverRequest {
+            btw_id: "btw-codex-1".into(),
+            seat_id: "seat-1".into(),
+            prompt: "Where is auth configured?".into(),
+            canonical_cwd: "/tmp/repo".into(),
+            model_slug: "gpt-5.4".into(),
+            effort: Some("medium".into()),
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            source_session_id: Some("thread-parent".into()),
+            claude_resume_at: None,
+            port_base: 4301,
+        };
+        let fork = serde_json::to_value(build_codex_btw_thread_fork_params(&req, "thread-parent"))
+            .unwrap();
+        assert_eq!(fork["threadId"], "thread-parent");
+        assert_eq!(fork["ephemeral"], true);
+        assert_eq!(fork["sandbox"], "read-only");
+        assert_eq!(fork["approvalPolicy"], "never");
+        assert_eq!(fork["excludeTurns"], true);
+
+        let start = serde_json::to_value(build_codex_btw_thread_start_params(&req)).unwrap();
+        assert_eq!(start["ephemeral"], true);
+        assert_eq!(start["sandbox"], "read-only");
+        assert_eq!(start["approvalPolicy"], "never");
+
+        let turn = serde_json::to_value(build_codex_btw_turn_start_params(&req, "thread-child"))
+            .unwrap();
+        assert_eq!(turn["threadId"], "thread-child");
+        assert_eq!(turn["approvalPolicy"], "never");
+        assert_eq!(
+            turn["sandboxPolicy"],
+            json!({ "type": "readOnly", "networkAccess": false })
+        );
     }
 }

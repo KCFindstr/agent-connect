@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-start-btw-question"
+description = "Enables the start_btw_question command without any pre-configured scope."
+commands.allow = ["start_btw_question"]
+
+[[permission]]
+identifier = "deny-start-btw-question"
+description = "Denies the start_btw_question command without any pre-configured scope."
+commands.deny = ["start_btw_question"]

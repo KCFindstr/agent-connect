@@ -1,0 +1,634 @@
+//! Ephemeral read-only `/btw` side-question runner.
+//!
+//! Runs completely out-of-band from the seat's main turn slot:
+//! - Zero SQLite writes, zero `operations`, zero `chat_entries`, zero `WorkspaceWriterLease`.
+//! - Safe to invoke concurrently while the seat is actively executing a turn.
+//! - Cancels any prior in-flight `/btw` on the same seat and enforces a 120s wall-clock cap.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use acr_core::btw::{BtwCancelResult, BtwPhase, BtwStartResult};
+use acr_core::domain::{HarnessKind, SeatInstance};
+use acr_core::error::{CoreError, CoreResult, RejectionCode};
+use acr_core::ids::{ProjectId, SeatId};
+use acr_core::policy::Principal;
+use acr_core::sqlite::seats::SeatWorkspaceLookup;
+use acr_drivers::btw::{BtwDriverEvent, BtwDriverRequest};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+use super::*;
+
+const BTW_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_BTW_PROMPT_CHARS: usize = 32_768;
+
+pub(super) struct ActiveBtw {
+    pub(super) seat_id: SeatId,
+    pub(super) project_id: ProjectId,
+    pub(super) cancel: watch::Sender<bool>,
+}
+
+impl RuntimeManager {
+    /// Starts an ephemeral, read-only `/btw` side question on `seat` without touching SQLite
+    /// chat/operation tables or acquiring a `WorkspaceWriterLease`.
+    pub(crate) async fn start_btw_question(
+        &self,
+        seat: &SeatInstance,
+        prompt: String,
+    ) -> CoreResult<BtwStartResult> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Side question prompt cannot be empty",
+            ));
+        }
+        if trimmed.chars().count() > MAX_BTW_PROMPT_CHARS {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Side question prompt is too long",
+            ));
+        }
+        if seat.harness == HarnessKind::Byok {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Ephemeral /btw side questions are not supported for BYOK seats",
+            ));
+        }
+
+        let driver = self
+            .drivers
+            .read()
+            .await
+            .get(seat.harness)
+            .ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::ServiceUnavailable,
+                    "Harness driver is unavailable",
+                )
+            })?;
+
+        let project = self.store.get_project(&seat.project_id).await?;
+        let trust_profile = launch_trust(
+            seat.trust_profile,
+            project.repo_trust_hash.as_deref(),
+        );
+
+        let (mut source_session_id, mut resolved_cwd, mut claude_resume_at) =
+            if let Some((session, cwd, _trust)) =
+                self.store.load_latest_resume_tuple(&seat.seat_id).await?
+            {
+                (Some(session), Some(cwd), None)
+            } else if let Some(previous) = self.store.load_seat_fork_origin(&seat.seat_id).await? {
+                let session = if previous.resume_at.is_some() {
+                    previous.source_session
+                } else {
+                    previous.fork_id
+                };
+                (
+                    Some(session),
+                    Some(previous.canonical_cwd),
+                    previous.resume_at,
+                )
+            } else {
+                (None, None, None)
+            };
+
+        if source_session_id.is_none() {
+            if let Some(live) = self.live_sessions.read().await.get(&seat.seat_id) {
+                if let Some(sid) = live.fence.harness_session_id.clone() {
+                    if !sid.trim().is_empty() {
+                        source_session_id = Some(sid);
+                    }
+                }
+            }
+        }
+
+        if seat.harness == HarnessKind::ClaudeCode {
+            if let Some(ref sid) = source_session_id.clone() {
+                if let Some(rewind) = self.store.pending_claude_rewind(&seat.seat_id).await? {
+                    if &rewind.source_session == sid {
+                        match rewind.resume_at {
+                            Some(anchor) => claude_resume_at = Some(anchor),
+                            None => {
+                                source_session_id = None;
+                                claude_resume_at = None;
+                            }
+                        }
+                    }
+                }
+                if source_session_id.is_some() && claude_resume_at.is_none() {
+                    claude_resume_at = driver.fork_checkpoint(sid).await;
+                }
+            }
+        }
+
+        let canonical_cwd = match resolved_cwd
+            .take()
+            .filter(|p| std::path::Path::new(p).is_dir())
+        {
+            Some(existing) => existing,
+            None => self.resolve_btw_workspace_cwd(seat, &project).await?,
+        };
+
+        // Cancel any previous active /btw on this seat cleanly.
+        {
+            let mut active = self.active_btws.lock().await;
+            let stale_ids: Vec<String> = active
+                .iter()
+                .filter(|(_, entry)| entry.seat_id == seat.seat_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for stale_id in stale_ids {
+                if let Some(prev) = active.remove(&stale_id) {
+                    let _ = prev.cancel.send(true);
+                }
+            }
+        }
+
+        let btw_id = format!("btw-{}", Uuid::new_v4().simple());
+        let daemon_epoch = self.store.daemon_epoch();
+        let initial_forked = source_session_id.is_some();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let port_base = self.allocate_seat_port_base(&seat.seat_id).await?;
+
+        self.active_btws.lock().await.insert(
+            btw_id.clone(),
+            ActiveBtw {
+                seat_id: seat.seat_id.clone(),
+                project_id: seat.project_id.clone(),
+                cancel: cancel_tx,
+            },
+        );
+
+        let _ = self.events_tx.send(DaemonEvent::BtwUpdated {
+            daemon_epoch,
+            btw_id: btw_id.clone(),
+            seat_id: seat.seat_id.clone(),
+            phase: BtwPhase::Starting,
+            delta_text: None,
+            final_text: None,
+            tool_activity: None,
+            error: None,
+            forked_from_session: initial_forked,
+        });
+
+        let req = BtwDriverRequest {
+            btw_id: btw_id.clone(),
+            seat_id: seat.seat_id.clone(),
+            prompt: trimmed.to_string(),
+            canonical_cwd,
+            model_slug: seat.model_slug.clone(),
+            effort: seat.effort.clone(),
+            trust_profile,
+            source_session_id,
+            claude_resume_at,
+            port_base,
+        };
+
+        let events_tx = self.events_tx.clone();
+        let active_btws = Arc::clone(&self.active_btws);
+        let task_btw_id = btw_id.clone();
+        let task_seat_id = seat.seat_id.clone();
+
+        tokio::spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::channel::<BtwDriverEvent>(128);
+            let mut cancel_watch = cancel_rx.clone();
+            let mut driver_fut = Box::pin(driver.run_btw(req, ev_tx, cancel_rx));
+
+            let mut forked = initial_forked;
+            let mut accumulated = String::new();
+            let mut terminal_emitted = false;
+            let deadline = tokio::time::Instant::now() + BTW_TIMEOUT;
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+
+            let mut driver_done = false;
+            let mut driver_err: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_ev = ev_rx.recv() => {
+                        match maybe_ev {
+                            Some(BtwDriverEvent::Started { forked_from_session }) => {
+                                forked = forked_from_session;
+                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                                    daemon_epoch,
+                                    btw_id: task_btw_id.clone(),
+                                    seat_id: task_seat_id.clone(),
+                                    phase: BtwPhase::Streaming,
+                                    delta_text: None,
+                                    final_text: None,
+                                    tool_activity: None,
+                                    error: None,
+                                    forked_from_session: forked,
+                                });
+                            }
+                            Some(BtwDriverEvent::Delta { text }) => {
+                                accumulated.push_str(&text);
+                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                                    daemon_epoch,
+                                    btw_id: task_btw_id.clone(),
+                                    seat_id: task_seat_id.clone(),
+                                    phase: BtwPhase::Streaming,
+                                    delta_text: Some(text),
+                                    final_text: None,
+                                    tool_activity: None,
+                                    error: None,
+                                    forked_from_session: forked,
+                                });
+                            }
+                            Some(BtwDriverEvent::ToolActivity { label }) => {
+                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                                    daemon_epoch,
+                                    btw_id: task_btw_id.clone(),
+                                    seat_id: task_seat_id.clone(),
+                                    phase: BtwPhase::Streaming,
+                                    delta_text: None,
+                                    final_text: None,
+                                    tool_activity: Some(label),
+                                    error: None,
+                                    forked_from_session: forked,
+                                });
+                            }
+                            Some(BtwDriverEvent::Completed { final_text }) => {
+                                let text = final_text
+                                    .filter(|t| !t.is_empty())
+                                    .or_else(|| (!accumulated.is_empty()).then(|| accumulated.clone()));
+                                terminal_emitted = true;
+                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                                    daemon_epoch,
+                                    btw_id: task_btw_id.clone(),
+                                    seat_id: task_seat_id.clone(),
+                                    phase: BtwPhase::Completed,
+                                    delta_text: None,
+                                    final_text: text,
+                                    tool_activity: None,
+                                    error: None,
+                                    forked_from_session: forked,
+                                });
+                            }
+                            None if driver_done => break,
+                            None => {}
+                        }
+                    }
+                    res = &mut driver_fut, if !driver_done => {
+                        driver_done = true;
+                        if let Err(err) = res {
+                            driver_err = Some(err.to_string());
+                        }
+                        if ev_rx.is_closed() && ev_rx.is_empty() {
+                            break;
+                        }
+                    }
+                    _ = &mut sleep => {
+                        driver_err = Some("Side question timed out after 120s".to_string());
+                        break;
+                    }
+                    _ = cancel_watch.changed(), if !*cancel_watch.borrow() => {}
+                }
+            }
+
+            // Drain any remaining queued events before emitting terminal status.
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BtwDriverEvent::Started { forked_from_session } => {
+                        forked = forked_from_session;
+                    }
+                    BtwDriverEvent::Delta { text } => {
+                        accumulated.push_str(&text);
+                        let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                            daemon_epoch,
+                            btw_id: task_btw_id.clone(),
+                            seat_id: task_seat_id.clone(),
+                            phase: BtwPhase::Streaming,
+                            delta_text: Some(text),
+                            final_text: None,
+                            tool_activity: None,
+                            error: None,
+                            forked_from_session: forked,
+                        });
+                    }
+                    BtwDriverEvent::ToolActivity { label } => {
+                        let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                            daemon_epoch,
+                            btw_id: task_btw_id.clone(),
+                            seat_id: task_seat_id.clone(),
+                            phase: BtwPhase::Streaming,
+                            delta_text: None,
+                            final_text: None,
+                            tool_activity: Some(label),
+                            error: None,
+                            forked_from_session: forked,
+                        });
+                    }
+                    BtwDriverEvent::Completed { final_text } => {
+                        let text = final_text
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| (!accumulated.is_empty()).then(|| accumulated.clone()));
+                        terminal_emitted = true;
+                        let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                            daemon_epoch,
+                            btw_id: task_btw_id.clone(),
+                            seat_id: task_seat_id.clone(),
+                            phase: BtwPhase::Completed,
+                            delta_text: None,
+                            final_text: text,
+                            tool_activity: None,
+                            error: None,
+                            forked_from_session: forked,
+                        });
+                    }
+                }
+            }
+
+            active_btws.lock().await.remove(&task_btw_id);
+
+            if !terminal_emitted {
+                if *cancel_watch.borrow() {
+                    let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                        daemon_epoch,
+                        btw_id: task_btw_id,
+                        seat_id: task_seat_id,
+                        phase: BtwPhase::Cancelled,
+                        delta_text: None,
+                        final_text: (!accumulated.is_empty()).then_some(accumulated),
+                        tool_activity: None,
+                        error: None,
+                        forked_from_session: forked,
+                    });
+                } else if let Some(err_msg) = driver_err {
+                    let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                        daemon_epoch,
+                        btw_id: task_btw_id,
+                        seat_id: task_seat_id,
+                        phase: BtwPhase::Failed,
+                        delta_text: None,
+                        final_text: (!accumulated.is_empty()).then_some(accumulated),
+                        tool_activity: None,
+                        error: Some(err_msg),
+                        forked_from_session: forked,
+                    });
+                } else {
+                    let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                        daemon_epoch,
+                        btw_id: task_btw_id,
+                        seat_id: task_seat_id,
+                        phase: BtwPhase::Completed,
+                        delta_text: None,
+                        final_text: Some(accumulated),
+                        tool_activity: None,
+                        error: None,
+                        forked_from_session: forked,
+                    });
+                }
+            }
+        });
+
+        Ok(BtwStartResult {
+            btw_id,
+            seat_id: seat.seat_id.clone(),
+            forked_from_session: initial_forked,
+        })
+    }
+
+    /// Cancels an active `/btw` side question if present and authorized for `principal`.
+    pub(crate) async fn cancel_btw_question(
+        &self,
+        principal: &Principal,
+        btw_id: &str,
+    ) -> CoreResult<BtwCancelResult> {
+        let mut active = self.active_btws.lock().await;
+        let Some(entry) = active.get(btw_id) else {
+            return Ok(BtwCancelResult { cancelled: false });
+        };
+        if let Principal::RemoteDevice { .. } = principal {
+            let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(principal);
+            if let Some(allowed) = proj_allow {
+                if !allowed.iter().any(|p| p == &entry.project_id) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "Companion device grant does not include target seat's project",
+                    ));
+                }
+            }
+            if let Some(allowed) = seat_allow {
+                if !allowed.iter().any(|s| s == &entry.seat_id) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "Companion device grant does not include target seat",
+                    ));
+                }
+            }
+        }
+        let removed = active.remove(btw_id).expect("entry present");
+        let _ = removed.cancel.send(true);
+        Ok(BtwCancelResult { cancelled: true })
+    }
+
+    async fn resolve_btw_workspace_cwd(
+        &self,
+        seat: &SeatInstance,
+        project: &acr_core::domain::ProjectPod,
+    ) -> CoreResult<String> {
+        if let SeatWorkspaceLookup::ActiveWorktree(bound) =
+            self.store.lookup_seat_workspace(&seat.seat_id).await?
+        {
+            if let Some(worktree) = self
+                .store
+                .seat_managed_worktree(&seat.seat_id, &bound)
+                .await?
+            {
+                if self.worktrees.is_intact(&worktree) {
+                    return Ok(bound);
+                }
+            }
+        }
+        if let Some(repo_path) = project.repo_path.as_deref() {
+            let path = std::path::Path::new(repo_path);
+            if path.is_dir() {
+                return Ok(repo_path.to_owned());
+            }
+        }
+        Ok(self
+            .worktrees
+            .ensure_app_folder(&seat.project_id)
+            .await?
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonHandle;
+
+    #[tokio::test]
+    async fn btw_streams_ephemerally_cancels_cleanly_and_enforces_remote_scopes() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let seats = daemon.store().list_seats().await.unwrap();
+        let seat = seats
+            .iter()
+            .find(|s| s.harness != HarnessKind::Byok)
+            .expect("seeded non-BYOK seat")
+            .clone();
+        let _ = daemon
+            .runtime()
+            .register_driver(Arc::new(acr_drivers::FakeDriver::new(seat.harness)))
+            .await;
+
+        // 1) Command catalog exposes /btw at baseline and preserves it across live updates.
+        let catalog = daemon.list_commands(&seat.seat_id).await.unwrap();
+        assert!(catalog.entries.iter().any(|e| e.command_id == "btw"));
+        daemon
+            .set_seat_command_catalog(CommandCatalog {
+                seat_id: seat.seat_id.clone(),
+                catalog_revision: 2,
+                scope: None,
+                stale: false,
+                cached: false,
+                entries: vec![],
+                updated_at: Utc::now(),
+            })
+            .await;
+        let updated_catalog = daemon.list_commands(&seat.seat_id).await.unwrap();
+        assert!(updated_catalog
+            .entries
+            .iter()
+            .any(|e| e.command_id == "btw"));
+
+        // 2) Streaming /btw writes zero chat entries and emits starting -> streaming -> completed.
+        let chat_req = || acr_core::sqlite::chat::ChatHistoryRequest {
+            thread_key: Some(seat.seat_id.clone()),
+            before_seq: None,
+            limit: Some(100),
+            expected_daemon_epoch: daemon.daemon_epoch(),
+        };
+        let before_chat = daemon
+            .store()
+            .chat_history(&Principal::Desktop, chat_req())
+            .await
+            .unwrap();
+        let before_count: usize = before_chat.threads.iter().map(|t| t.entries.len()).sum();
+        let mut rx = daemon.subscribe_events();
+        let started = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "What does this seat own?".into(),
+                Some(daemon.daemon_epoch()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.seat_id, seat.seat_id);
+
+        let mut phases = Vec::new();
+        let mut saw_tool = false;
+        let mut final_reply = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(DaemonEvent::BtwUpdated {
+                btw_id,
+                phase,
+                final_text,
+                tool_activity,
+                ..
+            })) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            {
+                if btw_id != started.btw_id {
+                    continue;
+                }
+                phases.push(phase);
+                if tool_activity.is_some() {
+                    saw_tool = true;
+                }
+                if phase == BtwPhase::Completed {
+                    final_reply = final_text;
+                    break;
+                }
+            }
+        }
+        assert!(phases.contains(&BtwPhase::Starting));
+        assert!(phases.contains(&BtwPhase::Streaming));
+        assert!(phases.contains(&BtwPhase::Completed));
+        assert!(saw_tool);
+        assert_eq!(
+            final_reply.as_deref(),
+            Some("fake-btw: What does this seat own?")
+        );
+
+        let after_chat = daemon
+            .store()
+            .chat_history(&Principal::Desktop, chat_req())
+            .await
+            .unwrap();
+        let after_count: usize = after_chat.threads.iter().map(|t| t.entries.len()).sum();
+        assert_eq!(before_count, after_count);
+
+        // 3) Slow /btw can be cancelled cleanly and enforces RemoteDevice scope checks.
+        let slow = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "slow: check something".into(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let other_scopes = vec!["companion:write".into(), "seat:other-seat".into()];
+        let other_device = Principal::RemoteDevice {
+            device_id: "dev-other".into(),
+            scopes: other_scopes.clone(),
+        };
+        // Register active device grant so revocation check passes and resource scope check triggers.
+        daemon
+            .store()
+            .enroll_device(&"dev-other".into(), "Other", &other_scopes)
+            .await
+            .unwrap();
+        assert_eq!(
+            daemon
+                .start_btw_question(&other_device, &seat.seat_id, "hi".into(), None)
+                .await
+                .unwrap_err()
+                .to_wire_rejection()
+                .code,
+            RejectionCode::Forbidden
+        );
+        assert_eq!(
+            daemon
+                .cancel_btw_question(&other_device, &slow.btw_id)
+                .await
+                .unwrap_err()
+                .to_wire_rejection()
+                .code,
+            RejectionCode::Forbidden
+        );
+
+        let cancel_res = daemon
+            .cancel_btw_question(&Principal::Desktop, &slow.btw_id)
+            .await
+            .unwrap();
+        assert!(cancel_res.cancelled);
+
+        let mut saw_cancelled = false;
+        let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < cancel_deadline {
+            if let Ok(Ok(DaemonEvent::BtwUpdated { btw_id, phase, .. })) =
+                tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+            {
+                if btw_id == slow.btw_id && phase == BtwPhase::Cancelled {
+                    saw_cancelled = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancelled);
+    }
+}

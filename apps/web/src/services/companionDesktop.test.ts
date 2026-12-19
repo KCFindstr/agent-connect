@@ -2,6 +2,8 @@ import type { CampusSnapshot, CompanionCampusSnapshot } from "@acr/shared-types"
 
 import { getBreakpoint } from "../hooks/useViewport";
 import { adaptCompanionSnapshot } from "./companionSnapshot";
+import { fencedEventEpoch } from "./daemonEvents";
+import { isBtwCancelResult, isBtwStartResult, isDaemonEvent } from "./wireGuards";
 
 function assertEqual<T>(actual: T, expected: T, label: string): void {
   if (actual !== expected) {
@@ -103,6 +105,37 @@ export function runCompanionDesktopTests(): { passed: number } {
     assertEqual(getBreakpoint(820, false), "tablet", "pocket 820px breakpoint");
     assertEqual(getBreakpoint(820, true), "desktop", "remote PC 820px breakpoint");
     assertEqual(getBreakpoint(600, true), "phone", "600px breakpoint");
+    passed += 1;
+  }
+
+  // 4. `/btw` wire guards and epoch fencing accept valid payloads and reject malformed ones.
+  {
+    const validBtwEvent = {
+      kind: "btw_updated",
+      daemonEpoch: 7,
+      btwId: "btw-1",
+      seatId: "seat-1",
+      phase: "streaming",
+      deltaText: "hello",
+      toolActivity: "Read src/config.ts",
+      forkedFromSession: true,
+    };
+    assertEqual(isDaemonEvent(validBtwEvent), true, "valid btw_updated accepted");
+    assertEqual(isDaemonEvent({ ...validBtwEvent, phase: "bogus" }), false, "invalid btw phase rejected");
+    assertEqual(isDaemonEvent({ ...validBtwEvent, forkedFromSession: "yes" }), false, "non-boolean forkedFromSession rejected");
+    assertEqual(
+      isDaemonEvent(validBtwEvent) ? fencedEventEpoch(validBtwEvent) : null,
+      7,
+      "btw_updated carries daemonEpoch fence",
+    );
+    assertEqual(
+      isBtwStartResult({ btwId: "btw-1", seatId: "seat-1", forkedFromSession: false }),
+      true,
+      "valid BtwStartResult",
+    );
+    assertEqual(isBtwStartResult({ btwId: "", seatId: "seat-1", forkedFromSession: true }), false, "empty btwId rejected");
+    assertEqual(isBtwCancelResult({ cancelled: true }), true, "valid BtwCancelResult");
+    assertEqual(isBtwCancelResult({ cancelled: "true" }), false, "non-boolean cancelled rejected");
     passed += 1;
   }
 

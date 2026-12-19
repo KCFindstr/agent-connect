@@ -9,6 +9,7 @@ pub mod artifact_fs;
 pub mod attachments;
 pub mod auto_wake;
 pub mod briefing;
+pub mod btw;
 pub mod causal;
 pub mod command_registry;
 pub mod commands;

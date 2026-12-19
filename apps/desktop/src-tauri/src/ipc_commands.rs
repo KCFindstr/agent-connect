@@ -548,6 +548,30 @@ pub async fn interrupt_turn(
 }
 
 #[tauri::command]
+pub async fn start_btw_question(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    prompt: String,
+    expected_daemon_epoch: Option<DaemonEpoch>,
+) -> Result<acr_core::btw::BtwStartResult, CoreRejection> {
+    daemon
+        .start_btw_question(&Principal::Desktop, &seat_id, prompt, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn cancel_btw_question(
+    daemon: State<'_, DaemonHandle>,
+    btw_id: String,
+) -> Result<acr_core::btw::BtwCancelResult, CoreRejection> {
+    daemon
+        .cancel_btw_question(&Principal::Desktop, &btw_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn list_activity(
     daemon: State<'_, DaemonHandle>,
     limit: Option<u32>,

@@ -98,7 +98,7 @@ pub fn classify_command(
 
     if matches!(
         normalized,
-        "resume" | "mcp" | "cost" | "context" | "permissions" | "clear"
+        "resume" | "mcp" | "cost" | "context" | "permissions" | "clear" | "btw"
     ) {
         return (
             CommandExecClass::GuildReimplemented,
@@ -299,6 +299,27 @@ pub fn native_plan_command(unverified: bool) -> CommandEntry {
     }
 }
 
+pub fn native_btw_command() -> CommandEntry {
+    CommandEntry {
+        command_id: "btw".into(),
+        display_name: "/btw".into(),
+        native_spelling: "/btw".into(),
+        description: Some(
+            "Ask a quick read-only side question without interrupting the current task".into(),
+        ),
+        source: CommandSource::Guild,
+        exec_class: CommandExecClass::GuildReimplemented,
+        availability: CommandAvailability::Available,
+        arg_hint: Some("question".into()),
+        arg_schema: CommandArgSchema::Freeform {
+            hint: "question".into(),
+        },
+        has_shell_pre_exec: false,
+        unverified: false,
+        scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
+    }
+}
+
 #[cfg(test)]
 mod native_command_tests {
     use super::*;
@@ -326,6 +347,23 @@ mod native_command_tests {
         .unwrap();
         assert_eq!(entry.description.unwrap().chars().count(), 300);
         assert_eq!(skill_name(&entry.command_id), Some("plugin:example"));
+
+        let btw = native_btw_command();
+        assert_eq!(btw.command_id, "btw");
+        assert_eq!(btw.display_name, "/btw");
+        assert_eq!(btw.native_spelling, "/btw");
+        assert_eq!(btw.source, CommandSource::Guild);
+        assert_eq!(btw.exec_class, CommandExecClass::GuildReimplemented);
+        assert_eq!(btw.scheduling_policy, CommandSchedulingPolicy::ImmediateControl);
+        assert_eq!(btw.arg_hint.as_deref(), Some("question"));
+        assert_eq!(
+            classify_command(HarnessKind::ClaudeCode, "/btw", false),
+            (
+                CommandExecClass::GuildReimplemented,
+                CommandSchedulingPolicy::ImmediateControl,
+                false
+            )
+        );
     }
 }
 

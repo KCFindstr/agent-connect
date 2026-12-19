@@ -124,6 +124,8 @@ fn main() {
             "create_pairing_challenge",
             "cancel_pairing_challenge",
             "interrupt_turn",
+            "start_btw_question",
+            "cancel_btw_question",
             "list_activity",
             "query_usage",
             "list_turns",

@@ -81,6 +81,21 @@ pub enum DaemonEvent {
         seat_id: SeatId,
         task_list: Option<acr_core::runtime::LiveTaskList>,
     },
+    BtwUpdated {
+        daemon_epoch: DaemonEpoch,
+        btw_id: String,
+        seat_id: SeatId,
+        phase: acr_core::btw::BtwPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_activity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        forked_from_session: bool,
+    },
     SeatBackgroundTasksUpdated {
         seat_id: SeatId,
         tasks: Vec<acr_core::runtime::BackgroundTaskSummary>,

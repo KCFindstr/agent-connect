@@ -385,6 +385,7 @@ export function createTauriClient(): DaemonClient {
     settingsEdit: true,
     harnessSignIn: true,
     harnessExecutablePath: true,
+    btwQuestion: true,
     runtimeDetail: "full",
   });
 
@@ -639,6 +640,11 @@ export function createTauriClient(): DaemonClient {
       await invokeFenced("delete_seat_preset", { presetId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     interruptTurn: (payload) => tauriInvoke("interrupt_turn", payload),
+    startBtwQuestion: async (seatId, prompt) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("start_btw_question", { seatId, prompt, expectedDaemonEpoch }, expectedDaemonEpoch);
+    },
+    cancelBtwQuestion: (btwId) => tauriInvoke("cancel_btw_question", { btwId }),
     setPodCollaborationMode: (projectId, collaborationMode) =>
       tauriInvoke("set_pod_collaboration_mode", { projectId, collaborationMode }),
     updateProject: (request) => {

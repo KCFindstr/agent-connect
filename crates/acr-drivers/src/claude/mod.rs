@@ -1603,6 +1603,373 @@ impl AgentDriver for ClaudeCodeDriver {
             (session, channels)
         })
     }
+
+    async fn run_btw(
+        &self,
+        req: crate::btw::BtwDriverRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        let resolved = self.resolve_executable()?;
+        let has_source = req
+            .source_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_source {
+            match run_claude_btw_once(&resolved.canonical_path, &req, true, &events, cancel.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err((err, false)) if !*cancel.borrow() => {
+                    tracing::warn!(
+                        error = %err,
+                        seat_id = %req.seat_id,
+                        "Claude /btw fork attempt failed before output; falling back to fresh ephemeral run"
+                    );
+                }
+                Err((err, _)) => return Err(err),
+            }
+        }
+        run_claude_btw_once(&resolved.canonical_path, &req, false, &events, cancel)
+            .await
+            .map_err(|(err, _)| err)
+    }
+}
+
+pub(crate) fn build_claude_btw_args(
+    req: &crate::btw::BtwDriverRequest,
+    fork_source: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
+        "--no-session-persistence".to_string(),
+        "--tools".to_string(),
+        "Read,Glob,Grep".to_string(),
+        "--strict-mcp-config".to_string(),
+        "--permission-mode".to_string(),
+        "dontAsk".to_string(),
+        "--permission-prompts".to_string(),
+        "none".to_string(),
+    ];
+    if req.trust_profile == TrustProfile::Untrusted {
+        args.push("--setting-sources".to_string());
+        args.push("user".to_string());
+    }
+    if !req.model_slug.is_empty() {
+        args.push("--model".to_string());
+        args.push(req.model_slug.clone());
+    }
+    if let Some(effort) = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
+    if fork_source {
+        if let Some(sid) = req
+            .source_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--resume".to_string());
+            args.push(sid.to_string());
+            if let Some(resume_at) = req
+                .claude_resume_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.push("--resume-session-at".to_string());
+                args.push(resume_at.to_string());
+            }
+            args.push("--fork-session".to_string());
+        }
+    }
+    args
+}
+
+fn format_claude_btw_tool_activity(name: &str, input: Option<&Value>) -> String {
+    let target = input.and_then(|v| {
+        v.get("file_path")
+            .or_else(|| v.get("path"))
+            .or_else(|| v.get("pattern"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    match target {
+        Some(t) => format!("{name} {t}"),
+        None => name.to_string(),
+    }
+}
+
+async fn run_claude_btw_once(
+    exe: &Path,
+    req: &crate::btw::BtwDriverRequest,
+    fork_source: bool,
+    events: &mpsc::Sender<crate::btw::BtwDriverEvent>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<(), (DriverError, bool)> {
+    use crate::btw::{format_btw_prompt, BtwDriverEvent};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let cwd = PathBuf::from(&req.canonical_cwd);
+    let args = build_claude_btw_args(req, fork_source);
+    let mut proc = spawn_supervised_stdio(
+        format!("btw-claude-{}", req.btw_id),
+        exe,
+        &args,
+        &cwd,
+        req.port_base,
+        &BTreeMap::new(),
+    )
+    .map_err(|err| (err, false))?;
+
+    let mut stdin = proc.stdin;
+    let mut lines = BufReader::new(proc.stdout).lines();
+    let user_frame = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": format_btw_prompt(&req.prompt),
+        }
+    });
+    let mut emitted_output = false;
+    let mut saw_stream_deltas = false;
+    let mut accumulated = String::new();
+    let mut started_emitted = false;
+    let mut run_result: Result<(), DriverError> = Ok(());
+
+    if let Err(err) = stdin
+        .write_all(format!("{user_frame}\n").as_bytes())
+        .await
+    {
+        run_result = Err(DriverError::Protocol(format!(
+            "failed to write Claude /btw prompt: {err}"
+        )));
+    } else if let Err(err) = stdin.flush().await {
+        run_result = Err(DriverError::Protocol(format!(
+            "failed to flush Claude /btw prompt: {err}"
+        )));
+    }
+
+    if run_result.is_ok() {
+        loop {
+            if *cancel.borrow() {
+                break;
+            }
+            let next_line = tokio::select! {
+                _ = cancel.changed() => break,
+                line = lines.next_line() => line,
+            };
+            let line = match next_line {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    if !emitted_output {
+                        let stderr = proc.stderr_ring.snapshot_redacted();
+                        let detail = if stderr.trim().is_empty() {
+                            "Claude /btw process exited before completing".to_string()
+                        } else {
+                            stderr.trim().to_string()
+                        };
+                        run_result = Err(DriverError::Protocol(detail));
+                    } else {
+                        let _ = events
+                            .send(BtwDriverEvent::Completed {
+                                final_text: Some(accumulated.clone()),
+                            })
+                            .await;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    run_result = Err(DriverError::Protocol(format!("Claude /btw read error: {err}")));
+                    break;
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match frame.get("type").and_then(Value::as_str).unwrap_or("") {
+                "system" if frame.get("subtype").and_then(Value::as_str) == Some("init") => {
+                    if !started_emitted {
+                        started_emitted = true;
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: fork_source,
+                            })
+                            .await;
+                    }
+                }
+                "stream_event" => {
+                    if !started_emitted {
+                        started_emitted = true;
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: fork_source,
+                            })
+                            .await;
+                    }
+                    let Some(ev) = frame.get("event") else {
+                        continue;
+                    };
+                    match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "content_block_delta" => {
+                            if ev.pointer("/delta/type").and_then(Value::as_str)
+                                == Some("text_delta")
+                            {
+                                if let Some(text) =
+                                    ev.pointer("/delta/text").and_then(Value::as_str)
+                                {
+                                    if !text.is_empty() {
+                                        saw_stream_deltas = true;
+                                        emitted_output = true;
+                                        accumulated.push_str(text);
+                                        let _ = events
+                                            .send(BtwDriverEvent::Delta {
+                                                text: text.to_string(),
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        "content_block_start" => {
+                            if ev.pointer("/content_block/type").and_then(Value::as_str)
+                                == Some("tool_use")
+                            {
+                                if let Some(name) =
+                                    ev.pointer("/content_block/name").and_then(Value::as_str)
+                                {
+                                    emitted_output = true;
+                                    let _ = events
+                                        .send(BtwDriverEvent::ToolActivity {
+                                            label: format_claude_btw_tool_activity(
+                                                name,
+                                                ev.pointer("/content_block/input"),
+                                            ),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "assistant" => {
+                    if !started_emitted {
+                        started_emitted = true;
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: fork_source,
+                            })
+                            .await;
+                    }
+                    if let Some(blocks) = frame.pointer("/message/content").and_then(Value::as_array)
+                    {
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "text" if !saw_stream_deltas => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                        if !text.is_empty() {
+                                            emitted_output = true;
+                                            accumulated.push_str(text);
+                                            let _ = events
+                                                .send(BtwDriverEvent::Delta {
+                                                    text: text.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
+                                "tool_use" => {
+                                    if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                        emitted_output = true;
+                                        let _ = events
+                                            .send(BtwDriverEvent::ToolActivity {
+                                                label: format_claude_btw_tool_activity(
+                                                    name,
+                                                    block.get("input"),
+                                                ),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "control_request" => {
+                    // Fail-closed deny any unexpected permission/control request in /btw.
+                    if let Some(req_id) = frame.get("request_id").and_then(Value::as_str) {
+                        let deny = json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": req_id,
+                                "response": {
+                                    "behavior": "deny",
+                                    "message": "Read-only /btw side question cannot execute privileged actions."
+                                }
+                            }
+                        });
+                        let _ = stdin.write_all(format!("{deny}\n").as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                }
+                "result" => {
+                    if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        let msg = frame
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Claude /btw returned an error");
+                        run_result = Err(DriverError::Protocol(msg.to_string()));
+                        break;
+                    }
+                    if !started_emitted {
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: fork_source,
+                            })
+                            .await;
+                    }
+                    let final_text = if !accumulated.is_empty() {
+                        Some(accumulated.clone())
+                    } else {
+                        frame
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    let _ = events
+                        .send(BtwDriverEvent::Completed { final_text })
+                        .await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
+    proc.stderr_task.abort();
+    run_result.map_err(|err| (err, emitted_output))
 }
 
 /// Per-prompt-UUID provisional ACK buffer for Claude so a fast turn completing before stdin flush
@@ -2833,6 +3200,49 @@ mod project_settings_tests {
             .expect("auto-generated --session-id");
         assert!(Uuid::parse_str(sid).is_ok());
         assert!(!auto_args.iter().any(|a| a == "--resume-session-at"));
+    }
+
+    #[test]
+    fn btw_launch_args_enforce_ephemeral_read_only_and_fork_flags() {
+        let req = crate::btw::BtwDriverRequest {
+            btw_id: "btw-1".into(),
+            seat_id: "seat-1".into(),
+            prompt: "What port does the server use?".into(),
+            canonical_cwd: "/tmp/repo".into(),
+            model_slug: "claude-sonnet-4-6".into(),
+            effort: Some("low".into()),
+            trust_profile: TrustProfile::Untrusted,
+            source_session_id: Some("sess-parent".into()),
+            claude_resume_at: Some("msg-uuid-42".into()),
+            port_base: 4300,
+        };
+        let forked = build_claude_btw_args(&req, true);
+        assert!(forked.iter().any(|a| a == "--no-session-persistence"));
+        assert!(forked.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(forked.windows(2).any(|p| p == ["--tools", "Read,Glob,Grep"]));
+        assert!(forked
+            .windows(2)
+            .any(|p| p == ["--permission-mode", "dontAsk"]));
+        assert!(forked
+            .windows(2)
+            .any(|p| p == ["--permission-prompts", "none"]));
+        assert!(forked
+            .windows(2)
+            .any(|p| p == ["--setting-sources", "user"]));
+        assert!(forked
+            .windows(2)
+            .any(|p| p == ["--model", "claude-sonnet-4-6"]));
+        assert!(forked.windows(2).any(|p| p == ["--effort", "low"]));
+        assert!(forked.windows(2).any(|p| p == ["--resume", "sess-parent"]));
+        assert!(forked
+            .windows(2)
+            .any(|p| p == ["--resume-session-at", "msg-uuid-42"]));
+        assert!(forked.iter().any(|a| a == "--fork-session"));
+
+        let fresh = build_claude_btw_args(&req, false);
+        assert!(!fresh.iter().any(|a| a == "--resume"));
+        assert!(!fresh.iter().any(|a| a == "--fork-session"));
+        assert!(!fresh.iter().any(|a| a == "--resume-session-at"));
     }
 
     #[test]
