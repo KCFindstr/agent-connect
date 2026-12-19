@@ -347,7 +347,10 @@ impl HarnessProbe<'_> {
                 health.quota = details.quota;
                 health.models = details.models;
                 health.acp_attachment_capabilities = details.acp_attachment_capabilities;
-                if self.manifest.harness == acr_core::domain::HarnessKind::Acp {
+                if matches!(
+                    self.manifest.harness,
+                    acr_core::domain::HarnessKind::Acp | acr_core::domain::HarnessKind::Grok
+                ) {
                     health.attachment_support = health.acp_attachment_capabilities.support();
                 }
                 health.smart_approval = details.smart_approval;
@@ -383,14 +386,18 @@ impl HarnessProbe<'_> {
 fn finish(mut health: HarnessHealth, state: State, reason: Option<&str>) -> HarnessHealth {
     health.state = state;
     for model in &mut health.models {
-        let support = if health.harness == acr_core::domain::HarnessKind::Acp {
+        let is_acp = matches!(
+            health.harness,
+            acr_core::domain::HarnessKind::Acp | acr_core::domain::HarnessKind::Grok
+        );
+        let support = if is_acp {
             health.attachment_support.clone()
         } else {
             acr_core::attachments::attachment_support(health.harness, model.inputs.as_deref())
         };
         if model.is_default {
             // The provider capability uses its default model when one is identified.
-            if health.harness != acr_core::domain::HarnessKind::Acp {
+            if !is_acp {
                 health.attachment_support = support.clone();
             }
         }

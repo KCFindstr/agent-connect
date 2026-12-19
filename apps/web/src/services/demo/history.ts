@@ -212,7 +212,7 @@ export function createDemoHistory(world: DemoWorld) {
   });
 
   function readProviderUsage(harness: HarnessKind): ProviderUsage {
-    const provider = { codex: "openai", claude_code: "anthropic", acp: "google", byok: "" }[harness];
+    const provider = { codex: "openai", claude_code: "anthropic", acp: "google", grok: "xai", byok: "" }[harness];
     const windows = world.ledgers.accountQuotas.filter((quota) => quota.provider === provider).map((quota) => ({
       bucket: quota.limitBucket, utilization: quota.utilization, resetsAt: quota.resetsAt,
       windowMinutes: quota.limitBucket === "5h" ? 300 : 10080, confidence: quota.confidence,
@@ -247,7 +247,7 @@ export function createDemoHistory(world: DemoWorld) {
     const persona = world.snapshot.seatPersonas?.[seatId]?.persona;
     const language = world.settings.locale === "zh-CN" ? "zh" : "en";
     const fallback = language === "zh" ? "en" : "zh";
-    const executable = { codex: "codex", claude_code: "claude", acp: "agy", byok: null }[seat.harness];
+    const executable = { codex: "codex", claude_code: "claude", acp: "agy", grok: "grok", byok: null }[seat.harness];
     const worldPromptText = language === "zh"
       ? [
           "[Agent Connect! Re: Code 公会小屋上下文]",

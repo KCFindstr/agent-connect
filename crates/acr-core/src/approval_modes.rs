@@ -61,7 +61,7 @@ pub fn approval_mode_effects(harness: HarnessKind) -> BTreeMap<ApprovalMode, App
             (all, CliDefault, true),
             (empty, None, true),
         ),
-        HarnessKind::Acp => (
+        HarnessKind::Acp | HarnessKind::Grok => (
             (all, CliDefault, false),
             (restricted, CliDefault, false),
             (all, CliDefault, false),

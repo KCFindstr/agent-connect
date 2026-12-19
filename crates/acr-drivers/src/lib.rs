@@ -86,6 +86,16 @@ pub fn builtin_driver_with_peer_access(
             }
             Arc::new(driver)
         }
+        HarnessKind::Grok => {
+            let mut driver = GenericAcpDriver::new(AcpVendor::Grok);
+            if let Some(path) = executable {
+                driver = driver.with_executable_override(path);
+            }
+            if let Some(registry) = peer_read_access {
+                driver = driver.with_peer_read_access(registry);
+            }
+            Arc::new(driver)
+        }
         HarnessKind::Byok => Arc::new(ByokApiDriver::new(Arc::new(FailClosedByokSecretProvider))),
     }
 }
@@ -105,6 +115,7 @@ pub fn register_builtin_drivers_with_peer_access(
         HarnessKind::Codex,
         HarnessKind::ClaudeCode,
         HarnessKind::Acp,
+        HarnessKind::Grok,
         HarnessKind::Byok,
     ]
     .into_iter()
@@ -185,7 +196,7 @@ mod tests {
         let mut reg = DriverRegistry::new();
         register_builtin_drivers(&mut reg).unwrap();
         let manifests = reg.list_manifests();
-        assert_eq!(manifests.len(), 4);
+        assert_eq!(manifests.len(), 5);
         // P2.2: deterministic sorted driver_id order!
         let ids: Vec<&str> = manifests.iter().map(|m| m.driver_id.as_str()).collect();
         let mut sorted_ids = ids.clone();
@@ -195,6 +206,7 @@ mod tests {
         assert!(reg.get(HarnessKind::Codex).is_some());
         assert!(reg.get(HarnessKind::ClaudeCode).is_some());
         assert!(reg.get(HarnessKind::Acp).is_some());
+        assert!(reg.get(HarnessKind::Grok).is_some());
         assert!(reg.get(HarnessKind::Byok).is_some());
 
         assert!(matches!(

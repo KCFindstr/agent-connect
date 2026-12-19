@@ -57,8 +57,9 @@ fn built_in(harness: HarnessKind) -> CoreResult<&'static str> {
         HarnessKind::Codex => Ok("preset-gpt"),
         HarnessKind::ClaudeCode => Ok("preset-claude"),
         HarnessKind::Acp => Ok("preset-gemini"),
+        HarnessKind::Grok => Ok("preset-grok"),
         HarnessKind::Byok => Err(invalid(
-            "seat management requires Codex, Claude Code, or ACP",
+            "seat management requires Codex, Claude Code, ACP, or Grok",
         )),
     }
 }
@@ -68,6 +69,7 @@ fn default_driver_id_for_harness(harness: HarnessKind) -> Option<String> {
         HarnessKind::Codex => Some("codex".to_owned()),
         HarnessKind::ClaudeCode => Some("claude-code".to_owned()),
         HarnessKind::Acp => Some("acp-antigravity".to_owned()),
+        HarnessKind::Grok => Some("acp-grok".to_owned()),
         HarnessKind::Byok => Some("byok".to_owned()),
     }
 }

@@ -3890,7 +3890,7 @@ pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) ->
         acr_core::domain::HarnessKind::Acp => {
             entries.push(acr_core::command_registry::native_btw_command());
         }
-        acr_core::domain::HarnessKind::Byok => {}
+        acr_core::domain::HarnessKind::Grok | acr_core::domain::HarnessKind::Byok => {}
     }
     CommandCatalog {
         seat_id: seat.seat_id.clone(),
@@ -3949,9 +3949,12 @@ pub(crate) fn filter_and_insert_command_catalog(
             .iter()
             .any(|entry| entry.command_id == "btw")
     });
-    if (prev_had_btw || !catalog.cached)
-        && !catalog.entries.iter().any(|entry| entry.command_id == "btw")
-    {
+    let inject_btw = if map.contains_key(&catalog.seat_id) {
+        prev_had_btw
+    } else {
+        !catalog.cached
+    };
+    if inject_btw && !catalog.entries.iter().any(|entry| entry.command_id == "btw") {
         catalog
             .entries
             .push(acr_core::command_registry::native_btw_command());

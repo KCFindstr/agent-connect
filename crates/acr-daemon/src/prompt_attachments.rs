@@ -866,7 +866,10 @@ pub(crate) fn provider_attachment_support(
     harness: acr_core::domain::HarnessKind,
     model: &str,
 ) -> acr_core::attachments::AttachmentSupport {
-    if harness == acr_core::domain::HarnessKind::Acp {
+    if matches!(
+        harness,
+        acr_core::domain::HarnessKind::Acp | acr_core::domain::HarnessKind::Grok
+    ) {
         if let Some(health) = health {
             return health.attachment_support.clone();
         }

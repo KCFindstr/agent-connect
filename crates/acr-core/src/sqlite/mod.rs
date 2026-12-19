@@ -369,6 +369,15 @@ impl SqliteStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         if count > 0 {
+            // Ensure newer built-in presets (e.g. `preset-grok`) are available on upgraded
+            // databases without modifying the frozen initial schema migration.
+            sqlx::query(
+                "INSERT OR IGNORE INTO agent_presets (id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id, system_prompt_override)
+                 VALUES ('preset-grok', 'Grok (ACP)', 'grok', 'grok', '', 'manual', 'living', 'grok', NULL)",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
             return Ok(false);
         }
 

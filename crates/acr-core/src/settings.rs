@@ -782,6 +782,17 @@ impl StarterCampusSeed {
                 character_skin_id: "gemini".to_string(),
                 system_prompt_override: None,
             },
+            AgentPreset {
+                id: "preset-grok".to_string(),
+                name: "Grok (ACP)".to_string(),
+                harness: HarnessKind::Grok,
+                canonical_model_family: "grok".to_string(),
+                model_slug: String::new(),
+                default_approval_mode: ApprovalMode::Manual,
+                default_autonomy_mode: AutonomyMode::Living,
+                character_skin_id: "grok".to_string(),
+                system_prompt_override: None,
+            },
         ];
 
         let seats = vec![

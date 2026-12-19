@@ -9,7 +9,7 @@ import type {
   SeatId,
 } from "./ids";
 
-export type HarnessKind = "codex" | "claude_code" | "acp" | "byok";
+export type HarnessKind = "codex" | "claude_code" | "acp" | "grok" | "byok";
 
 /** Three explicit Project-Pod collaboration modes (§3.2). */
 export type CollaborationMode =

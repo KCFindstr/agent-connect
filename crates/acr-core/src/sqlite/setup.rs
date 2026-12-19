@@ -13,6 +13,7 @@ fn executable_key(harness: HarnessKind) -> CoreResult<&'static str> {
         HarnessKind::Codex => Ok("codex_executable"),
         HarnessKind::ClaudeCode => Ok("claude_executable"),
         HarnessKind::Acp => Ok("acp_executable"),
+        HarnessKind::Grok => Ok("grok_executable"),
         HarnessKind::Byok => Err(CoreError::rejected(
             RejectionCode::InvalidInput,
             "this harness does not use a CLI executable",

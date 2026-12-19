@@ -198,6 +198,7 @@ impl HarnessHealth {
             HarnessKind::Codex => "Codex",
             HarnessKind::ClaudeCode => "Claude Code",
             HarnessKind::Acp => "Antigravity (agy)",
+            HarnessKind::Grok => "Grok (grok)",
             HarnessKind::Byok => "BYOK",
         };
         Self {
@@ -235,6 +236,7 @@ pub const fn harness_sign_in_command(harness: HarnessKind) -> Option<&'static st
         HarnessKind::Codex => Some("codex login"),
         HarnessKind::ClaudeCode => Some("claude auth login"),
         HarnessKind::Acp => Some("agy acp --login"),
+        HarnessKind::Grok => Some("grok login --oauth"),
         HarnessKind::Byok => None,
     }
 }
@@ -268,6 +270,12 @@ pub const fn cli_sign_in_spec(harness: HarnessKind) -> Option<CliSignInSpec> {
         HarnessKind::Acp => Some(CliSignInSpec {
             args: &["acp", "--login"],
             auth_url_hosts: &["accounts.google.com", "antigravity.google"],
+            auto_open_url: true,
+            accepts_code_input: true,
+        }),
+        HarnessKind::Grok => Some(CliSignInSpec {
+            args: &["login", "--oauth"],
+            auth_url_hosts: &["x.ai", "accounts.x.ai", "console.x.ai", "grok.com"],
             auto_open_url: true,
             accepts_code_input: true,
         }),

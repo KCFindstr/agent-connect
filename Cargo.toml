@@ -20,6 +20,7 @@ acr-core = { path = "crates/acr-core" }
 acr-drivers = { path = "crates/acr-drivers" }
 acr-daemon = { path = "crates/acr-daemon" }
 
+agent-client-protocol = { version = "5.9.0", default-features = false }
 argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
@@ -38,6 +39,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

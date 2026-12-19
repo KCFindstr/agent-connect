@@ -56,6 +56,12 @@ impl RuntimeManager {
                 "Ephemeral /btw side questions are not supported for BYOK seats",
             ));
         }
+        if seat.harness == HarnessKind::Grok {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Grok ACP does not yet support read-only ephemeral /btw forks",
+            ));
+        }
 
         let driver = self
             .drivers

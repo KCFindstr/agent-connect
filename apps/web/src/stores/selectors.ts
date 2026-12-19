@@ -166,6 +166,7 @@ const PROVIDERS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
   claude_code: ["anthropic"],
   codex: ["openai-codex", "openai"],
   acp: ["google"],
+  grok: ["xai"],
   byok: ["byok"],
 };
 

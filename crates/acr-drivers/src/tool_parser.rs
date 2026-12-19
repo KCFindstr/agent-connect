@@ -62,7 +62,7 @@ pub fn acp_tool_parser(vendor: AcpVendor) -> &'static dyn ToolCommandParser {
     match vendor {
         AcpVendor::Antigravity => &ACP_ANTIGRAVITY_TOOL_PARSER,
         AcpVendor::GeminiCli => &ACP_GEMINI_CLI_TOOL_PARSER,
-        AcpVendor::OpenCode => &ACP_OPENCODE_TOOL_PARSER,
+        AcpVendor::OpenCode | AcpVendor::Grok => &ACP_OPENCODE_TOOL_PARSER,
     }
 }
 

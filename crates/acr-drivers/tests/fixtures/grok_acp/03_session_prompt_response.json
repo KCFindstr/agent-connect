@@ -1,0 +1,43 @@
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "stopReason": "end_turn",
+    "_meta": {
+      "sessionId": "01a28fa6-1460-7361-a05a-fb11032ca85f",
+      "requestId": "9880c216-8de3-47a5-8f4c-8483f2a0728f",
+      "promptId": "9880c216-8de3-47a5-8f4c-8483f2a0728f",
+      "totalTokens": 19790,
+      "modelId": "grok-4.6",
+      "inputTokens": 19629,
+      "outputTokens": 154,
+      "cachedReadTokens": 19328,
+      "reasoningTokens": 105,
+      "usage": {
+        "inputTokens": 38958,
+        "outputTokens": 226,
+        "totalTokens": 39184,
+        "cachedReadTokens": 20480,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 139,
+        "modelCalls": 2,
+        "apiDurationMs": 7429,
+        "costUsdTicks": 165076800,
+        "modelUsage": {
+          "grok-4.6-build": {
+            "inputTokens": 38958,
+            "outputTokens": 226,
+            "totalTokens": 39184,
+            "cachedReadTokens": 20480,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 139,
+            "modelCalls": 2,
+            "apiDurationMs": 7429,
+            "costUsdTicks": 165076800
+          }
+        },
+        "numTurns": 2
+      }
+    }
+  }
+}

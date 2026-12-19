@@ -127,7 +127,7 @@ pub fn classify_command(
             CommandSchedulingPolicy::QueueOnTurnSlot,
             false,
         ),
-        (HarnessKind::Acp, "model" | "mode" | "stop") => (
+        (HarnessKind::Acp | HarnessKind::Grok, "model" | "mode" | "stop") => (
             CommandExecClass::MappedRpc,
             CommandSchedulingPolicy::ImmediateControl,
             false,

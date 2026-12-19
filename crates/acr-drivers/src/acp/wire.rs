@@ -110,6 +110,8 @@ pub struct AcpInitializeResult {
     pub agent_capabilities: AcpAgentCapabilities,
     #[serde(default)]
     pub auth_methods: Vec<Value>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -277,14 +279,37 @@ fn capability_flag_enabled(val: Option<&Value>) -> bool {
 }
 
 impl AcpInitializeResult {
-    /// Validates ACP `protocolVersion == 1` and capability consistency (`P1.9`, `P0.7`).
-    pub fn validate(&self) -> DriverResult<()> {
-        // P0.7: Sanitize provider-controlled `agentInfo.version` into numeric `{major}.{minor}.{patch}`
-        // or static `"unrecognized"` immediately so untrusted prerelease/banner text never leaks!
-        let cli_ver = self
-            .agent_info
+    /// Returns the advertised CLI version from `agentInfo.version` or `_meta.agentVersion` (Grok ACP).
+    pub fn agent_version(&self) -> Option<&str> {
+        self.agent_info
             .as_ref()
             .and_then(|i| i.version.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.meta
+                    .as_ref()
+                    .and_then(|m| m.get("agentVersion"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+
+    /// Parses optional slash commands advertised in `initialize._meta.availableCommands` (Grok ACP).
+    pub fn meta_available_commands(&self) -> Vec<AcpAvailableCommand> {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.get("availableCommands"))
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<AcpAvailableCommand>>(v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Validates ACP `protocolVersion == 1` and capability consistency (`P1.9`, `P0.7`).
+    pub fn validate(&self) -> DriverResult<()> {
+        // P0.7: Sanitize provider-controlled `agentInfo.version` / `_meta.agentVersion` into
+        // numeric `{major}.{minor}.{patch}` or static `"unrecognized"` immediately!
+        let cli_ver = self
+            .agent_version()
             .and_then(crate::discovery::SemVer::parse_from_banner)
             .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
             .unwrap_or_else(|| "unrecognized".to_string());
@@ -394,6 +419,8 @@ pub enum AcpSessionUpdate {
         content: Option<Value>,
         #[serde(rename = "rawOutput", default)]
         raw_output: Option<Value>,
+        #[serde(rename = "_meta", default)]
+        meta: Option<Value>,
     },
     ToolCallUpdate {
         #[serde(rename = "toolCallId")]
@@ -413,6 +440,8 @@ pub enum AcpSessionUpdate {
         content: Option<Value>,
         #[serde(rename = "rawOutput")]
         raw_output: Option<Value>,
+        #[serde(rename = "_meta", default)]
+        meta: Option<Value>,
     },
     Plan {
         #[serde(default)]
@@ -1289,6 +1318,7 @@ pub(crate) fn acp_config_effort(options: &[Value]) -> Option<String> {
     let option = options.iter().find(|option| {
         option.get("category").and_then(Value::as_str) == Some("thought_level")
             || option.get("id").and_then(Value::as_str) == Some("thought_level")
+            || option.get("id").and_then(Value::as_str) == Some("reasoning_effort")
     })?;
     crate::health::model_field(option.get("currentValue"), 160)
 }
@@ -1297,7 +1327,8 @@ pub(crate) fn acp_reported_model(result: &Value) -> Option<String> {
     crate::health::model_field(
         result
             .get("currentModelId")
-            .or_else(|| result.get("models")?.get("currentModelId")),
+            .or_else(|| result.get("models")?.get("currentModelId"))
+            .or_else(|| result.pointer("/_meta/modelId")),
         160,
     )
     .or_else(|| acp_config_model(result.get("configOptions")?.as_array()?))
@@ -1305,6 +1336,7 @@ pub(crate) fn acp_reported_model(result: &Value) -> Option<String> {
 
 pub(crate) fn acp_prompt_usage(
     fence: &SessionFence,
+    harness: acr_core::domain::HarnessKind,
     turn_id: &str,
     rpc_id: &AcpRequestId,
     requested_model: String,
@@ -1312,13 +1344,24 @@ pub(crate) fn acp_prompt_usage(
     result: &Value,
     observed_at: chrono::DateTime<Utc>,
 ) -> Option<acr_core::ledgers::UsageSample> {
-    let usage = result.get("usage")?.as_object()?;
+    let usage = result
+        .get("usage")
+        .or_else(|| result.pointer("/_meta/usage"))?
+        .as_object()?;
     let tokens = |field| usage.get(field).and_then(Value::as_i64).unwrap_or(0).max(0);
+    let cache_write_tokens = tokens("cachedWriteTokens").max(tokens("cacheCreationTokens"));
+    let (estimated_cost_usd, cost_source) = match usage.get("costUsdTicks").and_then(Value::as_i64) {
+        Some(ticks) if ticks >= 0 => (
+            Some(ticks as f64 / 10_000_000_000.0),
+            acr_core::ledgers::UsageCostSource::Reported,
+        ),
+        _ => (None, acr_core::ledgers::UsageCostSource::None),
+    };
     let source_frame_id = format!("acp-prompt-g{}-{rpc_id:?}", fence.conn_gen);
     Some(acr_core::ledgers::UsageSample {
         id: format!("{}:{source_frame_id}", fence.seat_id),
         seat_id: fence.seat_id.clone(),
-        harness: acr_core::domain::HarnessKind::Acp,
+        harness,
         model_slug: requested_model,
         actual_model,
         harness_turn_id: turn_id.to_owned(),
@@ -1329,11 +1372,37 @@ pub(crate) fn acp_prompt_usage(
         input_tokens: tokens("inputTokens"),
         output_tokens: tokens("outputTokens"),
         cache_read_tokens: tokens("cachedReadTokens"),
-        cache_write_tokens: tokens("cachedWriteTokens"),
-        estimated_cost_usd: None,
-        cost_source: acr_core::ledgers::UsageCostSource::None,
+        cache_write_tokens,
+        estimated_cost_usd,
+        cost_source,
         is_cumulative: false,
         observed_at,
+    })
+}
+
+pub(crate) fn acp_prompt_context_metrics(
+    fence: &SessionFence,
+    session_id: &str,
+    result: &Value,
+    context_window_tokens: Option<u64>,
+    observed_at: chrono::DateTime<Utc>,
+) -> Option<SessionContextMetrics> {
+    let total_tokens = result
+        .pointer("/_meta/totalTokens")
+        .and_then(Value::as_u64)?;
+    let window = context_window_tokens.filter(|&w| w > 0)?;
+    let used_i64 = i64::try_from(total_tokens).ok()?;
+    let limit_i64 = i64::try_from(window).ok()?;
+    let fill_ratio = (total_tokens as f64 / window as f64).clamp(0.0, 1.0);
+    Some(SessionContextMetrics {
+        seat_id: fence.seat_id.clone(),
+        harness_session_id: session_id.to_owned(),
+        daemon_epoch: fence.daemon_epoch,
+        conn_gen: fence.conn_gen,
+        context_tokens_used: used_i64,
+        context_window_limit: limit_i64,
+        fill_ratio,
+        updated_at: observed_at,
     })
 }
 
@@ -1607,6 +1676,7 @@ pub struct AcpNormalizerState {
     pub last_published_checklist_seq: u64,
     pub vendor: super::AcpVendor,
     pub is_antigravity: bool,
+    pub model_context_windows: BTreeMap<String, u64>,
     pub trusted_commands: bool,
     pub native_commands: std::collections::HashSet<String>,
     /// When `true`, a FullControl downgrade failed to settle old work: all auto-grants AND
@@ -1863,6 +1933,10 @@ pub fn normalize_acp_frame(
     let params = frame.params.as_ref().unwrap_or(&Value::Null);
     let now = Utc::now();
 
+    if method.starts_with("_x.ai/") || method.starts_with("_auth/") {
+        return out;
+    }
+
     if method == "$/cancelRequest" && frame.id.is_none() {
         if let Some(id) = params
             .get("id")
@@ -2102,6 +2176,20 @@ pub fn normalize_acp_frame(
     }
 
     if method == "session/update" {
+        // Grok `session/load` marks replayed history notifications with `_meta.isReplay: true`
+        // (either on `params._meta` or `params.update._meta`). Suppress replay chunks so loading
+        // a session never duplicates past turns as live assistant/tool updates.
+        let is_explicit_replay = params
+            .pointer("/_meta/isReplay")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || params
+                .pointer("/update/_meta/isReplay")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if is_explicit_replay {
+            return out;
+        }
         let Ok(update_params) = serde_json::from_value::<AcpSessionUpdateParams>(params.clone())
         else {
             return out;
@@ -2161,7 +2249,23 @@ pub fn normalize_acp_frame(
                 status,
                 content,
                 raw_output,
+                meta,
             } => {
+                // Grok ACP opening `tool_call` frames omit top-level `kind`/`name` and supply
+                // them under `_meta["x.ai/tool"]`.
+                let xai_tool = meta.as_ref().and_then(|m| m.get("x.ai/tool"));
+                let name = name.or_else(|| {
+                    xai_tool
+                        .and_then(|t| t.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                let kind = kind.or_else(|| {
+                    xai_tool
+                        .and_then(|t| t.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
                 if try_handle_antigravity_update_steps(
                     state,
                     fence,
@@ -2747,7 +2851,21 @@ pub fn normalize_acp_frame(
                 locations,
                 raw_output,
                 content,
+                meta,
             } => {
+                let xai_tool = meta.as_ref().and_then(|m| m.get("x.ai/tool"));
+                let name = name.or_else(|| {
+                    xai_tool
+                        .and_then(|t| t.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                let kind = kind.or_else(|| {
+                    xai_tool
+                        .and_then(|t| t.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
                 if try_handle_antigravity_update_steps(
                     state,
                     fence,
@@ -3915,6 +4033,7 @@ mod usage_tests {
         let run = |result: &Value, id: i64| {
             acp_prompt_usage(
                 &fence,
+                acr_core::domain::HarnessKind::Acp,
                 "turn",
                 &AcpRequestId::Int(id),
                 "requested".into(),

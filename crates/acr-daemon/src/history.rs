@@ -154,6 +154,7 @@ pub(crate) async fn record_provider_usage_windows(
         HarnessKind::Codex => ("openai-codex", "codex.account.rate_limits"),
         HarnessKind::ClaudeCode => ("anthropic", "claude.control.get_usage"),
         HarnessKind::Acp => ("google", "agy.usage"),
+        HarnessKind::Grok => ("xai", "grok.acp.usage"),
         HarnessKind::Byok => return Ok(false),
     };
     let mut wrote_any = false;

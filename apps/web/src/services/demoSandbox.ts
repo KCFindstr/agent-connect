@@ -1274,6 +1274,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         case "codex": return "codex login";
         case "claude_code": return "claude auth login";
         case "acp": return "agy acp --login";
+        case "grok": return "grok login --oauth";
         case "byok": return null;
       }
     }),

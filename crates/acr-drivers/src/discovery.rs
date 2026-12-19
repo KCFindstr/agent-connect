@@ -141,6 +141,13 @@ pub fn verify_vendor_artifact_identity(
                 )));
             }
         }
+        HarnessKind::Grok => {
+            if !stem.eq_ignore_ascii_case("grok") {
+                return Err(DriverError::VerificationFailed(format!(
+                    "resolved executable stem `{stem}` does not match expected vendor binary `grok`"
+                )));
+            }
+        }
         HarnessKind::Byok => return Ok(()),
     }
     Ok(())
@@ -270,6 +277,12 @@ pub fn discover_binary(
                 }
             }
         }
+        HarnessKind::Grok => {
+            if let Some(found) = search_path("grok") {
+                candidates.push(found);
+            }
+            candidates.extend(discover_grok_home_candidates());
+        }
         HarnessKind::Byok => {
             return Err(DriverError::Unsupported(
                 "BYOK driver uses direct HTTPS REST and has no local CLI binary".into(),
@@ -280,11 +293,27 @@ pub fn discover_binary(
     resolve_candidates(candidates, Some(harness), name_for_harness(harness))
 }
 
+fn discover_grok_home_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = crate::home::os_home_dir() {
+        #[cfg(windows)]
+        {
+            out.push(home.join(".grok").join("bin").join("grok.exe"));
+        }
+        #[cfg(not(windows))]
+        {
+            out.push(home.join(".grok").join("bin").join("grok"));
+        }
+    }
+    out
+}
+
 fn name_for_harness(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::Codex => "codex",
         HarnessKind::ClaudeCode => "claude",
         HarnessKind::Acp => "agy",
+        HarnessKind::Grok => "grok",
         HarnessKind::Byok => "",
     }
 }
@@ -301,6 +330,9 @@ pub fn discover_acp_vendor_binary(vendor_binary: &str) -> DriverResult<ResolvedB
     }
     if let Some(p) = search_path(vendor_binary) {
         candidates.push(p);
+    }
+    if vendor_binary.eq_ignore_ascii_case("grok") {
+        candidates.extend(discover_grok_home_candidates());
     }
     resolve_candidates(candidates, None, vendor_binary)
 }

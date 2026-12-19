@@ -110,6 +110,9 @@ fn applies(path: &str, harness: HarnessKind) -> bool {
                 "AGENTS.md" | "GEMINI.md" | "mcp_config.json" | "mcp.json"
             ) || path == ".gemini/settings.json"
         }
+        HarnessKind::Grok => {
+            matches!(name, "AGENTS.md" | "GROK.md") || path == ".grok/config.toml"
+        }
         HarnessKind::Byok => false,
     }
 }
@@ -139,7 +142,7 @@ pub(crate) fn instruction_files(
                     let _ = isolate_project_config;
                     path.ends_with(".md") || trust_profile == TrustProfile::UserTrusted
                 }
-                HarnessKind::Acp => true,
+                HarnessKind::Acp | HarnessKind::Grok => true,
                 HarnessKind::Byok => false,
             },
         })
@@ -161,7 +164,7 @@ pub(crate) fn world_tools(request: &DriverLaunchRequest, installed: bool) -> Vec
             let description = tool.get("description")?.as_str()?;
             let needs_approval = !acr_core::ids::is_preapproved_world_tool(name)
                 && request.approval_mode != ApprovalMode::FullControl
-                && !(request.harness == HarnessKind::Acp
+                && !(matches!(request.harness, HarnessKind::Acp | HarnessKind::Grok)
                     && request.approval_mode == ApprovalMode::AutoWorkspace);
             Some(BriefingTool {
                 name: name.into(),

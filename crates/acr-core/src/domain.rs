@@ -11,6 +11,7 @@ pub enum HarnessKind {
     Codex,
     ClaudeCode,
     Acp,
+    Grok,
     Byok,
 }
 
@@ -40,7 +41,7 @@ impl HarnessKind {
         match self {
             Self::ClaudeCode => AsksQuestions::Native,
             Self::Codex => AsksQuestions::PlanOnly,
-            Self::Acp | Self::Byok => AsksQuestions::None,
+            Self::Acp | Self::Grok | Self::Byok => AsksQuestions::None,
         }
     }
 }

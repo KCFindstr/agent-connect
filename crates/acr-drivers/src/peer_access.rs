@@ -158,7 +158,7 @@ pub fn resolve_seat_session_transcript_path(
 pub fn resolve_seat_session_transcript_path_with_roots(
     harness: HarnessKind,
     session_id: &str,
-    _canonical_cwd: Option<&Path>,
+    canonical_cwd: Option<&Path>,
     home_dir: Option<&Path>,
     codex_home: Option<&Path>,
     antigravity_brain_dir: Option<&Path>,
@@ -181,6 +181,11 @@ pub fn resolve_seat_session_transcript_path_with_roots(
         HarnessKind::Codex => {
             let codex = codex_home?;
             find_codex_session_path(codex, trimmed)?
+        }
+        HarnessKind::Grok => {
+            let home = home_dir?;
+            let cwd = canonical_cwd?;
+            return resolve_grok_session_transcript_path(home, trimmed, cwd, blocked_roots);
         }
         HarnessKind::Byok => return None,
     };

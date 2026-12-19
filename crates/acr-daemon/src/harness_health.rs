@@ -18,10 +18,11 @@ use chrono::{DateTime, Utc};
 
 use crate::{DaemonEvent, DaemonHandle};
 
-pub(crate) const HARNESSES: [HarnessKind; 3] = [
+pub(crate) const HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Codex,
     HarnessKind::ClaudeCode,
     HarnessKind::Acp,
+    HarnessKind::Grok,
 ];
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_INTERVAL: Duration = Duration::from_secs(120);
@@ -53,6 +54,7 @@ pub(crate) fn local_auth_key(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::ClaudeCode => "claude_code",
         HarnessKind::Acp => "acp",
+        HarnessKind::Grok => "grok",
         HarnessKind::Byok => "byok",
     }
 }
@@ -166,7 +168,7 @@ pub(crate) fn auth_after_probe(
 }
 
 pub(crate) async fn probe_drivers(
-    drivers: [Option<Arc<dyn AgentDriver>>; 3],
+    drivers: [Option<Arc<dyn AgentDriver>>; 4],
 ) -> Vec<HarnessHealth> {
     async fn probe(harness: HarnessKind, driver: Option<Arc<dyn AgentDriver>>) -> HarnessHealth {
         if let Some(driver) = driver {
@@ -181,6 +183,9 @@ pub(crate) async fn probe_drivers(
             health.executable_override = driver
                 .executable_override()
                 .map(|path| path.to_string_lossy().into_owned());
+            if harness == HarnessKind::Grok {
+                enrich_grok_health(&mut health, driver.executable_override()).await;
+            }
             return health;
         }
         let mut health = HarnessHealth::new(harness, HarnessInstallState::Blocked);
@@ -188,13 +193,105 @@ pub(crate) async fn probe_drivers(
         health
     }
 
-    let [codex, claude, acp] = drivers;
-    let (codex, claude, acp) = tokio::join!(
+    let [codex, claude, acp, grok] = drivers;
+    let (codex, claude, acp, grok) = tokio::join!(
         probe(HarnessKind::Codex, codex),
         probe(HarnessKind::ClaudeCode, claude),
         probe(HarnessKind::Acp, acp),
+        probe(HarnessKind::Grok, grok),
     );
-    vec![codex, claude, acp]
+    vec![codex, claude, acp, grok]
+}
+
+fn parse_grok_models_auth(output: &str) -> HarnessAuth {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("you are logged in") {
+        return HarnessAuth::SignedIn;
+    }
+    if lower.contains("not logged in")
+        || lower.contains("grok login")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication required")
+        || lower.contains("api key")
+    {
+        return HarnessAuth::SignedOut;
+    }
+    HarnessAuth::Unknown
+}
+
+fn grok_config_supports_permission(toml_text: &str) -> bool {
+    let mut in_features = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_features = section == "features";
+            continue;
+        }
+        if in_features {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim() == "support_permission" {
+                    return val.trim().eq_ignore_ascii_case("true");
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn enrich_grok_health(health: &mut HarnessHealth, override_path: Option<&std::path::Path>) {
+    if !matches!(
+        health.state,
+        HarnessInstallState::Ready | HarnessInstallState::UntestedVersion
+    ) {
+        return;
+    }
+    let override_str = override_path.and_then(|p| p.to_str());
+    if let Ok(resolved) = resolve_sign_in_binary(HarnessKind::Grok, override_str) {
+        let bin = resolved.canonical_path;
+        let models_out = tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::process::Command::new(&bin)
+                .arg("models")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(out)) = models_out {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            match parse_grok_models_auth(&combined) {
+                HarnessAuth::SignedIn => {
+                    health.auth = HarnessAuth::SignedIn;
+                }
+                HarnessAuth::SignedOut => {
+                    health.auth = HarnessAuth::SignedOut;
+                    health.state = HarnessInstallState::SignedOut;
+                    health.reason_code = Some(SIGNED_OUT.into());
+                    return;
+                }
+                HarnessAuth::Unknown => {}
+            }
+        }
+    }
+    if health.reason_code.is_none() {
+        let permission_enabled = acr_drivers::home::os_home_dir()
+            .map(|home| home.join(".grok").join("config.toml"))
+            .and_then(|path| acr_core::artifact_fs::read_no_follow_bounded(&path, 128 * 1024).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .is_some_and(|text| grok_config_supports_permission(&text));
+        if !permission_enabled {
+            health.reason_code = Some("GROK_PERMISSION_APPROVALS_DISABLED".into());
+        }
+    }
 }
 
 /// Read-only entry point shared with doctor. The registry never starts a model turn.
@@ -812,6 +909,7 @@ fn harness_expected_binary(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::ClaudeCode => "claude",
         HarnessKind::Acp => "agy",
+        HarnessKind::Grok => "grok",
         HarnessKind::Byok => "cli",
     }
 }
@@ -861,6 +959,7 @@ fn resolve_sign_in_binary(
     } else {
         match harness {
             HarnessKind::Acp => discover_acp_vendor_binary("agy")?,
+            HarnessKind::Grok => discover_acp_vendor_binary("grok")?,
             other => discover_binary(other, &[])?,
         }
     };
@@ -1416,5 +1515,31 @@ mod tests {
                 Some(AuthState::Ok)
             );
         }
+    }
+
+    #[test]
+    fn grok_models_auth_and_permission_config_parsing() {
+        assert_eq!(
+            parse_grok_models_auth("You are logged in as dev@x.ai\ngrok-4.6"),
+            HarnessAuth::SignedIn
+        );
+        assert_eq!(
+            parse_grok_models_auth("Error: not logged in. Run `grok login --oauth`"),
+            HarnessAuth::SignedOut
+        );
+        assert_eq!(parse_grok_models_auth("grok-4.6"), HarnessAuth::Unknown);
+
+        assert!(grok_config_supports_permission(
+            "[features]\nsupport_permission = true\n"
+        ));
+        assert!(!grok_config_supports_permission(
+            "[features]\nsupport_permission = false\n"
+        ));
+        assert!(!grok_config_supports_permission(
+            "[other]\nsupport_permission = true\n"
+        ));
+        assert!(!grok_config_supports_permission(
+            "[features]\n# support_permission = true\n"
+        ));
     }
 }

@@ -2997,7 +2997,12 @@ impl RuntimeManager {
                 }
                 // An ACP agent may get its guide with the first prompt instead.
                 None if world_skill_dir.is_some()
-                    && (starts_turn || seat.harness != acr_core::domain::HarnessKind::Acp) =>
+                    && (starts_turn
+                        || !matches!(
+                            seat.harness,
+                            acr_core::domain::HarnessKind::Acp
+                                | acr_core::domain::HarnessKind::Grok
+                        )) =>
                 {
                     persona_delivery = Some(wanted);
                 }
@@ -7784,7 +7789,8 @@ fn plan_session_locale_delivery(
     }
     if !resumed {
         let send_note = !has_world_skill_dir;
-        let record = has_world_skill_dir || harness != HarnessKind::Acp;
+        let record = has_world_skill_dir
+            || !matches!(harness, HarnessKind::Acp | HarnessKind::Grok);
         return (send_note, record, false);
     }
     if known_locale.is_none() {

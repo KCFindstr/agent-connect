@@ -5,7 +5,7 @@ import type { TranslateFn, TranslationKey, TranslationParams } from "../../i18n"
 import type { PortraitFamily, ToneName } from "../../ui";
 import { quotaScopeLabel, windowName } from "../stats/quotaMath";
 
-export const HARNESS_FAMILY: Readonly<Record<HarnessKind, PortraitFamily | null>> = { codex: "gpt", claude_code: "claude", acp: "gemini", byok: null };
+export const HARNESS_FAMILY: Readonly<Record<HarnessKind, PortraitFamily | null>> = { codex: "gpt", claude_code: "claude", acp: "gemini", grok: null, byok: null };
 /** Order shown everywhere, matching the characters' order on the welcome screen. */
 export const MANAGED_HARNESSES = ["claude_code", "codex", "acp"] as const satisfies readonly HarnessKind[];
 

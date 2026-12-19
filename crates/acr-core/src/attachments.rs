@@ -122,11 +122,14 @@ pub fn planned_handover(
                     || (image_supported && encoded <= CLAUDE_IMAGE_BASE64_LIMIT))
         }
         HarnessKind::Codex => image_supported,
-        HarnessKind::Acp => encoded <= *remaining,
+        HarnessKind::Acp | HarnessKind::Grok => encoded <= *remaining,
         _ => true,
     };
     if support.get(&file.kind) == Some(&AttachmentMode::Native) && fits {
-        if matches!(harness, HarnessKind::ClaudeCode | HarnessKind::Acp) {
+        if matches!(
+            harness,
+            HarnessKind::ClaudeCode | HarnessKind::Acp | HarnessKind::Grok
+        ) {
             *remaining -= encoded;
         }
         HandedOver::Native

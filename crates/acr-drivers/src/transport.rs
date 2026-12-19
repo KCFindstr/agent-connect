@@ -501,9 +501,39 @@ impl NdjsonWriterHandle {
         self.send_json_inner(value, true, None, None).await
     }
 
+    /// Enqueues an already-serialized compact NDJSON line (without trailing newline), authorizes
+    /// it at the writer boundary if an authorizer is supplied, and awaits OS pipe flush.
+    pub(crate) async fn send_raw_line_authorized(
+        &self,
+        line: String,
+        allow_while_draining: bool,
+        write_state: Option<Arc<AtomicU8>>,
+        authorize: Option<WriteAuthorizer>,
+    ) -> DriverResult<()> {
+        let mut bytes = line.into_bytes();
+        bytes.push(b'\n');
+        self.send_bytes_inner(bytes, allow_while_draining, write_state, authorize)
+            .await
+    }
+
     async fn send_json_inner<T: Serialize + ?Sized>(
         &self,
         value: &T,
+        allow_while_draining: bool,
+        write_state: Option<Arc<AtomicU8>>,
+        authorize: Option<WriteAuthorizer>,
+    ) -> DriverResult<()> {
+        let mut bytes = serde_json::to_vec(value).map_err(|err| {
+            DriverError::Protocol(format!("failed to serialize outbound json frame: {err}"))
+        })?;
+        bytes.push(b'\n');
+        self.send_bytes_inner(bytes, allow_while_draining, write_state, authorize)
+            .await
+    }
+
+    async fn send_bytes_inner(
+        &self,
+        bytes: Vec<u8>,
         allow_while_draining: bool,
         write_state: Option<Arc<AtomicU8>>,
         authorize: Option<WriteAuthorizer>,
@@ -512,10 +542,6 @@ impl NdjsonWriterHandle {
         if st == WRITER_CLOSED || (!allow_while_draining && st == WRITER_DRAINING) {
             return Err(DriverError::Closed);
         }
-        let mut bytes = serde_json::to_vec(value).map_err(|err| {
-            DriverError::Protocol(format!("failed to serialize outbound json frame: {err}"))
-        })?;
-        bytes.push(b'\n');
         let reservation = self.reserve_bytes(bytes.len())?;
 
         // P0.4: Always bind an RAII caller-cancellation guard to the atomic write_state handle so

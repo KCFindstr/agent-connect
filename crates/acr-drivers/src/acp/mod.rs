@@ -17,12 +17,13 @@
 //!   `InterruptSettled`, strict `acr_world`-only MCP loading, and native session close.
 
 pub(crate) mod antigravity;
+pub(crate) mod sdk_transport;
 pub(crate) mod subagent_transcript;
 pub mod wire;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,24 +51,28 @@ use crate::protocol::{
 };
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
-    call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
-    spawn_ndjson_reader, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
-    AbortOnDrop, BoundedEventPublisher, EventPublisherMsg, NdjsonWriterHandle, PendingRpcTable,
-    PublisherExitGuard, TryPushBatchErr, FRAME_QUEUED, FRAME_WRITING,
+    cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event, AbortOnDrop,
+    BoundedEventPublisher, EventPublisherMsg, PublisherExitGuard, TryPushBatchErr, FRAME_QUEUED,
+    FRAME_WRITING,
 };
 
+use self::sdk_transport::{
+    acp_request_id_from_sdk, build_sdk_initialize_request, AcpSdkClient, PendingResponseWriteGuard,
+};
 use self::subagent_transcript::AgySubagentTailerManager;
 use self::wire::{
-    acp_config_effort, acp_prompt_usage, acp_reported_model, build_acp_permission_cancelled_reply,
-    build_acp_permission_selected_reply, evaluate_acp_btw_permission, normalize_acp_frame,
-    resolve_acp_permission_option, AcpInboundFrame, AcpInitializeResult, AcpNormalizerState,
-    AcpNotification, AcpRequest, AcpRequestId, AcpRequestPermissionParams,
+    acp_config_effort, acp_prompt_context_metrics, acp_prompt_usage, acp_reported_model,
+    evaluate_acp_btw_permission, normalize_acp_frame, resolve_acp_permission_option,
+    AcpInboundFrame, AcpInitializeResult, AcpNormalizerState, AcpRequestId,
+    AcpRequestPermissionParams,
 };
 
 pub const AGY_PINNED_VERSION: &str = "1.5.30";
 pub const AGY_SCHEMA_HASH: &str = "acp-v1-agy-1.5";
 pub const GEMINI_ACP_SCHEMA_HASH: &str = "acp-v1-gemini-0.1";
 pub const OPENCODE_ACP_SCHEMA_HASH: &str = "acp-v1-opencode-0.1";
+pub const GROK_PINNED_VERSION: &str = "1.0.116";
+pub const GROK_ACP_SCHEMA_HASH: &str = "acp-v1-grok-1.0";
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle timeout for an in-flight ACP `session/prompt` turn: resets on every inbound JSON-RPC 2.0
 /// frame and human approval resolution, and stays alive while a human approval is pending.
@@ -82,6 +87,7 @@ pub enum AcpVendor {
     Antigravity,
     GeminiCli,
     OpenCode,
+    Grok,
 }
 
 impl AcpVendor {
@@ -90,6 +96,14 @@ impl AcpVendor {
             Self::Antigravity => "agy",
             Self::GeminiCli => "gemini",
             Self::OpenCode => "opencode",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub fn harness_kind(self) -> HarnessKind {
+        match self {
+            Self::Grok => HarnessKind::Grok,
+            Self::Antigravity | Self::GeminiCli | Self::OpenCode => HarnessKind::Acp,
         }
     }
 
@@ -98,6 +112,7 @@ impl AcpVendor {
             Self::Antigravity => AGY_SCHEMA_HASH,
             Self::GeminiCli => GEMINI_ACP_SCHEMA_HASH,
             Self::OpenCode => OPENCODE_ACP_SCHEMA_HASH,
+            Self::Grok => GROK_ACP_SCHEMA_HASH,
         }
     }
 
@@ -123,6 +138,7 @@ impl AcpVendor {
             }
             Self::GeminiCli => vec!["--acp".to_string()],
             Self::OpenCode => vec!["acp".to_string()],
+            Self::Grok => vec!["agent".to_string(), "stdio".to_string()],
         }
     }
 }
@@ -167,13 +183,20 @@ impl GenericAcpDriver {
                 OPENCODE_ACP_SCHEMA_HASH,
                 SemVer::new(0, 1, 0),
             ),
+            AcpVendor::Grok => (
+                "acp-grok",
+                "Grok ACP (grok agent stdio)",
+                GROK_PINNED_VERSION,
+                GROK_ACP_SCHEMA_HASH,
+                SemVer::new(1, 0, 0),
+            ),
         };
 
         Self {
             vendor,
             manifest: DriverManifest {
                 driver_id: driver_id.to_string(),
-                harness: HarnessKind::Acp,
+                harness: vendor.harness_kind(),
                 display_name: display_name.to_string(),
                 pinned_cli_version: pinned_version.to_string(),
                 schema_hash: schema_hash.to_string(),
@@ -188,7 +211,10 @@ impl GenericAcpDriver {
                     supports_turn_interrupt: true,
                     // P1.13: Conservatively false in static manifest until runtime `initialize` negotiates them.
                     supports_session_load: false,
-                    supports_session_resume: vendor == AcpVendor::Antigravity,
+                    supports_session_resume: matches!(
+                        vendor,
+                        AcpVendor::Antigravity | AcpVendor::Grok
+                    ),
                     supports_native_slash_commands: true,
                     supports_rate_limit_events: false,
                     default_subagent_tier: SubagentInteractionTier::SteerViaLead,
@@ -223,7 +249,7 @@ impl GenericAcpDriver {
             discover_acp_vendor_binary(self.vendor.binary_name())?
         };
         verify_vendor_artifact_identity(
-            HarnessKind::Acp,
+            self.vendor.harness_kind(),
             Some(self.vendor.binary_name()),
             &resolved,
         )?;
@@ -282,61 +308,40 @@ impl GenericAcpDriver {
             )?
         };
 
-        let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
-        let pending: PendingRpcTable<AcpRequestId> = PendingRpcTable::default();
-        let pending_reader = pending.clone();
-        let pending_close = pending.clone();
-
-        let reader_task = spawn_ndjson_reader(
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let sdk = AcpSdkClient::connect(
             proc.stdout,
-            move |line| {
-                let pending_reader = pending_reader.clone();
-                async move {
-                    if let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) {
-                        if let (Some(id), None) = (frame.id, frame.method) {
-                            let res = match frame.error {
-                                Some(err) if err.code == -32000 => Err(DriverError::AuthRequired),
-                                Some(err) => Err(DriverError::Protocol(format!(
-                                    "acp rpc error {}: {}",
-                                    err.code, err.message
-                                ))),
-                                None => Ok(frame.result.unwrap_or(Value::Null)),
-                            };
-                            pending_reader.resolve(&id, res).await;
-                        }
-                    }
+            proc.stdin,
+            cancel_rx,
+            None,
+            |_| {},
+            Arc::new(|_req, responder, _bytes, _guards, _responders| {
+                Box::pin(async move {
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found());
                     Ok(())
-                }
-            },
-            move |err| async move {
-                let reason = err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "ACP probe stdout closed".to_string());
-                pending_close.fail_all(&reason).await;
-            },
-        );
+                })
+            }),
+            Arc::new(|_notif, _bytes| Box::pin(async move { Ok(()) })),
+            Box::new(|_err| Box::pin(async move {})),
+        )
+        .await;
+        let sdk = match sdk {
+            Ok(sdk) => sdk,
+            Err(err) => {
+                proc.stderr_task.abort();
+                let _ = proc
+                    .tree_guard
+                    .terminate_and_verify(&mut proc.child, None)
+                    .await;
+                return Err(err);
+            }
+        };
 
-        let _tasks = crate::health::ProbeTasks([
-            reader_task.abort_handle(),
-            writer_task.abort_handle(),
-            proc.stderr_task.abort_handle(),
-        ]);
         let result = async {
-            let init_val = call_rpc_with_timeout(
-                &writer,
-                &pending,
-                AcpRequestId::Int(1),
-                &AcpRequest {
-                    jsonrpc: "2.0",
-                    id: AcpRequestId::Int(1),
-                    method: "initialize",
-                    params: build_initialize_params(),
-                },
-                ACP_RPC_TIMEOUT,
-                false,
-                "initialize",
-            )
-            .await?;
+            let init_val = sdk
+                .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+                .await?;
             let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
                 DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
             })?;
@@ -355,24 +360,16 @@ impl GenericAcpDriver {
             if isolated {
                 return Ok((init, String::new(), Value::Null));
             }
-            let sess_val = call_rpc_with_timeout(
-                &writer,
-                &pending,
-                AcpRequestId::Int(2),
-                &AcpRequest {
-                    jsonrpc: "2.0",
-                    id: AcpRequestId::Int(2),
-                    method: "session/new",
-                    params: json!({
+            let sess_val = sdk
+                .call_rpc(
+                    "session/new",
+                    json!({
                         "cwd": cwd.to_string_lossy(),
                         "mcpServers": [],
                     }),
-                },
-                ACP_RPC_TIMEOUT,
-                false,
-                "session/new",
-            )
-            .await?;
+                    ACP_RPC_TIMEOUT,
+                )
+                .await?;
             let session_id = sess_val
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -383,6 +380,8 @@ impl GenericAcpDriver {
         }
         .await;
 
+        sdk.close_and_join().await;
+        proc.stderr_task.abort();
         let proof = proc
             .tree_guard
             .terminate_and_verify(&mut proc.child, None)
@@ -417,7 +416,12 @@ impl GenericAcpDriver {
                 }
             }
         );
-        let mut details = acp_probe_details(&session, usage.as_ref(), model_efforts.as_ref());
+        let mut details = acp_probe_details_with_init(
+            &init,
+            &session,
+            usage.as_ref(),
+            model_efforts.as_ref(),
+        );
         details.acp_attachment_capabilities = acp_attachment_capabilities(&init);
         if usage_requested && !details.quota.is_empty() {
             details.provider_usage = Some(provider_usage_from_agy_quota(&details.quota));
@@ -476,35 +480,8 @@ impl GenericAcpDriver {
         }));
         let pub_queue = BoundedEventPublisher::new();
         let prompt_barrier = PromptFinalizerBarrier::default();
-
-        let pending_rpcs: PendingRpcTable<AcpRequestId> = PendingRpcTable::default();
-        let fault_pending = pending_rpcs.clone();
-        let fault_bind_gate = Arc::clone(&bind_gate);
-        let fault_pub_queue = pub_queue.clone();
-        let fault_base_fence = base_fence.clone();
-        let (writer, writer_task) =
-            NdjsonWriterHandle::spawn_with_fault_hook(stdin, move |reason| {
-                // P1.1 + R9/R10 P1 #2: Fail RPC waiters AND route writer fault atomically through
-                // `bind_gate` + bounded publisher queue so faults never overtake `SessionBound`
-                // and never fail `pending_rpcs` prematurely while `StartupFlush` is still draining!
-                let mut g = fault_bind_gate.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.bound {
-                    fault_pending.fail_all_detached(reason.clone());
-                    if g.early_fault.is_none() {
-                        g.early_fault = Some(reason);
-                    }
-                } else {
-                    if !fault_pub_queue.is_startup_active() {
-                        fault_pending.fail_all_detached(reason.clone());
-                    }
-                    let f = g
-                        .bound_fence
-                        .clone()
-                        .unwrap_or_else(|| fault_base_fence.clone());
-                    fault_pub_queue.push_ordered_fault(f, reason);
-                }
-            });
-        let writer_task = AbortOnDrop::new(writer_task);
+        let sdk_slot: Arc<std::sync::Mutex<Option<std::sync::Weak<AcpSdkClient>>>> =
+            Arc::new(std::sync::Mutex::new(None));
 
         let bound_worktree_root = PathBuf::from(&request.canonical_cwd);
         let normalizer = Arc::new(Mutex::new(AcpNormalizerState {
@@ -519,7 +496,6 @@ impl GenericAcpDriver {
             ..Default::default()
         }));
 
-        let session_new_rpc_id = Arc::new(Mutex::new(None::<AcpRequestId>));
         let turn_settled_notify = Arc::new(Notify::new());
         // Atomic policy & turn epochs (`P0.4`, `P0.6`): incremented on every `SetApprovalMode`
         // cutover AND on every turn terminal/cancel so reader-generated auto-grants can NEVER
@@ -530,18 +506,27 @@ impl GenericAcpDriver {
 
         // Single bounded ordered event publisher task for ACP (`R9 P1 #4`): drains `StartupFlush`
         // asynchronously after returning channels and signals persistent `fault_tx` + cancels
-        // idle `reader_task` on any control backpressure/close failure!
+        // idle reader on any control backpressure/close failure!
         let pub_queue_task = pub_queue.clone();
         let pub_control_tx = control_tx.clone();
         let pub_delta_tx = delta_tx.clone();
         let pub_fence = Arc::clone(&fence_shared);
-        let pub_writer = writer.clone();
-        let pub_pending = pending_rpcs.clone();
+        let pub_sdk_slot = Arc::clone(&sdk_slot);
         let pub_fault_tx = fault_tx.clone();
         let pub_startup_done = startup_done_tx.clone();
         let pub_reader_cancel = reader_cancel_tx.clone();
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
             let _exit_guard = PublisherExitGuard::new(pub_queue_task.clone());
+            let close_sdk = || {
+                if let Some(sdk) = pub_sdk_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    sdk.close_transport();
+                }
+            };
             while let Some(msg) = pub_queue_task.recv().await {
                 match msg {
                     EventPublisherMsg::StartupFlush(events) => {
@@ -553,8 +538,7 @@ impl GenericAcpDriver {
                                 pub_queue_task.mark_faulted();
                                 let _ = pub_startup_done.send(true);
                                 let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
+                                close_sdk();
                                 let fence_snap = pub_fence.lock().await.clone();
                                 emit_fault_bounded(
                                     &pub_control_tx,
@@ -579,8 +563,7 @@ impl GenericAcpDriver {
                                 pub_queue_task.mark_faulted();
                                 let _ = pub_startup_done.send(true);
                                 let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
+                                close_sdk();
                                 let fence_snap = pub_fence.lock().await.clone();
                                 emit_fault_bounded(
                                     &pub_control_tx,
@@ -597,8 +580,7 @@ impl GenericAcpDriver {
                     EventPublisherMsg::TransportFault { fence, reason } => {
                         let _ = pub_startup_done.send(true);
                         let _ = pub_reader_cancel.send(true);
-                        pub_writer.close();
-                        pub_pending.fail_all(&reason).await;
+                        close_sdk();
                         emit_fault_bounded(&pub_control_tx, fence, reason.clone(), true).await;
                         let _ = pub_fault_tx.send(Some(reason));
                         return;
@@ -619,8 +601,7 @@ impl GenericAcpDriver {
                                 pub_queue_task.mark_faulted();
                                 let _ = pub_startup_done.send(true);
                                 let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
+                                close_sdk();
                                 let fence_snap = pub_fence.lock().await.clone();
                                 emit_fault_bounded(
                                     &pub_control_tx,
@@ -640,198 +621,62 @@ impl GenericAcpDriver {
         }));
 
         let subagent_tailers = Arc::new(AgySubagentTailerManager::new());
-        let reader_pending = pending_rpcs.clone();
-        let reader_norm = Arc::clone(&normalizer);
-        let reader_fence = Arc::clone(&fence_shared);
-        let reader_subagent_tailers = Arc::clone(&subagent_tailers);
-        let reader_subagent_tailers_close = Arc::clone(&subagent_tailers);
-        let reader_control_tx = control_tx.clone();
-        let reader_delta_tx = delta_tx.clone();
-        let reader_is_antigravity = self.vendor == AcpVendor::Antigravity;
-        let reader_base_fence = base_fence.clone();
-        let reader_base_fence_close = base_fence.clone();
-        let reader_bind_gate = Arc::clone(&bind_gate);
-        let reader_bind_gate_close = Arc::clone(&bind_gate);
-        let reader_pub_queue = pub_queue.clone();
-        let reader_pub_queue_close = pub_queue.clone();
-        let reader_prompt_barrier = prompt_barrier.clone();
-        let reader_prompt_barrier_close = prompt_barrier.clone();
-        let reader_session_new_id = Arc::clone(&session_new_rpc_id);
-        let reader_policy_epoch = Arc::clone(&policy_epoch);
-        let reader_turn_epoch = Arc::clone(&turn_epoch);
-        let reader_writer = writer.clone();
-        let reader_writer_close = writer.clone();
-        let reader_fault_tx = fault_tx.clone();
-        let reader_cancel_tx_line = reader_cancel_tx.clone();
-        let reader_prompt_activity_tx = prompt_activity_tx.clone();
 
-        let close_pending = pending_rpcs.clone();
-        let close_stderr = stderr_ring.clone();
+        let fault_bind_gate = Arc::clone(&bind_gate);
+        let fault_pub_queue = pub_queue.clone();
+        let fault_base_fence = base_fence.clone();
+        let on_write_fault = move |reason: String| {
+            let mut g = fault_bind_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.bound {
+                if g.early_fault.is_none() {
+                    g.early_fault = Some(reason);
+                }
+            } else {
+                let f = g
+                    .bound_fence
+                    .clone()
+                    .unwrap_or_else(|| fault_base_fence.clone());
+                fault_pub_queue.push_ordered_fault(f, reason);
+            }
+        };
 
-        let reader_task = AbortOnDrop::new(spawn_ndjson_reader_cancellable(
-            stdout,
-            reader_cancel_rx,
-            move |line| {
-                let reader_pending = reader_pending.clone();
-                let reader_norm = Arc::clone(&reader_norm);
-                let reader_fence = Arc::clone(&reader_fence);
-                let reader_subagent_tailers = Arc::clone(&reader_subagent_tailers);
-                let reader_control_tx = reader_control_tx.clone();
-                let reader_delta_tx = reader_delta_tx.clone();
-                let reader_bind_gate = Arc::clone(&reader_bind_gate);
-                let reader_pub_queue = reader_pub_queue.clone();
-                let reader_prompt_barrier = reader_prompt_barrier.clone();
-                let reader_session_new_id = Arc::clone(&reader_session_new_id);
-                let reader_policy_epoch = Arc::clone(&reader_policy_epoch);
-                let reader_turn_epoch = Arc::clone(&reader_turn_epoch);
-                let reader_writer = reader_writer.clone();
-                let fallback_fence = reader_base_fence.clone();
-                let r_fault_tx = reader_fault_tx.clone();
-                let r_cancel = reader_cancel_tx_line.clone();
-                let r_prompt_activity = reader_prompt_activity_tx.clone();
-                async move {
-                    let line_bytes = line.len();
-                    let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) else {
-                        return Ok(());
+        let dispatch_ctx = Arc::new(AcpInboundDispatchCtx {
+            norm: Arc::clone(&normalizer),
+            fence: Arc::clone(&fence_shared),
+            subagent_tailers: Arc::clone(&subagent_tailers),
+            control_tx: control_tx.clone(),
+            delta_tx: delta_tx.clone(),
+            is_antigravity: self.vendor == AcpVendor::Antigravity,
+            base_fence: base_fence.clone(),
+            pub_queue: pub_queue.clone(),
+            policy_epoch: Arc::clone(&policy_epoch),
+            turn_epoch: Arc::clone(&turn_epoch),
+            fault_tx: fault_tx.clone(),
+            reader_cancel_tx: reader_cancel_tx.clone(),
+            sdk_slot: Arc::clone(&sdk_slot),
+        });
+
+        let req_ctx = Arc::clone(&dispatch_ctx);
+        let req_bind_gate = Arc::clone(&bind_gate);
+        let on_request: sdk_transport::InboundRequestHandler = Arc::new(
+            move |req, responder, line_bytes, guards, pending_responders| {
+                let ctx = Arc::clone(&req_ctx);
+                let bind_gate = Arc::clone(&req_bind_gate);
+                Box::pin(async move {
+                    let rpc_id = acp_request_id_from_sdk(responder.id());
+                    let frame = AcpInboundFrame {
+                        jsonrpc: Some("2.0".to_string()),
+                        id: Some(rpc_id.clone()),
+                        method: Some(req.method.clone()),
+                        params: Some(req.params),
+                        result: None,
+                        error: None,
                     };
-                    // P1.9: Enforce JSON-RPC 2.0 version on inbound ACP frames!
-                    if frame.jsonrpc.as_deref() != Some("2.0") {
-                        return Ok(());
-                    }
-                    r_prompt_activity.send_modify(|n| *n = n.wrapping_add(1));
-                    if let (Some(id), None) = (&frame.id, &frame.method) {
-                        // Bind `bound_session_id` ONCE atomically on `session/new` response by
-                        // consuming the token (`take()`), preventing repeated responses from
-                        // mutating `bound_session_id` (`P0.5`)!
-                        if frame.error.is_none() {
-                            let matched_bind_token = {
-                                let mut slot = reader_session_new_id.lock().await;
-                                if slot.as_ref() == Some(id) {
-                                    slot.take();
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if matched_bind_token {
-                                if let Some(sid) = frame
-                                    .result
-                                    .as_ref()
-                                    .and_then(|r| r.get("sessionId"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let mut norm = reader_norm.lock().await;
-                                    if norm.bound_session_id.is_none() {
-                                        norm.bound_session_id = Some(sid.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        let res = match frame.error {
-                            Some(err) => {
-                                if err.code == -32000
-                                    && err.message.eq_ignore_ascii_case("Authentication required")
-                                {
-                                    Err(DriverError::AuthRequired)
-                                } else if [
-                                    "no active turn",
-                                    "no active prompt",
-                                    "turn has already ended",
-                                ]
-                                .iter()
-                                .any(|message| err.message.to_ascii_lowercase().contains(message))
-                                {
-                                    Err(DriverError::StaleTurn {
-                                        expected: String::new(),
-                                        active: None,
-                                    })
-                                } else if err.code == -32000 {
-                                    Err(DriverError::AuthRequired)
-                                } else {
-                                    Err(DriverError::Protocol(format!(
-                                        "acp rpc error {}",
-                                        err.code
-                                    )))
-                                }
-                            }
-                            None => Ok(frame.result.unwrap_or(Value::Null)),
-                        };
-                        let tracked_prompt = reader_prompt_barrier.mark_resolved(id);
-                        let delivered = reader_pending.resolve(id, res).await;
-                        if tracked_prompt && !delivered {
-                            reader_prompt_barrier.clear_resolved(id);
-                        }
-                        return Ok(());
-                    }
-                    let fence_snap = reader_fence.lock().await.clone();
-                    let captured_policy_epoch = reader_policy_epoch.load(Ordering::Acquire);
-                    let captured_turn_epoch = reader_turn_epoch.load(Ordering::Acquire);
-                    if frame.method.as_deref() == Some("session/update") {
-                        let command_bytes = frame
-                            .params
-                            .as_ref()
-                            .and_then(|params| params.pointer("/update/availableCommands"))
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|command| command["name"].as_str())
-                            .fold(0usize, |total, name| {
-                                total.saturating_add(name.len().saturating_mul(3))
-                            });
-                        if command_bytes > crate::transport::MAX_RETAINED_INBOUND_BYTES {
-                            return Err(DriverError::ControlBackpressure(format!(
-                                "ACP command catalog exceeded budget ({} bytes)",
-                                crate::transport::MAX_RETAINED_INBOUND_BYTES,
-                            )));
-                        }
-                    }
-                    let (norm_out, tail_requests, launch_acks, wake_requests, parent_sid) = {
-                        let mut norm = reader_norm.lock().await;
-                        if norm.quarantining_load_replay {
-                            // P1.9: Update replay activity atomically under the SAME normalizer lock!
-                            norm.last_replay_activity = Some(tokio::time::Instant::now());
-                        }
-                        let out = normalize_acp_frame(&fence_snap, &mut norm, &frame);
-                        let reqs = std::mem::take(&mut norm.subagent_transcript_requests);
-                        let acks = std::mem::take(&mut norm.subagent_launch_acks);
-                        let wakes = std::mem::take(&mut norm.subagent_wake_requests);
-                        let sid = norm.bound_session_id.clone();
-                        (out, reqs, acks, wakes, sid)
-                    };
-                    if reader_is_antigravity {
-                        for req in tail_requests {
-                            reader_subagent_tailers
-                                .ensure_tailing(
-                                    req,
-                                    parent_sid.clone(),
-                                    fence_snap.clone(),
-                                    Arc::clone(&reader_norm),
-                                    reader_control_tx.clone(),
-                                    reader_delta_tx.clone(),
-                                )
-                                .await;
-                        }
-                        for (child_id, auth_conv_id) in launch_acks {
-                            reader_subagent_tailers
-                                .notify_launch_ack(&child_id, auth_conv_id)
-                                .await;
-                        }
-                        for (child_id, wake_turn_id) in wake_requests {
-                            reader_subagent_tailers
-                                .wake_child(&child_id, &wake_turn_id)
-                                .await;
-                        }
-                        for (_, ev) in &norm_out.events {
-                            if let DriverEvent::Subagent {
-                                event: crate::protocol::SubagentEvent::Completed { child_id, .. },
-                            } = &ev.event
-                            {
-                                reader_subagent_tailers.finish_child(child_id).await;
-                            }
-                        }
-                    }
-                    for reply in norm_out.immediate_replies {
+                    let is_perm_req = req.method == "session/request_permission";
+                    let captured_policy_epoch = ctx.policy_epoch.load(Ordering::Acquire);
+                    let captured_turn_epoch = ctx.turn_epoch.load(Ordering::Acquire);
+                    let (norm_out, stored_pending) = ctx.normalize_and_tail(&frame).await;
+                    if let Some(reply) = norm_out.immediate_replies.into_iter().next() {
                         let is_selected = reply
                             .result
                             .get("outcome")
@@ -839,36 +684,55 @@ impl GenericAcpDriver {
                             .and_then(Value::as_str)
                             == Some("selected");
                         if is_selected {
-                            let p_ref = Arc::clone(&reader_policy_epoch);
-                            let t_ref = Arc::clone(&reader_turn_epoch);
-                            reader_writer.try_send_json_with_auth(
-                                &reply,
-                                Some(Box::new(move || {
-                                    if p_ref.load(Ordering::Acquire) != captured_policy_epoch {
-                                        return Err(DriverError::PolicyViolation(
-                                            "suppressed stale ACP auto-grant after policy cutover"
-                                                .into(),
-                                        ));
-                                    }
-                                    if t_ref.load(Ordering::Acquire) != captured_turn_epoch {
-                                        return Err(DriverError::ApprovalRejected(
-                                            "suppressed stale ACP auto-grant after turn settled"
-                                                .into(),
-                                        ));
-                                    }
-                                    Ok(())
-                                })),
-                            )?;
-                        } else {
-                            reader_writer.try_send_json(&reply)?;
+                            let p_ref = Arc::clone(&ctx.policy_epoch);
+                            let t_ref = Arc::clone(&ctx.turn_epoch);
+                            guards
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(
+                                    rpc_id.clone(),
+                                    PendingResponseWriteGuard {
+                                        write_state: None,
+                                        authorize: Some(Box::new(move || {
+                                            if p_ref.load(Ordering::Acquire) != captured_policy_epoch {
+                                                return Err(DriverError::PolicyViolation(
+                                                    "suppressed stale ACP auto-grant after policy cutover"
+                                                        .into(),
+                                                ));
+                                            }
+                                            if t_ref.load(Ordering::Acquire) != captured_turn_epoch {
+                                                return Err(DriverError::ApprovalRejected(
+                                                    "suppressed stale ACP auto-grant after turn settled"
+                                                        .into(),
+                                                ));
+                                            }
+                                            Ok(())
+                                        })),
+                                        ack_tx: None,
+                                        suppress: false,
+                                    },
+                                );
                         }
+                        let _ = responder.respond(reply.result);
+                    } else if stored_pending {
+                        pending_responders
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(NativeRequestId::from(&rpc_id), responder);
+                    } else if is_perm_req {
+                        guards
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(rpc_id, PendingResponseWriteGuard::suppressed());
+                        drop(responder);
+                    } else {
+                        let _ = responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
                     }
+
                     if norm_out.events.is_empty() {
                         return Ok(());
                     }
-                    // Single ordered bind gate (`P1.3`, R9 P1 #4, R10 P2 #1): stage under count &
-                    // byte caps using conservative owned-event byte estimation; once bound, push
-                    // strictly into the bounded publisher queue!
                     let estimated_bytes: usize = norm_out
                         .events
                         .iter()
@@ -876,7 +740,7 @@ impl GenericAcpDriver {
                         .fold(0usize, |acc, b| acc.saturating_add(b));
                     let batch_bytes = line_bytes.max(estimated_bytes);
                     let push_res = {
-                        let mut g = reader_bind_gate.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
                         if !g.bound {
                             if g.events.len().saturating_add(norm_out.events.len())
                                 > MAX_PRE_BIND_EVENTS
@@ -890,30 +754,172 @@ impl GenericAcpDriver {
                             }
                             return Ok(());
                         }
-                        let f = g.bound_fence.clone().unwrap_or(fallback_fence);
-                        reader_pub_queue.try_push_live(norm_out.events, batch_bytes, &f)
+                        let f = g.bound_fence.clone().unwrap_or_else(|| ctx.base_fence.clone());
+                        ctx.pub_queue.try_push_live(norm_out.events, batch_bytes, &f)
                     };
                     match push_res {
                         Ok(()) => Ok(()),
-                        Err(TryPushBatchErr::AlreadyFaulted) => Err(DriverError::Closed),
+                        Err(TryPushBatchErr::AlreadyFaulted) => {
+                            Err(agent_client_protocol::Error::internal_error()
+                                .data("ACP event publisher already faulted"))
+                        }
                         Err(TryPushBatchErr::Overflow {
                             reason,
                             startup_active,
                         }) => {
-                            let _ = r_cancel.send(true);
-                            reader_writer.close();
-                            if !startup_active {
-                                reader_pending.fail_all(&reason).await;
-                                let _ = r_fault_tx.send(Some(reason.clone()));
+                            let _ = ctx.reader_cancel_tx.send(true);
+                            if let Some(sdk) = ctx
+                                .sdk_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
+                            {
+                                sdk.writer().close();
                             }
-                            Err(DriverError::ControlBackpressure(reason))
+                            if !startup_active {
+                                let _ = ctx.fault_tx.send(Some(reason.clone()));
+                            }
+                            Err(agent_client_protocol::Error::internal_error().data(reason))
                         }
                     }
-                }
+                })
             },
-            move |close_err| async move {
+        );
+
+        let notif_ctx = Arc::clone(&dispatch_ctx);
+        let notif_bind_gate = Arc::clone(&bind_gate);
+        let on_notification: sdk_transport::InboundNotificationHandler = Arc::new(
+            move |notif, line_bytes| {
+                let ctx = Arc::clone(&notif_ctx);
+                let bind_gate = Arc::clone(&notif_bind_gate);
+                Box::pin(async move {
+                    if notif.method == "session/update" {
+                        let command_bytes = notif
+                            .params
+                            .pointer("/update/availableCommands")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|command| command["name"].as_str())
+                            .fold(0usize, |total, name| {
+                                total.saturating_add(name.len().saturating_mul(3))
+                            });
+                        if command_bytes > crate::transport::MAX_RETAINED_INBOUND_BYTES {
+                            let reason = format!(
+                                "ACP command catalog exceeded budget ({} bytes)",
+                                crate::transport::MAX_RETAINED_INBOUND_BYTES,
+                            );
+                            let _ = ctx.reader_cancel_tx.send(true);
+                            if let Some(sdk) = ctx
+                                .sdk_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
+                            {
+                                sdk.close_transport();
+                            }
+                            let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
+                            if !g.bound {
+                                if g.early_fault.is_none() {
+                                    g.early_fault = Some(reason.clone());
+                                }
+                            } else {
+                                let f = g
+                                    .bound_fence
+                                    .clone()
+                                    .unwrap_or_else(|| ctx.base_fence.clone());
+                                ctx.pub_queue.push_ordered_fault(f, reason.clone());
+                            }
+                            return Err(agent_client_protocol::Error::internal_error().data(reason));
+                        }
+                    }
+                    let frame = AcpInboundFrame {
+                        jsonrpc: Some("2.0".to_string()),
+                        id: None,
+                        method: Some(notif.method),
+                        params: Some(notif.params),
+                        result: None,
+                        error: None,
+                    };
+                    let (norm_out, _) = ctx.normalize_and_tail(&frame).await;
+                    if norm_out.events.is_empty() {
+                        return Ok(());
+                    }
+                    let estimated_bytes: usize = norm_out
+                        .events
+                        .iter()
+                        .map(|(_, ev)| crate::transport::estimate_fenced_event_bytes(ev))
+                        .fold(0usize, |acc, b| acc.saturating_add(b));
+                    let batch_bytes = line_bytes.max(estimated_bytes);
+                    let push_res = {
+                        let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
+                        if !g.bound {
+                            if g.events.len().saturating_add(norm_out.events.len())
+                                > MAX_PRE_BIND_EVENTS
+                                || g.bytes.saturating_add(batch_bytes)
+                                    > crate::transport::MAX_RETAINED_INBOUND_BYTES
+                            {
+                                g.overflowed = true;
+                            } else {
+                                g.bytes = g.bytes.saturating_add(batch_bytes);
+                                g.events.extend(norm_out.events);
+                            }
+                            return Ok(());
+                        }
+                        let f = g.bound_fence.clone().unwrap_or_else(|| ctx.base_fence.clone());
+                        ctx.pub_queue.try_push_live(norm_out.events, batch_bytes, &f)
+                    };
+                    match push_res {
+                        Ok(()) => Ok(()),
+                        Err(TryPushBatchErr::AlreadyFaulted) => {
+                            Err(agent_client_protocol::Error::internal_error()
+                                .data("ACP event publisher already faulted"))
+                        }
+                        Err(TryPushBatchErr::Overflow {
+                            reason,
+                            startup_active,
+                        }) => {
+                            let _ = ctx.reader_cancel_tx.send(true);
+                            if let Some(sdk) = ctx
+                                .sdk_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
+                            {
+                                sdk.writer().close();
+                            }
+                            if !startup_active {
+                                let _ = ctx.fault_tx.send(Some(reason.clone()));
+                            }
+                            Err(agent_client_protocol::Error::internal_error().data(reason))
+                        }
+                    }
+                })
+            },
+        );
+
+        let reader_subagent_tailers_close = Arc::clone(&subagent_tailers);
+        let reader_sdk_slot_close = Arc::clone(&sdk_slot);
+        let reader_prompt_barrier_close = prompt_barrier.clone();
+        let reader_bind_gate_close = Arc::clone(&bind_gate);
+        let reader_pub_queue_close = pub_queue.clone();
+        let reader_base_fence_close = base_fence.clone();
+        let close_stderr = stderr_ring.clone();
+
+        let on_close: sdk_transport::TransportCloseHandler = Box::new(move |close_err| {
+            Box::pin(async move {
                 reader_subagent_tailers_close.stop_all().await;
-                reader_writer_close.close();
+                if let Some(sdk) = reader_sdk_slot_close
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    sdk.writer().close();
+                }
                 if close_err.is_none() {
                     // Allow any `session/prompt` RPC whose response already arrived before clean
                     // stdout EOF to enqueue its `TurnTerminal` into `pub_queue` ahead of the
@@ -940,98 +946,71 @@ impl GenericAcpDriver {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if !g.bound {
-                    close_pending.fail_all_detached(reason.clone());
                     if g.early_fault.is_none() {
                         g.early_fault = Some(reason);
                     }
                 } else {
-                    if !reader_pub_queue_close.is_startup_active() {
-                        close_pending.fail_all_detached(reason.clone());
-                    }
                     let fence_snap = g.bound_fence.clone().unwrap_or(reader_base_fence_close);
                     reader_pub_queue_close.push_ordered_fault(fence_snap, reason);
                 }
-            },
-        ));
+            })
+        });
 
-        let next_id = Arc::new(AtomicI64::new(1));
+        let sdk = match AcpSdkClient::connect(
+            stdout,
+            stdin,
+            reader_cancel_rx,
+            Some(prompt_activity_tx.clone()),
+            on_write_fault,
+            on_request,
+            on_notification,
+            on_close,
+        )
+        .await
+        {
+            Ok(sdk) => sdk,
+            Err(err) => {
+                publisher_task
+                    .abort_and_join_bounded(Duration::from_millis(250))
+                    .await;
+                abort_bootstrap(None, process_handles).await;
+                return Err(err);
+            }
+        };
+        *sdk_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&sdk));
 
         // 1. Handshake `initialize` + strict protocolVersion & capability validation (`P1.9`).
-        let init_rpc_id = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-        let init_val = call_rpc_with_timeout(
-            &writer,
-            &pending_rpcs,
-            init_rpc_id.clone(),
-            &AcpRequest {
-                jsonrpc: "2.0",
-                id: init_rpc_id,
-                method: "initialize",
-                params: build_initialize_params(),
-            },
-            ACP_RPC_TIMEOUT,
-            false,
-            "initialize",
-        )
-        .await;
-        let init_val = match init_val {
+        let init_val = match sdk
+            .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+            .await
+        {
             Ok(v) => v,
             Err(err) => {
-                abort_bootstrap(
-                    &writer,
-                    &pending_rpcs,
-                    process_handles,
-                    reader_task,
-                    writer_task,
-                )
-                .await;
+                abort_bootstrap(Some(&sdk), process_handles).await;
                 return Err(err);
             }
         };
         let init: AcpInitializeResult = match serde_json::from_value(init_val) {
             Ok(i) => i,
             Err(err) => {
-                abort_bootstrap(
-                    &writer,
-                    &pending_rpcs,
-                    process_handles,
-                    reader_task,
-                    writer_task,
-                )
-                .await;
+                abort_bootstrap(Some(&sdk), process_handles).await;
                 return Err(DriverError::Protocol(format!(
                     "invalid ACP initialize result: {err}"
                 )));
             }
         };
         if let Err(err) = init.validate() {
-            abort_bootstrap(
-                &writer,
-                &pending_rpcs,
-                process_handles,
-                reader_task,
-                writer_task,
-            )
-            .await;
+            abort_bootstrap(Some(&sdk), process_handles).await;
             return Err(err);
         }
 
         // P0.1: Verify exact anchored Antigravity ACP server identity on handshake (`agentInfo.name`)
         // so a masquerading server cannot pass qualification via loose substring or bare version!
-        if self.vendor == AcpVendor::Antigravity {
-            if !is_agy_initialize(&init) {
-                abort_bootstrap(
-                    &writer,
-                    &pending_rpcs,
-                    process_handles,
-                    reader_task,
-                    writer_task,
-                )
-                .await;
-                return Err(DriverError::VerificationFailed(
-                    "Antigravity ACP handshake failed vendor identity check (`agentInfo.name`)"
-                        .into(),
-                ));
-            }
+        if self.vendor == AcpVendor::Antigravity && !is_agy_initialize(&init) {
+            abort_bootstrap(Some(&sdk), process_handles).await;
+            return Err(DriverError::VerificationFailed(
+                "Antigravity ACP handshake failed vendor identity check (`agentInfo.name`)".into(),
+            ));
         }
 
         let steers_with_prompt = init.supports_agy_prompt_steering();
@@ -1039,14 +1018,7 @@ impl GenericAcpDriver {
         let mcp_servers = match load_mcp_servers_for_acp(request.mcp_config_path.as_deref()) {
             Ok(v) => v,
             Err(err) => {
-                abort_bootstrap(
-                    &writer,
-                    &pending_rpcs,
-                    process_handles,
-                    reader_task,
-                    writer_task,
-                )
-                .await;
+                abort_bootstrap(Some(&sdk), process_handles).await;
                 return Err(err);
             }
         };
@@ -1068,14 +1040,7 @@ impl GenericAcpDriver {
             if resume.trust_profile != request.trust_profile
                 || (!resume.fork_session && resume.canonical_cwd != request.canonical_cwd)
             {
-                abort_bootstrap(
-                    &writer,
-                    &pending_rpcs,
-                    process_handles,
-                    reader_task,
-                    writer_task,
-                )
-                .await;
+                abort_bootstrap(Some(&sdk), process_handles).await;
                 return Err(DriverError::VerificationFailed(format!(
                     "ACP resume_binding mismatch: expected cwd `{}` / {:?}, got `{}` / {:?}",
                     resume.canonical_cwd,
@@ -1086,26 +1051,17 @@ impl GenericAcpDriver {
             }
             if resume.fork_session {
                 if init.supports_fork() {
-                    let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-                    let res = call_rpc_with_timeout(
-                        &writer,
-                        &pending_rpcs,
-                        rid.clone(),
-                        &AcpRequest {
-                            jsonrpc: "2.0",
-                            id: rid,
-                            method: "session/fork",
-                            params: json!({
+                    let res = sdk
+                        .call_rpc(
+                            "session/fork",
+                            json!({
                                 "sessionId": resume.harness_session_id,
                                 "cwd": request.canonical_cwd,
                                 "mcpServers": mcp_servers,
                             }),
-                        },
-                        ACP_RPC_TIMEOUT,
-                        false,
-                        "session/fork",
-                    )
-                    .await;
+                            ACP_RPC_TIMEOUT,
+                        )
+                        .await;
                     match res {
                         Ok(resp_val) => {
                             if let Some(new_sid) = resp_val
@@ -1145,14 +1101,7 @@ impl GenericAcpDriver {
                             );
                         }
                         Err(err) => {
-                            abort_bootstrap(
-                                &writer,
-                                &pending_rpcs,
-                                process_handles,
-                                reader_task,
-                                writer_task,
-                            )
-                            .await;
+                            abort_bootstrap(Some(&sdk), process_handles).await;
                             return Err(err);
                         }
                     }
@@ -1166,50 +1115,27 @@ impl GenericAcpDriver {
                     fork_fell_back = true;
                 }
             } else if init.supports_resume() {
-                let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-                let res = call_rpc_with_timeout(
-                    &writer,
-                    &pending_rpcs,
-                    rid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: rid,
-                        method: "session/resume",
-                        params: json!({
+                let resp_val = match sdk
+                    .call_rpc(
+                        "session/resume",
+                        json!({
                             "sessionId": resume.harness_session_id,
                             "cwd": request.canonical_cwd,
                             "mcpServers": mcp_servers,
                         }),
-                    },
-                    ACP_RPC_TIMEOUT,
-                    false,
-                    "session/resume",
-                )
-                .await;
-                let resp_val = match res {
+                        ACP_RPC_TIMEOUT,
+                    )
+                    .await
+                {
                     Ok(v) => v,
                     Err(err) => {
-                        abort_bootstrap(
-                            &writer,
-                            &pending_rpcs,
-                            process_handles,
-                            reader_task,
-                            writer_task,
-                        )
-                        .await;
+                        abort_bootstrap(Some(&sdk), process_handles).await;
                         return Err(err);
                     }
                 };
                 if let Some(returned_sid) = resp_val.get("sessionId").and_then(Value::as_str) {
                     if returned_sid != resume.harness_session_id {
-                        abort_bootstrap(
-                            &writer,
-                            &pending_rpcs,
-                            process_handles,
-                            reader_task,
-                            writer_task,
-                        )
-                        .await;
+                        abort_bootstrap(Some(&sdk), process_handles).await;
                         return Err(DriverError::VerificationFailed(
                             "ACP session/resume returned mismatched sessionId".into(),
                         ));
@@ -1233,50 +1159,27 @@ impl GenericAcpDriver {
                     norm.quarantining_load_replay = true;
                     norm.last_replay_activity = Some(tokio::time::Instant::now());
                 }
-                let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-                let res = call_rpc_with_timeout(
-                    &writer,
-                    &pending_rpcs,
-                    rid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: rid,
-                        method: "session/load",
-                        params: json!({
+                let resp_val = match sdk
+                    .call_rpc(
+                        "session/load",
+                        json!({
                             "sessionId": resume.harness_session_id,
                             "cwd": request.canonical_cwd,
                             "mcpServers": mcp_servers,
                         }),
-                    },
-                    ACP_RPC_TIMEOUT,
-                    false,
-                    "session/load",
-                )
-                .await;
-                let resp_val = match res {
+                        ACP_RPC_TIMEOUT,
+                    )
+                    .await
+                {
                     Ok(v) => v,
                     Err(err) => {
-                        abort_bootstrap(
-                            &writer,
-                            &pending_rpcs,
-                            process_handles,
-                            reader_task,
-                            writer_task,
-                        )
-                        .await;
+                        abort_bootstrap(Some(&sdk), process_handles).await;
                         return Err(err);
                     }
                 };
                 if let Some(returned_sid) = resp_val.get("sessionId").and_then(Value::as_str) {
                     if returned_sid != resume.harness_session_id {
-                        abort_bootstrap(
-                            &writer,
-                            &pending_rpcs,
-                            process_handles,
-                            reader_task,
-                            writer_task,
-                        )
-                        .await;
+                        abort_bootstrap(Some(&sdk), process_handles).await;
                         return Err(DriverError::VerificationFailed(
                             "ACP session/load returned mismatched sessionId".into(),
                         ));
@@ -1302,14 +1205,7 @@ impl GenericAcpDriver {
                     }
                 }
                 if !settled_quiet {
-                    abort_bootstrap(
-                        &writer,
-                        &pending_rpcs,
-                        process_handles,
-                        reader_task,
-                        writer_task,
-                    )
-                    .await;
+                    abort_bootstrap(Some(&sdk), process_handles).await;
                     return Err(DriverError::Timeout(
                         "ACP session/load replay did not settle quiet within 2s quarantine ceiling"
                             .into(),
@@ -1326,19 +1222,20 @@ impl GenericAcpDriver {
                     resp_val.get("modes").cloned().unwrap_or_default(),
                 ));
             } else {
-                abort_bootstrap(
-                    &writer,
-                    &pending_rpcs,
-                    process_handles,
-                    reader_task,
-                    writer_task,
-                )
-                .await;
+                abort_bootstrap(Some(&sdk), process_handles).await;
                 return Err(DriverError::Unsupported(
                     "ACP agent advertises neither session/resume nor session/load for requested resume_binding".into(),
                 ));
             }
         }
+        let mut model_context_windows = BTreeMap::new();
+        collect_model_context_windows(
+            init.meta
+                .as_ref()
+                .and_then(|m| m.get("modelState")),
+            &mut model_context_windows,
+        );
+
         let (session_id, mut config_options, mut actual_model, mut mode_state) =
             if let Some(resumed) = forked_session {
                 resumed
@@ -1352,14 +1249,7 @@ impl GenericAcpDriver {
                 ) {
                     Ok(guide) => guide,
                     Err(err) => {
-                        abort_bootstrap(
-                            &writer,
-                            &pending_rpcs,
-                            process_handles,
-                            reader_task,
-                            writer_task,
-                        )
-                        .await;
+                        abort_bootstrap(Some(&sdk), process_handles).await;
                         return Err(err);
                     }
                 };
@@ -1373,52 +1263,40 @@ impl GenericAcpDriver {
                         );
                     }
                 }
-                let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-                *session_new_rpc_id.lock().await = Some(rid.clone());
-                let resp = match call_rpc_with_timeout(
-                    &writer,
-                    &pending_rpcs,
-                    rid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: rid,
-                        method: "session/new",
-                        params: new_params,
-                    },
-                    ACP_RPC_TIMEOUT,
-                    false,
-                    "session/new",
-                )
-                .await
+                // Bind `bound_session_id` ONCE atomically inside the SDK's ordered-response
+                // barrier BEFORE the next inbound notification is dispatched (`P0.5`).
+                let norm_for_bind = Arc::clone(&normalizer);
+                let resp = match sdk
+                    .call_rpc_ordered("session/new", new_params, ACP_RPC_TIMEOUT, move |val| {
+                        let sid = val
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        Box::pin(async move {
+                            if let Some(sid) = sid {
+                                let mut norm = norm_for_bind.lock().await;
+                                if norm.bound_session_id.is_none() {
+                                    norm.bound_session_id = Some(sid);
+                                }
+                            }
+                        })
+                    })
+                    .await
                 {
                     Ok(v) => v,
                     Err(err) => {
-                        abort_bootstrap(
-                            &writer,
-                            &pending_rpcs,
-                            process_handles,
-                            reader_task,
-                            writer_task,
-                        )
-                        .await;
+                        abort_bootstrap(Some(&sdk), process_handles).await;
                         return Err(err);
                     }
                 };
-                // Always clear the one-shot bind token even if reader already consumed it (`P0.5`).
-                session_new_rpc_id.lock().await.take();
                 let Some(sid) = resp.get("sessionId").and_then(Value::as_str) else {
-                    abort_bootstrap(
-                        &writer,
-                        &pending_rpcs,
-                        process_handles,
-                        reader_task,
-                        writer_task,
-                    )
-                    .await;
+                    abort_bootstrap(Some(&sdk), process_handles).await;
                     return Err(DriverError::Protocol(
                         "ACP session/new missing sessionId".into(),
                     ));
                 };
+                collect_model_context_windows(resp.get("models"), &mut model_context_windows);
                 (
                     sid.to_string(),
                     resp.get("configOptions")
@@ -1468,21 +1346,13 @@ impl GenericAcpDriver {
                 }
                 id
             };
-            let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-            let config_result = call_rpc_with_timeout(
-                &writer,
-                &pending_rpcs,
-                rid.clone(),
-                &AcpRequest {
-                    jsonrpc: "2.0",
-                    id: rid,
-                    method: "session/set_config_option",
-                    params: json!({ "sessionId": session_id, "configId": config_id, "value": value }),
-                },
-                ACP_RPC_TIMEOUT,
-                false,
-                "session/set_config_option",
-            ).await;
+            let config_result = sdk
+                .call_rpc(
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": config_id, "value": value }),
+                    ACP_RPC_TIMEOUT,
+                )
+                .await;
             match config_result {
                 Ok(result) => {
                     if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
@@ -1502,14 +1372,7 @@ impl GenericAcpDriver {
                     }
                 }
                 Err(err) => {
-                    abort_bootstrap(
-                        &writer,
-                        &pending_rpcs,
-                        process_handles,
-                        reader_task,
-                        writer_task,
-                    )
-                    .await;
+                    abort_bootstrap(Some(&sdk), process_handles).await;
                     return Err(
                         if category == "model" && matches!(err, DriverError::Protocol(_)) {
                             DriverError::HarnessRejected(
@@ -1547,9 +1410,7 @@ impl GenericAcpDriver {
             None
         };
         if let Some(mode) = desired.filter(|mode| native_mode != Some(*mode)) {
-            if let Err(err) =
-                set_acp_native_mode(&writer, &pending_rpcs, &next_id, &session_id, mode).await
-            {
+            if let Err(err) = set_acp_native_mode(&sdk, &session_id, mode).await {
                 if mode == "auto"
                     && matches!(err, DriverError::Protocol(_))
                     && native_mode == Some("default")
@@ -1558,14 +1419,7 @@ impl GenericAcpDriver {
                         acr_core::approval_modes::SmartUnavailableReason::Account,
                     );
                 } else {
-                    abort_bootstrap(
-                        &writer,
-                        &pending_rpcs,
-                        process_handles,
-                        reader_task,
-                        writer_task,
-                    )
-                    .await;
+                    abort_bootstrap(Some(&sdk), process_handles).await;
                     return Err(err);
                 }
             }
@@ -1586,6 +1440,7 @@ impl GenericAcpDriver {
             norm.supports_mode_control = mode_control_supported;
             norm.trusted_commands = true;
             norm.actual_model = actual_model;
+            norm.model_context_windows = model_context_windows;
             *fence_shared.lock().await = bound_fence.clone();
         }
 
@@ -1596,7 +1451,7 @@ impl GenericAcpDriver {
             let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reason) = g.early_fault.clone() {
                 Err(DriverError::Transport(reason))
-            } else if writer.is_closed() {
+            } else if sdk.writer().is_closed() {
                 Err(DriverError::Closed)
             } else if g.overflowed {
                 Err(DriverError::Protocol(format!(
@@ -1613,9 +1468,8 @@ impl GenericAcpDriver {
                         event: DriverEvent::SessionBound {
                             harness_session_id: session_id.clone(),
                             cli_version: init
-                                .agent_info
-                                .as_ref()
-                                .and_then(|i| i.version.clone())
+                                .agent_version()
+                                .map(str::to_string)
                                 .unwrap_or(verified_cli_version),
                             canonical_cwd: request.canonical_cwd.clone(),
                             policy_revision,
@@ -1629,6 +1483,27 @@ impl GenericAcpDriver {
                     bootstrap_commands.push(acr_core::command_registry::native_plan_command(
                         plan_unverified,
                     ));
+                }
+                for cmd in init.meta_available_commands() {
+                    let hint = cmd
+                        .input
+                        .as_ref()
+                        .and_then(|v| v.get("hint"))
+                        .and_then(Value::as_str);
+                    if let Some(entry) = acr_core::command_registry::skill_command(
+                        &cmd.name,
+                        Some(&cmd.description),
+                        hint,
+                        false,
+                        false,
+                    ) {
+                        if !bootstrap_commands
+                            .iter()
+                            .any(|existing| existing.command_id == entry.command_id)
+                        {
+                            bootstrap_commands.push(entry);
+                        }
+                    }
                 }
                 wire::append_supported_acp_controls(
                     &mut bootstrap_commands,
@@ -1687,14 +1562,7 @@ impl GenericAcpDriver {
             publisher_task
                 .abort_and_join_bounded(Duration::from_millis(250))
                 .await;
-            abort_bootstrap(
-                &writer,
-                &pending_rpcs,
-                process_handles,
-                reader_task,
-                writer_task,
-            )
-            .await;
+            abort_bootstrap(Some(&sdk), process_handles).await;
             return Err(err);
         }
 
@@ -1733,10 +1601,8 @@ impl GenericAcpDriver {
             dispatch_permit: Arc::new(Mutex::new(())),
             policy_epoch,
             turn_epoch,
-            writer,
-            pending_rpcs,
+            sdk,
             normalizer,
-            next_id,
             control_tx,
             delta_tx,
             pub_queue,
@@ -1748,8 +1614,6 @@ impl GenericAcpDriver {
             turn_settled_notify,
             steer_handoff_notify: Arc::new(Notify::new()),
             process_handles: Arc::new(Mutex::new(process_handles)),
-            reader_task: Mutex::new(reader_task),
-            writer_task: Mutex::new(writer_task),
             publisher_task: Mutex::new(publisher_task),
             subagent_tailers,
         };
@@ -1773,6 +1637,82 @@ impl GenericAcpDriver {
     }
 }
 
+struct AcpInboundDispatchCtx {
+    norm: Arc<Mutex<AcpNormalizerState>>,
+    fence: Arc<Mutex<SessionFence>>,
+    subagent_tailers: Arc<AgySubagentTailerManager>,
+    control_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: DriverDeltaSender,
+    is_antigravity: bool,
+    base_fence: SessionFence,
+    pub_queue: BoundedEventPublisher,
+    policy_epoch: Arc<AtomicU64>,
+    turn_epoch: Arc<AtomicU64>,
+    fault_tx: watch::Sender<Option<String>>,
+    reader_cancel_tx: watch::Sender<bool>,
+    sdk_slot: Arc<std::sync::Mutex<Option<std::sync::Weak<AcpSdkClient>>>>,
+}
+
+impl AcpInboundDispatchCtx {
+    async fn normalize_and_tail(
+        &self,
+        frame: &AcpInboundFrame,
+    ) -> (wire::AcpNormalizeOutput, bool) {
+        let fence_snap = self.fence.lock().await.clone();
+        let (norm_out, stored_pending, tail_requests, launch_acks, wake_requests, parent_sid) = {
+            let mut norm = self.norm.lock().await;
+            if norm.quarantining_load_replay {
+                // P1.9: Update replay activity atomically under the SAME normalizer lock!
+                norm.last_replay_activity = Some(tokio::time::Instant::now());
+            }
+            let out = normalize_acp_frame(&fence_snap, &mut norm, frame);
+            let stored_pending = frame
+                .id
+                .as_ref()
+                .map(|id| norm.pending_permissions.contains_key(&NativeRequestId::from(id)))
+                .unwrap_or(false);
+            let reqs = std::mem::take(&mut norm.subagent_transcript_requests);
+            let acks = std::mem::take(&mut norm.subagent_launch_acks);
+            let wakes = std::mem::take(&mut norm.subagent_wake_requests);
+            let sid = norm.bound_session_id.clone();
+            (out, stored_pending, reqs, acks, wakes, sid)
+        };
+        if self.is_antigravity {
+            for req in tail_requests {
+                self.subagent_tailers
+                    .ensure_tailing(
+                        req,
+                        parent_sid.clone(),
+                        fence_snap.clone(),
+                        Arc::clone(&self.norm),
+                        self.control_tx.clone(),
+                        self.delta_tx.clone(),
+                    )
+                    .await;
+            }
+            for (child_id, auth_conv_id) in launch_acks {
+                self.subagent_tailers
+                    .notify_launch_ack(&child_id, auth_conv_id)
+                    .await;
+            }
+            for (child_id, wake_turn_id) in wake_requests {
+                self.subagent_tailers
+                    .wake_child(&child_id, &wake_turn_id)
+                    .await;
+            }
+            for (_, ev) in &norm_out.events {
+                if let DriverEvent::Subagent {
+                    event: crate::protocol::SubagentEvent::Completed { child_id, .. },
+                } = &ev.event
+                {
+                    self.subagent_tailers.finish_child(child_id).await;
+                }
+            }
+        }
+        (norm_out, stored_pending)
+    }
+}
+
 /// Live OS child process handles (absent in in-memory `tokio::io::duplex` tests).
 pub struct AcpProcessHandles {
     pub child: SupervisedChild,
@@ -1782,55 +1722,40 @@ pub struct AcpProcessHandles {
     pub(crate) proof_sink: Option<Arc<std::sync::Mutex<Option<ProcessTreeTerminationProof>>>>,
 }
 
-async fn abort_bootstrap(
-    writer: &NdjsonWriterHandle,
-    pending: &PendingRpcTable<AcpRequestId>,
-    handles: Option<AcpProcessHandles>,
-    mut reader_task: AbortOnDrop,
-    mut writer_task: AbortOnDrop,
-) {
-    let (mut child_opt, guard_opt, stderr_opt, proof_sink) = match handles {
-        Some(h) => (
-            Some(h.child),
-            Some(h.tree_guard),
-            Some(h.stderr_task),
-            h.proof_sink,
-        ),
-        None => (None, None, None, None),
-    };
-    let proof = teardown_supervised_transport(
-        writer,
-        pending,
-        "ACP bootstrap aborted",
-        reader_task.take(),
-        writer_task.take(),
-        child_opt.as_mut(),
-        guard_opt.as_ref(),
-        stderr_opt,
-        None,
-    )
-    .await;
-    if let Some(sink) = proof_sink {
-        *sink.lock().unwrap_or_else(|e| e.into_inner()) = proof;
+async fn abort_bootstrap(sdk: Option<&AcpSdkClient>, handles: Option<AcpProcessHandles>) {
+    if let Some(sdk) = sdk {
+        sdk.close_and_join().await;
+    }
+    if let Some(mut h) = handles {
+        let proof = h
+            .tree_guard
+            .terminate_and_verify(&mut h.child, None)
+            .await;
+        h.stderr_task.abort();
+        if let Some(sink) = h.proof_sink {
+            *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(proof);
+        }
     }
 }
 
-/// Builds ACP `initialize` params strictly keeping `fs.writeTextFile = false` & `terminal = false`
-/// (`t3code` `AntigravityAcpSupport.ts:133-138`).
+/// Builds ACP `initialize` params using the official `agent-client-protocol` v1 schema types,
+/// strictly keeping `fs.readTextFile = false`, `fs.writeTextFile = false`, and `terminal = false`.
 pub fn build_initialize_params() -> Value {
-    json!({
-        "protocolVersion": 1,
-        "clientCapabilities": {
-            "fs": {
-                "readTextFile": false,
-                "writeTextFile": false
+    serde_json::to_value(build_sdk_initialize_request()).unwrap_or_else(|_| {
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {
+                    "readTextFile": false,
+                    "writeTextFile": false
+                },
+                "terminal": false
             },
-            "terminal": false
-        },
-        "clientInfo": {
-            "name": "agent-connect",
-            "version": env!("CARGO_PKG_VERSION")
-        }
+            "clientInfo": {
+                "name": "agent-connect",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })
     })
 }
 
@@ -1855,7 +1780,8 @@ impl AgentDriver for GenericAcpDriver {
 
     async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
         use acr_core::history::ProviderUsage;
-        let unavailable = |note: &str| ProviderUsage::empty(HarnessKind::Acp, Some(note.into()));
+        let harness = self.vendor.harness_kind();
+        let unavailable = |note: &str| ProviderUsage::empty(harness, Some(note.into()));
         if self.vendor != AcpVendor::Antigravity {
             return unavailable("PROVIDER_USAGE_UNAVAILABLE");
         }
@@ -1988,6 +1914,11 @@ impl AgentDriver for GenericAcpDriver {
         events: mpsc::Sender<crate::btw::BtwDriverEvent>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> DriverResult<()> {
+        if self.vendor == AcpVendor::Grok {
+            return Err(DriverError::Unsupported(
+                "Grok ACP does not yet support read-only ephemeral /btw forks".into(),
+            ));
+        }
         use crate::btw::{format_btw_prompt, BtwDriverEvent};
         let resolved = self.resolve_executable()?;
         let cwd = PathBuf::from(&req.canonical_cwd);
@@ -2001,155 +1932,133 @@ impl AgentDriver for GenericAcpDriver {
             &BTreeMap::new(),
         )?;
 
-        let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
-        let pending: PendingRpcTable<AcpRequestId> = PendingRpcTable::default();
-        let pending_reader = pending.clone();
-        let pending_close = pending.clone();
-        let writer_for_reader = writer.clone();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let events_for_reader = events.clone();
         let cwd_for_reader = cwd.clone();
         let accumulated = Arc::new(std::sync::Mutex::new(String::new()));
         let accumulated_reader = Arc::clone(&accumulated);
         let bound_session_id = Arc::new(std::sync::Mutex::new(None::<String>));
-        let bound_session_reader = Arc::clone(&bound_session_id);
+        let bound_session_req = Arc::clone(&bound_session_id);
+        let bound_session_notif = Arc::clone(&bound_session_id);
         let prompt_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let prompt_active_reader = Arc::clone(&prompt_active);
+        let prompt_active_req = Arc::clone(&prompt_active);
+        let prompt_active_notif = Arc::clone(&prompt_active);
 
-        let reader_task = spawn_ndjson_reader(
+        let sdk = AcpSdkClient::connect(
             proc.stdout,
-            move |line| {
-                let pending_reader = pending_reader.clone();
-                let writer_for_reader = writer_for_reader.clone();
-                let events_for_reader = events_for_reader.clone();
-                let cwd_for_reader = cwd_for_reader.clone();
-                let accumulated_reader = Arc::clone(&accumulated_reader);
-                let bound_session_reader = Arc::clone(&bound_session_reader);
-                let prompt_active_reader = Arc::clone(&prompt_active_reader);
-                async move {
-                    let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) else {
-                        return Ok(());
-                    };
-                    if let (Some(id), None) = (frame.id.clone(), frame.method.as_deref()) {
-                        let res = match frame.error {
-                            Some(err) if err.code == -32000 => Err(DriverError::AuthRequired),
-                            Some(err) => Err(DriverError::Protocol(format!(
-                                "acp rpc error {}: {}",
-                                err.code, err.message
-                            ))),
-                            None => Ok(frame.result.unwrap_or(Value::Null)),
-                        };
-                        pending_reader.resolve(&id, res).await;
-                    } else if let (Some(id), Some("session/request_permission")) =
-                        (frame.id.clone(), frame.method.as_deref())
-                    {
-                        let reply = frame
-                            .params
-                            .and_then(|p| serde_json::from_value::<AcpRequestPermissionParams>(p).ok())
+            proc.stdin,
+            cancel_rx,
+            None,
+            |_| {},
+            Arc::new(move |req, responder, _bytes, _guards, _responders| {
+                let cwd = cwd_for_reader.clone();
+                let bound_session = Arc::clone(&bound_session_req);
+                let prompt_active = Arc::clone(&prompt_active_req);
+                Box::pin(async move {
+                    if req.method == "session/request_permission" {
+                        let outcome = serde_json::from_value::<AcpRequestPermissionParams>(req.params)
+                            .ok()
                             .filter(|perm| {
                                 acp_btw_frame_matches_session(
-                                    &bound_session_reader,
-                                    &prompt_active_reader,
+                                    &bound_session,
+                                    &prompt_active,
                                     Some(perm.session_id.as_str()),
                                 )
                             })
-                            .and_then(|perm| evaluate_acp_btw_permission(&cwd_for_reader, &perm))
-                            .map(|opt_id| build_acp_permission_selected_reply(id.clone(), opt_id))
-                            .unwrap_or_else(|| build_acp_permission_cancelled_reply(id));
-                        let _ = writer_for_reader.send_json(&reply).await;
-                    } else if frame.method.as_deref() == Some("session/update") {
-                        let frame_sid = frame
-                            .params
-                            .as_ref()
-                            .and_then(|p| p.get("sessionId"))
-                            .and_then(Value::as_str);
-                        if !acp_btw_frame_matches_session(
-                            &bound_session_reader,
-                            &prompt_active_reader,
-                            frame_sid,
-                        ) {
-                            return Ok(());
-                        }
-                        if let Some(update) = frame.params.as_ref().and_then(|p| p.get("update")) {
-                            match update
-                                .get("sessionUpdate")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                            {
-                                "agent_message_chunk" => {
-                                    if let Some(text) =
-                                        update.pointer("/content/text").and_then(Value::as_str)
-                                    {
-                                        if !text.is_empty() {
-                                            accumulated_reader
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .push_str(text);
-                                            let _ = events_for_reader
-                                                .send(BtwDriverEvent::Delta {
-                                                    text: text.to_string(),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                }
-                                "tool_call" => {
-                                    if let Some(label) = update
-                                        .get("title")
-                                        .or_else(|| update.get("name"))
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let _ = events_for_reader
-                                            .send(BtwDriverEvent::ToolActivity {
-                                                label: label.to_string(),
+                            .and_then(|perm| evaluate_acp_btw_permission(&cwd, &perm))
+                            .map(|opt_id| {
+                                json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
+                            })
+                            .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
+                        let _ = responder.respond(outcome);
+                    } else {
+                        let _ = responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    }
+                    Ok(())
+                })
+            }),
+            Arc::new(move |notif, _bytes| {
+                let events = events_for_reader.clone();
+                let accumulated = Arc::clone(&accumulated_reader);
+                let bound_session = Arc::clone(&bound_session_notif);
+                let prompt_active = Arc::clone(&prompt_active_notif);
+                Box::pin(async move {
+                    if notif.method != "session/update" {
+                        return Ok(());
+                    }
+                    let frame_sid = notif.params.get("sessionId").and_then(Value::as_str);
+                    if !acp_btw_frame_matches_session(&bound_session, &prompt_active, frame_sid) {
+                        return Ok(());
+                    }
+                    if let Some(update) = notif.params.get("update") {
+                        match update
+                            .get("sessionUpdate")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                        {
+                            "agent_message_chunk" => {
+                                if let Some(text) =
+                                    update.pointer("/content/text").and_then(Value::as_str)
+                                {
+                                    if !text.is_empty() {
+                                        accumulated
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push_str(text);
+                                        let _ = events
+                                            .send(BtwDriverEvent::Delta {
+                                                text: text.to_string(),
                                             })
                                             .await;
                                     }
                                 }
-                                _ => {}
                             }
+                            "tool_call" => {
+                                if let Some(label) = update
+                                    .get("title")
+                                    .or_else(|| update.get("name"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let _ = events
+                                        .send(BtwDriverEvent::ToolActivity {
+                                            label: label.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     Ok(())
-                }
-            },
-            move |err| async move {
-                let reason = err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "ACP /btw stdout closed".to_string());
-                pending_close.fail_all(&reason).await;
-            },
-        );
-
-        let _tasks = crate::health::ProbeTasks([
-            reader_task.abort_handle(),
-            writer_task.abort_handle(),
-            proc.stderr_task.abort_handle(),
-        ]);
+                })
+            }),
+            Box::new(|_err| Box::pin(async move {})),
+        )
+        .await;
+        let sdk = match sdk {
+            Ok(sdk) => sdk,
+            Err(err) => {
+                proc.stderr_task.abort();
+                let _ = proc
+                    .tree_guard
+                    .terminate_and_verify(&mut proc.child, None)
+                    .await;
+                return Err(err);
+            }
+        };
 
         let result: DriverResult<()> = async {
-            let init_val = call_rpc_with_timeout(
-                &writer,
-                &pending,
-                AcpRequestId::Int(1),
-                &AcpRequest {
-                    jsonrpc: "2.0",
-                    id: AcpRequestId::Int(1),
-                    method: "initialize",
-                    params: build_initialize_params(),
-                },
-                ACP_RPC_TIMEOUT,
-                false,
-                "initialize",
-            )
-            .await?;
+            let init_val = sdk
+                .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+                .await?;
             let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
                 DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
             })?;
             init.validate()?;
 
-            let mut next_id = 2i64;
             let mut forked_from_session = false;
             let mut session_resp: Option<Value> = None;
 
@@ -2160,27 +2069,17 @@ impl AgentDriver for GenericAcpDriver {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let fid = AcpRequestId::Int(next_id);
-                    next_id += 1;
-                    match call_rpc_with_timeout(
-                        &writer,
-                        &pending,
-                        fid.clone(),
-                        &AcpRequest {
-                            jsonrpc: "2.0",
-                            id: fid,
-                            method: "session/fork",
-                            params: json!({
+                    match sdk
+                        .call_rpc(
+                            "session/fork",
+                            json!({
                                 "sessionId": source_sid,
                                 "cwd": req.canonical_cwd,
                                 "mcpServers": [],
                             }),
-                        },
-                        ACP_RPC_TIMEOUT,
-                        false,
-                        "session/fork",
-                    )
-                    .await
+                            ACP_RPC_TIMEOUT,
+                        )
+                        .await
                     {
                         Ok(resp)
                             if resp
@@ -2207,24 +2106,13 @@ impl AgentDriver for GenericAcpDriver {
             let session_resp = match session_resp {
                 Some(resp) => resp,
                 None => {
-                    let nid = AcpRequestId::Int(next_id);
-                    next_id += 1;
-                    call_rpc_with_timeout(
-                        &writer,
-                        &pending,
-                        nid.clone(),
-                        &AcpRequest {
-                            jsonrpc: "2.0",
-                            id: nid,
-                            method: "session/new",
-                            params: json!({
-                                "cwd": req.canonical_cwd,
-                                "mcpServers": [],
-                            }),
-                        },
-                        ACP_RPC_TIMEOUT,
-                        false,
+                    sdk.call_rpc(
                         "session/new",
+                        json!({
+                            "cwd": req.canonical_cwd,
+                            "mcpServers": [],
+                        }),
+                        ACP_RPC_TIMEOUT,
                     )
                     .await?
                 }
@@ -2297,27 +2185,17 @@ impl AgentDriver for GenericAcpDriver {
                     }
                     id.to_string()
                 };
-                let rid = AcpRequestId::Int(next_id);
-                next_id += 1;
-                let config_result = call_rpc_with_timeout(
-                    &writer,
-                    &pending,
-                    rid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: rid,
-                        method: "session/set_config_option",
-                        params: json!({
+                let config_result = sdk
+                    .call_rpc(
+                        "session/set_config_option",
+                        json!({
                             "sessionId": session_id,
                             "configId": config_id,
                             "value": value,
                         }),
-                    },
-                    ACP_RPC_TIMEOUT,
-                    false,
-                    "session/set_config_option",
-                )
-                .await;
+                        ACP_RPC_TIMEOUT,
+                    )
+                    .await;
                 match config_result {
                     Ok(result) => {
                         if let Some(options) = result.get("configOptions").and_then(Value::as_array)
@@ -2350,53 +2228,32 @@ impl AgentDriver for GenericAcpDriver {
             if let Some((config_id, desired_mode)) =
                 resolve_acp_btw_config_mode_action(&config_options)?
             {
-                let cid = AcpRequestId::Int(next_id);
-                next_id += 1;
-                let mode_resp = call_rpc_with_timeout(
-                    &writer,
-                    &pending,
-                    cid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: cid,
-                        method: "session/set_config_option",
-                        params: json!({
+                let mode_resp = sdk
+                    .call_rpc(
+                        "session/set_config_option",
+                        json!({
                             "sessionId": session_id,
                             "configId": config_id,
                             "value": desired_mode,
                         }),
-                    },
-                    Duration::from_secs(10),
-                    false,
-                    "session/set_config_option",
-                )
-                .await
-                .map_err(|err| {
-                    DriverError::Protocol(format!(
-                        "ACP /btw failed to establish restricted mode `{desired_mode}` via configOption `{config_id}`: {err}"
-                    ))
-                })?;
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|err| {
+                        DriverError::Protocol(format!(
+                            "ACP /btw failed to establish restricted mode `{desired_mode}` via configOption `{config_id}`: {err}"
+                        ))
+                    })?;
                 confirm_acp_btw_config_mode_response(&mode_resp, &config_id, desired_mode)?;
                 if let Some(modes) = mode_resp.get("modes") {
                     mode_state = modes.clone();
                 }
             }
             if let Some(desired_mode) = resolve_acp_btw_mode_action(&mode_state)? {
-                let mid = AcpRequestId::Int(next_id);
-                next_id += 1;
-                call_rpc_with_timeout(
-                    &writer,
-                    &pending,
-                    mid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: mid,
-                        method: "session/set_mode",
-                        params: json!({ "sessionId": session_id, "modeId": desired_mode }),
-                    },
-                    Duration::from_secs(10),
-                    false,
+                sdk.call_rpc(
                     "session/set_mode",
+                    json!({ "sessionId": session_id, "modeId": desired_mode }),
+                    Duration::from_secs(10),
                 )
                 .await
                 .map_err(|err| {
@@ -2417,37 +2274,22 @@ impl AgentDriver for GenericAcpDriver {
             }
 
             prompt_active.store(true, Ordering::Release);
-            let pid = AcpRequestId::Int(next_id);
-            next_id += 1;
-            let prompt_req = AcpRequest {
-                jsonrpc: "2.0",
-                id: pid.clone(),
-                method: "session/prompt",
-                params: json!({
+            let prompt_fut = sdk.call_rpc(
+                "session/prompt",
+                json!({
                     "sessionId": session_id,
                     "prompt": [{ "type": "text", "text": format_btw_prompt(&req.prompt) }],
                 }),
-            };
-            let prompt_fut = call_rpc_with_timeout(
-                &writer,
-                &pending,
-                pid,
-                &prompt_req,
                 Duration::from_secs(115),
-                false,
-                "session/prompt",
             );
 
             tokio::select! {
                 _ = cancel.changed() => {
                     prompt_active.store(false, Ordering::Release);
-                    let _ = writer
-                        .send_json(&AcpNotification {
-                            jsonrpc: "2.0",
-                            method: "session/cancel",
-                            params: json!({ "sessionId": session_id }),
-                        })
-                        .await;
+                    let _ = sdk.send_notification(
+                        "session/cancel",
+                        json!({ "sessionId": session_id }),
+                    );
                 }
                 res = prompt_fut => {
                     prompt_active.store(false, Ordering::Release);
@@ -2472,28 +2314,21 @@ impl AgentDriver for GenericAcpDriver {
             }
 
             if init.supports_close() {
-                let cid = AcpRequestId::Int(next_id);
-                let _ = call_rpc_with_timeout(
-                    &writer,
-                    &pending,
-                    cid.clone(),
-                    &AcpRequest {
-                        jsonrpc: "2.0",
-                        id: cid,
-                        method: "session/close",
-                        params: json!({ "sessionId": session_id }),
-                    },
-                    Duration::from_secs(3),
-                    true,
-                    "session/close",
-                )
-                .await;
+                let _ = sdk
+                    .call_rpc_even_if_draining(
+                        "session/close",
+                        json!({ "sessionId": session_id }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
             }
 
             Ok(())
         }
         .await;
 
+        sdk.close_and_join().await;
+        proc.stderr_task.abort();
         let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
         result
     }
@@ -2729,12 +2564,12 @@ struct PromptFinalizerBarrierState {
 /// that exits immediately after replying cannot push `TransportFault("ACP stdout closed")`
 /// ahead of the turn's `TurnTerminal` in `BoundedEventPublisher`.
 #[derive(Clone, Default)]
-struct PromptFinalizerBarrier {
+pub(crate) struct PromptFinalizerBarrier {
     state: Arc<std::sync::Mutex<PromptFinalizerBarrierState>>,
     notify: Arc<Notify>,
 }
 
-struct PromptFinalizerGuard {
+pub(crate) struct PromptFinalizerGuard {
     barrier: PromptFinalizerBarrier,
     rpc_id: Option<AcpRequestId>,
 }
@@ -2830,10 +2665,8 @@ struct AcpSession {
     policy_epoch: Arc<AtomicU64>,
     /// Atomic turn epoch incremented on turn terminal/cancel to revoke stale reader auto-grants (`P0.4`).
     turn_epoch: Arc<AtomicU64>,
-    writer: NdjsonWriterHandle,
-    pending_rpcs: PendingRpcTable<AcpRequestId>,
+    sdk: Arc<AcpSdkClient>,
     normalizer: Arc<Mutex<AcpNormalizerState>>,
-    next_id: Arc<AtomicI64>,
     control_tx: mpsc::Sender<FencedDriverEvent>,
     delta_tx: DriverDeltaSender,
     pub_queue: BoundedEventPublisher,
@@ -2846,8 +2679,6 @@ struct AcpSession {
     turn_settled_notify: Arc<Notify>,
     steer_handoff_notify: Arc<Notify>,
     process_handles: Arc<Mutex<Option<AcpProcessHandles>>>,
-    reader_task: Mutex<AbortOnDrop>,
-    writer_task: Mutex<AbortOnDrop>,
     publisher_task: Mutex<AbortOnDrop>,
 }
 
@@ -2885,20 +2716,15 @@ where
 }
 
 impl AcpSession {
-    fn next_rpc_id(&self) -> AcpRequestId {
-        AcpRequestId::Int(self.next_id.fetch_add(1, Ordering::Relaxed))
-    }
-
     /// Emits a direct ACP control event (`TurnAcknowledged`, etc.) and fences the entire
-    /// transport (`pub_queue`, `reader_cancel_tx`, `writer`, `pending_rpcs`, `fault_tx`) on any
+    /// transport (`pub_queue`, `reader_cancel_tx`, `sdk`, `fault_tx`) on any
     /// control-channel backpressure or close failure (R10 P1 #5).
     async fn emit_control_or_fence(&self, ev: FencedDriverEvent) -> DriverResult<()> {
         if let Err(err) = emit_fenced_event(&self.control_tx, &self.delta_tx, true, ev).await {
             let reason = format!("ACP direct control emit faulted: {err}");
             self.pub_queue.mark_faulted();
             let _ = self.reader_cancel_tx.send(true);
-            self.writer.close();
-            self.pending_rpcs.fail_all(&reason).await;
+            self.sdk.close_transport();
             emit_fault_bounded(&self.control_tx, self.fence.clone(), reason.clone(), true).await;
             let _ = self.fault_tx.send(Some(reason));
             return Err(err);
@@ -2943,9 +2769,8 @@ impl AcpSession {
             && self.normalizer.lock().await.is_antigravity;
         let mut blocks = self.prompt_blocks(text, mentions, files)?;
         let turn_id = client_request_id.clone();
-        let rpc_id = self.next_rpc_id();
 
-        let (rx, finalizer_guard) = {
+        let (rpc_id, rx, finalizer_guard) = {
             let _permit = self.dispatch_permit.lock().await;
             {
                 let mut norm = self.normalizer.lock().await;
@@ -2962,22 +2787,13 @@ impl AcpSession {
                 }
                 norm.active_turn_id = Some(turn_id.clone());
                 norm.in_flight_prompt_rpcs.clear();
-                norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
                 norm.review_plan_active = plan;
                 norm.active_turn_plan = plan;
                 norm.active_turn_compacting = compacting;
             }
 
             if plan {
-                if let Err(error) = set_acp_native_mode(
-                    &self.writer,
-                    &self.pending_rpcs,
-                    &self.next_id,
-                    &self.session_id,
-                    "plan",
-                )
-                .await
-                {
+                if let Err(error) = set_acp_native_mode(&self.sdk, &self.session_id, "plan").await {
                     let mut norm = self.normalizer.lock().await;
                     norm.active_turn_id = None;
                     norm.in_flight_prompt_rpcs.clear();
@@ -2987,18 +2803,6 @@ impl AcpSession {
                     return Err(error);
                 }
             }
-            let rx = match self.pending_rpcs.insert(rpc_id.clone()).await {
-                Ok(r) => r,
-                Err(err) => {
-                    let mut norm = self.normalizer.lock().await;
-                    norm.active_turn_id = None;
-                    norm.in_flight_prompt_rpcs.clear();
-                    norm.review_plan_active = false;
-                    norm.active_turn_plan = false;
-                    norm.active_turn_compacting = false;
-                    return Err(err);
-                }
-            };
 
             let guide = self
                 .first_prompt_guide
@@ -3019,37 +2823,36 @@ impl AcpSession {
 {text}"
                 ));
             }
-            let finalizer_guard = self.prompt_barrier.register(rpc_id.clone());
-            if let Err(err) = self
-                .writer
-                .send_json(&AcpRequest {
-                    jsonrpc: "2.0",
-                    id: rpc_id.clone(),
-                    method: "session/prompt",
-                    params: json!({
-                        "sessionId": self.session_id,
-                        "prompt": blocks,
-                    }),
-                })
-                .await
-            {
-                drop(finalizer_guard);
-                self.pending_rpcs.remove(&rpc_id).await;
-                let mut norm = self.normalizer.lock().await;
-                norm.active_turn_id = None;
-                norm.in_flight_prompt_rpcs.clear();
-                norm.review_plan_active = false;
-                norm.active_turn_plan = false;
-                norm.active_turn_compacting = false;
-                if guide.is_some() {
-                    *self
-                        .first_prompt_guide
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner()) = guide;
+            let (rpc_id, rx, finalizer_guard) = match self.sdk.start_prompt_rpc(
+                json!({
+                    "sessionId": self.session_id,
+                    "prompt": blocks,
+                }),
+                &self.prompt_barrier,
+            ) {
+                Ok(started) => started,
+                Err(err) => {
+                    let mut norm = self.normalizer.lock().await;
+                    norm.active_turn_id = None;
+                    norm.in_flight_prompt_rpcs.clear();
+                    norm.review_plan_active = false;
+                    norm.active_turn_plan = false;
+                    norm.active_turn_compacting = false;
+                    if guide.is_some() {
+                        *self
+                            .first_prompt_guide
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner()) = guide;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-            (rx, finalizer_guard)
+            };
+            self.normalizer
+                .lock()
+                .await
+                .in_flight_prompt_rpcs
+                .insert(rpc_id.clone());
+            (rpc_id, rx, finalizer_guard)
         };
         // `_permit` is dropped BEFORE awaiting control channel send (`P1.10`).
         // R10 P1 #5: Propagate & fence transport if direct `TurnAcknowledged` delivery fails!
@@ -3104,9 +2907,8 @@ impl AcpSession {
         let turn_settled = Arc::clone(&self.turn_settled_notify);
         let steer_handoff = Arc::clone(&self.steer_handoff_notify);
         let turn_epoch = Arc::clone(&self.turn_epoch);
-        let writer_timeout_fence = self.writer.clone();
-        let pending_cleanup = self.pending_rpcs.clone();
-        let next = self.next_id.clone();
+        let sdk = Arc::clone(&self.sdk);
+        let harness_kind = self.vendor.harness_kind();
         let session_id = self.session_id.clone();
         let subagent_tailers = Arc::clone(&self.subagent_tailers);
         let activity_rx = self.prompt_activity_tx.subscribe();
@@ -3132,8 +2934,26 @@ impl AcpSession {
                                 actual_model: model.clone(),
                             });
                         }
+                        let context_window = actual_model
+                            .as_deref()
+                            .and_then(|m| norm.model_context_windows.get(m).copied())
+                            .or_else(|| {
+                                norm.model_context_windows
+                                    .get(&norm.requested_model)
+                                    .copied()
+                            });
+                        if let Some(metrics) = acp_prompt_context_metrics(
+                            &fence,
+                            &session_id,
+                            &val,
+                            context_window,
+                            Utc::now(),
+                        ) {
+                            reported_events.push(DriverEvent::ContextMetricsUpdated { metrics });
+                        }
                         if let Some(sample) = acp_prompt_usage(
                             &fence,
+                            harness_kind,
                             &turn_id,
                             &rpc_id,
                             norm.requested_model.clone(),
@@ -3153,10 +2973,9 @@ impl AcpSession {
                     Ok(Err(_)) => TurnOutcome::Interrupted,
                     Err(_) => {
                         timed_out = true;
-                        pending_cleanup.remove(&rpc_id).await;
-                        // P1.10: Close writer to fence further dispatch because native execution may
-                        // still be running after lead timeout!
-                        writer_timeout_fence.close();
+                        // P1.10: Close transport to fence further dispatch because native execution
+                        // may still be running after lead timeout!
+                        sdk.close_transport();
                         TurnOutcome::Failed {
                             error_message: if is_steer {
                                 "ACP steer session/prompt timed out".to_string()
@@ -3271,17 +3090,8 @@ impl AcpSession {
                 } else {
                     "default"
                 };
-                if set_acp_native_mode(
-                    &writer_timeout_fence,
-                    &pending_cleanup,
-                    &next,
-                    &session_id,
-                    mode,
-                )
-                .await
-                .is_err()
-                {
-                    writer_timeout_fence.close();
+                if set_acp_native_mode(&sdk, &session_id, mode).await.is_err() {
+                    sdk.close_transport();
                 }
             }
             turn_epoch.fetch_add(1, Ordering::SeqCst);
@@ -3304,7 +3114,8 @@ impl AcpSession {
                 norm.end_turn_update_steps();
                 norm.started_tool_cards.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
-                norm.revoke_all_pending_permissions();
+                let revoked_ids = norm.revoke_all_pending_permissions();
+                sdk.revoke_permission_responders(&revoked_ids, false);
                 let mut acks = std::mem::take(&mut norm.subagent_launch_acks);
                 for (cid, active_sub) in &norm.active_subagents {
                     if active_sub.launch_ack_received
@@ -3415,8 +3226,7 @@ impl AcpSession {
                                 .to_string();
                         pub_queue.mark_faulted();
                         let _ = reader_cancel_tx.send(true);
-                        writer_timeout_fence.close();
-                        pending_cleanup.fail_all(&reason).await;
+                        sdk.close_transport();
                         emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
                         let _ = fault_tx.send(Some(reason));
                     }
@@ -3431,8 +3241,7 @@ impl AcpSession {
                             let reason = format!("ACP TurnTerminal control emit faulted: {err}");
                             pub_queue.mark_faulted();
                             let _ = reader_cancel_tx.send(true);
-                            writer_timeout_fence.close();
-                            pending_cleanup.fail_all(&reason).await;
+                            sdk.close_transport();
                             emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true)
                                 .await;
                             let _ = fault_tx.send(Some(reason));
@@ -3447,8 +3256,7 @@ impl AcpSession {
                             .to_string();
                     pub_queue.mark_faulted();
                     let _ = reader_cancel_tx.send(true);
-                    writer_timeout_fence.close();
-                    pending_cleanup.fail_all(&reason).await;
+                    sdk.close_transport();
                     emit_fault_bounded(&control_tx, fence, reason.clone(), true).await;
                     let _ = fault_tx.send(Some(reason));
                 }
@@ -3468,16 +3276,15 @@ impl AcpSession {
         files: &[crate::PromptFile],
     ) -> DriverResult<()> {
         let blocks = self.prompt_blocks(text, mentions, files)?;
-        let rpc_id = self.next_rpc_id();
         // Subscribe BEFORE sending the JSON-RPC frame so a fast handoff (<1ms) cannot race.
         let handoff_notified = self.steer_handoff_notify.notified();
         tokio::pin!(handoff_notified);
         handoff_notified.as_mut().enable();
 
-        let (rx, finalizer_guard) = {
+        let (rpc_id, rx, finalizer_guard) = {
             let _permit = self.dispatch_permit.lock().await;
             {
-                let mut norm = self.normalizer.lock().await;
+                let norm = self.normalizer.lock().await;
                 if norm.downgrade_fenced {
                     return Err(DriverError::PolicyViolation(
                         "ACP session is fenced during/after FullControl downgrade; steer blocked until settled or relaunched"
@@ -3490,43 +3297,20 @@ impl AcpSession {
                         active: norm.active_turn_id.clone(),
                     });
                 }
-                norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
             }
-            let rx = match self.pending_rpcs.insert(rpc_id.clone()).await {
-                Ok(rx) => rx,
-                Err(err) => {
-                    self.normalizer
-                        .lock()
-                        .await
-                        .in_flight_prompt_rpcs
-                        .remove(&rpc_id);
-                    return Err(err);
-                }
-            };
-            let finalizer_guard = self.prompt_barrier.register(rpc_id.clone());
-            if let Err(err) = self
-                .writer
-                .send_json(&AcpRequest {
-                    jsonrpc: "2.0",
-                    id: rpc_id.clone(),
-                    method: "session/prompt",
-                    params: json!({
-                        "sessionId": self.session_id,
-                        "prompt": blocks,
-                    }),
-                })
+            let (rpc_id, rx, finalizer_guard) = self.sdk.start_prompt_rpc(
+                json!({
+                    "sessionId": self.session_id,
+                    "prompt": blocks,
+                }),
+                &self.prompt_barrier,
+            )?;
+            self.normalizer
+                .lock()
                 .await
-            {
-                drop(finalizer_guard);
-                self.pending_rpcs.remove(&rpc_id).await;
-                self.normalizer
-                    .lock()
-                    .await
-                    .in_flight_prompt_rpcs
-                    .remove(&rpc_id);
-                return Err(err);
-            }
-            (rx, finalizer_guard)
+                .in_flight_prompt_rpcs
+                .insert(rpc_id.clone());
+            (rpc_id, rx, finalizer_guard)
         };
 
         if confirm {
@@ -3602,11 +3386,7 @@ impl AcpSession {
                     });
                 }
             }
-            let ids: Vec<AcpRequestId> = norm
-                .revoke_all_pending_permissions()
-                .into_iter()
-                .map(|k| AcpRequestId::from(&k))
-                .collect();
+            let ids = norm.revoke_all_pending_permissions();
             // P0.4: Advance `turn_epoch` AND set `cancel_in_progress = true` IMMEDIATELY before
             // sending `session/cancel` so both queued auto-grants AND permission requests arriving
             // mid-cancel are cancelled immediately until lead settlement completes!
@@ -3618,20 +3398,9 @@ impl AcpSession {
             (ids, tid)
         };
 
-        self.writer
-            .send_json(&AcpNotification {
-                jsonrpc: "2.0",
-                method: "session/cancel",
-                params: json!({ "sessionId": self.session_id }),
-            })
-            .await?;
-
-        for pid in pending_ids {
-            let _ = self
-                .writer
-                .send_json(&build_acp_permission_cancelled_reply(pid))
-                .await;
-        }
+        self.sdk
+            .send_notification("session/cancel", json!({ "sessionId": self.session_id }))?;
+        self.sdk.revoke_permission_responders(&pending_ids, true);
 
         // P1.2 + P1.10: If a lead turn was active, await native prompt settlement and propagate
         // the EXACT observed native outcome (never fabricating `Cancelled` on timeout/failure)!
@@ -3914,26 +3683,18 @@ impl DriverSession for AcpSession {
                     .await?;
                 }
                 "acp:model" | "/model" => {
-                    let rid = self.next_rpc_id();
-                    let result = call_rpc_with_timeout(
-                        &self.writer,
-                        &self.pending_rpcs,
-                        rid.clone(),
-                        &AcpRequest {
-                            jsonrpc: "2.0",
-                            id: rid,
-                            method: "session/set_config_option",
-                            params: json!({
+                    let result = self
+                        .sdk
+                        .call_rpc(
+                            "session/set_config_option",
+                            json!({
                                 "sessionId": self.session_id,
                                 "configId": "model",
                                 "value": args.trim(),
                             }),
-                        },
-                        ACP_RPC_TIMEOUT,
-                        false,
-                        "session/set_config_option",
-                    )
-                    .await?;
+                            ACP_RPC_TIMEOUT,
+                        )
+                        .await?;
                     let mut norm = self.normalizer.lock().await;
                     norm.requested_model = args.trim().to_owned();
                     norm.actual_model = acp_reported_model(&result);
@@ -3991,22 +3752,28 @@ impl DriverSession for AcpSession {
                     write_state: Arc::clone(&write_state),
                 };
 
-                let rpc_id = AcpRequestId::from(&native_request_id);
-                let reply = match selected_option {
-                    Some(opt_id) => build_acp_permission_selected_reply(rpc_id, opt_id),
-                    None => build_acp_permission_cancelled_reply(rpc_id),
+                let result_val = match selected_option {
+                    Some(opt_id) => {
+                        json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
+                    }
+                    None => json!({ "outcome": { "outcome": "cancelled" } }),
                 };
 
                 let write_res = self
-                    .writer
-                    .send_json_authorized_tracked(&reply, Arc::clone(&write_state), move || {
-                        if revoked_flag.load(Ordering::Acquire) {
-                            return Err(DriverError::ApprovalRejected(
-                                "ACP permission invalidated before OS pipe write".into(),
-                            ));
-                        }
-                        Ok(())
-                    })
+                    .sdk
+                    .respond_permission_authorized(
+                        &native_request_id,
+                        result_val,
+                        Arc::clone(&write_state),
+                        Box::new(move || {
+                            if revoked_flag.load(Ordering::Acquire) {
+                                return Err(DriverError::ApprovalRejected(
+                                    "ACP permission invalidated before OS pipe write".into(),
+                                ));
+                            }
+                            Ok(())
+                        }),
+                    )
                     .await;
 
                 let mut norm = self.normalizer.lock().await;
@@ -4170,24 +3937,16 @@ impl DriverSession for AcpSession {
             }
             DriverRequest::Shutdown => {
                 self.subagent_tailers.stop_all().await;
-                self.writer.enter_draining();
+                self.sdk.writer().enter_draining();
                 if self.supports_close {
-                    let rid = self.next_rpc_id();
-                    let _ = call_rpc_with_timeout(
-                        &self.writer,
-                        &self.pending_rpcs,
-                        rid.clone(),
-                        &AcpRequest {
-                            jsonrpc: "2.0",
-                            id: rid,
-                            method: "session/close",
-                            params: json!({ "sessionId": self.session_id }),
-                        },
-                        Duration::from_secs(5),
-                        true,
-                        "session/close",
-                    )
-                    .await;
+                    let _ = self
+                        .sdk
+                        .call_rpc_even_if_draining(
+                            "session/close",
+                            json!({ "sessionId": self.session_id }),
+                            Duration::from_secs(5),
+                        )
+                        .await;
                 }
             }
         }
@@ -4197,27 +3956,18 @@ impl DriverSession for AcpSession {
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
         self.subagent_tailers.stop_all().await;
         let _ = self.reader_cancel_tx.send(true);
-        self.writer.close();
-        self.normalizer
+        let revoked_ids = self
+            .normalizer
             .lock()
             .await
             .revoke_all_pending_permissions();
-        self.pending_rpcs.fail_all("session killed").await;
+        self.sdk.revoke_permission_responders(&revoked_ids, false);
         self.publisher_task
             .lock()
             .await
             .abort_and_join_bounded(Duration::from_millis(250))
             .await;
-        self.reader_task
-            .lock()
-            .await
-            .abort_and_join_bounded(Duration::from_millis(250))
-            .await;
-        self.writer_task
-            .lock()
-            .await
-            .join_or_abort_bounded(Duration::from_millis(250), Duration::from_millis(100))
-            .await;
+        self.sdk.close_and_join().await;
         let mut guard = self.process_handles.lock().await;
         let proof = if let Some(ref mut handles) = *guard {
             let p = handles
@@ -4405,28 +4155,109 @@ fn acp_smart_approval(modes: &Value) -> acr_core::approval_modes::SmartApproval 
 }
 
 async fn set_acp_native_mode(
-    writer: &NdjsonWriterHandle,
-    pending: &PendingRpcTable<AcpRequestId>,
-    next: &AtomicI64,
+    sdk: &AcpSdkClient,
     session: &str,
     mode: &str,
 ) -> DriverResult<Value> {
-    let id = AcpRequestId::Int(next.fetch_add(1, Ordering::Relaxed));
-    call_rpc_with_timeout(
-        writer,
-        pending,
-        id.clone(),
-        &AcpRequest {
-            jsonrpc: "2.0",
-            id,
-            method: "session/set_mode",
-            params: json!({"sessionId": session, "modeId": mode}),
-        },
-        ACP_RPC_TIMEOUT,
-        false,
+    sdk.call_rpc(
         "session/set_mode",
+        json!({"sessionId": session, "modeId": mode}),
+        ACP_RPC_TIMEOUT,
     )
     .await
+}
+
+fn collect_model_context_windows(models_val: Option<&Value>, out: &mut BTreeMap<String, u64>) {
+    let Some(available) = models_val
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for model in available.iter().take(64) {
+        let Some(id) = model.get("modelId").and_then(Value::as_str) else {
+            continue;
+        };
+        let window = model
+            .pointer("/_meta/totalContextTokens")
+            .and_then(Value::as_u64)
+            .filter(|&w| w > 0);
+        if let Some(w) = window {
+            out.insert(id.to_string(), w);
+        }
+    }
+}
+
+fn collect_model_efforts_from_model_state(
+    models_val: Option<&Value>,
+    out: &mut BTreeMap<String, Vec<String>>,
+) {
+    let Some(available) = models_val
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for model in available.iter().take(64) {
+        let Some(id) = model.get("modelId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(efforts) = model
+            .pointer("/_meta/reasoningEfforts")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let parsed: Vec<String> = efforts
+            .iter()
+            .take(16)
+            .filter_map(|v| crate::health::model_field(Some(v), 80))
+            .collect();
+        if !parsed.is_empty() {
+            out.entry(id.to_string()).or_insert(parsed);
+        }
+    }
+}
+
+fn acp_probe_details_with_init(
+    init: &AcpInitializeResult,
+    session: &Value,
+    usage: Option<&Value>,
+    model_efforts: Option<&BTreeMap<String, Vec<String>>>,
+) -> crate::health::ProbeDetails {
+    let mut merged_efforts = model_efforts.cloned().unwrap_or_default();
+    collect_model_efforts_from_model_state(session.get("models"), &mut merged_efforts);
+    collect_model_efforts_from_model_state(
+        init.meta.as_ref().and_then(|m| m.get("modelState")),
+        &mut merged_efforts,
+    );
+    let efforts_ref = (!merged_efforts.is_empty()).then_some(&merged_efforts);
+    let mut details = acp_probe_details(session, usage, efforts_ref);
+    if details.models.is_empty() {
+        // Fallback to `initialize._meta.modelState` / `session.models` when `configOptions` is absent.
+        let model_state = session
+            .get("models")
+            .or_else(|| init.meta.as_ref().and_then(|m| m.get("modelState")));
+        if let Some(state) = model_state {
+            let current_id = state.get("currentModelId").and_then(Value::as_str);
+            if let Some(available) = state.get("availableModels").and_then(Value::as_array) {
+                details.models = available
+                    .iter()
+                    .take(64)
+                    .filter_map(|entry| {
+                        let id = entry.get("modelId").and_then(Value::as_str);
+                        let is_default = id.is_some() && id == current_id;
+                        let levels = id
+                            .and_then(|id| merged_efforts.get(id))
+                            .cloned()
+                            .unwrap_or_default();
+                        crate::health::model_option(entry, "modelId", "name", is_default, levels)
+                    })
+                    .collect();
+            }
+        }
+    }
+    details
 }
 
 fn acp_probe_details(
