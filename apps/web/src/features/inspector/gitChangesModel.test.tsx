@@ -123,6 +123,11 @@ export function runGitChangesModelTests(): { passed: number } {
   );
   assert(menu.extra.length === 1 && menu.extra[0]?.label === translate("en", "changes.openInViewer"), "adds Open in Diff Viewer");
   assert(changedFileMenu(t, { path: "a.bin", projectId: "proj-1" }).extra.length === 0, "no viewer entry without a viewer target");
+  const binarySeatMenu = changedFileMenu(t, { path: "assets/logo.png", projectId: "proj-1", seatId: "seat-1", viewerTarget: null });
+  assert(
+    binarySeatMenu.target.kind === "file" && binarySeatMenu.target.seatId === "seat-1" && binarySeatMenu.extra.length === 0,
+    "binary/pruned file menu retains seat checkout scope while omitting Open in Diff Viewer",
+  );
   const caps = richMenuCapabilitiesFor({
     workbenchHosted: true,
     transportMode: "tauri",

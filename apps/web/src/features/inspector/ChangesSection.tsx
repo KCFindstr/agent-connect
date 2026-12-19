@@ -21,6 +21,7 @@ import {
   GitFileActionButtons,
   GitWorkingTreeHeader,
   splitWorkingTreeFiles,
+  subscribeWorkingTreeChanged,
   useGitActionRunner,
   type WorkingTreeScopedFile,
 } from "./GitActionsBar";
@@ -75,8 +76,15 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
   useEffect(() => {
     if (!active) return undefined;
-    return getClient().subscribe((event) => { if (event.kind === "desktop_resynced") refresh(); });
-  }, [active, refresh]);
+    const unsubClient = getClient().subscribe((event) => { if (event.kind === "desktop_resynced") refresh(); });
+    const unsubTree = subscribeWorkingTreeChanged((changedProjectId, changedSeatId) => {
+      if (changedProjectId === projectId && changedSeatId === seatId) refresh();
+    });
+    return () => {
+      unsubClient();
+      unsubTree();
+    };
+  }, [active, projectId, seatId, refresh]);
   useEffect(() => {
     if (!active) return undefined;
     let cancelled = false;
@@ -235,7 +243,13 @@ export function TurnGroup({
               load={() => calls.getTurnFileDiff({ seatId, turnId: turn.turnId, path: file.path })}
               reviewKey={diffReviewKey(seatId, turn.turnId, file.path)}
               projectId={projectId}
-              viewerTarget={{ projectId, seatId, relPath: file.path, source: { kind: "turn", turnId: turn.turnId } }}
+              viewerTarget={{
+                projectId,
+                seatId,
+                relPath: file.path,
+                ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+                source: { kind: "turn", turnId: turn.turnId },
+              }}
             />
           ))}
         </ul>
@@ -344,7 +358,13 @@ function ScopedFileList({
                 : projectDiffReviewKey(projectId, entry.file.path, scope)
             }
             projectId={projectId}
-            viewerTarget={{ projectId, relPath: entry.file.path, source: { kind: "worktree", scope }, ...(seatId ? { seatId } : {}) }}
+            viewerTarget={{
+              projectId,
+              relPath: entry.file.path,
+              ...(entry.oldPath ? { oldPath: entry.oldPath } : {}),
+              source: { kind: "worktree", scope },
+              ...(seatId ? { seatId } : {}),
+            }}
             actions={
               <GitFileActionButtons
                 file={entry.file}

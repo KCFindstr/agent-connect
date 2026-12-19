@@ -34,6 +34,7 @@ export function runHighlightCodeTests(): { passed: number } {
     const paths: Array<[string, string]> = [
       ["src/App.tsx", "tsx"], ["crates\\core\\src\\lib.rs", "rust"], ["Dockerfile", "dockerfile"], ["deploy/Dockerfile.dev", "dockerfile"],
       ["Gemfile", "ruby"], ["Cargo.lock", "toml"], ["main.GO", "go"], ["scripts/run.ps1", "powershell"], ["README", "plain"], ["dir/", "plain"],
+      ["constructor", "plain"], ["src/toString", "plain"], ["__proto__", "plain"],
     ];
     for (const [path, lang] of paths) assert(languageForPath(path) === lang, `${path} -> ${lang}`);
     passed += 1;

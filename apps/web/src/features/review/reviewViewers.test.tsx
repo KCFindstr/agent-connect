@@ -34,13 +34,13 @@ export function runReviewViewersTests(): { passed: number } {
   const modeOnly = renderToStaticMarkup(<DiffBlock unifiedDiff={"diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"} />);
   assert(modeOnly.includes("new mode 100755"), "header-only diffs without hunks stay visible");
   const reviewable = renderToStaticMarkup(<DiffBlock unifiedDiff={DIFF} reviewTarget={{ reviewKey: "diff:test", title: "x.ts", relPath: "x.ts" }} />);
-  assert(reviewable.includes('data-side="old" data-review-line="9"') && reviewable.includes('data-side="new" data-review-line="12"'), "a deleted line and its replacement have distinct interactive anchors");
+  assert(reviewable.includes('data-side="old" data-review-line="3"') && reviewable.includes('data-side="new" data-review-line="6"'), "a deleted line and its replacement have distinct interactive anchors");
   assert(!reviewable.includes('data-line="0"'), "header rows are not commentable");
 
   const SPLIT = "--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,3 @@\n const keep = 1;\n-const total = 1;\n+const total = 2;\n+extra();\n";
   const split = renderToStaticMarkup(<DiffBlock unifiedDiff={SPLIT} defaultLayout="split" reviewTarget={{ reviewKey: "diff:split", title: "x.ts", relPath: "x.ts" }} />);
   assert(split.includes("rc-diff-row--split") && split.includes('data-kind="empty"'), "split layout pairs rows and pads the shorter side");
-  assert(split.includes('data-cell-line="9"') && split.includes('data-cell-line="12"') && split.includes('data-side="old" data-review-line="9"'), "both split sides are commentable");
+  assert(split.includes('data-cell-line="3"') && split.includes('data-cell-line="6"') && split.includes('data-side="old" data-review-line="3"'), "both split sides are commentable");
   assert(split.includes('class="hl-keyword"') && split.includes("rc-diff-word"), "split rows carry syntax colour and word emphasis");
   assert(split.includes('data-change="0"') && split.includes("TypeScript"), "change anchors and language badge render");
 

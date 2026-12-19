@@ -288,6 +288,7 @@ interface RowCallbacks {
 
 interface UnifiedRowProps extends RowCallbacks {
   line: DiffHunkLine;
+  slotIndex: number;
   tokens: readonly PaintedToken[];
   reveal: boolean;
   change: number | undefined;
@@ -295,9 +296,9 @@ interface UnifiedRowProps extends RowCallbacks {
   commented: boolean;
 }
 
-const UnifiedRow = memo(function UnifiedRow({ line, tokens, reveal, change, commentable, selected, commented, onGutterPointerDown, onGutterPointerEnter }: UnifiedRowProps): ReactElement {
-  const oldTarget = commentable && line.oldLine !== null ? viewerLine(line.index, "old") : null;
-  const newTarget = commentable && line.newLine !== null ? viewerLine(line.index, "new") : null;
+const UnifiedRow = memo(function UnifiedRow({ line, slotIndex, tokens, reveal, change, commentable, selected, commented, onGutterPointerDown, onGutterPointerEnter }: UnifiedRowProps): ReactElement {
+  const oldTarget = commentable && line.oldLine !== null ? viewerLine(slotIndex, "old") : null;
+  const newTarget = commentable && line.newLine !== null ? viewerLine(slotIndex, "new") : null;
   return (
     <div
       className={cx("rc-diff-row", rowClass(line))}
@@ -343,7 +344,7 @@ const GapRow = memo(function GapRow({ view, onExpand }: { view: DiffGapView; onE
       </span>
       <span className="rc-diff-gap-label">
         <span aria-hidden="true">···</span> {t(hidden === 1 ? "diff.gap.hidden.one" : "diff.gap.hidden", { count: hidden })} <span aria-hidden="true">···</span>
-        {section ? <span className="rc-diff-gap-section">{section}</span> : null}
+        {section ? <span className="rc-diff-gap-section"><BidiSafeText text={section} /></span> : null}
       </span>
     </div>
   );
@@ -352,15 +353,16 @@ const GapRow = memo(function GapRow({ view, onExpand }: { view: DiffGapView; onE
 interface SplitCellProps extends RowCallbacks {
   side: DiffSide;
   line: DiffHunkLine | null;
+  slotIndex: number | null;
   tokens: readonly PaintedToken[] | null;
   reveal: boolean;
   selected: boolean;
   commented: boolean;
 }
 
-function SplitCell({ side, line, tokens, reveal, commentable, selected, commented, onGutterPointerDown, onGutterPointerEnter }: SplitCellProps): ReactElement {
+function SplitCell({ side, line, slotIndex, tokens, reveal, commentable, selected, commented, onGutterPointerDown, onGutterPointerEnter }: SplitCellProps): ReactElement {
   const number = line === null ? null : side === "old" ? line.oldLine : line.newLine;
-  const target = commentable && line !== null && number !== null ? viewerLine(line.index, side) : null;
+  const target = commentable && line !== null && number !== null && slotIndex !== null ? viewerLine(slotIndex, side) : null;
   const kind = line === null ? "empty" : line.kind;
   return (
     <>
@@ -393,13 +395,14 @@ interface SplitRowProps extends RowCallbacks {
   row: DiffSplitRow;
   model: DiffModel;
   gaps: ReadonlyMap<number, DiffGapView>;
+  slotByIndex: ReadonlyMap<number, number>;
   findRanges: ReadonlyMap<number, readonly FindRange[]>;
   onExpand: (gap: DiffGap, direction: GapDirection) => void;
   selectedRange: SelectedRange;
   commentedLines: ReadonlySet<number> | undefined;
 }
 
-function SplitRow({ row, model, gaps, findRanges, onExpand, selectedRange, commentedLines, ...callbacks }: SplitRowProps): ReactElement {
+function SplitRow({ row, model, gaps, slotByIndex, findRanges, onExpand, selectedRange, commentedLines, ...callbacks }: SplitRowProps): ReactElement {
   if (row.kind === "full") {
     const gap = gaps.get(row.line.index);
     if (gap) return <GapRow view={gap} onExpand={onExpand} />;
@@ -425,9 +428,10 @@ function SplitRow({ row, model, gaps, findRanges, onExpand, selectedRange, comme
       </div>
     );
   }
-  const slot = (line: DiffHunkLine | null, side: DiffSide): number | null => (line === null ? null : viewerLine(line.index, side));
-  const oldSlot = slot(row.old, "old");
-  const newSlot = slot(row.new, "new");
+  const oldPos = row.old !== null ? (slotByIndex.get(row.old.index) ?? null) : null;
+  const newPos = row.new !== null ? (slotByIndex.get(row.new.index) ?? null) : null;
+  const oldSlot = oldPos !== null && row.old?.oldLine !== null ? viewerLine(oldPos, "old") : null;
+  const newSlot = newPos !== null && row.new?.newLine !== null ? viewerLine(newPos, "new") : null;
   const commentable = callbacks.commentable;
   const cellTokens = (line: DiffHunkLine | null): readonly PaintedToken[] | null =>
     line ? paint(lineTokens(model, line), findRanges.get(line.index)) : null;
@@ -440,6 +444,7 @@ function SplitRow({ row, model, gaps, findRanges, onExpand, selectedRange, comme
       <SplitCell
         side="old"
         line={row.old}
+        slotIndex={oldPos}
         tokens={cellTokens(row.old)}
         reveal={model.reveal}
         selected={inSelection(selectedRange, oldSlot)}
@@ -449,6 +454,7 @@ function SplitRow({ row, model, gaps, findRanges, onExpand, selectedRange, comme
       <SplitCell
         side="new"
         line={row.new}
+        slotIndex={newPos}
         tokens={cellTokens(row.new)}
         reveal={model.reveal}
         selected={inSelection(selectedRange, newSlot)}
@@ -541,7 +547,14 @@ function visibleDiffLines(lines: readonly DiffHunkLine[]): readonly DiffHunkLine
   return lines.slice(start);
 }
 
-function buildDiffModel(allLines: readonly DiffHunkLine[], unifiedDiff: string, path: string | undefined, context: FullFileContext | null): DiffModel {
+function buildDiffModel(
+  allLines: readonly DiffHunkLine[],
+  unifiedDiff: string,
+  path: string | undefined,
+  context: FullFileContext | null,
+  oldText: string | null,
+  newText: string | null,
+): DiffModel {
   let syntax: Map<number, HighlightToken[]> | null = null;
   const hunkSyntax = (): Map<number, HighlightToken[]> => (syntax ??= highlightDiffLines(allLines, path));
   const inline = inlineChangesForLines(allLines);
@@ -556,12 +569,15 @@ function buildDiffModel(allLines: readonly DiffHunkLine[], unifiedDiff: string, 
     const ranges = inline.get(line.index);
     if (base || ranges) tokens.set(line.index, overlayInlineRanges(base ?? [{ kind: "plain", text: diffLineContent(line) }], ranges));
   }
+  const reveal =
+    hasHiddenControls(unifiedDiff) ||
+    (context !== null && ((oldText !== null && hasHiddenControls(oldText)) || (newText !== null && hasHiddenControls(newText))));
   return {
     tokens,
     context,
     added,
     removed,
-    reveal: hasHiddenControls(unifiedDiff),
+    reveal,
     digits: context
       ? Math.max(2, String(Math.max(context.oldLines.length, context.newLines.length)).length)
       : digitsFor(allLines),
@@ -586,15 +602,24 @@ interface DiffView {
 
 const NO_GAPS: ReadonlyMap<number, DiffGapView> = new Map();
 
-function useDiffView(allLines: readonly DiffHunkLine[], unifiedDiff: string, path: string | undefined, contents: DiffSideContents | null): DiffView {
+function useDiffView(
+  allLines: readonly DiffHunkLine[],
+  unifiedDiff: string,
+  path: string | undefined,
+  contents: DiffSideContents | null,
+  ignoreWhitespace = false,
+): DiffView {
   const oldText = contents?.oldText ?? null;
   const newText = contents?.newText ?? null;
   const hasContents = contents != null && (oldText !== null || newText !== null);
   const context = useMemo(
-    () => (hasContents ? buildFullFileContext(allLines, oldText, newText, diffLanguage(allLines, path)) : null),
-    [hasContents, allLines, oldText, newText, path],
+    () => (hasContents ? buildFullFileContext(allLines, oldText, newText, diffLanguage(allLines, path), ignoreWhitespace) : null),
+    [hasContents, allLines, oldText, newText, path, ignoreWhitespace],
   );
-  const model = useMemo(() => buildDiffModel(allLines, unifiedDiff, path, context), [allLines, unifiedDiff, path, context]);
+  const model = useMemo(
+    () => buildDiffModel(allLines, unifiedDiff, path, context, oldText, newText),
+    [allLines, unifiedDiff, path, context, oldText, newText],
+  );
   // Expansion belongs to one patch: a refresh or a whitespace toggle starts collapsed again.
   const [expansion, setExpansion] = useState<{ owner: FullFileContext | null; state: GapExpansionState }>({ owner: null, state: {} });
   const state = expansion.owner === context ? expansion.state : {};
@@ -772,6 +797,7 @@ function DiffSurface({
   const wrap = wrapChoice ?? layout === "split";
   const [current, setCurrent] = useState(-1);
   const { model, lines, gaps, changeStarts, changeCount, expand } = view;
+  const slotByIndex = useMemo(() => new Map(lines.map((line, pos) => [line.index, pos])), [lines]);
   const splitRows = useMemo(() => (layout === "split" ? buildSplitRows(lines) : null), [layout, lines]);
   const widths = useMemo(() => (splitRows ? splitWidths(splitRows) : null), [splitRows]);
   const findRows = useMemo(() => (fullViewer ? diffFindRows(lines) : []), [fullViewer, lines]);
@@ -861,6 +887,7 @@ function DiffSurface({
               row={row}
               model={model}
               gaps={gaps}
+              slotByIndex={slotByIndex}
               findRanges={find.ranges}
               onExpand={expand}
               selectedRange={selectedRange}
@@ -868,14 +895,15 @@ function DiffSurface({
               {...callbacks}
             />
           ))
-        : lines.map((line) => {
+        : lines.map((line, pos) => {
             const gap = gaps.get(line.index);
             if (gap) return <GapRow key={line.index} view={gap} onExpand={expand} />;
-            const slots = [line.oldLine !== null ? viewerLine(line.index, "old") : null, line.newLine !== null ? viewerLine(line.index, "new") : null];
+            const slots = [line.oldLine !== null ? viewerLine(pos, "old") : null, line.newLine !== null ? viewerLine(pos, "new") : null];
             return (
               <UnifiedRow
                 key={line.index}
                 line={line}
+                slotIndex={pos}
                 tokens={paint(lineTokens(model, line), find.ranges.get(line.index))}
                 reveal={model.reveal}
                 change={changeStarts.get(line.index)}
@@ -929,12 +957,11 @@ function DiffSurface({
 
 type CommentRange = Pick<DraftLineComment, "startLine" | "endLine" | "diffSides">;
 
-/** Maps review slots to file lines and back, over the rows currently rendered (revealed context included). */
-function diffRanges(lines: readonly DiffHunkLine[]) {
-  const byIndex = new Map<number, DiffHunkLine>();
-  for (const line of lines) byIndex.set(line.index, line);
+/** Maps display-ordered review slots to file lines and back, over the rows currently rendered (revealed context included). */
+export function diffRanges(lines: readonly DiffHunkLine[]) {
   const position = (viewer: number) => {
-    const row = byIndex.get(Math.floor((viewer - 1) / 2));
+    const pos = Math.floor((viewer - 1) / 2);
+    const row = pos >= 0 && pos < lines.length ? lines[pos] : undefined;
     return viewer % 2
       ? { side: "old" as const, line: row?.oldLine }
       : { side: "new" as const, line: row?.newLine };
@@ -949,10 +976,14 @@ function diffRanges(lines: readonly DiffHunkLine[]) {
     toViewerRange(comment: CommentRange): CommentRange | null {
       const sides = comment.diffSides;
       if (!sides) return null;
-      const locate = (line: number, side: DiffSide) => lines.find((row) => (side === "old" ? row.oldLine : row.newLine) === line)?.index;
+      const locate = (line: number, side: DiffSide): number | undefined => {
+        const pos = lines.findIndex((row) => (side === "old" ? row.oldLine : row.newLine) === line);
+        return pos >= 0 ? pos : undefined;
+      };
       const start = locate(comment.startLine, sides.start);
       const end = locate(comment.endLine, sides.end);
-      return start === undefined || end === undefined ? null
+      return start === undefined || end === undefined
+        ? null
         : { startLine: viewerLine(start, sides.start), endLine: viewerLine(end, sides.end), diffSides: sides };
     },
   };
@@ -973,7 +1004,7 @@ function ReviewableDiff({ reviewTarget, ...props }: SurfaceInput & { reviewTarge
     reviewKey,
     target,
     containerRef: bodyRef,
-    contentKey: props.unifiedDiff,
+    contentKey: `${props.unifiedDiff}\u0000${props.view.lines.length}`,
     allowGutterTarget: props.layout === "split" ? sameSplitSide : undefined,
     ...ranges,
   });
@@ -1019,7 +1050,7 @@ export function DiffBlock({
     [controlledLayout, onLayoutChange],
   );
   const allLines = useMemo(() => parseUnifiedDiffLines(props.unifiedDiff), [props.unifiedDiff]);
-  const view = useDiffView(allLines, props.unifiedDiff, path ?? reviewTarget?.relPath, contents);
+  const view = useDiffView(allLines, props.unifiedDiff, path ?? reviewTarget?.relPath, contents, Boolean(props.ignoreWhitespace));
   if (reviewTarget) return <ReviewableDiff {...props} view={view} layout={layout} onLayout={onLayout} reviewTarget={reviewTarget} />;
   return <PlainDiff {...props} view={view} layout={layout} onLayout={onLayout} />;
 }

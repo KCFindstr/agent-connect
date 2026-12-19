@@ -17,7 +17,7 @@ import { useSeat, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { GuildMenuItem } from "../../ui";
 import { GuildBadge, GuildButton } from "../../ui";
-import { useGitActionRunner } from "../inspector/GitActionsBar";
+import { splitWorkingTreeFiles, useGitActionRunner, type WorkingTreeScopedFile } from "../inspector/GitActionsBar";
 import { writeClipboardText } from "../shared/clipboard";
 import type { DiffCommands, DiffLayout, DiffSideContents } from "../shared/DiffBlock";
 import { DiffBlock, diffKeyCommand } from "../shared/DiffBlock";
@@ -75,32 +75,53 @@ function usableContents(contents: DiffFileContents | null): DiffSideContents | n
   };
 }
 
-/** Stage (from Unstaged) or Unstage (from Staged), then reopen this file's diff on the side it moved to. */
+/** Stage (from Unstaged) or Unstage (from Staged), then follow the file if it still has a change in the opposite scope. */
 function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null; onMutated: () => void }): ReactElement | null {
   const { t } = useI18n();
   const repo = useMemo(() => ({ projectId: target.projectId, ...(target.seatId ? { seatId: target.seatId } : {}) }), [target.projectId, target.seatId]);
-  const { busy, run } = useGitActionRunner(repo, onMutated);
+  const noop = useCallback(() => {}, []);
+  const { busy, run } = useGitActionRunner(repo, noop);
   const source = target.source;
   if (source.kind !== "worktree" || source.scope === "combined") return null;
   const staging = source.scope === "unstaged";
   const label = staging ? t("git.stage") : t("git.unstage");
   const toggle = async (): Promise<void> => {
-    const paths = oldPath ? [target.relPath, oldPath] : [target.relPath];
-    const ok = await run(staging ? { kind: "stage_files", paths: [target.relPath] } : { kind: "unstage_files", paths });
+    const unstagePaths = oldPath && oldPath !== target.relPath ? [target.relPath, oldPath] : [target.relPath];
+    const ok = await run(staging ? { kind: "stage_files", paths: [target.relPath] } : { kind: "unstage_files", paths: unstagePaths });
     if (!ok) return;
+    const nextScope = staging ? "staged" : "unstaged";
+    let matched: WorkingTreeScopedFile | null = null;
+    try {
+      const tree = await getClient().getWorkingTreeChanges(repo);
+      const candidates = splitWorkingTreeFiles(tree.files)[nextScope];
+      matched =
+        candidates.find((entry) => entry.file.path === target.relPath) ??
+        candidates.find(
+          (entry) =>
+            entry.oldPath === target.relPath ||
+            (oldPath !== null && (entry.file.path === oldPath || entry.oldPath === oldPath)),
+        ) ??
+        null;
+    } catch {
+      onMutated();
+      return;
+    }
     const ui = useUiStore.getState();
     const group = findWorkbenchTabGroup(ui.workbench, tab.id);
-    ui.openWorkbenchTab(
-      {
-        kind: "diff",
-        title: tab.title,
-        projectId: target.projectId,
-        relPath: target.relPath,
-        diffSource: { kind: "worktree", scope: staging ? "staged" : "unstaged" },
-        ...(target.seatId ? { seatId: target.seatId } : {}),
-      },
-      { preview: false, ...(group ? { groupId: group.id } : {}) },
-    );
+    if (matched) {
+      ui.openWorkbenchTab(
+        {
+          kind: "diff",
+          title: pathBasename(matched.file.path),
+          projectId: target.projectId,
+          relPath: matched.file.path,
+          ...(matched.oldPath ? { oldPath: matched.oldPath } : {}),
+          diffSource: { kind: "worktree", scope: nextScope },
+          ...(target.seatId ? { seatId: target.seatId } : {}),
+        },
+        { preview: false, ...(group ? { groupId: group.id } : {}) },
+      );
+    }
     if (group) useUiStore.getState().closeWorkbenchTab(group.id, tab.id);
   };
   return (
@@ -116,9 +137,11 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const seat = useSeat(tab.seatId ?? null);
   const git = target !== null && diffSourceIsGit(target.source);
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const ws = git && ignoreWhitespace;
   const baseKey = target ? `diff\u0001${target.projectId}\u0001${target.seatId ?? ""}\u0001${diffSourceKey(target.source)}\u0001${target.relPath}` : "";
-  const query = useClientQuery(`${baseKey}${ws ? "\u0001w" : ""}`, target !== null, (client) =>
+  const syncKey = `${baseKey}${ws ? "\u0001w" : ""}\u0001${refreshNonce}`;
+  const query = useClientQuery(syncKey, target !== null, (client) =>
     target ? loadDiffTarget(client, target, { ignoreWhitespace: ws }) : Promise.reject(new Error("missing diff target")),
   );
   const { reload } = query;
@@ -131,18 +154,24 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const diff = query.data ?? (lastRef.current?.key === baseKey ? lastRef.current.diff : null);
 
   const hasPatch = diff !== null && !diff.pruned && diff.diff.trim() !== "";
-  const oldPath = useMemo(() => (target && diff ? diffOldPath(diff.diff, target.relPath) : null), [target, diff]);
+  const oldPath = useMemo(() => {
+    if (!target) return null;
+    if (target.oldPath && target.oldPath !== target.relPath) return target.oldPath;
+    return diff ? diffOldPath(diff.diff, target.relPath) : null;
+  }, [target, diff]);
+  const canLoadContents = git && query.data !== null && hasPatch && !diff.truncated && query.error === null;
   const contentsQuery = useClientQuery(
-    `diff-contents\u0001${baseKey}\u0001${oldPath ?? ""}`,
-    git && hasPatch,
+    `diff-contents\u0001${syncKey}\u0001${oldPath ?? ""}`,
+    canLoadContents,
     (client) => (target ? loadDiffContents(client, target, oldPath) : null) ?? Promise.reject(new Error("no contents for this diff")),
   );
-  const contents = useMemo(() => usableContents(contentsQuery.data), [contentsQuery.data]);
-  const reloadContents = contentsQuery.reload;
+  const contents = useMemo(
+    () => (canLoadContents && contentsQuery.error === null ? usableContents(contentsQuery.data) : null),
+    [canLoadContents, contentsQuery.data, contentsQuery.error],
+  );
   const refresh = useCallback(() => {
-    reload();
-    reloadContents();
-  }, [reload, reloadContents]);
+    setRefreshNonce((n) => n + 1);
+  }, []);
 
   // A running turn keeps rewriting its diff: follow it while this tab is open.
   const turnSeat = target?.source.kind === "turn" ? target.seatId : undefined;

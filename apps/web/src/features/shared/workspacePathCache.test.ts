@@ -122,8 +122,13 @@ export async function runWorkspacePathCacheTests(): Promise<{ passed: number }> 
       assert(projectId, "demo snapshot has a project");
       assert(demo.capabilities.workspaceFileRead === true && demo.capabilities.inlineHtmlProtocol === false, "demo capabilities");
 
-      const checked = await demo.checkWorkspacePaths(projectId, ["src/main.ts", "../escape", "nonexistent.ts", "src"]);
-      assert(checked.length === 1 && checked[0] === "src/main.ts", "demo checkWorkspacePaths returns verified files only");
+      const checked = await demo.checkWorkspacePaths(projectId, ["src/main.ts", "../escape", "nonexistent.ts", "src", "tests/"]);
+      assert(
+        checked.length === 3 && checked[0] === "src/main.ts" && checked[1] === "src/" && checked[2] === "tests/",
+        `demo checkWorkspacePaths returns verified files and trailing-slash directories, got ${JSON.stringify(checked)}`,
+      );
+      const dirView = await demo.readWorkspaceFile(projectId, "src/");
+      assert(isWorkspaceFileView(dirView) && dirView.isDirectory === true && dirView.relPath === "src", "demo readWorkspaceFile recognizes directories");
 
       const fileView = await demo.readWorkspaceFile(projectId, "src/main.ts", { maxBytes: 40 });
       assert(isWorkspaceFileView(fileView) && fileView.truncated && !fileView.binary && typeof fileView.text === "string", "demo readWorkspaceFile truncates cleanly");

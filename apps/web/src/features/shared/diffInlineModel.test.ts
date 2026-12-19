@@ -1,6 +1,7 @@
 import { DEMO_REVIEW_FILES, demoReviewPatch } from "../../services/demo/reviewFixtures";
+import { diffOldPath, diffTargetOf } from "../workbench/diffViewerSource";
 import { findTextMatches, groupFindMatches, markFindRanges } from "./codeFind";
-import { displayColumns } from "./DiffBlock";
+import { diffRanges, displayColumns } from "./DiffBlock";
 import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
 import {
   INLINE_DIFF_MAX_CHARS,
@@ -228,7 +229,9 @@ export function runDiffInlineModelTests(): { passed: number } {
     assert((highlightDiffLines(lines, "a.ts").get(1) ?? [])[0]?.kind !== "comment", "hunk-only highlighting cannot know that");
     assert((fullFileLineTokens(context, lines[4]!) ?? []).some((t) => t.kind === "keyword" && t.text === "const"), "old-side deletion uses the old file's tokens");
     const stale = buildFullFileContext(lines, oldText, newText.replace("comment 4", "comment four"), "typescript");
-    assert(stale !== null && fullFileLineTokens(stale, inside) === null, "a line that differs from the file falls back to hunk tokens");
+    assert(stale === null, "contents that disagree with hunk lines disable full-file expansion");
+    const mutatedContext = { ...context, newTokens: context.newTokens?.map((row, idx) => (idx === 3 ? [{ kind: "comment" as const, text: "comment four" }] : row)) ?? null };
+    assert(fullFileLineTokens(mutatedContext, inside) === null, "a line whose tokens disagree with patch text falls back to hunk tokens");
     passed += 1;
   }
 
@@ -259,6 +262,65 @@ export function runDiffInlineModelTests(): { passed: number } {
     assert(context !== null && lines.filter((l) => l.kind === "hunk").length >= 2, "demo config diff has 2+ hunks that match its contents");
     assert(context.gaps.some((gap) => gap.edge === "middle" && gap.count >= 35), "demo hunks are separated by 35+ unchanged lines");
     assert(demoReviewPatch(entry, true).deletions < patch.deletions, "ignoring whitespace drops the indent-only edit");
+    passed += 1;
+  }
+
+  // 10. Truncated hunk, whitespace-aware agreement, display-ordered review slots across expanded context, and pure renames.
+  {
+    // Truncated hunk: header declares 7 old / 7 new lines, but patch stops early -> gaps disabled.
+    const truncatedLines = parseUnifiedDiffLines(
+      ["@@ -2,7 +2,7 @@", " const v2 = 2;", " const v3 = 3;", "-const v5 = 5;"].join("\n"),
+    );
+    assert(computeDiffGaps(truncatedLines, 60, 61) === null, "truncated hunk with fewer lines than declared disables expansion");
+
+    // Whitespace-ignored patch agrees with contents only when ignoreWhitespace=true, and still rejects non-whitespace edits.
+    const wsOld = "const a = 1;\n  const b = 2;\nconst c = 3;\n";
+    const wsNew = "const a = 1;\n    const b = 2;\nconst c = 30;\n";
+    const wsLines = parseUnifiedDiffLines("@@ -1,3 +1,3 @@\n const a = 1;\n   const b = 2;\n-const c = 3;\n+const c = 30;");
+    assert(buildFullFileContext(wsLines, wsOld, wsNew, "typescript", false) === null, "exact mode rejects whitespace-differing context");
+    assert(buildFullFileContext(wsLines, wsOld, wsNew, "typescript", true) !== null, "ignoreWhitespace mode accepts whitespace-only context differences");
+    assert(buildFullFileContext(wsLines, wsOld, wsNew.replace("const b = 2;", "const b = 9;"), "typescript", true) === null, "ignoreWhitespace mode still rejects real content mismatch");
+
+    // Review slots stay monotonically ordered when crossing from expanded context into the following hunk.
+    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew, "typescript")!;
+    const expanded = buildDiffDisplay(twoHunkLines, context, expandGapUp({}, context.gaps[1]!), false);
+    const ranges = diffRanges(expanded.lines);
+    const startPos = expanded.lines.findIndex((row) => row.newLine === 45); // expanded context before hunk 2
+    const endPos = expanded.lines.findIndex((row) => row.newLine === 50); // added line inside hunk 2
+    assert(startPos >= 0 && endPos > startPos, "expanded context row appears before hunk 2 row in display order");
+    assert(expanded.lines[startPos]!.index > expanded.lines[endPos]!.index, "raw line.index is inverted while display position is ordered");
+    const startSlot = startPos * 2 + 2;
+    const endSlot = endPos * 2 + 2;
+    assert(startSlot < endSlot, "display-ordered review slots increase monotonically from expanded context into hunk");
+    const commentRange = ranges.toCommentRange({ startLine: startSlot, endLine: endSlot });
+    assert(same(commentRange, { startLine: 45, endLine: 50, diffSides: { start: "new", end: "new" } }), `commentRange ${JSON.stringify(commentRange)}`);
+    const roundtrip = ranges.toViewerRange(commentRange);
+    assert(same(roundtrip, { startLine: startSlot, endLine: endSlot, diffSides: { start: "new", end: "new" } }), `roundtrip ${JSON.stringify(roundtrip)}`);
+
+    // Pure rename without --- line and git C-quoted non-ASCII paths, plus structured tab.oldPath preservation.
+    const pureRename = [
+      "diff --git a/old/name.ts b/new/name.ts",
+      "similarity index 100%",
+      "rename from old/name.ts",
+      "rename to new/name.ts",
+    ].join("\n");
+    assert(diffOldPath(pureRename, "new/name.ts") === "old/name.ts", "pure rename extracts rename from path");
+    const quotedRename = [
+      'diff --git "a/dir/caf\\303\\251.ts" "b/dir/coffee.ts"',
+      'rename from "dir/caf\\303\\251.ts"',
+      'rename to dir/coffee.ts',
+    ].join("\n");
+    assert(diffOldPath(quotedRename, "dir/coffee.ts") === "dir/café.ts", "git C-quoted UTF-8 rename path decodes cleanly");
+    const tabTarget = diffTargetOf({
+      id: "diff:1",
+      kind: "diff",
+      title: "coffee.ts",
+      projectId: "p1",
+      relPath: "dir/coffee.ts",
+      oldPath: "dir/café.ts",
+      diffSource: { kind: "worktree", scope: "staged" },
+    });
+    assert(tabTarget?.oldPath === "dir/café.ts", "diffTargetOf preserves structured oldPath");
     passed += 1;
   }
 

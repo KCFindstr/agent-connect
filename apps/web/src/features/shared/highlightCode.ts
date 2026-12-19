@@ -251,8 +251,9 @@ export function languageForPath(path: string): HighlightLanguage {
   const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   const name = path.slice(cut + 1).toLowerCase();
   if (!name) return "plain";
-  const named = FILE_NAME_LANGUAGES[name];
-  if (named) return named;
+  if (Object.prototype.hasOwnProperty.call(FILE_NAME_LANGUAGES, name)) {
+    return FILE_NAME_LANGUAGES[name]!;
+  }
   if (name.startsWith("dockerfile.") || name.endsWith(".dockerfile")) return "dockerfile";
   const dot = name.lastIndexOf(".");
   if (dot < 0) return "plain";

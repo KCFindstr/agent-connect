@@ -288,7 +288,13 @@ function CommitFiles({ projectId, seatId, commit, bodyId }: { projectId: Project
               }
               reviewKey={commitDiffReviewKey(projectId, seatId, detail.sha, file.path)}
               projectId={projectId}
-              viewerTarget={{ projectId, relPath: file.path, source: { kind: "commit", sha: detail.sha }, ...(seatId ? { seatId } : {}) }}
+              viewerTarget={{
+                projectId,
+                relPath: file.path,
+                ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+                source: { kind: "commit", sha: detail.sha },
+                ...(seatId ? { seatId } : {}),
+              }}
             />
           ))}
         </ul>

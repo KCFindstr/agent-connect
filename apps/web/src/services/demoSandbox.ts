@@ -347,6 +347,18 @@ const DEMO_WORKSPACE_FILES: ReadonlyMap<string, DemoWorkspaceEntry> = new Map([
   ],
 ]);
 
+const DEMO_WORKSPACE_DIRS: ReadonlySet<string> = (() => {
+  const dirs = new Set<string>();
+  for (const relPath of DEMO_WORKSPACE_FILES.keys()) {
+    let slash = relPath.indexOf("/");
+    while (slash > 0) {
+      dirs.add(relPath.slice(0, slash));
+      slash = relPath.indexOf("/", slash + 1);
+    }
+  }
+  return dirs;
+})();
+
 function normalizeDemoRelPath(rawPath: string): string | null {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes("\0") || trimmed.includes(":") || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
@@ -1521,6 +1533,16 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         }
         const entry = DEMO_WORKSPACE_FILES.get(normalized);
         if (!entry) {
+          if (DEMO_WORKSPACE_DIRS.has(normalized)) {
+            return {
+              relPath: normalized,
+              mimeType: "inode/directory",
+              byteSize: 0,
+              truncated: false,
+              binary: false,
+              isDirectory: true,
+            };
+          }
           throw new DaemonClientError("NOT_FOUND", `Workspace file not found: ${normalized}`);
         }
         const requestedMax = options?.maxBytes ?? DEFAULT_DEMO_WORKSPACE_FILE_BYTES;
@@ -1569,9 +1591,14 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         const seen = new Set<string>();
         for (const candidate of relPaths) {
           const normalized = normalizeDemoRelPath(candidate);
-          if (!normalized || seen.has(normalized) || !DEMO_WORKSPACE_FILES.has(normalized)) continue;
-          seen.add(normalized);
-          verified.push(normalized);
+          if (!normalized || seen.has(normalized)) continue;
+          if (DEMO_WORKSPACE_FILES.has(normalized)) {
+            seen.add(normalized);
+            verified.push(normalized);
+          } else if (DEMO_WORKSPACE_DIRS.has(normalized)) {
+            seen.add(normalized);
+            verified.push(`${normalized}/`);
+          }
         }
         return verified;
       }),

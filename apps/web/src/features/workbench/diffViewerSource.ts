@@ -16,15 +16,23 @@ export interface DiffTarget {
   projectId: ProjectId;
   seatId?: SeatId;
   relPath: string;
+  /** Pre-rename path when the file was renamed; preferred over parsing the unified diff header. */
+  oldPath?: string | null;
   source: WorkbenchDiffSource;
 }
 
 /** The diff a tab points at, or null when the tab lacks what its source needs. */
 export function diffTargetOf(tab: WorkbenchTab): DiffTarget | null {
-  const { projectId, seatId, relPath, diffSource } = tab;
+  const { projectId, seatId, relPath, oldPath, diffSource } = tab;
   if (tab.kind !== "diff" || !projectId || !relPath || !diffSource) return null;
   if (diffSource.kind === "turn" && !seatId) return null;
-  return { projectId, relPath, source: diffSource, ...(seatId ? { seatId } : {}) };
+  return {
+    projectId,
+    relPath,
+    source: diffSource,
+    ...(seatId ? { seatId } : {}),
+    ...(oldPath ? { oldPath } : {}),
+  };
 }
 
 export function diffTargetReviewKey({ projectId, seatId, relPath, source }: DiffTarget): string {
@@ -64,12 +72,67 @@ export function loadDiffTarget(client: DaemonClient, { projectId, seatId, relPat
   }
 }
 
-/** The pre-rename path a single-file patch names on its `---` line, when it differs from `relPath`. */
+const GIT_ESCAPE_BYTES: Readonly<Record<string, number>> = {
+  '"': 34,
+  "\\": 92,
+  a: 7,
+  b: 8,
+  f: 12,
+  n: 10,
+  r: 13,
+  t: 9,
+  v: 11,
+};
+
+/** Decode a git C-quoted path (e.g. `"dir/caf\303\251.ts"`), or return the trimmed path as-is. */
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) return trimmed;
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1]!;
+      if (next >= "0" && next <= "7") {
+        let oct = next;
+        let j = i + 2;
+        while (j < inner.length && oct.length < 3 && inner[j]! >= "0" && inner[j]! <= "7") {
+          oct += inner[j]!;
+          j += 1;
+        }
+        bytes.push(Number.parseInt(oct, 8) & 0xff);
+        i = j - 1;
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(GIT_ESCAPE_BYTES, next)) {
+        bytes.push(GIT_ESCAPE_BYTES[next]!);
+        i += 1;
+        continue;
+      }
+    }
+    for (const byte of encoder.encode(ch)) bytes.push(byte);
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+/** The pre-rename path a single-file patch names (`rename from` or `---`), when it differs from `relPath`. */
 export function diffOldPath(unifiedDiff: string, relPath: string): string | null {
-  for (const line of unifiedDiff.split("\n")) {
+  for (const rawLine of unifiedDiff.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith("@@")) break;
+    if (line.startsWith("rename from ")) {
+      const named = unquoteGitPath(line.slice("rename from ".length));
+      if (named && named !== relPath) return named;
+      continue;
+    }
     if (!line.startsWith("--- ")) continue;
-    const named = diffHeaderPath(line);
+    const rawHeader = line.slice(4).split("\t")[0] ?? "";
+    const decoded = unquoteGitPath(rawHeader);
+    const named = decoded === "" || decoded === "/dev/null"
+      ? diffHeaderPath(line)
+      : (/^[ab]\//.test(decoded) ? decoded.slice(2) : decoded);
     return named !== null && named !== relPath ? named : null;
   }
   return null;
@@ -97,6 +160,7 @@ export function openDiffViewer(target: DiffTarget): void {
       title: pathBasename(target.relPath),
       projectId: target.projectId,
       relPath: target.relPath,
+      ...(target.oldPath ? { oldPath: target.oldPath } : {}),
       diffSource: target.source,
       ...(target.seatId ? { seatId: target.seatId } : {}),
     },

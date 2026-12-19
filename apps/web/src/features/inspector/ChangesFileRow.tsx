@@ -3,7 +3,7 @@
  * opens. Shared by the turn, uncommitted and commit lists of the Changes view. Right-clicking the row
  * shows the shared file menu for its workspace path, plus "Open in Diff Viewer".
  */
-import type { FileDiff, ProjectId, WorkingTreeFile } from "@acr/shared-types";
+import type { FileDiff, ProjectId, SeatId, WorkingTreeFile } from "@acr/shared-types";
 import { ChevronDown, FileDiff as FileDiffIcon } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, ReactElement, ReactNode } from "react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -45,10 +45,16 @@ function FilePath({ path, oldPath }: { path: string; oldPath: string | null }): 
 /** The right-click menu for a changed file: its workspace path's shared actions, plus the full diff viewer when it has one. */
 export function changedFileMenu(
   t: TranslateFn,
-  { path, projectId, viewerTarget }: { path: string; projectId: ProjectId; viewerTarget?: DiffTarget | null },
+  { path, projectId, seatId, viewerTarget }: { path: string; projectId: ProjectId; seatId?: SeatId; viewerTarget?: DiffTarget | null },
 ): { target: RichMenuTarget; extra: GuildMenuItem[] } {
-  const seatId = viewerTarget?.seatId;
-  const target: RichMenuTarget = { kind: "file", path, projectId, ...(seatId ? { seatId } : {}), directory: false };
+  const effectiveSeatId = seatId ?? viewerTarget?.seatId;
+  const target: RichMenuTarget = {
+    kind: "file",
+    path,
+    projectId,
+    ...(effectiveSeatId ? { seatId: effectiveSeatId } : {}),
+    directory: false,
+  };
   const extra: GuildMenuItem[] = viewerTarget
     ? [
         {
@@ -159,7 +165,12 @@ export function FileRow({
   };
   const canView = viewerTarget !== undefined && !binary && !pruned;
   const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>): void => {
-    const menu = changedFileMenu(t, { path, projectId, viewerTarget: canView ? viewerTarget : null });
+    const menu = changedFileMenu(t, {
+      path,
+      projectId,
+      ...(viewerTarget?.seatId ? { seatId: viewerTarget.seatId } : {}),
+      viewerTarget: canView ? viewerTarget : null,
+    });
     openRichContextMenu(event, menu.target, { extra: menu.extra });
   };
   return (

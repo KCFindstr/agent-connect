@@ -406,6 +406,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
       ? Math.floor(record.attachmentSizeBytes)
       : undefined;
   const relPath = boundedOptStr(record.relPath, 512);
+  const oldPath = boundedOptStr(record.oldPath, 512);
   const duplicateOf = boundedOptStr(record.duplicateOf, 160);
   if (
     (kind === "seat_chat" || kind === "seat_profile" || kind === "seat_reward" || kind === "changes" || kind === "subagents") &&
@@ -434,6 +435,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
     ...(attachmentMime ? { attachmentMime } : {}),
     ...(attachmentSizeBytes !== undefined ? { attachmentSizeBytes } : {}),
     ...(relPath ? { relPath } : {}),
+    ...(kind === "diff" && oldPath ? { oldPath } : {}),
     ...(diffSource ? { diffSource } : {}),
     ...(focusLine !== undefined ? { focusLine } : {}),
     ...(focusEndLine !== undefined ? { focusEndLine } : {}),
@@ -545,6 +547,7 @@ function savePersistedWorkbench(workbench: WorkbenchState): void {
           ...(tab.attachmentMime ? { attachmentMime: tab.attachmentMime } : {}),
           ...(tab.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: tab.attachmentSizeBytes } : {}),
           ...(tab.relPath ? { relPath: tab.relPath } : {}),
+          ...(tab.oldPath ? { oldPath: tab.oldPath } : {}),
           ...(tab.diffSource ? { diffSource: tab.diffSource } : {}),
           ...(tab.focusLine !== undefined ? { focusLine: tab.focusLine } : {}),
           ...(tab.focusEndLine !== undefined ? { focusEndLine: tab.focusEndLine } : {}),

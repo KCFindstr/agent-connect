@@ -189,6 +189,7 @@ function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab 
     ...(input.attachmentMime !== undefined ? { attachmentMime: input.attachmentMime } : {}),
     ...(input.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: input.attachmentSizeBytes } : {}),
     ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
+    ...(input.oldPath !== undefined ? { oldPath: input.oldPath } : {}),
     ...(input.diffSource !== undefined ? { diffSource: input.diffSource } : {}),
     ...(input.focusLine !== undefined ? { focusLine: input.focusLine } : {}),
     ...(input.focusEndLine !== undefined ? { focusEndLine: input.focusEndLine } : {}),
@@ -223,11 +224,15 @@ function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput
     ...(incoming.attachmentMime !== undefined ? { attachmentMime: incoming.attachmentMime } : {}),
     ...(incoming.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: incoming.attachmentSizeBytes } : {}),
     ...(incoming.relPath !== undefined ? { relPath: incoming.relPath } : {}),
+    ...(incoming.oldPath !== undefined ? { oldPath: incoming.oldPath } : {}),
     ...(incoming.diffSource !== undefined ? { diffSource: incoming.diffSource } : {}),
     ...(incoming.focusLine !== undefined ? { focusLine: incoming.focusLine } : {}),
     // Opening non-preview pins an existing preview tab; opening preview never demotes a pinned tab.
     preview: preview ? Boolean(existing.preview) : false,
   };
+  if (incoming.kind === "diff" && incoming.oldPath === undefined) {
+    delete next.oldPath;
+  }
   if (incoming.focusEndLine !== undefined) {
     next.focusEndLine = incoming.focusEndLine;
   } else if (incoming.focusLine !== undefined) {

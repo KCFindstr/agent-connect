@@ -65,6 +65,8 @@ export interface WorkbenchTab {
   attachmentMime?: string;
   attachmentSizeBytes?: number;
   relPath?: string;
+  /** Pre-rename path for renamed `diff` tabs so unstage and whole-file lookups cover both paths. */
+  oldPath?: string;
   /** Required for `diff` tabs. */
   diffSource?: WorkbenchDiffSource;
   focusLine?: number;

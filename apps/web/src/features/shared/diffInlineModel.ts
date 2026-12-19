@@ -305,36 +305,83 @@ function isSingleFile(lines: readonly DiffHunkLine[]): boolean {
 
 /**
  * Unchanged regions of a single-file patch, given each side's line count. Null when the patch spans
- * several files, has no hunks, or disagrees with the file sizes (stale or truncated contents).
+ * several files, has no hunks, has a truncated hunk whose actual lines differ from its header counts,
+ * or disagrees with the file sizes (stale or truncated contents).
  */
 export function computeDiffGaps(lines: readonly DiffHunkLine[], oldTotal: number, newTotal: number): DiffGap[] | null {
   if (!isSingleFile(lines)) return null;
   const gaps: DiffGap[] = [];
   let oldEnd = 0;
   let newEnd = 0;
+  let expectedOld: number | null = null;
+  let expectedNew: number | null = null;
+  let actualOld = 0;
+  let actualNew = 0;
+  const finishHunk = (): boolean => expectedOld === null || (actualOld === expectedOld && actualNew === expectedNew);
   for (const line of lines) {
-    if (line.kind !== "hunk") continue;
-    const match = HUNK_RANGE.exec(line.text);
-    if (!match) return null;
-    const oldStart = Number(match[1]);
-    const oldCount = Number(match[2] ?? 1);
-    const newStart = Number(match[3]);
-    const newCount = Number(match[4] ?? 1);
-    // A zero-length side names the line it follows rather than the line it starts on.
-    const oldBefore = oldCount === 0 ? oldStart : oldStart - 1;
-    const newBefore = newCount === 0 ? newStart : newStart - 1;
-    const count = oldBefore - oldEnd;
-    if (count < 0 || newBefore - newEnd !== count) return null;
-    const k = gaps.length;
-    gaps.push({ id: `g${k}`, edge: k === 0 ? "start" : "middle", oldStart: oldEnd + 1, newStart: newEnd + 1, count, hunkIndex: line.index });
-    oldEnd = oldBefore + oldCount;
-    newEnd = newBefore + newCount;
+    if (line.kind === "hunk") {
+      if (!finishHunk()) return null;
+      const match = HUNK_RANGE.exec(line.text);
+      if (!match) return null;
+      const oldStart = Number(match[1]);
+      const oldCount = Number(match[2] ?? 1);
+      const newStart = Number(match[3]);
+      const newCount = Number(match[4] ?? 1);
+      // A zero-length side names the line it follows rather than the line it starts on.
+      const oldBefore = oldCount === 0 ? oldStart : oldStart - 1;
+      const newBefore = newCount === 0 ? newStart : newStart - 1;
+      const count = oldBefore - oldEnd;
+      if (count < 0 || newBefore - newEnd !== count) return null;
+      const k = gaps.length;
+      gaps.push({ id: `g${k}`, edge: k === 0 ? "start" : "middle", oldStart: oldEnd + 1, newStart: newEnd + 1, count, hunkIndex: line.index });
+      oldEnd = oldBefore + oldCount;
+      newEnd = newBefore + newCount;
+      expectedOld = oldCount;
+      expectedNew = newCount;
+      actualOld = 0;
+      actualNew = 0;
+    } else if (expectedOld !== null) {
+      if (line.kind === "context") {
+        actualOld += 1;
+        actualNew += 1;
+      } else if (line.kind === "del") {
+        actualOld += 1;
+      } else if (line.kind === "add") {
+        actualNew += 1;
+      }
+    }
   }
+  if (!finishHunk()) return null;
   if (gaps.length === 0) return null;
   const tail = oldTotal - oldEnd;
   if (tail < 0 || newTotal - newEnd !== tail) return null;
   gaps.push({ id: `g${gaps.length}`, edge: "end", oldStart: oldEnd + 1, newStart: newEnd + 1, count: tail, hunkIndex: null });
   return gaps;
+}
+
+function linesAgree(fileLine: string | undefined, patchLine: string, ignoreWhitespace: boolean): boolean {
+  if (fileLine === undefined) return false;
+  if (fileLine === patchLine) return true;
+  return ignoreWhitespace && fileLine.replace(/\s+/g, "") === patchLine.replace(/\s+/g, "");
+}
+
+function patchAgreesWithContents(
+  lines: readonly DiffHunkLine[],
+  oldLines: readonly string[],
+  newLines: readonly string[],
+  ignoreWhitespace: boolean,
+): boolean {
+  for (const line of lines) {
+    if (line.kind !== "context" && line.kind !== "del" && line.kind !== "add") continue;
+    const content = diffLineContent(line);
+    if (line.kind !== "add") {
+      if (line.oldLine === null || !linesAgree(oldLines[line.oldLine - 1], content, ignoreWhitespace)) return false;
+    }
+    if (line.kind !== "del") {
+      if (line.newLine === null || !linesAgree(newLines[line.newLine - 1], content, ignoreWhitespace)) return false;
+    }
+  }
+  return true;
 }
 
 function highlightWholeFile(lines: readonly string[], text: string, language: HighlightLanguage): HighlightToken[][] | null {
@@ -353,11 +400,13 @@ export function buildFullFileContext(
   oldText: string | null,
   newText: string | null,
   language: HighlightLanguage,
+  ignoreWhitespace = false,
 ): FullFileContext | null {
   const oldLines = splitFileLines(oldText);
   const newLines = splitFileLines(newText);
   const gaps = computeDiffGaps(lines, oldLines.length, newLines.length);
   if (!gaps) return null;
+  if (!patchAgreesWithContents(lines, oldLines, newLines, ignoreWhitespace)) return null;
   return {
     oldLines,
     newLines,

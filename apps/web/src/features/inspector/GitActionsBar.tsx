@@ -71,6 +71,22 @@ interface GitRepoTarget {
   seatId?: SeatId;
 }
 
+type WorkingTreeChangeListener = (projectId: ProjectId, seatId: SeatId | undefined) => void;
+const workingTreeChangeListeners = new Set<WorkingTreeChangeListener>();
+
+/** Notify mounted working-tree views for `(projectId, seatId)` that Git state changed. */
+export function notifyWorkingTreeChanged(projectId: ProjectId, seatId?: SeatId): void {
+  for (const listener of workingTreeChangeListeners) listener(projectId, seatId);
+}
+
+/** Subscribe to working-tree mutations triggered from any pane (DiffViewerPane, Inspector, Changes). */
+export function subscribeWorkingTreeChanged(listener: WorkingTreeChangeListener): () => void {
+  workingTreeChangeListeners.add(listener);
+  return () => {
+    workingTreeChangeListeners.delete(listener);
+  };
+}
+
 export function useGitActionRunner(target: GitRepoTarget, onMutated: () => void) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
@@ -87,6 +103,7 @@ export function useGitActionRunner(target: GitRepoTarget, onMutated: () => void)
         });
         const title = successToast ? successToast(res) : null;
         if (title) pushToast({ tone: "success", title });
+        notifyWorkingTreeChanged(target.projectId, target.seatId);
         onMutated();
         return true;
       } catch (caught: unknown) {
