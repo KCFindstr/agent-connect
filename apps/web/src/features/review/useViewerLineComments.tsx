@@ -99,7 +99,9 @@ export function useViewerLineComments({ reviewKey, target, containerRef, enabled
         let row = viewerRow(container, range.startLine);
         let selectedText = "";
         while (row && selectedText.length < 500) {
-          const line = row.querySelector("[data-line-text]")?.textContent;
+          // Split diff rows hold one text cell per side; read the side being commented.
+          const cell = (side && row.querySelector(`[data-line-text][data-side="${side}"]`)) || row.querySelector("[data-line-text]");
+          const line = cell?.textContent;
           if (line && (!side || row.querySelector("[data-side=" + side + "][data-review-line]"))) {
             selectedText += (selectedText ? "\n" : "") + line;
           }

@@ -106,7 +106,7 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
 
   const pathTarget = ((): WorkspacePathTarget | null => {
     if (!canCopyPath || tab.projectId === undefined) return null;
-    if (tab.kind === "file" && tab.relPath !== undefined) return { projectId: tab.projectId, relPath: tab.relPath, seatId: tab.seatId };
+    if ((tab.kind === "file" || tab.kind === "diff") && tab.relPath !== undefined) return { projectId: tab.projectId, relPath: tab.relPath, seatId: tab.seatId };
     if (tab.kind !== "artifact" || tab.artifactId === undefined) return null;
     const artifact = boards[tab.projectId]?.artifacts.find((candidate) => candidate.artifactId === tab.artifactId);
     if (!artifact || artifact.provenance?.kind === "generated") return null;

@@ -128,6 +128,9 @@ try {
   const diffHunkMod = await server.ssrLoadModule("/src/features/shared/diffHunkModel.test.ts");
   console.log(`PASS diffHunkModel.test.ts (${diffHunkMod.runDiffHunkModelTests().passed} groups)`);
 
+  const diffInlineMod = await server.ssrLoadModule("/src/features/shared/diffInlineModel.test.ts");
+  console.log(`PASS diffInlineModel.test.ts (${diffInlineMod.runDiffInlineModelTests().passed} groups)`);
+
   const toolCommandMod = await server.ssrLoadModule("/src/features/shared/toolCommandParser.test.ts");
   console.log(`PASS toolCommandParser.test.ts (${(await toolCommandMod.runToolCommandParserTests()).passed} groups)`);
 

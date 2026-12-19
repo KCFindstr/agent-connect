@@ -24,6 +24,7 @@ import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
 import { ArtifactList } from "../shared/ArtifactCard";
 import { WhiteboardView } from "../whiteboard/WhiteboardView";
 import { ArtifactViewerPane } from "./ArtifactViewerPane";
+import { DiffViewerPane } from "./DiffViewerPane";
 import { FileViewerPane } from "./FileViewerPane";
 import { ProjectChangesPane } from "./ProjectChangesPane";
 import { PromptAttachmentViewerPane } from "./PromptAttachmentViewerPane";
@@ -232,6 +233,8 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
       return <PromptAttachmentViewerPane key={tab.attachmentId ?? tab.id} tab={tab} />;
     case "file":
       return <FileViewerPane tab={tab} />;
+    case "diff":
+      return <DiffViewerPane key={tab.id} tab={tab} />;
     case "activity":
       return <ActivityPane />;
     case "roster":

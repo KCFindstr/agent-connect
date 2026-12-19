@@ -33,6 +33,10 @@
     --rc-diff-add-fg: #c9fbd9;
     --rc-diff-del-bg: #612c32;
     --rc-diff-del-fg: #ffd6e2;
+    --rc-diff-add-word: rgb(126 226 150 / 0.3);
+    --rc-diff-del-word: rgb(255 128 150 / 0.32);
+    --rc-diff-empty: rgb(255 240 214 / 0.07);
+    --rc-diff-seam: rgb(255 226 153 / 0.16);
     color: var(--hl-plain);
   }
 
@@ -63,6 +67,10 @@
     --rc-diff-add-fg: #8be6b6;
     --rc-diff-del-bg: color-mix(in srgb, var(--color-rose) 22%, var(--color-oak-deep));
     --rc-diff-del-fg: #ffadc4;
+    --rc-diff-add-word: rgb(46 160 67 / 0.45);
+    --rc-diff-del-word: rgb(248 81 73 / 0.42);
+    --rc-diff-empty: rgb(230 233 240 / 0.06);
+    --rc-diff-seam: rgb(173 198 255 / 0.14);
   }
 
   :root[data-guild-theme="cyberpunk"] .rc-code {
@@ -93,6 +101,10 @@
     --rc-diff-add-fg: #6bffc6;
     --rc-diff-del-bg: color-mix(in srgb, var(--color-rose) 22%, var(--cy-terminal));
     --rc-diff-del-fg: #ff8dc0;
+    --rc-diff-add-word: rgb(56 245 176 / 0.26);
+    --rc-diff-del-word: rgb(255 77 158 / 0.32);
+    --rc-diff-empty: rgb(56 246 255 / 0.08);
+    --rc-diff-seam: rgb(56 246 255 / 0.18);
   }
 
   /* High-contrast selection on dark code, diff, and console surfaces across all 9 theme/mood combos. */
@@ -155,6 +167,12 @@
   }
   .rc-code .hl-variable {
     color: var(--hl-variable);
+  }
+  .rc-code .hl-inserted {
+    color: var(--rc-diff-add-fg);
+  }
+  .rc-code .hl-deleted {
+    color: var(--rc-diff-del-fg);
   }
 
   /* Line-numbered viewer rows: the inner sheet expands to the widest line so horizontal scroll never clips while the gutter stays sticky. */
@@ -228,7 +246,8 @@
     background: color-mix(in srgb, var(--rc-select-rail) 18%, var(--rc-gutter-bg));
   }
   .rc-line[data-commented="true"] > .rc-line-gutter::after,
-  .rc-diff-row[data-commented="true"] > .rc-diff-gutter[data-side="new"]::after {
+  .rc-diff-row[data-commented="true"] > .rc-diff-gutter[data-side="new"]::after,
+  .rc-diff-row--split > .rc-diff-gutter[data-commented="true"]::after {
     content: "";
     position: absolute;
     inset-inline-end: 0.3rem;
@@ -240,7 +259,8 @@
     background: var(--rc-comment-dot);
   }
   :root[data-guild-theme="cyberpunk"] .rc-line[data-commented="true"] > .rc-line-gutter::after,
-  :root[data-guild-theme="cyberpunk"] .rc-diff-row[data-commented="true"] > .rc-diff-gutter[data-side="new"]::after {
+  :root[data-guild-theme="cyberpunk"] .rc-diff-row[data-commented="true"] > .rc-diff-gutter[data-side="new"]::after,
+  :root[data-guild-theme="cyberpunk"] .rc-diff-row--split > .rc-diff-gutter[data-commented="true"]::after {
     border-radius: 0;
     box-shadow: 0 0 6px var(--rc-comment-dot);
   }
@@ -282,6 +302,9 @@
   }
   .rc-diff-row--hunk {
     color: var(--rc-diff-hunk);
+    background: color-mix(in srgb, var(--rc-diff-hunk) 9%, transparent);
+    box-shadow: inset 0 1px 0 var(--rc-diff-seam);
+    font-size: 0.95em;
   }
   .rc-diff-row--add {
     background: var(--rc-diff-add-bg);
@@ -298,9 +321,125 @@
     background: var(--rc-diff-del-bg);
   }
   .rc-diff-code {
+    position: relative;
     flex: 1 0 auto;
-    padding-inline: 0.75rem 1rem;
+    padding-inline: 1.35rem 1rem;
     white-space: pre;
+  }
+  /* The +/- sign is generated content, so copying or quoting a line never picks it up. */
+  .rc-diff-code[data-kind="add"]::before,
+  .rc-diff-code[data-kind="del"]::before {
+    position: absolute;
+    inset-inline-start: 0.45rem;
+    font-weight: 700;
+    user-select: none;
+  }
+  .rc-diff-code[data-kind="add"]::before {
+    content: "+";
+    color: var(--rc-diff-add-fg);
+  }
+  .rc-diff-code[data-kind="del"]::before {
+    content: "-";
+    color: var(--rc-diff-del-fg);
+  }
+  .rc-diff-code[data-kind="add"] .rc-diff-word {
+    background: var(--rc-diff-add-word);
+    border-radius: 2px;
+  }
+  .rc-diff-code[data-kind="del"] .rc-diff-word {
+    background: var(--rc-diff-del-word);
+    border-radius: 2px;
+  }
+
+  /* Diff toolbar: language badge, stats, change navigation, layout / wrap toggles, copy. */
+  .rc-diff {
+    overflow: clip;
+  }
+  .rc-diff-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    border-bottom: 1px solid var(--rc-diff-seam);
+  }
+  .rc-diff-lang {
+    background: rgb(255 255 255 / 0.12);
+  }
+  .rc-diff-stat-add {
+    color: var(--rc-diff-add-fg);
+  }
+  .rc-diff-stat-del {
+    color: var(--rc-diff-del-fg);
+  }
+
+  /* Wrap: rows fit the viewport and long lines break anywhere instead of scrolling sideways. */
+  .rc-diff-body[data-wrap="true"] .rc-diff-row {
+    width: 100%;
+  }
+  .rc-diff-body[data-wrap="true"] .rc-diff-code {
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /*
+   * Split: old gutter | old code | new gutter | new code. Without wrap each side is as wide as its
+   * longest line (measured in ch), so every row shares the same columns and scrolls as one sheet.
+   */
+  .rc-diff-body[data-layout="split"] {
+    --rc-diff-gw: calc(var(--rc-diff-digits, 3) * 1ch + 1.1rem);
+    --rc-split-row-w: max(100%, calc(var(--rc-diff-gw) * 2 + var(--rc-split-old-w, 0px) + var(--rc-split-new-w, 0px)));
+  }
+  .rc-diff-body[data-layout="split"] .rc-diff-row {
+    width: var(--rc-split-row-w);
+  }
+  .rc-diff-row--split {
+    display: grid;
+    grid-template-columns: var(--rc-diff-gw) minmax(var(--rc-split-old-w, 0px), 1fr) var(--rc-diff-gw) minmax(var(--rc-split-new-w, 0px), 1fr);
+  }
+  .rc-diff-body[data-layout="split"][data-wrap="true"] .rc-diff-row {
+    width: 100%;
+  }
+  .rc-diff-body[data-wrap="true"] .rc-diff-row--split {
+    grid-template-columns: var(--rc-diff-gw) minmax(0, 1fr) var(--rc-diff-gw) minmax(0, 1fr);
+  }
+  .rc-diff-row--split > .rc-diff-gutter {
+    width: auto;
+  }
+  .rc-diff-row--split > .rc-diff-gutter[data-side="new"] {
+    position: relative;
+    inset-inline-start: auto;
+    padding-inline-end: 0.4rem;
+    border-inline-start: 1px solid var(--rc-diff-seam);
+  }
+  .rc-diff-row--split > .rc-diff-code[data-kind="context"] {
+    color: var(--rc-diff-plain);
+  }
+  .rc-diff-row--split > [data-kind="add"] {
+    background: var(--rc-diff-add-bg);
+    color: var(--rc-diff-add-fg);
+  }
+  .rc-diff-row--split > [data-kind="del"] {
+    background: var(--rc-diff-del-bg);
+    color: var(--rc-diff-del-fg);
+  }
+  .rc-diff-row--split > .rc-diff-gutter[data-kind="add"],
+  .rc-diff-row--split > .rc-diff-gutter[data-kind="del"] {
+    color: var(--rc-gutter);
+  }
+  .rc-diff-row--split > [data-kind="empty"] {
+    background: repeating-linear-gradient(-45deg, var(--rc-diff-empty) 0 1px, transparent 1px 7px);
+  }
+  .rc-diff-row--split > .rc-diff-gutter[data-kind="empty"] {
+    background-color: var(--rc-gutter-bg);
+  }
+  .rc-diff-row--split > .rc-diff-code[data-selected="true"] {
+    background: var(--rc-select-line);
+  }
+  .rc-diff-row--split > .rc-diff-gutter[data-selected="true"] {
+    color: var(--rc-select-rail);
+    box-shadow: inset 2px 0 0 var(--rc-select-rail);
+    background: color-mix(in srgb, var(--rc-select-rail) 18%, var(--rc-gutter-bg));
   }
 
   /* Image review: numbered region markers over a displayed image. */

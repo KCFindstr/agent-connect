@@ -603,6 +603,7 @@ export const enInspector = {
   "changes.failed": "Couldn't load the changes.",
   "changes.none": "No file changes yet.",
   "changes.refresh": "Refresh",
+  "changes.openInViewer": "Open in Diff Viewer",
   "changes.noGit": "This folder isn't a Git repository.",
   "changes.clean": "Nothing uncommitted.",
   "changes.listTruncated": "Only the first files are listed.",

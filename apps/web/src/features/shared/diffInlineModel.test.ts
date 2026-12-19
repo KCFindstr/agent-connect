@@ -1,0 +1,128 @@
+import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
+import {
+  INLINE_DIFF_MAX_CHARS,
+  diffHeaderPath,
+  diffLanguage,
+  highlightDiffLines,
+  inlineChangesForLines,
+  inlineDiff,
+  overlayInlineRanges,
+} from "./diffInlineModel";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`diffInlineModel.test.ts assertion failed: ${msg}`);
+}
+
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+function spans(text: string, ranges: ReadonlyArray<{ start: number; end: number }>): string[] {
+  return ranges.map((r) => text.slice(r.start, r.end));
+}
+
+export function runDiffInlineModelTests(): { passed: number } {
+  let passed = 0;
+
+  // 1. Word / char emphasis on 1:1 pairs, whitespace-only edits, equal and unrelated lines.
+  {
+    const word = inlineDiff("return count + 1;", "return total + 1;");
+    assert(same(spans("return count + 1;", word.old), ["count"]) && same(spans("return total + 1;", word.new), ["total"]), "word swap");
+    const chars = inlineDiff("const id = foo123;", "const id = foo124;");
+    assert(same(spans("const id = foo123;", chars.old), ["3"]) && same(spans("const id = foo124;", chars.new), ["4"]), "single-token edit refines to chars");
+    const digit = inlineDiff("n = 1;", "n = 10;");
+    assert(digit.old.length === 0 && same(spans("n = 10;", digit.new), ["0"]), "appended digit is the only emphasis");
+    const grow = inlineDiff("let count;", "let counter;");
+    assert(grow.old.length === 0 && same(spans("let counter;", grow.new), ["er"]), "suffix growth emphasises only the suffix");
+    const indent = inlineDiff("  a();", "    a();");
+    assert(same(spans("  a();", indent.old), ["  "]) && same(spans("    a();", indent.new), ["    "]), "indent-only change marks whitespace");
+    assert(same(inlineDiff("same", "same"), { old: [], new: [] }), "equal lines have no emphasis");
+    assert(same(inlineDiff("alpha beta gamma", "zzz yyy xxx"), { old: [], new: [] }), "unrelated lines have no emphasis");
+    const long = "x".repeat(INLINE_DIFF_MAX_CHARS + 1);
+    assert(inlineDiff(long, `${long}y`).new.length === 0, "over-long lines skip emphasis");
+    passed += 1;
+  }
+
+  // 2. Pairing inside hunks: add-only, del-only, N:M (i-th with i-th), no-newline markers, and a del after adds.
+  {
+    const lines = parseUnifiedDiffLines([
+      "@@ -1,6 +1,6 @@",
+      " keep",
+      "-only removed line",
+      " keep2",
+      "+only added line",
+      "-let a = 1;",
+      "-let b = 2;",
+      "-let c = 3;",
+      "+let a = 5;",
+      "+let b = 6;",
+      "\\ No newline at end of file",
+    ].join("\n"));
+    const blocks = diffChangeBlocks(lines);
+    assert(same(blocks.map((b) => [b.start, b.dels.length, b.adds.length]), [[2, 1, 0], [4, 0, 1], [5, 3, 2]]), "change runs");
+    const inline = inlineChangesForLines(lines);
+    assert(!inline.has(2) && !inline.has(4), "unpaired add-only / del-only lines get no word emphasis");
+    assert(same(spans("let a = 1;", inline.get(5) ?? []), ["1"]) && same(spans("let a = 5;", inline.get(8) ?? []), ["5"]), "first pair");
+    assert(same(spans("let b = 6;", inline.get(9) ?? []), ["6"]) && inline.has(6) && !inline.has(7), "second pair; the extra deletion stays unpaired");
+    const swapped = diffChangeBlocks(parseUnifiedDiffLines("@@ -1,2 +1,2 @@\n+a\n-b\n+c\n-d"));
+    assert(swapped.length === 3 && swapped[1]?.dels.length === 1 && swapped[1].adds.length === 1, "a deletion after additions starts a new run");
+    passed += 1;
+  }
+
+  // 3. Split rows: context on both sides, placeholders, full-width bars, change numbering for navigation.
+  {
+    const lines = parseUnifiedDiffLines([
+      "@@ -1,4 +1,4 @@ fn main",
+      " ctx",
+      "-old1",
+      "-old2",
+      "+new1",
+      " ctx2",
+      "+added",
+      "@@ -20,1 +20,0 @@",
+      "-gone",
+    ].join("\n"));
+    const shape = buildSplitRows(lines).map((row) =>
+      row.kind === "full" ? `full:${row.line.index}` : `${row.old?.index ?? "_"}|${row.new?.index ?? "_"}${row.change === null ? "" : `#${row.change}`}`,
+    );
+    assert(same(shape, ["full:0", "1|1", "2|4#0", "3|_", "5|5", "_|6#1", "full:7", "8|_#2"]), `split shape ${shape.join(",")}`);
+    const starts = diffChangeBlocks(lines).map((b) => b.start);
+    assert(same(starts, [2, 6, 8]), "unified change anchors match the split numbering");
+    const marker = buildSplitRows(parseUnifiedDiffLines("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b"));
+    assert(marker.length === 3 && marker[1]?.kind === "pair" && marker[1].old?.index === 1 && marker[1].new?.index === 3, "no-newline marker keeps a pair together");
+    assert(marker[2]?.kind === "full" && marker[2].line.index === 2, "marker follows its pair as a full row");
+    passed += 1;
+  }
+
+  // 4. Per-side, per-file highlighting and emphasis overlay.
+  {
+    const lines = parseUnifiedDiffLines([
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,2 @@",
+      " /* start",
+      "-old */ const x = 1;",
+      "+new */ const x = 2;",
+      "diff --git a/run.py b/run.py",
+      "--- /dev/null",
+      "+++ b/run.py",
+      "@@ -0,0 +1 @@",
+      "+def go(): pass",
+    ].join("\n"));
+    assert(diffLanguage(lines) === "typescript" && diffLanguage(lines, "x.rs") === "rust", "language from headers, path wins");
+    assert(diffHeaderPath("+++ b/dir/file name.go\t2024-01-01") === "dir/file name.go" && diffHeaderPath("--- /dev/null") === null, "header paths");
+    const tokens = highlightDiffLines(lines);
+    const del = tokens.get(5) ?? [];
+    assert(del[0]?.kind === "comment" && del[0].text === "old */", "old side continues the block comment");
+    assert(del.some((t) => t.kind === "keyword" && t.text === "const"), "code after the comment is highlighted");
+    assert((tokens.get(11) ?? []).some((t) => t.kind === "keyword" && t.text === "def"), "second file uses Python");
+    assert(!tokens.has(0) && highlightDiffLines(parseUnifiedDiffLines("@@ -1 +1 @@\n-a\n+b")).size === 0, "headers and unknown languages get no tokens");
+    const overlay = overlayInlineRanges([{ kind: "keyword", text: "const" }, { kind: "plain", text: " x = 12;" }], [{ start: 3, end: 5 }, { start: 10, end: 12 }]);
+    assert(
+      same(overlay.map((t) => `${t.kind}:${t.text}:${t.changed ? 1 : 0}`), ["keyword:con:0", "keyword:st:1", "plain: x = :0", "plain:12:1", "plain:;:0"]),
+      "overlay splits tokens at range edges",
+    );
+    passed += 1;
+  }
+
+  return { passed };
+}

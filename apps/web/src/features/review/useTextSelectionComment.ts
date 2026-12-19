@@ -12,9 +12,10 @@ export interface TextSelectionComment {
   anchorRect: { top: number; left: number; bottom: number; right: number; width: number; height: number };
 }
 
+/** The numbered row (or, in a split diff, the side's own cell) holding `node`. */
 function lineElement(node: Node, container: HTMLElement): Element | null {
   const element = node instanceof Element ? node : node.parentElement;
-  const line = element?.closest("[data-line]");
+  const line = element?.closest("[data-cell-line], [data-line]");
   return line && container.contains(line) ? line : null;
 }
 
@@ -24,7 +25,7 @@ function lineTextRoot(line: Element | null): Element | null {
 }
 
 function lineNumber(line: Element | null): number {
-  const value = Number(line?.getAttribute("data-line"));
+  const value = Number(line?.getAttribute("data-cell-line") ?? line?.getAttribute("data-line"));
   return Number.isSafeInteger(value) && value > 0 ? value : 1;
 }
 

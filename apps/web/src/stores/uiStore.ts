@@ -35,6 +35,7 @@ import { pruneWorkbenchScrollSnapshots, workbenchScrollTabKey } from "../feature
 import {
   isWorkbenchMode,
   isWorkbenchTabKind,
+  parseDiffSource,
   MAX_WORKBENCH_GROUPS,
   WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
   WORKBENCH_MIN_DOCKED_WIDTH_PX,
@@ -416,6 +417,8 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
   if (kind === "artifact" && !artifactId) return null;
   if (kind === "attachment" && !attachmentId) return null;
   if (kind === "file" && !relPath) return null;
+  const diffSource = kind === "diff" ? parseDiffSource(record.diffSource) : null;
+  if (kind === "diff" && (!relPath || !projectId || !diffSource || (diffSource.kind === "turn" && !seatId))) return null;
   const focusLine = typeof record.focusLine === "number" && Number.isFinite(record.focusLine) && record.focusLine >= 1 ? Math.floor(record.focusLine) : undefined;
   const focusEndLine = typeof record.focusEndLine === "number" && Number.isFinite(record.focusEndLine) && record.focusEndLine >= 1 ? Math.floor(record.focusEndLine) : undefined;
   return {
@@ -431,6 +434,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
     ...(attachmentMime ? { attachmentMime } : {}),
     ...(attachmentSizeBytes !== undefined ? { attachmentSizeBytes } : {}),
     ...(relPath ? { relPath } : {}),
+    ...(diffSource ? { diffSource } : {}),
     ...(focusLine !== undefined ? { focusLine } : {}),
     ...(focusEndLine !== undefined ? { focusEndLine } : {}),
     ...(record.preview === true ? { preview: true } : {}),
@@ -541,6 +545,7 @@ function savePersistedWorkbench(workbench: WorkbenchState): void {
           ...(tab.attachmentMime ? { attachmentMime: tab.attachmentMime } : {}),
           ...(tab.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: tab.attachmentSizeBytes } : {}),
           ...(tab.relPath ? { relPath: tab.relPath } : {}),
+          ...(tab.diffSource ? { diffSource: tab.diffSource } : {}),
           ...(tab.focusLine !== undefined ? { focusLine: tab.focusLine } : {}),
           ...(tab.focusEndLine !== undefined ? { focusEndLine: tab.focusEndLine } : {}),
           ...(tab.preview === true ? { preview: true } : {}),

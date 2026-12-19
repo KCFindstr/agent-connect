@@ -1,5 +1,5 @@
 import { resolveShortcutChord, runIdeShortcut } from "../palette/useIdeShortcuts";
-import { parsePersistedUi, useUiStore } from "../../stores/uiStore";
+import { parsePersistedUi, parsePersistedWorkbench, useUiStore } from "../../stores/uiStore";
 import {
   closeAllTabs,
   closeOtherTabs,
@@ -30,7 +30,8 @@ import {
   shouldBypassSavedScrollForFocus,
   workbenchScrollTabKey,
 } from "./workbenchScroll";
-import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX } from "./workbenchTypes";
+import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX, parseDiffSource } from "./workbenchTypes";
+import type { OpenWorkbenchTabInput } from "./workbenchReducer";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`workbenchReducer.test.ts assertion failed: ${msg}`);
@@ -467,6 +468,37 @@ export function runWorkbenchReducerTests(): { passed: number } {
     assert(getTabScrollSnapshot(wbKey)?.get("wb-quests")?.scrollTop === 340, "live tab scroll survives pruning");
     assert(getTabScrollSnapshot(fileKey) === undefined, "closed tab scroll is pruned");
     clearWorkbenchScrollSnapshots();
+    passed += 1;
+  }
+
+  // 10. Diff tabs: one per checkout + source + file, compact ids, and a sanitized persistence round trip.
+  {
+    const longPath = `src/${"deeply/nested/".repeat(20)}file.ts`;
+    const diff = (source: OpenWorkbenchTabInput["diffSource"], seatId?: string): OpenWorkbenchTabInput =>
+      ({ kind: "diff", title: "file.ts", projectId: "p1", relPath: longPath, diffSource: source, ...(seatId ? { seatId } : {}) });
+    let state = openTab(createInitialWorkbenchState(), diff({ kind: "worktree", scope: "staged" }), { preview: false });
+    state = openTab(state, diff({ kind: "worktree", scope: "staged" }), { preview: false });
+    assert(state.groups[0]!.tabs.length === 1, "reopening the same diff focuses the existing tab");
+    state = openTab(state, diff({ kind: "worktree", scope: "unstaged" }), { preview: false });
+    state = openTab(state, diff({ kind: "commit", sha: "abc1234def" }), { preview: false });
+    state = openTab(state, diff({ kind: "turn", turnId: "t-1" }, "s1"), { preview: false });
+    const tabs = state.groups[0]!.tabs;
+    assert(tabs.length === 4 && new Set(tabs.map((tab) => tab.id)).size === 4, "each source opens its own tab");
+    assert(tabs.every((tab) => tab.id.startsWith("diff:") && tab.id.length <= 40), "diff tab ids stay compact for long paths");
+
+    const restored = parsePersistedWorkbench(JSON.stringify({ mode: state.mode, activeGroupId: state.activeGroupId, groups: state.groups }), 480);
+    const restoredTabs = restored.groups[0]?.tabs ?? [];
+    assert(restoredTabs.length === 4 && JSON.stringify(restoredTabs.map((tab) => tab.diffSource)) === JSON.stringify(tabs.map((tab) => tab.diffSource)), "diff sources survive persistence");
+    const bad = [
+      { id: "diff:x1", kind: "diff", title: "a", projectId: "p1", relPath: "a.ts" },
+      { id: "diff:x2", kind: "diff", title: "a", projectId: "p1", relPath: "a.ts", diffSource: { kind: "worktree", scope: "everything" } },
+      { id: "diff:x3", kind: "diff", title: "a", projectId: "p1", relPath: "a.ts", diffSource: { kind: "turn", turnId: "t" } },
+      { id: "diff:x4", kind: "diff", title: "a", relPath: "a.ts", diffSource: { kind: "commit", sha: "abc1234" } },
+      { id: "keep", kind: "roster", title: "Roster" },
+    ];
+    const sanitized = parsePersistedWorkbench(JSON.stringify({ mode: "docked", groups: [{ id: "group-1", activeTabId: "keep", weight: 1, tabs: bad }] }), 480);
+    assert(sanitized.groups[0]?.tabs.map((tab) => tab.id).join() === "keep", "diff tabs missing a valid source, project, or turn seat are dropped");
+    assert(parseDiffSource({ kind: "commit", sha: "not a sha" }) === null && parseDiffSource({ kind: "commit", sha: "ABCDEF12" })?.kind === "commit", "commit shas are validated");
     passed += 1;
   }
 

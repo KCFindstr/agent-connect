@@ -5,6 +5,7 @@
  */
 import { clampDockedWidthPx, normalizeGroupWeights, resizeAdjacentGroups } from "./workbenchLayout";
 import {
+  diffTabId,
   MAX_WORKBENCH_GROUPS,
   WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
   WORKBENCH_MIN_DOCKED_WIDTH_PX,
@@ -45,6 +46,8 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
       return `attachment:${tab.attachmentId ?? "unknown"}`;
     case "file":
       return `file:${tab.projectId ?? ""}:${tab.seatId ?? "_root"}:${tab.relPath ?? "unknown"}`;
+    case "diff":
+      return diffTabId(tab);
     case "activity":
       return `activity:${tab.projectId ?? "global"}`;
     case "roster":
@@ -186,6 +189,7 @@ function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab 
     ...(input.attachmentMime !== undefined ? { attachmentMime: input.attachmentMime } : {}),
     ...(input.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: input.attachmentSizeBytes } : {}),
     ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
+    ...(input.diffSource !== undefined ? { diffSource: input.diffSource } : {}),
     ...(input.focusLine !== undefined ? { focusLine: input.focusLine } : {}),
     ...(input.focusEndLine !== undefined ? { focusEndLine: input.focusEndLine } : {}),
     ...(input.focusLine !== undefined ? { focusNonce: input.focusNonce ?? 1 } : {}),
@@ -219,6 +223,7 @@ function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput
     ...(incoming.attachmentMime !== undefined ? { attachmentMime: incoming.attachmentMime } : {}),
     ...(incoming.attachmentSizeBytes !== undefined ? { attachmentSizeBytes: incoming.attachmentSizeBytes } : {}),
     ...(incoming.relPath !== undefined ? { relPath: incoming.relPath } : {}),
+    ...(incoming.diffSource !== undefined ? { diffSource: incoming.diffSource } : {}),
     ...(incoming.focusLine !== undefined ? { focusLine: incoming.focusLine } : {}),
     // Opening non-preview pins an existing preview tab; opening preview never demotes a pinned tab.
     preview: preview ? Boolean(existing.preview) : false,

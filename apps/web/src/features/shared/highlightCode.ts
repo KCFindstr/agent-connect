@@ -1,14 +1,57 @@
 /**
- * Zero-dependency O(n) single-pass syntax highlighter for Phase 2 code blocks and file viewer.
+ * Syntax highlighting for chat code blocks, the file viewer and diffs, built on `refractor` (Prism
+ * grammars that return a plain node tree: no HTML strings, no globals, no DOM, no `eval`).
  *
  * Guarantees:
- * - Character-by-character scanner (zero regex backtracking, strict forward progress).
- * - Capped at `MAX_HIGHLIGHT_BYTES = 16 * 1024`; larger snippets return a single `plain` token.
  * - Lossless: concatenating every emitted `token.text` always reproduces the exact input `code`.
+ * - Bounded: inputs over `HIGHLIGHT_MAX_BYTES` (UTF-8) come back as a single `plain` token, and any
+ *   single line over `HIGHLIGHT_MAX_LINE_CHARS` (minified bundles, data blobs) stays plain while the
+ *   lines around it are still highlighted, so one huge line can never stall the main thread.
+ * - Safe: callers render tokens as React text nodes, never as markup.
  */
-import { MAX_HIGHLIGHT_BYTES } from "@acr/shared-types";
+import { refractor } from "refractor/core";
+import bash from "refractor/bash";
+import c from "refractor/c";
+import cpp from "refractor/cpp";
+import csharp from "refractor/csharp";
+import css from "refractor/css";
+import diff from "refractor/diff";
+import docker from "refractor/docker";
+import go from "refractor/go";
+import graphql from "refractor/graphql";
+import ini from "refractor/ini";
+import java from "refractor/java";
+import javascript from "refractor/javascript";
+import json from "refractor/json";
+import jsx from "refractor/jsx";
+import kotlin from "refractor/kotlin";
+import markdown from "refractor/markdown";
+import markup from "refractor/markup";
+import php from "refractor/php";
+import powershell from "refractor/powershell";
+import python from "refractor/python";
+import ruby from "refractor/ruby";
+import rust from "refractor/rust";
+import scss from "refractor/scss";
+import sql from "refractor/sql";
+import swift from "refractor/swift";
+import toml from "refractor/toml";
+import tsx from "refractor/tsx";
+import typescript from "refractor/typescript";
+import yaml from "refractor/yaml";
 
-export { MAX_HIGHLIGHT_BYTES };
+for (const syntax of [
+  bash, c, cpp, csharp, css, diff, docker, go, graphql, ini, java, javascript, json, jsx, kotlin, markdown, markup, php,
+  powershell, python, ruby, rust, scss, sql, swift, toml, tsx, typescript, yaml,
+]) {
+  refractor.register(syntax);
+}
+
+/** Largest snippet (UTF-8 bytes) that is highlighted at all; bigger inputs render as plain text. */
+export const HIGHLIGHT_MAX_BYTES = 256 * 1024;
+
+/** Longest single line (UTF-16 units) that is highlighted; longer lines stay plain. */
+export const HIGHLIGHT_MAX_LINE_CHARS = 4000;
 
 export type HighlightTokenKind =
   | "plain"
@@ -23,81 +66,230 @@ export type HighlightTokenKind =
   | "tag"
   | "attr"
   | "function"
-  | "variable";
+  | "variable"
+  | "inserted"
+  | "deleted";
 
 export interface HighlightToken {
   kind: HighlightTokenKind;
   text: string;
 }
 
+/** Canonical language ids; `plain` means no highlighting. */
 export type HighlightLanguage =
-  | "ts"
+  | "typescript"
+  | "tsx"
+  | "javascript"
+  | "jsx"
   | "rust"
   | "python"
+  | "go"
+  | "c"
+  | "cpp"
+  | "csharp"
+  | "java"
+  | "kotlin"
+  | "swift"
+  | "ruby"
+  | "php"
   | "json"
+  | "yaml"
+  | "toml"
   | "html"
+  | "xml"
   | "css"
+  | "scss"
   | "sql"
   | "shell"
   | "powershell"
-  | "yaml"
-  | "toml"
   | "markdown"
+  | "graphql"
+  | "dockerfile"
+  | "diff"
+  | "ini"
   | "plain";
 
-const UTF8_ENCODER = new TextEncoder();
+type Grammar = Exclude<HighlightLanguage, "html" | "xml" | "shell" | "dockerfile" | "plain"> | "markup" | "bash" | "docker";
+
+const GRAMMAR: Readonly<Record<Exclude<HighlightLanguage, "plain">, Grammar>> = {
+  typescript: "typescript",
+  tsx: "tsx",
+  javascript: "javascript",
+  jsx: "jsx",
+  rust: "rust",
+  python: "python",
+  go: "go",
+  c: "c",
+  cpp: "cpp",
+  csharp: "csharp",
+  java: "java",
+  kotlin: "kotlin",
+  swift: "swift",
+  ruby: "ruby",
+  php: "php",
+  json: "json",
+  yaml: "yaml",
+  toml: "toml",
+  html: "markup",
+  xml: "markup",
+  css: "css",
+  scss: "scss",
+  sql: "sql",
+  shell: "bash",
+  powershell: "powershell",
+  markdown: "markdown",
+  graphql: "graphql",
+  dockerfile: "docker",
+  diff: "diff",
+  ini: "ini",
+};
+
+const LANGUAGE_LABELS: Readonly<Record<HighlightLanguage, string>> = {
+  typescript: "TypeScript",
+  tsx: "TSX",
+  javascript: "JavaScript",
+  jsx: "JSX",
+  rust: "Rust",
+  python: "Python",
+  go: "Go",
+  c: "C",
+  cpp: "C++",
+  csharp: "C#",
+  java: "Java",
+  kotlin: "Kotlin",
+  swift: "Swift",
+  ruby: "Ruby",
+  php: "PHP",
+  json: "JSON",
+  yaml: "YAML",
+  toml: "TOML",
+  html: "HTML",
+  xml: "XML",
+  css: "CSS",
+  scss: "SCSS",
+  sql: "SQL",
+  shell: "Shell",
+  powershell: "PowerShell",
+  markdown: "Markdown",
+  graphql: "GraphQL",
+  dockerfile: "Dockerfile",
+  diff: "Diff",
+  ini: "INI",
+  plain: "Text",
+};
+
+const ALIASES: Readonly<Record<string, HighlightLanguage>> = {
+  ts: "typescript", typescript: "typescript", mts: "typescript", cts: "typescript",
+  tsx: "tsx",
+  js: "javascript", javascript: "javascript", mjs: "javascript", cjs: "javascript", node: "javascript",
+  jsx: "jsx",
+  rs: "rust", rust: "rust",
+  py: "python", python: "python", python3: "python", pyi: "python", pyw: "python",
+  go: "go", golang: "go",
+  c: "c", h: "c",
+  cpp: "cpp", "c++": "cpp", cc: "cpp", cxx: "cpp", hpp: "cpp", hh: "cpp", hxx: "cpp", "h++": "cpp", ino: "cpp",
+  cs: "csharp", csharp: "csharp", "c#": "csharp", csx: "csharp",
+  java: "java",
+  kt: "kotlin", kts: "kotlin", kotlin: "kotlin",
+  swift: "swift",
+  rb: "ruby", ruby: "ruby", gemspec: "ruby", rake: "ruby",
+  php: "php",
+  json: "json", jsonc: "json", json5: "json", webmanifest: "json",
+  yaml: "yaml", yml: "yaml",
+  toml: "toml",
+  html: "html", htm: "html", xhtml: "html", "html-artifact": "html", markup: "html",
+  xml: "xml", svg: "xml", xsd: "xml", xsl: "xml", plist: "xml", csproj: "xml", props: "xml", targets: "xml",
+  css: "css", less: "css",
+  scss: "scss",
+  sql: "sql", psql: "sql", sqlite: "sql", mysql: "sql", pgsql: "sql",
+  sh: "shell", bash: "shell", zsh: "shell", shell: "shell", ksh: "shell", shellscript: "shell", console: "shell",
+  ps1: "powershell", psm1: "powershell", psd1: "powershell", powershell: "powershell", pwsh: "powershell", ps: "powershell",
+  md: "markdown", markdown: "markdown", mdx: "markdown",
+  graphql: "graphql", gql: "graphql",
+  docker: "dockerfile", dockerfile: "dockerfile", containerfile: "dockerfile",
+  diff: "diff", patch: "diff",
+  ini: "ini", cfg: "ini", editorconfig: "ini", gitconfig: "ini", npmrc: "ini",
+};
 
 export function normalizeHighlightLang(lang?: string): HighlightLanguage {
   const key = (lang ?? "").trim().toLowerCase();
-  switch (key) {
-    case "ts":
-    case "tsx":
-    case "typescript":
-    case "js":
-    case "jsx":
-    case "javascript":
-    case "mjs":
-    case "cjs":
-      return "ts";
-    case "rust":
-    case "rs":
-      return "rust";
-    case "python":
-    case "py":
-      return "python";
-    case "json":
-    case "jsonc":
-      return "json";
-    case "html":
-    case "html-artifact":
-    case "xml":
-    case "svg":
-      return "html";
-    case "css":
-    case "scss":
-      return "css";
-    case "sql":
-      return "sql";
-    case "bash":
-    case "sh":
-    case "zsh":
-    case "shell":
-      return "shell";
-    case "powershell":
-    case "ps1":
-    case "pwsh":
-      return "powershell";
-    case "yaml":
-    case "yml":
-      return "yaml";
-    case "toml":
-      return "toml";
-    case "md":
-    case "markdown":
-      return "markdown";
-    default:
-      return "plain";
+  return Object.hasOwn(ALIASES, key) ? (ALIASES[key] ?? "plain") : "plain";
+}
+
+/** Human label for a language badge (`TypeScript`, `C++`, `Text`). */
+export function highlightLanguageLabel(lang: HighlightLanguage): string {
+  return LANGUAGE_LABELS[lang];
+}
+
+const FILE_NAME_LANGUAGES: Readonly<Record<string, HighlightLanguage>> = {
+  dockerfile: "dockerfile",
+  containerfile: "dockerfile",
+  gemfile: "ruby",
+  rakefile: "ruby",
+  podfile: "ruby",
+  ".bashrc": "shell",
+  ".bash_profile": "shell",
+  ".zshrc": "shell",
+  ".profile": "shell",
+  "cargo.lock": "toml",
+  "pipfile": "toml",
+  ".gitconfig": "ini",
+  ".editorconfig": "ini",
+  ".npmrc": "ini",
+  "tsconfig.json": "json",
+};
+
+/** Language for a repo-relative or absolute file path, by file name first and then extension. */
+export function languageForPath(path: string): HighlightLanguage {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const name = path.slice(cut + 1).toLowerCase();
+  if (!name) return "plain";
+  const named = FILE_NAME_LANGUAGES[name];
+  if (named) return named;
+  if (name.startsWith("dockerfile.") || name.endsWith(".dockerfile")) return "dockerfile";
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return "plain";
+  return normalizeHighlightLang(name.slice(dot + 1));
+}
+
+/** Prism token type or alias to display kind; `null` inherits the enclosing token's kind. */
+const KIND_BY_CLASS: Readonly<Record<string, HighlightTokenKind | null>> = {
+  comment: "comment", prolog: "comment", doctype: "comment", cdata: "comment", shebang: "comment", blockquote: "comment",
+  keyword: "keyword", boolean: "keyword", important: "keyword", atrule: "keyword", rule: "keyword", nil: "keyword",
+  null: "keyword", directive: "keyword", "directive-hash": "keyword", title: "keyword",
+  preprocessor: "keyword", "keyword-control": "keyword",
+  "class-name": "type", builtin: "type", namespace: "type", "type-annotation": "type", "lifetime-annotation": "type",
+  generic: "type", "type-definition": "type", scalar: "type", object: "type", "class": "type",
+  string: "string", char: "string", regex: "string", "template-string": "string", "string-literal": "string",
+  "triple-quoted-string": "string", url: "string", "attr-value": "string", code: "string", "code-snippet": "string",
+  description: "string", heredoc: "string",
+  number: "number", hexcode: "number", color: "number", unit: "number", datetime: "number", "file-descriptor": "number",
+  operator: "operator",
+  punctuation: "punctuation",
+  property: "property", key: "property",
+  tag: "tag", selector: "tag", table: "tag", section: "tag", coord: "tag", "section-header": "tag",
+  "attr-name": "attr", attribute: "attr", annotation: "attr", decorator: "attr",
+  function: "function", "function-definition": "function", method: "function", macro: "function",
+  "function-name": "function", "generic-function": "function", "definition-query": "function",
+  "definition-mutation": "function", fragment: "function",
+  variable: "variable", constant: "variable", symbol: "variable", entity: "variable", "assign-left": "variable",
+  environment: "variable", parameter: "variable", label: "variable", anchor: "variable", alias: "variable",
+  inserted: "inserted", deleted: "deleted",
+  interpolation: "plain", "template-punctuation": "string",
+};
+
+type HastRoot = ReturnType<typeof refractor.highlight>;
+type HastNode = HastRoot["children"][number];
+
+function kindOf(classes: readonly unknown[], inherited: HighlightTokenKind): HighlightTokenKind {
+  // `classes` is `["token", type, ...aliases]`: the type wins, then aliases in order.
+  for (let i = 1; i < classes.length; i += 1) {
+    const name = classes[i];
+    if (typeof name !== "string" || !Object.hasOwn(KIND_BY_CLASS, name)) continue;
+    const kind = KIND_BY_CLASS[name];
+    if (kind) return kind;
   }
+  return inherited;
 }
 
 function pushToken(out: HighlightToken[], kind: HighlightTokenKind, text: string): void {
@@ -110,939 +302,108 @@ function pushToken(out: HighlightToken[], kind: HighlightTokenKind, text: string
   }
 }
 
-function isDigit(code: number): boolean {
-  return code >= 0x30 && code <= 0x39;
-}
-
-function isHexDigit(code: number): boolean {
-  return (
-    (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x41 && code <= 0x46) ||
-    (code >= 0x61 && code <= 0x66)
-  );
-}
-
-function isAlpha(code: number): boolean {
-  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-}
-
-function isIdentStart(code: number): boolean {
-  return isAlpha(code) || code === 0x5f || code === 0x24;
-}
-
-function isIdentPart(code: number): boolean {
-  return isIdentStart(code) || isDigit(code);
-}
-
-function isUpperStart(word: string): boolean {
-  const c = word.charCodeAt(0);
-  return c >= 0x41 && c <= 0x5a && word.length > 1;
-}
-
-function isOperatorChar(ch: string): boolean {
-  return (
-    ch === "=" || ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%" ||
-    ch === "!" || ch === "<" || ch === ">" || ch === "&" || ch === "|" || ch === "^" ||
-    ch === "~" || ch === "?" || ch === ":"
-  );
-}
-
-function isPunctuationChar(ch: string): boolean {
-  return (
-    ch === "{" || ch === "}" || ch === "(" || ch === ")" || ch === "[" || ch === "]" ||
-    ch === "," || ch === ";" || ch === "."
-  );
-}
-
-function scanQuoted(code: string, start: number, quote: string, multiline: boolean): number {
-  const len = code.length;
-  let i = start + 1;
-  while (i < len) {
-    const ch = code[i];
-    if (ch === "\\" && i + 1 < len) {
-      i += 2;
-      continue;
-    }
-    if (!multiline && (ch === "\n" || ch === "\r")) {
-      return i;
-    }
-    if (ch === quote) {
-      return i + 1;
-    }
-    i += 1;
-  }
-  return len;
-}
-
-function scanTripleQuoted(code: string, start: number, quote: string): number {
-  const len = code.length;
-  let i = start + 3;
-  while (i < len) {
-    if (code[i] === "\\" && i + 1 < len) {
-      i += 2;
-      continue;
-    }
-    if (code[i] === quote && code[i + 1] === quote && code[i + 2] === quote) {
-      return i + 3;
-    }
-    i += 1;
-  }
-  return len;
-}
-
-function scanLineComment(code: string, start: number): number {
-  const nl = code.indexOf("\n", start);
-  return nl < 0 ? code.length : nl;
-}
-
-function scanBlockComment(code: string, start: number, closeSeq: string): number {
-  const end = code.indexOf(closeSeq, start + 2);
-  return end < 0 ? code.length : end + closeSeq.length;
-}
-
-function scanNumber(code: string, start: number): number {
-  const len = code.length;
-  let i = start;
-  if (code[i] === "0" && i + 1 < len) {
-    const next = code[i + 1];
-    if (next === "x" || next === "X") {
-      i += 2;
-      while (i < len && (isHexDigit(code.charCodeAt(i)) || code[i] === "_")) i += 1;
-      return i;
-    }
-    if (next === "b" || next === "B" || next === "o" || next === "O") {
-      i += 2;
-      while (i < len && (isDigit(code.charCodeAt(i)) || code[i] === "_")) i += 1;
-      return i;
+function collect(nodes: readonly HastNode[], kind: HighlightTokenKind, out: HighlightToken[]): void {
+  for (const node of nodes) {
+    if (node.type === "text") {
+      pushToken(out, kind, node.value);
+    } else if (node.type === "element") {
+      const className = node.properties.className;
+      const classes = Array.isArray(className) ? className : [];
+      collect(node.children, kindOf(classes, kind), out);
     }
   }
-  while (i < len && (isDigit(code.charCodeAt(i)) || code[i] === "_")) i += 1;
-  if (i < len && code[i] === "." && i + 1 < len && isDigit(code.charCodeAt(i + 1))) {
-    i += 1;
-    while (i < len && (isDigit(code.charCodeAt(i)) || code[i] === "_")) i += 1;
-  }
-  if (i < len && (code[i] === "e" || code[i] === "E")) {
-    let j = i + 1;
-    if (j < len && (code[j] === "+" || code[j] === "-")) j += 1;
-    if (j < len && isDigit(code.charCodeAt(j))) {
-      i = j;
-      while (i < len && (isDigit(code.charCodeAt(i)) || code[i] === "_")) i += 1;
-    }
-  }
-  // Optional Rust/JS numeric suffix (`u64`, `f32`, `n`)
-  if (i < len && isAlpha(code.charCodeAt(i))) {
-    while (i < len && (isAlpha(code.charCodeAt(i)) || isDigit(code.charCodeAt(i)))) i += 1;
-  }
-  return i;
 }
 
-// ── Keyword tables ──────────────────────────────────────────────────────────
-
-const TS_KEYWORDS = new Set([
-  "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
-  "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
-  "for", "from", "function", "if", "implements", "import", "in", "instanceof", "interface",
-  "keyof", "let", "new", "null", "of", "private", "protected", "public", "readonly", "return",
-  "satisfies", "static", "super", "switch", "this", "throw", "true", "try", "type", "typeof",
-  "undefined", "var", "void", "while", "yield",
-]);
-
-const TS_TYPES = new Set([
-  "string", "number", "boolean", "unknown", "never", "any", "object", "symbol", "bigint",
-  "Promise", "Record", "Readonly", "Partial", "Pick", "Omit", "Map", "Set", "Array", "Uint8Array",
-]);
-
-const RUST_KEYWORDS = new Set([
-  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-  "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-  "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
-  "type", "unsafe", "use", "where", "while",
-]);
-
-const RUST_TYPES = new Set([
-  "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
-  "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
-  "String", "Vec", "Option", "Result", "Box", "Arc", "Mutex", "HashMap", "HashSet", "PathBuf",
-]);
-
-const PY_KEYWORDS = new Set([
-  "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
-  "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
-  "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
-  "try", "while", "with", "yield", "match", "case",
-]);
-
-const PY_TYPES = new Set(["int", "float", "str", "bool", "bytes", "list", "dict", "set", "tuple", "object"]);
-
-const SQL_KEYWORDS = new Set([
-  "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
-  "TABLE", "INDEX", "DROP", "ALTER", "ADD", "COLUMN", "JOIN", "INNER", "LEFT", "RIGHT", "OUTER",
-  "ON", "GROUP", "BY", "ORDER", "ASC", "DESC", "LIMIT", "OFFSET", "HAVING", "AS", "AND", "OR",
-  "NOT", "NULL", "IS", "IN", "EXISTS", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "UNIQUE",
-  "DEFAULT", "CHECK", "CONSTRAINT", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "PRAGMA",
-  "DISTINCT", "UNION", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE",
-]);
-
-const SHELL_KEYWORDS = new Set([
-  "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case",
-  "esac", "function", "return", "export", "local", "readonly", "set", "unset", "exit", "break",
-  "continue", "true", "false",
-]);
-
-const PS_KEYWORDS = new Set([
-  "if", "else", "elseif", "switch", "for", "foreach", "while", "do", "until", "function",
-  "param", "return", "try", "catch", "finally", "throw", "break", "continue", "in", "begin",
-  "process", "end", "class", "enum", "using", "true", "false", "null",
-]);
-
-// ── Language lexers ─────────────────────────────────────────────────────────
-
-function lexCLike(
-  code: string,
-  keywords: ReadonlySet<string>,
-  types: ReadonlySet<string>,
-  options: { rustMode?: boolean; templateStrings?: boolean },
-): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = code[i] ?? "";
-    const cc = code.charCodeAt(i);
-
-    // Line comment `//`
-    if (ch === "/" && code[i + 1] === "/") {
-      const end = scanLineComment(code, i);
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    // Block comment `/* ... */`
-    if (ch === "/" && code[i + 1] === "*") {
-      const end = scanBlockComment(code, i, "*/");
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    // Strings
-    if (ch === "\"" || (ch === "`" && options.templateStrings)) {
-      const end = scanQuoted(code, i, ch, ch === "`");
-      pushToken(out, "string", code.slice(i, end));
-      i = end;
-      continue;
-    }
-    if (ch === "'") {
-      if (options.rustMode) {
-        // Distinguish Rust lifetimes `'a` / `'static` from char literals `'x'` / `'\n'`
-        const next = code[i + 1];
-        if (next && next !== "'" && next !== "\\" && code[i + 2] !== "'") {
-          let j = i + 1;
-          while (j < len && isIdentPart(code.charCodeAt(j))) j += 1;
-          if (j > i + 1) {
-            pushToken(out, "type", code.slice(i, j));
-            i = j;
-            continue;
-          }
-        }
-      }
-      const end = scanQuoted(code, i, "'", false);
-      pushToken(out, "string", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    // Rust attributes `#[...]` (bounded to current line for strict O(n))
-    if (options.rustMode && ch === "#" && (code[i + 1] === "[" || (code[i + 1] === "!" && code[i + 2] === "["))) {
-      const lineEnd = scanLineComment(code, i);
-      let end = lineEnd;
-      for (let k = i + 2; k < lineEnd; k += 1) {
-        if (code[k] === "]") {
-          end = k + 1;
-          break;
-        }
-      }
-      pushToken(out, "attr", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    // Numbers
-    if (isDigit(cc)) {
-      const end = scanNumber(code, i);
-      pushToken(out, "number", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    // Identifiers, keywords, types, functions
-    if (isIdentStart(cc)) {
-      let j = i + 1;
-      while (j < len && isIdentPart(code.charCodeAt(j))) j += 1;
-      const word = code.slice(i, j);
-      if (keywords.has(word)) {
-        pushToken(out, "keyword", word);
-      } else if (types.has(word) || isUpperStart(word)) {
-        pushToken(out, "type", word);
-      } else if (code[j] === "(" || (options.rustMode && code[j] === "!")) {
-        pushToken(out, "function", word);
-      } else {
-        pushToken(out, "plain", word);
-      }
-      i = j;
-      continue;
-    }
-
-    if (isOperatorChar(ch)) {
-      pushToken(out, "operator", ch);
+function utf8Length(code: string, stopAfter: number): number {
+  let bytes = 0;
+  for (let i = 0; i < code.length && bytes <= stopAfter; i += 1) {
+    const unit = code.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < code.length) {
+      bytes += 4;
       i += 1;
-      continue;
-    }
-
-    if (isPunctuationChar(ch)) {
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    pushToken(out, "plain", ch);
-    i += 1;
+    } else bytes += 3;
   }
-
-  return out;
+  return bytes;
 }
 
-function lexPython(code: string): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = code[i] ?? "";
-    const cc = code.charCodeAt(i);
-
-    if (ch === "#") {
-      const end = scanLineComment(code, i);
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "@" && (i === 0 || code[i - 1] === "\n" || code[i - 1] === " " || code[i - 1] === "\t")) {
-      let j = i + 1;
-      while (j < len && (isIdentPart(code.charCodeAt(j)) || code[j] === ".")) j += 1;
-      pushToken(out, "attr", code.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    if (ch === "\"" || ch === "'") {
-      const end =
-        code[i + 1] === ch && code[i + 2] === ch ? scanTripleQuoted(code, i, ch) : scanQuoted(code, i, ch, false);
-      pushToken(out, "string", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isDigit(cc)) {
-      const end = scanNumber(code, i);
-      pushToken(out, "number", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isIdentStart(cc)) {
-      let j = i + 1;
-      while (j < len && isIdentPart(code.charCodeAt(j))) j += 1;
-      const word = code.slice(i, j);
-      if (PY_KEYWORDS.has(word)) {
-        pushToken(out, "keyword", word);
-      } else if (PY_TYPES.has(word) || isUpperStart(word)) {
-        pushToken(out, "type", word);
-      } else if (code[j] === "(") {
-        pushToken(out, "function", word);
-      } else {
-        pushToken(out, "plain", word);
-      }
-      i = j;
-      continue;
-    }
-
-    if (isOperatorChar(ch)) {
-      pushToken(out, "operator", ch);
-      i += 1;
-      continue;
-    }
-
-    if (isPunctuationChar(ch)) {
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    pushToken(out, "plain", ch);
-    i += 1;
-  }
-
-  return out;
+/** Whether `code` is small enough to highlight at all. */
+export function withinHighlightBudget(code: string): boolean {
+  if (code.length > HIGHLIGHT_MAX_BYTES) return false;
+  if (code.length * 3 <= HIGHLIGHT_MAX_BYTES) return true;
+  return utf8Length(code, HIGHLIGHT_MAX_BYTES) <= HIGHLIGHT_MAX_BYTES;
 }
 
-function lexJson(code: string): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = code[i] ?? "";
-    const cc = code.charCodeAt(i);
-
-    if (ch === "/" && code[i + 1] === "/") {
-      const end = scanLineComment(code, i);
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "\"") {
-      const end = scanQuoted(code, i, "\"", false);
-      let k = end;
-      while (k < len && (code[k] === " " || code[k] === "\t")) k += 1;
-      const kind: HighlightTokenKind = code[k] === ":" ? "property" : "string";
-      pushToken(out, kind, code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isDigit(cc) || (ch === "-" && i + 1 < len && isDigit(code.charCodeAt(i + 1)))) {
-      const end = scanNumber(code, ch === "-" ? i + 1 : i);
-      pushToken(out, "number", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isAlpha(cc)) {
-      let j = i + 1;
-      while (j < len && isAlpha(code.charCodeAt(j))) j += 1;
-      const word = code.slice(i, j);
-      pushToken(out, word === "true" || word === "false" || word === "null" ? "keyword" : "plain", word);
-      i = j;
-      continue;
-    }
-
-    if (ch === ":" || ch === "," || ch === "{" || ch === "}" || ch === "[" || ch === "]") {
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    pushToken(out, "plain", ch);
-    i += 1;
+function highlightChunk(code: string, grammar: Grammar, out: HighlightToken[]): void {
+  if (!code) return;
+  const tokens: HighlightToken[] = [];
+  try {
+    collect(refractor.highlight(code, grammar).children, "plain", tokens);
+  } catch {
+    pushToken(out, "plain", code);
+    return;
   }
-
-  return out;
+  let produced = "";
+  for (const token of tokens) produced += token.text;
+  if (produced !== code) {
+    pushToken(out, "plain", code);
+    return;
+  }
+  for (const token of tokens) pushToken(out, token.kind, token.text);
 }
 
-function lexHtml(code: string): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
+const CACHE_LIMIT = 48;
+const CACHE_MAX_CHARS = 64 * 1024;
+const cache = new Map<string, readonly HighlightToken[]>();
 
-  while (i < len) {
-    if (code.startsWith("<!--", i)) {
-      const end = code.indexOf("-->", i + 4);
-      const stop = end < 0 ? len : end + 3;
-      pushToken(out, "comment", code.slice(i, stop));
-      i = stop;
-      continue;
-    }
-
-    if (code[i] === "<") {
-      let j = i + 1;
-      if (j < len && (code[j] === "/" || code[j] === "!")) j += 1;
-      const nameStart = j;
-      while (j < len && (isIdentPart(code.charCodeAt(j)) || code[j] === "-" || code[j] === ":")) j += 1;
-      if (j > nameStart) {
-        pushToken(out, "punctuation", code.slice(i, nameStart));
-        pushToken(out, "tag", code.slice(nameStart, j));
-        i = j;
-        // Scan attributes until `>`
-        while (i < len && code[i] !== ">") {
-          const ch = code[i] ?? "";
-          if (ch === "/" && code[i + 1] === ">") {
-            pushToken(out, "punctuation", "/>");
-            i += 2;
-            break;
-          }
-          if (ch === "\"" || ch === "'") {
-            const end = scanQuoted(code, i, ch, true);
-            pushToken(out, "string", code.slice(i, end));
-            i = end;
-            continue;
-          }
-          if (ch === "=") {
-            pushToken(out, "operator", "=");
-            i += 1;
-            continue;
-          }
-          if (isIdentStart(code.charCodeAt(i)) || ch === "-" || ch === ":") {
-            let aEnd = i + 1;
-            while (aEnd < len && (isIdentPart(code.charCodeAt(aEnd)) || code[aEnd] === "-" || code[aEnd] === ":")) {
-              aEnd += 1;
-            }
-            pushToken(out, "attr", code.slice(i, aEnd));
-            i = aEnd;
-            continue;
-          }
-          pushToken(out, "plain", ch);
-          i += 1;
-        }
-        if (i < len && code[i] === ">") {
-          pushToken(out, "punctuation", ">");
-          i += 1;
-        }
-        continue;
-      }
-    }
-
-    // Consume plain text until next `<`
-    const start = i;
-    i += 1;
-    while (i < len && code[i] !== "<") i += 1;
-    pushToken(out, "plain", code.slice(start, i));
-  }
-
-  return out;
+function cloneTokens(tokens: readonly HighlightToken[]): HighlightToken[] {
+  return tokens.map((token) => ({ kind: token.kind, text: token.text }));
 }
 
-function lexCss(code: string): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-  let inBlock = false;
-
-  while (i < len) {
-    const ch = code[i] ?? "";
-    const cc = code.charCodeAt(i);
-
-    if (ch === "/" && code[i + 1] === "*") {
-      const end = scanBlockComment(code, i, "*/");
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "\"" || ch === "'") {
-      const end = scanQuoted(code, i, ch, false);
-      pushToken(out, "string", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "{") {
-      inBlock = true;
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    if (ch === "}") {
-      inBlock = false;
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    if (ch === "@") {
-      let j = i + 1;
-      while (j < len && (isAlpha(code.charCodeAt(j)) || code[j] === "-")) j += 1;
-      pushToken(out, "keyword", code.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    if (ch === "#" && i + 1 < len && isHexDigit(code.charCodeAt(i + 1))) {
-      let j = i + 1;
-      while (j < len && isHexDigit(code.charCodeAt(j))) j += 1;
-      pushToken(out, inBlock ? "number" : "tag", code.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    if (isDigit(cc)) {
-      let end = scanNumber(code, i);
-      if (end < len && code[end] === "%") end += 1;
-      pushToken(out, "number", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isAlpha(cc) || ch === "-") {
-      let j = i + 1;
-      while (j < len && (isIdentPart(code.charCodeAt(j)) || code[j] === "-")) j += 1;
-      const word = code.slice(i, j);
-      if (inBlock) {
-        let k = j;
-        while (k < len && (code[k] === " " || code[k] === "\t")) k += 1;
-        if (code[k] === ":") {
-          pushToken(out, "property", word);
-        } else if (code[j] === "(") {
-          pushToken(out, "function", word);
-        } else {
-          pushToken(out, "plain", word);
-        }
-      } else {
-        pushToken(out, "tag", word);
-      }
-      i = j;
-      continue;
-    }
-
-    if (isPunctuationChar(ch) || ch === ":") {
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    pushToken(out, "plain", ch);
-    i += 1;
-  }
-
-  return out;
-}
-
-function lexSql(code: string): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = code[i] ?? "";
-    const cc = code.charCodeAt(i);
-
-    if (ch === "-" && code[i + 1] === "-") {
-      const end = scanLineComment(code, i);
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "/" && code[i + 1] === "*") {
-      const end = scanBlockComment(code, i, "*/");
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "'" || ch === "\"") {
-      const end = scanQuoted(code, i, ch, false);
-      pushToken(out, "string", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isDigit(cc)) {
-      const end = scanNumber(code, i);
-      pushToken(out, "number", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isIdentStart(cc)) {
-      let j = i + 1;
-      while (j < len && isIdentPart(code.charCodeAt(j))) j += 1;
-      const word = code.slice(i, j);
-      if (SQL_KEYWORDS.has(word.toUpperCase())) {
-        pushToken(out, "keyword", word);
-      } else if (code[j] === "(") {
-        pushToken(out, "function", word);
-      } else {
-        pushToken(out, "plain", word);
-      }
-      i = j;
-      continue;
-    }
-
-    if (isOperatorChar(ch)) {
-      pushToken(out, "operator", ch);
-      i += 1;
-      continue;
-    }
-
-    if (isPunctuationChar(ch)) {
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    pushToken(out, "plain", ch);
-    i += 1;
-  }
-
-  return out;
-}
-
-function lexShell(code: string, powershell: boolean): HighlightToken[] {
-  const keywords = powershell ? PS_KEYWORDS : SHELL_KEYWORDS;
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = code[i] ?? "";
-    const cc = code.charCodeAt(i);
-
-    if (ch === "#") {
-      const end = scanLineComment(code, i);
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (powershell && ch === "<" && code[i + 1] === "#") {
-      const end = scanBlockComment(code, i, "#>");
-      pushToken(out, "comment", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "\"" || ch === "'") {
-      const end = scanQuoted(code, i, ch, false);
-      pushToken(out, "string", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (ch === "$") {
-      let j = i + 1;
-      if (code[j] === "{") {
-        const close = code.indexOf("}", j + 1);
-        j = close < 0 ? len : close + 1;
-      } else {
-        while (j < len && (isIdentPart(code.charCodeAt(j)) || (powershell && code[j] === ":"))) j += 1;
-      }
-      pushToken(out, "variable", code.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    if (isDigit(cc)) {
-      const end = scanNumber(code, i);
-      pushToken(out, "number", code.slice(i, end));
-      i = end;
-      continue;
-    }
-
-    if (isAlpha(cc) || ch === "_") {
-      let j = i + 1;
-      while (j < len && (isIdentPart(code.charCodeAt(j)) || code[j] === "-")) j += 1;
-      const word = code.slice(i, j);
-      if (keywords.has(word.toLowerCase())) {
-        pushToken(out, "keyword", word);
-      } else {
-        pushToken(out, "plain", word);
-      }
-      i = j;
-      continue;
-    }
-
-    if (isOperatorChar(ch)) {
-      pushToken(out, "operator", ch);
-      i += 1;
-      continue;
-    }
-
-    if (isPunctuationChar(ch)) {
-      pushToken(out, "punctuation", ch);
-      i += 1;
-      continue;
-    }
-
-    pushToken(out, "plain", ch);
-    i += 1;
-  }
-
-  return out;
-}
-
-function lexConfigLine(code: string, toml: boolean): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const lineEnd = code.indexOf("\n", i);
-    const end = lineEnd < 0 ? len : lineEnd;
-    const line = code.slice(i, end);
-
-    let p = 0;
-    while (p < line.length && (line[p] === " " || line[p] === "\t")) p += 1;
-    if (p > 0) pushToken(out, "plain", line.slice(0, p));
-
-    if (p < line.length) {
-      if (line[p] === "#") {
-        pushToken(out, "comment", line.slice(p));
-      } else if (toml && line[p] === "[") {
-        pushToken(out, "tag", line.slice(p));
-      } else {
-        const sepChar = toml ? "=" : ":";
-        let sep = -1;
-        let inQuote: string | null = null;
-        for (let k = p; k < line.length; k += 1) {
-          const c = line[k];
-          if (inQuote) {
-            if (c === "\\" && k + 1 < line.length) {
-              k += 1;
-            } else if (c === inQuote) {
-              inQuote = null;
-            }
-          } else if (c === "\"" || c === "'") {
-            inQuote = c;
-          } else if (c === "#") {
-            break;
-          } else if (c === sepChar && (toml || k + 1 === line.length || line[k + 1] === " " || line[k + 1] === "\t")) {
-            sep = k;
-            break;
-          }
-        }
-        if (sep > p) {
-          pushToken(out, "property", line.slice(p, sep));
-          pushToken(out, "punctuation", sepChar);
-          lexConfigValue(line.slice(sep + 1), out);
-        } else {
-          lexConfigValue(line.slice(p), out);
-        }
-      }
-    }
-
-    if (lineEnd >= 0) {
-      pushToken(out, "plain", "\n");
-      i = lineEnd + 1;
-    } else {
-      i = len;
-    }
-  }
-
-  return out;
-}
-
-function lexConfigValue(segment: string, out: HighlightToken[]): void {
-  const len = segment.length;
-  let i = 0;
-  while (i < len) {
-    const ch = segment[i] ?? "";
-    const cc = segment.charCodeAt(i);
-    if (ch === "#") {
-      pushToken(out, "comment", segment.slice(i));
-      return;
-    }
-    if (ch === "\"" || ch === "'") {
-      const end = scanQuoted(segment, i, ch, false);
-      pushToken(out, "string", segment.slice(i, end));
-      i = end;
-      continue;
-    }
-    if (isDigit(cc)) {
-      const end = scanNumber(segment, i);
-      pushToken(out, "number", segment.slice(i, end));
-      i = end;
-      continue;
-    }
-    if (isAlpha(cc)) {
-      let j = i + 1;
-      while (j < len && isIdentPart(segment.charCodeAt(j))) j += 1;
-      const word = segment.slice(i, j);
-      const lower = word.toLowerCase();
-      pushToken(out, lower === "true" || lower === "false" || lower === "null" ? "keyword" : "plain", word);
-      i = j;
-      continue;
-    }
-    pushToken(out, "plain", ch);
-    i += 1;
-  }
-}
-
-function lexMarkdownSource(code: string): HighlightToken[] {
-  const out: HighlightToken[] = [];
-  const len = code.length;
-  let i = 0;
-
-  while (i < len) {
-    const lineEnd = code.indexOf("\n", i);
-    const end = lineEnd < 0 ? len : lineEnd;
-    const line = code.slice(i, end);
-    const trimmed = line.trimStart();
-
-    if (trimmed.startsWith("#")) {
-      pushToken(out, "keyword", line);
-    } else if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      pushToken(out, "tag", line);
-    } else if (trimmed.startsWith(">")) {
-      pushToken(out, "comment", line);
-    } else {
-      let k = 0;
-      while (k < line.length) {
-        if (line[k] === "`") {
-          const close = line.indexOf("`", k + 1);
-          if (close > k) {
-            pushToken(out, "string", line.slice(k, close + 1));
-            k = close + 1;
-            continue;
-          }
-        }
-        pushToken(out, "plain", line[k] ?? "");
-        k += 1;
-      }
-    }
-
-    if (lineEnd >= 0) {
-      pushToken(out, "plain", "\n");
-      i = lineEnd + 1;
-    } else {
-      i = len;
-    }
-  }
-
-  return out;
-}
-
-/** Tokenizes `code` in a single O(n) pass; returns a single `plain` token when over `MAX_HIGHLIGHT_BYTES`. */
+/** Tokenizes `code` as `lang` (an alias such as `ts`, `rs`, `py`); unknown languages come back as one `plain` token. */
 export function highlightCode(code: string, lang?: string): HighlightToken[] {
+  return highlightAs(code, normalizeHighlightLang(lang));
+}
+
+/** Same as `highlightCode` for an already-normalized language. */
+export function highlightAs(code: string, language: HighlightLanguage): HighlightToken[] {
   if (!code) return [];
-  if (code.length > MAX_HIGHLIGHT_BYTES || UTF8_ENCODER.encode(code).length > MAX_HIGHLIGHT_BYTES) {
-    return [{ kind: "plain", text: code }];
+  if (language === "plain" || !withinHighlightBudget(code)) return [{ kind: "plain", text: code }];
+
+  const cacheKey = code.length <= CACHE_MAX_CHARS ? `${language}\0${code}` : null;
+  const hit = cacheKey === null ? undefined : cache.get(cacheKey);
+  if (hit) {
+    cache.delete(cacheKey!);
+    cache.set(cacheKey!, hit);
+    return cloneTokens(hit);
   }
 
-  const normalized = normalizeHighlightLang(lang);
-  switch (normalized) {
-    case "ts":
-      return lexCLike(code, TS_KEYWORDS, TS_TYPES, { templateStrings: true });
-    case "rust":
-      return lexCLike(code, RUST_KEYWORDS, RUST_TYPES, { rustMode: true });
-    case "python":
-      return lexPython(code);
-    case "json":
-      return lexJson(code);
-    case "html":
-      return lexHtml(code);
-    case "css":
-      return lexCss(code);
-    case "sql":
-      return lexSql(code);
-    case "shell":
-      return lexShell(code, false);
-    case "powershell":
-      return lexShell(code, true);
-    case "yaml":
-      return lexConfigLine(code, false);
-    case "toml":
-      return lexConfigLine(code, true);
-    case "markdown":
-      return lexMarkdownSource(code);
-    case "plain":
-      return [{ kind: "plain", text: code }];
+  const grammar = GRAMMAR[language];
+  const out: HighlightToken[] = [];
+  let chunkStart = 0;
+  let lineStart = 0;
+  while (lineStart <= code.length) {
+    const newline = code.indexOf("\n", lineStart);
+    const lineEnd = newline < 0 ? code.length : newline;
+    if (lineEnd - lineStart > HIGHLIGHT_MAX_LINE_CHARS) {
+      highlightChunk(code.slice(chunkStart, lineStart), grammar, out);
+      pushToken(out, "plain", code.slice(lineStart, lineEnd));
+      chunkStart = lineEnd;
+    }
+    if (newline < 0) break;
+    lineStart = newline + 1;
   }
+  highlightChunk(code.slice(chunkStart), grammar, out);
+
+  if (cacheKey !== null) {
+    cache.set(cacheKey, cloneTokens(out));
+    if (cache.size > CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+  return out;
 }
 
 /** Splits a flat token stream into per-line token arrays for line-numbered code viewers. */

@@ -35,6 +35,7 @@ export const WORKBENCH_TAB_KINDS = [
   "artifact",
   "attachment",
   "file",
+  "diff",
   "changes",
   "project_changes",
   "subagents",
@@ -44,6 +45,12 @@ export const WORKBENCH_TAB_KINDS = [
   "roster",
 ] as const;
 export type WorkbenchTabKind = (typeof WORKBENCH_TAB_KINDS)[number];
+
+/** Where a `diff` tab's patch comes from: the working tree (by scope), one agent turn, or one commit. */
+export type WorkbenchDiffSource =
+  | { kind: "worktree"; scope: "combined" | "staged" | "unstaged" }
+  | { kind: "turn"; turnId: string }
+  | { kind: "commit"; sha: string };
 
 export interface WorkbenchTab {
   id: string;
@@ -58,6 +65,8 @@ export interface WorkbenchTab {
   attachmentMime?: string;
   attachmentSizeBytes?: number;
   relPath?: string;
+  /** Required for `diff` tabs. */
+  diffSource?: WorkbenchDiffSource;
   focusLine?: number;
   focusEndLine?: number;
   focusNonce?: number;
@@ -93,4 +102,60 @@ export function isWorkbenchMode(value: unknown): value is WorkbenchMode {
 
 export function isWorkbenchTabKind(value: unknown): value is WorkbenchTabKind {
   return typeof value === "string" && WORKBENCH_TAB_KINDS.some((kind) => kind === value);
+}
+
+/** Stable identity of a diff source (`worktree:staged`, `turn:<id>`, `commit:<sha>`). */
+export function diffSourceKey(source: WorkbenchDiffSource): string {
+  switch (source.kind) {
+    case "worktree":
+      return `worktree:${source.scope}`;
+    case "turn":
+      return `turn:${source.turnId}`;
+    case "commit":
+      return `commit:${source.sha}`;
+  }
+}
+
+const DIFF_SCOPES: ReadonlySet<string> = new Set(["combined", "staged", "unstaged"]);
+
+function boundedId(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= 160 ? value : null;
+}
+
+/** Validates a persisted (untrusted) diff source. */
+export function parseDiffSource(raw: unknown): WorkbenchDiffSource | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.kind === "worktree") {
+    return typeof record.scope === "string" && DIFF_SCOPES.has(record.scope)
+      ? { kind: "worktree", scope: record.scope as "combined" | "staged" | "unstaged" }
+      : null;
+  }
+  if (record.kind === "turn") {
+    const turnId = boundedId(record.turnId);
+    return turnId ? { kind: "turn", turnId } : null;
+  }
+  if (record.kind === "commit") {
+    const sha = boundedId(record.sha);
+    return sha && /^[0-9a-f]{4,64}$/i.test(sha) ? { kind: "commit", sha } : null;
+  }
+  return null;
+}
+
+function fnv1a(text: string, seed: number): string {
+  let hash = seed >>> 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/**
+ * Tab id for a diff: one tab per checkout, source and file. Hashed so long paths and commit shas
+ * stay within the persisted id bound.
+ */
+export function diffTabId(tab: Pick<WorkbenchTab, "projectId" | "seatId" | "relPath" | "diffSource">): string {
+  const identity = [tab.projectId ?? "", tab.seatId ?? "_root", tab.diffSource ? diffSourceKey(tab.diffSource) : "", tab.relPath ?? ""].join("\u0000");
+  return `diff:${fnv1a(identity, 0x811c9dc5)}${fnv1a(identity, 0x050c5d1f)}`;
 }

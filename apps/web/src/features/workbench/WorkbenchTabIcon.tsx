@@ -5,6 +5,7 @@ import {
   Award,
   ClipboardList,
   FileCode2,
+  FileDiff,
   FileText,
   GitCompareArrows,
   MessageSquare,
@@ -36,6 +37,7 @@ export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>>
   artifact: FileCode2,
   attachment: Paperclip,
   file: FileText,
+  diff: FileDiff,
   activity: Activity,
   roster: Users,
 };
@@ -97,6 +99,7 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       label = tab.title;
       break;
     case "file":
+    case "diff":
       label = tab.relPath === undefined ? tab.title : baseName(tab.relPath);
       break;
     case "activity":

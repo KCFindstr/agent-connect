@@ -605,6 +605,7 @@ export const zhCNInspector = {
   "changes.failed": "无法加载更改。",
   "changes.none": "还没有文件更改。",
   "changes.refresh": "刷新",
+  "changes.openInViewer": "在差异查看器中打开",
   "changes.noGit": "此文件夹不是 Git 仓库。",
   "changes.clean": "没有未提交的更改。",
   "changes.listTruncated": "仅列出前面的文件。",

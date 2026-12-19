@@ -235,6 +235,7 @@ export function TurnGroup({
               load={() => calls.getTurnFileDiff({ seatId, turnId: turn.turnId, path: file.path })}
               reviewKey={diffReviewKey(seatId, turn.turnId, file.path)}
               projectId={projectId}
+              viewerTarget={{ projectId, seatId, relPath: file.path, source: { kind: "turn", turnId: turn.turnId } }}
             />
           ))}
         </ul>
@@ -343,6 +344,7 @@ function ScopedFileList({
                 : projectDiffReviewKey(projectId, entry.file.path, scope)
             }
             projectId={projectId}
+            viewerTarget={{ projectId, relPath: entry.file.path, source: { kind: "worktree", scope }, ...(seatId ? { seatId } : {}) }}
             actions={
               <GitFileActionButtons
                 file={entry.file}

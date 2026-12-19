@@ -26,6 +26,8 @@ export default defineConfig({
           if (id.includes("/three/build/three.module.js")) return "three-webgl";
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return "react";
           if (id.includes("/node_modules/lucide-react/")) return "icons";
+          // Code highlighting (refractor's Prism grammars) and jsdiff with their small hast helpers.
+          if (/\/node_modules\/(?:refractor|diff|hastscript|hast-util-parse-selector|parse-entities|property-information|decode-named-character-reference|character-entities(?:-legacy)?|character-reference-invalid|comma-separated-tokens|space-separated-tokens|is-alphabetical|is-alphanumerical|is-decimal|is-hexadecimal)\//.test(id)) return "syntax";
           if (/\/src\/i18n\/(?:en|zh-CN)\./.test(id)) return "translations";
         },
       },

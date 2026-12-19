@@ -47,3 +47,77 @@ export function parseUnifiedDiffLines(unifiedDiff: string): DiffHunkLine[] {
     return { index, kind, oldLine, newLine, commentLine: newLine ?? oldLine, text };
   });
 }
+
+/** `\ No newline at end of file`: a marker that belongs to the change run around it, not a break in it. */
+export function isNoNewlineMarker(line: DiffHunkLine): boolean {
+  return line.kind === "header" && line.text.startsWith("\\");
+}
+
+/** One contiguous run of deleted then added lines: a single "change" for navigation and word diffs. */
+export interface DiffChangeBlock {
+  /** `index` of the run's first line. */
+  start: number;
+  dels: DiffHunkLine[];
+  adds: DiffHunkLine[];
+}
+
+/** Change runs in display order; a deletion after additions starts a new run. */
+export function diffChangeBlocks(lines: readonly DiffHunkLine[]): DiffChangeBlock[] {
+  const blocks: DiffChangeBlock[] = [];
+  let current: DiffChangeBlock | null = null;
+  for (const line of lines) {
+    if (line.kind === "del" || line.kind === "add") {
+      if (!current || (line.kind === "del" && current.adds.length > 0)) {
+        current = { start: line.index, dels: [], adds: [] };
+        blocks.push(current);
+      }
+      (line.kind === "del" ? current.dels : current.adds).push(line);
+    } else if (!isNoNewlineMarker(line)) {
+      current = null;
+    }
+  }
+  return blocks;
+}
+
+/**
+ * One row of the side-by-side view: a full-width header / hunk bar, or an old / new pair where a
+ * missing side is a placeholder. `change` numbers the first row of each change run.
+ */
+export type DiffSplitRow =
+  | { kind: "full"; line: DiffHunkLine }
+  | { kind: "pair"; old: DiffHunkLine | null; new: DiffHunkLine | null; change: number | null };
+
+/** Aligns a parsed diff for the split view: context on both sides, each run's i-th deletion beside its i-th addition. */
+export function buildSplitRows(lines: readonly DiffHunkLine[]): DiffSplitRow[] {
+  const rows: DiffSplitRow[] = [];
+  let dels: DiffHunkLine[] = [];
+  let adds: DiffHunkLine[] = [];
+  let markers: DiffHunkLine[] = [];
+  let changes = 0;
+  const flush = (): void => {
+    const count = Math.max(dels.length, adds.length);
+    for (let i = 0; i < count; i += 1) {
+      rows.push({ kind: "pair", old: dels[i] ?? null, new: adds[i] ?? null, change: i === 0 ? changes : null });
+    }
+    if (count > 0) changes += 1;
+    for (const line of markers) rows.push({ kind: "full", line });
+    dels = [];
+    adds = [];
+    markers = [];
+  };
+  for (const line of lines) {
+    if (line.kind === "del") {
+      if (adds.length > 0) flush();
+      dels.push(line);
+    } else if (line.kind === "add") {
+      adds.push(line);
+    } else if (isNoNewlineMarker(line) && dels.length + adds.length > 0) {
+      markers.push(line);
+    } else {
+      flush();
+      rows.push(line.kind === "context" ? { kind: "pair", old: line, new: line, change: null } : { kind: "full", line });
+    }
+  }
+  flush();
+  return rows;
+}

@@ -37,6 +37,13 @@ export function runReviewViewersTests(): { passed: number } {
   assert(reviewable.includes('data-side="old" data-review-line="9"') && reviewable.includes('data-side="new" data-review-line="12"'), "a deleted line and its replacement have distinct interactive anchors");
   assert(!reviewable.includes('data-line="0"'), "header rows are not commentable");
 
+  const SPLIT = "--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,3 @@\n const keep = 1;\n-const total = 1;\n+const total = 2;\n+extra();\n";
+  const split = renderToStaticMarkup(<DiffBlock unifiedDiff={SPLIT} defaultLayout="split" reviewTarget={{ reviewKey: "diff:split", title: "x.ts", relPath: "x.ts" }} />);
+  assert(split.includes("rc-diff-row--split") && split.includes('data-kind="empty"'), "split layout pairs rows and pads the shorter side");
+  assert(split.includes('data-cell-line="9"') && split.includes('data-cell-line="12"') && split.includes('data-side="old" data-review-line="9"'), "both split sides are commentable");
+  assert(split.includes('class="hl-keyword"') && split.includes("rc-diff-word"), "split rows carry syntax colour and word emphasis");
+  assert(split.includes('data-change="0"') && split.includes("TypeScript"), "change anchors and language badge render");
+
   const code = renderToStaticMarkup(<CodeLinesView code={"a\nb\n"} lang="txt" />);
   assert(!code.includes("data-interactive") && code.includes('data-line="2"'), "CodeLinesView stays backward compatible without review handlers");
   const interactive = renderToStaticMarkup(
@@ -45,5 +52,5 @@ export function runReviewViewersTests(): { passed: number } {
   assert(interactive.includes('data-selected="true"') && interactive.includes('data-commented="true"') && interactive.includes('data-interactive="true"'), "CodeLinesView marks selected, commented and interactive rows");
 
   assert(renderToStaticMarkup(<ViewerReviewBar reviewKey="empty:none" />) === "", "review bar takes no space while nothing is queued");
-  return { passed: 7 };
+  return { passed: 8 };
 }

@@ -78,12 +78,15 @@ export function ConsoleHeaderButton({
   onClick,
   title,
   pressed,
+  labelClassName,
 }: {
   icon: ReactNode;
   label?: string;
   onClick: () => void;
   title?: string;
   pressed?: boolean;
+  /** Lets narrow toolbars visually hide the label (e.g. a container-query `sr-only`). */
+  labelClassName?: string;
 }): ReactElement {
   return (
     <button
@@ -100,7 +103,7 @@ export function ConsoleHeaderButton({
       )}
     >
       {icon}
-      {label ? <span>{label}</span> : null}
+      {label ? <span className={labelClassName}>{label}</span> : null}
     </button>
   );
 }

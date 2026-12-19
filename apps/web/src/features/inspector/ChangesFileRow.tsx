@@ -3,17 +3,19 @@
  * opens. Shared by the turn, uncommitted and commit lists of the Changes view.
  */
 import type { FileDiff, ProjectId, WorkingTreeFile } from "@acr/shared-types";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, FileDiff as FileDiffIcon } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import type { JewelTone } from "../../ui";
-import { GuildBadge, cx } from "../../ui";
+import { GuildBadge, GuildButton, cx } from "../../ui";
 import type { DiffReviewTarget } from "../shared/DiffBlock";
 import { DiffBlock } from "../shared/DiffBlock";
 import { pathBasename } from "../shared/richMedia";
+import type { DiffTarget } from "../workbench/diffViewerSource";
+import { openDiffViewer } from "../workbench/diffViewerSource";
 
 type WorkingTreeStatus = WorkingTreeFile["status"];
 
@@ -77,6 +79,7 @@ export function FileRow({
   reviewKey,
   projectId,
   actions,
+  viewerTarget,
 }: {
   path: string;
   oldPath: string | null;
@@ -91,6 +94,8 @@ export function FileRow({
   reviewKey: string;
   projectId: ProjectId;
   actions?: ReactNode;
+  /** Where the full-pane diff viewer loads this file from; omit to hide its button. */
+  viewerTarget?: DiffTarget;
 }): ReactElement {
   const { t } = useI18n();
   const bodyId = useId();
@@ -130,7 +135,7 @@ export function FileRow({
   };
   return (
     <li className="min-w-0">
-      <div className="flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
+      <div className="group flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
         <button
           type="button"
           aria-expanded={open}
@@ -151,6 +156,19 @@ export function FileRow({
           )}
           <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("flex-none text-gold-deep transition-transform", open && "rotate-180")} />
         </button>
+        {viewerTarget && !binary && !pruned ? (
+          <GuildButton
+            size="xs"
+            variant="ghost"
+            iconOnly
+            aria-label={t("changes.openInViewer")}
+            title={t("changes.openInViewer")}
+            onClick={() => openDiffViewer(viewerTarget)}
+            className="flex-none opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-70"
+          >
+            <FileDiffIcon />
+          </GuildButton>
+        ) : null}
         {actions}
       </div>
       {open ? (
