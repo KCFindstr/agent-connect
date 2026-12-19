@@ -1,16 +1,18 @@
 /**
  * Build Mode catalog backed by the active theme's art pack: Project Carpets, coding/specialty
- * stations, Wave 2 lounge & decor furniture, and floor tile paint brushes. Stations and floor
- * brushes are free; decor and specialty stations unlock with Guild Coins (or Creative Mode).
+ * stations, Wave 2 lounge & decor furniture, floor tile paint brushes, and back-wall style brushes.
+ * Stations, floor and wall brushes are free; decor and specialty stations unlock with Guild Coins
+ * (or Creative Mode).
  */
 import type { StationKind } from "@acr/shared-types";
 
 import type { BuildDraftMode } from "../../campus/types";
+import { WALL_STYLES } from "../../campus/wallStyles";
 import type { TranslationKey } from "../../i18n";
 import type { GuildTheme } from "../../ui";
 import { packAssetUrl } from "../../ui";
 
-export type BuildCatalogCategory = "all" | "stations" | "lounge" | "carpets" | "floors";
+export type BuildCatalogCategory = "all" | "stations" | "lounge" | "carpets" | "floors" | "walls";
 export type BuildItemCategory = Exclude<BuildCatalogCategory, "all">;
 
 export interface BuildCatalogItem {
@@ -34,6 +36,7 @@ export const BUILD_CATALOG_CATEGORIES: readonly { id: BuildCatalogCategory; labe
   { id: "lounge", labelKey: "build.category.lounge" },
   { id: "carpets", labelKey: "build.category.carpets" },
   { id: "floors", labelKey: "build.category.floors" },
+  { id: "walls", labelKey: "build.category.walls" },
 ];
 
 function entry(
@@ -56,11 +59,26 @@ function entry(
   };
 }
 
+const THEMED_LABEL_KEYS: Readonly<Record<string, Readonly<Record<string, TranslationKey>>>> = {
+  "pack-fantasy": {
+    prop_arcade: "build.item.guildHarp",
+    prop_server_rack: "build.item.arcaneConduit",
+    prop_portal_arch: "build.item.guildWaygate",
+    wall_brick: "build.item.guildStone",
+    wall_garden: "build.item.ivyTrellis",
+  },
+  "pack-cyberpunk": {
+    prop_coffee_bar: "build.item.ramenBar",
+    prop_server_rack: "build.item.mainframe",
+    prop_portal_arch: "build.item.uplinkGate",
+    wall_brick: "build.item.cyberPanel",
+    wall_garden: "build.item.hydroBioWall",
+  },
+};
+
 /** Some themes use a different object for the same layout slot. */
 export function catalogLabelKey(item: BuildCatalogItem, packId: string): TranslationKey {
-  if (packId === "pack-fantasy" && item.assetId === "prop_arcade") return "build.item.guildHarp";
-  if (packId === "pack-cyberpunk" && item.assetId === "prop_coffee_bar") return "build.item.ramenBar";
-  return item.labelKey;
+  return THEMED_LABEL_KEYS[packId]?.[item.assetId] ?? item.labelKey;
 }
 
 export function catalogThumbnailUrl(item: BuildCatalogItem, theme: GuildTheme): string {
@@ -80,6 +98,9 @@ export const BUILD_CATALOG: readonly BuildCatalogItem[] = [
   entry("research_nook", "research_nook", "stations", furniture("research_nook"), "campus.station.research_nook", { unlockCoins: 300, footprint: { w: 2, h: 1 } }),
   entry("whiteboard", "guild_whiteboard", "stations", furniture("whiteboard"), "campus.station.guild_whiteboard"),
   entry("quest_bell", "quest_bell", "stations", furniture("quest_bell"), "campus.station.quest_bell", { unlockCoins: 150 }),
+  // Functional decor that opens app panels (see `campus/functionalFurniture.ts`)
+  entry("prop_server_rack", "decor", "stations", furniture("prop_server_rack_se"), "build.item.prop_server_rack", { unlockCoins: 160 }),
+  entry("prop_portal_arch", "decor", "stations", furniture("prop_portal_arch_se"), "build.item.prop_portal_arch", { unlockCoins: 240 }),
   // Lounge & Decor (Wave 2 showcase items lead the decor group)
   entry("prop_sofa", "decor", "lounge", furniture("prop_sofa_se"), "build.item.prop_sofa", { unlockCoins: 150, footprint: { w: 1, h: 2 } }),
   entry("prop_coffee_bar", "decor", "lounge", furniture("prop_coffee_bar_se"), "build.item.prop_coffee_bar", { unlockCoins: 200, footprint: { w: 1, h: 2 } }),
@@ -98,6 +119,8 @@ export const BUILD_CATALOG: readonly BuildCatalogItem[] = [
   entry("tile_wood", "decor", "floors", tile("tile_wood"), "build.item.tile_wood", { mode: "tile" }),
   entry("tile_stone", "decor", "floors", tile("tile_stone"), "build.item.tile_stone", { mode: "tile" }),
   entry("tile_accent", "decor", "floors", tile("tile_accent"), "build.item.tile_accent", { mode: "tile" }),
+  // Back-wall style brushes
+  ...WALL_STYLES.map((style) => entry(style, "decor", "walls", tile(style), `build.item.${style}`, { mode: "wall" })),
 ];
 
 export const FLOOR_TILE_KINDS = ["tile_wood", "tile_stone", "tile_accent"] as const;
@@ -123,6 +146,8 @@ export const DECOR_ASSET_IDS = [
   "prop_cafe",
   "prop_plant",
   "prop_lantern",
+  "prop_server_rack",
+  "prop_portal_arch",
 ] as const;
 export type AllowedDecorAssetId = (typeof DECOR_ASSET_IDS)[number];
 

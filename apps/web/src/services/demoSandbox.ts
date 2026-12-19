@@ -658,6 +658,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         return edit.edits.map(buildEditProjectId).find((id) => id !== null) ?? null;
       case "set_tile":
       case "remove_tile":
+      case "set_wall":
+      case "remove_wall":
         return null;
     }
   };

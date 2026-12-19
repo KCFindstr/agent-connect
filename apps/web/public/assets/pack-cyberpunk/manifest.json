@@ -8,11 +8,11 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 70,
-    "totalBytes": 3822692,
+    "totalWebpCount": 74,
+    "totalBytes": 3965652,
     "countsByCategory": {
-      "tiles": 6,
-      "furniture": 63,
+      "tiles": 8,
+      "furniture": 65,
       "icons": 1
     }
   },
@@ -49,6 +49,22 @@
         "height": 222,
         "bytes": 14758,
         "sha256": "695447c6d09fd0a7"
+      },
+      {
+        "id": "wall_brick",
+        "file": "tiles/wall_brick.webp",
+        "width": 408,
+        "height": 512,
+        "bytes": 22246,
+        "sha256": "bd0624ce08670e8a"
+      },
+      {
+        "id": "wall_garden",
+        "file": "tiles/wall_garden.webp",
+        "width": 408,
+        "height": 512,
+        "bytes": 42652,
+        "sha256": "eedb5a34e6aa7222"
       },
       {
         "id": "wall_window",
@@ -403,6 +419,22 @@
         "height": 512,
         "bytes": 201136,
         "sha256": "77f1f9c307db3928"
+      },
+      {
+        "id": "prop_portal_arch_se",
+        "file": "furniture/prop_portal_arch_se.webp",
+        "width": 308,
+        "height": 512,
+        "bytes": 37210,
+        "sha256": "9dba9b4415bd5774"
+      },
+      {
+        "id": "prop_server_rack_se",
+        "file": "furniture/prop_server_rack_se.webp",
+        "width": 309,
+        "height": 512,
+        "bytes": 40852,
+        "sha256": "506cd3b5ecd93030"
       },
       {
         "id": "prop_snack_bar_nw",

@@ -3491,6 +3491,10 @@ fn summarize_build_edit_safe(edit: &BuildEditRequest) -> String {
         BuildEditRequest::RemoveTile { gx, gz } => {
             format!("Removed floor tile ({gx}, {gz})")
         }
+        BuildEditRequest::SetWall { wall } => {
+            format!("Restyled back wall segment to {}", wall.style)
+        }
+        BuildEditRequest::RemoveWall { .. } => "Reset back wall segment".to_string(),
         BuildEditRequest::RestoreOrphanedProject { .. } => {
             "Restored orphaned project anchor".to_string()
         }

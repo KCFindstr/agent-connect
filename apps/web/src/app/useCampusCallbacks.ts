@@ -1,6 +1,7 @@
 /**
  * Campus → app wiring: selection opens the Inspector / Project Talk / Whiteboard / project actions, a Project Carpet (or
  * its floating tag) opens the Project Showcase, character drops go through the Two-Layer Drag Guard,
+ * functional decor opens the panel it stands for, the wall brush restyles back-wall segments,
  * and laying a new Project Carpet (or coding desk) outside every pod opens Project Setup. Rotation
  * strictly cycles the axial facing `0=SE → 1=SW → 2=NW → 3=NE`.
  */
@@ -9,7 +10,7 @@ import { useMemo } from "react";
 import type { BuildPlacementPreview, CampusActionCallbacks } from "../campus";
 import { rotateBuildDraft } from "../campus/furnitureGeometry";
 import { normalizeRot } from "../campus/IsoMath";
-import { ringQuestBell } from "../features/actions";
+import { ringQuestBell, runFurnitureActionFor } from "../features/actions";
 import { handleCharacterDrop } from "../features/drag-guard";
 import { isProjectAnchorKind } from "../services";
 import { seatApprovals, useAgentPresence, useGuildStore, useUiStore } from "../stores";
@@ -54,11 +55,13 @@ export function useCampusCallbacks(): CampusActionCallbacks {
         const seat = snapshot?.seats.find((candidate) => candidate.seatObjectId === objectId);
         if (object?.kind === "guild_whiteboard" && object.projectId) ui().openWhiteboard(object.projectId);
         else if (object?.kind === "quest_bell") ringQuestBell(object.id);
+        else if (object?.kind === "decor") runFurnitureActionFor(object.assetId);
         else if (seat) ui().openInspector(seat.seatId, { childId: null });
       },
       onCharacterDrop: handleCharacterDrop,
       onSeatErrandArrived: (seatId) => useAgentPresence.getState().flushDeferredSpeech(seatId),
       onBuildPlace: placeFromBuildMode,
+      onBuildWall: (side, slot, style) => void guild().paintWall(side, slot, style),
       onBuildPickUp: (objectId, grabOffset) => {
         const object = guild().snapshot?.objects.find((candidate) => candidate.id === objectId);
         if (object) {

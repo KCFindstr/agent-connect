@@ -6,13 +6,14 @@
  *   un-projected onto the floor through its diamond UVs), Project Carpets (`rug_pod.webp`) with glyph
  *   medallions and a golden hover trim, mood sunlight shafts, flowing cable bridges and the Build Mode
  *   snap grid.
- * - `wallRoot` (wall pass): the active pack's hand-drawn back-wall art (`wall_window` along NW
- *   `gx = minGx`, `wall_wood` along NE `gz = minGz`) mapped with exact affine UVs onto the real wall
- *   planes and drawn with the 2-pass alpha pair. The wall pass renders before every interior sprite
+ * - `wallRoot` (wall pass): the active pack's hand-drawn back-wall art along NW `gx = minGx` and NE
+ *   `gz = minGz`, one style per 2-tile segment (`wallStyles.ts`: `wall_window` / `wall_wood` by
+ *   default, art painted for the other side drawn mirrored), mapped with exact affine UVs onto the
+ *   real wall planes and drawn with the 2-pass alpha pair. The wall pass renders before every interior sprite
  *   and its depth is cleared afterwards, so the walls sit strictly behind all furniture and
  *   characters: no clipping and no z-fighting near the back edges.
  */
-import type { ObjectId, ProjectId, TownTile } from "@acr/shared-types";
+import type { ObjectId, ProjectId, TownTile, TownWall } from "@acr/shared-types";
 import {
   AdditiveBlending,
   BufferGeometry,
@@ -40,8 +41,17 @@ import { boundsContainTile, cellKey, gridToWorld, type IsoProjection } from "./I
 import type { CampusPalette } from "./palette";
 import { mixColor } from "./palette";
 import type { PodLayout } from "./sceneModel";
-import { srcUv, wallSpecFor, wallSpritesInSpan } from "./spritePlanes";
+import { srcUv, wallSpritesInSpan } from "./spritePlanes";
 import type { FurnitureManifest, GridBounds, GridPoint, GuildTheme, LightingMood, TileSpec, Vec2, Vec3 } from "./types";
+import {
+  resolveWallStyle,
+  wallArtFor,
+  wallHeightPx,
+  wallSegmentAt,
+  wallSlotOf,
+  wallStyleMap,
+  type WallSegmentRef,
+} from "./wallStyles";
 import {
   artMaterial,
   DashedTube,
@@ -222,8 +232,12 @@ export class TileMapLayer {
   private visibleFloorChunks = new Set<string>();
   private visibleGridChunks = new Set<string>();
   private cables: DashedTube[] = [];
-  private walls: SpriteQuad[] = [];
+  private walls: Array<{ quad: SpriteQuad; side: WallSegmentRef["side"]; slot: number }> = [];
   private wallWindowKey = "";
+  private wallStyles: ReadonlyMap<string, string> = new Map();
+  private wallsSignature = "";
+  private wallsRevision = 0;
+  private hoveredWall: WallSegmentRef | null = null;
   private lastCullBounds: GridBounds | null = null;
   private shafts: Array<{ mesh: Mesh; bounds: GridBounds; material: MeshBasicMaterial; phase: number }> = [];
   private hoveredPodId: ProjectId | null = null;
@@ -282,6 +296,43 @@ export class TileMapLayer {
       if (tiles) this.buildFloorChunk(key, tiles);
     }
     return true;
+  }
+
+  /** Per-segment back-wall styles; returns whether anything visible changed. */
+  setWalls(walls: readonly TownWall[] | undefined): boolean {
+    const signature = (walls ?? []).map((w) => `${w.side}:${w.slot}:${w.style}`).sort().join("|");
+    if (signature === this.wallsSignature) return false;
+    this.wallsSignature = signature;
+    this.wallsRevision += 1;
+    this.wallStyles = wallStyleMap(walls);
+    this.clearWalls();
+    this.buildShafts();
+    if (this.lastCullBounds) this.syncWallsForBounds(this.lastCullBounds);
+    return true;
+  }
+
+  /** Back-wall segment under iso world px `(wx, wy)` (Build Mode wall brush). */
+  hitTestWall(wx: number, wy: number): WallSegmentRef | null {
+    const spec = wallArtFor(this.deps.furniture.tiles, "wall_window", "nw")?.spec;
+    if (!spec) return null;
+    return wallSegmentAt(wx, wy, this.bounds, this.deps.proj, wallHeightPx(spec, this.deps.proj));
+  }
+
+  /** Gold sheen on the wall segment the Build Mode wall brush would restyle. */
+  setHoveredWall(target: WallSegmentRef | null): boolean {
+    const prev = this.hoveredWall;
+    if (prev?.side === target?.side && prev?.slot === target?.slot) return false;
+    this.hoveredWall = target;
+    this.applyWallHover();
+    return true;
+  }
+
+  private applyWallHover(): void {
+    const target = this.hoveredWall;
+    for (const { quad, side, slot } of this.walls) {
+      const hovered = target !== null && target.side === side && target.slot === slot;
+      quad.setHighlight(hovered ? this.deps.palette.goldHi : null, 0.32);
+    }
   }
 
   setPods(pods: readonly PodLayout[], deskPoint: (objectId: ObjectId) => GridPoint | null): boolean {
@@ -461,7 +512,7 @@ export class TileMapLayer {
   }
 
   private clearWalls(): void {
-    for (const wall of this.walls) wall.dispose();
+    for (const wall of this.walls) wall.quad.dispose();
     this.walls = [];
     this.wallWindowKey = "";
   }
@@ -587,7 +638,7 @@ export class TileMapLayer {
     // Skip building walls along an edge completely outside the visible viewport margin.
     const neVisible = visibleBounds.minGz <= b.minGz + WALL_WINDOW_PADDING && neEnd > neStart;
     const nwVisible = visibleBounds.minGx <= b.minGx + WALL_WINDOW_PADDING && nwEnd > nwStart;
-    const key = `${b.minGx},${b.minGz},${b.maxGx},${b.maxGz}|ne:${neVisible ? `${neStart}..${neEnd}` : "off"}|nw:${nwVisible ? `${nwStart}..${nwEnd}` : "off"}`;
+    const key = `${b.minGx},${b.minGz},${b.maxGx},${b.maxGz}|w${this.wallsRevision}|ne:${neVisible ? `${neStart}..${neEnd}` : "off"}|nw:${nwVisible ? `${nwStart}..${nwEnd}` : "off"}`;
     if (key === this.wallWindowKey) return false;
     this.clearWalls();
     this.wallWindowKey = key;
@@ -598,22 +649,21 @@ export class TileMapLayer {
     ];
     for (const { side, visible, start, end } of spans) {
       if (!visible || end <= start) continue;
-      const spec = wallSpecFor(furniture.tiles, side);
-      if (!spec) continue;
-      const texture = loader.getTexture(spec.file);
-      for (const sprite of wallSpritesInSpan(spec, side, b, start, end, proj)) {
+      const artForSlot = (slot: number) => wallArtFor(furniture.tiles, resolveWallStyle(this.wallStyles, side, slot), side);
+      for (const sprite of wallSpritesInSpan(artForSlot, side, b, start, end, proj)) {
         const { rect } = sprite;
         const at = (x: number, y: number): Vec3 => wallPointAt(side, sprite.edge, x, y, proj);
         const geometry = quadGeometry(
           [at(rect.x, rect.y), at(rect.x + rect.width, rect.y), at(rect.x + rect.width, rect.y + rect.height), at(rect.x, rect.y + rect.height)],
-          srcUv(sprite.src, sprite.artWidth, sprite.artHeight, 1),
+          srcUv(sprite.src, sprite.artWidth, sprite.artHeight, sprite.mirror),
         );
-        const quad = new SpriteQuad(geometry, spec.file, texture, { name: `wall:${side}` });
+        const quad = new SpriteQuad(geometry, sprite.file, loader.getTexture(sprite.file), { name: `wall:${side}:${sprite.slot}` });
         quad.cutout.raycast = () => undefined;
         this.wallRoot.add(quad.root);
-        this.walls.push(quad);
+        this.walls.push({ quad, side, slot: sprite.slot });
       }
     }
+    this.applyWallHover();
     return hadWalls || this.walls.length > 0;
   }
 
@@ -629,6 +679,8 @@ export class TileMapLayer {
     const y = ROOM_HEIGHTS.decal * 0.8;
     let index = 0;
     for (let seg = b.minGz; seg + 1 <= b.maxGz && index < MAX_SUN_SHAFTS; seg += 2) {
+      // Sunlight only pours through window segments.
+      if (resolveWallStyle(this.wallStyles, "nw", wallSlotOf(seg)) !== "wall_window") continue;
       const gz0 = seg + 0.45;
       const gz1 = Math.min(b.maxGz, seg + 1.55);
       const drift = Math.min(sun.drift, b.maxGz - gz1);

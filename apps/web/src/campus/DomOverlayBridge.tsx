@@ -13,6 +13,7 @@ import { cx } from "../ui";
 import type { OverlayChannel, OverlayFrame } from "./OverlayChannel";
 import { OverlayApprovalSeal } from "./overlay/OverlayApprovalSeal";
 import { OverlayBellTag } from "./overlay/OverlayBellTag";
+import { OverlayFurnitureTip } from "./overlay/OverlayFurnitureTip";
 import { OverlayBuildActions } from "./overlay/OverlayBuildActions";
 import { OverlayEdgeArrow } from "./overlay/OverlayEdgeArrow";
 import { OverlayNameplate } from "./overlay/OverlayNameplate";
@@ -64,6 +65,7 @@ export interface DomOverlayBridgeProps extends DomOverlayActions {
 const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
   project_tag: "z-40",
   bell_tag: "z-10",
+  furniture_tip: "z-10",
   nameplate: "z-10",
   subagent_badge: "z-20",
   bubble: "z-30",
@@ -108,6 +110,8 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       );
     case "bell_tag":
       return <OverlayBellTag item={item} />;
+    case "furniture_tip":
+      return <OverlayFurnitureTip item={item} />;
     case "build_actions":
       return (
         <OverlayBuildActions

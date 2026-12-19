@@ -556,6 +556,12 @@ const MIGRATIONS: &[MigrationStep] = &[
         sql: "CREATE INDEX IF NOT EXISTS idx_operations_seat_terminal ON operations(seat_id, terminal_at_ms DESC) WHERE terminal_at_ms IS NOT NULL;",
         min_app_version: "0.1.0",
     },
+    MigrationStep {
+        version: 3,
+        name: "0003_town_walls",
+        sql: "CREATE TABLE IF NOT EXISTS town_walls (side TEXT NOT NULL CHECK (side IN ('nw', 'ne')), slot INTEGER NOT NULL, style TEXT NOT NULL, PRIMARY KEY (side, slot));",
+        min_app_version: "0.1.0",
+    },
 ];
 
 enum ExistingSchemaState {
@@ -1856,6 +1862,8 @@ async fn open_disk_pool(
 mod compat_tests;
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod wall_tests;
 
 #[cfg(test)]
 mod tests {

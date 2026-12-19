@@ -1,6 +1,6 @@
 /**
  * Floating Build Mode toolbar: categorized catalog (All / Stations / Lounge & Decor / Carpets /
- * Floors), Rotate (R, with live axial facing badge) / Undo (Ctrl+Z) / Redo (Ctrl+Y), Layouts
+ * Floors / Walls), Rotate (R, with live axial facing badge) / Undo (Ctrl+Z) / Redo (Ctrl+Y), Layouts
  * popover (3 curated Room Presets + Layout JSON Export/Import), Remove / send-to-storage for a
  * picked-up object, Creative Mode, Project Storage, and Done Building. Only mounted while
  * `uiStore.buildModeEnabled`. Every edit control gates on both `capabilities.buildEdit` and
@@ -38,6 +38,7 @@ import type { LucideIcon } from "lucide-react";
 import type { ChangeEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { furnitureActionFor } from "../../campus/functionalFurniture";
 import { rotateBuildDraft } from "../../campus/furnitureGeometry";
 import { useI18n } from "../../i18n";
 import { isLastProjectAnchor } from "../../services";
@@ -119,7 +120,9 @@ function CatalogButton({
   onPick: () => void;
 }): ReactElement {
   const { t } = useI18n();
-  const label = t(catalogLabelKey(item, packIdForTheme(theme)));
+  const name = t(catalogLabelKey(item, packIdForTheme(theme)));
+  const action = furnitureActionFor(item.assetId);
+  const label = action ? `${name} · ${t(`campus.furnitureAction.${action}`)}` : name;
   const lockedHint = t("build.lockedHint", { coins: item.unlockCoins });
   const isDisabled = locked || disabled;
 
@@ -360,7 +363,8 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
     ? t(movingItem ? catalogLabelKey(movingItem, packIdForTheme(guildTheme)) : `campus.station.${moving.kind}`)
     : null;
   const sendsToStorage = moving !== null && snapshot !== null && isLastProjectAnchor(snapshot.objects, moving);
-  const isTileBrush = draft?.mode === "tile";
+  const isWallBrush = draft?.mode === "wall";
+  const isTileBrush = draft?.mode === "tile" || isWallBrush;
   const isCarpet = !isTileBrush && draft?.stationKind === "rug_pod";
 
   const pick = (item: BuildCatalogItem): void => {
@@ -372,7 +376,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         : {
             assetId: item.assetId,
             stationKind: item.stationKind,
-            rot: item.mode === "tile" ? 0 : (draft?.rot ?? 0),
+            rot: item.mode === "object" ? (draft?.rot ?? 0) : 0,
             movingObjectId: null,
             mode: item.mode,
           },
@@ -574,7 +578,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       ? t("build.carpetMovingHint")
       : t("build.movingHint", { item: movingLabel ?? "" })
     : isTileBrush
-      ? t("build.tileHint")
+      ? t(isWallBrush ? "build.wallHint" : "build.tileHint")
       : isCarpet
         ? t("build.carpetHint")
         : draft

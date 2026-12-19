@@ -1,13 +1,15 @@
 /**
- * Safe Layout JSON Export & Import: strictly floor tiles + `decor` objects only (schemaVersion 1).
+ * Safe Layout JSON Export & Import: strictly floor tiles, `decor` objects, and restyled back-wall
+ * segments only (schemaVersion 1; `walls` is optional and omitted when every wall is default).
  * Never exports or touches projects, repo paths, seats, stations, whiteboards, quest bells,
  * Project Carpets, or free-text decor metadata. Validation fails closed on malformed, oversized,
  * unknown-key, non-decor, overlapping, or out-of-bounds payloads, and skips imported decor
  * colliding with protected stations, carpets, Guild Tables, or seats.
  */
-import type { AxialRotation, CampusSnapshot } from "@acr/shared-types";
+import type { AxialRotation, CampusSnapshot, TownWall, WallSide } from "@acr/shared-types";
 
 import { cellKey } from "../../campus/IsoMath";
+import { isWallSlot, isWallStyle, wallKey, type WallStyle } from "../../campus/wallStyles";
 import type { FurnitureManifest, GridPoint } from "../../campus/types";
 import type { TranslationKey } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
@@ -39,11 +41,18 @@ export interface ExportedLayoutDecor {
   rot: AxialRotation;
 }
 
+export interface ExportedLayoutWall {
+  side: WallSide;
+  slot: number;
+  style: WallStyle;
+}
+
 export interface GuildhouseLayoutFile {
   schemaVersion: typeof LAYOUT_SCHEMA_VERSION;
   exportedAt: string;
   tiles: ExportedLayoutTile[];
   decor: ExportedLayoutDecor[];
+  walls?: ExportedLayoutWall[];
 }
 
 export type LayoutExportResult =
@@ -65,7 +74,8 @@ export type LayoutImportValidationResult =
 
 const FLOOR_KIND_SET: ReadonlySet<string> = new Set(FLOOR_TILE_KINDS);
 const DECOR_ASSET_SET: ReadonlySet<string> = new Set(DECOR_ASSET_IDS);
-const ROOT_ALLOWED_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "exportedAt", "tiles", "decor"]);
+const ROOT_ALLOWED_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "exportedAt", "tiles", "decor", "walls"]);
+const WALL_ALLOWED_KEYS: ReadonlySet<string> = new Set(["side", "slot", "style"]);
 const TILE_ALLOWED_KEYS: ReadonlySet<string> = new Set(["gx", "gz", "tileKind", "variant"]);
 const DECOR_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   "assetId",
@@ -151,10 +161,13 @@ export function tryExportLayoutSnapshot(
     .sort((a, b) => a.gz - b.gz || a.gx - b.gx);
 
   decor.sort((a, b) => a.gz - b.gz || a.gx - b.gx || a.assetId.localeCompare(b.assetId));
+  const walls: ExportedLayoutWall[] = (snapshot.walls ?? [])
+    .flatMap((wall) => (isWallStyle(wall.style) && isWallSlot(wall.slot) ? [{ side: wall.side, slot: wall.slot, style: wall.style }] : []))
+    .sort((a, b) => a.side.localeCompare(b.side) || a.slot - b.slot);
 
   return {
     ok: true,
-    layout: { schemaVersion: LAYOUT_SCHEMA_VERSION, exportedAt, tiles, decor },
+    layout: { schemaVersion: LAYOUT_SCHEMA_VERSION, exportedAt, tiles, decor, ...(walls.length > 0 ? { walls } : {}) },
   };
 }
 
@@ -296,13 +309,19 @@ export function validateLayoutImport(
     desiredDecor.push({ assetId, gx, gz, rot });
   }
 
+  const desiredWalls = parseLayoutWalls(raw.walls);
+  if (!desiredWalls.ok) return desiredWalls;
+
   const plan = buildSafeLayoutDiff(snapshot, batchLabel, desiredTiles, desiredDecor, makeId, extraSeatPoints, furniture, {
     replaceFootprint,
     tileLimit: MAX_LAYOUT_TILES,
   });
+  // A full room layout without `walls` means every wall uses its default; a decor-only import keeps them.
+  const wallTarget = desiredWalls.walls ?? (replaceFootprint ? [] : null);
+  const edits = wallTarget ? [...plan.edits, ...wallDiffEdits(snapshot.walls ?? [], wallTarget)] : plan.edits;
   const chunks: BuildEditRequest[][] = [];
-  for (let start = 0; start < plan.edits.length; start += MAX_LAYOUT_BATCH_EDITS) {
-    chunks.push(plan.edits.slice(start, start + MAX_LAYOUT_BATCH_EDITS));
+  for (let start = 0; start < edits.length; start += MAX_LAYOUT_BATCH_EDITS) {
+    chunks.push(edits.slice(start, start + MAX_LAYOUT_BATCH_EDITS));
   }
   return {
     ok: true,
@@ -310,6 +329,44 @@ export function validateLayoutImport(
     tileCount: desiredTiles.size,
     decorCount: desiredDecor.length,
   };
+}
+
+function parseLayoutWalls(
+  raw: unknown,
+): { ok: true; walls: TownWall[] | null } | { ok: false; errorKey: TranslationKey; detail: string } {
+  if (raw === undefined) return { ok: true, walls: null };
+  if (!Array.isArray(raw)) return { ok: false, errorKey: "build.layout.importInvalid", detail: "walls must be an array" };
+  const seen = new Set<string>();
+  const walls: TownWall[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry: unknown = raw[i];
+    if (!isRecord(entry) || unknownKey(entry, WALL_ALLOWED_KEYS) !== null) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Wall #${i} must be an object with side, slot, and style` };
+    }
+    const { side, slot, style } = entry;
+    if ((side !== "nw" && side !== "ne") || !isWallSlot(slot) || !isWallStyle(style)) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Wall #${i} has an invalid side, slot, or style` };
+    }
+    const key = wallKey(side, slot);
+    if (seen.has(key)) return { ok: false, errorKey: "build.layout.importInvalid", detail: `Duplicate wall ${side} slot ${slot}` };
+    seen.add(key);
+    walls.push({ side, slot, style });
+  }
+  return { ok: true, walls };
+}
+
+/** Edits that turn `current` back-wall styles into exactly `target`. */
+function wallDiffEdits(current: readonly TownWall[], target: readonly TownWall[]): BuildEditRequest[] {
+  const wanted = new Map(target.map((wall) => [wallKey(wall.side, wall.slot), wall]));
+  const existing = new Map(current.map((wall) => [wallKey(wall.side, wall.slot), wall]));
+  const edits: BuildEditRequest[] = [];
+  for (const [key, wall] of existing) {
+    if (!wanted.has(key)) edits.push({ kind: "remove_wall", side: wall.side, slot: wall.slot });
+  }
+  for (const [key, wall] of wanted) {
+    if (existing.get(key)?.style !== wall.style) edits.push({ kind: "set_wall", wall });
+  }
+  return edits;
 }
 
 /** Parse raw JSON text with an exact UTF-8 byte-size guard, then validate against the live snapshot. */

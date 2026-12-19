@@ -32,6 +32,7 @@ import {
   type ArtRect,
   type SpritePlane,
 } from "./spritePlanes";
+import { WALL_STYLES, wallArtFor } from "./wallStyles";
 import type { FurnitureItemSpec, FurnitureManifest, GridPoint } from "./types";
 import {
   compareTransparentRenderItems,
@@ -339,7 +340,8 @@ export function runDepthOrdering3dTests(): { passed: number } {
   }
   passed += 1;
 
-  // 5. Back walls: the pack's wall art tiles seamlessly on the real wall planes with crisp corners.
+  // 5. Back walls: every wall style tiles seamlessly on both real wall planes (mirrored when painted for
+  // the other side) with crisp corners, and a mixed wall keeps one style per 2-tile slot.
   for (const [packId, furniture] of PACKS) {
     const corner = gridToWorld(ROOM.minGx, ROOM.minGz, 0, proj);
     for (const side of ["nw", "ne"] as const) {
@@ -348,29 +350,38 @@ export function runDepthOrdering3dTests(): { passed: number } {
       assert(spec.file === (side === "nw" ? "tiles/wall_window.webp" : "tiles/wall_wood.webp"), `${packId}: ${side} wall uses ${spec.file}`);
       const spanStart = side === "ne" ? ROOM.minGx : ROOM.minGz;
       const spanEnd = side === "ne" ? ROOM.maxGx : ROOM.maxGz;
-      const sprites = wallSpritesInSpan(spec, side, ROOM, spanStart, spanEnd, proj).sort((a, b) => a.rect.x - b.rect.x);
-      const far = side === "nw" ? gridToWorld(ROOM.minGx, ROOM.maxGz, 0, proj) : gridToWorld(ROOM.maxGx, ROOM.minGz, 0, proj);
-      const x0 = Math.min(corner.x, far.x);
-      const x1 = Math.max(corner.x, far.x);
-      const firstWall = sprites[0];
-      const lastWall = sprites[sprites.length - 1];
-      assert(firstWall !== undefined && lastWall !== undefined, `${packId} ${side}: wall sprites exist`);
-      assert(Math.abs(firstWall.rect.x - x0) < 1e-9 && Math.abs(lastWall.rect.x + lastWall.rect.width - x1) < 1e-9, `${packId} ${side}: wall covers the whole back edge up to the corner`);
-      for (let i = 1; i < sprites.length; i += 1) {
-        const a = sprites[i - 1];
-        const b = sprites[i];
-        assert(a !== undefined && b !== undefined, `${packId} ${side}: neighbours exist`);
-        assert(Math.abs(a.rect.x + a.rect.width - b.rect.x) < 1e-9, `${packId} ${side}: wall strips tile with zero seam`);
+      const mixed = wallSpritesInSpan((slot) => wallArtFor(furniture.tiles, WALL_STYLES[slot % WALL_STYLES.length] ?? "wall_window", side), side, ROOM, spanStart, spanEnd, proj);
+      for (const sprite of mixed) {
+        assert(sprite.file === `tiles/${WALL_STYLES[sprite.slot % WALL_STYLES.length]}.webp`, `${packId} ${side}: slot ${sprite.slot} keeps its own style`);
       }
-      for (const sprite of sprites) {
-        const tl = wallPointAt(side, sprite.edge, sprite.rect.x, sprite.rect.y, proj);
-        const br = wallPointAt(side, sprite.edge, sprite.rect.x + sprite.rect.width, sprite.rect.y + sprite.rect.height, proj);
-        for (const p of [tl, br]) {
-          assert(side === "nw" ? Math.abs(p.x - ROOM.minGx) < 1e-12 : Math.abs(p.z - ROOM.minGz) < 1e-12, `${packId} ${side}: wall quad lies on the real wall plane`);
+      for (const style of WALL_STYLES) {
+        const art = wallArtFor(furniture.tiles, style, side);
+        assert(art !== null && art.spec.file === `tiles/${style}.webp`, `${packId}: ${style} art exists`);
+        assert(art.mirror === (art.spec.side === side ? 1 : -1), `${packId} ${side}: ${style} mirrors only when painted for the other side`);
+        const sprites = wallSpritesInSpan(() => art, side, ROOM, spanStart, spanEnd, proj).sort((a, b) => a.rect.x - b.rect.x);
+        const far = side === "nw" ? gridToWorld(ROOM.minGx, ROOM.maxGz, 0, proj) : gridToWorld(ROOM.maxGx, ROOM.minGz, 0, proj);
+        const x0 = Math.min(corner.x, far.x);
+        const x1 = Math.max(corner.x, far.x);
+        const firstWall = sprites[0];
+        const lastWall = sprites[sprites.length - 1];
+        assert(firstWall !== undefined && lastWall !== undefined, `${packId} ${side}: wall sprites exist`);
+        assert(Math.abs(firstWall.rect.x - x0) < 1e-9 && Math.abs(lastWall.rect.x + lastWall.rect.width - x1) < 1e-9, `${packId} ${side}: wall covers the whole back edge up to the corner`);
+        for (let i = 1; i < sprites.length; i += 1) {
+          const a = sprites[i - 1];
+          const b = sprites[i];
+          assert(a !== undefined && b !== undefined, `${packId} ${side}: neighbours exist`);
+          assert(Math.abs(a.rect.x + a.rect.width - b.rect.x) < 1e-9, `${packId} ${side}: wall strips tile with zero seam`);
         }
-        const a = camera.project(tl.x, tl.y, tl.z);
-        const b = camera.worldToScreen(sprite.rect.x, sprite.rect.y);
-        assert(Math.abs(a.x - b.x) < 1e-4 && Math.abs(a.y - b.y) < 1e-4, `${packId} ${side}: wall art projects pixel-exactly`);
+        for (const sprite of sprites) {
+          const tl = wallPointAt(side, sprite.edge, sprite.rect.x, sprite.rect.y, proj);
+          const br = wallPointAt(side, sprite.edge, sprite.rect.x + sprite.rect.width, sprite.rect.y + sprite.rect.height, proj);
+          for (const p of [tl, br]) {
+            assert(side === "nw" ? Math.abs(p.x - ROOM.minGx) < 1e-12 : Math.abs(p.z - ROOM.minGz) < 1e-12, `${packId} ${side}: wall quad lies on the real wall plane`);
+          }
+          const a = camera.project(tl.x, tl.y, tl.z);
+          const b = camera.worldToScreen(sprite.rect.x, sprite.rect.y);
+          assert(Math.abs(a.x - b.x) < 1e-4 && Math.abs(a.y - b.y) < 1e-4, `${packId} ${side}: wall art projects pixel-exactly`);
+        }
       }
     }
   }

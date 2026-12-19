@@ -101,8 +101,15 @@ function validateStaticAssetPacks(): void {
   };
   for (const [theme, furniture] of Object.entries(BUNDLED_FURNITURE_BY_THEME)) {
     assert(furniture.projection.tileWidthPx > 0 && furniture.projection.tileHeightPx > 0, `${theme} projection valid`);
-    for (const requiredTile of ["tile_wood", "tile_stone", "tile_accent", "rug_pod", "wall_window", "wall_wood"] as const) {
+    for (const requiredTile of ["tile_wood", "tile_stone", "tile_accent", "rug_pod", "wall_window", "wall_wood", "wall_brick", "wall_garden"] as const) {
       assert(furniture.tiles[requiredTile] !== undefined, `${theme} ships ${requiredTile}`);
+    }
+    for (const wallStyle of ["wall_window", "wall_wood", "wall_brick", "wall_garden"] as const) {
+      const wall = furniture.tiles[wallStyle];
+      assert(wall?.kind === "wall" && wall.size[0] === 408 && wall.size[1] === 512 && wall.verticalStrips.length === 2, `${theme} ${wallStyle} is a 2-strip 408x512 wall`);
+    }
+    for (const requiredItem of ["prop_server_rack", "prop_portal_arch"] as const) {
+      assert(furniture.items[requiredItem]?.rotations !== null && furniture.items[requiredItem] !== undefined, `${theme} ships rotatable ${requiredItem}`);
     }
     assert(furniture.tiles.tile_stone?.size[0] === 416 && furniture.tiles.tile_stone?.size[1] === 222, `${theme} tile_stone is 416x222`);
     for (const [itemId, item] of Object.entries(furniture.items)) {

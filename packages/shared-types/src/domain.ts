@@ -93,6 +93,19 @@ export interface TownTile {
   variant: string | null;
 }
 
+/** Back wall of the room: NW runs along `gz` at `gx = minGx`, NE along `gx` at `gz = minGz`. */
+export type WallSide = "nw" | "ne";
+
+/**
+ * Restyled 2-tile back-wall segment (`town_walls`). `slot` covers wall cells `2 * slot` and
+ * `2 * slot + 1` along its side; segments without a record use the side default.
+ */
+export interface TownWall {
+  side: WallSide;
+  slot: number;
+  style: string;
+}
+
 /** Strict 4-direction axial isometric rotation (`0=SE, 1=SW, 2=NW, 3=NE`). */
 export type AxialRotation = 0 | 1 | 2 | 3;
 

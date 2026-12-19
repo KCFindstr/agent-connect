@@ -202,6 +202,25 @@ pub struct TownTile {
     pub variant: Option<String>,
 }
 
+/// Back wall of the Guildhouse room: NW runs along `gz` at `gx = minGx`, NE along `gx` at `gz = minGz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallSide {
+    Nw,
+    Ne,
+}
+
+/// Styled 2-tile back-wall segment (`town_walls`). `slot` covers wall cells `2 * slot` and
+/// `2 * slot + 1` along its side, so a style stays in place when the room grows. Segments without
+/// a row use the side default (`wall_window` on NW, `wall_wood` on NE).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TownWall {
+    pub side: WallSide,
+    pub slot: i32,
+    pub style: String,
+}
+
 /// Placed campus furniture / station object (`town_objects`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -41,7 +41,9 @@ import type {
   SeatInstance,
   TownObject,
   TownTile,
+  TownWall,
   UpdateProjectRequest,
+  WallSide,
 } from "./domain";
 import type {
   ApprovalId,
@@ -117,6 +119,8 @@ export interface CampusSnapshot {
   /** Stable, non-sensitive opaque ID persisted inside this SQLite database (`daemon_meta['store_id']`). */
   storeId?: string;
   tiles: TownTile[];
+  /** Restyled back-wall segments; older daemons omit it. */
+  walls?: TownWall[];
   objects: TownObject[];
   projects: ProjectPod[];
   seats: SeatInstance[];
@@ -417,6 +421,8 @@ export interface CampusLayoutExport {
   exportedAt: IsoTimestamp;
   tiles: TownTile[];
   decor: TownObject[];
+  /** Omitted when every back wall uses its side default. */
+  walls?: TownWall[];
 }
 
 /** Build-Mode layout edit union mirroring `acr_core::settings::BuildEditRequest`. */
@@ -437,6 +443,8 @@ export type BuildEditRequest =
   | { kind: "remove_object"; objectId: ObjectId }
   | { kind: "set_tile"; tile: TownTile }
   | { kind: "remove_tile"; gx: number; gz: number }
+  | { kind: "set_wall"; wall: TownWall }
+  | { kind: "remove_wall"; side: WallSide; slot: number }
   | { kind: "restore_orphaned_project"; projectId: ProjectId; deskObjectId: ObjectId }
   | {
       kind: "unassign_desk_project";

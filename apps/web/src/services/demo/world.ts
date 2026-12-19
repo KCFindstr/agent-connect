@@ -18,7 +18,7 @@ import { deriveProjectWorkspace } from "../projectWorkspaces";
 import type { BuildUndoEntry, ChatEntry, ChatThreads, FourLedgersSnapshot, GuildSettings, WhiteboardSnapshot } from "../types";
 import { DEMO_ART_BRANCH, DEMO_BRANCH, DEMO_EPOCH, POD_ART, POD_CORE, nowIso } from "./constants";
 import { relocalizeDemoActivity, seedDemoActivity } from "./activity";
-import { seedObjects, seedProjects, seedSeats, seedTiles } from "./seedCampus";
+import { seedObjects, seedProjects, seedSeats, seedTiles, seedWalls } from "./seedCampus";
 import { seedChatThreads } from "./seedChat";
 import { seedCommandCatalogs } from "./seedCommands";
 import { seedDevices, seedLedgers, seedRewardEvents } from "./seedLedgers";
@@ -105,6 +105,7 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
       daemonEpoch: DEMO_EPOCH,
       schemaVersion: 2,
       tiles: seedTiles(),
+      walls: seedWalls(),
       objects: seedObjects(locale),
       projects: seedProjects(locale),
       seats: seedSeats(locale),

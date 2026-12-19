@@ -369,7 +369,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       assert(brush.mode === "tile", `${brush.assetId} uses tile mode`);
       assert(brush.packPath === `tiles/${brush.assetId}.webp`, `${brush.assetId} thumbnail points to tiles/${brush.assetId}.webp`);
     }
-    assert(BUILD_CATALOG.length === 23, `catalog has 23 total items, got ${BUILD_CATALOG.length}`);
+    assert(BUILD_CATALOG.length === 29, `catalog has 29 total items, got ${BUILD_CATALOG.length}`);
     assert(isAllowedFloorTileKind("tile_wood"), "tile_wood is an allowed floor tile");
     assert(isAllowedFloorTileKind("tile_stone"), "tile_stone is an allowed floor tile");
     assert(isAllowedFloorTileKind("tile_accent"), "tile_accent is an allowed floor tile");

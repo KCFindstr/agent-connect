@@ -9,8 +9,8 @@ use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::domain::{
     CollaborationMode, CreateProjectPodRequest, ProjectPod, ProjectRugBounds,
-    ProjectWorkspaceSummary, SeatInstance, StationKind, TownObject, TownTile, TrustProfile,
-    UpdateProjectRequest,
+    ProjectWorkspaceSummary, SeatInstance, StationKind, TownObject, TownTile, TownWall,
+    TrustProfile, UpdateProjectRequest, WallSide,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{validate_single_component_id, ObjectId, ProjectId, SeatId};
@@ -18,7 +18,7 @@ use crate::policy::Principal;
 use crate::runtime::{ApprovalDecisionState, ApprovalRiskClass, SeatRuntimeSnapshot};
 use crate::settings::{
     ensure_layout_within_export_budget, validate_layout_coord, validate_layout_tile_kind,
-    BuildEditRequest, BuildUndoEntry, CampusLayoutExport, CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+    validate_layout_wall, BuildEditRequest, BuildUndoEntry, CampusLayoutExport, CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
     MAX_LAYOUT_DECOR, MAX_LAYOUT_TILES,
 };
 use crate::store::{
@@ -45,13 +45,16 @@ fn validate_axial_rot(rot: u8) -> CoreResult<()> {
 
 fn build_edit_can_grow_layout(edit: &BuildEditRequest) -> bool {
     match edit {
-        BuildEditRequest::SetTile { .. } | BuildEditRequest::MoveObject { .. } => true,
+        BuildEditRequest::SetTile { .. }
+        | BuildEditRequest::SetWall { .. }
+        | BuildEditRequest::MoveObject { .. } => true,
         BuildEditRequest::PlaceObject { object } => {
             object.kind == StationKind::Decor && object.project_id.is_none()
         }
         BuildEditRequest::Batch { edits, .. } => edits.iter().any(build_edit_can_grow_layout),
         BuildEditRequest::RemoveObject { .. }
         | BuildEditRequest::RemoveTile { .. }
+        | BuildEditRequest::RemoveWall { .. }
         | BuildEditRequest::RestoreOrphanedProject { .. }
         | BuildEditRequest::UnassignDeskProject { .. } => false,
     }
@@ -947,6 +950,35 @@ async fn list_tiles_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<Town
         .collect())
 }
 
+async fn list_walls_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<TownWall>> {
+    let rows = sqlx::query("SELECT side, slot, style FROM town_walls ORDER BY side, slot")
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    rows.iter()
+        .map(|r| {
+            Ok(TownWall {
+                side: parse_enum(r.get::<&str, _>("side"))?,
+                slot: r.get("slot"),
+                style: r.get("style"),
+            })
+        })
+        .collect()
+}
+
+async fn wall_style_tx(
+    conn: &mut sqlx::SqliteConnection,
+    side: WallSide,
+    slot: i32,
+) -> CoreResult<Option<String>> {
+    sqlx::query_scalar("SELECT style FROM town_walls WHERE side = ? AND slot = ?")
+        .bind(enum_str(&side)?)
+        .bind(slot)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
 fn row_to_town_object(row: &sqlx::sqlite::SqliteRow) -> CoreResult<TownObject> {
     let id: String = row.get("id");
     let kind_str: String = row.get("kind");
@@ -978,6 +1010,7 @@ async fn list_objects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<To
 
 async fn read_layout_snapshot_tx(conn: &mut SqliteConnection) -> CoreResult<CampusLayoutExport> {
     let tiles = list_tiles_tx(conn).await?;
+    let walls = list_walls_tx(conn).await?;
     let rows = sqlx::query(
         "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json FROM town_objects
          WHERE kind = 'decor' AND project_id IS NULL ORDER BY id",
@@ -993,6 +1026,7 @@ async fn read_layout_snapshot_tx(conn: &mut SqliteConnection) -> CoreResult<Camp
             .iter()
             .map(row_to_town_object)
             .collect::<CoreResult<_>>()?,
+        walls,
     })
 }
 
@@ -1031,6 +1065,25 @@ fn layout_diff(before: CampusLayoutExport, after: &CampusLayoutExport) -> Vec<Bu
     for tile in &after.tiles {
         if old_tiles.get(&(tile.gx, tile.gz)).copied() != Some(tile) {
             edits.push(BuildEditRequest::SetTile { tile: tile.clone() });
+        }
+    }
+    let old_walls: HashMap<_, _> = before
+        .walls
+        .iter()
+        .map(|wall| ((wall.side, wall.slot), wall))
+        .collect();
+    let new_walls: HashSet<_> = after.walls.iter().map(|wall| (wall.side, wall.slot)).collect();
+    for wall in &before.walls {
+        if !new_walls.contains(&(wall.side, wall.slot)) {
+            edits.push(BuildEditRequest::RemoveWall {
+                side: wall.side,
+                slot: wall.slot,
+            });
+        }
+    }
+    for wall in &after.walls {
+        if old_walls.get(&(wall.side, wall.slot)).copied() != Some(wall) {
+            edits.push(BuildEditRequest::SetWall { wall: wall.clone() });
         }
     }
     for obj in &before.decor {
@@ -3159,6 +3212,56 @@ impl SqliteStore {
                     BuildEditRequest::SetTile { tile: prev_tile },
                 )
             }
+            BuildEditRequest::SetWall { wall } => {
+                if !is_undo_replay {
+                    validate_layout_wall(&wall)?;
+                }
+                let inverse = match wall_style_tx(tx, wall.side, wall.slot).await? {
+                    Some(style) => BuildEditRequest::SetWall {
+                        wall: TownWall { style, ..wall.clone() },
+                    },
+                    None => BuildEditRequest::RemoveWall {
+                        side: wall.side,
+                        slot: wall.slot,
+                    },
+                };
+                sqlx::query(
+                    "INSERT INTO town_walls (side, slot, style) VALUES (?, ?, ?)
+                     ON CONFLICT(side, slot) DO UPDATE SET style = excluded.style",
+                )
+                .bind(enum_str(&wall.side)?)
+                .bind(wall.slot)
+                .bind(&wall.style)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                (
+                    format!(
+                        "Restyle {} wall slot {} -> {}",
+                        enum_str(&wall.side)?,
+                        wall.slot,
+                        wall.style
+                    ),
+                    inverse,
+                )
+            }
+            BuildEditRequest::RemoveWall { side, slot } => {
+                let style = wall_style_tx(tx, side, slot).await?.ok_or_else(|| {
+                    CoreError::NotFound(format!("wall {} slot {slot}", enum_str(&side).unwrap_or_default()))
+                })?;
+                sqlx::query("DELETE FROM town_walls WHERE side = ? AND slot = ?")
+                    .bind(enum_str(&side)?)
+                    .bind(slot)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                (
+                    format!("Reset {} wall slot {slot}", enum_str(&side)?),
+                    BuildEditRequest::SetWall {
+                        wall: TownWall { side, slot, style },
+                    },
+                )
+            }
             BuildEditRequest::RestoreOrphanedProject {
                 project_id,
                 desk_object_id,
@@ -3285,6 +3388,7 @@ impl SqliteStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let tiles = list_tiles_tx(&mut *tx).await?;
+        let walls = list_walls_tx(&mut *tx).await?;
         let objects = list_objects_tx(&mut *tx).await?;
         let projects = list_projects_tx(&mut *tx).await?;
         let seats = super::seats::list_seats_tx(&mut *tx).await?;
@@ -3302,6 +3406,7 @@ impl SqliteStore {
             schema_version: SCHEMA_VERSION,
             store_id: (!self.store_id.is_empty()).then(|| self.store_id.clone()),
             tiles,
+            walls,
             objects,
             projects,
             seats,

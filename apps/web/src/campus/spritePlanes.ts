@@ -40,6 +40,7 @@ import type {
   VerticalStrip,
   WallSide,
 } from "./types";
+import { DEFAULT_WALL_STYLE, wallArtFor, wallSlotOf, type WallArt } from "./wallStyles";
 import { alongCameraDepth } from "./world3d";
 
 /** Furniture art px → iso world px, anchored on the pack's reference floor tile art width (128 / 416). */
@@ -324,47 +325,58 @@ export interface WallSprite {
   artWidth: number;
   artHeight: number;
   rect: ArtRect;
+  /** `-1` when the art was painted for the other side and is drawn mirrored. */
+  mirror: 1 | -1;
+  /** 2-tile segment this strip belongs to (`wallSlotOf` of its wall cell). */
+  slot: number;
 }
 
-/** The pack's wall art for one back side (`kind: "wall"` + `side`). */
+/** The pack's default wall art for one back side (`wall_window` on NW, `wall_wood` on NE). */
 export function wallSpecFor(tiles: Readonly<Record<string, TileSpec>>, side: WallSide): TileSpec | null {
-  return Object.values(tiles).find((t) => t.kind === "wall" && t.side === side) ?? null;
+  return wallArtFor(tiles, DEFAULT_WALL_STYLE[side], side)?.spec ?? null;
 }
 
 /**
  * Tile a wall along a back edge for a specific `[visibleStart, visibleEnd]` span clipped to `bounds`.
- * Enables infinite room expansion with O(viewport width) wall draw calls and zero span cutoff.
+ * Segments align to even wall cells (`slot = floor(cell / 2)`) so a restyled segment stays put when
+ * the room grows, and `artForSlot` picks each segment's (possibly mirrored) art. Enables infinite
+ * room expansion with O(viewport width) wall draw calls and zero span cutoff.
  */
 export function wallSpritesInSpan(
-  spec: TileSpec,
+  artForSlot: (slot: number) => WallArt | null,
   side: WallSide,
   bounds: GridBounds,
   visibleStart: number,
   visibleEnd: number,
   proj: IsoProjection,
 ): WallSprite[] {
-  const span = Math.max(1, Math.round(Math.max(spec.footprint.w, spec.footprint.h)));
-  const [artW, artH] = spec.size;
   const boundStart = side === "ne" ? bounds.minGx : bounds.minGz;
   const boundEnd = side === "ne" ? bounds.maxGx : bounds.maxGz;
   const clampedStart = Math.max(boundStart, Math.floor(visibleStart));
   const clampedEnd = Math.min(boundEnd, Math.ceil(visibleEnd));
   if (clampedEnd <= clampedStart) return [];
-  // Align to the room's wall-span phase from `boundStart` so scrolling never shifts window seams.
-  const firstSegOffset = Math.floor((clampedStart - boundStart) / span) * span;
-  const start = boundStart + firstSegOffset;
-  const scale = (span * proj.tileWidthPx) / 2 / Math.max(1, artW);
-  const strips = [...spec.verticalStrips].sort((a, c) => a.x - c.x);
-  const sliced = strips.length === span;
-  const pieces: readonly VerticalStrip[] = sliced
-    ? strips
-    : [{ stripIndex: 0, x: 0, y: 0, width: artW, height: artH, tileAnchor: { dx: 0, dz: 0 }, depthBias: 0 }];
   const edge = side === "ne" ? bounds.minGz : bounds.minGx;
   const out: WallSprite[] = [];
-  for (let segStart = start; segStart < clampedEnd; segStart += span) {
+  for (let slot = wallSlotOf(clampedStart); slot * 2 < clampedEnd; slot += 1) {
+    const art = artForSlot(slot);
+    if (!art) continue;
+    const { spec, mirror } = art;
+    const span = Math.max(1, Math.round(Math.max(spec.footprint.w, spec.footprint.h)));
+    const [artW, artH] = spec.size;
+    const segStart = slot * 2;
+    const scale = (span * proj.tileWidthPx) / 2 / Math.max(1, artW);
+    const strips = spec.verticalStrips.length === span
+      ? spec.verticalStrips
+      : [{ stripIndex: 0, x: 0, y: 0, width: artW, height: artH, tileAnchor: { dx: 0, dz: 0 }, depthBias: 0 }];
+    const sliced = strips.length === span;
+    // Mirrored art keeps each strip's pixels but places it at the reflected x.
+    const pieces = strips
+      .map((strip) => ({ strip, drawX: mirror === 1 ? strip.x : artW - strip.x - strip.width }))
+      .sort((a, c) => a.drawX - c.drawX);
+    const anchorPx = mirror === 1 ? spec.anchor.px : 1 - spec.anchor.px;
     const mid = segStart + span / 2;
     const anchor = side === "ne" ? gridToWorld(mid, bounds.minGz, 0, proj) : gridToWorld(bounds.minGx, mid, 0, proj);
-    pieces.forEach((strip, k) => {
+    pieces.forEach(({ strip, drawX }, k) => {
       const tileIndex = sliced ? (side === "ne" ? k : span - 1 - k) : 0;
       const cellCoord = segStart + tileIndex;
       if (sliced && (cellCoord < clampedStart || cellCoord >= clampedEnd)) return;
@@ -376,11 +388,13 @@ export function wallSpritesInSpan(
         artWidth: artW,
         artHeight: artH,
         rect: {
-          x: anchor.x + (strip.x - spec.anchor.px * artW) * scale,
+          x: anchor.x + (drawX - anchorPx * artW) * scale,
           y: anchor.y + (strip.y - spec.anchor.py * artH) * scale,
           width: strip.width * scale,
           height: strip.height * scale,
         },
+        mirror,
+        slot,
       });
     });
   }

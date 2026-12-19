@@ -15546,6 +15546,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
             exported_at: Utc::now(),
             tiles: full_tiles,
             decor: vec![],
+            walls: vec![],
         })
         .await
         .unwrap();
@@ -15585,6 +15586,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
             exported_at: Utc::now(),
             tiles: vec![batch_tile(0, 0)],
             decor: decor_256,
+            walls: vec![],
         })
         .await
         .unwrap();
@@ -15616,6 +15618,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
             exported_at: Utc::now(),
             tiles: vec![batch_tile(0, 0)],
             decor: vec![],
+            walls: vec![],
         })
         .await
         .unwrap();
@@ -15664,6 +15667,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
             project_id: None,
             metadata: Map::from_iter([("pad".into(), json!(""))]),
         }],
+        walls: vec![],
     };
     let overhead = serde_json::to_vec(&base_layout).unwrap().len();
     let exact_pad_len = acr_core::settings::MAX_LAYOUT_IMPORT_BYTES - 1 - overhead - 2;

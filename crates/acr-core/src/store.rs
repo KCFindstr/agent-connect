@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{ProjectPod, ProjectWorkspaceSummary, SeatInstance, TownObject, TownTile};
+use crate::domain::{
+    ProjectPod, ProjectWorkspaceSummary, SeatInstance, TownObject, TownTile, TownWall,
+};
 use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, PolicyRevision, ProjectId, SeatId};
 use crate::runtime::{
     ApprovalChoice, ApprovalDecisionState, ApprovalRiskClass, PendingRequestPayload,
@@ -9,7 +11,7 @@ use crate::runtime::{
 };
 
 /// Newest SQLite schema step this app knows (the last entry of `MIGRATIONS` in `sqlite/mod.rs`).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
 
@@ -23,6 +25,9 @@ pub struct CampusSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_id: Option<String>,
     pub tiles: Vec<TownTile>,
+    /// Restyled back-wall segments (`town_walls`); unset segments use their side default.
+    #[serde(default)]
+    pub walls: Vec<TownWall>,
     pub objects: Vec<TownObject>,
     pub projects: Vec<ProjectPod>,
     pub seats: Vec<SeatInstance>,

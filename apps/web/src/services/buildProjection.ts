@@ -4,8 +4,9 @@
  * project to Project Storage (never deletes it); restoring attaches it onto an existing anchor.
  * The demo applies edits with it, and the store uses it to show an edit before the daemon answers.
  */
-import type { AxialRotation, CampusSnapshot, ObjectId, ProjectId, TownObject, TownTile } from "@acr/shared-types";
+import type { AxialRotation, CampusSnapshot, ObjectId, ProjectId, TownObject, TownTile, TownWall } from "@acr/shared-types";
 
+import { isWallSlot, isWallStyle } from "../campus/wallStyles";
 import { DaemonClientError } from "./errors";
 import { isProjectAnchorKind } from "./projectWorkspaces";
 import { randomId } from "./requestId";
@@ -277,6 +278,32 @@ export function projectBuildEdit(snapshot: CampusSnapshot, edit: BuildEditReques
       return {
         snapshot: { ...snapshot, tiles: snapshot.tiles.filter((tile) => tile !== previous) },
         undo: entry("Remove tile", { kind: "set_tile", tile: previous }),
+      };
+    }
+    case "set_wall": {
+      const { wall } = edit;
+      if (!isWallStyle(wall.style)) throw new DaemonClientError("INVALID_INPUT", `unsupported wall style \`${wall.style}\``);
+      if (!isWallSlot(wall.slot)) throw new DaemonClientError("INVALID_INPUT", `wall slot ${wall.slot} out of bounds`);
+      const walls = snapshot.walls ?? [];
+      const previous = walls.find((candidate) => candidate.side === wall.side && candidate.slot === wall.slot);
+      const next: TownWall[] = [...walls.filter((candidate) => candidate !== previous), { ...wall }].sort(
+        (a, b) => a.side.localeCompare(b.side) || a.slot - b.slot,
+      );
+      return {
+        snapshot: { ...snapshot, walls: next },
+        undo: entry(
+          `Restyle ${wall.side} wall`,
+          previous ? { kind: "set_wall", wall: previous } : { kind: "remove_wall", side: wall.side, slot: wall.slot },
+        ),
+      };
+    }
+    case "remove_wall": {
+      const walls = snapshot.walls ?? [];
+      const previous = walls.find((candidate) => candidate.side === edit.side && candidate.slot === edit.slot);
+      if (!previous) throw new DaemonClientError("NOT_FOUND", `No ${edit.side} wall at slot ${edit.slot}`);
+      return {
+        snapshot: { ...snapshot, walls: walls.filter((candidate) => candidate !== previous) },
+        undo: entry(`Reset ${edit.side} wall`, { kind: "set_wall", wall: previous }),
       };
     }
     case "restore_orphaned_project": {

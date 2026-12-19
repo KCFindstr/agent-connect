@@ -42,6 +42,7 @@ import type {
   SnackType,
   UpdateProjectRequest,
   UpdateSeatPatch,
+  WallSide,
   WhiteboardArtifact,
   WhiteboardTask,
   WhiteboardTaskStatus,
@@ -318,6 +319,8 @@ export interface GuildBuildActions {
   placeOrMoveObject: (preview: BuildPlacementPreview) => Promise<boolean>;
   /** Paint a single walkable floor tile (`set_tile`, deduplicating no-op paints). */
   paintFloorTile: (gx: number, gz: number, tileKind: string) => Promise<boolean>;
+  /** Restyle one 2-tile back-wall segment (`set_wall`, or `remove_wall` back to the side default). */
+  paintWall: (side: WallSide, slot: number, style: string) => Promise<boolean>;
   /** Apply an atomic, 1-click undoable batch of build edits (room presets & layout JSON import). */
   applyBuildBatch: (label: string, edits: readonly BuildEditRequest[]) => Promise<boolean>;
   applyBuildChunks: (label: string, chunks: readonly BuildEditRequest[][]) => Promise<BuildChunksOutcome>;

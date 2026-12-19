@@ -25,6 +25,8 @@ export const zhCNDemo = {
   "demo.obj.teaTable": "茶歇桌",
   "demo.obj.lanternTerrace": "露台灯笼",
   "demo.obj.plantTerrace": "露台橄榄树",
+  "demo.obj.serverRack": "工具机柜",
+  "demo.obj.portalArch": "随行传送门",
   "demo.op.gemini": "打磨边缘 HUD 胶囊栏",
   "demo.op.claude": "设计远程随行审批流程",
   "demo.op.gpt": "运行完整工作区验证流程",

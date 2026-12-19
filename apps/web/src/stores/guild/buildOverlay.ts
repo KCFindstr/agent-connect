@@ -33,7 +33,11 @@ export function snapshotLayoutSignature(snapshot: CampusSnapshot | null): string
     .sort((a, b) => a.id.localeCompare(b.id))
     .map((obj) => `${obj.id}:${obj.kind}:${obj.assetId}:${obj.gx},${obj.gz}:${obj.rot}:${obj.projectId ?? ""}`)
     .join("|");
-  return `${tiles}#${objects}`;
+  const walls = (snapshot.walls ?? [])
+    .map((wall) => `${wall.side}:${wall.slot}:${wall.style}`)
+    .sort()
+    .join("|");
+  return `${tiles}#${objects}#${walls}`;
 }
 
 function applyAll(

@@ -142,6 +142,7 @@ export function CampusCanvas({
       onCharacterDrop: (drop) => callbacksRef.current?.onCharacterDrop?.(drop),
       onBuildPreviewChange: (preview) => callbacksRef.current?.onBuildPreviewChange?.(preview),
       onBuildPlace: (preview) => callbacksRef.current?.onBuildPlace?.(preview),
+      onBuildWall: (side, slot, style) => callbacksRef.current?.onBuildWall?.(side, slot, style),
       onBuildPickUp: (objectId, grabOffset) => callbacksRef.current?.onBuildPickUp?.(objectId, grabOffset),
       onBuildRotate: () => callbacksRef.current?.onBuildRotate?.(),
       onBuildCancel: () => callbacksRef.current?.onBuildCancel?.(),

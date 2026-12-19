@@ -5,7 +5,8 @@ use serde_json::{Map, Value};
 
 use crate::domain::{
     AgentPreset, ApprovalMode, AutonomyMode, CollaborationMode, HarnessKind, ProjectPod,
-    SeatInstance, SeatLifecycleState, SeatRole, StationKind, TownObject, TownTile, TrustProfile,
+    SeatInstance, SeatLifecycleState, SeatRole, StationKind, TownObject, TownTile, TownWall,
+    TrustProfile, WallSide,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{validate_single_component_id, ObjectId, ProjectId};
@@ -172,6 +173,15 @@ pub enum BuildEditRequest {
         gx: i32,
         gz: i32,
     },
+    /// Restyles one 2-tile back-wall segment.
+    SetWall {
+        wall: TownWall,
+    },
+    /// Returns a back-wall segment to its side default (the inverse of a first `SetWall`).
+    RemoveWall {
+        side: WallSide,
+        slot: i32,
+    },
     RestoreOrphanedProject {
         project_id: ProjectId,
         desk_object_id: ObjectId,
@@ -199,6 +209,11 @@ pub const ALLOWED_LAYOUT_TILE_KINDS: &[&str] =
     &["tile_wood", "tile_stone", "tile_accent", "rug_pod"];
 pub const LAYOUT_COORD_MIN: i32 = -512;
 pub const LAYOUT_COORD_MAX: i32 = 512;
+/// Back-wall styles every theme pack ships (each works on both the NW and NE wall).
+pub const ALLOWED_WALL_STYLES: &[&str] = &["wall_window", "wall_wood", "wall_brick", "wall_garden"];
+/// 2-tile wall slots covering every layout coordinate.
+pub const LAYOUT_WALL_SLOT_MIN: i32 = LAYOUT_COORD_MIN.div_euclid(2);
+pub const LAYOUT_WALL_SLOT_MAX: i32 = LAYOUT_COORD_MAX.div_euclid(2);
 pub const MAX_LAYOUT_TILES: usize = 4_096;
 pub const MAX_LAYOUT_DECOR: usize = 256;
 /// Hard byte cap enforced before deserializing campus layout JSON across CLI, daemon IPC, and web.
@@ -213,6 +228,25 @@ pub fn validate_layout_coord(gx: i32, gz: i32) -> CoreResult<()> {
             format!(
                 "layout coordinates ({gx}, {gz}) out of bounds ({LAYOUT_COORD_MIN}..={LAYOUT_COORD_MAX})"
             ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_layout_wall(wall: &TownWall) -> CoreResult<()> {
+    if !(LAYOUT_WALL_SLOT_MIN..=LAYOUT_WALL_SLOT_MAX).contains(&wall.slot) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "wall slot {} out of bounds ({LAYOUT_WALL_SLOT_MIN}..={LAYOUT_WALL_SLOT_MAX})",
+                wall.slot
+            ),
+        ));
+    }
+    if !ALLOWED_WALL_STYLES.contains(&wall.style.as_str()) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("unsupported wall style `{}`", wall.style),
         ));
     }
     Ok(())
@@ -404,6 +438,8 @@ pub fn ensure_layout_within_export_budget(layout: &CampusLayoutExport) -> CoreRe
         tiles: &'a [TownTile],
         #[serde(serialize_with = "serialize_layout_decor")]
         decor: &'a [TownObject],
+        #[serde(skip_serializing_if = "<[TownWall]>::is_empty")]
+        walls: &'a [TownWall],
     }
 
     let shadow = BudgetShadow {
@@ -411,6 +447,7 @@ pub fn ensure_layout_within_export_budget(layout: &CampusLayoutExport) -> CoreRe
         exported_at: max_width_exported_at(),
         tiles: &layout.tiles,
         decor: &layout.decor,
+        walls: &layout.walls,
     };
     ensure_serializable_within_bytes(&shadow, MAX_LAYOUT_IMPORT_BYTES.saturating_sub(1))
 }
@@ -430,6 +467,9 @@ pub struct CampusLayoutExport {
         deserialize_with = "deserialize_layout_decor"
     )]
     pub decor: Vec<TownObject>,
+    /// Restyled back-wall segments; omitted when every wall uses its side default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walls: Vec<TownWall>,
 }
 
 impl CampusLayoutExport {
@@ -470,6 +510,13 @@ impl CampusLayoutExport {
             }
             validate_single_component_id("decor.id", &obj.id)?;
             validate_single_component_id("decor.assetId", &obj.asset_id)?;
+        }
+        let mut wall_slots = std::collections::HashSet::new();
+        for wall in &self.walls {
+            validate_layout_wall(wall)?;
+            if !wall_slots.insert((wall.side, wall.slot)) {
+                return Err(invalid("duplicate wall segment"));
+            }
         }
         ensure_layout_within_export_budget(self)?;
         Ok(())

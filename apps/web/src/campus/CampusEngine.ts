@@ -34,6 +34,7 @@ import { DEFAULT_CONTACT_SHADOW } from "./constants";
 import { nearestFreeFloorPoint, planDragLanding, resolveDropTarget, type DragLanding } from "./dragLanding";
 import { advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer } from "./FurnitureLayer";
+import { furnitureActionFor } from "./functionalFurniture";
 import {
   baseFootprint,
   buildOccupancy,
@@ -93,6 +94,7 @@ import {
 } from "./rugResize";
 import { clamp } from "./SpringPhysics";
 import { TileMapLayer, type BuildRugHandleTarget } from "./TileMapLayer";
+import { isWallStyle } from "./wallStyles";
 import {
   EMPTY_CAMPUS_SELECTION,
   type BuildModeState,
@@ -374,6 +376,7 @@ export class CampusEngine {
   private hoveredPodId: ProjectId | null = null;
   /** Quest Bell under the pointer (outside Build Mode): shows which project's quests it rings. */
   private hoveredBellId: ObjectId | null = null;
+  private hoveredTipObjectId: ObjectId | null = null;
   /** Build Mode: the furniture whose quick actions are showing, and whether the pointer is on them. */
   private buildActionsObjectId: ObjectId | null = null;
   private buildActionsHovered = false;
@@ -826,9 +829,11 @@ export class CampusEngine {
       this.plateHoverSeatId !== null ||
       this.focusSeatId !== null ||
       this.seatHover.hasWork ||
-      this.hoveredBellId !== null;
+      this.hoveredBellId !== null ||
+      this.hoveredTipObjectId !== null;
     this.hoverSignature = "";
     this.setHoveredBell(null);
+    this.setHoveredTip(null);
     this.layers?.furniture.setHover(null);
     this.clearPodHover();
     if (!this.buildActionsHovered) this.setBuildRugHighlight(null);
@@ -1463,6 +1468,7 @@ export class CampusEngine {
     this.applyReduceMotion();
 
     tileMap.setTiles(this.index.tiles, this.index.bounds);
+    tileMap.setWalls(this.index.snapshot?.walls);
     if (this.tileBrushStroke.size > 0) tileMap.setPreviewTiles(this.tileBrushStroke);
     furnitureLayer.setFocusObjects(this.interactiveObjectIds());
     furnitureLayer.setObjects(this.index.objects);
@@ -1497,11 +1503,12 @@ export class CampusEngine {
     this.podLayouts = computePodLayouts(this.index, furniture);
 
     const tilesChanged = layers.tileMap.setTiles(this.index.tiles, this.index.bounds);
+    const wallsChanged = layers.tileMap.setWalls(this.index.snapshot?.walls);
     layers.furniture.setFocusObjects(this.interactiveObjectIds());
     layers.furniture.setObjects(this.index.objects);
     this.applyViewportCulling(layers);
     const podsChanged = layers.tileMap.setPods(this.podLayouts, (id) => layers.furniture.getObjectCenter(id));
-    if (tilesChanged || podsChanged) this.staticPassesDirty = true;
+    if (tilesChanged || wallsChanged || podsChanged) this.staticPassesDirty = true;
     layers.lighting.setGlowPoints(layers.furniture.glowPoints());
 
     const podById = new Map(this.podLayouts.map((p) => [p.projectId, p]));
@@ -1566,6 +1573,9 @@ export class CampusEngine {
     );
     const bellTag = this.bellTagItem();
     if (bellTag) items.push(bellTag);
+    const tipObject = this.hoveredTipObjectId ? this.index.objectsById.get(this.hoveredTipObjectId) : undefined;
+    const tipAction = furnitureActionFor(tipObject?.assetId);
+    if (tipObject && tipAction) items.push({ key: `furniture-tip:${tipObject.id}`, kind: "furniture_tip", objectId: tipObject.id, action: tipAction });
     const actionsFor =
       this.build.enabled && !this.activeDraft() && !this.rugResizeDrag
         ? this.index.objectsById.get(this.buildActionsObjectId ?? "")
@@ -2243,7 +2253,7 @@ export class CampusEngine {
         this.writeAnchor(item.key, visible ? x : HIDDEN_ANCHOR.x, visible ? y : HIDDEN_ANCHOR.y, visible, 0);
         continue;
       }
-      if (item.kind === "bell_tag") {
+      if (item.kind === "bell_tag" || item.kind === "furniture_tip") {
         // Under the bell's base, like a character's nameplate.
         const center = layers.furniture.getObjectCenter(item.objectId);
         place(item.key, center ? { x: center.gx, y: 0, z: center.gz } : null, 0, 12);
@@ -2522,6 +2532,12 @@ export class CampusEngine {
       onBuildCommit: (sx, sy) => {
         if (this.status !== "ready" || !this.isLocalInsideViewport(sx, sy)) return;
         if (this.isTileBrushDraft()) return;
+        const draft = this.activeDraft();
+        if (draft?.mode === "wall") {
+          const wall = this.wallAtScreen(sx, sy);
+          if (wall && isWallStyle(draft.assetId)) this.callbacks.onBuildWall?.(wall.side, wall.slot, draft.assetId);
+          return;
+        }
         this.updateBuildPreview(sx, sy);
         if (this.buildPreview?.valid) this.callbacks.onBuildPlace?.(this.buildPreview);
       },
@@ -2533,6 +2549,7 @@ export class CampusEngine {
     if (sx < 0 && this.isTileBrushDraft() && !this.tileBrushActive) {
       this.setBuildPreview(null);
     }
+    if (sx < 0 && this.layers?.tileMap.setHoveredWall(null)) this.markStaticDirty();
     const signature = hit ? JSON.stringify(hit) : "";
     const canvas = this.renderer?.domElement;
     if (canvas) {
@@ -2598,11 +2615,9 @@ export class CampusEngine {
         }
       }
     }
-    this.setHoveredBell(
-      !this.build.enabled && !this.isHoverBlocked() && hit?.kind === "object" && this.index.objectsById.get(hit.objectId)?.kind === "quest_bell"
-        ? hit.objectId
-        : null,
-    );
+    const hoveredObject = !this.build.enabled && !this.isHoverBlocked() && hit?.kind === "object" ? this.index.objectsById.get(hit.objectId) : undefined;
+    this.setHoveredBell(hoveredObject?.kind === "quest_bell" ? hoveredObject.id : null);
+    this.setHoveredTip(hoveredObject?.kind === "decor" && furnitureActionFor(hoveredObject.assetId) ? hoveredObject.id : null);
     this.syncBuildActionsHover(sx, sy, hit);
     this.syncBuildRugHighlightFromHover(hit);
     this.callbacks.onHoverChange?.(hit);
@@ -2759,6 +2774,12 @@ export class CampusEngine {
   private setHoveredBell(objectId: ObjectId | null): void {
     if (objectId === this.hoveredBellId) return;
     this.hoveredBellId = objectId;
+    this.refreshOverlayItems();
+  }
+
+  private setHoveredTip(objectId: ObjectId | null): void {
+    if (objectId === this.hoveredTipObjectId) return;
+    this.hoveredTipObjectId = objectId;
     this.refreshOverlayItems();
   }
 
@@ -3390,7 +3411,22 @@ export class CampusEngine {
       return;
     }
     if (this.lastPointer && this.activeDraft()) this.updateBuildPreview(this.lastPointer.x, this.lastPointer.y);
-    else this.setBuildPreview(null);
+    else {
+      if (this.layers?.tileMap.setHoveredWall(null)) this.markStaticDirty();
+      this.setBuildPreview(null);
+    }
+  }
+
+  /** Back-wall segment under a canvas point (Build Mode wall brush). */
+  private wallAtScreen(sx: number, sy: number): { side: "nw" | "ne"; slot: number } | null {
+    if (sx < 0 || !this.layers) return null;
+    const world = this.camera.screenToWorld(sx, sy);
+    return this.layers.tileMap.hitTestWall(world.x, world.y);
+  }
+
+  private markStaticDirty(): void {
+    this.staticPassesDirty = true;
+    this.markRenderDirty(true);
   }
 
   private updateBuildPreview(sx: number, sy: number): void {
@@ -3401,6 +3437,12 @@ export class CampusEngine {
       this.setBuildPreview(null);
       return;
     }
+    if (draft.mode === "wall") {
+      if (layers.tileMap.setHoveredWall(this.wallAtScreen(sx, sy))) this.markStaticDirty();
+      this.setBuildPreview(null);
+      return;
+    }
+    if (layers.tileMap.setHoveredWall(null)) this.markStaticDirty();
     const ground = this.camera.screenToGround(sx, sy);
     const tile = { gx: Math.floor(ground.gx), gz: Math.floor(ground.gz) };
     if (draft.mode === "tile") {

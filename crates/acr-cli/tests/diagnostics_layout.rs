@@ -1412,6 +1412,7 @@ async fn layout_export_non_ascii_sidecar_and_import_symlink_ancestor_guards() {
         exported_at: serde_json::from_str("\"2026-12-01T00:00:00Z\"").unwrap(),
         tiles: dense_tiles,
         decor: vec![],
+        walls: vec![],
     };
     let pretty_len = serde_json::to_vec_pretty(&dense_layout).unwrap().len();
     let compact_len = serde_json::to_vec(&dense_layout).unwrap().len();

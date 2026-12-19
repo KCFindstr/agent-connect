@@ -2,10 +2,11 @@
  * Build Mode: place / move / rotate, anchor orphaning to Project Storage, and undo / redo. Room edits show at once
  * through `BuildOverlay` and reach the daemon in order behind them; only a refusal takes one back.
  */
-import type { AxialRotation, CampusSnapshot, TownObject } from "@acr/shared-types";
+import type { AxialRotation, CampusSnapshot, TownObject, WallSide } from "@acr/shared-types";
 
 import type { BuildPlacementPreview } from "../../campus/types";
 import { cellKey, nextRot } from "../../campus/IsoMath";
+import { isWallSlot, isWallStyle, wallEditFor } from "../../campus/wallStyles";
 import { type AllowedFloorTileKind, catalogItemFor, isAllowedFloorTileKind } from "../../features/build-mode/buildCatalog";
 import { MAX_LAYOUT_BATCH_EDITS, MAX_LAYOUT_TILES } from "../../features/build-mode/layoutLimits";
 import { translateCurrent } from "../../i18n";
@@ -140,7 +141,9 @@ function sfxFor(edits: readonly BuildEditRequest[], before: CampusSnapshot | nul
     const rotatedInPlace = prior !== undefined && prior.gx === edit.gx && prior.gz === edit.gz && prior.rot !== edit.rot;
     return rotatedInPlace ? "build_rotate" : "build_place";
   }
-  return edit.kind === "place_object" || edit.kind === "set_tile" || edit.kind === "batch" ? "build_place" : null;
+  return edit.kind === "place_object" || edit.kind === "set_tile" || edit.kind === "set_wall" || edit.kind === "remove_wall" || edit.kind === "batch"
+    ? "build_place"
+    : null;
 }
 
 /** The most edits an undo or redo shows before the daemon answers; a larger one waits for it. */
@@ -537,6 +540,15 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
     return paintFloorCells([{ gx, gz }], tileKind);
   };
 
+  const paintWall = async (side: WallSide, slot: number, style: string): Promise<boolean> => {
+    if (!isWallStyle(style) || !isWallSlot(slot)) {
+      reportError(new DaemonClientError("INVALID_INPUT", `wall style \`${style}\` slot ${slot} is not allowed`));
+      return false;
+    }
+    const edit = wallEditFor(get().snapshot?.walls, side, slot, style);
+    return edit ? applyShown(edit) : false;
+  };
+
   const findObject = (objectId: string): TownObject | null =>
     get().snapshot?.objects.find((object) => object.id === objectId) ?? null;
 
@@ -628,6 +640,8 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
     },
 
     paintFloorTile,
+
+    paintWall,
 
     applyBuildBatch: async (label, edits) => {
       if (edits.length === 0) return false;

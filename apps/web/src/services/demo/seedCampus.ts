@@ -4,7 +4,7 @@
  * with no shared cells: the camera sees Gemini, Claude and the Archivist front-3/4 behind NW / NE
  * desks and GPT back-3/4 at an SE desk.
  */
-import type { AxialRotation, ProjectPod, SeatInstance, StationKind, TownObject, TownTile } from "@acr/shared-types";
+import type { AxialRotation, ProjectPod, SeatInstance, StationKind, TownObject, TownTile, TownWall } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
 import { translate } from "../../i18n";
@@ -46,6 +46,15 @@ export function seedTiles(): TownTile[] {
     }
   }
   return tiles;
+}
+
+/** Restyled back-wall segments: brick and a living wall along NE, brick mirrored onto the NW terrace end. */
+export function seedWalls(): TownWall[] {
+  return [
+    { side: "ne", slot: 1, style: "wall_brick" },
+    { side: "ne", slot: 4, style: "wall_garden" },
+    { side: "nw", slot: 4, style: "wall_brick" },
+  ];
 }
 
 function obj(
@@ -91,6 +100,8 @@ export function seedObjects(locale: Locale = "en"): TownObject[] {
     obj("obj-tea-table", "decor", "prop_cafe", 5, 8, null, t("demo.obj.teaTable")),
     obj("obj-lantern-terrace", "decor", "prop_lantern", 0, 9, null, t("demo.obj.lanternTerrace")),
     obj("obj-plant-terrace", "decor", "prop_plant", 11, 9, null, t("demo.obj.plantTerrace")),
+    obj("obj-server-rack", "decor", "prop_server_rack", 6, 0, null, t("demo.obj.serverRack")),
+    obj("obj-portal-arch", "decor", "prop_portal_arch", 0, 4, null, t("demo.obj.portalArch")),
   ];
 }
 

@@ -172,6 +172,7 @@ export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (v): v is Com
     isRecord(v.fullSnapshot) &&
     isCount(v.fullSnapshot.daemonEpoch) &&
     Array.isArray(v.fullSnapshot.tiles) &&
+    (v.fullSnapshot.walls === undefined || Array.isArray(v.fullSnapshot.walls)) &&
     Array.isArray(v.fullSnapshot.objects) &&
     Array.isArray(v.fullSnapshot.projects) &&
     Array.isArray(v.fullSnapshot.seats) &&

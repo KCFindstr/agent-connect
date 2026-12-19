@@ -23,6 +23,8 @@ export const enDemo = {
   "demo.obj.teaTable": "Tea Table",
   "demo.obj.lanternTerrace": "Terrace Lantern",
   "demo.obj.plantTerrace": "Terrace Olive",
+  "demo.obj.serverRack": "Harness Rack",
+  "demo.obj.portalArch": "Companion Portal",
   "demo.op.gemini": "Polish the edge HUD pills",
   "demo.op.claude": "Design the Companion approval flow",
   "demo.op.gpt": "Run the full verification pipeline",

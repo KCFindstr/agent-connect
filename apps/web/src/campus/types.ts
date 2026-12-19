@@ -20,6 +20,7 @@ import type {
 
 import type { FourLedgersSnapshot } from "../services";
 import type { SeatCampusAction } from "./agentActions";
+import type { FurnitureActionId } from "./functionalFurniture";
 import type { RugResizeEdge, RugResizeHandleId } from "./rugResize";
 
 export type { GuildTheme, LightingMood } from "../ui";
@@ -558,7 +559,7 @@ export interface CampusSceneState {
 // Build mode
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type BuildDraftMode = "object" | "tile";
+export type BuildDraftMode = "object" | "tile" | "wall";
 
 export interface BuildPlacementDraft {
   /** `furniture.json` item id (or floor tile id when `mode === "tile"`). */
@@ -574,7 +575,10 @@ export interface BuildPlacementDraft {
   grabOffset?: GridCoord;
   /** Optional target project to bind when placing (e.g. "Place a whiteboard" from a project's tab). */
   projectId?: ProjectId | null;
-  /** `"object"` (default) places/moves furniture or carpets; `"tile"` paints walkable floor tiles. */
+  /**
+   * `"object"` (default) places/moves furniture or carpets; `"tile"` paints walkable floor tiles;
+   * `"wall"` restyles the clicked back-wall segment with `assetId` (a wall style).
+   */
   mode?: BuildDraftMode;
 }
 
@@ -879,6 +883,13 @@ export interface BellTagOverlayItem extends OverlayItemBase {
   project: { name: string; accentColor: string; shapeGlyph: string } | null;
 }
 
+/** Label under hovered functional decor: what clicking it opens. */
+export interface FurnitureTipOverlayItem extends OverlayItemBase {
+  kind: "furniture_tip";
+  objectId: ObjectId;
+  action: FurnitureActionId;
+}
+
 /** Quick actions over the furniture under the pointer in Build Mode. */
 export interface BuildActionsOverlayItem extends OverlayItemBase {
   kind: "build_actions";
@@ -898,6 +909,7 @@ export type ProjectedOverlayItem =
   | SubagentBadgeOverlayItem
   | ProjectTagOverlayItem
   | BellTagOverlayItem
+  | FurnitureTipOverlayItem
   | BuildActionsOverlayItem;
 
 export type OverlayItemKind = ProjectedOverlayItem["kind"];
@@ -937,6 +949,8 @@ export interface CampusActionCallbacks {
   onSeatErrandArrived?: (seatId: SeatId) => void;
   onBuildPreviewChange?: (preview: BuildPlacementPreview | null) => void;
   onBuildPlace?: (preview: BuildPlacementPreview) => void;
+  /** The Build Mode wall brush clicked a back-wall segment. */
+  onBuildWall?: (side: WallSide, slot: number, style: string) => void;
   /** Build Mode: an existing object was clicked to be picked up / moved. */
   onBuildPickUp?: (objectId: ObjectId, grabOffset?: GridCoord) => void;
   /** Remove a placed object (project anchors go to storage). */
