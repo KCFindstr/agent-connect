@@ -69,33 +69,94 @@ impl RuntimeManager {
                 )
             })?;
 
+        let _policy_guard = self.lock_project_policy(&seat.project_id).await;
+        let seat = self.store.get_seat(&seat.seat_id).await?;
+        if seat.lifecycle_state != acr_core::domain::SeatLifecycleState::Active {
+            return Err(CoreError::rejected(
+                RejectionCode::SeatNotFound,
+                "seat is retired",
+            ));
+        }
+
         let project = self.store.get_project(&seat.project_id).await?;
+        if project
+            .repo_trust_hash
+            .as_deref()
+            .is_some_and(acr_core::management::is_workspace_review_hash)
+        {
+            let identity = project.repo_path.as_deref().and_then(|path| {
+                crate::workspaces::project_directory_identity(std::path::Path::new(path)).ok()
+            });
+            let Some(identity) = identity else {
+                return Err(CoreError::rejected(
+                    RejectionCode::WorkspaceUnreadable,
+                    "project folder could not be read",
+                ));
+            };
+            if !self
+                .store
+                .verify_project_trust_identity(&project, &identity)
+                .await?
+            {
+                if self
+                    .store
+                    .save_project_trust(&project, None, None, &Default::default())
+                    .await
+                    .is_ok()
+                {
+                    let _ = self.interrupt_project_for_trust(&project.id).await;
+                    self.invalidate_project_resume_bindings(&project.id).await;
+                    let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+                        daemon_epoch: self.store.daemon_epoch(),
+                        reason: "project_trust_changed".into(),
+                    });
+                }
+                return Err(CoreError::rejected(
+                    RejectionCode::UntrustedWorkspace,
+                    "project folder identity changed",
+                ));
+            }
+        }
+
         let trust_profile = launch_trust(
             seat.trust_profile,
             project.repo_trust_hash.as_deref(),
         );
+        let canonical_cwd = self.resolve_btw_workspace_cwd(&seat, &project).await?;
 
-        let (mut source_session_id, mut resolved_cwd, mut claude_resume_at) =
-            if let Some((session, cwd, _trust)) =
+        let (mut source_session_id, mut claude_resume_at) = if seat.trust_profile == trust_profile {
+            if let Some((session, prev_cwd, prev_trust)) =
                 self.store.load_latest_resume_tuple(&seat.seat_id).await?
             {
-                (Some(session), Some(cwd), None)
-            } else if let Some(previous) = self.store.load_seat_fork_origin(&seat.seat_id).await? {
-                let session = if previous.resume_at.is_some() {
-                    previous.source_session
+                let cwd_matches = prev_cwd == canonical_cwd
+                    || acr_core::sqlite::world::repo_paths_equal(
+                        std::path::Path::new(&prev_cwd),
+                        std::path::Path::new(&canonical_cwd),
+                    );
+                if cwd_matches && prev_trust == trust_profile {
+                    (Some(session), None)
                 } else {
-                    previous.fork_id
-                };
-                (
-                    Some(session),
-                    Some(previous.canonical_cwd),
-                    previous.resume_at,
-                )
+                    (None, None)
+                }
+            } else if let Some(previous) = self.store.load_seat_fork_origin(&seat.seat_id).await? {
+                if previous.trust_profile == trust_profile {
+                    let session = if previous.resume_at.is_some() {
+                        previous.source_session
+                    } else {
+                        previous.fork_id
+                    };
+                    (Some(session), previous.resume_at)
+                } else {
+                    (None, None)
+                }
             } else {
-                (None, None, None)
-            };
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
 
-        if source_session_id.is_none() {
+        if source_session_id.is_none() && seat.trust_profile == trust_profile {
             if let Some(live) = self.live_sessions.read().await.get(&seat.seat_id) {
                 if let Some(sid) = live.fence.harness_session_id.clone() {
                     if !sid.trim().is_empty() {
@@ -124,15 +185,14 @@ impl RuntimeManager {
             }
         }
 
-        let canonical_cwd = match resolved_cwd
-            .take()
-            .filter(|p| std::path::Path::new(p).is_dir())
-        {
-            Some(existing) => existing,
-            None => self.resolve_btw_workspace_cwd(seat, &project).await?,
-        };
+        let btw_id = format!("btw-{}", Uuid::new_v4().simple());
+        let daemon_epoch = self.store.daemon_epoch();
+        let initial_forked = source_session_id.is_some();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let port_base = self.allocate_seat_port_base(&seat.seat_id).await?;
 
-        // Cancel any previous active /btw on this seat cleanly.
+        // Atomically replace any prior active /btw for this seat and register the new one while
+        // still holding the project policy lock so a concurrent trust revocation cannot miss it.
         {
             let mut active = self.active_btws.lock().await;
             let stale_ids: Vec<String> = active
@@ -145,22 +205,16 @@ impl RuntimeManager {
                     let _ = prev.cancel.send(true);
                 }
             }
+            active.insert(
+                btw_id.clone(),
+                ActiveBtw {
+                    seat_id: seat.seat_id.clone(),
+                    project_id: seat.project_id.clone(),
+                    cancel: cancel_tx,
+                },
+            );
         }
-
-        let btw_id = format!("btw-{}", Uuid::new_v4().simple());
-        let daemon_epoch = self.store.daemon_epoch();
-        let initial_forked = source_session_id.is_some();
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let port_base = self.allocate_seat_port_base(&seat.seat_id).await?;
-
-        self.active_btws.lock().await.insert(
-            btw_id.clone(),
-            ActiveBtw {
-                seat_id: seat.seat_id.clone(),
-                project_id: seat.project_id.clone(),
-                cancel: cancel_tx,
-            },
-        );
+        drop(_policy_guard);
 
         let _ = self.events_tx.send(DaemonEvent::BtwUpdated {
             daemon_epoch,
@@ -428,36 +482,94 @@ impl RuntimeManager {
         Ok(BtwCancelResult { cancelled: true })
     }
 
+    pub(super) async fn cancel_btws_for_project(&self, project_id: &str) {
+        let mut active = self.active_btws.lock().await;
+        let ids: Vec<String> = active
+            .iter()
+            .filter(|(_, entry)| entry.project_id == project_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(entry) = active.remove(&id) {
+                let _ = entry.cancel.send(true);
+            }
+        }
+    }
+
+    pub(super) async fn cancel_btws_for_seat(&self, seat_id: &SeatId) {
+        let mut active = self.active_btws.lock().await;
+        let ids: Vec<String> = active
+            .iter()
+            .filter(|(_, entry)| entry.seat_id == *seat_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(entry) = active.remove(&id) {
+                let _ = entry.cancel.send(true);
+            }
+        }
+    }
+
     async fn resolve_btw_workspace_cwd(
         &self,
         seat: &SeatInstance,
         project: &acr_core::domain::ProjectPod,
     ) -> CoreResult<String> {
-        if let SeatWorkspaceLookup::ActiveWorktree(bound) =
-            self.store.lookup_seat_workspace(&seat.seat_id).await?
-        {
+        let bound = match self.store.lookup_seat_workspace(&seat.seat_id).await? {
+            SeatWorkspaceLookup::ActiveWorktree(bound) => Some(bound),
+            SeatWorkspaceLookup::NoBinding => None,
+            SeatWorkspaceLookup::InactiveWorktree { state } => {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!("seat worktree binding is inactive (`{state}`)"),
+                ));
+            }
+        };
+        let Some(repo_path) = project.repo_path.as_deref() else {
+            let path = self
+                .worktrees
+                .ensure_app_folder(&seat.project_id)
+                .await?
+                .to_string_lossy()
+                .into_owned();
+            let check_path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::workspaces::verify_shared_folder(std::path::Path::new(&check_path))
+            })
+            .await
+            .map_err(|_| CoreError::Storage("workspace check task failed".into()))??;
+            return Ok(path);
+        };
+        if let Some(bound) = bound {
             if let Some(worktree) = self
                 .store
                 .seat_managed_worktree(&seat.seat_id, &bound)
                 .await?
+                .filter(|wt| {
+                    wt.repo_path == repo_path
+                        || acr_core::sqlite::world::repo_paths_equal(
+                            std::path::Path::new(&wt.repo_path),
+                            std::path::Path::new(repo_path),
+                        )
+                })
             {
-                if self.worktrees.is_intact(&worktree) {
-                    return Ok(bound);
+                if !self.worktrees.is_intact(&worktree) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Conflict,
+                        "the seat's worktree no longer belongs to its repository",
+                    ));
                 }
+                return Ok(worktree.worktree_path);
             }
         }
-        if let Some(repo_path) = project.repo_path.as_deref() {
-            let path = std::path::Path::new(repo_path);
-            if path.is_dir() {
-                return Ok(repo_path.to_owned());
-            }
-        }
-        Ok(self
-            .worktrees
-            .ensure_app_folder(&seat.project_id)
-            .await?
-            .to_string_lossy()
-            .into_owned())
+        let repo_owned = repo_path.to_owned();
+        let check_path = repo_owned.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::workspaces::verify_shared_folder(std::path::Path::new(&check_path))
+        })
+        .await
+        .map_err(|_| CoreError::Storage("workspace check task failed".into()))??;
+        Ok(repo_owned)
     }
 }
 
@@ -630,5 +742,156 @@ mod tests {
             }
         }
         assert!(saw_cancelled);
+    }
+
+    #[tokio::test]
+    async fn btw_cancels_on_trust_revocation_and_seat_retirement_and_rejects_retired_seat() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let seats = daemon.store().list_seats().await.unwrap();
+        let seat = seats
+            .iter()
+            .find(|s| s.harness != HarnessKind::Byok)
+            .expect("seeded non-BYOK seat")
+            .clone();
+        let _ = daemon
+            .runtime()
+            .register_driver(Arc::new(acr_drivers::FakeDriver::new(seat.harness)))
+            .await;
+
+        let mut rx = daemon.subscribe_events();
+
+        // 1) Active /btw is cancelled when project trust is revoked (`interrupt_project_for_trust`).
+        let slow_trust = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "slow: trust revoke test".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        daemon
+            .runtime()
+            .interrupt_project_for_trust(&seat.project_id)
+            .await
+            .unwrap();
+        let mut saw_trust_cancel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(DaemonEvent::BtwUpdated { btw_id, phase, .. })) =
+                tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+            {
+                if btw_id == slow_trust.btw_id && phase == BtwPhase::Cancelled {
+                    saw_trust_cancel = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_trust_cancel, "interrupt_project_for_trust must cancel active /btw");
+
+        // 2) Active /btw is cancelled on seat retirement, and retired seats reject new /btw.
+        let slow_retire = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "slow: retire test".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        daemon
+            .runtime()
+            .retire_managed_seat(&seat.seat_id)
+            .await
+            .unwrap();
+        let mut saw_retire_cancel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(DaemonEvent::BtwUpdated { btw_id, phase, .. })) =
+                tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+            {
+                if btw_id == slow_retire.btw_id && phase == BtwPhase::Cancelled {
+                    saw_retire_cancel = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_retire_cancel, "retiring a seat must cancel its active /btw");
+
+        let retired_err = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "after retirement".into(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            retired_err.to_wire_rejection().code,
+            RejectionCode::SeatNotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn btw_uses_current_workspace_and_drops_mismatched_trust_or_cwd_resume() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let seats = daemon.store().list_seats().await.unwrap();
+        let seat = seats
+            .iter()
+            .find(|s| s.harness != HarnessKind::Byok)
+            .expect("seeded non-BYOK seat")
+            .clone();
+        let _ = daemon
+            .runtime()
+            .register_driver(Arc::new(acr_drivers::FakeDriver::new(seat.harness)))
+            .await;
+
+        // Record a prior harness session pointing at a different directory AND mismatched trust.
+        let foreign_dir = std::env::temp_dir().join(format!("acr-btw-foreign-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        daemon
+            .store()
+            .record_harness_session(
+                &"conn-btw-foreign".into(),
+                &seat.seat_id,
+                seat.harness,
+                "1.0.0",
+                "schema",
+                None,
+                &foreign_dir.to_string_lossy(),
+                acr_core::domain::TrustProfile::UserTrusted,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+        daemon
+            .store()
+            .bind_harness_session_id(&"conn-btw-foreign".into(), "sess-foreign")
+            .await
+            .unwrap();
+
+        // Starter project is untrusted (no review hash), so `launch_trust` resolves to Untrusted
+        // and the current workspace differs from `foreign_dir`; the stale session MUST NOT be
+        // reused as `source_session_id`.
+        let started = daemon
+            .start_btw_question(
+                &Principal::Desktop,
+                &seat.seat_id,
+                "Check trust boundary".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !started.forked_from_session,
+            "mismatched trust/cwd resume session must not be passed as source_session_id"
+        );
+        let _ = std::fs::remove_dir_all(&foreign_dir);
     }
 }

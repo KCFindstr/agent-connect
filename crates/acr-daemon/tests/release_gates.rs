@@ -4910,8 +4910,13 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         })
         .await;
     let filtered = daemon.list_commands("seat-claude-lead").await.unwrap();
-    assert_eq!(filtered.entries.len(), 1);
-    assert_eq!(filtered.entries[0].command_id, "plugin:review");
+    assert_eq!(filtered.entries.len(), 2);
+    assert!(filtered.entries.iter().any(|e| e.command_id == "plugin:review"));
+    assert!(filtered.entries.iter().any(|e| e.command_id == "btw"));
+    assert!(filtered
+        .entries
+        .iter()
+        .all(|e| !e.command_id.starts_with("guild:") && !e.command_id.starts_with("acr:")));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5237,6 +5242,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                 json!({"acr_world": {}}),
             )])),
             exclude_turns: None,
+            ephemeral: None,
         };
         let resume_json = serde_json::to_value(&resume_wire).unwrap();
         assert_eq!(

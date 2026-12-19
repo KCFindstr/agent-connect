@@ -1999,6 +1999,10 @@ impl AgentDriver for GenericAcpDriver {
         let cwd_for_reader = cwd.clone();
         let accumulated = Arc::new(std::sync::Mutex::new(String::new()));
         let accumulated_reader = Arc::clone(&accumulated);
+        let bound_session_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let bound_session_reader = Arc::clone(&bound_session_id);
+        let prompt_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prompt_active_reader = Arc::clone(&prompt_active);
 
         let reader_task = spawn_ndjson_reader(
             proc.stdout,
@@ -2008,6 +2012,8 @@ impl AgentDriver for GenericAcpDriver {
                 let events_for_reader = events_for_reader.clone();
                 let cwd_for_reader = cwd_for_reader.clone();
                 let accumulated_reader = Arc::clone(&accumulated_reader);
+                let bound_session_reader = Arc::clone(&bound_session_reader);
+                let prompt_active_reader = Arc::clone(&prompt_active_reader);
                 async move {
                     let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) else {
                         return Ok(());
@@ -2028,11 +2034,30 @@ impl AgentDriver for GenericAcpDriver {
                         let reply = frame
                             .params
                             .and_then(|p| serde_json::from_value::<AcpRequestPermissionParams>(p).ok())
+                            .filter(|perm| {
+                                acp_btw_frame_matches_session(
+                                    &bound_session_reader,
+                                    &prompt_active_reader,
+                                    Some(perm.session_id.as_str()),
+                                )
+                            })
                             .and_then(|perm| evaluate_acp_btw_permission(&cwd_for_reader, &perm))
                             .map(|opt_id| build_acp_permission_selected_reply(id.clone(), opt_id))
                             .unwrap_or_else(|| build_acp_permission_cancelled_reply(id));
                         let _ = writer_for_reader.send_json(&reply).await;
                     } else if frame.method.as_deref() == Some("session/update") {
+                        let frame_sid = frame
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("sessionId"))
+                            .and_then(Value::as_str);
+                        if !acp_btw_frame_matches_session(
+                            &bound_session_reader,
+                            &prompt_active_reader,
+                            frame_sid,
+                        ) {
+                            return Ok(());
+                        }
                         if let Some(update) = frame.params.as_ref().and_then(|p| p.get("update")) {
                             match update
                                 .get("sessionUpdate")
@@ -2200,20 +2225,115 @@ impl AgentDriver for GenericAcpDriver {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| DriverError::Protocol("ACP /btw missing sessionId".into()))?
                 .to_string();
+            *bound_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session_id.clone());
 
-            // Prefer `"plan"` mode when advertised so the agent stays read-only at the prompt layer too.
-            let has_plan_mode = session_resp
-                .pointer("/modes/availableModes")
+            let mut config_options = session_resp
+                .get("configOptions")
                 .and_then(Value::as_array)
-                .is_some_and(|modes| {
-                    modes
-                        .iter()
-                        .any(|m| m.get("id").and_then(Value::as_str) == Some("plan"))
-                });
-            if has_plan_mode {
+                .cloned()
+                .unwrap_or_default();
+            let mut mode_state = session_resp.get("modes").cloned().unwrap_or_default();
+
+            let requested_options = [
+                (
+                    "model",
+                    (!req.model_slug.is_empty()).then_some(req.model_slug.as_str()),
+                ),
+                (
+                    "thought_level",
+                    req.effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|effort| !effort.is_empty()),
+                ),
+            ];
+            for (category, value) in requested_options
+                .into_iter()
+                .filter_map(|(category, value)| value.map(|value| (category, value)))
+            {
+                let option = config_options
+                    .iter()
+                    .find(|option| option.get("category").and_then(Value::as_str) == Some(category));
+                let config_id = if category == "model" && self.vendor == AcpVendor::Antigravity {
+                    option
+                        .and_then(|option| option.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("model")
+                        .to_string()
+                } else {
+                    let Some(option) = option else { continue };
+                    let Some(id) = option.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if option.get("currentValue").and_then(Value::as_str) == Some(value)
+                        || !option
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .is_some_and(|choices| {
+                                choices.iter().any(|choice| {
+                                    choice.get("value").and_then(Value::as_str) == Some(value)
+                                })
+                            })
+                    {
+                        continue;
+                    }
+                    id.to_string()
+                };
+                let rid = AcpRequestId::Int(next_id);
+                next_id += 1;
+                let config_result = call_rpc_with_timeout(
+                    &writer,
+                    &pending,
+                    rid.clone(),
+                    &AcpRequest {
+                        jsonrpc: "2.0",
+                        id: rid,
+                        method: "session/set_config_option",
+                        params: json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": value,
+                        }),
+                    },
+                    ACP_RPC_TIMEOUT,
+                    false,
+                    "session/set_config_option",
+                )
+                .await;
+                match config_result {
+                    Ok(result) => {
+                        if let Some(options) = result.get("configOptions").and_then(Value::as_array)
+                        {
+                            config_options.clone_from(options);
+                        }
+                        if category == "model" {
+                            if let Some(modes) = result.get("modes") {
+                                mode_state = modes.clone();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Err(
+                            if category == "model" && matches!(err, DriverError::Protocol(_)) {
+                                DriverError::HarnessRejected(
+                                    acr_core::error::RejectionCode::UnsupportedModel,
+                                )
+                            } else {
+                                err
+                            },
+                        );
+                    }
+                }
+            }
+
+            // Fail closed unless the side session is established in a restricted mode (`plan` or
+            // `default` where every tool requires driver permission approval).
+            if let Some(desired_mode) = resolve_acp_btw_mode_action(&mode_state)? {
                 let mid = AcpRequestId::Int(next_id);
                 next_id += 1;
-                let _ = call_rpc_with_timeout(
+                call_rpc_with_timeout(
                     &writer,
                     &pending,
                     mid.clone(),
@@ -2221,13 +2341,18 @@ impl AgentDriver for GenericAcpDriver {
                         jsonrpc: "2.0",
                         id: mid,
                         method: "session/set_mode",
-                        params: json!({ "sessionId": session_id, "modeId": "plan" }),
+                        params: json!({ "sessionId": session_id, "modeId": desired_mode }),
                     },
                     Duration::from_secs(10),
                     false,
                     "session/set_mode",
                 )
-                .await;
+                .await
+                .map_err(|err| {
+                    DriverError::Protocol(format!(
+                        "ACP /btw failed to establish restricted `{desired_mode}` mode: {err}"
+                    ))
+                })?;
             }
 
             let _ = events
@@ -2240,6 +2365,7 @@ impl AgentDriver for GenericAcpDriver {
                 return Ok(());
             }
 
+            prompt_active.store(true, Ordering::Release);
             let pid = AcpRequestId::Int(next_id);
             next_id += 1;
             let prompt_req = AcpRequest {
@@ -2263,6 +2389,7 @@ impl AgentDriver for GenericAcpDriver {
 
             tokio::select! {
                 _ = cancel.changed() => {
+                    prompt_active.store(false, Ordering::Release);
                     let _ = writer
                         .send_json(&AcpNotification {
                             jsonrpc: "2.0",
@@ -2272,6 +2399,7 @@ impl AgentDriver for GenericAcpDriver {
                         .await;
                 }
                 res = prompt_fut => {
+                    prompt_active.store(false, Ordering::Release);
                     let val = res?;
                     match acp_stop_reason_outcome(&val) {
                         TurnOutcome::Failed { error_message } => {
@@ -2318,6 +2446,62 @@ impl AgentDriver for GenericAcpDriver {
         let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
         result
     }
+}
+
+fn acp_btw_frame_matches_session(
+    bound_session_id: &std::sync::Mutex<Option<String>>,
+    prompt_active: &std::sync::atomic::AtomicBool,
+    frame_session_id: Option<&str>,
+) -> bool {
+    if !prompt_active.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(frame_sid) = frame_session_id.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    bound_session_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(frame_sid)
+}
+
+/// Decides which `session/set_mode` call (if any) is needed to enforce a restricted read-only
+/// mode for `/btw`. Returns `Err` fail-closed when the session is in a permissive mode (such as
+/// `auto`) and neither `plan` nor `default` is available.
+fn resolve_acp_btw_mode_action(mode_state: &Value) -> DriverResult<Option<&'static str>> {
+    let available = mode_state
+        .get("availableModes")
+        .and_then(Value::as_array);
+    let current = mode_state.get("currentModeId").and_then(Value::as_str);
+    let has_plan = available.is_some_and(|modes| {
+        modes
+            .iter()
+            .any(|m| m.get("id").and_then(Value::as_str) == Some("plan"))
+    });
+    let has_default = available.is_some_and(|modes| {
+        modes
+            .iter()
+            .any(|m| m.get("id").and_then(Value::as_str) == Some("default"))
+    });
+    if has_plan {
+        if current == Some("plan") {
+            return Ok(None);
+        }
+        return Ok(Some("plan"));
+    }
+    if current == Some("default") {
+        return Ok(None);
+    }
+    if current.is_none() && available.map_or(true, |modes| modes.is_empty()) {
+        return Ok(None);
+    }
+    if has_default {
+        return Ok(Some("default"));
+    }
+    Err(DriverError::Protocol(format!(
+        "ACP /btw cannot establish a restricted mode (currentModeId={current:?})"
+    )))
 }
 
 #[derive(Default)]
@@ -6068,5 +6252,69 @@ mod acp_fork_tests {
 
         drop(session);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn acp_btw_mode_action_fails_closed_when_permissive_and_cannot_restrict() {
+        // Prefers `plan` when available.
+        assert_eq!(
+            resolve_acp_btw_mode_action(&json!({
+                "currentModeId": "auto",
+                "availableModes": [{ "id": "default" }, { "id": "plan" }, { "id": "auto" }]
+            }))
+            .unwrap(),
+            Some("plan")
+        );
+        // Already in `plan`: no RPC needed.
+        assert_eq!(
+            resolve_acp_btw_mode_action(&json!({
+                "currentModeId": "plan",
+                "availableModes": [{ "id": "default" }, { "id": "plan" }]
+            }))
+            .unwrap(),
+            None
+        );
+        // No `plan`, currently `auto`, `default` available: must reset to `default`.
+        assert_eq!(
+            resolve_acp_btw_mode_action(&json!({
+                "currentModeId": "auto",
+                "availableModes": [{ "id": "default" }, { "id": "auto" }]
+            }))
+            .unwrap(),
+            Some("default")
+        );
+        // Already in `default` without `plan`: safe as-is.
+        assert_eq!(
+            resolve_acp_btw_mode_action(&json!({
+                "currentModeId": "default",
+                "availableModes": [{ "id": "default" }, { "id": "auto" }]
+            }))
+            .unwrap(),
+            None
+        );
+        // Permissive `auto` with neither `plan` nor `default` available: FAIL CLOSED.
+        assert!(resolve_acp_btw_mode_action(&json!({
+            "currentModeId": "auto",
+            "availableModes": [{ "id": "auto" }]
+        }))
+        .is_err());
+        // No modes advertised at all: safe (falls back to permission gate).
+        assert_eq!(resolve_acp_btw_mode_action(&json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn acp_btw_frame_binding_blocks_pre_prompt_and_foreign_sessions() {
+        let bound = std::sync::Mutex::new(None::<String>);
+        let active = std::sync::atomic::AtomicBool::new(false);
+        assert!(!acp_btw_frame_matches_session(&bound, &active, Some("s1")));
+
+        *bound.lock().unwrap() = Some("s1".into());
+        // History replay before prompt starts must be ignored.
+        assert!(!acp_btw_frame_matches_session(&bound, &active, Some("s1")));
+
+        active.store(true, Ordering::Release);
+        assert!(acp_btw_frame_matches_session(&bound, &active, Some("s1")));
+        assert!(!acp_btw_frame_matches_session(&bound, &active, Some("s2")));
+        assert!(!acp_btw_frame_matches_session(&bound, &active, None));
     }
 }

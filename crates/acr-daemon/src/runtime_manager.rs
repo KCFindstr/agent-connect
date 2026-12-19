@@ -615,6 +615,7 @@ impl RuntimeManager {
         // async stops so their teardown finalization clears `harness_session_id` even if teardown
         // finishes after this call returns.
         self.mark_seats_resume_invalidated(&seat_ids).await;
+        self.cancel_btws_for_project(project_id).await;
         let sessions = self.live_sessions.read().await;
         for seat_id in &seat_ids {
             if let Some(handle) = sessions.get(seat_id) {
@@ -995,11 +996,13 @@ impl RuntimeManager {
         self.reflect_managed_seat(&paused).await;
         let signal = self.retirement_signal(seat_id).await;
         signal.notify_one();
+        self.cancel_btws_for_seat(seat_id).await;
         self.stop_pinned_session(seat_id).await;
         let lock = self.seat_supervisor_lock(seat_id).await;
         let _guard = lock.lock_owned().await;
         self.retirement_signals.lock().await.remove(seat_id);
         let (seat, promoted) = self.store.finish_managed_seat_retirement(seat_id).await?;
+        self.cancel_btws_for_seat(seat_id).await;
         self.resume_bindings.write().await.remove(seat_id);
         self.reflect_managed_seat(&seat).await;
         if let Some(promoted) = promoted {

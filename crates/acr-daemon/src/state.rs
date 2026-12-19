@@ -1649,6 +1649,12 @@ impl DaemonHandle {
         }
         self.verify_remote_principal_active(principal).await?;
         let seat = self.store.get_seat(seat_id).await?;
+        if seat.lifecycle_state != acr_core::domain::SeatLifecycleState::Active {
+            return Err(CoreError::rejected(
+                RejectionCode::SeatNotFound,
+                "seat is retired",
+            ));
+        }
         if let Principal::RemoteDevice { scopes, .. } = principal {
             if !acr_core::policy::scopes_permit_action(scopes, "companion:write") {
                 return Err(CoreError::rejected(

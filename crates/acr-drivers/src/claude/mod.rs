@@ -1652,15 +1652,15 @@ pub(crate) fn build_claude_btw_args(
         "--tools".to_string(),
         "Read,Glob,Grep".to_string(),
         "--strict-mcp-config".to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--settings".to_string(),
+        r#"{"disableAllHooks":true}"#.to_string(),
         "--permission-mode".to_string(),
         "dontAsk".to_string(),
         "--permission-prompts".to_string(),
         "none".to_string(),
     ];
-    if req.trust_profile == TrustProfile::Untrusted {
-        args.push("--setting-sources".to_string());
-        args.push("user".to_string());
-    }
     if !req.model_slug.is_empty() {
         args.push("--model".to_string());
         args.push(req.model_slug.clone());
@@ -1721,7 +1721,8 @@ async fn run_claude_btw_once(
     mut cancel: watch::Receiver<bool>,
 ) -> Result<(), (DriverError, bool)> {
     use crate::btw::{format_btw_prompt, BtwDriverEvent};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use crate::ndjson::{read_ndjson_line, NdjsonRead, MAX_NDJSON_LINE_BYTES};
+    use tokio::io::{AsyncWriteExt, BufReader};
 
     let cwd = PathBuf::from(&req.canonical_cwd);
     let args = build_claude_btw_args(req, fork_source);
@@ -1736,7 +1737,8 @@ async fn run_claude_btw_once(
     .map_err(|err| (err, false))?;
 
     let mut stdin = proc.stdin;
-    let mut lines = BufReader::new(proc.stdout).lines();
+    let mut stdout_reader = BufReader::new(proc.stdout);
+    let mut line_buf = Vec::new();
     let user_frame = json!({
         "type": "user",
         "message": {
@@ -1770,30 +1772,24 @@ async fn run_claude_btw_once(
             }
             let next_line = tokio::select! {
                 _ = cancel.changed() => break,
-                line = lines.next_line() => line,
+                line = read_ndjson_line(&mut stdout_reader, &mut line_buf, MAX_NDJSON_LINE_BYTES) => line,
             };
             let line = match next_line {
-                Ok(Some(line)) => line,
-                Ok(None) => {
-                    if !emitted_output {
+                Ok(NdjsonRead::Line(line)) => line,
+                Ok(NdjsonRead::Eof) => {
+                    if !*cancel.borrow() {
                         let stderr = proc.stderr_ring.snapshot_redacted();
                         let detail = if stderr.trim().is_empty() {
-                            "Claude /btw process exited before completing".to_string()
+                            "Claude /btw process exited before terminal result frame".to_string()
                         } else {
                             stderr.trim().to_string()
                         };
                         run_result = Err(DriverError::Protocol(detail));
-                    } else {
-                        let _ = events
-                            .send(BtwDriverEvent::Completed {
-                                final_text: Some(accumulated.clone()),
-                            })
-                            .await;
                     }
                     break;
                 }
                 Err(err) => {
-                    run_result = Err(DriverError::Protocol(format!("Claude /btw read error: {err}")));
+                    run_result = Err(err);
                     break;
                 }
             };
@@ -3228,7 +3224,10 @@ mod project_settings_tests {
             .any(|p| p == ["--permission-prompts", "none"]));
         assert!(forked
             .windows(2)
-            .any(|p| p == ["--setting-sources", "user"]));
+            .any(|p| p == ["--setting-sources", ""]));
+        assert!(forked
+            .windows(2)
+            .any(|p| p == ["--settings", r#"{"disableAllHooks":true}"#]));
         assert!(forked
             .windows(2)
             .any(|p| p == ["--model", "claude-sonnet-4-6"]));
@@ -3238,6 +3237,16 @@ mod project_settings_tests {
             .windows(2)
             .any(|p| p == ["--resume-session-at", "msg-uuid-42"]));
         assert!(forked.iter().any(|a| a == "--fork-session"));
+
+        let mut trusted_req = req.clone();
+        trusted_req.trust_profile = TrustProfile::UserTrusted;
+        let trusted_args = build_claude_btw_args(&trusted_req, false);
+        assert!(trusted_args
+            .windows(2)
+            .any(|p| p == ["--setting-sources", ""]));
+        assert!(trusted_args
+            .windows(2)
+            .any(|p| p == ["--settings", r#"{"disableAllHooks":true}"#]));
 
         let fresh = build_claude_btw_args(&req, false);
         assert!(!fresh.iter().any(|a| a == "--resume"));

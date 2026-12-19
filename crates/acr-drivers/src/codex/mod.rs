@@ -1663,10 +1663,7 @@ impl AgentDriver for CodexDriver {
         use crate::btw::BtwDriverEvent;
         let resolved = self.resolve_executable()?;
         let cwd = PathBuf::from(&req.canonical_cwd);
-        let args = codex_runtime_args(
-            &cwd,
-            req.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
-        );
+        let args = codex_btw_runtime_args(&cwd);
         let mut proc = spawn_supervised_stdio(
             format!("btw-codex-{}", req.btw_id),
             &resolved.canonical_path,
@@ -1854,7 +1851,7 @@ impl AgentDriver for CodexDriver {
             let tid = CodexRequestId::Int(next_id);
             next_id += 1;
             let turn_params = build_codex_btw_turn_start_params(&req, &thread_id);
-            let _ = call_rpc_with_timeout(
+            let turn_resp = call_rpc_with_timeout(
                 &writer,
                 &pending,
                 tid.clone(),
@@ -1868,6 +1865,11 @@ impl AgentDriver for CodexDriver {
                 "turn/start",
             )
             .await?;
+            let active_turn_id = turn_resp
+                .pointer("/turn/id")
+                .and_then(Value::as_str)
+                .or_else(|| turn_resp.get("turnId").and_then(Value::as_str))
+                .map(str::to_owned);
 
             let mut accumulated = String::new();
             loop {
@@ -1879,17 +1881,25 @@ impl AgentDriver for CodexDriver {
                     f = notif_rx.recv() => f,
                 };
                 let Some(frame) = maybe_frame else {
-                    if !accumulated.is_empty() {
-                        let _ = events
-                            .send(BtwDriverEvent::Completed {
-                                final_text: Some(accumulated.clone()),
-                            })
-                            .await;
+                    if *cancel.borrow() {
+                        break;
                     }
-                    break;
+                    let stderr = proc.stderr_ring.snapshot_redacted();
+                    let detail = if stderr.trim().is_empty() {
+                        "Codex /btw stream ended before turn completion".to_string()
+                    } else {
+                        format!(
+                            "Codex /btw stream ended before turn completion: {}",
+                            stderr.trim()
+                        )
+                    };
+                    return Err(DriverError::Protocol(detail));
                 };
                 let method = frame.method.as_deref().unwrap_or("");
                 let params = frame.params.as_ref().unwrap_or(&Value::Null);
+                if !codex_btw_frame_matches(params, &thread_id, active_turn_id.as_deref()) {
+                    continue;
+                }
                 match method {
                     "item/agentMessage/delta" => {
                         if let Some(delta) = params.get("delta").and_then(Value::as_str) {
@@ -1939,6 +1949,14 @@ impl AgentDriver for CodexDriver {
                                 .and_then(Value::as_str)
                                 .unwrap_or("Codex /btw turn failed");
                             return Err(DriverError::Protocol(msg.to_string()));
+                        }
+                        if status != "completed" {
+                            if *cancel.borrow() {
+                                break;
+                            }
+                            return Err(DriverError::Protocol(format!(
+                                "Codex /btw turn ended with status `{status}`"
+                            )));
                         }
                         let _ = events
                             .send(BtwDriverEvent::Completed {
@@ -2037,6 +2055,29 @@ pub(crate) fn build_codex_btw_turn_start_params(
         })),
         collaboration_mode: None,
     }
+}
+
+fn codex_btw_frame_matches(
+    params: &Value,
+    expected_thread_id: &str,
+    expected_turn_id: Option<&str>,
+) -> bool {
+    let thread_matches = params
+        .get("threadId")
+        .or_else(|| params.pointer("/thread/id"))
+        .and_then(Value::as_str)
+        == Some(expected_thread_id);
+    if !thread_matches {
+        return false;
+    }
+    let Some(expected_turn) = expected_turn_id else {
+        return true;
+    };
+    let frame_turn = params
+        .get("turnId")
+        .or_else(|| params.pointer("/turn/id"))
+        .and_then(Value::as_str);
+    frame_turn == Some(expected_turn)
 }
 
 fn codex_btw_tool_activity_label(params: &Value) -> Option<String> {
@@ -4453,6 +4494,21 @@ async fn refuse_unhandled_codex_requests(
     }
 }
 
+fn codex_btw_runtime_args(cwd: &std::path::Path) -> Vec<String> {
+    // Force project trust to `untrusted` across all ancestors so repo `.codex/` configs cannot
+    // run, and disable user-level hooks, plugins, and MCP servers so `/btw` stays read-only.
+    let mut args = codex_runtime_args(cwd, false);
+    args.extend([
+        "-c".into(),
+        "features.hooks=false".into(),
+        "-c".into(),
+        "features.plugins=false".into(),
+        "-c".into(),
+        "mcp_servers={}".into(),
+    ]);
+    args
+}
+
 fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
     let mut args = vec![
         "app-server".into(),
@@ -5337,5 +5393,39 @@ mod fork_bootstrap_tests {
             turn["sandboxPolicy"],
             json!({ "type": "readOnly", "networkAccess": false })
         );
+
+        let args = codex_btw_runtime_args(Path::new("/tmp/repo"));
+        assert!(args.windows(2).any(|w| w == ["-c", "features.hooks=false"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "features.plugins=false"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with("projects={") && arg.contains("trust_level=\"untrusted\"")));
+
+        assert!(codex_btw_frame_matches(
+            &json!({ "threadId": "t1", "turnId": "turn-1", "delta": "hi" }),
+            "t1",
+            Some("turn-1"),
+        ));
+        assert!(codex_btw_frame_matches(
+            &json!({ "threadId": "t1", "turn": { "id": "turn-1", "status": "completed" } }),
+            "t1",
+            Some("turn-1"),
+        ));
+        assert!(!codex_btw_frame_matches(
+            &json!({ "threadId": "t2", "turnId": "turn-1" }),
+            "t1",
+            Some("turn-1"),
+        ));
+        assert!(!codex_btw_frame_matches(
+            &json!({ "threadId": "t1", "turnId": "turn-old" }),
+            "t1",
+            Some("turn-1"),
+        ));
+        assert!(!codex_btw_frame_matches(
+            &json!({ "threadId": "t1" }),
+            "t1",
+            Some("turn-1"),
+        ));
     }
 }
