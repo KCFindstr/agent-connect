@@ -49,7 +49,7 @@ export function ViewerToolButton({
       disabled={disabled}
       data-icon-only={label ? undefined : ""}
       data-confirmed={confirmed ? "" : undefined}
-      className="rc-tool-btn"
+      className="rc-tool-btn shrink-0"
     >
       {icon}
       {label ? <span className={labelClassName}>{label}</span> : null}
@@ -57,7 +57,11 @@ export function ViewerToolButton({
   );
 }
 
-/** Small language pill for the viewer toolbars. */
+/** Small language pill for the viewer toolbars; shrinks and truncates if a fence tag is long. */
 export function ViewerLanguageChip({ label }: { label: string }): ReactElement {
-  return <span className="rc-viewer-chip flex-none">{label}</span>;
+  return (
+    <span title={label} className="rc-viewer-chip min-w-0 max-w-full truncate">
+      {label}
+    </span>
+  );
 }

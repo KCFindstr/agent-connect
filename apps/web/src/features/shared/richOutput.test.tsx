@@ -66,7 +66,7 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert(html.includes("rc-code") && html.includes("2 lines"), "theme-aware surface with line count");
     assert(html.includes("Copy"), "copy button");
     assert(html.includes("rc-viewer-card") && html.includes("rc-viewer-bar") && html.includes("rc-tool-btn"), "shares the viewer card, toolbar and pill button");
-    assert(html.includes('class="rc-viewer-chip flex-none">TypeScript<'), "language chip uses the viewer label");
+    assert(html.includes('class="rc-viewer-chip min-w-0 max-w-full truncate">TypeScript<'), "language chip uses the viewer label and truncates cleanly");
     assert(!html.includes("pcr-wood-grain"), "no console wood band over chat code");
     const unknown = renderToStaticMarkup(<MarkdownLite text={"```mermaid\ngraph TD\n```"} />);
     assert(unknown.includes(">mermaid<"), "unknown fence tags keep their own label");

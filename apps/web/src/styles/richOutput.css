@@ -372,6 +372,8 @@
     overflow: clip;
   }
   .rc-viewer-card {
+    min-width: 0;
+    max-width: 100%;
     border: 1.5px solid color-mix(in srgb, var(--color-gold) 55%, transparent);
     border-radius: 0.75rem;
     background: var(--color-parchment-elevated);
@@ -404,8 +406,8 @@
     font-variant-numeric: tabular-nums;
   }
   .rc-viewer-chip {
-    display: inline-flex;
-    align-items: center;
+    display: inline-block;
+    box-sizing: border-box;
     height: 1.25rem;
     padding-inline: 0.5rem;
     border-radius: 999px;
@@ -415,7 +417,7 @@
     font-family: var(--font-sans);
     font-size: 11px;
     font-weight: 800;
-    line-height: 1;
+    line-height: calc(1.25rem - 2px);
     white-space: nowrap;
   }
 
@@ -475,7 +477,7 @@
     height: 0.875rem;
     flex: none;
   }
-  .rc-tool-btn:hover:not(:disabled) {
+  .rc-tool-btn:hover:not(:disabled):not([data-confirmed]) {
     background: color-mix(in srgb, var(--color-gold) 16%, transparent);
     color: var(--color-ink);
   }
@@ -889,7 +891,7 @@
   :root[data-guild-theme="modern"] .rc-tool-btn {
     color: var(--m3-on-surface-variant);
   }
-  :root[data-guild-theme="modern"] .rc-tool-btn:hover:not(:disabled) {
+  :root[data-guild-theme="modern"] .rc-tool-btn:hover:not(:disabled):not([data-confirmed]) {
     background: var(--m3-state-hover);
     color: var(--m3-on-surface);
   }
@@ -948,7 +950,7 @@
     background: rgb(0 240 255 / 0.08);
     color: var(--cy-cyan-hi);
   }
-  :root[data-guild-theme="cyberpunk"] .rc-tool-btn:hover:not(:disabled) {
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn:hover:not(:disabled):not([data-confirmed]) {
     background: rgb(0 240 255 / 0.1);
   }
   :root[data-guild-theme="cyberpunk"] .rc-tool-btn[aria-pressed="true"],
