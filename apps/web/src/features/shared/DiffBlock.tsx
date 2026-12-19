@@ -46,9 +46,10 @@ import {
   overlayInlineRanges,
 } from "./diffInlineModel";
 import { DiffOverviewRuler, rulerRuns } from "./DiffOverviewRuler";
-import { ConsoleHeaderButton, useCopyFeedback } from "./HighlightedCode";
+import { useCopyFeedback } from "./HighlightedCode";
 import type { HighlightLanguage, HighlightToken } from "./highlightCode";
 import { highlightLanguageLabel } from "./highlightCode";
+import { VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
 
 export interface DiffStats {
   added: number;
@@ -343,7 +344,7 @@ const GapRow = memo(function GapRow({ view, onExpand }: { view: DiffGapView; onE
             ]}
       </span>
       <span className="rc-diff-gap-label">
-        <span aria-hidden="true">···</span> {t(hidden === 1 ? "diff.gap.hidden.one" : "diff.gap.hidden", { count: hidden })} <span aria-hidden="true">···</span>
+        <span className="rc-diff-gap-count">{t(hidden === 1 ? "diff.gap.hidden.one" : "diff.gap.hidden", { count: hidden })}</span>
         {section ? <span className="rc-diff-gap-section"><BidiSafeText text={section} /></span> : null}
       </span>
     </div>
@@ -678,33 +679,28 @@ function DiffToolbar({ view, unifiedDiff, layout, onLayout, wrap, onWrap, curren
       ? t("diff.nav.position", { current: current + 1, total: changeCount })
       : t(changeCount === 1 ? "diff.nav.count.one" : "diff.nav.count", { count: changeCount });
   return (
-    <div className="rc-diff-toolbar pcr-wood-grain @container flex min-w-0 flex-none items-center gap-1.5 px-2 py-0.5 text-[11px] font-bold text-parchment-elevated">
-      {model.language !== "plain" ? (
-        <span className="rc-diff-lang flex-none rounded px-1.5 font-mono text-[10.5px] tracking-wide uppercase">{highlightLanguageLabel(model.language)}</span>
-      ) : null}
-      <span className="flex flex-none items-center gap-1.5 font-mono tabular-nums">
-        <span className="rc-diff-stat-add">+{model.added}</span>
-        <span className="rc-diff-stat-del">−{model.removed}</span>
-      </span>
+    <div className={cx("rc-diff-toolbar", VIEWER_TOOLBAR_CLASS)}>
+      {model.language !== "plain" ? <ViewerLanguageChip label={highlightLanguageLabel(model.language)} /> : null}
+      <DiffStatCounts added={model.added} removed={model.removed} className="flex-none" />
       <span className="ms-auto" />
       {hasChanges ? (
         <span className="flex flex-none items-center" role="group" aria-label={t("diff.nav.label")}>
-          <ConsoleHeaderButton icon={<ChevronUp />} title={t(onFind ? "diff.nav.prevKey" : "diff.nav.prev")} onClick={() => onNavigate(-1)} />
-          <span className="min-w-[2.6rem] px-0.5 text-center font-mono text-[10.5px] tabular-nums opacity-85" aria-live="polite">
+          <ViewerToolButton icon={<ChevronUp />} title={t(onFind ? "diff.nav.prevKey" : "diff.nav.prev")} onClick={() => onNavigate(-1)} />
+          <span className="rc-viewer-meta min-w-[2.6rem] px-0.5 text-center tabular-nums" aria-live="polite">
             {position}
           </span>
-          <ConsoleHeaderButton icon={<ChevronDown />} title={t(onFind ? "diff.nav.nextKey" : "diff.nav.next")} onClick={() => onNavigate(1)} />
+          <ViewerToolButton icon={<ChevronDown />} title={t(onFind ? "diff.nav.nextKey" : "diff.nav.next")} onClick={() => onNavigate(1)} />
         </span>
       ) : null}
-      <span className="flex flex-none items-center" role="group" aria-label={t("diff.layout.label")}>
-        <ConsoleHeaderButton
+      <span className="rc-seg flex-none" role="group" aria-label={t("diff.layout.label")}>
+        <ViewerToolButton
           icon={<Rows2 />}
           label={t("diff.layout.unified")}
           labelClassName="@max-[30rem]:sr-only"
           pressed={layout === "unified"}
           onClick={() => onLayout("unified")}
         />
-        <ConsoleHeaderButton
+        <ViewerToolButton
           icon={<Columns2 />}
           label={t("diff.layout.split")}
           labelClassName="@max-[30rem]:sr-only"
@@ -713,7 +709,7 @@ function DiffToolbar({ view, unifiedDiff, layout, onLayout, wrap, onWrap, curren
         />
       </span>
       {view.canShowFull ? (
-        <ConsoleHeaderButton
+        <ViewerToolButton
           icon={view.showFull ? <FoldVertical /> : <UnfoldVertical />}
           label={view.showFull ? t("diff.fullFile.collapse") : t("diff.fullFile.show")}
           labelClassName="@max-[46rem]:sr-only"
@@ -722,14 +718,14 @@ function DiffToolbar({ view, unifiedDiff, layout, onLayout, wrap, onWrap, curren
         />
       ) : null}
       {onIgnoreWhitespaceChange ? (
-        <ConsoleHeaderButton
+        <ViewerToolButton
           icon={<Pilcrow />}
           title={t("diff.ignoreWhitespace")}
           pressed={ignoreWhitespace === true}
           onClick={() => onIgnoreWhitespaceChange(!ignoreWhitespace)}
         />
       ) : null}
-      <ConsoleHeaderButton
+      <ViewerToolButton
         icon={<WrapText />}
         label={wrap ? t("diff.wrap.on") : t("diff.wrap.off")}
         labelClassName="@max-[38rem]:sr-only"
@@ -737,8 +733,8 @@ function DiffToolbar({ view, unifiedDiff, layout, onLayout, wrap, onWrap, curren
         pressed={wrap}
         onClick={onWrap}
       />
-      {onFind ? <ConsoleHeaderButton icon={<Search />} title={t("find.open")} onClick={onFind} /> : null}
-      <ConsoleHeaderButton
+      {onFind ? <ViewerToolButton icon={<Search />} title={t("find.open")} onClick={onFind} /> : null}
+      <ViewerToolButton
         icon={copied ? <Check /> : <Copy />}
         title={copied ? t("richOutput.code.copied") : t("diff.copy")}
         onClick={() => copy(unifiedDiff)}
@@ -752,7 +748,7 @@ function SplitSideHeaders({ labels }: { labels: DiffView["labels"] }): ReactElem
   const { t } = useI18n();
   const cell = (caption: string, label: string | undefined, side: DiffSide): ReactElement => (
     <span className="rc-diff-sidehead-cell" data-side={side}>
-      <span className="opacity-75">{caption}</span>
+      <span className="rc-diff-sidehead-caption">{caption}</span>
       {label ? <span className="rc-diff-sidehead-ref">{label}</span> : null}
     </span>
   );
@@ -919,7 +915,7 @@ function DiffSurface({
     <div
       dir="ltr"
       onKeyDown={fullViewer ? onKeyDown : undefined}
-      className={cx("rc-code rc-diff rounded-xl border-2 border-oak bg-oak-deep", fill && "flex min-h-0 flex-1 flex-col", className)}
+      className={cx("rc-diff", fill ? "rc-diff--pane flex min-h-0 flex-1 flex-col" : "rc-diff--card", className)}
     >
       <DiffToolbar
         view={view}
@@ -935,7 +931,7 @@ function DiffSurface({
         onIgnoreWhitespaceChange={onIgnoreWhitespaceChange}
       />
       {fullViewer && ruler ? (
-        <div className="relative flex min-h-0 flex-1">
+        <div className="rc-code rc-diff-sheet relative flex min-h-0 flex-1 bg-oak-deep">
           {body}
           <DiffOverviewRuler
             bodyRef={bodyRef}
@@ -949,7 +945,7 @@ function DiffSurface({
           <CodeFindBar find={find} returnFocusRef={bodyRef} className="end-6" />
         </div>
       ) : (
-        body
+        <div className={cx("rc-code rc-diff-sheet bg-oak-deep", fill && "flex min-h-0 flex-1 flex-col")}>{body}</div>
       )}
     </div>
   );

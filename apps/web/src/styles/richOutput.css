@@ -361,31 +361,144 @@
     border-radius: 2px;
   }
 
-  /* Diff toolbar: language badge, stats, change navigation, layout / wrap toggles, copy. */
+  /*
+   * Viewer chrome (diff and code toolbars, find bar): the app's own paper surface, hairlines and UI
+   * sans font, so the band reads as part of the pane header above it. Only code, gutters and diff
+   * stats stay monospace. Modern and Cyberpunk variants follow at the end of this layer.
+   */
   .rc-diff {
     overflow: clip;
   }
-  .rc-diff-toolbar,
-  .rc-code-toolbar {
+  .rc-diff--card {
+    border: 1.5px solid color-mix(in srgb, var(--color-gold) 55%, transparent);
+    border-radius: 0.75rem;
+    background: var(--color-parchment-elevated);
+    box-shadow: 0 1px 2px rgb(74 53 40 / 0.08);
+  }
+  .rc-viewer-bar {
     position: sticky;
     top: 0;
     z-index: 4;
-    border-bottom: 1px solid var(--rc-diff-seam);
+    min-height: 2.125rem;
+    padding: 0.25rem 0.5rem;
+    border-bottom: 1px solid color-mix(in srgb, var(--color-gold) 30%, transparent);
+    background: var(--color-parchment-elevated);
+    color: var(--color-ink-soft);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: normal;
+    line-height: 1.2;
   }
-  .rc-diff-lang {
-    background: rgb(255 255 255 / 0.12);
+  .rc-diff--pane > .rc-viewer-bar,
+  [data-code-viewer] > .rc-viewer-bar {
+    padding-inline: 0.75rem 0.5rem;
+  }
+  .rc-viewer-meta {
+    color: var(--color-ink-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .rc-viewer-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 1.25rem;
+    padding-inline: 0.5rem;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--color-gold) 50%, transparent);
+    background: color-mix(in srgb, var(--color-vellum) 70%, var(--color-parchment-elevated));
+    color: var(--color-ink-soft);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+    white-space: nowrap;
   }
 
-  /* Unchanged-region bar: expand buttons over the gutters, then the hidden count and hunk section. */
+  /* Pill buttons: ghost at rest, a soft gold wash on hover, a tinted ring when pressed. */
+  .rc-tool-btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+    height: 1.625rem;
+    padding-inline: 0.55rem;
+    border-radius: 999px;
+    color: var(--color-ink-soft);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: normal;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 140ms ease,
+      color 140ms ease,
+      box-shadow 140ms ease;
+  }
+  .rc-tool-btn[data-icon-only] {
+    width: 1.625rem;
+    padding-inline: 0;
+  }
+  .rc-tool-btn > svg {
+    width: 0.875rem;
+    height: 0.875rem;
+    flex: none;
+  }
+  .rc-tool-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--color-gold) 16%, transparent);
+    color: var(--color-ink);
+  }
+  .rc-tool-btn[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--color-gold) 20%, transparent);
+    color: var(--color-ink);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-gold) 60%, transparent);
+  }
+  .rc-tool-btn:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 1px;
+  }
+  .rc-tool-btn:disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
+
+  /* Segmented toggle (Unified | Split): a recessed vellum track with the active segment raised on paper. */
+  .rc-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--color-vellum);
+    box-shadow:
+      inset 0 1px 2px rgb(74 53 40 / 0.14),
+      inset 0 0 0 1px color-mix(in srgb, var(--color-gold) 45%, transparent);
+  }
+  .rc-seg > .rc-tool-btn {
+    height: 1.375rem;
+  }
+  .rc-seg > .rc-tool-btn[aria-pressed="true"] {
+    background: var(--color-parchment-elevated);
+    color: var(--color-ink);
+    box-shadow:
+      0 1px 2px rgb(74 53 40 / 0.18),
+      inset 0 0 0 1px color-mix(in srgb, var(--color-gold) 65%, transparent);
+  }
+
+  /* Unchanged-region bar: pill expand buttons over the gutters, then the hidden count and hunk section. */
   .rc-diff-gap {
     align-items: center;
-    min-height: 1.75em;
+    min-height: 1.9rem;
     color: var(--rc-gutter);
-    background: color-mix(in srgb, var(--rc-diff-hunk) 8%, var(--rc-gutter-bg));
+    background: color-mix(in srgb, var(--rc-diff-hunk) 7%, var(--rc-gutter-bg));
     box-shadow:
       inset 0 1px 0 var(--rc-diff-seam),
       inset 0 -1px 0 var(--rc-diff-seam);
-    font-size: 0.92em;
   }
   .rc-diff-gap-actions {
     position: sticky;
@@ -395,56 +508,72 @@
     flex: none;
     align-items: center;
     justify-content: flex-end;
-    gap: 0.15rem;
+    gap: 0.2rem;
     box-sizing: border-box;
     min-width: calc(var(--rc-diff-digits, 3) * 2ch + 2.55rem);
-    padding-inline: 0.25rem 0.5rem;
+    padding-inline: 0.3rem 0.5rem;
     background: inherit;
   }
   .rc-diff-gap-btn {
     display: inline-flex;
     align-items: center;
-    gap: 0.1rem;
-    padding: 0 0.3rem;
-    border-radius: 4px;
-    color: var(--rc-diff-hunk);
+    gap: 0.15rem;
+    height: 1.25rem;
+    padding-inline: 0.4rem 0.5rem;
+    border-radius: 999px;
+    color: var(--rc-diff-plain);
+    background: color-mix(in srgb, var(--rc-diff-plain) 7%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rc-diff-plain) 12%, transparent);
+    font-family: var(--font-sans);
+    font-size: 11px;
     font-weight: 700;
-    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
     cursor: pointer;
+    transition:
+      background-color 140ms ease,
+      box-shadow 140ms ease;
   }
   .rc-diff-gap-btn > svg {
-    width: 0.95rem;
-    height: 0.95rem;
+    width: 0.8rem;
+    height: 0.8rem;
+    opacity: 0.8;
   }
   .rc-diff-gap-btn:hover {
-    color: var(--rc-diff-plain);
-    background: rgb(255 255 255 / 0.12);
+    background: color-mix(in srgb, var(--rc-select-rail) 20%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rc-select-rail) 45%, transparent);
   }
   .rc-diff-gap-btn:focus-visible {
     outline: 2px solid var(--rc-select-rail);
-    outline-offset: -1px;
+    outline-offset: 1px;
   }
   .rc-diff-gap-label {
     position: sticky;
     inset-inline-start: calc(var(--rc-diff-digits, 3) * 2ch + 2.55rem);
     display: inline-flex;
     align-items: baseline;
-    gap: 0.35rem;
+    gap: 0.6rem;
     padding-inline: 0.6rem 1rem;
     white-space: nowrap;
   }
+  .rc-diff-gap-count {
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
   .rc-diff-gap-section {
-    margin-inline-start: 0.6rem;
     color: var(--rc-diff-hunk);
+    font-size: 0.95em;
     opacity: 0.8;
   }
 
-  /* Split captions: Original | Modified, pinned under the toolbar. */
+  /* Split captions: "Original  HEAD" | "Modified  Index", pinned under the toolbar in the UI font. */
   .rc-diff-sidehead {
     position: sticky;
     top: 0;
     z-index: 3;
-    background: var(--rc-gutter-bg);
+    background: color-mix(in srgb, var(--rc-diff-plain) 4%, var(--rc-gutter-bg));
     box-shadow: inset 0 -1px 0 var(--rc-diff-seam);
   }
   .rc-diff-sidehead-cell {
@@ -453,35 +582,37 @@
     align-items: center;
     gap: 0.45rem;
     min-width: 0;
-    padding: 0.2rem 0.65rem;
+    padding: 0.3rem 0.75rem;
     color: var(--rc-gutter);
-    font-size: 10.5px;
+    font-family: var(--font-sans);
+    font-size: 11.5px;
     font-weight: 700;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
+    line-height: 1.2;
   }
   .rc-diff-sidehead-cell[data-side="new"] {
     border-inline-start: 1px solid var(--rc-diff-seam);
   }
   .rc-diff-sidehead-ref {
-    padding: 0 0.35rem;
-    border-radius: 4px;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
     color: var(--rc-diff-plain);
-    background: rgb(255 255 255 / 0.1);
-    letter-spacing: 0;
-    text-transform: none;
+    background: color-mix(in srgb, var(--rc-diff-plain) 9%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rc-diff-plain) 12%, transparent);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   /* Overview ruler: deletions on the left lane, additions on the right, the viewport as a thumb. */
   .rc-diff-ruler {
-    background: rgb(0 0 0 / 0.16);
+    background: color-mix(in srgb, var(--rc-diff-plain) 3%, transparent);
     box-shadow: inset 1px 0 0 var(--rc-diff-seam);
   }
   .rc-diff-ruler-view {
-    background: rgb(255 255 255 / 0.09);
+    background: color-mix(in srgb, var(--rc-diff-plain) 10%, transparent);
     box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.16),
-      inset 0 -1px 0 rgb(255 255 255 / 0.16);
+      inset 0 1px 0 color-mix(in srgb, var(--rc-diff-plain) 18%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, var(--rc-diff-plain) 18%, transparent);
   }
   .rc-diff-ruler-mark {
     width: 4px;
@@ -510,11 +641,48 @@
     background: rgb(255 150 30 / 0.62);
     box-shadow: 0 0 0 1px #ffc46b;
   }
-  .rc-diff-stat-add {
-    color: var(--rc-diff-add-fg);
+
+  /* Find bar: a floating card in the app's popover style, over the code sheet. */
+  .rc-find-bar {
+    padding: 0.25rem;
+    border: 1.5px solid var(--color-gold);
+    border-radius: 0.75rem;
+    background: color-mix(in srgb, var(--color-parchment-elevated) 96%, transparent);
+    backdrop-filter: blur(12px) saturate(1.15);
+    -webkit-backdrop-filter: blur(12px) saturate(1.15);
+    color: var(--color-ink);
+    box-shadow: 0 16px 32px -14px var(--pcr-panel-shadow);
+    font-family: var(--font-sans);
+    animation: pcr-fade-in 140ms ease-out both;
   }
-  .rc-diff-stat-del {
-    color: var(--rc-diff-del-fg);
+  .rc-find-input {
+    height: 1.625rem;
+    padding-inline: 0.6rem;
+    border: 1px solid color-mix(in srgb, var(--color-gold) 60%, transparent);
+    border-radius: 999px;
+    background: var(--color-parchment);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 600;
+    outline: none;
+    transition:
+      border-color 140ms ease,
+      box-shadow 140ms ease;
+  }
+  .rc-find-input::placeholder {
+    color: color-mix(in srgb, var(--color-ink-muted) 70%, transparent);
+    font-weight: 600;
+  }
+  .rc-find-input:focus {
+    border-color: var(--pcr-focus-ring);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--pcr-focus-ring) 22%, transparent);
+  }
+  .rc-find-bar .rc-viewer-meta {
+    font-size: 11px;
+  }
+  .rc-find-bar .rc-find-none {
+    color: var(--color-rose-deep);
   }
 
   /* Wrap: rows fit the viewport and long lines break anywhere instead of scrolling sideways. */
@@ -673,5 +841,110 @@
   }
   :root[data-guild-theme="cyberpunk"] .rc-chip {
     border-radius: 2px;
+  }
+
+  /* Viewer chrome, Modern: M3 surfaces, outline hairlines and container-tinted toggles, as on the app's tabs and menus. */
+  :root[data-guild-theme="modern"] .rc-diff--card {
+    border: 1px solid var(--m3-outline-variant);
+    border-radius: 14px;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .rc-viewer-bar {
+    border-bottom-color: var(--m3-outline-variant);
+    color: var(--m3-on-surface-variant);
+  }
+  :root[data-guild-theme="modern"] .rc-viewer-chip {
+    border-color: var(--m3-outline-variant);
+    background: var(--m3-surface-container);
+    color: var(--m3-on-surface-variant);
+    font-weight: 700;
+  }
+  :root[data-guild-theme="modern"] .rc-tool-btn {
+    color: var(--m3-on-surface-variant);
+  }
+  :root[data-guild-theme="modern"] .rc-tool-btn:hover:not(:disabled) {
+    background: var(--m3-state-hover);
+    color: var(--m3-on-surface);
+  }
+  :root[data-guild-theme="modern"] .rc-tool-btn[aria-pressed="true"] {
+    background: var(--m3-secondary-container);
+    color: var(--m3-on-secondary-container);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .rc-seg {
+    background: var(--m3-surface-container);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .rc-seg > .rc-tool-btn[aria-pressed="true"] {
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .rc-find-bar {
+    border: 1px solid var(--m3-outline-variant);
+    border-radius: 12px;
+    background: var(--m3-surface-container);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    color: var(--m3-on-surface);
+    box-shadow: var(--m3-elev-3);
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .rc-find-bar {
+    background: var(--m3-surface-container-high);
+  }
+  :root[data-guild-theme="modern"] .rc-find-input {
+    border-color: var(--m3-outline-variant);
+    background: var(--color-parchment-elevated);
+    color: var(--m3-on-surface);
+  }
+
+  /* Viewer chrome, Cyberpunk: square cuts, cyan hairlines and a signal-rail active segment. */
+  :root[data-guild-theme="cyberpunk"] .rc-diff--card {
+    border-color: rgb(0 240 255 / 0.4);
+    border-radius: 2px;
+    box-shadow: 0 0 18px -12px rgb(0 240 255 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-viewer-bar {
+    border-bottom-color: rgb(0 240 255 / 0.28);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-viewer-chip,
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn,
+  :root[data-guild-theme="cyberpunk"] .rc-seg,
+  :root[data-guild-theme="cyberpunk"] .rc-diff-gap-btn,
+  :root[data-guild-theme="cyberpunk"] .rc-diff-sidehead-ref,
+  :root[data-guild-theme="cyberpunk"] .rc-find-input {
+    border-radius: 2px;
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-viewer-chip {
+    border-color: rgb(0 240 255 / 0.35);
+    background: rgb(0 240 255 / 0.08);
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn:hover:not(:disabled) {
+    background: rgb(0 240 255 / 0.1);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn[aria-pressed="true"] {
+    background: rgb(0 240 255 / 0.12);
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.45);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-seg {
+    background: rgb(5 8 18 / 0.82);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.26);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-seg > .rc-tool-btn[aria-pressed="true"] {
+    background: linear-gradient(0deg, rgb(0 240 255 / 0.22), rgb(0 240 255 / 0.06));
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 0 -2px 0 var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-find-bar {
+    border: 1px solid rgb(0 240 255 / 0.42);
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--color-parchment-elevated) 94%, transparent);
+    box-shadow: 0 18px 38px -16px rgb(0 2 10 / 0.95);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-find-input {
+    border-color: rgb(0 240 255 / 0.32);
+    background: rgb(5 8 18 / 0.7);
   }
 }

@@ -18,6 +18,7 @@ import { findMarkClass, markFindRanges } from "./codeFind";
 import { CodeFindBar, isFindShortcut, useCodeFind } from "./CodeFindBar";
 import type { HighlightToken } from "./highlightCode";
 import { highlightCode, highlightLanguageLabel, normalizeHighlightLang, splitHighlightLines } from "./highlightCode";
+import { VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
 
 type MarkedToken = HighlightToken & { find?: FindMark };
 
@@ -356,12 +357,12 @@ export function CodeLinesView({
   };
   const language = normalizeHighlightLang(lang);
   return (
-    <div dir="ltr" className={cx("rc-code flex min-h-0 flex-col bg-oak-deep", className)} onKeyDown={onKeyDown} data-code-viewer="">
-      <div className="rc-code-toolbar pcr-wood-grain @container flex min-w-0 flex-none items-center gap-1.5 px-2 py-0.5 text-[11px] font-bold text-parchment-elevated">
-        <span className="rc-diff-lang flex-none rounded px-1.5 font-mono text-[10.5px] tracking-wide uppercase">{highlightLanguageLabel(language)}</span>
-        <span className="min-w-0 truncate opacity-70">{t("richOutput.code.lines", { count: lines.length })}</span>
+    <div dir="ltr" className={cx("flex min-h-0 flex-col", className)} onKeyDown={onKeyDown} data-code-viewer="">
+      <div className={cx("rc-code-toolbar", VIEWER_TOOLBAR_CLASS)}>
+        <ViewerLanguageChip label={highlightLanguageLabel(language)} />
+        <span className="rc-viewer-meta min-w-0 truncate">{t("richOutput.code.lines", { count: lines.length })}</span>
         <span className="ms-auto" />
-        <ConsoleHeaderButton
+        <ViewerToolButton
           icon={<WrapText />}
           label={wrap ? t("diff.wrap.on") : t("diff.wrap.off")}
           labelClassName="@max-[26rem]:sr-only"
@@ -369,8 +370,8 @@ export function CodeLinesView({
           pressed={wrap}
           onClick={() => setWrap(!wrap)}
         />
-        <ConsoleHeaderButton icon={<Search />} title={t("find.open")} pressed={find.open} onClick={find.show} />
-        <ConsoleHeaderButton icon={copied ? <Check /> : <Copy />} title={copied ? t("richOutput.code.copied") : t("codeViewer.copyFile")} onClick={() => copy(code)} />
+        <ViewerToolButton icon={<Search />} title={t("find.open")} pressed={find.open} onClick={find.show} />
+        <ViewerToolButton icon={copied ? <Check /> : <Copy />} title={copied ? t("richOutput.code.copied") : t("codeViewer.copyFile")} onClick={() => copy(code)} />
       </div>
       <div className="relative flex min-h-0 flex-1 flex-col">
         {scroller}

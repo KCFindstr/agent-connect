@@ -1,0 +1,53 @@
+/**
+ * Shared chrome for the code and diff viewers and their find bar: the toolbar band, pill buttons and
+ * the language chip. Styled in `styles/richOutput.css` (`rc-viewer-bar`, `rc-tool-btn`, `rc-seg`) on the
+ * app's own surface tokens and UI sans font, with Modern and Cyberpunk variants.
+ */
+import type { ReactElement, ReactNode } from "react";
+
+/**
+ * Chrome band over the code and diff viewers: the app's paper surface and UI sans font, so the bar
+ * reads as part of the pane header above it. Only code, gutters and diff stats use the mono font.
+ */
+export const VIEWER_TOOLBAR_CLASS = "rc-viewer-bar @container flex min-w-0 flex-none items-center gap-1.5";
+
+/** Pill button for the viewer toolbars and the find bar; `pressed` marks toggles and the active segment. */
+export function ViewerToolButton({
+  icon,
+  label,
+  onClick,
+  title,
+  pressed,
+  disabled,
+  labelClassName,
+}: {
+  icon: ReactNode;
+  label?: string;
+  onClick: () => void;
+  title?: string;
+  pressed?: boolean;
+  disabled?: boolean;
+  /** Lets narrow toolbars visually hide the label (e.g. a container-query `sr-only`). */
+  labelClassName?: string;
+}): ReactElement {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title ?? label}
+      aria-label={label ? undefined : title}
+      aria-pressed={pressed}
+      disabled={disabled}
+      data-icon-only={label ? undefined : ""}
+      className="rc-tool-btn"
+    >
+      {icon}
+      {label ? <span className={labelClassName}>{label}</span> : null}
+    </button>
+  );
+}
+
+/** Small language pill for the viewer toolbars. */
+export function ViewerLanguageChip({ label }: { label: string }): ReactElement {
+  return <span className="rc-viewer-chip flex-none">{label}</span>;
+}

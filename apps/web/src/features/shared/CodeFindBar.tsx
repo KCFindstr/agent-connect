@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { cx } from "../../ui";
+import { ViewerToolButton } from "./ViewerChrome";
 import type { FindMatch, FindRange, FindRow } from "./codeFind";
 import { FIND_MAX_MATCHES, findTextMatches, groupFindMatches } from "./codeFind";
 
@@ -98,26 +99,6 @@ export function useCodeFind(rows: readonly FindRow[], scrollRef: RefObject<HTMLE
   };
 }
 
-function BarButton({ label, onClick, pressed, disabled, children }: { label: string; onClick: () => void; pressed?: boolean; disabled?: boolean; children: ReactElement }): ReactElement {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      aria-pressed={pressed}
-      disabled={disabled}
-      onClick={onClick}
-      className={cx(
-        "inline-flex size-5 flex-none items-center justify-center rounded opacity-85 transition-colors [&>svg]:size-3.5",
-        "hover:bg-white/12 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-sky disabled:opacity-35",
-        pressed && "bg-white/16 opacity-100 ring-1 ring-sky/70",
-      )}
-    >
-      {children}
-    </button>
-  );
-}
-
 /** The floating bar; render inside a `relative` box over the scroller. Escape returns focus to `returnFocusRef`. */
 export function CodeFindBar({ find, returnFocusRef, className }: { find: CodeFind; returnFocusRef?: RefObject<HTMLElement | null>; className?: string }): ReactElement | null {
   const { t } = useI18n();
@@ -148,14 +129,7 @@ export function CodeFindBar({ find, returnFocusRef, className }: { find: CodeFin
     }
   };
   return (
-    <div
-      role="search"
-      aria-label={t("find.label")}
-      className={cx(
-        "rc-find-bar absolute top-1.5 z-10 flex items-center gap-1 rounded-lg border border-white/15 bg-oak-deep px-1.5 py-1 text-parchment-elevated shadow-lg",
-        className ?? "end-3",
-      )}
-    >
+    <div role="search" aria-label={t("find.label")} className={cx("rc-find-bar absolute top-2 z-10 flex items-center gap-1", className ?? "end-3")}>
       <input
         ref={inputRef}
         type="text"
@@ -165,23 +139,15 @@ export function CodeFindBar({ find, returnFocusRef, className }: { find: CodeFin
         placeholder={t("find.placeholder")}
         onChange={(event) => find.setQuery(event.target.value)}
         onKeyDown={onKeyDown}
-        className="w-[11rem] min-w-0 rounded border border-white/15 bg-black/25 px-1.5 py-0.5 font-mono text-[11.5px] text-parchment-elevated outline-none placeholder:text-parchment-elevated/45 focus:border-sky"
+        className="rc-find-input w-[11.5rem] min-w-0"
       />
-      <BarButton label={t("find.matchCase")} pressed={find.caseSensitive} onClick={find.toggleCase}>
-        <CaseSensitive />
-      </BarButton>
-      <span aria-live="polite" className={cx("min-w-[3.6rem] px-0.5 text-center font-mono text-[10.5px] tabular-nums opacity-85", total === 0 && find.query !== "" && "text-rose")}>
+      <ViewerToolButton icon={<CaseSensitive />} title={t("find.matchCase")} pressed={find.caseSensitive} onClick={find.toggleCase} />
+      <span aria-live="polite" className={cx("rc-viewer-meta min-w-[3.6rem] px-0.5 text-center tabular-nums", total === 0 && find.query !== "" && "rc-find-none")}>
         {counter}
       </span>
-      <BarButton label={t("find.prev")} disabled={total === 0} onClick={() => find.step(-1)}>
-        <ChevronUp />
-      </BarButton>
-      <BarButton label={t("find.next")} disabled={total === 0} onClick={() => find.step(1)}>
-        <ChevronDown />
-      </BarButton>
-      <BarButton label={t("find.close")} onClick={close}>
-        <X />
-      </BarButton>
+      <ViewerToolButton icon={<ChevronUp />} title={t("find.prev")} disabled={total === 0} onClick={() => find.step(-1)} />
+      <ViewerToolButton icon={<ChevronDown />} title={t("find.next")} disabled={total === 0} onClick={() => find.step(1)} />
+      <ViewerToolButton icon={<X />} title={t("find.close")} onClick={close} />
     </div>
   );
 }
