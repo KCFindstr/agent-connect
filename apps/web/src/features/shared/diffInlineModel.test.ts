@@ -353,6 +353,25 @@ export function runDiffInlineModelTests(): { passed: number } {
       "rename to new.ts",
     ].join("\n");
     assert(diffOldPath(bomRename, "new.ts") === "\uFEFFold.ts", "leading UTF-8 BOM in quoted rename path is preserved");
+    const addAndDeletePatch = [
+      "diff --git a/a/child b/a/child",
+      "--- a/a/child",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-gone",
+      "diff --git a/a b/a",
+      "--- /dev/null",
+      "+++ b/a",
+      "@@ -0,0 +1 @@",
+      "+added",
+    ].join("\n");
+    assert(diffOldPath(addAndDeletePatch, "a") === null, "explicit addition of relPath with sibling deletion returns null");
+    const emojiRename = [
+      'diff --git "a/dir/🚀\\303\\251.ts" b/dir/new.ts',
+      'rename from "dir/🚀\\303\\251.ts"',
+      "rename to dir/new.ts",
+    ].join("\n");
+    assert(diffOldPath(emojiRename, "dir/new.ts") === "dir/🚀é.ts", "supplementary Unicode emoji inside C-quoted path decodes cleanly");
     passed += 1;
   }
 

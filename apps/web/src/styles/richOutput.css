@@ -444,6 +444,30 @@
     width: 1.625rem;
     padding-inline: 0;
   }
+  .rc-diff-toolbar {
+    flex-wrap: wrap;
+  }
+  @container (max-width: 46rem) {
+    .rc-diff-toolbar .rc-tool-btn:has(> [class*="max-[46rem]:sr-only"]) {
+      width: 1.625rem;
+      gap: 0;
+      padding-inline: 0;
+    }
+  }
+  @container (max-width: 38rem) {
+    .rc-diff-toolbar .rc-tool-btn:has(> [class*="max-[38rem]:sr-only"]) {
+      width: 1.625rem;
+      gap: 0;
+      padding-inline: 0;
+    }
+  }
+  @container (max-width: 30rem) {
+    .rc-diff-toolbar .rc-tool-btn {
+      width: 1.625rem;
+      gap: 0;
+      padding-inline: 0;
+    }
+  }
   .rc-tool-btn > svg {
     width: 0.875rem;
     height: 0.875rem;
@@ -946,5 +970,8 @@
   :root[data-guild-theme="cyberpunk"] .rc-find-input {
     border-color: rgb(0 240 255 / 0.32);
     background: rgb(5 8 18 / 0.7);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-find-bar .rc-find-none {
+    color: var(--color-rose-hi);
   }
 }

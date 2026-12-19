@@ -77,7 +77,7 @@ function usableContents(contents: DiffFileContents | null): DiffSideContents | n
 }
 
 /** Stage (from Unstaged) or Unstage (from Staged), then follow the file if it still has a change in the opposite scope. */
-function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null; onMutated: () => void }): ReactElement | null {
+function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null }): ReactElement | null {
   const { t } = useI18n();
   const repo = useMemo(() => ({ projectId: target.projectId, ...(target.seatId ? { seatId: target.seatId } : {}) }), [target.projectId, target.seatId]);
   const noop = useCallback(() => {}, []);
@@ -112,7 +112,6 @@ function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; t
     } catch {
       needsProbe = true;
     }
-    let keepOpenOnError = false;
     if (needsProbe) {
       try {
         const probe = await getClient().getWorkingTreeFileDiff({
@@ -125,13 +124,9 @@ function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; t
         }
       } catch (caught: unknown) {
         if (toDaemonClientError(caught).code !== "NOT_FOUND") {
-          keepOpenOnError = true;
+          nextTarget = { relPath: target.relPath, oldPath };
         }
       }
-    }
-    if (keepOpenOnError) {
-      onMutated();
-      return;
     }
     const ui = useUiStore.getState();
     const group = findWorkbenchTabGroup(ui.workbench, tab.id);
@@ -251,7 +246,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
       ) : null}
       {target ? (
         <>
-          <StageToggle tab={tab} target={target} oldPath={oldPath} onMutated={refresh} />
+          <StageToggle tab={tab} target={target} oldPath={oldPath} />
           <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} disabled={query.loading} onClick={refresh}>
             <RotateCw className={query.loading ? "animate-spin" : undefined} />
           </GuildButton>

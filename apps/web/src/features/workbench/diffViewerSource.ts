@@ -90,11 +90,16 @@ function unquoteGitPath(raw: string): string {
   const inner = clean.slice(1, -1);
   const bytes: number[] = [];
   const encoder = new TextEncoder();
+  let literalStart = 0;
+  const flushLiteral = (end: number): void => {
+    if (end <= literalStart) return;
+    for (const byte of encoder.encode(inner.slice(literalStart, end))) bytes.push(byte);
+  };
   for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!;
-    if (ch === "\\" && i + 1 < inner.length) {
+    if (inner[i] === "\\" && i + 1 < inner.length) {
       const next = inner[i + 1]!;
       if (next >= "0" && next <= "7") {
+        flushLiteral(i);
         let oct = next;
         let j = i + 2;
         while (j < inner.length && oct.length < 3 && inner[j]! >= "0" && inner[j]! <= "7") {
@@ -103,16 +108,19 @@ function unquoteGitPath(raw: string): string {
         }
         bytes.push(Number.parseInt(oct, 8) & 0xff);
         i = j - 1;
+        literalStart = j;
         continue;
       }
       if (Object.prototype.hasOwnProperty.call(GIT_ESCAPE_BYTES, next)) {
+        flushLiteral(i);
         bytes.push(GIT_ESCAPE_BYTES[next]!);
         i += 1;
+        literalStart = i + 1;
         continue;
       }
     }
-    for (const byte of encoder.encode(ch)) bytes.push(byte);
   }
+  flushLiteral(inner.length);
   return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
 }
 
@@ -129,23 +137,30 @@ export function diffOldPath(unifiedDiff: string, relPath: string): string | null
   let fallbackOld: string | null = null;
   let sectionOld: string | null = null;
   let sectionNew: string | null = null;
+  let sectionHasNewHeader = false;
   let inHeaders = true;
 
-  const commitSection = (): string | null => {
-    if (sectionOld && sectionOld !== relPath) {
-      if (sectionNew === relPath) return sectionOld;
-      if (fallbackOld === null && sectionNew === null) fallbackOld = sectionOld;
-    }
+  const commitSection = (): { matched: boolean; value: string | null } => {
+    const oldPath = sectionOld;
+    const newPath = sectionNew;
+    const hasNew = sectionHasNewHeader;
     sectionOld = null;
     sectionNew = null;
-    return null;
+    sectionHasNewHeader = false;
+    if (newPath === relPath) {
+      return { matched: true, value: oldPath && oldPath !== relPath ? oldPath : null };
+    }
+    if (!hasNew && oldPath && oldPath !== relPath && fallbackOld === null) {
+      fallbackOld = oldPath;
+    }
+    return { matched: false, value: null };
   };
 
   for (const rawLine of unifiedDiff.split("\n")) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith("diff --git ")) {
-      const matched = commitSection();
-      if (matched !== null) return matched;
+      const result = commitSection();
+      if (result.matched) return result.value;
       inHeaders = true;
       continue;
     }
@@ -158,15 +173,18 @@ export function diffOldPath(unifiedDiff: string, relPath: string): string | null
       const named = unquoteGitPath(line.slice("rename from ".length));
       if (named) sectionOld = named;
     } else if (line.startsWith("rename to ")) {
+      sectionHasNewHeader = true;
       const named = unquoteGitPath(line.slice("rename to ".length));
       if (named) sectionNew = named;
     } else if (line.startsWith("--- ") && sectionOld === null) {
       sectionOld = diffHeaderTargetPath(line, "--- ");
-    } else if (line.startsWith("+++ ") && sectionNew === null) {
-      sectionNew = diffHeaderTargetPath(line, "+++ ");
+    } else if (line.startsWith("+++ ")) {
+      sectionHasNewHeader = true;
+      if (sectionNew === null) sectionNew = diffHeaderTargetPath(line, "+++ ");
     }
   }
-  return commitSection() ?? fallbackOld;
+  const finalResult = commitSection();
+  return finalResult.matched ? finalResult.value : fallbackOld;
 }
 
 /**

@@ -73,7 +73,7 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
     if (!seatId) return projectId;
     return findRuntime(state.snapshot, seatId)?.workspace?.kind === "worktree" ? `${projectId}\u0000${seatId}` : projectId;
   });
-  const key = `${session}:${projectId}:${seatId ?? ""}`;
+  const key = `${session}:${checkoutKey}:${seatId ?? ""}`;
   const [state, setState] = useState<{ key: string; tree: WorkingTreeChanges | null; revision: number }>({ key: "", tree: null, revision: 0 });
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
