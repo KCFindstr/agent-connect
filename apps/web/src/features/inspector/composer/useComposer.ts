@@ -28,7 +28,7 @@ import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention, sortMentionDirectory } from "../../../services";
-import { askBtw, originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import { askBtw, openBtwWorkbenchTab, originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
 import type { ScopeOrigin } from "../../../stores/guild/support";
 import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
@@ -164,7 +164,7 @@ export interface ComposerOptions {
   onSubmitted?: () => void;
   /** Return true when Escape was handled (e.g. collapse the quick prompt). */
   onEscape?: () => boolean;
-  /** A `/btw` side question was opened for this seat (e.g. show the card it streams into). */
+  /** A `/btw` side question was opened for this seat (its tab or card is already showing it). */
   onBtw?: (seatId: SeatId) => void;
 }
 
@@ -551,7 +551,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         setSelected(null);
         setAmbiguous(null);
         if (btwQuestion === "") {
-          // A bare `/btw` hands focus to the card's own ask field, so the draft clears without refocusing.
+          // A bare `/btw` hands focus to the side question's own ask field, so the draft clears without refocusing.
           writeDraft(draft, { text: "" });
           setCaret(0);
           setActiveIndex(0);
@@ -561,6 +561,8 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           recordPromptHistory(threadKey, written);
         }
         askBtw(commandSeatId, btwQuestion);
+        // On the desktop the answer streams into the seat's own `/btw` tab, never into the chat's height.
+        openBtwWorkbenchTab(commandSeatId);
         onBtw?.(commandSeatId);
         return;
       }

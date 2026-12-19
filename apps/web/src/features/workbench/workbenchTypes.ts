@@ -43,8 +43,16 @@ export const WORKBENCH_TAB_KINDS = [
   "seat_reward",
   "activity",
   "roster",
+  "btw",
 ] as const;
 export type WorkbenchTabKind = (typeof WORKBENCH_TAB_KINDS)[number];
+
+/** Session-only tab kinds: never written to `localStorage`, so a reload never brings back a dead tab. */
+export const EPHEMERAL_WORKBENCH_TAB_KINDS: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["btw"]);
+
+export function isEphemeralWorkbenchTabKind(kind: WorkbenchTabKind): boolean {
+  return EPHEMERAL_WORKBENCH_TAB_KINDS.has(kind);
+}
 
 /** Where a `diff` tab's patch comes from: the working tree (by scope), one agent turn, or one commit. */
 export type WorkbenchDiffSource =

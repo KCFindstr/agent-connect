@@ -2634,6 +2634,743 @@
      "y": 0.5
     }
    }
+  },
+  "grok": {
+   "id": "grok",
+   "name": "Grok",
+   "family": "grok",
+   "badge": "CrossPet · GPT-6.3-Astra",
+   "accentColor": "#c19a3a",
+   "portrait": "portraits/portrait_grok.webp",
+   "headH": 126,
+   "legLen": 86,
+   "hipY": -86,
+   "torsoPivotY": -8,
+   "neckOffset": {
+    "x": 6,
+    "y": -45
+   },
+   "heterochromia": {
+    "enabled": false
+   },
+   "personality": {
+    "tempo": 0.88,
+    "breathScale": 1.22,
+    "bounce": 0.88,
+    "typingRate": 0.95,
+    "tailWaveHz": 0,
+    "tailWaveDeg": 0,
+    "tailWaveK": 1,
+    "tailMass": 1,
+    "headTiltDeg": 3.2,
+    "pageTurnS": 3.8,
+    "gestureEveryS": 55,
+    "wingStretchEveryS": 0,
+    "postureDeg": -0.5,
+    "gestures": {
+     "glance": 3.2,
+     "stretch": 1.0,
+     "weightShift": 1.8,
+     "tailFlick": 0,
+     "yawn": 1.0
+    }
+   },
+   "drag": {
+    "file": "characters/grok/drag.webp",
+    "width": 295,
+    "height": 480,
+    "scale": 0.6667,
+    "pivot": {
+     "x": 0.521,
+     "y": 0.063
+    },
+    "offsetY": -292
+   },
+   "front": {
+    "zOrder": [
+     "backHair",
+     "armFar",
+     "legFar",
+     "legNear",
+     "torso",
+     "armNear",
+     "head"
+    ],
+    "parts": {
+     "backHair": {
+      "file": "characters/grok/backHair.webp",
+      "width": 362,
+      "height": 260,
+      "parent": "neck",
+      "scale": 0.5312,
+      "pivot": {
+       "x": 0.561,
+       "y": 0.01
+      },
+      "offset": {
+       "x": -9.4,
+       "y": -23.6
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "hair",
+       "root": {
+        "x": 0.561,
+        "y": 0.01
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 4,
+        "y": 8
+       },
+       "stiffness": 0.08,
+       "weightPower": 1.5
+      }
+     },
+     "armFar": {
+      "file": "characters/grok/armFar.webp",
+      "width": 227,
+      "height": 180,
+      "parent": "torso",
+      "scale": 0.2597,
+      "pivot": {
+       "x": 0.396,
+       "y": 0.128
+      },
+      "offset": {
+       "x": 24.5,
+       "y": -37.6
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "elbow",
+       "root": {
+        "x": 0.363,
+        "y": 0.541
+       },
+       "axis": {
+        "x": 0.92,
+        "y": 0.38
+       },
+       "segments": {
+        "x": 4,
+        "y": 6
+       },
+       "stiffness": 0,
+       "blend": 0.18
+      },
+      "restDeg": -6,
+      "restBendDeg": 28,
+      "workDeg": 24
+     },
+     "legFar": {
+      "file": "characters/grok/legFar.webp",
+      "width": 138,
+      "height": 288,
+      "parent": "pelvis",
+      "scale": 0.2622,
+      "pivot": {
+       "x": 0.342,
+       "y": 0.129
+      },
+      "offset": {
+       "x": 5.3,
+       "y": 18.4
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "knee",
+       "root": {
+        "x": 0.342,
+        "y": 0.503
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 4,
+        "y": 8
+       },
+       "stiffness": 0,
+       "blend": 0.16
+      }
+     },
+     "legNear": {
+      "file": "characters/grok/legNear.webp",
+      "width": 140,
+      "height": 288,
+      "parent": "pelvis",
+      "scale": 0.2714,
+      "pivot": {
+       "x": 0.348,
+       "y": 0.129
+      },
+      "offset": {
+       "x": -19.6,
+       "y": 22.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "knee",
+       "root": {
+        "x": 0.348,
+        "y": 0.503
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 4,
+        "y": 8
+       },
+       "stiffness": 0,
+       "blend": 0.16
+      }
+     },
+     "torso": {
+      "file": "characters/grok/torso.webp",
+      "width": 285,
+      "height": 267,
+      "parent": "torso",
+      "scale": 0.4819,
+      "pivot": {
+       "x": 0.518,
+       "y": 0.506
+      },
+      "offset": {
+       "x": 1.6,
+       "y": 2.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "cloth",
+       "root": {
+        "x": 0.518,
+        "y": 0.553
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 6,
+        "y": 8
+       },
+       "stiffness": 0.12,
+       "weightPower": 1.5,
+       "band": {
+        "from": 0.301,
+        "to": 0.49
+       }
+      }
+     },
+     "armNear": {
+      "file": "characters/grok/armNear.webp",
+      "width": 227,
+      "height": 174,
+      "parent": "torso",
+      "scale": 0.2597,
+      "pivot": {
+       "x": 0.377,
+       "y": 0.128
+      },
+      "offset": {
+       "x": -25.3,
+       "y": -42.2
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "elbow",
+       "root": {
+        "x": 0.35,
+        "y": 0.555
+       },
+       "axis": {
+        "x": 0.92,
+        "y": 0.38
+       },
+       "segments": {
+        "x": 4,
+        "y": 6
+       },
+       "stiffness": 0,
+       "blend": 0.18
+      },
+      "restDeg": 14,
+      "restBendDeg": 34,
+      "workDeg": 32
+     },
+     "head": {
+      "file": "characters/grok/head.webp",
+      "width": 300,
+      "height": 310,
+      "parent": "neck",
+      "scale": 0.5914,
+      "pivot": {
+       "x": 0.55,
+       "y": 0.815
+      },
+      "offset": {
+       "x": 4.3,
+       "y": -9.8
+      },
+      "farTint": false
+     }
+    }
+   },
+   "back": {
+    "zOrder": [
+     "armFar",
+     "legFar",
+     "legNear",
+     "torso",
+     "armNear",
+     "head"
+    ],
+    "parts": {
+     "armFar": {
+      "file": "characters/grok/backArmFar.webp",
+      "width": 205,
+      "height": 177,
+      "parent": "torso",
+      "scale": 0.2597,
+      "pivot": {
+       "x": 0.356,
+       "y": 0.126
+      },
+      "offset": {
+       "x": -48.8,
+       "y": -25.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "elbow",
+       "root": {
+        "x": 0.326,
+        "y": 0.556
+       },
+       "axis": {
+        "x": 0.92,
+        "y": 0.38
+       },
+       "segments": {
+        "x": 4,
+        "y": 6
+       },
+       "stiffness": 0,
+       "blend": 0.18
+      },
+      "restDeg": 55
+     },
+     "legFar": {
+      "file": "characters/grok/backLeg.webp",
+      "width": 108,
+      "height": 288,
+      "parent": "pelvis",
+      "scale": 0.2785,
+      "pivot": {
+       "x": 0.493,
+       "y": 0.128
+      },
+      "offset": {
+       "x": -14.2,
+       "y": 16.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "knee",
+       "root": {
+        "x": 0.493,
+        "y": 0.502
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 4,
+        "y": 8
+       },
+       "stiffness": 0,
+       "blend": 0.16
+      }
+     },
+     "legNear": {
+      "file": "characters/grok/backLeg.webp",
+      "width": 108,
+      "height": 288,
+      "parent": "pelvis",
+      "scale": 0.2785,
+      "pivot": {
+       "x": 0.493,
+       "y": 0.128
+      },
+      "offset": {
+       "x": 14.8,
+       "y": 20.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "knee",
+       "root": {
+        "x": 0.493,
+        "y": 0.502
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 4,
+        "y": 8
+       },
+       "stiffness": 0,
+       "blend": 0.16
+      }
+     },
+     "torso": {
+      "file": "characters/grok/backTorso.webp",
+      "width": 244,
+      "height": 225,
+      "parent": "torso",
+      "scale": 0.5774,
+      "pivot": {
+       "x": 0.505,
+       "y": 0.457
+      },
+      "offset": {
+       "x": -0.8,
+       "y": -2.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "cloth",
+       "root": {
+        "x": 0.505,
+        "y": 0.513
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 6,
+        "y": 8
+       },
+       "stiffness": 0.12,
+       "weightPower": 1.5,
+       "band": {
+        "from": 0.271,
+        "to": 0.457
+       }
+      }
+     },
+     "armNear": {
+      "file": "characters/grok/backArmNear.webp",
+      "width": 205,
+      "height": 177,
+      "parent": "torso",
+      "scale": 0.2597,
+      "pivot": {
+       "x": 0.381,
+       "y": 0.126
+      },
+      "offset": {
+       "x": 42.5,
+       "y": -25.5
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "elbow",
+       "root": {
+        "x": 0.36,
+        "y": 0.556
+       },
+       "axis": {
+        "x": 0.92,
+        "y": 0.38
+       },
+       "segments": {
+        "x": 4,
+        "y": 6
+       },
+       "stiffness": 0,
+       "blend": 0.18
+      },
+      "restDeg": 22
+     },
+     "head": {
+      "file": "characters/grok/backHead.webp",
+      "width": 310,
+      "height": 330,
+      "parent": "neck",
+      "scale": 0.631,
+      "pivot": {
+       "x": 0.6,
+       "y": 0.645
+      },
+      "offset": {
+       "x": 9,
+       "y": -9.2
+      },
+      "farTint": false,
+      "deform": {
+       "kind": "hair",
+       "root": {
+        "x": 0.6,
+        "y": 0.593
+       },
+       "axis": {
+        "x": 0,
+        "y": 1
+       },
+       "segments": {
+        "x": 4,
+        "y": 8
+       },
+       "stiffness": 0.35,
+       "weightPower": 1.8
+      }
+     }
+    }
+   },
+   "expressions": {
+    "blink": {
+     "src": "characters/grok/eye_blink.webp",
+     "rect": {
+      "x": 99,
+      "y": 139,
+      "w": 156,
+      "h": 96
+     },
+     "offset": {
+      "x": 0,
+      "y": 0
+     }
+    },
+    "sleep": {
+     "src": "characters/grok/eye_sleep.webp",
+     "rect": {
+      "x": 99,
+      "y": 139,
+      "w": 156,
+      "h": 96
+     },
+     "offset": {
+      "x": 0,
+      "y": 0
+     }
+    },
+    "happy": {
+     "src": "characters/grok/eye_happy.webp",
+     "rect": {
+      "x": 99,
+      "y": 139,
+      "w": 156,
+      "h": 96
+     },
+     "offset": {
+      "x": 0,
+      "y": 0
+     }
+    },
+    "alert": {
+     "src": "characters/grok/eye_alert.webp",
+     "rect": {
+      "x": 99,
+      "y": 139,
+      "w": 156,
+      "h": 96
+     },
+     "offset": {
+      "x": 0,
+      "y": 0
+     }
+    },
+    "focused": {
+     "src": "characters/grok/eye_focused.webp",
+     "rect": {
+      "x": 99,
+      "y": 139,
+      "w": 156,
+      "h": 96
+     },
+     "offset": {
+      "x": 0,
+      "y": 0
+     }
+    }
+   },
+   "armVariants": {
+    "backArmNear": {
+     "file": "characters/grok/backArmNear.webp",
+     "width": 205,
+     "height": 177,
+     "pivot": {
+      "x": 0.381,
+      "y": 0.126
+     },
+     "scale": 0.2597
+    },
+    "backArmFar": {
+     "file": "characters/grok/backArmFar.webp",
+     "width": 205,
+     "height": 177,
+     "pivot": {
+      "x": 0.356,
+      "y": 0.126
+     },
+     "scale": 0.2597
+    },
+    "openArmNear": {
+     "file": "characters/grok/openArmNear.webp",
+     "width": 235,
+     "height": 174,
+     "pivot": {
+      "x": 0.368,
+      "y": 0.128
+     },
+     "scale": 0.2597,
+     "raiseDeg": -40
+    },
+    "raisedArmNear": {
+     "file": "characters/grok/raisedArmNear.webp",
+     "width": 181,
+     "height": 277,
+     "pivot": {
+      "x": 0.695,
+      "y": 0.886
+     },
+     "scale": 0.2448,
+     "raiseDeg": -50,
+     "inFront": false,
+     "frontFrom": 0.4,
+     "offset": {
+      "x": -21,
+      "y": -44
+     }
+    },
+    "raisedArmFar": {
+     "file": "characters/grok/raisedArmFar.webp",
+     "width": 191,
+     "height": 275,
+     "pivot": {
+      "x": 0.276,
+      "y": 0.889
+     },
+     "scale": 0.2448,
+     "raiseDeg": 62,
+     "inFront": false,
+     "offset": {
+      "x": 25,
+      "y": -41
+     }
+    },
+    "raisedBackArmNear": {
+     "file": "characters/grok/raisedBackArmNear.webp",
+     "width": 187,
+     "height": 265,
+     "pivot": {
+      "x": 0.296,
+      "y": 0.886
+     },
+     "scale": 0.2226,
+     "raiseDeg": 20
+    },
+    "raisedBackArmFar": {
+     "file": "characters/grok/raisedBackArmFar.webp",
+     "width": 182,
+     "height": 265,
+     "pivot": {
+      "x": 0.71,
+      "y": 0.885
+     },
+     "scale": 0.2226,
+     "raiseDeg": -30,
+     "offset": {
+      "x": -60,
+      "y": -28
+     }
+    },
+    "mouthArm": {
+     "file": "characters/grok/mouthArm.webp",
+     "width": 249,
+     "height": 225,
+     "pivot": {
+      "x": 0.222,
+      "y": 0.41
+     },
+     "scale": 0.2611,
+     "raiseDeg": -16,
+     "frontFrom": 0.502,
+     "offset": {
+      "x": -20,
+      "y": -36
+     },
+     "hand": {
+      "x": 0.825,
+      "y": 0.2
+     }
+    },
+    "sipArm": {
+     "file": "characters/grok/sipArm.webp",
+     "width": 353,
+     "height": 192,
+     "pivot": {
+      "x": 0.284,
+      "y": 0.347
+     },
+     "scale": 0.2597,
+     "raiseDeg": 0,
+     "offset": {
+      "x": -25.3,
+      "y": -42.2
+     },
+     "hand": {
+      "x": 0.719,
+      "y": 0.231
+     },
+     "frontFrom": 0.378
+    },
+    "holdArm": {
+     "file": "characters/grok/holdArm.webp",
+     "width": 248,
+     "height": 233,
+     "pivot": {
+      "x": 0.405,
+      "y": 0.107
+     },
+     "scale": 0.2597,
+     "raiseDeg": 0,
+     "offset": {
+      "x": -25.3,
+      "y": -42.2
+     },
+     "hand": {
+      "x": 0.6,
+      "y": 0.72
+     }
+    }
+   },
+   "cup": {
+    "file": "characters/grok/cup.webp",
+    "width": 101,
+    "height": 87,
+    "scale": 0.25,
+    "grip": {
+     "x": 0.889,
+     "y": 0.423
+    },
+    "fist": {
+     "x": 0.86,
+     "y": 0.5
+    }
+   }
   }
  }
 }

@@ -22,7 +22,7 @@ import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import { formatQuotaPercent, quotaLeft } from "../stats/quotaMath";
-import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, formatQuotaWindowLabel, healthAdvice, isUsable, signInCommand } from "./harnessModel";
+import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, formatQuotaWindowLabel, harnessAdvisory, healthAdvice, isUsable, signInCommand } from "./harnessModel";
 
 function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
   const { t } = useI18n();
@@ -189,6 +189,7 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
   const family = HARNESS_FAMILY[harness];
   const name = t(`settings.harness.name.${harness}`);
   const advice = health ? healthAdvice(health) : null;
+  const advisory = harnessAdvisory(health);
   const tone = health ? HEALTH_TONE[health.state] : "neutral";
   const path = health?.executableOverride ?? health?.displayPath;
   const account = health === null ? null : (health.accountLabel ?? (health.auth === "signed_in" ? t("harness.account.signedIn") : null));
@@ -205,6 +206,12 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
         </div>
         {account ? <p className="text-[13px] leading-snug text-ink-soft">{account}</p> : null}
         {advice ? <p className="max-w-[60ch] text-[13px] leading-snug text-ink">{t(advice.key, advice.params)}</p> : null}
+        {advisory ? (
+          <p className="flex max-w-[60ch] items-start gap-1.5 text-[12.5px] font-bold leading-snug text-amber-deep">
+            <TriangleAlert size={14} aria-hidden="true" className="mt-px flex-none" />
+            <span className="min-w-0">{t(advisory)}</span>
+          </p>
+        ) : null}
         {harness === "codex" && health?.windowsSandbox === "missing" ? (
           <p className="text-[12.5px] font-bold leading-snug text-amber-deep">{t("harness.windowsSandbox.missing")}</p>
         ) : null}

@@ -8,6 +8,7 @@ import {
   FileDiff,
   FileText,
   GitCompareArrows,
+  MessageCircleQuestion,
   MessageSquare,
   MessagesSquare,
   Paperclip,
@@ -23,7 +24,7 @@ import { CharacterPortraitFrame } from "../../ui";
 import type { WorkbenchTab, WorkbenchTabKind } from "./workbenchTypes";
 
 /** Tab kinds whose content belongs to one agent: they show the agent's mini avatar. */
-const AGENT_SCOPED: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["seat_chat", "changes", "subagents", "seat_profile", "seat_reward"]);
+const AGENT_SCOPED: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["seat_chat", "changes", "subagents", "seat_profile", "seat_reward", "btw"]);
 
 export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>> = {
   seat_chat: MessageSquare,
@@ -40,6 +41,7 @@ export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>>
   diff: FileDiff,
   activity: Activity,
   roster: Users,
+  btw: MessageCircleQuestion,
 };
 
 export function isAgentScopedTab(kind: WorkbenchTabKind): boolean {
@@ -107,6 +109,9 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       break;
     case "roster":
       label = t("workbench.rail.roster");
+      break;
+    case "btw":
+      label = t("btw.tab.label", { name: seat?.displayName ?? tab.title });
       break;
   }
   return { label, seat, pod };

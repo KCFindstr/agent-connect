@@ -841,4 +841,7 @@ export const zhCNInspector = {
   "btw.error.disconnected": "回答过程中连接已中断。",
   "btw.composer.send": "立即顺便一问",
   "btw.composer.hint": "立即作为只读顺便一问运行，不进队列。",
+  "btw.tab.label": "/btw · {name}",
+  "btw.tab.empty": "向{name}顺便问一句。回答全程只读，不会进入聊天记录。",
+  "btw.openConversation": "打开对话",
 } as const satisfies Readonly<Record<keyof typeof enInspector, string>>;

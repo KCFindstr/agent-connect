@@ -839,4 +839,7 @@ export const enInspector = {
   "btw.error.disconnected": "Connection interrupted while answering.",
   "btw.composer.send": "Ask side question now",
   "btw.composer.hint": "Runs now as a read-only side question, never queued.",
+  "btw.tab.label": "/btw · {name}",
+  "btw.tab.empty": "Ask {name} a side question. It answers read-only and never enters the chat.",
+  "btw.openConversation": "Open conversation",
 } as const satisfies Readonly<Record<string, string>>;

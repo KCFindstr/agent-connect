@@ -87,6 +87,16 @@ export function runUiStoreTests(): { passed: number } {
     assertEqual(reloaded.groups.length, 1);
     assertEqual(reloaded.groups[0]?.tabs.some((tab) => tab.kind === "project_talk" && tab.projectId === "pod-1"), true);
 
+    // `/btw` tabs live in memory only: the saved layout never names them, so a reload leaves no dead tab.
+    useUiStore.getState().openWorkbenchTab({ kind: "btw", seatId: "seat-a", title: "Gemini" }, { preview: false });
+    assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.kind, "btw");
+    const savedWithBtw = saved.get(WORKBENCH_STORAGE_KEY) ?? "";
+    assertEqual(savedWithBtw.includes("\"btw\""), false);
+    assertEqual(loadPersistedWorkbench(480).groups.some((group) => group.tabs.some((tab) => tab.kind === "btw")), false);
+    assertEqual(loadPersistedWorkbench(480).groups[0]?.activeTabId === "btw:seat-a", false);
+    const btwGroup = useUiStore.getState().workbench.groups.find((group) => group.tabs.some((tab) => tab.kind === "btw"));
+    if (btwGroup) useUiStore.getState().closeWorkbenchTab(btwGroup.id, "btw:seat-a");
+
     // Pruning against a live snapshot drops missing seats/projects while retaining live tabs.
     useUiStore.getState().pruneWorkbenchForSnapshot({
       seats: [{ seatId: "seat-a", lifecycleState: "active" }],

@@ -23,6 +23,7 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
   google: "Google",
+  xai: "xAI",
   byok: "BYOK",
 };
 

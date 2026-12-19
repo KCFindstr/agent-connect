@@ -1,11 +1,17 @@
-/** `/btw` composer route and side-question card: runs beside a turn, never enters the chat or the queue. */
-import type { BtwStartResult, CommandEntry } from "@acr/shared-types";
+/** `/btw` composer route, side-question card, and desktop `/btw` workbench tab: runs beside a turn, never enters the chat or the queue. */
+import type { BtwStartResult, CampusSnapshot, CommandEntry, SeatInstance } from "@acr/shared-types";
+import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { DaemonClient } from "../../services";
 import type { BtwEntry, BtwUpdatedEvent } from "../../stores";
-import { askBtw, useBtwStore, useGuildStore } from "../../stores";
+import { askBtw, openBtwWorkbenchTab, useBtwStore, useGuildStore, useUiStore } from "../../stores";
 import { getClient, installClient } from "../../stores/guild/support";
+import { BtwTabView } from "../workbench/BtwTabPane";
+import { useWorkbenchTabMeta } from "../workbench/WorkbenchTabIcon";
+import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
+import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
+import type { WorkbenchTab } from "../workbench/workbenchTypes";
 import { BtwCard } from "./BtwPanel";
 import type { CommandMatch } from "./composer/composerModel";
 import { btwQuestionFor } from "./composer/composerModel";
@@ -137,5 +143,96 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
     useGuildStore.setState({ capabilities: before.capabilities, submitPrompt: before.submitPrompt, invokeSlashCommand: before.invokeSlashCommand });
     if (previous) installClient(previous, () => undefined);
   }
+
+  // Desktop: `/btw` opens its own workbench tab, spacious and full height, and closing it cancels the answer.
+  const tabCalls = { starts: 0, cancels: [] as string[] };
+  const tabClient = {
+    subscribe: () => () => undefined,
+    dispose: () => undefined,
+    startBtwQuestion: (): Promise<BtwStartResult> => {
+      tabCalls.starts += 1;
+      return Promise.resolve({ btwId: `tab-${tabCalls.starts}`, seatId: SEAT, forkedFromSession: true });
+    },
+    cancelBtwQuestion: (btwId: string) => {
+      tabCalls.cancels.push(btwId);
+      return Promise.resolve({ cancelled: true });
+    },
+  };
+  const guildBefore = useGuildStore.getState();
+  const uiBefore = useUiStore.getState();
+  installClient(tabClient as unknown as DaemonClient, () => undefined);
+  const seat = { seatId: SEAT, projectId: "pod-btw", displayName: "Grok", canonicalModelFamily: "grok", seatRole: "lead", lifecycleState: "active" } as unknown as SeatInstance;
+  useGuildStore.setState({
+    capabilities: { ...guildBefore.capabilities, btwQuestion: true },
+    snapshot: { seats: [seat], runtimes: [], projects: [] } as unknown as CampusSnapshot,
+  });
+  const tabState = (): WorkbenchTab[] => useUiStore.getState().workbench.groups.flatMap((group) => group.tabs);
+  try {
+    useUiStore.setState({ workbenchHosted: false, workbench: createInitialWorkbenchState() });
+    assert(!openBtwWorkbenchTab(SEAT) && tabState().length === 0, "the Pocket Companion keeps its card: no workbench tab");
+
+    useUiStore.setState({ workbenchHosted: true });
+    useUiStore.getState().openWorkbenchTab({ kind: "seat_chat", seatId: SEAT, title: "Grok" }, { preview: false });
+    askBtw(SEAT, "Where is the retry limit set?");
+    assert(openBtwWorkbenchTab(SEAT) && openBtwWorkbenchTab(SEAT), "the desktop opens the seat's /btw tab");
+    await tick();
+    assert(tabState().filter((tab) => tab.kind === "btw").length === 1, "asking again reuses the seat's one /btw tab");
+    const btwTab = tabState().find((tab) => tab.kind === "btw");
+    if (!btwTab) throw new Error("btwPanel: the /btw tab opened");
+    assert(btwTab.id === `btw:${SEAT}` && activeWorkbenchTab(useUiStore.getState().workbench)?.id === btwTab.id, "the /btw tab is focused");
+
+    useBtwStore.getState().applyBtwEvent({
+      kind: "btw_updated",
+      daemonEpoch: 1 as BtwUpdatedEvent["daemonEpoch"],
+      btwId: "tab-1",
+      seatId: SEAT,
+      phase: "streaming",
+      deltaText: "Retries: **3**",
+      toolActivity: "Read src/config.ts",
+      forkedFromSession: true,
+    });
+    const live = useBtwStore.getState().bySeat[SEAT] ?? null;
+    assert(live?.phase === "streaming" && live.text === "Retries: **3**", "the answer streams into the seat's entry");
+    const pane = renderToStaticMarkup(
+      <BtwTabView seat={seat} entry={live} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />,
+    );
+    assert(pane.includes("/btw") && pane.includes("Grok") && pane.includes("Read-only fork") && pane.includes("Answering"), "the tab header shows the seat, badge, context, and status");
+    assert(pane.includes("Open conversation") && pane.includes(">Stop<") && pane.includes("Copy answer") && pane.includes("Dismiss side question"), "Open conversation, Stop, Copy, and Close sit in the header");
+    assert(pane.includes("<blockquote") && pane.includes("Where is the retry limit set?") && pane.includes("Read src/config.ts") && pane.includes("<strong"), "quoted question, tool chips, and the Markdown answer render");
+    assert(!pane.includes("max-h-56") && !pane.includes("line-clamp-2"), "the tab answer is not squeezed into the card's bounded column");
+    assert(pane.includes("Ask a read-only side question"), "a follow-up field is docked at the bottom");
+    const empty = renderToStaticMarkup(<BtwTabView seat={seat} entry={null} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />);
+    assert(empty.includes("Ask Grok a side question") && !empty.includes(">Stop<") && !empty.includes("Copy answer"), "a fresh tab invites the first side question");
+    const failedPane = renderToStaticMarkup(
+      <BtwTabView seat={seat} entry={entry({ phase: "failed", error: "Seat is offline", text: "" })} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />,
+    );
+    assert(failedPane.includes("role=\"alert\"") && failedPane.includes("Seat is offline") && failedPane.includes(">Error<"), "a failed side question shows its error callout");
+    const label = renderToStaticMarkup(<TabLabel tab={btwTab} />);
+    assert(label.includes("/btw · Grok"), "the tab reads /btw · <seat>");
+
+    const chatBefore = useGuildStore.getState().chatByThread;
+    const group = useUiStore.getState().workbench.groups[0]!;
+    useUiStore.getState().closeWorkbenchTab(group.id, btwTab.id);
+    assert(tabCalls.cancels.join() === "tab-1", "closing the tab stops the running side question");
+    assert(useBtwStore.getState().bySeat[SEAT] === undefined, "closing the tab clears the side question");
+    assert(tabState().map((tab) => tab.kind).join() === "seat_chat", "the conversation tab stays");
+    assert(useGuildStore.getState().chatByThread === chatBefore, "the chat history is never touched");
+
+    askBtw(SEAT, "And the backoff?");
+    openBtwWorkbenchTab(SEAT);
+    await tick();
+    useUiStore.getState().closeOtherWorkbenchTabs(useUiStore.getState().workbench.groups[0]!.id, `seat:${SEAT}`);
+    assert(useBtwStore.getState().bySeat[SEAT] === undefined && tabCalls.cancels.join() === "tab-1,tab-2", "Close Others on the menu cancels it too");
+    passed += 1;
+  } finally {
+    useBtwStore.getState().resetAll();
+    useUiStore.setState({ workbenchHosted: uiBefore.workbenchHosted, workbench: uiBefore.workbench });
+    useGuildStore.setState({ capabilities: guildBefore.capabilities, snapshot: guildBefore.snapshot });
+    if (previous) installClient(previous, () => undefined);
+  }
   return { passed };
+}
+
+function TabLabel({ tab }: { tab: WorkbenchTab }): ReactElement {
+  return <span>{useWorkbenchTabMeta(tab).label}</span>;
 }

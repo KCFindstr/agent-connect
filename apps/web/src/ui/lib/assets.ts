@@ -49,9 +49,9 @@ export const ASSET_ICONS: Readonly<Record<AssetIconName, string>> = {
   build: "icons/icon_build.webp",
 };
 
-export type PortraitFamily = "gemini" | "claude" | "gpt";
+export type PortraitFamily = "gemini" | "claude" | "gpt" | "grok";
 
-export const PORTRAIT_FAMILIES: readonly PortraitFamily[] = ["gemini", "claude", "gpt"];
+export const PORTRAIT_FAMILIES: readonly PortraitFamily[] = ["gemini", "claude", "gpt", "grok"];
 
 export function iconSrc(name: AssetIconName, theme?: GuildTheme): string {
   return packAssetUrl(ASSET_ICONS[name], theme);
@@ -65,6 +65,7 @@ const FAMILY_MATCHERS: ReadonlyArray<readonly [PortraitFamily, RegExp]> = [
   ["claude", /claude|anthropic|opus|sonnet|haiku|fable/i],
   ["gemini", /gemini|google/i],
   ["gpt", /gpt|openai|codex|\bo[134]\b/i],
+  ["grok", /grok|xai/i],
 ];
 
 /** Map a `canonicalModelFamily` / model slug onto an art-pack portrait family. */

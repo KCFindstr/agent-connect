@@ -477,7 +477,7 @@
     height: 0.875rem;
     flex: none;
   }
-  .rc-tool-btn:hover:not(:disabled):not([data-confirmed]) {
+  .rc-tool-btn:hover:not(:disabled):where(:not([data-confirmed])) {
     background: color-mix(in srgb, var(--color-gold) 16%, transparent);
     color: var(--color-ink);
   }
@@ -891,7 +891,7 @@
   :root[data-guild-theme="modern"] .rc-tool-btn {
     color: var(--m3-on-surface-variant);
   }
-  :root[data-guild-theme="modern"] .rc-tool-btn:hover:not(:disabled):not([data-confirmed]) {
+  :root[data-guild-theme="modern"] .rc-tool-btn:hover:not(:disabled):where(:not([data-confirmed])) {
     background: var(--m3-state-hover);
     color: var(--m3-on-surface);
   }
@@ -950,7 +950,7 @@
     background: rgb(0 240 255 / 0.08);
     color: var(--cy-cyan-hi);
   }
-  :root[data-guild-theme="cyberpunk"] .rc-tool-btn:hover:not(:disabled):not([data-confirmed]) {
+  :root[data-guild-theme="cyberpunk"] .rc-tool-btn:hover:not(:disabled):where(:not([data-confirmed])) {
     background: rgb(0 240 255 / 0.1);
   }
   :root[data-guild-theme="cyberpunk"] .rc-tool-btn[aria-pressed="true"],

@@ -5,9 +5,9 @@ import type { TranslateFn, TranslationKey, TranslationParams } from "../../i18n"
 import type { PortraitFamily, ToneName } from "../../ui";
 import { quotaScopeLabel, windowName } from "../stats/quotaMath";
 
-export const HARNESS_FAMILY: Readonly<Record<HarnessKind, PortraitFamily | null>> = { codex: "gpt", claude_code: "claude", acp: "gemini", grok: null, byok: null };
+export const HARNESS_FAMILY: Readonly<Record<HarnessKind, PortraitFamily | null>> = { codex: "gpt", claude_code: "claude", acp: "gemini", grok: "grok", byok: null };
 /** Order shown everywhere, matching the characters' order on the welcome screen. */
-export const MANAGED_HARNESSES = ["claude_code", "codex", "acp"] as const satisfies readonly HarnessKind[];
+export const MANAGED_HARNESSES = ["claude_code", "codex", "acp", "grok"] as const satisfies readonly HarnessKind[];
 
 export const HEALTH_TONE: Readonly<Record<HarnessInstallState, ToneName>> = {
   ready: "mint",
@@ -59,6 +59,16 @@ export function healthAdvice(health: HarnessHealth): HealthAdvice | null {
     case "handshake_failed":
       return { key: health.reasonCode === "PROBE_TIMEOUT" ? "harness.advice.timeout" : health.reasonCode === "DRIVER_UNAVAILABLE" ? "harness.advice.driver" : "harness.advice.handshake_failed" };
   }
+}
+
+/** Grok works without its own approval prompts until `[features] support_permission = true` is set. */
+export const GROK_PERMISSION_APPROVALS_DISABLED = "GROK_PERMISSION_APPROVALS_DISABLED";
+
+/** A warning a usable CLI still reports (it works, but something about it deserves a look). */
+export function harnessAdvisory(health: HarnessHealth | null): TranslationKey | null {
+  if (!health || !isUsable(health)) return null;
+  if (health.harness === "grok" && health.reasonCode === GROK_PERMISSION_APPROVALS_DISABLED) return "harness.advisory.grokApprovalsDisabled";
+  return null;
 }
 
 export type QuotaWindowLabel =

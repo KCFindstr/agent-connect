@@ -164,6 +164,6 @@ export function seedCommandCatalogs(locale: Locale = "en"): Record<SeatId, Comma
     [SEAT_GEMINI]: catalog(SEAT_GEMINI, "acp", false, 11, locale),
     [SEAT_CLAUDE]: catalog(SEAT_CLAUDE, "claude_code", false, 23, locale),
     [SEAT_GPT]: catalog(SEAT_GPT, "codex", false, 17, locale),
-    [SEAT_ARCHIVIST]: catalog(SEAT_ARCHIVIST, "claude_code", true, 4, locale),
+    [SEAT_ARCHIVIST]: catalog(SEAT_ARCHIVIST, "grok", true, 4, locale),
   };
 }

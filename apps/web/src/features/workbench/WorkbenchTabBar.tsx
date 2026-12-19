@@ -9,7 +9,7 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
-import { liveSeats, useChatUnreadStore, useGuildStore, useUiStore } from "../../stores";
+import { isBtwActive, liveSeats, useBtwStore, useChatUnreadStore, useGuildStore, useUiStore } from "../../stores";
 import { CountBubble, GuildMenu, cx } from "../../ui";
 import { WorkbenchTabIcon, useWorkbenchTabMeta } from "./WorkbenchTabIcon";
 import { WORKBENCH_EXTRA_TAB_VIEWS, WORKBENCH_VIEW_META, isWorkbenchViewAvailable } from "./workbenchViews";
@@ -84,6 +84,7 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
   const unreadThreadKey = tabUnreadThreadKey(tab);
   const unreadCount = useChatUnreadStore((state) => (unreadThreadKey ? (state.unreadByThread[unreadThreadKey] ?? 0) : 0));
   const showUnread = !active && unreadCount > 0;
+  const btwRunning = useBtwStore((state) => tab.kind === "btw" && tab.seatId !== undefined && isBtwActive(state.bySeat[tab.seatId]));
   const preview = tab.preview === true;
   const markSide = mark?.tabId === tab.id ? mark.side : null;
   const itemRef = useRef<HTMLDivElement>(null);
@@ -160,6 +161,13 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
       >
         <WorkbenchTabIcon tab={tab} seat={seat} pod={pod} />
         <span className={cx("min-w-0 truncate", preview && "italic", (active || showUnread) && !preview && "font-bold")}>{label}</span>
+        {btwRunning ? (
+          <span title={t("btw.status.streaming")} className="relative flex size-2 flex-none">
+            <span aria-hidden="true" className="animate-pcr-pulse-halo absolute -inset-0.5 rounded-full bg-sky/45" />
+            <span aria-hidden="true" className="relative size-2 rounded-full bg-sky-deep" />
+            <span className="sr-only">{t("btw.status.streaming")}</span>
+          </span>
+        ) : null}
         {showUnread ? (
           <CountBubble
             count={unreadCount}

@@ -222,10 +222,10 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
     {
       seatId: SEAT_ARCHIVIST,
       projectId: POD_ART,
-      presetId: "preset-claude-archivist",
+      presetId: "preset-grok",
       displayName: translate(locale, "demo.seat.archivist"),
-      harness: "claude_code",
-      canonicalModelFamily: "claude",
+      harness: "grok",
+      canonicalModelFamily: "grok",
       modelSlug: "",
       seatRole: "lead",
       lifecycleState: "active",

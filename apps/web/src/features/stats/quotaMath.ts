@@ -42,7 +42,7 @@ export function quotaProvider(provider: string): string {
   return PROVIDER_ALIASES[provider] ?? provider;
 }
 
-const HARNESS_OF_PROVIDER: Readonly<Record<string, HarnessKind>> = { openai: "codex", anthropic: "claude_code", google: "acp" };
+const HARNESS_OF_PROVIDER: Readonly<Record<string, HarnessKind>> = { openai: "codex", anthropic: "claude_code", google: "acp", xai: "grok" };
 
 export function harnessOfProvider(provider: string): HarnessKind | null {
   return HARNESS_OF_PROVIDER[quotaProvider(provider)] ?? null;

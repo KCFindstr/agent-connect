@@ -7,7 +7,7 @@ export type TrustKind = (typeof TRUST_KINDS)[number];
 /** Kinds that start programs or loosen what an agent may do. The rest is text the agent reads. */
 const ACTIVE_KINDS: ReadonlySet<TrustKind> = new Set<TrustKind>(["hooks", "mcp_servers", "command", "permission", "plugin"]);
 
-const HARNESS_ORDER: readonly ManagedHarnessKind[] = ["claude_code", "codex", "acp"];
+const HARNESS_ORDER: readonly ManagedHarnessKind[] = ["claude_code", "codex", "acp", "grok"];
 
 export interface TrustGroup {
   kind: TrustKind;

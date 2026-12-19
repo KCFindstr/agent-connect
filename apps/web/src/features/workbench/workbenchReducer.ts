@@ -3,9 +3,12 @@
  * Zero React or store side effects: every transition returns a fresh state or the exact input
  * reference when the action is a no-op.
  */
+import type { SeatId } from "@acr/shared-types";
+
 import { clampDockedWidthPx, normalizeGroupWeights, resizeAdjacentGroups } from "./workbenchLayout";
 import {
   diffTabId,
+  isEphemeralWorkbenchTabKind,
   MAX_WORKBENCH_GROUPS,
   WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
   WORKBENCH_MIN_DOCKED_WIDTH_PX,
@@ -52,6 +55,8 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
       return `activity:${tab.projectId ?? "global"}`;
     case "roster":
       return "roster:global";
+    case "btw":
+      return `btw:${tab.seatId ?? "unknown"}`;
   }
 }
 
@@ -910,6 +915,31 @@ export function closeAllTabs(state: WorkbenchState, groupId?: string): Workbench
     groupHistory: recordGroupActivation(state.groupHistory, normalized, nextActiveGroupId),
     soloGroupId: state.soloGroupId === groupId ? null : state.soloGroupId,
   };
+}
+
+/**
+ * The workbench without its session-only tabs (`/btw`), as it should be saved. Emptied groups drop out and
+ * the active tab, group and solo fall back the way closing those tabs would; returns `state` when none exist.
+ */
+export function withoutEphemeralTabs(state: WorkbenchState): WorkbenchState {
+  let next = state;
+  for (const group of state.groups) {
+    for (const tab of group.tabs) {
+      if (isEphemeralWorkbenchTabKind(tab.kind)) next = closeTab(next, group.id, tab.id);
+    }
+  }
+  return next;
+}
+
+/** Seats that have a `/btw` tab open anywhere in the workbench. */
+export function btwTabSeatIds(state: WorkbenchState): Set<SeatId> {
+  const seats = new Set<SeatId>();
+  for (const group of state.groups) {
+    for (const tab of group.tabs) {
+      if (tab.kind === "btw" && tab.seatId) seats.add(tab.seatId);
+    }
+  }
+  return seats;
 }
 
 /** Transition between `"closed"`, `"docked"`, and `"fullscreen"` modes. */

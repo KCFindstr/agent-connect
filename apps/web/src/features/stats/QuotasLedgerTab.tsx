@@ -15,7 +15,7 @@ import { QuotaTrend } from "./QuotaTrend";
 import { formatQuotaPercent, harnessOfProvider, mergeQuotaWindows, quotaLeft, quotaProvider, windowLabel } from "./quotaMath";
 
 /** The order the CLIs appear in. */
-const HARNESSES: readonly HarnessKind[] = ["claude_code", "codex", "acp"];
+const HARNESSES: readonly HarnessKind[] = ["claude_code", "codex", "acp", "grok"];
 
 function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }): ReactElement {
   const { t, locale } = useI18n();

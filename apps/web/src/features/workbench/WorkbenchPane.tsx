@@ -24,6 +24,7 @@ import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
 import { ArtifactList } from "../shared/ArtifactCard";
 import { WhiteboardView } from "../whiteboard/WhiteboardView";
 import { ArtifactViewerPane } from "./ArtifactViewerPane";
+import { BtwTabPane } from "./BtwTabPane";
 import { DiffViewerPane } from "./DiffViewerPane";
 import { FileViewerPane } from "./FileViewerPane";
 import { ProjectChangesPane } from "./ProjectChangesPane";
@@ -239,5 +240,7 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
       return <ActivityPane />;
     case "roster":
       return <RosterPaneHost />;
+    case "btw":
+      return <BtwTabPane key={tab.seatId ?? tab.id} groupId={groupId} tab={tab} />;
   }
 });

@@ -1,11 +1,14 @@
-/** `/btw` store: early events, streaming, tool pills, stale ids, stop, dismiss, and reset. */
-import type { BtwStartResult } from "@acr/shared-types";
+/** `/btw` store: early events, streaming, tool pills, stale ids, stop, dismiss, reset, and the tab that owns it. */
+import type { BtwStartResult, CampusSnapshot } from "@acr/shared-types";
 
+import { createInitialWorkbenchState } from "../features/workbench/workbenchReducer";
 import type { DaemonClient } from "../services";
 import { DaemonClientError } from "../services";
 import type { BtwUpdatedEvent } from "./btwStore";
 import { MAX_BTW_TOOL_ACTIVITIES, useBtwStore } from "./btwStore";
+import { installBtwTabSync } from "./btwTabSync";
 import { getClient, installClient } from "./guild/support";
+import { useUiStore } from "./uiStore";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`btwStore: ${message}`);
@@ -217,6 +220,29 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     cancelReply = () => Promise.resolve({ cancelled: false });
     await btw().cancelBtw(SEAT);
     assert(entry()?.phase === "cancelled", "Stop returning { cancelled: false } settles a stranded streaming card");
+    passed += 1;
+
+    // The desktop `/btw` tab owns the side question: a tab dropped for any reason (here the seat retires) cancels it.
+    reset();
+    installBtwTabSync();
+    const uiBefore = useUiStore.getState();
+    try {
+      useUiStore.setState({ workbench: createInitialWorkbenchState() });
+      useUiStore.getState().openWorkbenchTab({ kind: "btw", seatId: SEAT, title: "Grok" }, { preview: false });
+      useUiStore.getState().openWorkbenchTab({ kind: "btw", seatId: "seat-other", title: "Claude" }, { preview: false });
+      void btw().startBtw(SEAT, "tab owned");
+      starts[0]!.resolve({ btwId: "b11", seatId: SEAT, forkedFromSession: false });
+      await tick();
+      btw().applyBtwEvent(event("b11", "streaming", { deltaText: "half" }));
+      useUiStore.getState().moveWorkbenchTab(useUiStore.getState().workbench.groups[0]!.id, `btw:${SEAT}`, useUiStore.getState().workbench.groups[0]!.id, 0);
+      assert(entry()?.phase === "streaming" && cancels.length === 0, "moving the tab keeps the side question running");
+      useUiStore.getState().pruneWorkbenchForSnapshot({ seats: [{ seatId: "seat-other", lifecycleState: "active" }], projects: [] } as unknown as CampusSnapshot);
+      assert(cancels.join() === "b11" && entry() === undefined, "a retired seat's /btw tab closes and cancels its side question");
+      btw().applyBtwEvent(event("b11", "completed", { finalText: "late" }));
+      assert(entry() === undefined, "late events never bring a closed side question back");
+    } finally {
+      useUiStore.setState({ workbench: uiBefore.workbench });
+    }
     passed += 1;
   } finally {
     btw().resetAll();

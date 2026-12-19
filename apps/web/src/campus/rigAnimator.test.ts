@@ -197,7 +197,8 @@ function testManifestCalibrationAndPersonalities(manifest: RigManifest): void {
   const gemini = manifest.characters.gemini;
   const claude = manifest.characters.claude;
   const gpt = manifest.characters.gpt;
-  assert(gemini !== undefined && claude !== undefined && gpt !== undefined, "all 3 CrossPets must exist");
+  const grok = manifest.characters.grok;
+  assert(gemini !== undefined && claude !== undefined && gpt !== undefined && grok !== undefined, "all 4 CrossPets must exist");
 
   // Phase 0: back-view zOrder tucks tails and the far wing behind backTorso. The near wing grows from the back that faces the viewer.
   assert(
@@ -465,10 +466,10 @@ function testBlinkAndExpressionStateMachine(manifest: RigManifest): void {
   assert((opacities.sleep ?? 0) > 0.85, `loaded sleep overlay must activate, got ${String(opacities.sleep)}`);
   rigWithOverlay.destroy();
 
-  // 5. Production rigs.json wires all 5 Phase 4 eye expressions + 3 arm variants for gemini/claude/gpt.
+  // 5. Production rigs.json wires all 5 Phase 4 eye expressions + 3 arm variants for gemini/claude/gpt/grok.
   const requiredExprs = ["blink", "sleep", "happy", "alert", "focused"] as const;
   const requiredArms = ["backArmNear", "backArmFar", "openArmNear"] as const;
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const ch = manifest.characters[id];
     assert(ch !== undefined, `missing character "${id}" in rigs.json`);
     const loadedFiles = new Set<string>();
@@ -683,7 +684,7 @@ function testEyeOverlayRimIsolation(manifest: RigManifest): void {
   const neon = lighting.sampleCharacterLight({ x: 0.9, y: 0, z: 0.2 }, createNeutralLightSample());
   assert(neon.rimR + neon.rimG + neon.rimB > 0.5, "test light must cast a strong neon rim");
 
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
@@ -842,6 +843,20 @@ const HAND_CENTROID: Readonly<Record<string, Readonly<Record<HandArt, readonly [
     sipArm: [0.56, 0.21],
     holdArm: [0.5, 0.76],
   },
+  grok: {
+    armNear: [0.726, 0.682],
+    armFar: [0.705, 0.661],
+    openArmNear: [0.712, 0.677],
+    backArmNear: [0.700, 0.704],
+    backArmFar: [0.692, 0.709],
+    raisedArmNear: [0.337, 0.238],
+    raisedArmFar: [0.673, 0.245],
+    raisedBackArmNear: [0.677, 0.229],
+    raisedBackArmFar: [0.312, 0.224],
+    mouthArm: [0.755, 0.256],
+    sipArm: [0.719, 0.231],
+    holdArm: [0.6, 0.72],
+  },
 };
 
 interface HandProbe {
@@ -877,7 +892,7 @@ function testHandsStayInFront(manifest: RigManifest): void {
   const styles = ["typing", "reading", "sketching", "writing"] as const;
   const visits = ["sip", "lounge", "play", "admire"] as const;
   const seen = new Set<string>();
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const cases: { label: string; frame: Partial<RigFrameInput>; cheer?: boolean; mini?: boolean; emote?: RigEmote }[] = [
@@ -973,7 +988,7 @@ function testHandsStayInFront(manifest: RigManifest): void {
 
 /** Requested emotes play once, show on her face, and stop when she is picked up. */
 function testRequestedEmotes(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
@@ -1003,7 +1018,7 @@ function testRequestedEmotes(manifest: RigManifest): void {
 
 /** Overhead arms, the hand at the mouth and the held cup (art package ART1). */
 function testOverheadMouthAndCup(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const make = (): RigAnimator => createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
@@ -1161,7 +1176,7 @@ function testSplitRaisedArm(manifest: RigManifest): void {
  * drawing to the next; a yawn keeps the empty hand at the mouth.
  */
 function testSipArmHoldsTheCup(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     testSipArmOf(manifest, id, spec);
@@ -1251,7 +1266,7 @@ function testSipArmOf(manifest: RigManifest, id: string, spec: RigCharacterSpec)
 }
 
 function testOpenPalmRaiseInFront(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const raiseDeg = spec.armVariants.openArmNear?.raiseDeg ?? null;
@@ -1765,7 +1780,7 @@ function testCharacterLayerFallbackReturnIntegration(manifest: RigManifest): voi
 }
 
 function testWorkAndMiniArms(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt"]) {
+  for (const id of ["gemini", "claude", "gpt", "grok"]) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id} rig`);
     for (const back of [false, true]) {
@@ -1815,7 +1830,7 @@ function testWorkAndMiniArms(manifest: RigManifest): void {
 }
 
 /** Lowest point of the chin in each head cutout (measured from the art, normalized, y-down). */
-const CHIN: Record<string, readonly [number, number]> = { gemini: [0.63, 0.88], claude: [0.64, 0.82], gpt: [0.64, 0.875] };
+const CHIN: Record<string, readonly [number, number]> = { gemini: [0.63, 0.88], claude: [0.64, 0.82], gpt: [0.64, 0.875], grok: [0.64, 0.84] };
 /** Rig px between the chin and the middle of a working hand: less, and the fist props up the jaw. */
 const CHIN_CLEARANCE_PX = 20;
 
@@ -1825,7 +1840,7 @@ function testWorkingHandsClearTheChin(manifest: RigManifest): void {
   for (const workStyle of ["typing", "reading", "sketching", "writing"] as const) {
     for (const seatedPose of [true, false]) cases.push({ label: `${workStyle} ${seatedPose ? "seated" : "standing"}`, frame: { mood: "running_turn", station: { seatedPose, workStyle } } });
   }
-  for (const id of ["gemini", "claude", "gpt"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const [chinX, chinY] = CHIN[id]!;

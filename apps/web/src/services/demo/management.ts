@@ -12,6 +12,7 @@ const defaults = [
   ["preset-gpt", "GPT (Codex)", "codex", "gpt", ""],
   ["preset-claude", "Claude (Claude Code)", "claude_code", "claude", ""],
   ["preset-gemini", "Gemini (ACP)", "acp", "gemini", ""],
+  ["preset-grok", "Grok (grok)", "grok", "grok", ""],
 ] as const;
 
 function nameOf(value: string): string {

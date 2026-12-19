@@ -1,6 +1,7 @@
 import { resolveShortcutChord, runIdeShortcut } from "../palette/useIdeShortcuts";
 import { parsePersistedUi, parsePersistedWorkbench, useUiStore } from "../../stores/uiStore";
 import {
+  btwTabSeatIds,
   closeAllTabs,
   closeOtherTabs,
   closeTab,
@@ -21,6 +22,7 @@ import {
   splitTabRight,
   switchTabKind,
   toggleSoloGroup,
+  withoutEphemeralTabs,
 } from "./workbenchReducer";
 import {
   clearWorkbenchScrollSnapshots,
@@ -30,7 +32,7 @@ import {
   shouldBypassSavedScrollForFocus,
   workbenchScrollTabKey,
 } from "./workbenchScroll";
-import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX, parseDiffSource } from "./workbenchTypes";
+import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX, isEphemeralWorkbenchTabKind, parseDiffSource } from "./workbenchTypes";
 import type { OpenWorkbenchTabInput } from "./workbenchReducer";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -499,6 +501,41 @@ export function runWorkbenchReducerTests(): { passed: number } {
     const sanitized = parsePersistedWorkbench(JSON.stringify({ mode: "docked", groups: [{ id: "group-1", activeTabId: "keep", weight: 1, tabs: bad }] }), 480);
     assert(sanitized.groups[0]?.tabs.map((tab) => tab.id).join() === "keep", "diff tabs missing a valid source, project, or turn seat are dropped");
     assert(parseDiffSource({ kind: "commit", sha: "not a sha" }) === null && parseDiffSource({ kind: "commit", sha: "ABCDEF12" })?.kind === "commit", "commit shas are validated");
+    passed += 1;
+  }
+
+  // 11. `/btw` tabs: one per seat, session-only (never persisted or restored), and never a conversation of their own.
+  {
+    const btw = (seatId: string): OpenWorkbenchTabInput => ({ kind: "btw", seatId, title: seatId });
+    let state = openTab(createInitialWorkbenchState(), { kind: "seat_chat", seatId: "s1", title: "Gemini" }, { preview: false });
+    state = openTab(state, btw("s1"), { preview: false });
+    state = openTab(state, btw("s1"), { preview: false });
+    state = openTab(state, btw("s2"), { preview: false });
+    const tabs = state.groups[0]!.tabs;
+    assert(tabs.filter((tab) => tab.kind === "btw").map((tab) => tab.id).join() === "btw:s1,btw:s2", "each seat reuses its single /btw tab");
+    assert(state.groups[0]!.activeTabId === "btw:s2", "asking focuses the seat's /btw tab");
+    assert([...btwTabSeatIds(state)].sort().join() === "s1,s2", "btw seats are tracked per tab");
+    assert(isEphemeralWorkbenchTabKind("btw") && !isEphemeralWorkbenchTabKind("seat_chat"), "only /btw tabs are session-only");
+
+    const saved = withoutEphemeralTabs(state);
+    assert(saved.groups.length === 1 && saved.groups[0]!.tabs.map((tab) => tab.id).join() === "seat:s1", "saving drops /btw tabs");
+    assert(saved.groups[0]!.activeTabId === "seat:s1", "the active tab falls back to the conversation");
+    assert(withoutEphemeralTabs(saved) === saved, "a workbench without /btw tabs saves as is");
+    const onlyBtw = withoutEphemeralTabs(openTab(createInitialWorkbenchState(), btw("s3"), { preview: false }));
+    assert(onlyBtw.mode === "closed" && onlyBtw.groups.length === 0, "a workbench holding only /btw tabs saves closed");
+    const split = splitTabRight(openTab(createInitialWorkbenchState(), btw("s4"), { preview: false }));
+    assert(withoutEphemeralTabs(split).groups.length === 0, "split /btw columns all drop out");
+
+    const chatTarget = resolveActiveConversationTarget(state);
+    assert(chatTarget?.kind === "seat" && chatTarget.seatId === "s1", "an open conversation still wins over a focused /btw tab");
+    const alone = resolveActiveConversationTarget(openTab(createInitialWorkbenchState(), btw("s5"), { preview: false }));
+    assert(alone?.kind === "seat" && alone.seatId === "s5", "a lone /btw tab still targets its seat for seat actions");
+
+    const restored = parsePersistedWorkbench(
+      JSON.stringify({ mode: "docked", activeGroupId: "group-1", groups: [{ id: "group-1", activeTabId: "btw:s1", weight: 1, tabs: [{ id: "btw:s1", kind: "btw", title: "s1", seatId: "s1" }, { id: "keep", kind: "roster", title: "Roster" }] }] }),
+      480,
+    );
+    assert(restored.groups[0]?.tabs.map((tab) => tab.id).join() === "keep" && restored.groups[0]?.activeTabId === "keep", "stored /btw tabs are never restored");
     passed += 1;
   }
 

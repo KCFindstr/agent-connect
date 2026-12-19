@@ -205,6 +205,10 @@ const DEMO_MODEL_OPTIONS = {
     ["gemini-3.1-pro", "Gemini 3.1 Pro", ["low", "medium", "high"], "high"],
     ["gemini-3-flash", "Gemini 3 Flash", ["minimal", "low", "medium", "high"], "medium"],
   ],
+  grok: [
+    ["grok-4.7", "Grok 4.7", ["medium", "high", "xhigh"], "high"],
+    ["grok-4.7-build-fast", "Grok 4.7 Build Fast", ["medium", "high"], "medium"],
+  ],
 } as const;
 
 function demoModels(harness: keyof typeof DEMO_MODEL_OPTIONS): HarnessHealth["models"] {
@@ -523,12 +527,15 @@ function demoHarnessHealth(): HarnessHealth[] {
     ["codex", "Codex", "0.177.1", "ChatGPT Pro"],
     ["claude_code", "Claude Code", "2.1.346", "Claude Max"],
     ["acp", "Antigravity (agy)", "1.5.30", "Google AI Pro"],
+    ["grok", "Grok (grok)", "1.0.116", "SuperGrok"],
   ] as const;
   return harnesses.map(([harness, displayName, version, accountLabel]) => ({
     harness, displayName, version, testedVersion: version, minimumVersion: version,
     smartApproval: { available: true, reason: null }, approvalModeEffects: demoApprovalModeEffects(harness),
     projectFilesIsolated: harness !== "acp", windowsSandbox: harness === "codex" ? "missing" : "not_applicable",
-    displayPath: null, state: "ready", auth: "signed_in", accountLabel, reasonCode: null, checkedAt,
+    displayPath: null, state: "ready", auth: "signed_in", accountLabel, checkedAt,
+    // Grok approvals stay off until its config opts in, so the demo shows that advisory.
+    reasonCode: harness === "grok" ? "GROK_PERMISSION_APPROVALS_DISABLED" : null,
     quota: harness === "acp"
       ? [
           { label: "gemini-weekly", usedPercent: 83, windowMinutes: 10080, resetsAt: null },
@@ -536,6 +543,8 @@ function demoHarnessHealth(): HarnessHealth[] {
           { label: "3p-weekly", usedPercent: 0, windowMinutes: 10080, resetsAt: null },
           { label: "3p-5h", usedPercent: 0, windowMinutes: 300, resetsAt: null },
         ]
+      : harness === "grok"
+        ? []
       : harness === "claude_code"
         ? [
             { label: "five_hour", usedPercent: 18, windowMinutes: 300, resetsAt: null },
@@ -1491,7 +1500,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           forkedFromSession,
         });
         const chunks = [
-          "Checked `src/config.ts` in a read-only fork — ",
+          "Checked `src/config.ts` in a read-only fork: ",
           `regarding **${trimmed.slice(0, 80)}**:\n\n`,
           "- Default retry attempts are set to `3` with a `1500ms` timeout.\n",
           "- No files or active turns were modified.",

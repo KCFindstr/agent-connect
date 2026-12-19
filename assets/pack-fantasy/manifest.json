@@ -9,13 +9,13 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 174,
-    "totalBytes": 9281796,
+    "totalWebpCount": 202,
+    "totalBytes": 9748140,
     "countsByCategory": {
-      "characters": 89,
+      "characters": 116,
       "tiles": 8,
       "furniture": 67,
-      "portraits": 3,
+      "portraits": 4,
       "icons": 7
     }
   },
@@ -732,6 +732,222 @@
         "height": 223,
         "bytes": 40658,
         "sha256": "72a0e561198537d5"
+      },
+      {
+        "id": "grok_armFar",
+        "file": "characters/grok/armFar.webp",
+        "width": 227,
+        "height": 180,
+        "bytes": 10502,
+        "sha256": "0fbe0b572a1df405"
+      },
+      {
+        "id": "grok_armNear",
+        "file": "characters/grok/armNear.webp",
+        "width": 227,
+        "height": 174,
+        "bytes": 10142,
+        "sha256": "f068645f29875fbb"
+      },
+      {
+        "id": "grok_backArmFar",
+        "file": "characters/grok/backArmFar.webp",
+        "width": 205,
+        "height": 177,
+        "bytes": 9646,
+        "sha256": "d6f76cc6f067e868"
+      },
+      {
+        "id": "grok_backArmNear",
+        "file": "characters/grok/backArmNear.webp",
+        "width": 205,
+        "height": 177,
+        "bytes": 9524,
+        "sha256": "178476ea9926328f"
+      },
+      {
+        "id": "grok_backHair",
+        "file": "characters/grok/backHair.webp",
+        "width": 362,
+        "height": 260,
+        "bytes": 26840,
+        "sha256": "2e99ddf4ed325d35"
+      },
+      {
+        "id": "grok_backHead",
+        "file": "characters/grok/backHead.webp",
+        "width": 310,
+        "height": 330,
+        "bytes": 29716,
+        "sha256": "14d7f4365157c1fa"
+      },
+      {
+        "id": "grok_backLeg",
+        "file": "characters/grok/backLeg.webp",
+        "width": 108,
+        "height": 288,
+        "bytes": 7354,
+        "sha256": "fafa29474f577b48"
+      },
+      {
+        "id": "grok_backTorso",
+        "file": "characters/grok/backTorso.webp",
+        "width": 244,
+        "height": 225,
+        "bytes": 17372,
+        "sha256": "c3e322d41727812e"
+      },
+      {
+        "id": "grok_cup",
+        "file": "characters/grok/cup.webp",
+        "width": 101,
+        "height": 87,
+        "bytes": 5282,
+        "sha256": "1e666e1faee5083d"
+      },
+      {
+        "id": "grok_drag",
+        "file": "characters/grok/drag.webp",
+        "width": 295,
+        "height": 480,
+        "bytes": 49328,
+        "sha256": "bc749c72bd87cca1"
+      },
+      {
+        "id": "grok_eye_alert",
+        "file": "characters/grok/eye_alert.webp",
+        "width": 156,
+        "height": 96,
+        "bytes": 6394,
+        "sha256": "30ba17298a839417"
+      },
+      {
+        "id": "grok_eye_blink",
+        "file": "characters/grok/eye_blink.webp",
+        "width": 156,
+        "height": 96,
+        "bytes": 5024,
+        "sha256": "670b11ec8e1a7945"
+      },
+      {
+        "id": "grok_eye_focused",
+        "file": "characters/grok/eye_focused.webp",
+        "width": 156,
+        "height": 96,
+        "bytes": 5810,
+        "sha256": "5b4bec766549471d"
+      },
+      {
+        "id": "grok_eye_happy",
+        "file": "characters/grok/eye_happy.webp",
+        "width": 156,
+        "height": 96,
+        "bytes": 5278,
+        "sha256": "88afd6d68bc3d78c"
+      },
+      {
+        "id": "grok_eye_sleep",
+        "file": "characters/grok/eye_sleep.webp",
+        "width": 156,
+        "height": 96,
+        "bytes": 5010,
+        "sha256": "1982f2b2e8012fff"
+      },
+      {
+        "id": "grok_head",
+        "file": "characters/grok/head.webp",
+        "width": 300,
+        "height": 310,
+        "bytes": 26302,
+        "sha256": "05dafe4a016e76bc"
+      },
+      {
+        "id": "grok_holdArm",
+        "file": "characters/grok/holdArm.webp",
+        "width": 248,
+        "height": 233,
+        "bytes": 13300,
+        "sha256": "414ff8f33ad1732c"
+      },
+      {
+        "id": "grok_legFar",
+        "file": "characters/grok/legFar.webp",
+        "width": 138,
+        "height": 288,
+        "bytes": 8480,
+        "sha256": "c320557dcb283ee9"
+      },
+      {
+        "id": "grok_legNear",
+        "file": "characters/grok/legNear.webp",
+        "width": 140,
+        "height": 288,
+        "bytes": 8460,
+        "sha256": "82acfc52a1b8cac4"
+      },
+      {
+        "id": "grok_mouthArm",
+        "file": "characters/grok/mouthArm.webp",
+        "width": 249,
+        "height": 225,
+        "bytes": 12072,
+        "sha256": "0cd0b797719ac7ec"
+      },
+      {
+        "id": "grok_openArmNear",
+        "file": "characters/grok/openArmNear.webp",
+        "width": 235,
+        "height": 174,
+        "bytes": 11204,
+        "sha256": "c571802d5404c6df"
+      },
+      {
+        "id": "grok_raisedArmFar",
+        "file": "characters/grok/raisedArmFar.webp",
+        "width": 191,
+        "height": 275,
+        "bytes": 11112,
+        "sha256": "d646278d3aa4fd9d"
+      },
+      {
+        "id": "grok_raisedArmNear",
+        "file": "characters/grok/raisedArmNear.webp",
+        "width": 181,
+        "height": 277,
+        "bytes": 11314,
+        "sha256": "288c58ef0215c820"
+      },
+      {
+        "id": "grok_raisedBackArmFar",
+        "file": "characters/grok/raisedBackArmFar.webp",
+        "width": 182,
+        "height": 265,
+        "bytes": 9918,
+        "sha256": "4fd240197be0f42d"
+      },
+      {
+        "id": "grok_raisedBackArmNear",
+        "file": "characters/grok/raisedBackArmNear.webp",
+        "width": 187,
+        "height": 265,
+        "bytes": 10236,
+        "sha256": "9c40ff36e0084dc3"
+      },
+      {
+        "id": "grok_sipArm",
+        "file": "characters/grok/sipArm.webp",
+        "width": 353,
+        "height": 192,
+        "bytes": 13836,
+        "sha256": "c875e387ff500796"
+      },
+      {
+        "id": "grok_torso",
+        "file": "characters/grok/torso.webp",
+        "width": 285,
+        "height": 267,
+        "bytes": 22116,
+        "sha256": "ec62ccb5099a4cbd"
       }
     ],
     "tiles": [
@@ -1362,6 +1578,14 @@
         "height": 512,
         "bytes": 83104,
         "sha256": "ec45440ca8e5ec17"
+      },
+      {
+        "id": "portrait_grok",
+        "file": "portraits/portrait_grok.webp",
+        "width": 512,
+        "height": 512,
+        "bytes": 104772,
+        "sha256": "d92570f72ab6a60d"
       }
     ],
     "icons": [

@@ -26,6 +26,7 @@ import {
   splitTabRight,
   switchTabKind,
   toggleSoloGroup,
+  withoutEphemeralTabs,
   type OpenWorkbenchTabInput,
   type OpenWorkbenchTabOptions,
 } from "../features/workbench/workbenchReducer";
@@ -33,6 +34,7 @@ import { isWorkbenchVisible } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
 import { pruneWorkbenchScrollSnapshots, workbenchScrollTabKey } from "../features/workbench/workbenchScroll";
 import {
+  isEphemeralWorkbenchTabKind,
   isWorkbenchMode,
   isWorkbenchTabKind,
   parseDiffSource,
@@ -394,7 +396,8 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
   const id = boundedOptStr(record.id, 160);
   const kind = record.kind;
   const title = typeof record.title === "string" && record.title.length <= 200 ? record.title : "";
-  if (!id || !isWorkbenchTabKind(kind)) return null;
+  // Session-only tabs (`/btw`) are never restored, even from storage written by another build.
+  if (!id || !isWorkbenchTabKind(kind) || isEphemeralWorkbenchTabKind(kind)) return null;
   const seatId = boundedOptStr(record.seatId, 160);
   const childId = boundedOptStr(record.childId, 160);
   const projectId = boundedOptStr(record.projectId, 160);
@@ -524,9 +527,10 @@ export function loadPersistedWorkbench(dockedWidthPx: number): WorkbenchState {
   }
 }
 
-function savePersistedWorkbench(workbench: WorkbenchState): void {
+function savePersistedWorkbench(live: WorkbenchState): void {
   try {
     if (typeof window === "undefined") return;
+    const workbench = withoutEphemeralTabs(live);
     const payload = {
       mode: workbench.mode,
       groups: workbench.groups.map((group) => ({

@@ -119,6 +119,7 @@ export type {
 
 export { MAX_BTW_TOOL_ACTIVITIES, askBtw, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
 export type { BtwActions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
+export { installBtwTabSync, openBtwWorkbenchTab } from "./btwTabSync";
 
 export * from "./selectors";
 export * from "./hooks";
