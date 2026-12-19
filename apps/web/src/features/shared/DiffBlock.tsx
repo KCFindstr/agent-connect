@@ -278,6 +278,7 @@ function SplitCell({ side, line, tokens, reveal, commentable, selected, commente
         data-side={side}
         data-kind={kind}
         data-cell-line={target ?? undefined}
+        data-file-line={number ?? undefined}
         data-selected={selected ? "true" : undefined}
       >
         {tokens && line?.text ? <DiffTokens tokens={tokens} reveal={reveal} /> : " "}
@@ -355,6 +356,7 @@ function isWideCodePoint(cp: number): boolean {
     (cp <= 0x115f ||
       cp === 0x2329 ||
       cp === 0x232a ||
+      (cp >= 0x2600 && cp <= 0x27bf) ||
       (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
       (cp >= 0xac00 && cp <= 0xd7a3) ||
       (cp >= 0xf900 && cp <= 0xfaff) ||
@@ -362,6 +364,7 @@ function isWideCodePoint(cp: number): boolean {
       (cp >= 0xfe30 && cp <= 0xfe6f) ||
       (cp >= 0xff00 && cp <= 0xff60) ||
       (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faff) ||
       cp >= 0x20000)
   );
 }

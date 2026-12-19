@@ -14,7 +14,7 @@ const ADDITIVE_NEXT: MigrationStep = MigrationStep {
           ALTER TABLE messages ADD COLUMN future_note TEXT;
           ALTER TABLE messages ADD COLUMN future_flag INTEGER NOT NULL DEFAULT 7;
           CREATE INDEX future_messages ON messages(future_note);",
-    min_app_version: "0.1.1",
+    min_app_version: "0.1.0",
 };
 const BREAKING_NEXT: MigrationStep = MigrationStep {
     version: SCHEMA_VERSION + 2,

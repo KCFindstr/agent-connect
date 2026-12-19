@@ -43,6 +43,29 @@ fn validate_axial_rot(rot: u8) -> CoreResult<()> {
     Ok(())
 }
 
+fn build_edit_contains_wall(edit: &BuildEditRequest) -> bool {
+    match edit {
+        BuildEditRequest::SetWall { .. } | BuildEditRequest::RemoveWall { .. } => true,
+        BuildEditRequest::Batch { edits, .. } => edits.iter().any(build_edit_contains_wall),
+        BuildEditRequest::PlaceObject { .. }
+        | BuildEditRequest::MoveObject { .. }
+        | BuildEditRequest::RemoveObject { .. }
+        | BuildEditRequest::SetTile { .. }
+        | BuildEditRequest::RemoveTile { .. }
+        | BuildEditRequest::RestoreOrphanedProject { .. }
+        | BuildEditRequest::UnassignDeskProject { .. } => false,
+    }
+}
+
+fn stored_payload_contains_wall(payload: &StoredBuildUndoPayload) -> bool {
+    match payload {
+        StoredBuildUndoPayload::WithSnapshot { inverse, .. } => build_edit_contains_wall(inverse),
+        StoredBuildUndoPayload::LayoutImport { layout_inverse } => {
+            build_edit_contains_wall(layout_inverse)
+        }
+    }
+}
+
 fn build_edit_can_grow_layout(edit: &BuildEditRequest) -> bool {
     match edit {
         BuildEditRequest::SetTile { .. }
@@ -2248,58 +2271,123 @@ impl SqliteStore {
         now: chrono::DateTime<Utc>,
     ) -> CoreResult<BuildUndoEntry> {
         const MAX_BUILD_UNDO_ENTRIES: i64 = 500;
-        let inverse_json = serde_json::to_string(&stored_payload)?;
-        let res = sqlx::query(
-            "INSERT INTO build_undo_log (description, inverse_request_json, created_at, created_at_ms)
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(&description)
-        .bind(&inverse_json)
-        .bind(now.to_rfc3339())
-        .bind(now.timestamp_millis())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(format!("failed persisting build_undo_log entry: {e}")))?;
-        let row_id = res.last_insert_rowid();
-
-        sqlx::query(
-            "DELETE FROM build_undo_log
-             WHERE id <= COALESCE(
-                 (SELECT id FROM build_undo_log ORDER BY id DESC LIMIT 1 OFFSET ?),
-                 0
+        let is_wall_log = stored_payload_contains_wall(&stored_payload);
+        let max_existing_ms: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(ts) FROM (
+                 SELECT MAX(created_at_ms) AS ts FROM build_undo_log
+                 UNION ALL
+                 SELECT MAX(created_at_ms) AS ts FROM town_wall_undo_log
              )",
         )
-        .bind(MAX_BUILD_UNDO_ENTRIES)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| CoreError::Storage(format!("failed trimming build_undo_log: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("failed reading build undo watermark: {e}")))?;
+        let created_at_ms = match max_existing_ms {
+            Some(prev) => now.timestamp_millis().max(prev.saturating_add(1)),
+            None => now.timestamp_millis(),
+        };
+        let inverse_json = serde_json::to_string(&stored_payload)?;
+        let insert_sql = if is_wall_log {
+            "INSERT INTO town_wall_undo_log (description, inverse_request_json, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?)"
+        } else {
+            "INSERT INTO build_undo_log (description, inverse_request_json, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?)"
+        };
+        let res = sqlx::query(insert_sql)
+            .bind(&description)
+            .bind(&inverse_json)
+            .bind(now.to_rfc3339())
+            .bind(created_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!("failed persisting build undo log entry: {e}"))
+            })?;
+        let row_id = res.last_insert_rowid();
 
+        let cutoff_ms: Option<i64> = sqlx::query_scalar(
+            "SELECT created_at_ms FROM (
+                 SELECT created_at_ms FROM build_undo_log
+                 UNION ALL
+                 SELECT created_at_ms FROM town_wall_undo_log
+             )
+             ORDER BY created_at_ms DESC
+             LIMIT 1 OFFSET ?",
+        )
+        .bind(MAX_BUILD_UNDO_ENTRIES)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed computing build undo cutoff: {e}")))?;
+        if let Some(cutoff_ms) = cutoff_ms {
+            sqlx::query("DELETE FROM build_undo_log WHERE created_at_ms <= ?")
+                .bind(cutoff_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(format!("failed trimming build_undo_log: {e}")))?;
+            sqlx::query("DELETE FROM town_wall_undo_log WHERE created_at_ms <= ?")
+                .bind(cutoff_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    CoreError::Storage(format!("failed trimming town_wall_undo_log: {e}"))
+                })?;
+        }
+
+        let undo_id = if is_wall_log {
+            format!("undo-wall-{row_id}")
+        } else {
+            format!("undo-{row_id}")
+        };
         Ok(BuildUndoEntry {
-            undo_id: format!("undo-{row_id}"),
+            undo_id,
             description,
             inverse,
             created_at: now,
         })
     }
 
-    /// Atomically applies the latest durable `build_undo_log` inverse edit, restores exact prior
-    /// `orphaned_at` timestamps for every affected project, and consumes its log row inside ONE
-    /// SQLite transaction so undo survives restarts and never drifts (P1-18, #5).
+    /// Atomically applies the latest durable build undo inverse edit (comparing `build_undo_log`
+    /// and `town_wall_undo_log`), restores exact prior `orphaned_at` timestamps for every affected
+    /// project, and consumes its log row inside ONE SQLite transaction so undo survives restarts
+    /// and never drifts (P1-18, #5).
     pub async fn undo_last_build_edit(&self) -> CoreResult<Option<BuildUndoEntry>> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let row = sqlx::query(
-            "SELECT id, description, inverse_request_json, created_at
-             FROM build_undo_log ORDER BY id DESC LIMIT 1",
+        let base_row = sqlx::query(
+            "SELECT id, description, inverse_request_json, created_at, created_at_ms
+             FROM build_undo_log ORDER BY created_at_ms DESC, id DESC LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let Some(row) = row else {
-            return Ok(None);
+        let wall_row = sqlx::query(
+            "SELECT id, description, inverse_request_json, created_at, created_at_ms
+             FROM town_wall_undo_log ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let (row, from_wall_log) = match (base_row, wall_row) {
+            (None, None) => return Ok(None),
+            (Some(b), None) => (b, false),
+            (None, Some(w)) => (w, true),
+            (Some(b), Some(w)) => {
+                let b_ms: i64 = b
+                    .try_get("created_at_ms")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let w_ms: i64 = w
+                    .try_get("created_at_ms")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                if w_ms >= b_ms {
+                    (w, true)
+                } else {
+                    (b, false)
+                }
+            }
         };
         let id: i64 = row
             .try_get("id")
@@ -2498,19 +2586,29 @@ impl SqliteStore {
                 .await
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
-        sqlx::query("DELETE FROM build_undo_log WHERE id = ?")
+        let delete_sql = if from_wall_log {
+            "DELETE FROM town_wall_undo_log WHERE id = ?"
+        } else {
+            "DELETE FROM build_undo_log WHERE id = ?"
+        };
+        sqlx::query(delete_sql)
             .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(|e| {
-                CoreError::Storage(format!("failed consuming build_undo_log entry: {e}"))
+                CoreError::Storage(format!("failed consuming build undo log entry: {e}"))
             })?;
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        let undo_id = if from_wall_log {
+            format!("undo-wall-{id}")
+        } else {
+            format!("undo-{id}")
+        };
         Ok(Some(BuildUndoEntry {
-            undo_id: format!("undo-{id}"),
+            undo_id,
             description,
             inverse,
             created_at,

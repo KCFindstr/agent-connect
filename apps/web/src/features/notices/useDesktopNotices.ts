@@ -424,6 +424,7 @@ function pendingMatchesTurn(pending: PendingIncoming, turnId?: string): boolean 
 /** True only when the thread is still active on the same turn that produced `pending` (not a newer turn). */
 function isPendingTurnStillActive(snapshot: CampusSnapshot | null, threadKey: string, pending: PendingIncoming): boolean {
   if (!isThreadTurnActive(snapshot, threadKey)) return false;
+  if (threadKey.startsWith("child:")) return true;
   if (!pending.turnId) return true;
   const activeTurnId = activeTurnIdForThread(snapshot, threadKey);
   return !activeTurnId || activeTurnId === pending.turnId;

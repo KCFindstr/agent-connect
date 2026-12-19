@@ -105,9 +105,10 @@ export function runDiffInlineModelTests(): { passed: number } {
     assert(addedNl[2]?.kind === "notice" && addedNl[2].old?.index === 2 && addedNl[2].new === null, "old-side no-newline marker stays on old side");
     const removedNl = buildSplitRows(parseUnifiedDiffLines("@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file"));
     assert(removedNl[2]?.kind === "notice" && removedNl[2].old === null && removedNl[2].new?.index === 3, "new-side no-newline marker stays on new side");
-    // Tab-stop and CJK column width estimation.
+    // Tab-stop, CJK, and emoji column width estimation.
     assert(displayColumns("\tab") === 6 && displayColumns("a\tb") === 5, "tabs advance to 4-column stops");
     assert(displayColumns("中文a") === 5, "CJK glyphs count as 2 columns");
+    assert(displayColumns("😀a") === 3, "wide emoji count as 2 columns");
     passed += 1;
   }
 

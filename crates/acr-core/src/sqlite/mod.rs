@@ -559,9 +559,9 @@ const MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         version: 3,
         name: "0003_town_walls",
-        sql: "CREATE TABLE IF NOT EXISTS town_walls (side TEXT NOT NULL CHECK (side IN ('nw', 'ne')), slot INTEGER NOT NULL, style TEXT NOT NULL, PRIMARY KEY (side, slot));",
-        // Wall edits persist `BuildEditRequest::SetWall` inside `build_undo_log`, which older 0.1.0 builds cannot deserialize.
-        min_app_version: "0.1.1",
+        sql: "CREATE TABLE IF NOT EXISTS town_walls (side TEXT NOT NULL CHECK (side IN ('nw', 'ne')), slot INTEGER NOT NULL, style TEXT NOT NULL, PRIMARY KEY (side, slot));
+              CREATE TABLE IF NOT EXISTS town_wall_undo_log (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, inverse_request_json TEXT NOT NULL, created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+        min_app_version: "0.1.0",
     },
 ];
 

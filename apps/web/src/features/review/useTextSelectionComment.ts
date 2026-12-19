@@ -29,6 +29,15 @@ function lineNumber(line: Element | null): number {
   return Number.isSafeInteger(value) && value > 0 ? value : 1;
 }
 
+function hasHunkGapBetween(prevRow: Element | null, curRow: Element | null): boolean {
+  if (!prevRow || !curRow || prevRow === curRow) return false;
+  for (let node = prevRow.nextElementSibling; node && node !== curRow; node = node.nextElementSibling) {
+    const kind = node.getAttribute("data-kind");
+    if (kind === "hunk" || kind === "header") return true;
+  }
+  return false;
+}
+
 function extractSameSideSplitText(
   container: HTMLElement,
   firstLine: Element,
@@ -46,9 +55,19 @@ function extractSameSideSplitText(
   const from = Math.min(startIndex, endIndex);
   const to = Math.max(startIndex, endIndex);
   const lines: string[] = [];
+  let prevRow: Element | null = null;
+  let prevFileLine: number | null = null;
   for (let i = from; i <= to; i += 1) {
     const cell = cells[i]!;
     if (cell.getAttribute("data-kind") === "empty") continue;
+    const curRow = cell.closest(".rc-diff-row");
+    const rawFileLine = cell.getAttribute("data-file-line");
+    const parsedLine = rawFileLine !== null ? Number(rawFileLine) : Number.NaN;
+    const curFileLine = Number.isSafeInteger(parsedLine) ? parsedLine : null;
+    const lineJump = prevFileLine !== null && curFileLine !== null && curFileLine > prevFileLine + 1;
+    if (lines.length > 0 && (lineJump || hasHunkGapBetween(prevRow, curRow))) {
+      lines.push("...");
+    }
     if (cell === firstLine && cell.contains(startContainer)) {
       const part = document.createRange();
       part.selectNodeContents(cell);
@@ -62,6 +81,8 @@ function extractSameSideSplitText(
     } else {
       lines.push(cell.textContent ?? "");
     }
+    prevRow = curRow;
+    prevFileLine = curFileLine;
   }
   return lines.join("\n");
 }

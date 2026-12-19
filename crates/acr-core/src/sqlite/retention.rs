@@ -119,6 +119,7 @@ impl SqliteStore {
             ("reward_events", "created_at"),
             ("seat_creation_requests", "NULL"),
             ("tool_calls", "started_at"),
+            ("town_wall_undo_log", "created_at"),
             ("turn_file_changes", "NULL"),
             ("turn_models", "hs.created_at"),
             ("usage_samples", "observed_at"),
