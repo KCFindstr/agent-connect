@@ -983,29 +983,6 @@ mod tests {
         let (session, _channels) = fake_driver.spawn_session(plan).await.unwrap();
         let mut live_fence = session.fence().clone();
         live_fence.harness_session_id = Some("live-sess-123".into());
-        // Persist and bind the same connection in `harness_sessions` so invalidation must block
-        // BOTH the persisted resume tuple AND the live-session fallback.
-        daemon
-            .store()
-            .record_harness_session(
-                &live_fence.connection_id,
-                &seat.seat_id,
-                seat.harness,
-                "1.0.0",
-                "schema",
-                None,
-                &current_cwd,
-                acr_core::domain::TrustProfile::Untrusted,
-                None,
-                live_fence.conn_gen,
-            )
-            .await
-            .unwrap();
-        daemon
-            .store()
-            .bind_harness_session_id(&live_fence.connection_id, "live-sess-123")
-            .await
-            .unwrap();
         let briefing = daemon
             .runtime()
             .seat_briefing(&seat.seat_id)
@@ -1028,7 +1005,7 @@ mod tests {
             },
         );
 
-        // 1) Valid live session with matching cwd & trust is eligible for /btw fork.
+        // 1) Valid live-only session (no persisted harness_sessions row yet) is eligible for /btw fork.
         let valid_started = daemon
             .start_btw_question(
                 &Principal::Desktop,
@@ -1040,10 +1017,32 @@ mod tests {
             .unwrap();
         assert!(
             valid_started.forked_from_session,
-            "matching non-invalidated live session should be reused for /btw"
+            "matching non-invalidated live-only session should be reused for /btw"
         );
 
-        // 2) Marking the live connection invalidated prevents /btw from reusing its session.
+        // 2) Persist & bind the same connection in `harness_sessions`, then mark it invalidated:
+        //    invalidation must block BOTH the persisted resume tuple AND the live-session fallback.
+        daemon
+            .store()
+            .record_harness_session(
+                &live_fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1.0.0",
+                "schema",
+                None,
+                &current_cwd,
+                acr_core::domain::TrustProfile::Untrusted,
+                None,
+                live_fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        daemon
+            .store()
+            .bind_harness_session_id(&live_fence.connection_id, "live-sess-123")
+            .await
+            .unwrap();
         daemon
             .runtime()
             .invalidated_resume_connections
@@ -1061,7 +1060,7 @@ mod tests {
             .unwrap();
         assert!(
             !invalidated_started.forked_from_session,
-            "invalidated live session must not be reused for /btw"
+            "invalidated live and persisted session must not be reused for /btw"
         );
         daemon.runtime().live_sessions.write().await.remove(&seat.seat_id);
 

@@ -1923,6 +1923,14 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+            sqlx::query(
+                "DELETE FROM seat_fork_origins
+                 WHERE seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)",
+            )
+            .bind(&req.project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
             Self::deny_project_approvals(&mut tx, &req.project_id).await?;
             sqlx::query("UPDATE projects SET repo_trust_identity = NULL, default_approval_mode = NULL WHERE id = ?")
                 .bind(&req.project_id)

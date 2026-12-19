@@ -2574,6 +2574,18 @@ fn confirm_acp_btw_config_mode_response(
             "ACP /btw configOption `{config_id}` remained at {actual:?} instead of `{desired_mode}`"
         )));
     }
+    for mode_opt in options.iter().filter(|o| {
+        o.get("category").and_then(Value::as_str) == Some("mode")
+            || o.get("id").and_then(Value::as_str) == Some("mode")
+    }) {
+        let mode_val = mode_opt.get("currentValue").and_then(Value::as_str);
+        if !matches!(mode_val, Some("plan" | "default")) {
+            return Err(DriverError::Protocol(format!(
+                "ACP /btw mode configOption {:?} remained in non-restricted value {mode_val:?}",
+                mode_opt.get("id").and_then(Value::as_str)
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -6568,6 +6580,18 @@ mod acp_fork_tests {
             "plan"
         )
         .is_ok());
+        // Reject conflicting permissive mode option alongside the confirmed option.
+        assert!(confirm_acp_btw_config_mode_response(
+            &json!({
+                "configOptions": [
+                    { "id": "session_mode", "category": "mode", "currentValue": "plan" },
+                    { "id": "mode", "currentValue": "auto" }
+                ]
+            }),
+            "session_mode",
+            "plan"
+        )
+        .is_err());
     }
 
     #[test]
