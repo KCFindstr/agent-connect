@@ -134,6 +134,7 @@ pub struct GenericAcpDriver {
     version_policy: VersionPolicy,
     live_probe: crate::health::LiveProbeCache,
     executable_override: Option<PathBuf>,
+    peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
 }
 
 impl Default for GenericAcpDriver {
@@ -198,11 +199,20 @@ impl GenericAcpDriver {
             },
             executable_override: None,
             live_probe: Default::default(),
+            peer_read_access: None,
         }
     }
 
     pub fn with_executable_override(mut self, path: PathBuf) -> Self {
         self.executable_override = Some(path);
+        self
+    }
+
+    pub fn with_peer_read_access(
+        mut self,
+        registry: crate::peer_access::PeerReadAccessRegistry,
+    ) -> Self {
+        self.peer_read_access = Some(registry);
         self
     }
 
@@ -505,6 +515,7 @@ impl GenericAcpDriver {
             vendor_uses_usage_for_wake_completion: self.vendor == AcpVendor::Antigravity,
             is_antigravity: self.vendor == AcpVendor::Antigravity,
             bound_worktree_root: Some(bound_worktree_root),
+            peer_read_access: self.peer_read_access.clone(),
             ..Default::default()
         }));
 

@@ -360,9 +360,14 @@ impl DaemonHandle {
         let attachment_store = Arc::new(crate::prompt_attachments::AttachmentStore::new(
             attachment_root,
         ));
+        let peer_read_access = acr_drivers::peer_access::PeerReadAccessRegistry::new(vec![
+            config.data_dir.clone(),
+            config.blobs_dir.clone(),
+        ]);
         let runtime = Arc::new(
             RuntimeManager::new(store.clone(), events_tx.clone(), Arc::clone(&worktrees))
-                .with_attachment_store(Arc::clone(&attachment_store)),
+                .with_attachment_store(Arc::clone(&attachment_store))
+                .with_peer_read_access(peer_read_access),
         );
         if !config.in_memory_db {
             release_earlier_runs(&store).await?;
@@ -372,7 +377,8 @@ impl DaemonHandle {
 
         let tools = Arc::new(
             WorldToolHandler::new(store.clone(), config.blobs_dir.clone(), events_tx.clone())
-                .with_dispatch_notify(runtime.dispatch_notifier()),
+                .with_dispatch_notify(runtime.dispatch_notifier())
+                .with_runtime(Arc::clone(&runtime)),
         );
         let ipc_auth = Arc::new(LocalIpcAuthStore::new(store.daemon_epoch()));
         runtime
@@ -3391,6 +3397,9 @@ impl DaemonHandle {
             .await;
         if saved.auto_wake != previous.auto_wake {
             self.runtime.recompute_all_scheduled_wakes(false).await;
+        }
+        if saved.scope_agents_to_projects != previous.scope_agents_to_projects {
+            self.runtime.refresh_peer_read_access().await;
         }
         self.runtime.notify_dispatch();
         if saved.activity_retention < previous.activity_retention

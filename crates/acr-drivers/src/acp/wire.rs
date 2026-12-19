@@ -880,6 +880,15 @@ pub fn evaluate_acp_permission(
     bound_worktree_root: Option<&Path>,
     params: &AcpRequestPermissionParams,
 ) -> AcpPermissionDisposition {
+    evaluate_acp_permission_with_peers(mode, bound_worktree_root, None, params)
+}
+
+pub fn evaluate_acp_permission_with_peers(
+    mode: ApprovalMode,
+    bound_worktree_root: Option<&Path>,
+    peer_access: Option<(&crate::peer_access::PeerReadAccessRegistry, &str)>,
+    params: &AcpRequestPermissionParams,
+) -> AcpPermissionDisposition {
     if acp_permission_is_question(&params.tool_call) {
         return AcpPermissionDisposition::AskUser;
     }
@@ -933,9 +942,6 @@ pub fn evaluate_acp_permission(
                     "read" | "edit" | "search" | "delete" | "move" | "rename"
                 )
             {
-                let Some(root) = bound_worktree_root else {
-                    return AcpPermissionDisposition::AskUser;
-                };
                 let Some(paths) = extract_tool_call_paths(&params.tool_call) else {
                     return AcpPermissionDisposition::AskUser;
                 };
@@ -944,14 +950,62 @@ pub fn evaluate_acp_permission(
                 {
                     return AcpPermissionDisposition::AskUser;
                 }
-                if !paths.is_empty() && paths.iter().all(|p| is_path_contained_in_worktree(root, p))
-                {
-                    return AcpPermissionDisposition::AutoSelect { option_id: opt_id };
+                if let Some(root) = bound_worktree_root {
+                    if !paths.is_empty()
+                        && paths.iter().all(|p| is_path_contained_in_worktree(root, p))
+                    {
+                        return AcpPermissionDisposition::AutoSelect { option_id: opt_id };
+                    }
+                }
+                // Issue #3: Strictly read-only (`read` | `search`) access to visible peer
+                // workspaces and exact peer session transcript files.
+                if matches!(kind, "read" | "search") && !paths.is_empty() {
+                    if let Some((registry, caller_seat_id)) = peer_access {
+                        if paths.iter().all(|p| {
+                            bound_worktree_root
+                                .is_some_and(|root| is_path_contained_in_worktree(root, p))
+                                || registry.is_peer_read_allowed(caller_seat_id, p)
+                        }) {
+                            return AcpPermissionDisposition::AutoSelect { option_id: opt_id };
+                        }
+                    }
                 }
             }
             AcpPermissionDisposition::AskUser
         }
-        ApprovalMode::Manual | ApprovalMode::Smart => AcpPermissionDisposition::AskUser,
+        ApprovalMode::Smart => {
+            let Some(opt_id) = unique_allow_once else {
+                return AcpPermissionDisposition::AskUser;
+            };
+            if classify_acr_world_mcp_permission(&params.tool_call)
+                != WorldMcpClassification::NotWorldMcp
+                || has_shell_like_input(&params.tool_call)
+            {
+                return AcpPermissionDisposition::AskUser;
+            }
+            let kind = params
+                .tool_call
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(kind, "read" | "search") {
+                if let (Some(paths), Some((registry, caller_seat_id))) =
+                    (extract_tool_call_paths(&params.tool_call), peer_access)
+                {
+                    if !paths.is_empty()
+                        && paths.iter().all(|p| {
+                            bound_worktree_root
+                                .is_some_and(|root| is_path_contained_in_worktree(root, p))
+                                || registry.is_peer_read_allowed(caller_seat_id, p)
+                        })
+                    {
+                        return AcpPermissionDisposition::AutoSelect { option_id: opt_id };
+                    }
+                }
+            }
+            AcpPermissionDisposition::AskUser
+        }
+        ApprovalMode::Manual => AcpPermissionDisposition::AskUser,
     }
 }
 
@@ -1504,6 +1558,8 @@ fn refresh_started_tool_card(
 pub struct AcpNormalizerState {
     pub started_tool_cards: HashMap<String, StartedAcpToolCard>,
     pub approval_mode: ApprovalMode,
+    /// Shared live peer read-only access registry (Issue #3).
+    pub peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
     pub review_plan_supported: bool,
     pub review_plan_active: bool,
     pub supports_stop_control: bool,
@@ -1896,9 +1952,13 @@ pub fn normalize_acp_frame(
                 _ if targets_preapproved_world_tool(&parsed.tool_call) => {
                     AcpPermissionDisposition::AskUser
                 }
-                _ => evaluate_acp_permission(
+                _ => evaluate_acp_permission_with_peers(
                     state.approval_mode,
                     state.bound_worktree_root.as_deref(),
+                    state
+                        .peer_read_access
+                        .as_ref()
+                        .map(|registry| (registry, fence.seat_id.as_str())),
                     &parsed,
                 ),
             }
@@ -3990,6 +4050,103 @@ mod protected_config_tests {
             decision("edit", json!({"path": "acr-safe-new-file.txt"})),
             AcpPermissionDisposition::AutoSelect { .. }
         ));
+    }
+
+    #[test]
+    fn acp_permission_auto_approves_read_only_visible_peer_workspace_and_session() {
+        use crate::peer_access::{PeerReadAccessEntry, PeerReadAccessRegistry};
+        let root = std::env::temp_dir().join(format!("acr-acp-peer-{}", uuid::Uuid::new_v4()));
+        let own_ws = root.join("own-ws");
+        let peer_ws = root.join("peer-ws");
+        let other_ws = root.join("other-ws");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&own_ws).unwrap();
+        std::fs::create_dir_all(peer_ws.join("src")).unwrap();
+        std::fs::create_dir_all(other_ws.join("src")).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let peer_file = peer_ws.join("src").join("lib.rs");
+        let peer_env = peer_ws.join(".env");
+        let other_file = other_ws.join("src").join("main.rs");
+        let peer_session = sessions.join("transcript.jsonl");
+        std::fs::write(&peer_file, "pub fn ok() {}\n").unwrap();
+        std::fs::write(&peer_env, "SECRET=1\n").unwrap();
+        std::fs::write(&other_file, "fn main() {}\n").unwrap();
+        std::fs::write(&peer_session, "{}\n").unwrap();
+
+        let registry = PeerReadAccessRegistry::new(vec![]);
+        registry.update(
+            true,
+            vec![
+                PeerReadAccessEntry {
+                    seat_id: "seat-caller".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: Some(own_ws.clone()),
+                    session_path: None,
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-peer".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: Some(peer_ws.clone()),
+                    session_path: Some(peer_session.clone()),
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-other".into(),
+                    project_id: "proj-2".into(),
+                    workspace_path: Some(other_ws.clone()),
+                    session_path: None,
+                },
+            ],
+        );
+
+        let eval = |mode: ApprovalMode, kind: &str, path: &Path| {
+            let params = AcpRequestPermissionParams {
+                session_id: "sess-1".into(),
+                tool_call: json!({
+                    "kind": kind,
+                    "rawInput": { "path": path.to_string_lossy() }
+                }),
+                options: vec![
+                    AcpPermissionOption {
+                        option_id: "allow-1".into(),
+                        name: "Allow once".into(),
+                        kind: "allow_once".into(),
+                    },
+                    AcpPermissionOption {
+                        option_id: "reject-1".into(),
+                        name: "Reject".into(),
+                        kind: "reject_once".into(),
+                    },
+                ],
+            };
+            evaluate_acp_permission_with_peers(
+                mode,
+                Some(&own_ws),
+                Some((&registry, "seat-caller")),
+                &params,
+            )
+        };
+
+        // Visible peer read & search auto-approve in AutoWorkspace and Smart.
+        assert_eq!(
+            eval(ApprovalMode::AutoWorkspace, "read", &peer_file),
+            AcpPermissionDisposition::AutoSelect { option_id: "allow-1".into() }
+        );
+        assert_eq!(
+            eval(ApprovalMode::Smart, "read", &peer_session),
+            AcpPermissionDisposition::AutoSelect { option_id: "allow-1".into() }
+        );
+        assert_eq!(
+            eval(ApprovalMode::AutoWorkspace, "search", &peer_ws),
+            AcpPermissionDisposition::AutoSelect { option_id: "allow-1".into() }
+        );
+        // Edit, execute, Manual mode, blocked .env, and cross-project when scoped MUST ask user.
+        assert_eq!(eval(ApprovalMode::AutoWorkspace, "edit", &peer_file), AcpPermissionDisposition::AskUser);
+        assert_eq!(eval(ApprovalMode::AutoWorkspace, "execute", &peer_file), AcpPermissionDisposition::AskUser);
+        assert_eq!(eval(ApprovalMode::Manual, "read", &peer_file), AcpPermissionDisposition::AskUser);
+        assert_eq!(eval(ApprovalMode::AutoWorkspace, "read", &peer_env), AcpPermissionDisposition::AskUser);
+        assert_eq!(eval(ApprovalMode::AutoWorkspace, "read", &other_file), AcpPermissionDisposition::AskUser);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

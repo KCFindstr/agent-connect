@@ -136,7 +136,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_look",
-            "Return a compact structured spatial summary of this agent's Project Pod, its stations, and nearby shared furniture it may walk to within `radius` tiles (default 18, clamped 4..=32). scope campus adds nearby neighboring pods (anonymized while the Guild scopes agents to projects).",
+            "Return a compact structured spatial summary of this agent's Project Pod, its peers (including read-only workspacePath and sessionPath when available), its stations, and nearby shared furniture it may walk to within `radius` tiles (default 18, clamped 4..=32). scope campus adds nearby neighboring pods (anonymized without paths while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
@@ -147,7 +147,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_list_agents",
-            "List agents in this Project Pod, or the whole campus (anonymized for other pods while the Guild scopes agents to projects).",
+            "List agents in this Project Pod, or the whole campus (anonymized without paths for other pods while the Guild scopes agents to projects). Visible peers include optional read-only workspacePath and sessionPath so you can read peer files or conversation transcripts when collaborating.",
             json!({
                 "type": "object",
                 "properties": {
@@ -433,6 +433,7 @@ pub struct WorldToolHandler {
     room_limits: RoomLimits,
     room_log: RoomLog,
     dispatch_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    runtime: Option<std::sync::Arc<crate::runtime_manager::RuntimeManager>>,
     look_screenshot_rate: Mutex<HashMap<SeatId, Instant>>,
 }
 
@@ -449,6 +450,7 @@ impl WorldToolHandler {
             room_limits: RoomLimits::default(),
             room_log: RoomLog::default(),
             dispatch_notify: None,
+            runtime: None,
             look_screenshot_rate: Mutex::new(HashMap::new()),
         }
     }
@@ -459,6 +461,37 @@ impl WorldToolHandler {
     ) -> Self {
         self.dispatch_notify = Some(notify);
         self
+    }
+
+    pub(crate) fn with_runtime(
+        mut self,
+        runtime: std::sync::Arc<crate::runtime_manager::RuntimeManager>,
+    ) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    async fn resolve_peer_paths(
+        &self,
+        scoped: bool,
+        seats: &[SeatInstance],
+        projects: &HashMap<String, acr_core::domain::ProjectPod>,
+    ) -> CoreResult<HashMap<SeatId, crate::workspaces::ResolvedPeerPaths>> {
+        if let Some(runtime) = &self.runtime {
+            runtime
+                .resolve_and_sync_peer_paths(scoped, seats, projects)
+                .await
+        } else {
+            crate::workspaces::resolve_active_peer_paths(
+                &self.store,
+                None,
+                seats,
+                projects,
+                &HashMap::new(),
+                &std::collections::HashSet::new(),
+            )
+            .await
+        }
     }
 
     fn notify_inbox(&self) {
@@ -566,15 +599,33 @@ impl WorldToolHandler {
                     .into_iter()
                     .filter(|s| s.lifecycle_state == SeatLifecycleState::Active)
                     .collect();
+                let all_projects = self.store.list_projects().await?;
+                let project_map: HashMap<String, acr_core::domain::ProjectPod> = all_projects
+                    .iter()
+                    .cloned()
+                    .map(|p| (p.id.clone(), p))
+                    .collect();
+                let peer_paths = self
+                    .resolve_peer_paths(scoped, &seats, &project_map)
+                    .await?;
                 let objects = self.store.list_objects().await?;
                 let anchor = seat_anchor_tile(&seat, &objects);
                 let peer_entry = |s: &SeatInstance| {
-                    json!({
+                    let mut entry = json!({
                         "seatId": s.seat_id,
                         "displayName": s.display_name,
                         "role": s.seat_role,
                         "stopped": s.user_paused
-                    })
+                    });
+                    if let Some(paths) = peer_paths.get(&s.seat_id) {
+                        if let Some(ws) = &paths.workspace_path {
+                            entry["workspacePath"] = json!(ws);
+                        }
+                        if let Some(sp) = &paths.session_path {
+                            entry["sessionPath"] = json!(sp);
+                        }
+                    }
+                    entry
                 };
                 let peers: Vec<Value> = seats
                     .iter()
@@ -631,10 +682,7 @@ impl WorldToolHandler {
                             .collect();
                         out["otherPods"] = Value::Array(anon);
                     } else {
-                        let all_other_projects: Vec<_> = self
-                            .store
-                            .list_projects()
-                            .await?
+                        let all_other_projects: Vec<_> = all_projects
                             .into_iter()
                             .filter(|p| p.id != project.id && p.orphaned_at.is_none())
                             .collect();
@@ -699,13 +747,39 @@ impl WorldToolHandler {
                     .scope_agents_to_projects;
                 let mut seats = self.store.list_seats().await?;
                 seats.retain(|s| s.lifecycle_state == SeatLifecycleState::Active);
+                let all_projects = self.store.list_projects().await?;
+                let project_map: HashMap<String, acr_core::domain::ProjectPod> = all_projects
+                    .iter()
+                    .cloned()
+                    .map(|p| (p.id.clone(), p))
+                    .collect();
+                let peer_paths = self
+                    .resolve_peer_paths(scoped, &seats, &project_map)
+                    .await?;
+                let attach_peer_paths = |entry: &mut Value, seat_id: &SeatId| {
+                    if let Some(paths) = peer_paths.get(seat_id) {
+                        if let Some(ws) = &paths.workspace_path {
+                            entry["workspacePath"] = json!(ws);
+                        }
+                        if let Some(sp) = &paths.session_path {
+                            entry["sessionPath"] = json!(sp);
+                        }
+                    }
+                };
                 if scope == "campus" && scoped {
-                    // Anonymized availability only for cross-project peers (§6.3).
+                    // Anonymized availability only for cross-project peers (§6.3): never leak
+                    // `workspacePath` or `sessionPath` for other-pod peers.
                     let anon: Vec<Value> = seats
                         .into_iter()
                         .map(|s| {
                             if s.project_id == seat.project_id {
-                                json!({ "seatId": s.seat_id, "displayName": s.display_name, "sameProject": true })
+                                let mut entry = json!({
+                                    "seatId": s.seat_id,
+                                    "displayName": s.display_name,
+                                    "sameProject": true
+                                });
+                                attach_peer_paths(&mut entry, &s.seat_id);
+                                entry
                             } else {
                                 json!({ "seatId": s.seat_id, "displayName": OTHER_POD_PEER, "sameProject": false })
                             }
@@ -715,17 +789,14 @@ impl WorldToolHandler {
                         json!({ "scope": "campus", "projectScoped": true, "agents": anon }),
                     ))
                 } else if scope == "campus" {
-                    let names: HashMap<String, String> = self
-                        .store
-                        .list_projects()
-                        .await?
+                    let names: HashMap<String, String> = all_projects
                         .into_iter()
                         .map(|p| (p.id, p.name))
                         .collect();
                     let agents: Vec<Value> = seats
                         .into_iter()
                         .map(|s| {
-                            json!({
+                            let mut entry = json!({
                                 "seatId": s.seat_id,
                                 "displayName": s.display_name,
                                 "role": s.seat_role,
@@ -733,7 +804,9 @@ impl WorldToolHandler {
                                 "projectId": s.project_id,
                                 "projectName": names.get(&s.project_id),
                                 "sameProject": s.project_id == seat.project_id
-                            })
+                            });
+                            attach_peer_paths(&mut entry, &s.seat_id);
+                            entry
                         })
                         .collect();
                     Ok(McpToolOutcome::ok(
@@ -744,12 +817,14 @@ impl WorldToolHandler {
                         .into_iter()
                         .filter(|s| s.project_id == seat.project_id)
                         .map(|s| {
-                            json!({
+                            let mut entry = json!({
                                 "seatId": s.seat_id,
                                 "displayName": s.display_name,
                                 "role": s.seat_role,
                                 "modelFamily": s.canonical_model_family
-                            })
+                            });
+                            attach_peer_paths(&mut entry, &s.seat_id);
+                            entry
                         })
                         .collect();
                     Ok(McpToolOutcome::ok(
@@ -2384,5 +2459,142 @@ mod tests {
             .await
             .unwrap();
         assert!(denied.denied, "invalid base64 must be denied");
+    }
+
+    #[tokio::test]
+    async fn world_list_agents_and_world_look_expose_peer_paths_respecting_project_scope() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+
+        let root = std::env::temp_dir().join(format!("acr-peer-world-{}", uuid::Uuid::new_v4()));
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let repo_a_str = repo_a.to_string_lossy().into_owned();
+        let repo_b_str = repo_b.to_string_lossy().into_owned();
+
+        let pool = daemon.db_pool();
+        sqlx::query("UPDATE projects SET repo_path = ? WHERE id = 'proj-starter-guild'")
+            .bind(&repo_a_str)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, name, repo_path, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+             VALUES ('proj-peer-b', 'Other Pod', ?, '#38BDF8', '◆', 'guild_swarm', 1, '2026-12-19T00:00:00Z', 1)",
+        )
+        .bind(&repo_b_str)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+             VALUES ('obj-rug-peer-b', 'rug_pod', 'rug_pod', 8, 8, 0, 'proj-peer-b', '{\"w\":4,\"h\":4}')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let existing_preset = daemon.store().list_seats().await.unwrap()[0]
+            .preset_id
+            .clone();
+        sqlx::query(
+            "INSERT INTO seat_instances (
+                seat_id, project_id, preset_id, display_name, harness, seat_role, model_slug,
+                canonical_model_family, approval_mode, autonomy_mode, trust_profile,
+                lifecycle_state, user_paused, user_asleep
+             ) VALUES (
+                'seat-peer-b', 'proj-peer-b', ?, 'Neighbor', 'codex', 'worker', 'gpt-5.4',
+                'gpt-5', 'auto_workspace', 'work_focused', 'untrusted',
+                'active', 0, 0
+             )",
+        )
+        .bind(&existing_preset)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let caller: SeatId = "seat-claude-lead".into();
+        let mut campus_args = Map::new();
+        campus_args.insert("scope".into(), json!("campus"));
+
+        // 1) With scope_agents_to_projects = true (default): same-project peer gets workspacePath,
+        //    cross-project peer stays anonymized with NO workspacePath / sessionPath.
+        let scoped_list = daemon
+            .tools()
+            .handle_call(&caller, "conn-list", "world_list_agents", &campus_args)
+            .await
+            .unwrap();
+        assert_eq!(scoped_list.structured_content["projectScoped"], json!(true));
+        let agents = scoped_list.structured_content["agents"].as_array().unwrap();
+        let same_peer = agents
+            .iter()
+            .find(|a| a["sameProject"] == json!(true) && a["seatId"] != json!(caller))
+            .expect("same-project peer");
+        assert_eq!(same_peer["workspacePath"], json!(repo_a_str));
+        let other_peer = agents
+            .iter()
+            .find(|a| a["seatId"] == json!("seat-peer-b"))
+            .expect("anonymized cross-project peer");
+        assert_eq!(other_peer["displayName"], json!(OTHER_POD_PEER));
+        assert!(other_peer.get("workspacePath").is_none());
+        assert!(other_peer.get("sessionPath").is_none());
+
+        let scoped_look = daemon
+            .tools()
+            .handle_call(&caller, "conn-look", "world_look", &campus_args)
+            .await
+            .unwrap();
+        let look_other = scoped_look.structured_content["otherPods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["seatId"] == json!("seat-peer-b"))
+            .expect("anonymized otherPods entry");
+        assert!(look_other.get("workspacePath").is_none());
+        assert!(look_other.get("sessionPath").is_none());
+
+        // 2) With scope_agents_to_projects = false: cross-project peer exposes workspacePath in
+        //    both world_list_agents and world_look.
+        let mut settings = daemon.store().load_guild_settings().await.unwrap();
+        settings.scope_agents_to_projects = false;
+        daemon.store().save_guild_settings(&settings).await.unwrap();
+
+        let open_list = daemon
+            .tools()
+            .handle_call(&caller, "conn-list-2", "world_list_agents", &campus_args)
+            .await
+            .unwrap();
+        assert_eq!(open_list.structured_content["projectScoped"], json!(false));
+        let open_other = open_list.structured_content["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["seatId"] == json!("seat-peer-b"))
+            .expect("visible cross-project peer");
+        assert_eq!(open_other["displayName"], json!("Neighbor"));
+        assert_eq!(open_other["workspacePath"], json!(repo_b_str));
+
+        let open_look = daemon
+            .tools()
+            .handle_call(&caller, "conn-look-2", "world_look", &campus_args)
+            .await
+            .unwrap();
+        let open_pod = open_look.structured_content["otherProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["projectId"] == json!("proj-peer-b"))
+            .expect("visible otherProjects pod");
+        let open_pod_peer = open_pod["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["seatId"] == json!("seat-peer-b"))
+            .expect("visible peer in otherProjects");
+        assert_eq!(open_pod_peer["workspacePath"], json!(repo_b_str));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

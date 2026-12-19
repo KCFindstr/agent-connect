@@ -1,0 +1,600 @@
+//! Cross-agent peer workspace & session transcript path resolution and read-only access policy.
+//!
+//! Enables collaborating agents to read visible peers' workspaces and conversation transcript
+//! files directly while strictly enforcing:
+//! - `scope_agents_to_projects` (live toggle; cross-project peers are denied when scoped)
+//! - Read-only access only (never write/edit/delete/exec/MCP)
+//! - Exact-file matching for peer `sessionPath` (never parent dirs or sibling config/auth files)
+//! - Canonical containment + symlink/reparse rejection + `artifact_fs` credential/config blocklist.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use acr_core::artifact_fs::{
+    check_remote_host_file_allowed_with_context, check_remote_host_file_allowed_with_data_dirs,
+    reject_symlink_or_reparse_ancestors_existing, PinnedContainmentRoot,
+};
+use acr_core::domain::HarnessKind;
+use acr_core::ids::SeatId;
+
+const MAX_SESSION_ID_LEN: usize = 128;
+const MAX_SCAN_DIRS: usize = 512;
+const MAX_SCAN_FILES: usize = 4096;
+
+/// Visible workspace and transcript file paths for one active peer seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerReadAccessEntry {
+    pub seat_id: SeatId,
+    pub project_id: String,
+    pub workspace_path: Option<PathBuf>,
+    pub session_path: Option<PathBuf>,
+}
+
+/// Live snapshot of peer read-only access state shared between the daemon and drivers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerReadAccessSnapshot {
+    pub scope_agents_to_projects: bool,
+    pub blocked_roots: Vec<PathBuf>,
+    pub peers: Vec<PeerReadAccessEntry>,
+}
+
+/// Thread-safe live registry consulted by Claude `CanUseTool` and ACP `evaluate_acp_permission`
+/// to auto-approve strictly read-only reads on visible peer workspaces and session transcripts.
+#[derive(Debug, Clone, Default)]
+pub struct PeerReadAccessRegistry {
+    inner: Arc<RwLock<PeerReadAccessSnapshot>>,
+}
+
+impl PeerReadAccessRegistry {
+    pub fn new(blocked_roots: Vec<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(PeerReadAccessSnapshot {
+                scope_agents_to_projects: true,
+                blocked_roots,
+                peers: Vec::new(),
+            })),
+        }
+    }
+
+    /// Replaces the active peer set and project-scoping flag atomically.
+    pub fn update(&self, scope_agents_to_projects: bool, peers: Vec<PeerReadAccessEntry>) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.scope_agents_to_projects = scope_agents_to_projects;
+        guard.peers = peers;
+    }
+
+    /// Returns a cloned snapshot (primarily for inspection and tests).
+    pub fn snapshot(&self) -> PeerReadAccessSnapshot {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns `true` iff `candidate_raw` is an existing, non-symlink-escaped, non-sensitive
+    /// absolute path safely inside a visible peer's `workspace_path` OR equal to a visible peer's
+    /// exact `session_path` for `caller_seat_id`.
+    pub fn is_peer_read_allowed(&self, caller_seat_id: &str, candidate_raw: &str) -> bool {
+        if !is_clean_absolute_candidate(candidate_raw) {
+            return false;
+        }
+        let candidate_path = Path::new(candidate_raw);
+        if reject_symlink_or_reparse_ancestors_existing(candidate_path).is_err() {
+            return false;
+        }
+        let Ok(canon_candidate) = std::fs::canonicalize(candidate_path) else {
+            return false;
+        };
+
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if check_remote_host_file_allowed_with_data_dirs(&canon_candidate, &guard.blocked_roots)
+            .is_err()
+        {
+            return false;
+        }
+        if is_protected_peer_config_path(&canon_candidate) {
+            return false;
+        }
+
+        let Some(caller_project_id) = guard
+            .peers
+            .iter()
+            .find(|entry| entry.seat_id == caller_seat_id)
+            .map(|entry| entry.project_id.as_str())
+        else {
+            return false;
+        };
+
+        for entry in &guard.peers {
+            if entry.seat_id == caller_seat_id {
+                continue;
+            }
+            if guard.scope_agents_to_projects && entry.project_id != caller_project_id {
+                continue;
+            }
+            if let Some(session_path) = entry.session_path.as_deref() {
+                if canon_candidate.is_file()
+                    && reject_symlink_or_reparse_ancestors_existing(session_path).is_ok()
+                    && std::fs::canonicalize(session_path).ok().as_ref() == Some(&canon_candidate)
+                {
+                    return true;
+                }
+            }
+            if let Some(workspace_path) = entry.workspace_path.as_deref() {
+                if crate::acp::wire::is_path_contained_in_worktree(workspace_path, candidate_raw) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Resolves the validated local conversation transcript file path for `(harness, session_id)`
+/// using the OS account home directory and harness defaults.
+pub fn resolve_seat_session_transcript_path(
+    harness: HarnessKind,
+    session_id: &str,
+    canonical_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let home = crate::home::os_home_dir();
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+    let agy_brain = crate::acp::subagent_transcript::antigravity_brain_dir();
+    resolve_seat_session_transcript_path_with_roots(
+        harness,
+        session_id,
+        canonical_cwd,
+        home.as_deref(),
+        codex_home.as_deref(),
+        agy_brain.as_deref(),
+        &[],
+    )
+}
+
+/// Testable variant allowing explicit home/harness roots and blocked data directories.
+pub fn resolve_seat_session_transcript_path_with_roots(
+    harness: HarnessKind,
+    session_id: &str,
+    _canonical_cwd: Option<&Path>,
+    home_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    antigravity_brain_dir: Option<&Path>,
+    blocked_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SESSION_ID_LEN {
+        return None;
+    }
+
+    let resolved = match harness {
+        HarnessKind::ClaudeCode => {
+            let home = home_dir?;
+            crate::claude::transcript::find_session_path(home, trimmed)?
+        }
+        HarnessKind::Acp => {
+            let brain = antigravity_brain_dir?;
+            crate::acp::subagent_transcript::safe_transcript_path(brain, trimmed)?
+        }
+        HarnessKind::Codex => {
+            let codex = codex_home?;
+            find_codex_session_path(codex, trimmed)?
+        }
+        HarnessKind::Byok => return None,
+    };
+
+    validate_resolved_transcript_path(&resolved, home_dir, blocked_roots)
+}
+
+/// Extensible helper for resolving Grok CLI session transcripts
+/// (`~/.grok/sessions/<url-encoded-cwd>/<session_id>/chat_history.jsonl`).
+pub fn resolve_grok_session_transcript_path(
+    home_dir: &Path,
+    session_id: &str,
+    canonical_cwd: &Path,
+    blocked_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let trimmed = session_id.trim();
+    if !is_safe_session_token(trimmed) {
+        return None;
+    }
+    let encoded_cwd = percent_encode_cwd(&canonical_cwd.to_string_lossy());
+    if encoded_cwd.is_empty() {
+        return None;
+    }
+    let sessions_root = home_dir.join(".grok").join("sessions");
+    let root = PinnedContainmentRoot::open(&sessions_root).ok()?;
+    let rel = [
+        encoded_cwd.clone(),
+        trimmed.to_string(),
+        "chat_history.jsonl".to_string(),
+    ];
+    let (_file, _) = root.open_contained_regular_file(&rel).ok()?;
+    let path = sessions_root
+        .join(&encoded_cwd)
+        .join(trimmed)
+        .join("chat_history.jsonl");
+    validate_resolved_transcript_path(&path, Some(home_dir), blocked_roots)
+}
+
+fn validate_resolved_transcript_path(
+    path: &Path,
+    home_dir: Option<&Path>,
+    blocked_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    if reject_symlink_or_reparse_ancestors_existing(path).is_err() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let mut homes = Vec::new();
+    if let Some(h) = home_dir {
+        homes.push(h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let t = val.trim();
+            if !t.is_empty() {
+                let p = PathBuf::from(t);
+                let c = p.canonicalize().unwrap_or(p);
+                if !homes.contains(&c) {
+                    homes.push(c);
+                }
+            }
+        }
+    }
+    if check_remote_host_file_allowed_with_context(&canonical, &homes, blocked_roots).is_err() {
+        return None;
+    }
+    if is_protected_peer_config_path(&canonical) {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn find_codex_session_path(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
+    if !is_safe_session_token(session_id) {
+        return None;
+    }
+    let rollout_suffix = format!("-{session_id}.jsonl");
+    let exact_name = format!("{session_id}.jsonl");
+    let matches_name = |name: &str| {
+        (name.starts_with("rollout-") && name.ends_with(&rollout_suffix)) || name == exact_name
+    };
+
+    // 1. Primary `${CODEX_HOME}/sessions/YYYY/MM/DD/rollout-*-<session_id>.jsonl`
+    let sessions_root = codex_home.join("sessions");
+    if let Ok(sessions) = PinnedContainmentRoot::open(&sessions_root) {
+        if let Ok(mut years) = sessions.child_names_bounded(MAX_SCAN_DIRS) {
+            years.sort_by(|a, b| b.cmp(a));
+            for year in years {
+                let Ok(year_dir) = sessions.open_child_dir(&year) else {
+                    continue;
+                };
+                let Ok(mut months) = year_dir.child_names_bounded(MAX_SCAN_DIRS) else {
+                    continue;
+                };
+                months.sort_by(|a, b| b.cmp(a));
+                for month in months {
+                    let Ok(month_dir) = year_dir.open_child_dir(&month) else {
+                        continue;
+                    };
+                    let Ok(mut days) = month_dir.child_names_bounded(MAX_SCAN_DIRS) else {
+                        continue;
+                    };
+                    days.sort_by(|a, b| b.cmp(a));
+                    for day in days {
+                        let Ok(day_dir) = month_dir.open_child_dir(&day) else {
+                            continue;
+                        };
+                        let Ok(mut files) = day_dir.child_names_bounded(MAX_SCAN_FILES) else {
+                            continue;
+                        };
+                        files.sort_by(|a, b| b.cmp(a));
+                        for file in files {
+                            if !matches_name(&file) {
+                                continue;
+                            }
+                            if day_dir
+                                .open_contained_regular_file(std::slice::from_ref(&file))
+                                .is_ok()
+                            {
+                                return Some(
+                                    sessions_root
+                                        .join(&year)
+                                        .join(&month)
+                                        .join(&day)
+                                        .join(&file),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback `${CODEX_HOME}/archived_sessions/rollout-*-<session_id>.jsonl`
+    let archived_root = codex_home.join("archived_sessions");
+    if let Ok(archived) = PinnedContainmentRoot::open(&archived_root) {
+        if let Ok(mut files) = archived.child_names_bounded(MAX_SCAN_FILES) {
+            files.sort_by(|a, b| b.cmp(a));
+            for file in files {
+                if !matches_name(&file) {
+                    continue;
+                }
+                if archived
+                    .open_contained_regular_file(std::slice::from_ref(&file))
+                    .is_ok()
+                {
+                    return Some(archived_root.join(&file));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_safe_session_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SESSION_ID_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_clean_absolute_candidate(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.contains('\0')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_protected_peer_config_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let parts: Vec<String> = raw
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let Some(last) = parts.last().map(String::as_str) else {
+        return true;
+    };
+    if matches!(
+        last,
+        ".claude.json" | "auth.json" | ".mcp.json" | "mcp_config.json" | "vault.json"
+    ) {
+        return true;
+    }
+    if parts.windows(2).any(|w| {
+        (w[0] == ".claude" && w[1].starts_with("settings") && w[1].ends_with(".json"))
+            || (w[0] == ".codex" && w[1] == "config.toml")
+            || (w[0] == ".gemini" && w[1] == "settings.json")
+            || (w[0] == ".git" && w[1] == "config")
+    }) {
+        return true;
+    }
+    false
+}
+
+fn percent_encode_cwd(cwd: &str) -> String {
+    let mut out = String::with_capacity(cwd.len());
+    for byte in cwd.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_claude_acp_and_codex_transcripts_and_rejects_traversal_and_credentials() {
+        let root = temp_dir("acr-peer-transcripts");
+        let home = root.join("home");
+        let codex_home = home.join(".codex");
+        let agy_brain = home.join(".gemini").join("antigravity-cli").join("brain");
+
+        // Claude session file
+        let claude_sid = Uuid::new_v4().to_string();
+        let claude_dir = home.join(".claude").join("projects").join("repo-slug");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let claude_file = claude_dir.join(format!("{claude_sid}.jsonl"));
+        std::fs::write(&claude_file, "{\"type\":\"user\"}\n").unwrap();
+
+        let resolved_claude = resolve_seat_session_transcript_path_with_roots(
+            HarnessKind::ClaudeCode,
+            &claude_sid,
+            None,
+            Some(&home),
+            Some(&codex_home),
+            Some(&agy_brain),
+            &[],
+        );
+        assert_eq!(resolved_claude.as_deref(), Some(claude_file.as_path()));
+
+        // Antigravity ACP transcript
+        let agy_sid = Uuid::new_v4().to_string();
+        let agy_logs = agy_brain.join(&agy_sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&agy_logs).unwrap();
+        let agy_file = agy_logs.join("transcript.jsonl");
+        std::fs::write(&agy_file, "{}\n").unwrap();
+
+        let resolved_agy = resolve_seat_session_transcript_path_with_roots(
+            HarnessKind::Acp,
+            &agy_sid,
+            None,
+            Some(&home),
+            Some(&codex_home),
+            Some(&agy_brain),
+            &[],
+        );
+        assert_eq!(resolved_agy.as_deref(), Some(agy_file.as_path()));
+
+        // Codex rollout transcript under sessions/YYYY/MM/DD/
+        let codex_sid = "019a2b3c-4d5e-7f80-9a0b-1c2d3e4f5a6b";
+        let codex_day = codex_home.join("sessions").join("2026").join("12").join("19");
+        std::fs::create_dir_all(&codex_day).unwrap();
+        let codex_file = codex_day.join(format!("rollout-2026-12-19T12-00-00-{codex_sid}.jsonl"));
+        std::fs::write(&codex_file, "{}\n").unwrap();
+        // Also place auth.json & config.toml to prove they are never returned.
+        std::fs::write(codex_home.join("auth.json"), "{\"token\":\"secret\"}").unwrap();
+        std::fs::write(codex_home.join("config.toml"), "model = \"gpt-5\"").unwrap();
+
+        let resolved_codex = resolve_seat_session_transcript_path_with_roots(
+            HarnessKind::Codex,
+            codex_sid,
+            None,
+            Some(&home),
+            Some(&codex_home),
+            Some(&agy_brain),
+            &[],
+        );
+        assert_eq!(resolved_codex.as_deref(), Some(codex_file.as_path()));
+
+        // Codex fallback in archived_sessions/
+        let archived_sid = "019a2b3c-archived-99";
+        let archived_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&archived_dir).unwrap();
+        let archived_file =
+            archived_dir.join(format!("rollout-2026-11-01T00-00-00-{archived_sid}.jsonl"));
+        std::fs::write(&archived_file, "{}\n").unwrap();
+        let resolved_archived = resolve_seat_session_transcript_path_with_roots(
+            HarnessKind::Codex,
+            archived_sid,
+            None,
+            Some(&home),
+            Some(&codex_home),
+            Some(&agy_brain),
+            &[],
+        );
+        assert_eq!(resolved_archived.as_deref(), Some(archived_file.as_path()));
+
+        // Traversal / credential IDs must always return None.
+        for bad in ["../auth.json", "../../config.toml", "a/b", "a\\b", "..", ""] {
+            assert_eq!(
+                resolve_seat_session_transcript_path_with_roots(
+                    HarnessKind::Codex,
+                    bad,
+                    None,
+                    Some(&home),
+                    Some(&codex_home),
+                    Some(&agy_brain),
+                    &[],
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_seat_session_transcript_path_with_roots(
+                    HarnessKind::ClaudeCode,
+                    bad,
+                    None,
+                    Some(&home),
+                    Some(&codex_home),
+                    Some(&agy_brain),
+                    &[],
+                ),
+                None
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_read_access_enforces_project_scope_exact_session_and_blocked_secrets() {
+        let root = temp_dir("acr-peer-registry");
+        let peer_a_ws = root.join("peer-a-ws");
+        let peer_b_ws = root.join("peer-b-ws");
+        let sessions_dir = root.join("sessions");
+        std::fs::create_dir_all(peer_a_ws.join("src")).unwrap();
+        std::fs::create_dir_all(peer_a_ws.join(".claude")).unwrap();
+        std::fs::create_dir_all(peer_b_ws.join("src")).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let peer_a_file = peer_a_ws.join("src").join("lib.rs");
+        let peer_a_env = peer_a_ws.join(".env");
+        let peer_a_claude_cfg = peer_a_ws.join(".claude").join("settings.json");
+        let peer_b_file = peer_b_ws.join("src").join("main.rs");
+        let peer_a_session = sessions_dir.join("sess-a.jsonl");
+        let sibling_session = sessions_dir.join("sess-other.jsonl");
+        let auth_json = sessions_dir.join("auth.json");
+        std::fs::write(&peer_a_file, "pub fn ok() {}\n").unwrap();
+        std::fs::write(&peer_a_env, "SECRET=1\n").unwrap();
+        std::fs::write(&peer_a_claude_cfg, "{}\n").unwrap();
+        std::fs::write(&peer_b_file, "fn main() {}\n").unwrap();
+        std::fs::write(&peer_a_session, "{}\n").unwrap();
+        std::fs::write(&sibling_session, "{}\n").unwrap();
+        std::fs::write(&auth_json, "{}\n").unwrap();
+
+        let registry = PeerReadAccessRegistry::new(vec![]);
+        let peers = vec![
+            PeerReadAccessEntry {
+                seat_id: "seat-caller".into(),
+                project_id: "proj-1".into(),
+                workspace_path: None,
+                session_path: None,
+            },
+            PeerReadAccessEntry {
+                seat_id: "seat-peer-a".into(),
+                project_id: "proj-1".into(),
+                workspace_path: Some(peer_a_ws.clone()),
+                session_path: Some(peer_a_session.clone()),
+            },
+            PeerReadAccessEntry {
+                seat_id: "seat-peer-b".into(),
+                project_id: "proj-2".into(),
+                workspace_path: Some(peer_b_ws.clone()),
+                session_path: None,
+            },
+        ];
+
+        // Scoped to projects: same-project allowed, cross-project denied.
+        registry.update(true, peers.clone());
+        assert!(registry.is_peer_read_allowed("seat-caller", &peer_a_file.to_string_lossy()));
+        assert!(registry.is_peer_read_allowed("seat-caller", &peer_a_session.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &peer_b_file.to_string_lossy()));
+        // Sibling transcript, parent dir, .env, .claude/settings.json, and auth.json are ALL denied.
+        assert!(!registry.is_peer_read_allowed("seat-caller", &sibling_session.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &sessions_dir.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &peer_a_env.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &peer_a_claude_cfg.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &auth_json.to_string_lossy()));
+
+        // Unscoped across projects: cross-project peer workspace now allowed.
+        registry.update(false, peers);
+        assert!(registry.is_peer_read_allowed("seat-caller", &peer_b_file.to_string_lossy()));
+        // Unknown/retired caller always fails closed.
+        assert!(!registry.is_peer_read_allowed("seat-retired", &peer_a_file.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

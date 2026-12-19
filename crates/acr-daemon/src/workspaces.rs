@@ -277,6 +277,140 @@ pub(crate) async fn workspace_views(
     .map_err(|_| CoreError::Storage("workspace view task failed".into()))
 }
 
+/// Active read-only workspace and session transcript paths resolved for a peer seat (Issue #3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedPeerPaths {
+    pub workspace_path: Option<String>,
+    pub session_path: Option<String>,
+}
+
+/// Resolves validated read-only `workspacePath` and `sessionPath` for each active seat, matching
+/// the exact workspace/trust rules of normal dispatch (never exposing inactive worktrees, missing
+/// folders, or trust-mismatched/invalidated sessions).
+pub(crate) async fn resolve_active_peer_paths(
+    store: &SqliteStore,
+    worktrees: Option<&WorktreeManager>,
+    seats: &[SeatInstance],
+    projects: &HashMap<String, ProjectPod>,
+    live_sessions: &HashMap<SeatId, (String, String, acr_core::domain::TrustProfile)>,
+    invalidated_conns: &std::collections::HashSet<String>,
+) -> CoreResult<HashMap<SeatId, ResolvedPeerPaths>> {
+    let mut out = HashMap::with_capacity(seats.len());
+    for seat in seats {
+        let Some(project) = projects.get(&seat.project_id) else {
+            continue;
+        };
+        let workspace_path =
+            resolve_existing_seat_workspace(store, worktrees, seat, project).await?;
+        let launch_trust = if project
+            .repo_trust_hash
+            .as_deref()
+            .is_some_and(acr_core::management::is_workspace_review_hash)
+        {
+            seat.trust_profile
+        } else {
+            acr_core::domain::TrustProfile::Untrusted
+        };
+        let path_matches = |a: &str, b: &str| {
+            a == b || repo_paths_equal(Path::new(a), Path::new(b))
+        };
+
+        let mut session_id: Option<String> = None;
+        if seat.trust_profile == launch_trust {
+            if let Some((sid, live_cwd, live_trust)) = live_sessions.get(&seat.seat_id) {
+                if *live_trust == launch_trust
+                    && workspace_path
+                        .as_deref()
+                        .is_some_and(|ws| path_matches(live_cwd, ws))
+                    && !sid.trim().is_empty()
+                {
+                    session_id = Some(sid.clone());
+                }
+            }
+            if session_id.is_none() {
+                if let Some((conn_id, sid, prev_cwd, prev_trust)) =
+                    store.load_latest_resume_tuple_with_connection(&seat.seat_id).await?
+                {
+                    if !invalidated_conns.contains(&conn_id)
+                        && prev_trust == launch_trust
+                        && workspace_path
+                            .as_deref()
+                            .is_some_and(|ws| path_matches(&prev_cwd, ws))
+                    {
+                        session_id = Some(sid);
+                    }
+                }
+            }
+        }
+
+        let session_path = session_id.and_then(|sid| {
+            acr_drivers::peer_access::resolve_seat_session_transcript_path(
+                seat.harness,
+                &sid,
+                workspace_path.as_deref().map(Path::new),
+            )
+            .map(|p| p.to_string_lossy().into_owned())
+        });
+
+        out.insert(
+            seat.seat_id.clone(),
+            ResolvedPeerPaths {
+                workspace_path,
+                session_path,
+            },
+        );
+    }
+    Ok(out)
+}
+
+async fn resolve_existing_seat_workspace(
+    store: &SqliteStore,
+    worktrees: Option<&WorktreeManager>,
+    seat: &SeatInstance,
+    project: &ProjectPod,
+) -> CoreResult<Option<String>> {
+    let bound = match store.lookup_seat_workspace(&seat.seat_id).await? {
+        SeatWorkspaceLookup::ActiveWorktree(path) => Some(path),
+        SeatWorkspaceLookup::NoBinding => None,
+        SeatWorkspaceLookup::InactiveWorktree { .. } => return Ok(None),
+    };
+    if let Some(repo) = project.repo_path.as_deref() {
+        if let (Some(path), Some(wt_mgr)) = (bound.as_deref(), worktrees) {
+            if let Some(wt) = store
+                .seat_managed_worktree(&seat.seat_id, path)
+                .await?
+                .filter(|wt| {
+                    wt.repo_path == repo
+                        || repo_paths_equal(Path::new(&wt.repo_path), Path::new(repo))
+                })
+            {
+                if wt_mgr.is_intact(&wt) {
+                    return Ok(Some(wt.worktree_path));
+                }
+                return Ok(None);
+            }
+        }
+        let repo_owned = repo.to_owned();
+        let ok = tokio::task::spawn_blocking(move || {
+            verify_shared_folder(Path::new(&repo_owned)).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        return Ok(ok.then(|| repo.to_owned()));
+    }
+    let Some(wt_mgr) = worktrees else {
+        return Ok(None);
+    };
+    let Ok(app_path) = wt_mgr.app_folder_path(&project.id) else {
+        return Ok(None);
+    };
+    let check = app_path.clone();
+    let ok = tokio::task::spawn_blocking(move || verify_shared_folder(&check).is_ok())
+        .await
+        .unwrap_or(false);
+    Ok(ok.then(|| app_path.to_string_lossy().into_owned()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectWorktree {

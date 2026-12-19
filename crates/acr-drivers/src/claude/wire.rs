@@ -1072,6 +1072,8 @@ pub struct ClaudeNormalizerState {
     pub chat_output_lost: bool,
     /// Set once the CLI itself reported that `acr_world` runs the command this app gave it.
     pub world_server_verified: bool,
+    /// Shared live peer read-only access registry (Issue #3).
+    pub peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
     /// Automatic replies for the reader to send. No approval is raised for them.
     pub automatic_replies: Vec<ClaudeControlResponseOut>,
 }
@@ -1356,6 +1358,26 @@ pub fn normalize_claude_frame(
                 } if state.world_server_verified
                     && input.is_object()
                     && preapproved_world_tool(&tool_name).is_some() =>
+                {
+                    if !state.record_seen_control_request(native_id) {
+                        return Ok(out);
+                    }
+                    state.automatic_replies.push(ClaudeControlResponseOut {
+                        kind: "control_response",
+                        response: ClaudeControlResponseInnerOut::Success {
+                            request_id,
+                            response: json!({ "behavior": "allow", "updatedInput": input }),
+                        },
+                    });
+                }
+                ClaudeInboundControlBody::CanUseTool {
+                    tool_name, input, ..
+                } if claude_can_use_tool_peer_read_allowed(
+                    state,
+                    &fence.seat_id,
+                    &tool_name,
+                    &input,
+                ) =>
                 {
                     if !state.record_seen_control_request(native_id) {
                         return Ok(out);
@@ -5442,4 +5464,149 @@ mod session_permission_tests {
         let many: Vec<Value> = (0..20).map(|i| add_rules("Read", Some(&format!("/repo/{i}/**")), "session")).collect();
         assert_eq!(claude_session_permissions("Read", &many).len(), MAX_SESSION_PERMISSION_UPDATES);
     }
+
+    #[test]
+    fn claude_can_use_tool_auto_approves_only_read_only_visible_peer_paths() {
+        use crate::peer_access::{PeerReadAccessEntry, PeerReadAccessRegistry};
+        let root = std::env::temp_dir().join(format!("acr-claude-peer-{}", uuid::Uuid::new_v4()));
+        let peer_ws = root.join("peer-ws");
+        let other_ws = root.join("other-ws");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(peer_ws.join("src")).unwrap();
+        std::fs::create_dir_all(other_ws.join("src")).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let peer_file = peer_ws.join("src").join("app.rs");
+        let peer_env = peer_ws.join(".env");
+        let other_file = other_ws.join("src").join("other.rs");
+        let peer_session = sessions.join("peer-sess.jsonl");
+        std::fs::write(&peer_file, "fn main() {}\n").unwrap();
+        std::fs::write(&peer_env, "SECRET=1\n").unwrap();
+        std::fs::write(&other_file, "fn other() {}\n").unwrap();
+        std::fs::write(&peer_session, "{}\n").unwrap();
+
+        let registry = PeerReadAccessRegistry::new(vec![]);
+        registry.update(
+            true,
+            vec![
+                PeerReadAccessEntry {
+                    seat_id: "seat-caller".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: None,
+                    session_path: None,
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-peer".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: Some(peer_ws.clone()),
+                    session_path: Some(peer_session.clone()),
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-other".into(),
+                    project_id: "proj-2".into(),
+                    workspace_path: Some(other_ws.clone()),
+                    session_path: None,
+                },
+            ],
+        );
+
+        let fence = SessionFence {
+            seat_id: "seat-caller".into(),
+            connection_id: "conn-1".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("sess-caller".into()),
+        };
+        let mut state = ClaudeNormalizerState {
+            expected_permission_mode: Some("acceptEdits".into()),
+            peer_read_access: Some(registry),
+            ..Default::default()
+        };
+        let send = |state: &mut ClaudeNormalizerState, id: &str, tool: &str, input: Value| {
+            state.automatic_replies.clear();
+            let frame: ClaudeInboundFrame = serde_json::from_value(json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": tool,
+                    "input": input,
+                    "permission_suggestions": [],
+                    "tool_use_id": format!("toolu_{id}"),
+                }
+            }))
+            .unwrap();
+            normalize_claude_frame(&fence, state, frame).unwrap()
+        };
+
+        // Read on peer workspace & peer session file auto-approves without ApprovalRequested.
+        let evs = send(&mut state, "r1", "Read", json!({ "file_path": peer_file.to_string_lossy() }));
+        assert!(evs.is_empty());
+        assert_eq!(state.automatic_replies.len(), 1);
+
+        let evs = send(&mut state, "r2", "Read", json!({ "file_path": peer_session.to_string_lossy() }));
+        assert!(evs.is_empty());
+        assert_eq!(state.automatic_replies.len(), 1);
+
+        let evs = send(&mut state, "r3", "Grep", json!({ "path": peer_ws.to_string_lossy(), "pattern": "main" }));
+        assert!(evs.is_empty());
+        assert_eq!(state.automatic_replies.len(), 1);
+
+        // Write, Edit, Bash, .env, and cross-project peer when scoped MUST still ask user.
+        for (id, tool, input) in [
+            ("w1", "Write", json!({ "file_path": peer_file.to_string_lossy(), "content": "x" })),
+            ("e1", "Edit", json!({ "file_path": peer_file.to_string_lossy(), "old_string": "a", "new_string": "b" })),
+            ("b1", "Bash", json!({ "command": format!("cat {}", peer_file.display()) })),
+            ("s1", "Read", json!({ "file_path": peer_env.to_string_lossy() })),
+            ("x1", "Read", json!({ "file_path": other_file.to_string_lossy() })),
+        ] {
+            let evs = send(&mut state, id, tool, input);
+            assert!(
+                matches!(evs.as_slice(), [(_, FencedDriverEvent { event: DriverEvent::ApprovalRequested { .. }, .. })]),
+                "{id}/{tool} must require user approval, got {evs:?}"
+            );
+            assert!(state.automatic_replies.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+fn claude_can_use_tool_peer_read_allowed(
+    state: &ClaudeNormalizerState,
+    caller_seat_id: &str,
+    tool_name: &str,
+    input: &Value,
+) -> bool {
+    if state.plan_turn_id.is_some() {
+        return false;
+    }
+    if !matches!(
+        state.expected_permission_mode.as_deref(),
+        Some("acceptEdits" | "auto")
+    ) {
+        return false;
+    }
+    let Some(registry) = state.peer_read_access.as_ref() else {
+        return false;
+    };
+    let Some(obj) = input.as_object() else {
+        return false;
+    };
+    if obj.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "command" | "cmd" | "script" | "commandline" | "command_line" | "shell"
+        )
+    }) {
+        return false;
+    }
+    let target_path = match tool_name {
+        "Read" => obj.get("file_path").and_then(Value::as_str),
+        "Glob" | "Grep" => obj.get("path").and_then(Value::as_str),
+        _ => None,
+    };
+    let Some(target_path) = target_path else {
+        return false;
+    };
+    registry.is_peer_read_allowed(caller_seat_id, target_path)
 }

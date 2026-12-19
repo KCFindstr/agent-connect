@@ -17,6 +17,34 @@ pub(super) fn read(home: &Path, session_id: &str, turn_id: &str) -> Option<TurnT
     )
 }
 
+pub(crate) fn find_session_path(home: &Path, session_id: &str) -> Option<std::path::PathBuf> {
+    if !is_native_session_uuid(session_id) {
+        return None;
+    }
+    let projects_root = home.join(".claude").join("projects");
+    let projects = PinnedContainmentRoot::open(&projects_root).ok()?;
+    let file_name = format!("{session_id}.jsonl");
+    let mut found: Option<std::path::PathBuf> = None;
+    for name in projects.child_names_bounded(4096).ok()? {
+        let Ok(project) = projects.open_child_dir(&name) else {
+            continue;
+        };
+        match project.has_any_child_entry(&file_name) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => return None,
+        }
+        let (_file, _) = project
+            .open_contained_regular_file(std::slice::from_ref(&file_name))
+            .ok()?;
+        let path = projects_root.join(&name).join(&file_name);
+        if found.replace(path).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
 fn open_session(home: &Path, session_id: &str) -> Option<std::fs::File> {
     if !is_native_session_uuid(session_id) {
         return None;

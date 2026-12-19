@@ -158,6 +158,8 @@ pub struct RuntimeManager {
     scheduled_wake_gate: RwLock<auto_wake::ScheduledWakeGate>,
     /// Active ephemeral read-only `/btw` side questions keyed by `btw_id`.
     active_btws: Arc<Mutex<HashMap<String, btw::ActiveBtw>>>,
+    /// Shared live peer read-only access registry consulted by Claude/ACP drivers (Issue #3).
+    peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry,
 }
 
 #[derive(Default)]
@@ -250,6 +252,7 @@ impl RuntimeManager {
             agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
+            peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry::default(),
         }
     }
 
@@ -259,6 +262,107 @@ impl RuntimeManager {
     ) -> Self {
         self.attachment_store = Some(store);
         self
+    }
+
+    pub(crate) fn with_peer_read_access(
+        mut self,
+        registry: acr_drivers::peer_access::PeerReadAccessRegistry,
+    ) -> Self {
+        self.peer_read_access = registry;
+        self
+    }
+
+    /// Resolves validated read-only `workspacePath` and `sessionPath` for all active seats and
+    /// synchronizes the shared `PeerReadAccessRegistry` used by Claude and ACP drivers (Issue #3).
+    pub(crate) async fn resolve_and_sync_peer_paths(
+        &self,
+        scope_agents_to_projects: bool,
+        seats: &[SeatInstance],
+        projects: &HashMap<String, acr_core::domain::ProjectPod>,
+    ) -> CoreResult<HashMap<SeatId, crate::workspaces::ResolvedPeerPaths>> {
+        let invalidated: std::collections::HashSet<String> = self
+            .invalidated_resume_connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let live_sessions: HashMap<SeatId, (String, String, acr_core::domain::TrustProfile)> = self
+            .live_sessions
+            .read()
+            .await
+            .iter()
+            .filter_map(|(seat_id, handle)| {
+                if invalidated.contains(&handle.fence.connection_id) {
+                    return None;
+                }
+                let sid = handle.fence.harness_session_id.as_ref()?;
+                if sid.trim().is_empty() {
+                    return None;
+                }
+                Some((
+                    seat_id.clone(),
+                    (
+                        sid.clone(),
+                        handle.canonical_cwd.clone(),
+                        handle.trust_profile,
+                    ),
+                ))
+            })
+            .collect();
+        let resolved = crate::workspaces::resolve_active_peer_paths(
+            &self.store,
+            Some(&self.worktrees),
+            seats,
+            projects,
+            &live_sessions,
+            &invalidated,
+        )
+        .await?;
+        let entries = seats
+            .iter()
+            .map(|seat| {
+                let paths = resolved.get(&seat.seat_id);
+                acr_drivers::peer_access::PeerReadAccessEntry {
+                    seat_id: seat.seat_id.clone(),
+                    project_id: seat.project_id.clone(),
+                    workspace_path: paths
+                        .and_then(|p| p.workspace_path.as_deref())
+                        .map(std::path::PathBuf::from),
+                    session_path: paths
+                        .and_then(|p| p.session_path.as_deref())
+                        .map(std::path::PathBuf::from),
+                }
+            })
+            .collect();
+        self.peer_read_access
+            .update(scope_agents_to_projects, entries);
+        Ok(resolved)
+    }
+
+    pub(crate) async fn refresh_peer_read_access(&self) {
+        let Ok(settings) = self.store.load_guild_settings().await else {
+            return;
+        };
+        let Ok(seats) = self.store.list_seats().await else {
+            return;
+        };
+        let active_seats: Vec<SeatInstance> = seats
+            .into_iter()
+            .filter(|s| s.lifecycle_state == acr_core::domain::SeatLifecycleState::Active)
+            .collect();
+        let Ok(projects) = self.store.list_projects().await else {
+            return;
+        };
+        let project_map: HashMap<String, acr_core::domain::ProjectPod> =
+            projects.into_iter().map(|p| (p.id.clone(), p)).collect();
+        let _ = self
+            .resolve_and_sync_peer_paths(
+                settings.scope_agents_to_projects,
+                &active_seats,
+                &project_map,
+            )
+            .await;
     }
 
     pub(crate) async fn attachment_support_for_admission(
@@ -445,6 +549,7 @@ impl RuntimeManager {
             .collect();
         self.mark_seats_resume_invalidated(&seat_ids).await;
         self.cancel_btws_for_project(project_id).await;
+        self.refresh_peer_read_access().await;
     }
 
     /// Clears a single seat's cached resume binding and stopped snapshot session ID after its
@@ -743,10 +848,13 @@ impl RuntimeManager {
             stay_awake,
         );
         snapshot.updated_at = now;
+        let derived_animation = snapshot.derived_animation;
+        drop(seats);
         let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
             seat_id: seat.seat_id.clone(),
-            derived_animation: snapshot.derived_animation,
+            derived_animation,
         });
+        self.refresh_peer_read_access().await;
     }
 
     async fn is_stay_awake_active(
@@ -1013,6 +1121,7 @@ impl RuntimeManager {
         if let Some(promoted) = promoted {
             self.reflect_managed_seat(&promoted).await;
         }
+        self.refresh_peer_read_access().await;
         Ok(seat)
     }
 
@@ -2709,6 +2818,7 @@ impl RuntimeManager {
         );
 
         drop(policy_guard);
+        self.refresh_peer_read_access().await;
 
         let held_lease_snapshot = active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
             worktree_path: wt.clone(),
@@ -4900,14 +5010,19 @@ impl RuntimeManager {
     /// Registers all 4 built-in production harness drivers (`CodexDriver`, `ClaudeCodeDriver`,
     /// `GenericAcpDriver`, `ByokApiDriver`) from `acr-drivers`.
     pub async fn register_builtin_drivers(&self) -> CoreResult<()> {
+        let peer_access = Some(self.peer_read_access.clone());
         let mut overrides = Vec::new();
         for harness in crate::harness_health::HARNESSES {
             if let Some(path) = self.store.harness_executable(harness).await? {
-                overrides.push(acr_drivers::builtin_driver(harness, Some(path.into())));
+                overrides.push(acr_drivers::builtin_driver_with_peer_access(
+                    harness,
+                    Some(path.into()),
+                    peer_access.clone(),
+                ));
             }
         }
         let mut reg = self.drivers.write().await;
-        acr_drivers::register_builtin_drivers(&mut reg)?;
+        acr_drivers::register_builtin_drivers_with_peer_access(&mut reg, peer_access)?;
         for driver in overrides {
             reg.replace(driver);
         }
@@ -4915,10 +5030,13 @@ impl RuntimeManager {
     }
 
     pub(crate) async fn replace_harness_driver(&self, harness: HarnessKind, path: Option<String>) {
-        self.drivers
-            .write()
-            .await
-            .replace(acr_drivers::builtin_driver(harness, path.map(Into::into)));
+        self.drivers.write().await.replace(
+            acr_drivers::builtin_driver_with_peer_access(
+                harness,
+                path.map(Into::into),
+                Some(self.peer_read_access.clone()),
+            ),
+        );
     }
 
     /// Registers deterministic `FakeDriver` adapters for headless M0/chaos testing.
@@ -5545,6 +5663,7 @@ impl RuntimeManager {
         drop(map);
         drop(asleep_map);
         self.recompute_all_scheduled_wakes(true).await;
+        self.refresh_peer_read_access().await;
         Ok(())
     }
 
