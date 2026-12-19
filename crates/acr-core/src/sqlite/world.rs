@@ -31,7 +31,42 @@ use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
 const MAX_BUILD_BATCH_EDITS: usize = 256;
 const MAX_BUILD_BATCH_LABEL_CHARS: usize = 120;
+const MAX_BUILD_UNDO_ENTRIES: usize = 500;
 const MAX_GIT_META_READ_BYTES: u64 = 4096;
+
+/// Returns `true` when the head of `town_wall_undo_log` should replay before `build_undo_log`.
+fn wall_undo_head_is_newer(base_created_at_ms: i64, wall_created_at_ms: i64) -> bool {
+    wall_created_at_ms >= base_created_at_ms
+}
+
+/// Computes the exact `(base_cutoff_id, wall_cutoff_id)` to delete (`WHERE id <= cutoff`) so both
+/// logs together retain at most `cap` contiguous entries in exact `undo_last_build_edit` replay
+/// order. Both slices must be ordered `ORDER BY id DESC` as `(id, created_at_ms)`.
+fn dual_undo_prune_cutoffs(
+    base_rows: &[(i64, i64)],
+    wall_rows: &[(i64, i64)],
+    cap: usize,
+) -> (Option<i64>, Option<i64>) {
+    let (mut bi, mut wi) = (0usize, 0usize);
+    for _ in 0..cap {
+        match (base_rows.get(bi), wall_rows.get(wi)) {
+            (Some(&(_, b_ms)), Some(&(_, w_ms))) => {
+                if wall_undo_head_is_newer(b_ms, w_ms) {
+                    wi += 1;
+                } else {
+                    bi += 1;
+                }
+            }
+            (Some(_), None) => bi += 1,
+            (None, Some(_)) => wi += 1,
+            (None, None) => break,
+        }
+    }
+    (
+        base_rows.get(bi).map(|&(id, _)| id),
+        wall_rows.get(wi).map(|&(id, _)| id),
+    )
+}
 
 fn validate_axial_rot(rot: u8) -> CoreResult<()> {
     if rot > 3 {
@@ -2270,7 +2305,6 @@ impl SqliteStore {
         stored_payload: StoredBuildUndoPayload,
         now: chrono::DateTime<Utc>,
     ) -> CoreResult<BuildUndoEntry> {
-        const MAX_BUILD_UNDO_ENTRIES: i64 = 500;
         let is_wall_log = stored_payload_contains_wall(&stored_payload);
         let max_existing_ms: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(ts) FROM (
@@ -2306,22 +2340,36 @@ impl SqliteStore {
             })?;
         let row_id = res.last_insert_rowid();
 
-        let trim_sql = if is_wall_log {
-            "DELETE FROM town_wall_undo_log
-             WHERE id IN (
-                 SELECT id FROM town_wall_undo_log ORDER BY id DESC LIMIT -1 OFFSET ?
-             )"
-        } else {
-            "DELETE FROM build_undo_log
-             WHERE id IN (
-                 SELECT id FROM build_undo_log ORDER BY id DESC LIMIT -1 OFFSET ?
-             )"
-        };
-        sqlx::query(trim_sql)
-            .bind(MAX_BUILD_UNDO_ENTRIES)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(format!("failed trimming build undo log: {e}")))?;
+        let base_rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT id, created_at_ms FROM build_undo_log ORDER BY id DESC")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(format!("failed reading build_undo_log: {e}")))?;
+        let wall_rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT id, created_at_ms FROM town_wall_undo_log ORDER BY id DESC")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| {
+                    CoreError::Storage(format!("failed reading town_wall_undo_log: {e}"))
+                })?;
+        let (base_cutoff, wall_cutoff) =
+            dual_undo_prune_cutoffs(&base_rows, &wall_rows, MAX_BUILD_UNDO_ENTRIES);
+        if let Some(cutoff_id) = base_cutoff {
+            sqlx::query("DELETE FROM build_undo_log WHERE id <= ?1")
+                .bind(cutoff_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(format!("failed trimming build_undo_log: {e}")))?;
+        }
+        if let Some(cutoff_id) = wall_cutoff {
+            sqlx::query("DELETE FROM town_wall_undo_log WHERE id <= ?1")
+                .bind(cutoff_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    CoreError::Storage(format!("failed trimming town_wall_undo_log: {e}"))
+                })?;
+        }
 
         let undo_id = if is_wall_log {
             format!("undo-wall-{row_id}")
@@ -2371,7 +2419,7 @@ impl SqliteStore {
                 let w_ms: i64 = w
                     .try_get("created_at_ms")
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
-                if w_ms >= b_ms {
+                if wall_undo_head_is_newer(b_ms, w_ms) {
                     (w, true)
                 } else {
                     (b, false)
@@ -3794,4 +3842,119 @@ fn project_unc_paths_compare_without_verbatim_prefix_and_case() {
         &plain,
         Path::new(r"\\server\share\other")
     ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dual_undo_logs_prune_contiguously_in_replay_order_and_resist_clock_rollback() {
+    // 1. Nonmonotonic legacy timestamp on an older row must never evict a newer head entry.
+    let base_desc = vec![(501, 10), (500, 500), (2, 2), (1, 9_999_999)];
+    assert_eq!(dual_undo_prune_cutoffs(&base_desc, &[], 3), (Some(1), None));
+
+    // 2. Real SQLite logs cap at MAX_BUILD_UNDO_ENTRIES combined in exact replay order:
+    // an older wall entry is evicted once 500 newer base entries exist.
+    let store = SqliteStore::open(Path::new(":memory:"), true).await.unwrap();
+    store
+        .apply_build_edit(BuildEditRequest::SetWall {
+            wall: TownWall {
+                side: WallSide::Nw,
+                slot: 0,
+                style: "wall_brick".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let wall_ms: i64 = sqlx::query_scalar("SELECT created_at_ms FROM town_wall_undo_log LIMIT 1")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+
+    // Seed 499 newer base entries (499 + 1 wall == MAX_BUILD_UNDO_ENTRIES).
+    let dummy_payload = serde_json::to_string(&StoredBuildUndoPayload::WithSnapshot {
+        inverse: BuildEditRequest::RemoveTile { gx: 99, gz: 99 },
+        prior_orphaned_at: Vec::new(),
+        prior_seat_object_ids: Vec::new(),
+        prior_whiteboard_object_ids: Vec::new(),
+        prior_rug_dimensions: Vec::new(),
+    })
+    .unwrap();
+    let now_rfc = Utc::now().to_rfc3339();
+    let mut tx = store.pool.begin().await.unwrap();
+    for i in 1..=(MAX_BUILD_UNDO_ENTRIES as i64 - 1) {
+        sqlx::query(
+            "INSERT INTO build_undo_log (description, inverse_request_json, created_at, created_at_ms)
+             VALUES ('seed', ?, ?, ?)",
+        )
+        .bind(&dummy_payload)
+        .bind(&now_rfc)
+        .bind(wall_ms + i)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // The 500th newer base edit pushes total to 501, evicting the older wall entry while keeping all 500 base entries.
+    store
+        .apply_build_edit(BuildEditRequest::SetTile {
+            tile: TownTile {
+                gx: 1,
+                gz: 1,
+                tile_kind: "tile_stone".into(),
+                variant: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let base_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_undo_log")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let wall_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM town_wall_undo_log")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(base_count as usize, MAX_BUILD_UNDO_ENTRIES);
+    assert_eq!(wall_count, 0, "older wall entry evicted once 500 newer base entries exist");
+
+    // 3. Even if an older base row had an inflated timestamp, a newer edit evicts the lowest id, not the head.
+    let head_id: i64 = sqlx::query_scalar("SELECT MAX(id) FROM build_undo_log")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let oldest_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM build_undo_log")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE build_undo_log SET created_at_ms = ? WHERE id = ?")
+        .bind(wall_ms + 10_000_000)
+        .bind(oldest_id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    store
+        .apply_build_edit(BuildEditRequest::SetTile {
+            tile: TownTile {
+                gx: 2,
+                gz: 2,
+                tile_kind: "tile_wood".into(),
+                variant: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let remaining_oldest: i64 = sqlx::query_scalar("SELECT MIN(id) FROM build_undo_log")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let head_still_exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM build_undo_log WHERE id = ?")
+            .bind(head_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert!(remaining_oldest > oldest_id, "oldest id pruned despite inflated timestamp");
+    assert_eq!(head_still_exists, 1, "prior head entry preserved");
 }
