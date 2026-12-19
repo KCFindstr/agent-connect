@@ -656,102 +656,42 @@ claude-opus-5-5-low\tClaude Opus 5.5 (Low)
 
     #[test]
     fn extracts_antigravity_update_steps_into_task_list() {
-        assert!(is_antigravity_update_steps(
-            None,
-            Some("update_steps"),
-            None,
-            false
-        ));
-        assert!(is_antigravity_update_steps(
-            None,
-            Some("Run update_steps"),
-            None,
-            false
-        ));
-        assert!(is_antigravity_update_steps(
-            Some("update_steps"),
-            None,
-            Some("other"),
-            false
-        ));
-        assert!(is_antigravity_update_steps(
-            Some("default_api:update_steps"),
-            None,
-            None,
-            false
-        ));
-        assert!(is_antigravity_update_steps(
-            Some("mcp/update_steps"),
-            None,
-            None,
-            false
-        ));
-        assert!(is_antigravity_update_steps(
-            None,
-            Some("mcp/update_steps"),
-            Some("other"),
-            true
-        ));
-        assert!(!is_antigravity_update_steps(
-            None,
-            Some("mcp/update_steps"),
-            Some("other"),
-            false
-        ));
-        assert!(is_antigravity_update_steps(
-            None,
-            Some("custom/update_steps"),
-            Some("other"),
-            true
-        ));
-        assert!(!is_antigravity_update_steps(
-            None,
-            Some("read_file"),
-            None,
-            false
-        ));
-        assert!(!is_antigravity_update_steps(
-            None,
-            Some("Edit file /repo/update_steps"),
-            Some("edit"),
-            false
-        ));
-        assert!(!is_antigravity_update_steps(
-            None,
-            Some("/repo/update_steps"),
-            None,
-            true
-        ));
-        assert!(!is_antigravity_update_steps(
-            Some("update_steps"),
-            None,
-            Some("edit"),
-            true
-        ));
-        assert!(!is_antigravity_update_steps(
-            Some("edit_file"),
-            Some("src/update_steps"),
-            None,
-            true
-        ));
-        assert!(!is_antigravity_update_steps(
-            Some("edit_file"),
-            Some("update_steps"),
-            None,
-            true
-        ));
-        assert!(!is_antigravity_update_steps(
-            None,
-            Some("src/update_steps"),
-            None,
-            false
-        ));
-        assert!(!is_antigravity_update_steps(
-            None,
-            Some("./update_steps"),
-            None,
-            true
-        ));
+        for (name, title, kind, has_steps, expected) in [
+            (None, Some("update_steps"), None, false, true),
+            (None, Some("Run update_steps"), None, false, true),
+            (Some("update_steps"), None, Some("other"), false, true),
+            (Some("default_api:update_steps"), None, None, false, true),
+            (Some("mcp/update_steps"), None, None, false, true),
+            (None, Some("mcp/update_steps"), Some("other"), true, true),
+            (None, Some("mcp/update_steps"), Some("other"), false, false),
+            (None, Some("custom/update_steps"), Some("other"), true, true),
+            (None, Some("read_file"), None, false, false),
+            (
+                None,
+                Some("Edit file /repo/update_steps"),
+                Some("edit"),
+                false,
+                false,
+            ),
+            (None, Some("/repo/update_steps"), None, true, false),
+            (Some("update_steps"), None, Some("edit"), true, false),
+            (
+                Some("edit_file"),
+                Some("src/update_steps"),
+                None,
+                true,
+                false,
+            ),
+            (Some("edit_file"), Some("update_steps"), None, true, false),
+            (None, Some("src/update_steps"), None, false, false),
+            (None, Some("./update_steps"), None, true, false),
+        ] {
+            assert_eq!(
+                is_antigravity_update_steps(name, title, kind, has_steps),
+                expected,
+                "case ({name:?}, {title:?}, {kind:?}, {has_steps})"
+            );
+        }
 
         let input = json!({
             "steps": [
