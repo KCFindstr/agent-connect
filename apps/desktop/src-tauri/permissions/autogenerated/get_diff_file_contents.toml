@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-diff-file-contents"
+description = "Enables the get_diff_file_contents command without any pre-configured scope."
+commands.allow = ["get_diff_file_contents"]
+
+[[permission]]
+identifier = "deny-get-diff-file-contents"
+description = "Denies the get_diff_file_contents command without any pre-configured scope."
+commands.deny = ["get_diff_file_contents"]

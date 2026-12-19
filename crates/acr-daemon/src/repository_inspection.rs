@@ -1066,18 +1066,36 @@ impl ReviewGit {
                 ))
             }
             WorkingTreeDiffScope::Combined => {
-                let old = if self.git.has_head {
-                    self.cat_file_blob(&format!("HEAD:{old_ref_path}")).await?
+                if self.git.has_head {
+                    let old = self.cat_file_blob(&format!("HEAD:{old_ref_path}")).await?;
+                    let new = read_worktree(path.to_owned()).await?;
+                    Ok(finalize_diff_file_contents(
+                        old,
+                        new,
+                        "HEAD".to_owned(),
+                        "Working Tree".to_owned(),
+                    ))
                 } else {
-                    BoundedBlob::Missing
-                };
-                let new = read_worktree(path.to_owned()).await?;
-                Ok(finalize_diff_file_contents(
-                    old,
-                    new,
-                    "HEAD".to_owned(),
-                    "Working Tree".to_owned(),
-                ))
+                    // On an unborn branch, `file_diff(..., Combined)` diffs staged files via
+                    // `git diff --cached` and falls back to disk only for untracked files.
+                    let index_blob = self.cat_file_blob(&format!(":{path}")).await?;
+                    if !matches!(index_blob, BoundedBlob::Missing) {
+                        Ok(finalize_diff_file_contents(
+                            BoundedBlob::Missing,
+                            index_blob,
+                            "HEAD".to_owned(),
+                            "Index".to_owned(),
+                        ))
+                    } else {
+                        let new = read_worktree(path.to_owned()).await?;
+                        Ok(finalize_diff_file_contents(
+                            BoundedBlob::Missing,
+                            new,
+                            "HEAD".to_owned(),
+                            "Working Tree".to_owned(),
+                        ))
+                    }
+                }
             }
         }
     }
@@ -1780,5 +1798,52 @@ mod tests {
         assert!(!huge.old_truncated);
         assert!(huge.new_truncated);
         assert_eq!(huge.new_text, None);
+    }
+
+    #[tokio::test]
+    async fn unborn_head_combined_diff_contents_matches_staged_index() {
+        use acr_core::review::WorkingTreeDiffScope;
+        let temp = Scratch::new().unwrap();
+        let workspace = temp.0.join("repo");
+        fs::create_dir(&workspace).unwrap();
+        let exe = git_binary().unwrap();
+        let run = |args: &[&str]| {
+            let mut command = git_command(&exe, &workspace);
+            command.args(args);
+            command
+        };
+        assert!(run_git(run(&["init"]), 4096).await.unwrap().0);
+        fs::write(workspace.join("staged.txt"), "indexed-v1\n").unwrap();
+        assert!(run_git(run(&["add", "staged.txt"]), 4096).await.unwrap().0);
+        fs::write(workspace.join("staged.txt"), "indexed-v1\nunstaged-v2\n").unwrap();
+        fs::write(workspace.join("untracked.txt"), "only-on-disk\n").unwrap();
+
+        let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
+        let combined_diff = git
+            .file_diff("staged.txt", WorkingTreeDiffScope::Combined, false)
+            .await
+            .unwrap();
+        assert!(combined_diff.diff.contains("+indexed-v1"));
+        assert!(!combined_diff.diff.contains("+unstaged-v2"));
+
+        let staged_contents = git
+            .diff_file_contents("staged.txt", None, WorkingTreeDiffScope::Combined)
+            .await
+            .unwrap();
+        assert_eq!(staged_contents.old_text, None);
+        assert_eq!(staged_contents.new_text.as_deref(), Some("indexed-v1\n"));
+        assert_eq!(staged_contents.old_label, "HEAD");
+        assert_eq!(staged_contents.new_label, "Index");
+
+        let untracked_contents = git
+            .diff_file_contents("untracked.txt", None, WorkingTreeDiffScope::Combined)
+            .await
+            .unwrap();
+        assert_eq!(untracked_contents.old_text, None);
+        assert_eq!(
+            untracked_contents.new_text.as_deref(),
+            Some("only-on-disk\n")
+        );
+        assert_eq!(untracked_contents.new_label, "Working Tree");
     }
 }

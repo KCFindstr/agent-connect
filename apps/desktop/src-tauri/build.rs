@@ -32,6 +32,7 @@ fn main() {
             "list_git_commits",
             "get_git_commit_detail",
             "get_git_commit_file_diff",
+            "get_diff_file_contents",
             "run_git_action",
             "search_project_files",
             "pick_prompt_files",

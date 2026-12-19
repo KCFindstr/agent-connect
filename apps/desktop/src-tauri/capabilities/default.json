@@ -37,6 +37,7 @@
     "allow-list-git-commits",
     "allow-get-git-commit-detail",
     "allow-get-git-commit-file-diff",
+    "allow-get-diff-file-contents",
     "allow-run-git-action",
     "allow-search-project-files",
     "allow-pick-prompt-files",
