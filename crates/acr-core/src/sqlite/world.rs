@@ -2306,39 +2306,22 @@ impl SqliteStore {
             })?;
         let row_id = res.last_insert_rowid();
 
-        let excess_rows = sqlx::query(
-            "SELECT is_wall, id FROM (
-                 SELECT 0 AS is_wall, id, created_at_ms FROM build_undo_log
-                 UNION ALL
-                 SELECT 1 AS is_wall, id, created_at_ms FROM town_wall_undo_log
-             )
-             ORDER BY created_at_ms DESC, id DESC
-             LIMIT -1 OFFSET ?",
-        )
-        .bind(MAX_BUILD_UNDO_ENTRIES)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| {
-            CoreError::Storage(format!("failed finding excess build undo entries: {e}"))
-        })?;
-        for row in excess_rows {
-            let is_wall: i64 = row
-                .try_get("is_wall")
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let excess_id: i64 = row
-                .try_get("id")
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let delete_sql = if is_wall != 0 {
-                "DELETE FROM town_wall_undo_log WHERE id = ?"
-            } else {
-                "DELETE FROM build_undo_log WHERE id = ?"
-            };
-            sqlx::query(delete_sql)
-                .bind(excess_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| CoreError::Storage(format!("failed trimming build undo log: {e}")))?;
-        }
+        let trim_sql = if is_wall_log {
+            "DELETE FROM town_wall_undo_log
+             WHERE id IN (
+                 SELECT id FROM town_wall_undo_log ORDER BY id DESC LIMIT -1 OFFSET ?
+             )"
+        } else {
+            "DELETE FROM build_undo_log
+             WHERE id IN (
+                 SELECT id FROM build_undo_log ORDER BY id DESC LIMIT -1 OFFSET ?
+             )"
+        };
+        sqlx::query(trim_sql)
+            .bind(MAX_BUILD_UNDO_ENTRIES)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(format!("failed trimming build undo log: {e}")))?;
 
         let undo_id = if is_wall_log {
             format!("undo-wall-{row_id}")
