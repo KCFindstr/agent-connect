@@ -13,6 +13,7 @@ import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { toDaemonClientError } from "../../services";
 import { useSeat, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { GuildMenuItem } from "../../ui";
@@ -76,7 +77,7 @@ function usableContents(contents: DiffFileContents | null): DiffSideContents | n
 }
 
 /** Stage (from Unstaged) or Unstage (from Staged), then follow the file if it still has a change in the opposite scope. */
-function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null }): ReactElement | null {
+function StageToggle({ tab, target, oldPath, onMutated }: { tab: WorkbenchTab; target: DiffTarget; oldPath: string | null; onMutated: () => void }): ReactElement | null {
   const { t } = useI18n();
   const repo = useMemo(() => ({ projectId: target.projectId, ...(target.seatId ? { seatId: target.seatId } : {}) }), [target.projectId, target.seatId]);
   const noop = useCallback(() => {}, []);
@@ -111,6 +112,7 @@ function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: Diff
     } catch {
       needsProbe = true;
     }
+    let keepOpenOnError = false;
     if (needsProbe) {
       try {
         const probe = await getClient().getWorkingTreeFileDiff({
@@ -121,9 +123,15 @@ function StageToggle({ tab, target, oldPath }: { tab: WorkbenchTab; target: Diff
         if (!probe.pruned && (probe.diff.trim() !== "" || probe.truncated)) {
           nextTarget = { relPath: target.relPath, oldPath: diffOldPath(probe.diff, target.relPath) };
         }
-      } catch {
-        nextTarget = null;
+      } catch (caught: unknown) {
+        if (toDaemonClientError(caught).code !== "NOT_FOUND") {
+          keepOpenOnError = true;
+        }
       }
+    }
+    if (keepOpenOnError) {
+      onMutated();
+      return;
     }
     const ui = useUiStore.getState();
     const group = findWorkbenchTabGroup(ui.workbench, tab.id);
@@ -243,7 +251,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
       ) : null}
       {target ? (
         <>
-          <StageToggle tab={tab} target={target} oldPath={oldPath} />
+          <StageToggle tab={tab} target={target} oldPath={oldPath} onMutated={refresh} />
           <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} disabled={query.loading} onClick={refresh}>
             <RotateCw className={query.loading ? "animate-spin" : undefined} />
           </GuildButton>

@@ -113,27 +113,60 @@ function unquoteGitPath(raw: string): string {
     }
     for (const byte of encoder.encode(ch)) bytes.push(byte);
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
 }
 
-/** The pre-rename path a single-file patch names (`rename from` or `---`), when it differs from `relPath`. */
+function diffHeaderTargetPath(line: string, prefix: "--- " | "+++ "): string | null {
+  const rawHeader = line.slice(prefix.length).split("\t")[0] ?? "";
+  const decoded = unquoteGitPath(rawHeader);
+  if (decoded === "" || decoded === "/dev/null") return null;
+  const named = /^[ab]\//.test(decoded) ? decoded.slice(2) : decoded;
+  return named || null;
+}
+
+/** The pre-rename path a patch names (`rename from` or `---`) for `relPath`, when it differs from `relPath`. */
 export function diffOldPath(unifiedDiff: string, relPath: string): string | null {
+  let fallbackOld: string | null = null;
+  let sectionOld: string | null = null;
+  let sectionNew: string | null = null;
+  let inHeaders = true;
+
+  const commitSection = (): string | null => {
+    if (sectionOld && sectionOld !== relPath) {
+      if (sectionNew === relPath) return sectionOld;
+      if (fallbackOld === null && sectionNew === null) fallbackOld = sectionOld;
+    }
+    sectionOld = null;
+    sectionNew = null;
+    return null;
+  };
+
   for (const rawLine of unifiedDiff.split("\n")) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (line.startsWith("@@")) break;
-    if (line.startsWith("rename from ")) {
-      const named = unquoteGitPath(line.slice("rename from ".length));
-      if (named && named !== relPath) return named;
+    if (line.startsWith("diff --git ")) {
+      const matched = commitSection();
+      if (matched !== null) return matched;
+      inHeaders = true;
       continue;
     }
-    if (!line.startsWith("--- ")) continue;
-    const rawHeader = line.slice(4).split("\t")[0] ?? "";
-    const decoded = unquoteGitPath(rawHeader);
-    if (decoded === "" || decoded === "/dev/null") return null;
-    const named = /^[ab]\//.test(decoded) ? decoded.slice(2) : decoded;
-    return named !== "" && named !== relPath ? named : null;
+    if (line.startsWith("@@")) {
+      inHeaders = false;
+      continue;
+    }
+    if (!inHeaders) continue;
+    if (line.startsWith("rename from ")) {
+      const named = unquoteGitPath(line.slice("rename from ".length));
+      if (named) sectionOld = named;
+    } else if (line.startsWith("rename to ")) {
+      const named = unquoteGitPath(line.slice("rename to ".length));
+      if (named) sectionNew = named;
+    } else if (line.startsWith("--- ") && sectionOld === null) {
+      sectionOld = diffHeaderTargetPath(line, "--- ");
+    } else if (line.startsWith("+++ ") && sectionNew === null) {
+      sectionNew = diffHeaderTargetPath(line, "+++ ");
+    }
   }
-  return null;
+  return commitSection() ?? fallbackOld;
 }
 
 /**

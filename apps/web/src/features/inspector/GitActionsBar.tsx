@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
+import { findRuntime, useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildButton, GuildModal, GuildPopover, cx, pushToast } from "../../ui";
 
@@ -71,12 +72,21 @@ interface GitRepoTarget {
   seatId?: SeatId;
 }
 
-type WorkingTreeChangeListener = (projectId: ProjectId, seatId: SeatId | undefined) => void;
+type WorkingTreeChangeListener = (checkoutKey: string) => void;
 const workingTreeChangeListeners = new Set<WorkingTreeChangeListener>();
 
-/** Notify mounted working-tree views for `(projectId, seatId)` that Git state changed. */
+/** Effective checkout key: isolated seat worktrees keep their own key; shared seats share `projectId`. */
+export function workingTreeCheckoutKey(projectId: ProjectId, seatId?: SeatId): string {
+  if (!seatId) return projectId;
+  return findRuntime(useGuildStore.getState().snapshot, seatId)?.workspace?.kind === "worktree"
+    ? `${projectId}\u0000${seatId}`
+    : projectId;
+}
+
+/** Notify mounted working-tree views sharing `(projectId, seatId)`'s checkout that Git state changed. */
 export function notifyWorkingTreeChanged(projectId: ProjectId, seatId?: SeatId): void {
-  for (const listener of workingTreeChangeListeners) listener(projectId, seatId);
+  const key = workingTreeCheckoutKey(projectId, seatId);
+  for (const listener of workingTreeChangeListeners) listener(key);
 }
 
 /** Subscribe to working-tree mutations triggered from any pane (DiffViewerPane, Inspector, Changes). */

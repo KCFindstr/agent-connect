@@ -9,7 +9,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { mentionHandle } from "../../services";
-import { findPod, useChatThread, useGuildStore, useUiStore } from "../../stores";
+import { findPod, findRuntime, useChatThread, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { JewelTone } from "../../ui";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx, pushToast } from "../../ui";
@@ -69,6 +69,10 @@ function useTurnChanges(seatId: SeatId): { turns: readonly TurnChangeSet[] | nul
 /** The folder's uncommitted changes, loaded when shown and on request. */
 export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined, active: boolean): { tree: WorkingTreeChanges | null; loading: boolean; revision: number; refresh: () => void } {
   const session = useGuildStore((state) => `${state.sessionGen}:${state.confirmedEpoch ?? "-"}`);
+  const checkoutKey = useGuildStore((state) => {
+    if (!seatId) return projectId;
+    return findRuntime(state.snapshot, seatId)?.workspace?.kind === "worktree" ? `${projectId}\u0000${seatId}` : projectId;
+  });
   const key = `${session}:${projectId}:${seatId ?? ""}`;
   const [state, setState] = useState<{ key: string; tree: WorkingTreeChanges | null; revision: number }>({ key: "", tree: null, revision: 0 });
   const [loading, setLoading] = useState(false);
@@ -77,14 +81,14 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
   useEffect(() => {
     if (!active) return undefined;
     const unsubClient = getClient().subscribe((event) => { if (event.kind === "desktop_resynced") refresh(); });
-    const unsubTree = subscribeWorkingTreeChanged((changedProjectId) => {
-      if (changedProjectId === projectId) refresh();
+    const unsubTree = subscribeWorkingTreeChanged((changedKey) => {
+      if (changedKey === checkoutKey) refresh();
     });
     return () => {
       unsubClient();
       unsubTree();
     };
-  }, [active, projectId, refresh]);
+  }, [active, checkoutKey, refresh]);
   useEffect(() => {
     if (!active) return undefined;
     let cancelled = false;

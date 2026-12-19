@@ -335,6 +335,24 @@ export function runDiffInlineModelTests(): { passed: number } {
       resolveDiffOldPath(tabTarget, { diff: "--- a/dir/coffee.ts\n+++ b/dir/coffee.ts\n@@ -1 +1 @@\n-a\n+b\n" }) === null,
       "non-rename loaded patch overrides stale persisted target.oldPath",
     );
+    const multiSectionRename = [
+      "diff --git a/a/child b/a/child",
+      "--- /dev/null",
+      "+++ b/a/child",
+      "@@ -0,0 +1 @@",
+      "+new",
+      "diff --git a/a b/z",
+      "similarity index 100%",
+      "rename from a",
+      "rename to z",
+    ].join("\n");
+    assert(diffOldPath(multiSectionRename, "z") === "a", "multi-section patch matches the section targeting relPath");
+    const bomRename = [
+      'diff --git "a/\\357\\273\\277old.ts" b/new.ts',
+      'rename from "\\357\\273\\277old.ts"',
+      "rename to new.ts",
+    ].join("\n");
+    assert(diffOldPath(bomRename, "new.ts") === "\uFEFFold.ts", "leading UTF-8 BOM in quoted rename path is preserved");
     passed += 1;
   }
 
