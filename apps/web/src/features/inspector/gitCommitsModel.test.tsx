@@ -66,14 +66,17 @@ export async function runGitCommitsModelTests(): Promise<{ passed: number }> {
   assert(unrelated.length === 2 && unrelated[0]?.remote === null, "only a same-named remote branch is folded in");
   passed += 1;
 
-  // 2. Paging drops commits already listed and keeps the newest header facts; markers follow the commit.
-  const first: GitCommitHistory = { git: true, branch: "main", upstream: "origin/main", ahead: 1, behind: 0, commits: [commit(SHA_A), commit(SHA_B)], hasMore: true };
+  // 2. Paging drops commits already listed and restarts if HEAD changes; markers follow the commit.
+  const first: GitCommitHistory = { git: true, headSha: SHA_A, branch: "main", upstream: "origin/main", ahead: 1, behind: 0, commits: [commit(SHA_A), commit(SHA_B)], hasMore: true };
   const merged = mergeCommitPages(first, { ...first, ahead: 2, commits: [commit(SHA_B), commit(SHA_C)], hasMore: false });
   assert(merged.commits.map((item) => item.sha).join() === [SHA_A, SHA_B, SHA_C].join(), "pages merge without duplicates");
   assert(!merged.hasMore && merged.ahead === 2, "the later page decides hasMore and the counts");
+  const restarted = mergeCommitPages(first, { ...first, headSha: SHA_C, commits: [commit(SHA_C)], hasMore: false });
+  assert(restarted.commits.map((item) => item.sha).join() === SHA_C, "pagination restarts cleanly when HEAD changes");
   assert(commitMarker(commit(SHA_A, { isHead: true, parents: [SHA_B, SHA_C] }), true) === "head", "HEAD wins over merge");
   assert(commitMarker(commit(SHA_A, { parents: [SHA_B, SHA_C] }), true) === "merge", "two parents is a merge");
   assert(commitMarker(commit(SHA_A, { onUpstream: false }), true) === "outgoing", "unpushed commits are outgoing");
+  assert(commitMarker(commit(SHA_A, { onUpstream: null }), true) === "commit", "unknown upstream reachability is not marked outgoing");
   assert(commitMarker(commit(SHA_A, { onUpstream: false }), false) === "commit", "no upstream, no outgoing marker");
   passed += 1;
 
@@ -98,6 +101,8 @@ export async function runGitCommitsModelTests(): Promise<{ passed: number }> {
 
   // 4. Wire guards accept well-formed history and reject option-like ids or unknown ref kinds.
   assert(isGitCommitHistory(first), "guard accepts a history page");
+  assert(isGitCommitHistory({ ...first, headSha: null, commits: [commit(SHA_A, { onUpstream: null })] }), "guard accepts null headSha and unknown onUpstream");
+  assert(!isGitCommitHistory({ ...first, headSha: "--all" }), "guard rejects non-hex headSha");
   assert(!isGitCommitHistory({ ...first, commits: [commit("--all")] }), "guard rejects a non-hex id");
   assert(!isGitCommitHistory({ ...first, commits: [commit(SHA_A, { refs: [{ kind: "branch", name: "x", isCurrent: false } as unknown as GitRefDecoration] })] }), "guard rejects unknown ref kinds");
   assert(!isGitCommitHistory({ ...first, ahead: -1 }), "guard rejects negative counts");

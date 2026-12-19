@@ -1532,7 +1532,7 @@ fn normalize_server_request(
                     (None, Some(params)) => {
                         let params = serde_json::to_string_pretty(params)
                             .unwrap_or_else(|_| params.to_string());
-                        format!("{message}\n\n{}", crate::edit_report::bounded(&params, 16 * 1024))
+                        format!("{message}\n\n{params}")
                     }
                     (None, None) => message,
                 };
@@ -4637,6 +4637,24 @@ mod approval_persistence_tests {
         };
         assert_eq!(payload.title, "Approve Browser Use tool `Browser`");
         assert!(choice_ids(&payload.offered_choices).contains(&"acceptForSession"));
+
+        // Large (>16 KiB) redacted MCP tool arguments are preserved verbatim without truncation.
+        let large_script = format!("{}TAIL_MARKER", "a".repeat(20 * 1024));
+        let large_events = frame(
+            &mut state,
+            Some(23),
+            "mcpServer/elicitation/request",
+            tool_approval(json!({
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "js",
+                "tool_params": { "code": large_script },
+            })),
+        );
+        let [DriverEvent::ApprovalRequested { payload: large_payload }] = &large_events[..] else {
+            panic!("{large_events:?}");
+        };
+        assert!(large_payload.canonical_payload.len() > 20 * 1024);
+        assert!(large_payload.canonical_payload.ends_with("TAIL_MARKER\"\n}"));
     }
 
     #[test]

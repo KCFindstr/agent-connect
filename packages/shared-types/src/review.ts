@@ -139,12 +139,13 @@ export interface GitCommitSummary {
   authoredAt: string;
   refs: GitRefDecoration[];
   isHead: boolean;
-  /** Reachable from the upstream; `false` for outgoing commits and when there is no upstream. */
-  onUpstream: boolean;
+  /** Reachable from the upstream: `true` on upstream, `false` outgoing, `null` unknown. */
+  onUpstream: boolean | null;
 }
 
 export interface GitCommitHistory {
   git: boolean;
+  headSha: string | null;
   branch: string | null;
   upstream: string | null;
   ahead: number;

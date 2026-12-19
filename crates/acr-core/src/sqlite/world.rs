@@ -3491,26 +3491,23 @@ impl SqliteStore {
 
         let mut settled_turns: HashMap<String, (String, crate::store::CompanionTurnOutcome)> =
             HashMap::new();
-        let settled_rows = sqlx::query(
-            "SELECT seat_id, turn_id, state
-             FROM (
-               SELECT seat_id,
-                      COALESCE(NULLIF(harness_turn_id, ''), op_id) AS turn_id,
-                      state,
-                      ROW_NUMBER() OVER (PARTITION BY seat_id ORDER BY terminal_at_ms DESC, rowid DESC) AS rn
-               FROM operations
-               WHERE terminal_at_ms IS NOT NULL
-                 AND state IN ('completed', 'failed', 'interrupted', 'indeterminate')
-             )
-             WHERE rn = 1",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        for row in settled_rows {
-            let seat_id: String = row
-                .try_get("seat_id")
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for seat in &seats {
+            let row = sqlx::query(
+                "SELECT COALESCE(NULLIF(harness_turn_id, ''), op_id) AS turn_id, state
+                 FROM operations
+                 WHERE seat_id = ?
+                   AND terminal_at_ms IS NOT NULL
+                   AND state IN ('completed', 'failed', 'interrupted', 'indeterminate')
+                 ORDER BY terminal_at_ms DESC, rowid DESC
+                 LIMIT 1",
+            )
+            .bind(&seat.seat_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let Some(row) = row else {
+                continue;
+            };
             let turn_id: String = row
                 .try_get("turn_id")
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -3526,7 +3523,7 @@ impl SqliteStore {
                 "failed" | "indeterminate" => crate::store::CompanionTurnOutcome::Failed,
                 _ => continue,
             };
-            settled_turns.insert(seat_id, (turn_id, outcome));
+            settled_turns.insert(seat.seat_id.clone(), (turn_id, outcome));
         }
 
         let companion_seats: Vec<crate::store::CompanionSeatSummary> = seats

@@ -362,6 +362,7 @@ pub(crate) async fn list_git_commits(
         // An unborn branch: no commits yet.
         return Ok(history);
     };
+    history.head_sha = Some(head.clone());
 
     let skip_arg = format!("--skip={skip}");
     let max_arg = format!("--max-count={}", limit.saturating_add(1));
@@ -432,7 +433,7 @@ pub(crate) async fn list_git_commits(
             is_head: record.sha == head,
             on_upstream: outgoing
                 .as_ref()
-                .is_some_and(|outgoing| !outgoing.contains(&record.sha)),
+                .map(|outgoing| !outgoing.contains(&record.sha)),
             refs: parse_decorations(&record.decorations, upstream_ref.as_deref()),
             sha: record.sha,
             short_sha: record.short_sha,
@@ -938,9 +939,10 @@ mod tests {
         assert_eq!(history.commits.len(), 2);
         assert!(history.has_more);
         let head = &history.commits[0];
+        assert_eq!(history.head_sha.as_deref(), Some(fourth.as_str()));
         assert_eq!(head.sha, fourth);
         assert!(head.is_head);
-        assert!(!head.on_upstream);
+        assert_eq!(head.on_upstream, Some(false));
         assert_eq!(head.subject, "add binary");
         assert_eq!(head.author_name, "Test User");
         assert!(head.authored_at.contains('T'));
@@ -956,7 +958,7 @@ mod tests {
         let pushed = &page.commits[0];
         assert_eq!(pushed.sha, second);
         assert_eq!(pushed.subject, "second | \"quoted\" -> subject");
-        assert!(pushed.on_upstream);
+        assert_eq!(pushed.on_upstream, Some(true));
         assert!(pushed
             .refs
             .iter()
@@ -976,7 +978,7 @@ mod tests {
             .iter()
             .find(|c| c.subject == "remote only")
             .unwrap();
-        assert!(remote_tip.on_upstream);
+        assert_eq!(remote_tip.on_upstream, Some(true));
         assert!(remote_tip
             .refs
             .iter()
@@ -1052,7 +1054,7 @@ mod tests {
             .refs
             .iter()
             .any(|r| r.kind == GitRefKind::Head && r.is_current));
-        assert!(detached.commits.iter().all(|c| !c.on_upstream));
+        assert!(detached.commits.iter().all(|c| c.on_upstream.is_none()));
 
         // Empty commit messages and short `core.abbrev` user config still list cleanly.
         git(&repo, &["checkout", "--quiet", "main"]).await;

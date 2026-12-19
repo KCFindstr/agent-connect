@@ -1464,8 +1464,15 @@ pub fn normalize_claude_frame(
                             choices.insert(1, claude_allow_for_session_choice());
                         }
                         let redacted_input = redact_claude_value(&input);
-                        let canonical_payload = serde_json::to_string_pretty(&redacted_input)
+                        let mut canonical_payload = serde_json::to_string_pretty(&redacted_input)
                             .unwrap_or_else(|_| redacted_input.to_string());
+                        let session_grant_rules =
+                            format_claude_session_grant_rules(&session_permissions);
+                        if !session_grant_rules.is_empty() {
+                            canonical_payload
+                                .push_str("\n\nSession grant (if allowed for session): ");
+                            canonical_payload.push_str(&session_grant_rules.join(", "));
+                        }
                         let risk_class = classify_claude_tool_risk(&tool_name, &canonical_payload);
                         if !state.try_register_control_request(
                             native_id.clone(),
@@ -3707,6 +3714,30 @@ pub fn claude_session_permissions(tool_name: &str, suggestions: &[Value]) -> Vec
         .collect()
 }
 
+/// Formats filtered Claude `updatedPermissions` rules as concise human-readable entries (e.g.
+/// `mcp__computer-use` or `Bash(git status)`) so the approval payload & digest cover session scope.
+fn format_claude_session_grant_rules(session_permissions: &[Value]) -> Vec<String> {
+    let mut rules = Vec::new();
+    for update in session_permissions {
+        let Some(entries) = update.get("rules").and_then(Value::as_array) else {
+            continue;
+        };
+        for rule in entries {
+            let Some(tool) = rule.get("toolName").and_then(Value::as_str) else {
+                continue;
+            };
+            let entry = match rule.get("ruleContent").and_then(Value::as_str) {
+                Some(content) => format!("{tool}({})", redact_sensitive_text(content)),
+                None => tool.to_owned(),
+            };
+            if !rules.contains(&entry) {
+                rules.push(entry);
+            }
+        }
+    }
+    rules
+}
+
 /// Names the tool, and for an MCP tool (`mcp__server__tool`) its server, so browser, computer use
 /// and other MCP steps are recognizable at a glance.
 fn claude_tool_approval_title(tool_name: &str) -> String {
@@ -5284,8 +5315,32 @@ mod session_permission_tests {
             panic!("{events:?}");
         };
         assert_eq!(payload.title, "Approve computer-use tool `screenshot`");
+        assert!(
+            payload
+                .canonical_payload
+                .contains("Session grant (if allowed for session): mcp__computer-use__screenshot"),
+            "{}",
+            payload.canonical_payload
+        );
         let ids: Vec<&str> = payload.offered_choices.iter().map(|c| c.choice_id.as_str()).collect();
         assert_eq!(ids, ["allow", "allowForSession", "deny", "cancel"]);
+
+        let bash_events = can_use_tool(
+            &mut state,
+            "req-bash-session",
+            "Bash",
+            json!([add_rules("Bash", Some("git status"), "localSettings")]),
+        );
+        let [DriverEvent::ApprovalRequested { payload: bash_payload }] = &bash_events[..] else {
+            panic!("{bash_events:?}");
+        };
+        assert!(
+            bash_payload
+                .canonical_payload
+                .contains("Session grant (if allowed for session): Bash(git status)"),
+            "{}",
+            bash_payload.canonical_payload
+        );
 
         let pending = pending(&state, "req-cu");
         let always = build_validated_claude_approval_reply("req-cu".into(), pending, Some("allowForSession"), ApprovalChoice::AllowAlways).unwrap();
@@ -5316,6 +5371,7 @@ mod session_permission_tests {
             panic!("{events:?}");
         };
         assert_eq!(payload.title, "Approve claude-in-chrome tool `navigate`");
+        assert!(!payload.canonical_payload.contains("Session grant"));
         assert!(payload.offered_choices.iter().all(|c| c.normalized_choice != ApprovalChoice::AllowAlways));
         let pending = pending(&state, "req-none");
         assert!(build_validated_claude_approval_reply("req-none".into(), pending, None, ApprovalChoice::AllowAlways).is_err());

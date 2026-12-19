@@ -270,14 +270,15 @@ pub struct GitCommitSummary {
     pub authored_at: String,
     pub refs: Vec<GitRefDecoration>,
     pub is_head: bool,
-    /// Reachable from the upstream; `false` for outgoing commits and when there is no upstream.
-    pub on_upstream: bool,
+    /// Reachable from the upstream: `Some(true)` on upstream, `Some(false)` outgoing, `None` unknown.
+    pub on_upstream: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommitHistory {
     pub git: bool,
+    pub head_sha: Option<String>,
     pub branch: Option<String>,
     pub upstream: Option<String>,
     pub ahead: u32,

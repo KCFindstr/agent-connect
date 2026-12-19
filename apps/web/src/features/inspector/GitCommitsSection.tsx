@@ -69,8 +69,9 @@ export function commitRefBadges(refs: readonly GitRefDecoration[]): CommitRefBad
     .map(({ badge }) => badge);
 }
 
-/** Appends a later page, dropping commits already listed (a new commit shifts the pages by one). */
+/** Appends a later page, restarting cleanly if HEAD changed (branch switch / rebase / new commit). */
 export function mergeCommitPages(previous: GitCommitHistory, next: GitCommitHistory): GitCommitHistory {
+  if (previous.headSha !== next.headSha) return next;
   const seen = new Set(previous.commits.map((commit) => commit.sha));
   return { ...next, commits: [...previous.commits, ...next.commits.filter((commit) => !seen.has(commit.sha))] };
 }
@@ -81,7 +82,7 @@ type CommitMarker = "head" | "merge" | "outgoing" | "commit";
 export function commitMarker(commit: GitCommitSummary, hasUpstream: boolean): CommitMarker {
   if (commit.isHead) return "head";
   if (commit.parents.length > 1) return "merge";
-  if (hasUpstream && !commit.onUpstream) return "outgoing";
+  if (hasUpstream && commit.onUpstream === false) return "outgoing";
   return "commit";
 }
 
@@ -149,6 +150,12 @@ export function useGitCommits(
       .listGitCommits(seatId ? { projectId, seatId, limit: COMMIT_PAGE_SIZE, skip } : { projectId, limit: COMMIT_PAGE_SIZE, skip })
       .then((next) => {
         if (generation.current !== current) return;
+        if (next.headSha !== history.headSha) {
+          loaded.current = { key, count: COMMIT_PAGE_SIZE };
+          setState((prev) => (prev.key === key && prev.history === history ? { ...prev, loadingMore: false } : prev));
+          refresh();
+          return;
+        }
         const merged = mergeCommitPages(history, next);
         loaded.current = { key, count: merged.commits.length };
         setState((prev) => (prev.key === key && prev.history === history ? { ...prev, history: merged, loadingMore: false } : prev));
@@ -158,7 +165,7 @@ export function useGitCommits(
         setState((prev) => ({ ...prev, loadingMore: false }));
         pushToast({ tone: "warning", title: toDaemonClientError(caught).message });
       });
-  }, [visible.history, visible.loading, visible.loadingMore, seatId, projectId, key]);
+  }, [visible.history, visible.loading, visible.loadingMore, seatId, projectId, key, refresh]);
 
   return { history: visible.history, failed: visible.failed, loading: visible.loading, loadingMore: visible.loadingMore, refresh, loadMore };
 }

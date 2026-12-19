@@ -302,6 +302,14 @@ impl SqliteStore {
 
         // Check existing schema state BEFORE applying any DDL (B1, P0-02).
         prepare_schema(&pool, resolved_db_path.as_deref(), MIGRATIONS, APP_VERSION).await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_operations_seat_terminal
+             ON operations(seat_id, terminal_at_ms DESC)
+             WHERE terminal_at_ms IS NOT NULL",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let (daemon_epoch, store_id) = if run_daemon_startup {
             verify_schema_and_advance_epoch(&pool).await?

@@ -592,11 +592,12 @@ const isGitRefDecoration = (v: unknown): v is import("@acr/shared-types").GitRef
 
 const isGitCommitSummary = (v: unknown): v is import("@acr/shared-types").GitCommitSummary =>
   isRecord(v) && isHexId(v.sha) && isHexId(v.shortSha) && arrayOf(isHexId)(v.parents) && isStr(v.subject) &&
-  isStr(v.authorName) && isStr(v.authoredAt) && arrayOf(isGitRefDecoration)(v.refs) && isBool(v.isHead) && isBool(v.onUpstream);
+  isStr(v.authorName) && isStr(v.authoredAt) && arrayOf(isGitRefDecoration)(v.refs) && isBool(v.isHead) &&
+  (v.onUpstream === null || isBool(v.onUpstream));
 
 export const isGitCommitHistory: Guard<import("@acr/shared-types").GitCommitHistory> = (v): v is import("@acr/shared-types").GitCommitHistory =>
-  isRecord(v) && isBool(v.git) && isOptStr(v.branch) && isOptStr(v.upstream) && isCount(v.ahead) && isCount(v.behind) &&
-  arrayOf(isGitCommitSummary)(v.commits) && isBool(v.hasMore);
+  isRecord(v) && isBool(v.git) && (v.headSha === null || isHexId(v.headSha)) && isOptStr(v.branch) && isOptStr(v.upstream) &&
+  isCount(v.ahead) && isCount(v.behind) && arrayOf(isGitCommitSummary)(v.commits) && isBool(v.hasMore);
 
 const isGitCommitFile = (v: unknown): v is import("@acr/shared-types").GitCommitFile =>
   isRecord(v) && isNeStr(v.path) && isOptStr(v.oldPath) && isCommitStatus(v.status) && isCount(v.additions) &&

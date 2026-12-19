@@ -11,6 +11,7 @@ import { childThreadKey, podThreadKey, seatThreadKey } from "../../services/thre
 import { mentionNoticeTitle } from "./mentionNoticeTitle";
 import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whiteboardMentionNotices } from "./noticeDiff";
 import {
+  PENDING_SUMMARY_TURN_TTL_MS,
   clearPendingNoticeClick,
   enqueueOrNavigateNoticeClick,
   finishedSubagentThreadKeys,
@@ -19,8 +20,10 @@ import {
   isSeatTurnRunning,
   isThreadTurnActive,
   navigateToNoticeTarget,
+  pollPendingSummaryTurns,
   resolveTurnEndFallback,
   turnNoticeTarget,
+  type PendingSummaryTurn,
 } from "./useDesktopNotices";
 
 function assert(condition: boolean, message: string): void {
@@ -390,6 +393,19 @@ export function runNoticeDiffTests(): { passed: number } {
       resolveTurnEndFallback({ opId: activeOp1.opId, state: "cancelling", terminalAt: null, harnessTurnId: "turn-101" }, summaryCaps)?.state === "interrupted",
       "cancelling operation still resolves as interrupted",
     );
+
+    // 2-snapshot Companion race: activeTurnId clears before lastTurnId catches up -> parked turn resolves once when lastTurnId arrives, or expires after TTL.
+    const idleLagging = makeSummarySnapshot({ activeTurnId: null, lastTurnId: null, lastTurnOutcome: null });
+    const pendingTurns = new Map<string, PendingSummaryTurn>();
+    pendingTurns.set(seat.seatId, { seatId: seat.seatId, turnId: "turn-101", operation: activeOp1, seenAt: 1_000 });
+    const lagPoll = pollPendingSummaryTurns(pendingTurns, idleLagging, summaryCaps, 2_000);
+    assert(lagPoll.resolved.length === 0 && lagPoll.expired.length === 0 && pendingTurns.size === 1, "retains unresolved summary turn while lastTurnId is still absent");
+    const settledPoll = pollPendingSummaryTurns(pendingTurns, idle1, summaryCaps, 3_000);
+    assert(settledPoll.resolved.length === 1 && settledPoll.resolved[0]?.end.state === "completed" && pendingTurns.size === 0, "resolves parked summary turn once matching lastTurnId arrives");
+    assert(pollPendingSummaryTurns(pendingTurns, idle1, summaryCaps, 4_000).resolved.length === 0, "resolved summary turn does not fire twice");
+    pendingTurns.set(seat.seatId, { seatId: seat.seatId, turnId: "turn-lost", operation: { ...activeOp1, harnessTurnId: "turn-lost" }, seenAt: 1_000 });
+    const expiredPoll = pollPendingSummaryTurns(pendingTurns, idleLagging, summaryCaps, 1_000 + PENDING_SUMMARY_TURN_TTL_MS);
+    assert(expiredPoll.expired.length === 1 && expiredPoll.expired[0] === seat.seatId && pendingTurns.size === 0, "expires truly lost summary turn after TTL");
     passed += 1;
   }
 

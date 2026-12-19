@@ -236,10 +236,11 @@ export function demoCommitPage(history: DemoGitHistory, branch: string | null, l
     authoredAt: commit.authoredAt,
     refs: refsFor(history, commit.sha, branch, upstream),
     isHead: start + offset === 0,
-    onUpstream: upstreamIndex >= 0 && start + offset >= upstreamIndex,
+    onUpstream: upstreamIndex >= 0 ? start + offset >= upstreamIndex : null,
   }));
   return {
     git: true,
+    headSha: history.commits[0]?.sha ?? null,
     branch,
     upstream,
     ahead,

@@ -181,7 +181,7 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       return fileDiff(query.path);
     },
     listGitCommits({ limit, skip, ...query }: GitCommitHistoryQuery): GitCommitHistory {
-      if (!workingTree(query).git) return { git: false, branch: null, upstream: null, ahead: 0, behind: 0, commits: [], hasMore: false };
+      if (!workingTree(query).git) return { git: false, headSha: null, branch: null, upstream: null, ahead: 0, behind: 0, commits: [], hasMore: false };
       const state = ensureRepoState(query.projectId);
       return demoCommitPage(state.history, state.branch, limit, skip);
     },

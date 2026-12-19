@@ -457,6 +457,51 @@ function clearPendingIncomingForSeat(seatId: SeatId): void {
   }
 }
 
+/** How long to wait for `lastTurnId` to catch up on summary-only Companion snapshots before dropping a lost turn. */
+export const PENDING_SUMMARY_TURN_TTL_MS = 30_000;
+
+export interface PendingSummaryTurn {
+  seatId: SeatId;
+  turnId: string;
+  operation: OperationRecord;
+  seenAt: number;
+}
+
+const pendingSummaryTurns = new Map<SeatId, PendingSummaryTurn>();
+
+function isSummaryOnlyMode(
+  operation: Pick<OperationRecord, "opId">,
+  capabilities: Pick<TransportCapabilities, "turnHistory" | "runtimeDetail">,
+): boolean {
+  return !capabilities.turnHistory && (capabilities.runtimeDetail === "summary" || isSummaryOperation(operation));
+}
+
+/** Checks parked summary-only turns against a fresh snapshot, returning resolved outcomes and expired seats. */
+export function pollPendingSummaryTurns(
+  pending: Map<SeatId, PendingSummaryTurn>,
+  snapshot: CampusSnapshot,
+  capabilities: Pick<TransportCapabilities, "turnHistory" | "runtimeDetail">,
+  now: number = Date.now(),
+): {
+  resolved: Array<{ seatId: SeatId; operation: OperationRecord; end: Pick<TurnRow, "state" | "durationMs"> }>;
+  expired: SeatId[];
+} {
+  const resolved: Array<{ seatId: SeatId; operation: OperationRecord; end: Pick<TurnRow, "state" | "durationMs"> }> = [];
+  const expired: SeatId[] = [];
+  for (const [seatId, entry] of [...pending.entries()]) {
+    const seatSummary = findSeat(snapshot, seatId) as CompanionSeatSummary | undefined;
+    const end = resolveTurnEndFallback(entry.operation, capabilities, seatSummary);
+    if (end !== null) {
+      pending.delete(seatId);
+      resolved.push({ seatId, operation: entry.operation, end });
+    } else if (now - entry.seenAt >= PENDING_SUMMARY_TURN_TTL_MS) {
+      pending.delete(seatId);
+      expired.push(seatId);
+    }
+  }
+  return { resolved, expired };
+}
+
 /** Fallback turn outcome when turn history is unavailable (e.g. summary-only Pocket Companion). */
 export function resolveTurnEndFallback(
   operation: Pick<OperationRecord, "opId" | "state" | "terminalAt" | "harnessTurnId">,
@@ -465,7 +510,7 @@ export function resolveTurnEndFallback(
 ): Pick<TurnRow, "state" | "durationMs"> | null {
   if (operation.terminalAt !== null) return { state: operation.state, durationMs: null };
   if (operation.state === "cancelling") return { state: "interrupted", durationMs: null };
-  if (!capabilities.turnHistory && (capabilities.runtimeDetail === "summary" || isSummaryOperation(operation))) {
+  if (isSummaryOnlyMode(operation, capabilities)) {
     const turnId = operation.harnessTurnId?.trim();
     const lastTurnId = seatSummary?.lastTurnId?.trim();
     if (!turnId || !lastTurnId || turnId !== lastTurnId) return null;
@@ -494,10 +539,9 @@ async function readEnd(seatId: SeatId, operation: OperationRecord): Promise<Pick
   return resolveTurnEndFallback(operation, capabilities, seatSummary);
 }
 
-async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<void> {
+function deliverTurnOutcome(seatId: SeatId, operation: OperationRecord, end: Pick<TurnRow, "state" | "durationMs"> | null): void {
   const { snapshot, transportMode } = useGuildStore.getState();
   const seat = findSeat(snapshot, seatId);
-  const end = await readEnd(seatId, operation);
   const state = end?.state;
   if (state !== "completed") {
     clearPendingIncomingForSeat(seatId);
@@ -529,6 +573,21 @@ async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<v
     target,
   );
   if (finished) flushPendingIncomingForSeat(seatId);
+}
+
+async function reportTurn(seatId: SeatId, operation: OperationRecord): Promise<void> {
+  const { capabilities } = useGuildStore.getState();
+  const end = await readEnd(seatId, operation);
+  if (end === null && isSummaryOnlyMode(operation, capabilities)) {
+    const turnId = operation.harnessTurnId?.trim();
+    if (turnId) {
+      // Wait for a subsequent Companion snapshot carrying `lastTurnId` before consuming or clearing parked replies.
+      pendingSummaryTurns.set(seatId, { seatId, turnId, operation, seenAt: Date.now() });
+      return;
+    }
+  }
+  pendingSummaryTurns.delete(seatId);
+  deliverTurnOutcome(seatId, operation, end);
 }
 
 function report(event: NoticeEvent): void {
@@ -608,7 +667,13 @@ export function useDesktopNotices(): void {
       if (!snapshot || snapshot.daemonEpoch !== previous.snapshot?.daemonEpoch || state.sessionGen !== previous.sessionGen) {
         seen.clear();
         clearAllPendingIncoming();
+        pendingSummaryTurns.clear();
         return;
+      }
+      if (pendingSummaryTurns.size > 0) {
+        const { resolved, expired } = pollPendingSummaryTurns(pendingSummaryTurns, snapshot, state.capabilities);
+        for (const item of resolved) deliverTurnOutcome(item.seatId, item.operation, item.end);
+        for (const seatId of expired) clearPendingIncomingForSeat(seatId);
       }
       for (const event of noticesBetween(previous.snapshot, snapshot)) {
         if (rememberNotice(seen, event.key)) report(event);
@@ -710,6 +775,7 @@ export function useDesktopNotices(): void {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
       clearAllPendingIncoming();
+      pendingSummaryTurns.clear();
       clearPendingNoticeClick();
     };
   }, []);
