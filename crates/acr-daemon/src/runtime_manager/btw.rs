@@ -133,20 +133,43 @@ impl RuntimeManager {
         };
 
         let (mut source_session_id, mut claude_resume_at) = if seat.trust_profile == trust_profile {
-            if let Some((session, prev_cwd, prev_trust)) =
-                self.store.load_latest_resume_tuple(&seat.seat_id).await?
+            if let Some((conn_id, session, prev_cwd, prev_trust)) = self
+                .store
+                .load_latest_resume_tuple_with_connection(&seat.seat_id)
+                .await?
             {
-                if path_matches(&prev_cwd, &canonical_cwd) && prev_trust == trust_profile {
+                let is_invalidated = self
+                    .invalidated_resume_connections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&conn_id);
+                if !is_invalidated
+                    && path_matches(&prev_cwd, &canonical_cwd)
+                    && prev_trust == trust_profile
+                {
                     (Some(session), None)
                 } else {
                     (None, None)
                 }
             } else if let Some(previous) = self.store.load_seat_fork_origin(&seat.seat_id).await? {
-                let origin_matches_workspace = path_matches(&previous.canonical_cwd, &canonical_cwd)
-                    || project
-                        .repo_path
-                        .as_deref()
-                        .is_some_and(|root| path_matches(&previous.canonical_cwd, root));
+                let mut origin_matches_workspace =
+                    path_matches(&previous.canonical_cwd, &canonical_cwd)
+                        || project
+                            .repo_path
+                            .as_deref()
+                            .is_some_and(|root| path_matches(&previous.canonical_cwd, root));
+                if !origin_matches_workspace {
+                    if let Some(repo_root) = project.repo_path.as_deref() {
+                        origin_matches_workspace = self
+                            .store
+                            .project_managed_worktree_matches_repo(
+                                &seat.project_id,
+                                repo_root,
+                                &previous.canonical_cwd,
+                            )
+                            .await?;
+                    }
+                }
                 if previous.trust_profile == trust_profile && origin_matches_workspace {
                     let session = if previous.resume_at.is_some() {
                         previous.source_session
@@ -960,6 +983,29 @@ mod tests {
         let (session, _channels) = fake_driver.spawn_session(plan).await.unwrap();
         let mut live_fence = session.fence().clone();
         live_fence.harness_session_id = Some("live-sess-123".into());
+        // Persist and bind the same connection in `harness_sessions` so invalidation must block
+        // BOTH the persisted resume tuple AND the live-session fallback.
+        daemon
+            .store()
+            .record_harness_session(
+                &live_fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1.0.0",
+                "schema",
+                None,
+                &current_cwd,
+                acr_core::domain::TrustProfile::Untrusted,
+                None,
+                live_fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        daemon
+            .store()
+            .bind_harness_session_id(&live_fence.connection_id, "live-sess-123")
+            .await
+            .unwrap();
         let briefing = daemon
             .runtime()
             .seat_briefing(&seat.seat_id)
@@ -1050,5 +1096,44 @@ mod tests {
             saw_cancelled,
             "project rebind (invalidate_project_resume_bindings) must cancel active /btw"
         );
+
+        // 4) Managed worktree matching helper accepts worktrees from the current repo and
+        //    rejects worktrees from a previously bound repo.
+        let repo_a = std::env::temp_dir().join(format!("acr-btw-repo-a-{}", Uuid::new_v4()));
+        let wt_a = std::env::temp_dir().join(format!("acr-btw-wt-a-{}", Uuid::new_v4()));
+        let repo_b = std::env::temp_dir().join(format!("acr-btw-repo-b-{}", Uuid::new_v4()));
+        daemon
+            .store()
+            .record_managed_worktree(&acr_core::sqlite::ManagedWorktree {
+                worktree_id: "wt-btw-1".into(),
+                project_id: seat.project_id.clone(),
+                seat_id: seat.seat_id.clone(),
+                repo_path: repo_a.to_string_lossy().into_owned(),
+                repo_common_dir: repo_a.join(".git").to_string_lossy().into_owned(),
+                worktree_path: wt_a.to_string_lossy().into_owned(),
+                branch_ref: "refs/heads/acr/wt-btw-1".into(),
+                base_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+        assert!(daemon
+            .store()
+            .project_managed_worktree_matches_repo(
+                &seat.project_id,
+                &repo_a.to_string_lossy(),
+                &wt_a.to_string_lossy(),
+            )
+            .await
+            .unwrap());
+        assert!(!daemon
+            .store()
+            .project_managed_worktree_matches_repo(
+                &seat.project_id,
+                &repo_b.to_string_lossy(),
+                &wt_a.to_string_lossy(),
+            )
+            .await
+            .unwrap());
     }
 }

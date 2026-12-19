@@ -251,6 +251,40 @@ impl SqliteStore {
         Ok(rows.iter().map(row_to_worktree).collect())
     }
 
+    /// Returns whether `candidate_cwd` matches any managed worktree recorded for `project_id`
+    /// against `repo_path` (including worktrees cleaned up after a seat forked from them).
+    pub async fn project_managed_worktree_matches_repo(
+        &self,
+        project_id: &str,
+        repo_path: &str,
+        candidate_cwd: &str,
+    ) -> CoreResult<bool> {
+        let rows = sqlx::query(
+            "SELECT repo_path, worktree_path FROM managed_worktrees WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        let target_repo = std::path::Path::new(repo_path);
+        let target_cwd = std::path::Path::new(candidate_cwd);
+        Ok(rows.into_iter().any(|row| {
+            let row_repo: String = row.get("repo_path");
+            let row_wt: String = row.get("worktree_path");
+            let repo_matches = row_repo == repo_path
+                || crate::sqlite::world::repo_paths_equal(
+                    std::path::Path::new(&row_repo),
+                    target_repo,
+                );
+            let wt_matches = row_wt == candidate_cwd
+                || crate::sqlite::world::repo_paths_equal(
+                    std::path::Path::new(&row_wt),
+                    target_cwd,
+                );
+            repo_matches && wt_matches
+        }))
+    }
+
     pub async fn get_managed_worktree(&self, worktree_id: &str) -> CoreResult<ManagedWorktree> {
         sqlx::query("SELECT * FROM managed_worktrees WHERE worktree_id = ? AND removed_at IS NULL")
             .bind(worktree_id)

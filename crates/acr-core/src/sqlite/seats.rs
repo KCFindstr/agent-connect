@@ -1017,14 +1017,14 @@ impl SqliteStore {
         .await
     }
 
-    /// Loads the most recent durable `(harness_session_id, canonical_cwd, trust_profile)`
-    /// for a seat so verified resume bindings survive daemon restarts (P0-01).
-    pub async fn load_latest_resume_tuple(
+    /// Loads the most recent durable `(connection_id, harness_session_id, canonical_cwd, trust_profile)`
+    /// for a seat so callers can also check in-memory connection invalidation before reusing it.
+    pub async fn load_latest_resume_tuple_with_connection(
         &self,
         seat_id: &SeatId,
-    ) -> CoreResult<Option<(String, String, TrustProfile)>> {
+    ) -> CoreResult<Option<(String, String, String, TrustProfile)>> {
         let row = sqlx::query(
-            "SELECT harness_session_id, canonical_cwd, trust_profile
+            "SELECT connection_id, harness_session_id, canonical_cwd, trust_profile
              FROM harness_sessions
              WHERE seat_id = ? AND harness_session_id IS NOT NULL AND length(trim(harness_session_id)) > 0
              ORDER BY created_at_ms DESC, conn_gen DESC
@@ -1037,6 +1037,9 @@ impl SqliteStore {
         let Some(r) = row else {
             return Ok(None);
         };
+        let conn_id: String = r
+            .try_get("connection_id")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let sid: String = r
             .try_get("harness_session_id")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -1046,7 +1049,19 @@ impl SqliteStore {
         let profile: String = r
             .try_get("trust_profile")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(Some((sid, cwd, parse_enum(&profile)?)))
+        Ok(Some((conn_id, sid, cwd, parse_enum(&profile)?)))
+    }
+
+    /// Loads the most recent durable `(harness_session_id, canonical_cwd, trust_profile)`
+    /// for a seat so verified resume bindings survive daemon restarts (P0-01).
+    pub async fn load_latest_resume_tuple(
+        &self,
+        seat_id: &SeatId,
+    ) -> CoreResult<Option<(String, String, TrustProfile)>> {
+        Ok(self
+            .load_latest_resume_tuple_with_connection(seat_id)
+            .await?
+            .map(|(_conn_id, sid, cwd, profile)| (sid, cwd, profile)))
     }
 
     pub async fn close_harness_session(&self, connection_id: &ConnectionId) -> CoreResult<()> {

@@ -2229,12 +2229,17 @@ impl AgentDriver for GenericAcpDriver {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(session_id.clone());
 
-            let mut config_options = session_resp
-                .get("configOptions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut mode_state = session_resp.get("modes").cloned().unwrap_or_default();
+            let mut config_options = match session_resp.get("configOptions") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(_) => {
+                    return Err(DriverError::Protocol(
+                        "ACP /btw session response contained malformed non-array configOptions"
+                            .into(),
+                    ));
+                }
+            };
+            let mut mode_state = session_resp.get("modes").cloned().unwrap_or(Value::Null);
 
             let requested_options = [
                 (
@@ -2360,17 +2365,7 @@ impl AgentDriver for GenericAcpDriver {
                         "ACP /btw failed to establish restricted mode `{desired_mode}` via configOption `{config_id}`: {err}"
                     ))
                 })?;
-                if let Some(options) = mode_resp.get("configOptions").and_then(Value::as_array) {
-                    config_options.clone_from(options);
-                    if let Some(opt) = find_acp_mode_config_option(&config_options) {
-                        if opt.get("currentValue").and_then(Value::as_str) != Some(desired_mode) {
-                            return Err(DriverError::Protocol(format!(
-                                "ACP /btw configOption `{config_id}` remained at {:?} instead of `{desired_mode}`",
-                                opt.get("currentValue").and_then(Value::as_str)
-                            )));
-                        }
-                    }
-                }
+                confirm_acp_btw_config_mode_response(&mode_resp, &config_id, desired_mode)?;
                 if let Some(modes) = mode_resp.get("modes") {
                     mode_state = modes.clone();
                 }
@@ -2518,29 +2513,74 @@ fn find_acp_mode_config_option(config_options: &[Value]) -> Option<&Value> {
     })
 }
 
-fn collect_acp_config_option_values<'a>(option: &'a Value) -> Vec<&'a str> {
+fn collect_acp_config_option_values<'a>(option: &'a Value) -> DriverResult<Vec<&'a str>> {
     let mut values = Vec::new();
-    let Some(entries) = option.get("options").and_then(Value::as_array) else {
-        return values;
+    let Some(raw_options) = option.get("options") else {
+        return Ok(values);
+    };
+    if raw_options.is_null() {
+        return Ok(values);
+    }
+    let Some(entries) = raw_options.as_array() else {
+        return Err(DriverError::Protocol(
+            "ACP /btw mode configOption advertised malformed non-array options".into(),
+        ));
     };
     for entry in entries {
         if let Some(v) = entry.get("value").and_then(Value::as_str) {
             values.push(v);
-        }
-        if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+        } else if let Some(nested) = entry.get("options").and_then(Value::as_array) {
             for child in nested {
-                if let Some(v) = child.get("value").and_then(Value::as_str) {
-                    values.push(v);
-                }
+                let Some(v) = child.get("value").and_then(Value::as_str) else {
+                    return Err(DriverError::Protocol(
+                        "ACP /btw mode configOption advertised malformed grouped option".into(),
+                    ));
+                };
+                values.push(v);
             }
+        } else {
+            return Err(DriverError::Protocol(
+                "ACP /btw mode configOption advertised malformed option entry".into(),
+            ));
         }
     }
-    values
+    Ok(values)
+}
+
+fn confirm_acp_btw_config_mode_response(
+    mode_resp: &Value,
+    config_id: &str,
+    desired_mode: &str,
+) -> DriverResult<()> {
+    let options = mode_resp
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            DriverError::Protocol(format!(
+                "ACP /btw session/set_config_option for `{config_id}` did not return configOptions confirmation"
+            ))
+        })?;
+    let opt = options
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some(config_id))
+        .ok_or_else(|| {
+            DriverError::Protocol(format!(
+                "ACP /btw session/set_config_option response omitted mode configOption `{config_id}`"
+            ))
+        })?;
+    let actual = opt.get("currentValue").and_then(Value::as_str);
+    if actual != Some(desired_mode) {
+        return Err(DriverError::Protocol(format!(
+            "ACP /btw configOption `{config_id}` remained at {actual:?} instead of `{desired_mode}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Decides which `session/set_config_option` call (if any) is needed when the ACP peer advertises
 /// session modes through `configOptions` (`category == "mode"` or `id == "mode"`). Fails closed
-/// when a permissive mode (such as `auto`) cannot be switched to `plan` or `default`.
+/// when a permissive mode (such as `auto`) cannot be switched to `plan` or `default`, or when
+/// the mode option itself is malformed.
 fn resolve_acp_btw_config_mode_action(
     config_options: &[Value],
 ) -> DriverResult<Option<(String, &'static str)>> {
@@ -2553,8 +2593,16 @@ fn resolve_acp_btw_config_mode_action(
         .filter(|s| !s.is_empty())
         .unwrap_or("mode")
         .to_string();
-    let current = opt.get("currentValue").and_then(Value::as_str);
-    let values = collect_acp_config_option_values(opt);
+    let current = match opt.get("currentValue") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        Some(_) => {
+            return Err(DriverError::Protocol(format!(
+                "ACP /btw mode configOption `{config_id}` advertised malformed currentValue"
+            )));
+        }
+    };
+    let values = collect_acp_config_option_values(opt)?;
     let has_plan = values.contains(&"plan");
     let has_default = values.contains(&"default");
 
@@ -2567,9 +2615,6 @@ fn resolve_acp_btw_config_mode_action(
     if current == Some("default") {
         return Ok(None);
     }
-    if current.is_none() && values.is_empty() {
-        return Ok(None);
-    }
     if has_default {
         return Ok(Some((config_id, "default")));
     }
@@ -2580,12 +2625,47 @@ fn resolve_acp_btw_config_mode_action(
 
 /// Decides which `session/set_mode` call (if any) is needed to enforce a restricted read-only
 /// mode for `/btw`. Returns `Err` fail-closed when the session is in a permissive mode (such as
-/// `auto`) and neither `plan` nor `default` is available.
+/// `auto`) and neither `plan` nor `default` is available, or when `modes` is malformed.
 fn resolve_acp_btw_mode_action(mode_state: &Value) -> DriverResult<Option<&'static str>> {
-    let available = mode_state
-        .get("availableModes")
-        .and_then(Value::as_array);
-    let current = mode_state.get("currentModeId").and_then(Value::as_str);
+    if mode_state.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = mode_state.as_object() else {
+        return Err(DriverError::Protocol(
+            "ACP /btw session advertised malformed non-object modes".into(),
+        ));
+    };
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    let current = match obj.get("currentModeId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        Some(_) => {
+            return Err(DriverError::Protocol(
+                "ACP /btw session advertised malformed currentModeId".into(),
+            ));
+        }
+    };
+    let available = match obj.get("availableModes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(modes)) => {
+            if modes
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str).is_none())
+            {
+                return Err(DriverError::Protocol(
+                    "ACP /btw session advertised malformed availableModes entry".into(),
+                ));
+            }
+            Some(modes)
+        }
+        Some(_) => {
+            return Err(DriverError::Protocol(
+                "ACP /btw session advertised malformed non-array availableModes".into(),
+            ));
+        }
+    };
     let has_plan = available.is_some_and(|modes| {
         modes
             .iter()
@@ -2605,7 +2685,7 @@ fn resolve_acp_btw_mode_action(mode_state: &Value) -> DriverResult<Option<&'stat
     if current == Some("default") {
         return Ok(None);
     }
-    if current.is_none() && available.map_or(true, |modes| modes.is_empty()) {
+    if current.is_none() && available.is_some_and(|modes| modes.is_empty()) {
         return Ok(None);
     }
     if has_default {
@@ -6451,6 +6531,43 @@ mod acp_fork_tests {
             "options": [{ "value": "auto" }]
         })])
         .is_err());
+
+        // Malformed mode advertisements fail closed rather than being treated as absent.
+        assert!(resolve_acp_btw_mode_action(&json!("auto")).is_err());
+        assert!(resolve_acp_btw_mode_action(&json!({ "availableModes": "plan" })).is_err());
+        assert!(resolve_acp_btw_mode_action(&json!({ "availableModes": [{}] })).is_err());
+        assert!(resolve_acp_btw_config_mode_action(&[json!({
+            "id": "mode",
+            "category": "mode",
+            "options": "plan"
+        })])
+        .is_err());
+        assert!(resolve_acp_btw_config_mode_action(&[json!({
+            "id": "mode",
+            "category": "mode"
+        })])
+        .is_err());
+
+        // Confirmation helper requires configOptions containing the target id with desired value.
+        assert!(confirm_acp_btw_config_mode_response(&json!({}), "mode", "plan").is_err());
+        assert!(confirm_acp_btw_config_mode_response(
+            &json!({ "configOptions": [{ "id": "model", "currentValue": "m1" }] }),
+            "mode",
+            "plan"
+        )
+        .is_err());
+        assert!(confirm_acp_btw_config_mode_response(
+            &json!({ "configOptions": [{ "id": "mode", "currentValue": "auto" }] }),
+            "mode",
+            "plan"
+        )
+        .is_err());
+        assert!(confirm_acp_btw_config_mode_response(
+            &json!({ "configOptions": [{ "id": "mode", "currentValue": "plan" }] }),
+            "mode",
+            "plan"
+        )
+        .is_ok());
     }
 
     #[test]
