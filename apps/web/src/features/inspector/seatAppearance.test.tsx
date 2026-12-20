@@ -4,8 +4,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { createDemoSeatManagement } from "../../services/demo/management";
 import type { DemoWorld } from "../../services/demo/world";
+import { createDemoWorld } from "../../services/demo/world";
 import { resolvePortraitFamily, seatVisualFamily } from "../../ui";
-import { SeatAppearancePicker, seatAppearanceOverride } from "./SeatAppearancePicker";
+import { SeatAppearancePicker, createAppearancePickGuard, seatAppearanceOverride } from "./SeatAppearancePicker";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`seatAppearance: ${message}`);
@@ -24,7 +25,7 @@ const seatOf = (patch: Partial<SeatInstance>): SeatInstance =>
     ...patch,
   }) as SeatInstance;
 
-export function runSeatAppearanceTests(): { passed: number } {
+export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
   let passed = 0;
 
   // 1. The override wins for visuals only, with a sane fallback chain.
@@ -73,6 +74,49 @@ export function runSeatAppearanceTests(): { passed: number } {
   assert(rejected && world.snapshot.seats[0]?.avatarFamily === "gemini", "an unknown family is rejected without changes");
   const reset = mgmt.updateSeat("seat-look", { avatarFamily: null });
   assert(reset.avatarFamily === null && seatVisualFamily(reset) === "gpt", "null resets to the harness default");
+  passed += 1;
+
+  // 4. While an update is pending the picker is disabled and a second pick is dropped, never overlapped.
+  const pending = renderToStaticMarkup(<SeatAppearancePicker seat={geminiLook} disabled onPick={noop} />);
+  assert((pending.match(/role="radio"[^>]*disabled=""/g) ?? []).length === 5, "every option is disabled while pending");
+  const busyLog: boolean[] = [];
+  const guard = createAppearancePickGuard((busy) => busyLog.push(busy));
+  let release: () => void = () => undefined;
+  let runs = 0;
+  const first = guard(() => {
+    runs += 1;
+    return new Promise<void>((resolve) => { release = resolve; });
+  });
+  const second = await guard(async () => {
+    runs += 1;
+  });
+  assert(!second && runs === 1 && busyLog.join() === "true", "a pick during a pending update is dropped");
+  release();
+  assert((await first) && busyLog.join() === "true,false", "the picker frees up once the update settles");
+  const failed = guard(() => Promise.reject(new Error("refused")));
+  let threw = false;
+  try {
+    await failed;
+  } catch {
+    threw = true;
+  }
+  assert(threw && busyLog.at(-1) === false && (await guard(async () => undefined)), "a refused update also frees the picker");
+  passed += 1;
+
+  // 5. A demo fork wears the source's appearance, like the daemon's fork_from.
+  const forkWorld = createDemoWorld("en");
+  const forkMgmt = createDemoSeatManagement(forkWorld);
+  const source = forkWorld.snapshot.seats.find((seat) => seat.lifecycleState !== "retired" && seat.harness !== "byok");
+  if (!source) throw new Error("seatAppearance: the demo world has a managed seat to fork");
+  forkMgmt.updateSeat(source.seatId, { avatarFamily: "grok", approvalMode: "manual" });
+  const request = { clientRequestId: "fork-look-1", sourceSeatId: source.seatId, seatObjectId: null };
+  const fork = forkMgmt.forkSeat(request);
+  const stored = forkWorld.snapshot.seats.find((seat) => seat.seatId === fork.seatId);
+  assert(fork.seatId !== source.seatId && fork.avatarFamily === "grok" && stored?.avatarFamily === "grok", "the fork inherits avatarFamily");
+  assert(fork.displayName === `${source.displayName} (Fork)` && fork.canonicalModelFamily === source.canonicalModelFamily, "the fork keeps the source's name and model family");
+  forkMgmt.updateSeat(source.seatId, { avatarFamily: null });
+  const replay = forkMgmt.forkSeat(request);
+  assert(replay.seatId === fork.seatId && replay.avatarFamily === "grok", "a replayed fork request returns the original fork unchanged");
   passed += 1;
 
   return { passed };

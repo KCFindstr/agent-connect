@@ -254,6 +254,29 @@ export function GitBranchPicker({
 }
 
 /**
+ * Settles `request` only while `generation` is still `current()`: a reply (or failure) that belongs to an older
+ * checkout, branch, or preview is dropped silently. Returns whether the outcome was applied.
+ */
+export async function settleFenced<T>(
+  generation: number,
+  current: () => number,
+  request: Promise<T>,
+  onValue: (value: T) => void,
+  onError: (error: unknown) => void,
+): Promise<boolean> {
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+  try {
+    outcome = { ok: true, value: await request };
+  } catch (error) {
+    outcome = { ok: false, error };
+  }
+  if (generation !== current()) return false;
+  if (outcome.ok) onValue(outcome.value);
+  else onError(outcome.error);
+  return true;
+}
+
+/**
  * Push flow shared by every entry point: `preview_push` first, then a confirmation modal that names the exact
  * branch, commit, and remote before `{ kind: "push", target }` runs. The caller renders `modal` once.
  */
@@ -266,27 +289,37 @@ export function useGitPushFlow(
   const { t } = useI18n();
   const [preview, setPreview] = useState<GitPushTarget | null>(null);
   const [preparing, setPreparing] = useState(false);
+  const requestGenRef = useRef(0);
   const { projectId, seatId } = target;
 
-  // A different checkout or branch never confirms a push prepared for the previous one.
+  // A different checkout or branch never confirms a push prepared for the previous one, and a preview still in
+  // flight for the previous one is fenced off by the generation bump.
   useEffect(() => {
+    requestGenRef.current += 1;
     setPreview(null);
+    setPreparing(false);
   }, [resetKey]);
 
   const prepare = useCallback((): void => {
     if (preparing) return;
+    requestGenRef.current += 1;
+    const generation = requestGenRef.current;
     setPreparing(true);
-    void (async () => {
-      try {
-        const result = await getClient().runGitAction({ projectId, ...(seatId ? { seatId } : {}), action: { kind: "preview_push" } });
+    const request = getClient()
+      .runGitAction({ projectId, ...(seatId ? { seatId } : {}), action: { kind: "preview_push" } })
+      .then((result) => {
         if (!result.push) throw new Error(t("git.actionFailed"));
-        setPreview(result.push);
-      } catch (error) {
-        pushToast({ tone: "danger", title: t("git.actionFailed"), message: toDaemonClientError(error).message });
-      } finally {
-        setPreparing(false);
-      }
-    })();
+        return result.push;
+      });
+    void settleFenced(
+      generation,
+      () => requestGenRef.current,
+      request,
+      setPreview,
+      (error) => pushToast({ tone: "danger", title: t("git.actionFailed"), message: toDaemonClientError(error).message }),
+    ).then((applied) => {
+      if (applied) setPreparing(false);
+    });
   }, [preparing, projectId, seatId, t]);
 
   const modal = preview ? (
@@ -331,14 +364,34 @@ export function unstagedPaths(files: readonly WorkingTreeFile[]): string[] {
   return [...new Set(splitWorkingTreeFiles(files).unstaged.map((entry) => entry.file.path))];
 }
 
+/** Whether any unstaged entry is a merge conflict; the daemon refuses a bulk unstaged discard that includes one. */
+export function hasConflictedUnstaged(files: readonly WorkingTreeFile[]): boolean {
+  return splitWorkingTreeFiles(files).unstaged.some((entry) => entry.status === "conflicted" || entry.file.status === "conflicted");
+}
+
+/** The exact list a "Discard all" confirmation was opened for, and the checkout it belongs to. */
+export interface PendingBulkDiscard {
+  resetKey: string;
+  paths: readonly string[];
+}
+
+/** A confirmation stays valid only for the same checkout and branch and exactly the same set of paths. */
+export function pendingDiscardStillValid(pending: PendingBulkDiscard, resetKey: string, paths: readonly string[]): boolean {
+  if (pending.resetKey !== resetKey || pending.paths.length !== paths.length) return false;
+  const current = new Set(paths);
+  return current.size === paths.length && pending.paths.every((path) => current.has(path));
+}
+
 export interface GitWorkingTreeMenuState {
   git: boolean;
   branch: string | null;
   hasStaged: boolean;
   hasUnstaged: boolean;
-  /** Paths "Discard all" may revert; empty when there are none or the list is truncated. */
+  /** Paths "Discard all" may revert; empty when there are none, the list is truncated, or a file is conflicted. */
   discardPaths: readonly string[];
   truncated: boolean;
+  /** A conflicted unstaged file blocks "Discard all" until it is resolved. */
+  conflicted: boolean;
   busy: boolean;
   preparingPush: boolean;
 }
@@ -365,8 +418,8 @@ export function gitWorkingTreeMenuItems(t: TranslateFn, state: GitWorkingTreeMen
         label: t("git.discardAllUnstaged"),
         icon: <Trash2 size={13} strokeWidth={2.3} />,
         danger: true,
-        disabled: state.busy || state.discardPaths.length === 0,
-        title: state.truncated ? t("git.discardAllTruncated") : undefined,
+        disabled: state.busy || state.conflicted || state.discardPaths.length === 0,
+        title: state.truncated ? t("git.discardAllTruncated") : state.conflicted ? t("git.discardAllConflicted") : undefined,
         onSelect: handlers.onDiscardAll,
       },
       { kind: "separator", id: "sep-remote" },
@@ -405,14 +458,28 @@ export function GitWorkingTreeHeader({
   const { t } = useI18n();
   const menuRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [pendingDiscard, setPendingDiscard] = useState<PendingBulkDiscard | null>(null);
+  const [discarding, setDiscarding] = useState(false);
   const files = tree?.files ?? [];
   const truncated = Boolean(tree?.truncated);
+  const conflicted = hasConflictedUnstaged(files);
   const discardable = unstagedPaths(files);
+  const discardPaths = truncated || conflicted ? [] : discardable;
+  const discardKey = discardPaths.join("\u0000");
   const hasUnstaged = discardable.length > 0 || truncated;
   const hasStaged = files.some((file) => file.staged === true) || truncated;
   const blocked = busy || loading;
-  const push = useGitPushFlow(target, blocked, onRunAction, [target.projectId, target.seatId, tree?.branch].join(":"));
+  const resetKey = [target.projectId, target.seatId, tree?.branch].join(":");
+  const push = useGitPushFlow(target, blocked, onRunAction, resetKey);
+
+  // The confirmation only ever deletes what the user reviewed: a new checkout or branch, or any change to the
+  // discardable paths, closes it and asks them to open it again.
+  useEffect(() => {
+    if (!pendingDiscard || discarding) return;
+    if (pendingDiscardStillValid(pendingDiscard, resetKey, discardKey ? discardKey.split("\u0000") : [])) return;
+    setPendingDiscard(null);
+    pushToast({ tone: "warning", title: t("git.discardAllStale") });
+  }, [discardKey, discarding, pendingDiscard, resetKey, t]);
 
   const items = gitWorkingTreeMenuItems(
     t,
@@ -421,15 +488,18 @@ export function GitWorkingTreeHeader({
       branch: tree?.branch ?? null,
       hasStaged,
       hasUnstaged,
-      discardPaths: truncated ? [] : discardable,
+      discardPaths,
       truncated,
+      conflicted,
       busy: blocked,
       preparingPush: push.preparing,
     },
     {
       onStageAll: () => void onRunAction({ kind: "stage_all" }),
       onUnstageAll: () => void onRunAction({ kind: "unstage_all" }),
-      onDiscardAll: () => setConfirmDiscard(true),
+      onDiscardAll: () => {
+        if (discardPaths.length > 0) setPendingDiscard({ resetKey, paths: discardPaths });
+      },
       onPush: push.prepare,
       onRefresh,
     },
@@ -497,37 +567,42 @@ export function GitWorkingTreeHeader({
         ) : null}
       </div>
       {push.modal}
-      <GuildModal
-        open={confirmDiscard}
-        onClose={() => setConfirmDiscard(false)}
-        size="sm"
-        tone="rose"
-        title={t("git.discardAllUnstagedTitle")}
-        footer={
-          <div className="flex justify-end gap-2">
-            <GuildButton size="sm" variant="ghost" onClick={() => setConfirmDiscard(false)}>
-              {t("git.discardCancel")}
-            </GuildButton>
-            <GuildButton
-              size="sm"
-              variant="rose"
-              leadingIcon={<Trash2 size={13} />}
-              disabled={busy || truncated || discardable.length === 0}
-              onClick={() => {
-                void onRunAction({ kind: "discard_files", paths: discardable, scope: "unstaged" }).then((ok) => {
-                  if (ok) setConfirmDiscard(false);
-                });
-              }}
-            >
-              {t("git.discardAllUnstagedConfirm")}
-            </GuildButton>
-          </div>
-        }
-      >
-        <p className="text-[13px] leading-relaxed text-ink-soft">
-          {t(discardable.length === 1 ? "git.discardAllUnstagedBody.one" : "git.discardAllUnstagedBody", { count: discardable.length })}
-        </p>
-      </GuildModal>
+      {pendingDiscard ? (
+        <GuildModal
+          open
+          onClose={() => setPendingDiscard(null)}
+          size="sm"
+          tone="rose"
+          title={t("git.discardAllUnstagedTitle")}
+          footer={
+            <div className="flex justify-end gap-2">
+              <GuildButton size="sm" variant="ghost" onClick={() => setPendingDiscard(null)}>
+                {t("git.discardCancel")}
+              </GuildButton>
+              <GuildButton
+                size="sm"
+                variant="rose"
+                leadingIcon={<Trash2 size={13} />}
+                disabled={blocked || discarding}
+                onClick={() => {
+                  const reviewed = pendingDiscard;
+                  setDiscarding(true);
+                  void onRunAction({ kind: "discard_files", paths: [...reviewed.paths], scope: "unstaged" }).then((ok) => {
+                    if (ok) setPendingDiscard(null);
+                    setDiscarding(false);
+                  });
+                }}
+              >
+                {t("git.discardAllUnstagedConfirm")}
+              </GuildButton>
+            </div>
+          }
+        >
+          <p className="text-[13px] leading-relaxed text-ink-soft">
+            {t(pendingDiscard.paths.length === 1 ? "git.discardAllUnstagedBody.one" : "git.discardAllUnstagedBody", { count: pendingDiscard.paths.length })}
+          </p>
+        </GuildModal>
+      ) : null}
     </div>
   );
 }

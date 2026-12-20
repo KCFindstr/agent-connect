@@ -17,7 +17,7 @@ import { LaunchRejectionNote } from "../harness";
 import { PersonaSection } from "../persona";
 import { SeatLiveStatus } from "../shared/SeatLiveStatus";
 import { RuntimeDiagnostics } from "./RuntimeDiagnostics";
-import { SeatAppearancePicker } from "./SeatAppearancePicker";
+import { SeatAppearancePicker, createAppearancePickGuard } from "./SeatAppearancePicker";
 import { SeatBriefingButton } from "./SeatBriefingModal";
 import { SeatModeControls } from "./SeatModeControls";
 import { TIER_TONE } from "./tierMeta";
@@ -42,6 +42,8 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(seat.displayName);
   const [savingName, setSavingName] = useState(false);
+  const [appearanceBusy, setAppearanceBusy] = useState(false);
+  const [appearanceGuard] = useState(() => createAppearancePickGuard(setAppearanceBusy));
 
   useEffect(() => {
     setRenaming(false);
@@ -191,7 +193,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
           )}
         </div>
       </div>
-      {canRename ? <SeatAppearancePicker seat={seat} onPick={(family) => void setSeatAvatarFamily(seat.seatId, family)} /> : null}
+      {canRename ? <SeatAppearancePicker seat={seat} disabled={appearanceBusy} onPick={(family) => void appearanceGuard(() => setSeatAvatarFamily(seat.seatId, family))} /> : null}
     </section>
   );
 }

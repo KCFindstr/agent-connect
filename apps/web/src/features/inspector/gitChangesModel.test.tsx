@@ -9,7 +9,16 @@ import { changedFileMenu } from "./ChangesFileRow";
 import { WorkingTreeBody, WorkingTreeScopedSections } from "./ChangesSection";
 import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
 import type { GitWorkingTreeMenuState } from "./GitActionsBar";
-import { GitCommitBox, GitWorkingTreeHeader, gitWorkingTreeMenuItems, splitWorkingTreeFiles, unstagedPaths } from "./GitActionsBar";
+import {
+  GitCommitBox,
+  GitWorkingTreeHeader,
+  gitWorkingTreeMenuItems,
+  hasConflictedUnstaged,
+  pendingDiscardStillValid,
+  settleFenced,
+  splitWorkingTreeFiles,
+  unstagedPaths,
+} from "./GitActionsBar";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`gitChangesModel: ${message}`);
@@ -17,7 +26,7 @@ function assert(condition: unknown, message: string): asserts condition {
 
 const noopRun = async (): Promise<boolean> => true;
 
-export function runGitChangesModelTests(): { passed: number } {
+export async function runGitChangesModelTests(): Promise<{ passed: number }> {
   let passed = 0;
 
   const dualFile: WorkingTreeFile = {
@@ -167,7 +176,7 @@ export function runGitChangesModelTests(): { passed: number } {
     onRefresh: () => fired.push("refresh"),
   };
   const base: GitWorkingTreeMenuState = {
-    git: true, branch: "main", hasStaged: true, hasUnstaged: true, discardPaths: ["src/app.ts", "notes.md"], truncated: false, busy: false, preparingPush: false,
+    git: true, branch: "main", hasStaged: true, hasUnstaged: true, discardPaths: ["src/app.ts", "notes.md"], truncated: false, conflicted: false, busy: false, preparingPush: false,
   };
   const isItem = (entry: GuildMenuEntry): entry is GuildMenuItem => entry.kind !== "separator" && entry.kind !== "title";
   const itemOf = (entries: GuildMenuEntry[], id: string): GuildMenuItem => {
@@ -194,6 +203,53 @@ export function runGitChangesModelTests(): { passed: number } {
   const busyMenu = gitWorkingTreeMenuItems(t, { ...base, busy: true }, handlers);
   assert(busyMenu.filter(isItem).every((entry) => entry.disabled), "a running action disables the whole menu");
   assert(gitWorkingTreeMenuItems(t, { ...base, git: false }, handlers).map((entry) => entry.id).join() === "refresh", "without Git only Refresh remains");
+  passed += 1;
+
+  // 8. A conflicted unstaged file blocks "Discard all" (the daemon would reject the whole batch) with a reason.
+  const conflictedFile: WorkingTreeFile = {
+    path: "src/merge.ts",
+    oldPath: null,
+    status: "conflicted",
+    additions: 0,
+    deletions: 0,
+    binary: false,
+    staged: false,
+    unstaged: true,
+    stagedChange: null,
+    unstagedChange: { status: "conflicted", oldPath: null, additions: 0, deletions: 0, binary: false },
+  };
+  assert(hasConflictedUnstaged([dualFile, conflictedFile]) && !hasConflictedUnstaged([dualFile, untrackedFile]), "conflicts are spotted among unstaged files");
+  const conflictMenu = gitWorkingTreeMenuItems(t, { ...base, conflicted: true, discardPaths: [] }, handlers);
+  assert(
+    itemOf(conflictMenu, "discardAll").disabled && itemOf(conflictMenu, "discardAll").title === translate("en", "git.discardAllConflicted"),
+    "conflicts disable Discard all and say why",
+  );
+  assert(!itemOf(conflictMenu, "stageAll").disabled, "conflicts still allow staging the resolution");
+  passed += 1;
+
+  // 9. A Discard all confirmation stays bound to the reviewed checkout and the exact reviewed paths.
+  const reviewed = { resetKey: "proj-1::main", paths: ["src/app.ts", "notes.md"] };
+  assert(pendingDiscardStillValid(reviewed, "proj-1::main", ["notes.md", "src/app.ts"]), "the same paths in any order stay valid");
+  assert(!pendingDiscardStillValid(reviewed, "proj-1::feature", ["src/app.ts", "notes.md"]), "a branch or checkout switch invalidates it");
+  assert(!pendingDiscardStillValid(reviewed, "proj-1::main", ["src/app.ts", "notes.md", "secrets.env"]), "a new file the user never reviewed invalidates it");
+  assert(!pendingDiscardStillValid(reviewed, "proj-1::main", ["src/app.ts"]), "a vanished file invalidates it");
+  assert(!pendingDiscardStillValid(reviewed, "proj-1::main", ["src/app.ts", "other.md"]), "a swapped file invalidates it");
+  assert(!pendingDiscardStillValid(reviewed, "proj-1::main", []), "a list emptied by truncation or a conflict invalidates it");
+  passed += 1;
+
+  // 10. A preview_push reply from an older generation (checkout/branch switch or newer preview) is dropped.
+  let generation = 1;
+  const outcomes: string[] = [];
+  let resolveSlow: (value: string) => void = () => undefined;
+  const slow = settleFenced(1, () => generation, new Promise<string>((resolve) => { resolveSlow = resolve; }), (v) => outcomes.push(`value:${v}`), () => outcomes.push("error"));
+  generation += 1; // resetKey changed while the preview was in flight
+  resolveSlow("old-branch");
+  assert((await slow) === false && outcomes.length === 0, "a stale success never opens the confirmation");
+  const staleFailure = settleFenced(1, () => generation, Promise.reject(new Error("gone")), (v) => outcomes.push(`value:${v}`), () => outcomes.push("error"));
+  assert((await staleFailure) === false && outcomes.length === 0, "a stale failure never toasts");
+  const fresh = await settleFenced(generation, () => generation, Promise.resolve("main"), (v) => outcomes.push(`value:${v}`), () => outcomes.push("error"));
+  const freshFailure = await settleFenced(generation, () => generation, Promise.reject(new Error("nope")), (v) => outcomes.push(`value:${v}`), () => outcomes.push("error"));
+  assert(fresh && freshFailure && outcomes.join() === "value:main,error", "the current generation applies its value or error");
   passed += 1;
 
   return { passed };

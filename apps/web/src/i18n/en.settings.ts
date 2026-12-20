@@ -383,7 +383,7 @@ export const enSettings = {
   "harness.grok": "Grok",
   "harness.byok": "BYOK",
   "harness.windowsSandbox.missing": "Codex works read-only until its Windows sandbox is set up.",
-  "harness.advisory.grokApprovalsDisabled": "Grok runs tools without asking first. To get approval prompts, add support_permission = true under [features] in ~/.grok/config.toml.",
+  "harness.advisory.grokApprovalsDisabled": "Grok runs tools without asking first. To get approval prompts, add support_permission = true under [features] in ~/.grok/config.toml, and make sure permission_mode is not \"auto\", \"bypassPermissions\", or \"dontAsk\" and always_approve is not true.",
   "harness.launch.OWN_WRITER_LEASE_HELD": "{agent}'s last process may still be running in this folder. Nothing was sent.",
   "harness.state.ready": "Ready",
   "harness.state.untested_version": "Works, newer version",

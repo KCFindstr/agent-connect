@@ -818,6 +818,8 @@ export const enInspector = {
   "git.discardAllUnstagedBody.one": "Discard unstaged changes in {count} file? Untracked files are deleted. Staged changes are kept.",
   "git.discardAllUnstagedConfirm": "Discard all",
   "git.discardAllTruncated": "The file list is truncated; discard files one by one.",
+  "git.discardAllConflicted": "Some files have merge conflicts. Resolve them first, then discard.",
+  "git.discardAllStale": "The changes were updated while you were reviewing them. Open Discard all again to see the new list.",
   "git.commits.title": "Commits",
   "git.commits.count": "{count} commits",
   "git.commits.count.one": "{count} commit",

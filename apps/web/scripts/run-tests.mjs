@@ -175,7 +175,7 @@ try {
   console.log(`PASS undoModel.test.tsx (${undoMod.runUndoModelTests().passed} groups)`);
 
   const gitChangesMod = await server.ssrLoadModule("/src/features/inspector/gitChangesModel.test.tsx");
-  console.log(`PASS gitChangesModel.test.tsx (${gitChangesMod.runGitChangesModelTests().passed} groups)`);
+  console.log(`PASS gitChangesModel.test.tsx (${(await gitChangesMod.runGitChangesModelTests()).passed} groups)`);
 
   const gitCommitsMod = await server.ssrLoadModule("/src/features/inspector/gitCommitsModel.test.tsx");
   console.log(`PASS gitCommitsModel.test.tsx (${(await gitCommitsMod.runGitCommitsModelTests()).passed} groups)`);

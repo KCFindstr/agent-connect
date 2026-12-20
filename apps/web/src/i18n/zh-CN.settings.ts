@@ -385,7 +385,7 @@ export const zhCNSettings = {
   "harness.grok": "Grok",
   "harness.byok": "自带密钥",
   "harness.windowsSandbox.missing": "设置 Windows 沙盒前，Codex 只能以只读模式运行。",
-  "harness.advisory.grokApprovalsDisabled": "Grok 会直接运行工具，不先征求同意。如需审批提示，请在 ~/.grok/config.toml 的 [features] 下添加 support_permission = true。",
+  "harness.advisory.grokApprovalsDisabled": "Grok 会直接运行工具，不先征求同意。如需审批提示，请在 ~/.grok/config.toml 的 [features] 下添加 support_permission = true，并确认 permission_mode 不是 \"auto\"、\"bypassPermissions\" 或 \"dontAsk\"，且 always_approve 不为 true。",
   "harness.launch.OWN_WRITER_LEASE_HELD": "{agent} 上次的进程可能仍在此文件夹中运行，未发送任何内容。",
   "harness.state.ready": "就绪",
   "harness.state.untested_version": "可用，版本较新",

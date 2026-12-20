@@ -1,4 +1,4 @@
-import type { ApprovalMode, CreateSeatPresetDraft, ProjectApprovalModeOutcome, ProjectSeatApprovalModeOutcome, RestoreSeatRequest, SeatDraft, SeatInstance, SeatPreset, SeatSettings, SeatSettingsDraft, UpdateSeatPatch } from "@acr/shared-types";
+import type { ApprovalMode, CreateSeatPresetDraft, ForkSeatRequest, ProjectApprovalModeOutcome, ProjectSeatApprovalModeOutcome, RestoreSeatRequest, SeatDraft, SeatInstance, SeatPreset, SeatSettings, SeatSettingsDraft, UpdateSeatPatch } from "@acr/shared-types";
 
 import { remoteApprovalModeBlock } from "../approvalModePolicy";
 import { DaemonClientError } from "../errors";
@@ -87,6 +87,46 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
     return preset;
   };
 
+  const createSeat = (draft: SeatDraft, clientRequestId: string): SeatInstance => {
+    validateId(clientRequestId, 128);
+    const key = JSON.stringify(draft);
+    const prior = requests.get(clientRequestId);
+    if (prior) {
+      if (prior.key !== key) throw new DaemonClientError("IDEMPOTENCY_CONFLICT", "Client request ID belongs to a different seat draft");
+      const existing = world.snapshot.seats.find((seat) => seat.seatId === prior.seatId);
+      if (existing) return existing;
+    }
+    const pod = world.snapshot.projects.find((project) => project.id === draft.projectId);
+    if (!pod) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+    const source = draft.source;
+    const preset = source.kind === "preset" ? getPreset(source.presetId) : null;
+    const settings = source.kind === "custom" ? resolveSettings(source.settings) : getPreset(source.presetId).settings;
+    validateSettings(settings);
+    const family = settings.family.toLowerCase();
+    assertDemoStationFree(world, pod.id, draft.seatObjectId, null);
+    const seatRole = demoRoleForNewSeat(world, pod.id, family, draft.seatRole);
+    const seat = withSmartAvailability({
+      seatId: randomId("seat"), projectId: pod.id, presetId: preset?.id ?? defaults.find((entry) => entry[2] === settings.harness)?.[0] ?? "preset-gpt",
+      displayName: nameOf(draft.displayName), harness: settings.harness, canonicalModelFamily: family,
+      modelSlug: settings.modelId, effort: settings.effort, seatRole, lifecycleState: "active",
+      roleMonogram: null, seatObjectId: draft.seatObjectId, approvalMode: settings.approvalMode, autonomyMode: (source.kind === "custom" ? source.settings.autonomyMode : undefined) ??
+        pod.defaultAutonomyMode ?? settings.autonomyMode,
+      trustProfile: reviewedDemoTrust(pod), userPaused: false, userAsleep: false,
+    });
+    const explicitMode = source.kind === "custom" ? source.settings.approvalMode : undefined;
+    seat.approvalMode = explicitMode ?? demoProjectSeatMode(pod, seat.smartApproval) ??
+      (seat.trustProfile === "untrusted" && source.kind === "preset" ? "manual" : settings.approvalMode);
+    if (seat.trustProfile === "untrusted" && seat.approvalMode !== "manual") {
+      throw new DaemonClientError("UNTRUSTED_WORKSPACE", "Untrusted workspaces require Manual approval mode");
+    }
+    const runtime = freshRuntime(world.snapshot.runtimes[0], seat.seatId);
+    world.snapshot = { ...world.snapshot, seats: [...world.snapshot.seats, seat],
+      runtimes: runtime ? [...world.snapshot.runtimes, runtime] : world.snapshot.runtimes };
+    requests.set(clientRequestId, { key, seatId: seat.seatId });
+    syncProjectWorkspaces(world);
+    return seat;
+  };
+
   return {
     listPresets: () => [...presets.values()].sort((a, b) => a.id.localeCompare(b.id)),
     savePreset,
@@ -94,44 +134,36 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
       assertWritable(id);
       presets.delete(id);
     },
-    createSeat: (draft: SeatDraft, clientRequestId: string): SeatInstance => {
-      validateId(clientRequestId, 128);
-      const key = JSON.stringify(draft);
-      const prior = requests.get(clientRequestId);
-      if (prior) {
-        if (prior.key !== key) throw new DaemonClientError("IDEMPOTENCY_CONFLICT", "Client request ID belongs to a different seat draft");
-        const existing = world.snapshot.seats.find((seat) => seat.seatId === prior.seatId);
-        if (existing) return existing;
-      }
-      const pod = world.snapshot.projects.find((project) => project.id === draft.projectId);
-      if (!pod) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
-      const source = draft.source;
-      const preset = source.kind === "preset" ? getPreset(source.presetId) : null;
-      const settings = source.kind === "custom" ? resolveSettings(source.settings) : getPreset(source.presetId).settings;
-      validateSettings(settings);
-      const family = settings.family.toLowerCase();
-      assertDemoStationFree(world, pod.id, draft.seatObjectId, null);
-      const seatRole = demoRoleForNewSeat(world, pod.id, family, draft.seatRole);
-      const seat = withSmartAvailability({
-        seatId: randomId("seat"), projectId: pod.id, presetId: preset?.id ?? defaults.find((entry) => entry[2] === settings.harness)?.[0] ?? "preset-gpt",
-        displayName: nameOf(draft.displayName), harness: settings.harness, canonicalModelFamily: family,
-        modelSlug: settings.modelId, effort: settings.effort, seatRole, lifecycleState: "active",
-        roleMonogram: null, seatObjectId: draft.seatObjectId, approvalMode: settings.approvalMode, autonomyMode: (source.kind === "custom" ? source.settings.autonomyMode : undefined) ??
-          pod.defaultAutonomyMode ?? settings.autonomyMode,
-        trustProfile: reviewedDemoTrust(pod), userPaused: false, userAsleep: false,
-      });
-      const explicitMode = source.kind === "custom" ? source.settings.approvalMode : undefined;
-      seat.approvalMode = explicitMode ?? demoProjectSeatMode(pod, seat.smartApproval) ??
-        (seat.trustProfile === "untrusted" && source.kind === "preset" ? "manual" : settings.approvalMode);
-      if (seat.trustProfile === "untrusted" && seat.approvalMode !== "manual") {
-        throw new DaemonClientError("UNTRUSTED_WORKSPACE", "Untrusted workspaces require Manual approval mode");
-      }
-      const runtime = freshRuntime(world.snapshot.runtimes[0], seat.seatId);
-      world.snapshot = { ...world.snapshot, seats: [...world.snapshot.seats, seat],
-        runtimes: runtime ? [...world.snapshot.runtimes, runtime] : world.snapshot.runtimes };
-      requests.set(clientRequestId, { key, seatId: seat.seatId });
-      syncProjectWorkspaces(world);
-      return seat;
+    createSeat,
+    /** Matches the daemon's `fork_from`: a copy of the source's settings and appearance at a new desk. */
+    forkSeat: (request: Omit<ForkSeatRequest, "expectedDaemonEpoch">): SeatInstance => {
+      const source = requireManagedDemoSeat(world, request.sourceSeatId);
+      const replay = requests.has(request.clientRequestId);
+      const harness = source.harness === "byok" ? "codex" : source.harness;
+      const seat = createSeat(
+        {
+          projectId: source.projectId,
+          displayName: request.displayName?.trim() || `${source.displayName} (Fork)`,
+          seatObjectId: request.seatObjectId ?? null,
+          seatRole: source.seatRole,
+          source: {
+            kind: "custom",
+            settings: {
+              harness,
+              family: source.canonicalModelFamily,
+              modelId: source.modelSlug,
+              effort: source.effort ?? null,
+              approvalMode: source.approvalMode,
+              autonomyMode: source.autonomyMode,
+            },
+          },
+        },
+        request.clientRequestId,
+      );
+      if (replay) return seat;
+      const forked = { ...seat, avatarFamily: source.avatarFamily ?? null };
+      world.snapshot = patchSeat(world.snapshot, seat.seatId, { avatarFamily: forked.avatarFamily });
+      return forked;
     },
     setProjectApprovalMode: (projectId: string, mode: ApprovalMode | null, remote: boolean): ProjectApprovalModeOutcome => {
       const project = world.snapshot.projects.find((pod) => pod.id === projectId);

@@ -820,6 +820,8 @@ export const zhCNInspector = {
   "git.discardAllUnstagedBody.one": "丢弃 {count} 个文件的未暂存更改？未跟踪的文件将被删除，已暂存的更改会保留。",
   "git.discardAllUnstagedConfirm": "全部丢弃",
   "git.discardAllTruncated": "文件列表已截断，请逐个丢弃文件。",
+  "git.discardAllConflicted": "部分文件存在合并冲突，请先解决冲突再丢弃。",
+  "git.discardAllStale": "审阅期间更改已更新，请重新打开「丢弃全部未暂存更改」查看最新列表。",
   "git.commits.title": "提交记录",
   "git.commits.count": "{count} 个提交",
   "git.commits.count.one": "{count} 个提交",

@@ -1196,30 +1196,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       return seat;
     }),
     forkSeat: (request) => respond(() => {
-      const source = requireManagedDemoSeat(world, request.sourceSeatId);
-      const displayName = request.displayName?.trim() || `${source.displayName} (Fork)`;
-      const harness = source.harness === "byok" ? "codex" : source.harness;
-      const seat = management.createSeat(
-        {
-          projectId: source.projectId,
-          displayName,
-          seatObjectId: request.seatObjectId ?? null,
-          seatRole: source.seatRole,
-          source: {
-            kind: "custom",
-            settings: {
-              harness,
-              family: source.canonicalModelFamily,
-              modelId: source.modelSlug,
-              effort: source.effort ?? null,
-              approvalMode: source.approvalMode,
-              autonomyMode: source.autonomyMode,
-            },
-          },
-        },
-        request.clientRequestId,
-      );
-      const sourceHistory = world.chat[source.seatId] ?? [];
+      const seat = management.forkSeat(request);
+      const sourceHistory = world.chat[request.sourceSeatId] ?? [];
       world.chat[seat.seatId] = sourceHistory
         .filter((entry) => entry.kind !== "status")
         .map((entry, idx) => ({ ...entry, id: `${seat.seatId}:fork:${idx}:${entry.id}` }));

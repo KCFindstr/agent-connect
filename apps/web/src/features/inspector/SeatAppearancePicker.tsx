@@ -15,6 +15,26 @@ export function seatAppearanceOverride(seat: Pick<SeatInstance, "avatarFamily">)
   return PORTRAIT_FAMILIES.find((family) => family === raw) ?? null;
 }
 
+/**
+ * One appearance change at a time: a pick while another is in flight is dropped (`false`), so rapid clicks never
+ * race each other's optimistic update and rollback. `onBusy` brackets each run to disable the picker.
+ */
+export function createAppearancePickGuard(onBusy: (busy: boolean) => void): (run: () => Promise<unknown>) => Promise<boolean> {
+  let inFlight = false;
+  return async (run) => {
+    if (inFlight) return false;
+    inFlight = true;
+    onBusy(true);
+    try {
+      await run();
+      return true;
+    } finally {
+      inFlight = false;
+      onBusy(false);
+    }
+  };
+}
+
 export interface SeatAppearancePickerProps {
   seat: Pick<SeatInstance, "seatId" | "displayName" | "harness" | "avatarFamily" | "canonicalModelFamily" | "modelSlug">;
   disabled?: boolean;
