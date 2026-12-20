@@ -810,56 +810,56 @@
         "file": "characters/grok/drag.webp",
         "width": 295,
         "height": 480,
-        "bytes": 49328,
-        "sha256": "bc749c72bd87cca1"
+        "bytes": 160444,
+        "sha256": "76eeee08699c91d0d9e9593e6f80ba33904f2106b1ed5079ac64a6319e0b4fed"
       },
       {
         "id": "grok_eye_alert",
         "file": "characters/grok/eye_alert.webp",
         "width": 156,
         "height": 96,
-        "bytes": 6394,
-        "sha256": "30ba17298a839417"
+        "bytes": 20000,
+        "sha256": "b2afa1cd0d9dcbffc2b5f75a0ffca9860498ffe7f4dbf4f6bb16bf4e460117a6"
       },
       {
         "id": "grok_eye_blink",
         "file": "characters/grok/eye_blink.webp",
         "width": 156,
         "height": 96,
-        "bytes": 5024,
-        "sha256": "670b11ec8e1a7945"
+        "bytes": 15176,
+        "sha256": "bfa1d21bf63a0a4649e7d876f5a4d2426356e5a1550c0ff1a11a45a14727fa29"
       },
       {
         "id": "grok_eye_focused",
         "file": "characters/grok/eye_focused.webp",
         "width": 156,
         "height": 96,
-        "bytes": 5810,
-        "sha256": "5b4bec766549471d"
+        "bytes": 16828,
+        "sha256": "fd63839265cbafb01ef4172903af541747e1dd7a5346e2e7eb1a7548efd3b74b"
       },
       {
         "id": "grok_eye_happy",
         "file": "characters/grok/eye_happy.webp",
         "width": 156,
         "height": 96,
-        "bytes": 5278,
-        "sha256": "88afd6d68bc3d78c"
+        "bytes": 15656,
+        "sha256": "a2568fddd012433185de5e53314b2224865b267d679d09a42146d509b6d0aa45"
       },
       {
         "id": "grok_eye_sleep",
         "file": "characters/grok/eye_sleep.webp",
         "width": 156,
         "height": 96,
-        "bytes": 5010,
-        "sha256": "1982f2b2e8012fff"
+        "bytes": 14602,
+        "sha256": "67e5fd4194d4ec3808191434f4b1ea54bafc876b2aadc4eb3320399c29fc4a8e"
       },
       {
         "id": "grok_head",
         "file": "characters/grok/head.webp",
         "width": 300,
         "height": 310,
-        "bytes": 26302,
-        "sha256": "05dafe4a016e76bc"
+        "bytes": 78880,
+        "sha256": "2fd470068f2d3cb769b152f9d90b4e83ff9b58375b6896943c41d9f29b1b3751"
       },
       {
         "id": "grok_holdArm",
@@ -1584,8 +1584,8 @@
         "file": "portraits/portrait_grok.webp",
         "width": 512,
         "height": 512,
-        "bytes": 104772,
-        "sha256": "d92570f72ab6a60d"
+        "bytes": 315852,
+        "sha256": "9054919fa9731e944a523e3f5370c3ee87a835e4b95ea291fff6252c8d6aad9d"
       }
     ],
     "icons": [
