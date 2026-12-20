@@ -551,3 +551,176 @@ async fn grok_acp_run_btw_fails_closed_as_unsupported() {
         "expected DriverError::Unsupported, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_cancel_request_releases_permission() {
+    let entries = load_capture();
+    let segments = segment_capture_by_request(&entries);
+    let init_frames = segments[0].1.clone();
+    let new_frames = segments[1].1.clone();
+
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let mut line = String::new();
+        let mut saw_compact_prompt = false;
+        let mut saw_spurious_error_reply = false;
+
+        // 1) initialize + session/new
+        for (expected_method, server_frames) in [
+            ("initialize", init_frames),
+            ("session/new", new_frames),
+        ] {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read req");
+            assert!(n > 0);
+            let req: Value = serde_json::from_str(&line).expect("json");
+            assert_eq!(req["method"].as_str(), Some(expected_method));
+            let req_id = req["id"].clone();
+            for mut frame in server_frames {
+                if frame.get("id").is_some() && frame.get("method").is_none() {
+                    frame["id"] = req_id.clone();
+                }
+                let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+                writer.write_all(raw.as_bytes()).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+        }
+
+        // 2) Expect `/compact` dispatched via `session/prompt` BEFORE any `available_commands_update`!
+        line.clear();
+        let n = reader.read_line(&mut line).await.expect("read compact prompt");
+        assert!(n > 0);
+        let req: Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(req["method"].as_str(), Some("session/prompt"));
+        let prompt_text = req["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+        if prompt_text.starts_with("/compact") {
+            saw_compact_prompt = true;
+        }
+        let prompt_id = req["id"].clone();
+
+        // Send a permission request and immediately cancel it with standard ACP `$/cancel_request`
+        // (`requestId`), verifying no spurious JSON-RPC error response is written back!
+        let perm_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "01a28fa6-1460-7361-a05a-fb11032ca85f",
+                "toolCall": {
+                    "toolCallId": "tc-cancel-9001",
+                    "title": "Run shell command",
+                    "kind": "execute"
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                ]
+            }
+        });
+        let cancel_notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel_request",
+            "params": { "requestId": 9001 }
+        });
+        let prompt_res = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": prompt_id,
+            "result": { "stopReason": "end_turn" }
+        });
+        for frame in [perm_req, cancel_notif, prompt_res] {
+            let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+            writer.write_all(raw.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+
+        // Read until shutdown (`session/close` or EOF) and ensure no spurious error reply for 9001.
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val.get("id") == Some(&serde_json::json!(9001)) && val.get("error").is_some() {
+                    saw_spurious_error_reply = true;
+                }
+                if val.get("method").and_then(Value::as_str) == Some("session/close") {
+                    let close_res = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": val["id"],
+                        "result": {}
+                    });
+                    let raw = format!("{}\n", serde_json::to_string(&close_res).unwrap());
+                    let _ = writer.write_all(raw.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    break;
+                }
+            }
+        }
+        (saw_compact_prompt, saw_spurious_error_reply)
+    });
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            base_grok_launch_request(None),
+            "1.0.116".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .expect("spawn Grok ACP session");
+
+    let fence = session.fence().clone();
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::InvokeMappedRpc {
+                command_id: "skill:compact".into(),
+                args: String::new(),
+                client_request_id: "compact-before-first-prompt".into(),
+            },
+        )
+        .await
+        .expect("initialize._meta.availableCommands `/compact` must be dispatchable immediately");
+
+    let mut saw_external_cancel = false;
+    let mut saw_terminal = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+        match ev.event {
+            DriverEvent::ApprovalResolvedExternally { .. } => {
+                saw_external_cancel = true;
+            }
+            DriverEvent::TurnTerminal { outcome, .. } => {
+                assert_eq!(outcome, TurnOutcome::Completed);
+                saw_terminal = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_external_cancel,
+        "standard ACP `$/cancel_request` with `requestId` must emit ApprovalResolvedExternally"
+    );
+    assert!(saw_terminal, "compact turn must complete cleanly");
+
+    session
+        .send_fenced(&fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown");
+    drop(session);
+
+    let (saw_compact_prompt, saw_spurious_error_reply) = server.await.expect("server task");
+    assert!(saw_compact_prompt, "expected `/compact` prompt on wire");
+    assert!(
+        !saw_spurious_error_reply,
+        "releasing cancelled SDK permission responder must never send a spurious JSON-RPC error"
+    );
+}

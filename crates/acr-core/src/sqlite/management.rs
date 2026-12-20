@@ -130,7 +130,7 @@ fn row_to_preset(row: sqlx::sqlite::SqliteRow) -> CoreResult<SeatPreset> {
     Ok(SeatPreset {
         built_in: matches!(
             id.as_str(),
-            "preset-gpt" | "preset-claude" | "preset-gemini"
+            "preset-gpt" | "preset-claude" | "preset-gemini" | "preset-grok"
         ),
         id,
         name: row.get("name"),
@@ -331,7 +331,7 @@ impl SqliteStore {
             }
             None => {
                 let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM agent_presets WHERE deleted_at IS NULL AND id NOT IN ('preset-gpt', 'preset-claude', 'preset-gemini')",
+                    "SELECT COUNT(*) FROM agent_presets WHERE deleted_at IS NULL AND id NOT IN ('preset-gpt', 'preset-claude', 'preset-gemini', 'preset-grok')",
                 ).fetch_one(&mut *tx).await.map_err(storage)?;
                 if count >= MAX_CUSTOM_PRESETS {
                     return Err(conflict("custom preset limit reached"));

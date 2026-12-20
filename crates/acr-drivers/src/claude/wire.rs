@@ -5547,12 +5547,11 @@ mod session_permission_tests {
         assert!(evs.is_empty());
         assert_eq!(state.automatic_replies.len(), 1);
 
-        let evs = send(&mut state, "r3", "Grep", json!({ "path": peer_ws.to_string_lossy(), "pattern": "main" }));
-        assert!(evs.is_empty());
-        assert_eq!(state.automatic_replies.len(), 1);
-
-        // Write, Edit, Bash, .env, and cross-project peer when scoped MUST still ask user.
+        // Recursive Grep/Glob on peer workspace, Write, Edit, Bash, .env, and cross-project peer
+        // when scoped MUST still ask user.
         for (id, tool, input) in [
+            ("g1", "Grep", json!({ "path": peer_ws.to_string_lossy(), "pattern": "main" })),
+            ("g2", "Glob", json!({ "path": peer_ws.to_string_lossy(), "pattern": "**/*.rs" })),
             ("w1", "Write", json!({ "file_path": peer_file.to_string_lossy(), "content": "x" })),
             ("e1", "Edit", json!({ "file_path": peer_file.to_string_lossy(), "old_string": "a", "new_string": "b" })),
             ("b1", "Bash", json!({ "command": format!("cat {}", peer_file.display()) })),
@@ -5600,9 +5599,9 @@ fn claude_can_use_tool_peer_read_allowed(
     }) {
         return false;
     }
+    // Strictly direct single-file reads (`Read`), never recursive directory searches (`Grep`/`Glob`).
     let target_path = match tool_name {
         "Read" => obj.get("file_path").and_then(Value::as_str),
-        "Glob" | "Grep" => obj.get("path").and_then(Value::as_str),
         _ => None,
     };
     let Some(target_path) = target_path else {

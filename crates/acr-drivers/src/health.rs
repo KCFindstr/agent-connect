@@ -592,6 +592,51 @@ pub(crate) async fn read_probe_stdout(
     Some(bytes)
 }
 
+/// Runs a supervised short-lived CLI probe with process-tree containment and bounded stdout +
+/// redacted stderr capture, terminating the entire process tree on completion or timeout.
+pub async fn read_probe_combined_output(
+    binary: &ResolvedBinary,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    const MAX_BYTES: u64 = 65536;
+    let probe_dir = ProbeWorkspace::new().ok()?;
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let mut process = crate::process::spawn_supervised_stdio(
+        "harness-status-probe".into(),
+        &binary.canonical_path,
+        &args,
+        &probe_dir.0,
+        4993,
+        &Default::default(),
+    )
+    .ok()?;
+    let stderr_ring = process.stderr_ring.clone();
+    let mut stderr_task = crate::transport::AbortOnDrop::new(process.stderr_task);
+    drop(process.stdin);
+    let mut bytes = Vec::new();
+    let mut stdout = process.stdout.take(MAX_BYTES + 1);
+    let read = tokio::time::timeout(timeout, stdout.read_to_end(&mut bytes)).await;
+    let proof = process
+        .tree_guard
+        .terminate_and_verify(&mut process.child, None)
+        .await;
+    stderr_task
+        .join_or_abort_bounded(Duration::from_millis(200), Duration::from_millis(50))
+        .await;
+    if cfg!(windows) && !proof.verified_dead {
+        return None;
+    }
+    let size = read.ok()?.ok()?;
+    if size as u64 > MAX_BYTES {
+        return None;
+    }
+    let stdout_text = String::from_utf8_lossy(&bytes);
+    let stderr_text = stderr_ring.snapshot_redacted();
+    Some(format!("{stdout_text}\n{stderr_text}"))
+}
+
 pub(crate) async fn read_probe_json_timeout(
     binary: &ResolvedBinary,
     cwd: &Path,

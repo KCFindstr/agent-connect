@@ -166,12 +166,20 @@ async fn presets_and_seats_are_validated_idempotent_and_bound_to_project_limits(
     let daemon = boot().await;
     let epoch = daemon.daemon_epoch();
     let built_ins = daemon.list_seat_presets(&LOCAL).await.unwrap();
-    assert_eq!(built_ins.len(), 3);
+    assert_eq!(built_ins.len(), 4);
     assert!(built_ins.iter().all(|preset| preset.built_in));
     assert_eq!(
         code(
             daemon
                 .delete_seat_preset(&LOCAL, "preset-claude", epoch)
+                .await
+        ),
+        RejectionCode::Forbidden
+    );
+    assert_eq!(
+        code(
+            daemon
+                .delete_seat_preset(&LOCAL, "preset-grok", epoch)
                 .await
         ),
         RejectionCode::Forbidden
@@ -243,7 +251,7 @@ async fn presets_and_seats_are_validated_idempotent_and_bound_to_project_limits(
         .delete_seat_preset(&LOCAL, &preset.id, epoch)
         .await
         .unwrap();
-    assert_eq!(daemon.list_seat_presets(&LOCAL).await.unwrap().len(), 3);
+    assert_eq!(daemon.list_seat_presets(&LOCAL).await.unwrap().len(), 4);
     assert_eq!(
         daemon
             .store()
@@ -1116,7 +1124,7 @@ async fn setup_patch_is_epoch_fenced_and_health_is_cached() {
     assert_eq!(cleared.last_step, None);
     assert_eq!(cleared.completed_at, state.completed_at);
     let health = daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap();
-    assert_eq!(health.len(), 3);
+    assert_eq!(health.len(), 4);
     assert_ne!(health[0].harness, health[1].harness);
     let mut saw_setup = false;
     let mut saw_health = false;

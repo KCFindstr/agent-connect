@@ -2597,4 +2597,155 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn peer_paths_omit_unassigned_isolated_seat_verify_identity_and_revoke_on_worktree_removal() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+
+        let root = std::env::temp_dir().join(format!("acr-peer-iso-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("notes.txt"), "hello").unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let pool = daemon.db_pool();
+
+        // Enable isolated worktrees on the starter project, and bind `seat-claude-lead` to the main
+        // checkout so the second seat (`seat-codex-worker`) is unassigned while main is taken.
+        sqlx::query("UPDATE projects SET repo_path = ?, use_worktrees = 1 WHERE id = 'proj-starter-guild'")
+            .bind(&repo_str)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            daemon
+                .store()
+                .reserve_workspace("seat-claude-lead", &repo_str)
+                .await
+                .unwrap()
+        );
+
+        let caller: SeatId = "seat-claude-lead".into();
+        let mut args = Map::new();
+        args.insert("scope".into(), json!("project"));
+        let res = daemon
+            .tools()
+            .handle_call(&caller, "conn-iso-1", "world_list_agents", &args)
+            .await
+            .unwrap();
+        let agents = res.structured_content["agents"].as_array().unwrap();
+        let unassigned_peer = agents
+            .iter()
+            .find(|a| a["seatId"] != json!(caller))
+            .expect("peer seat");
+        assert!(
+            unassigned_peer.get("workspacePath").is_none(),
+            "unassigned isolated seat must not advertise main checkout owned by another seat: {unassigned_peer:?}"
+        );
+
+        // Next: verify reviewed directory identity rejects a replaced/mismatched directory identity.
+        sqlx::query(
+            "UPDATE projects
+             SET use_worktrees = 0,
+                 repo_trust_hash = 'acr-be4:0000000000000000000000000000000000000000000000000000000000000000',
+                 repo_trust_identity = 'replaced-dir-identity'
+             WHERE id = 'proj-starter-guild'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let res_mismatch = daemon
+            .tools()
+            .handle_call(&caller, "conn-iso-2", "world_list_agents", &args)
+            .await
+            .unwrap();
+        let peer_mismatch = res_mismatch.structured_content["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["seatId"] != json!(caller))
+            .expect("peer seat");
+        assert!(
+            peer_mismatch.get("workspacePath").is_none(),
+            "unverified reviewed directory identity must omit workspacePath: {peer_mismatch:?}"
+        );
+        assert!(
+            peer_mismatch.get("sessionPath").is_none(),
+            "unverified reviewed directory identity must omit sessionPath: {peer_mismatch:?}"
+        );
+
+        // Finally: verify worktree/cwd invalidation revokes cached peer transcript access in
+        // PeerReadAccessRegistry.
+        sqlx::query("UPDATE projects SET repo_trust_hash = NULL WHERE id = 'proj-starter-guild'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let peer_seat_id: SeatId = peer_mismatch["seatId"].as_str().unwrap().into();
+        let peer_wt = root.join("removed-wt");
+        std::fs::create_dir_all(&peer_wt).unwrap();
+        let peer_wt_str = peer_wt.to_string_lossy().into_owned();
+        let fake_session_file = root.join("peer-session.jsonl");
+        std::fs::write(&fake_session_file, "{}\n").unwrap();
+
+        // Seed a persisted harness session for `peer_seat_id` at `peer_wt` and populate the registry.
+        let conn_id: acr_core::ids::ConnectionId = "conn-wt-old".into();
+        let fake_session_str = fake_session_file.to_string_lossy().into_owned();
+        daemon
+            .store()
+            .record_harness_session(
+                &conn_id,
+                &peer_seat_id,
+                acr_core::domain::HarnessKind::Codex,
+                "1.0.0",
+                "schema-test",
+                Some("11111111-2222-3333-4444-555555555555"),
+                &peer_wt_str,
+                acr_core::domain::TrustProfile::Untrusted,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+        daemon.runtime().peer_read_access().update(
+            true,
+            vec![
+                acr_drivers::peer_access::PeerReadAccessEntry {
+                    seat_id: caller.clone(),
+                    project_id: "proj-starter-guild".into(),
+                    workspace_path: Some(repo.clone()),
+                    session_path: None,
+                },
+                acr_drivers::peer_access::PeerReadAccessEntry {
+                    seat_id: peer_seat_id.clone(),
+                    project_id: "proj-starter-guild".into(),
+                    workspace_path: Some(peer_wt.clone()),
+                    session_path: Some(fake_session_file.clone()),
+                },
+            ],
+        );
+        assert!(
+            daemon
+                .runtime()
+                .peer_read_access()
+                .is_peer_read_allowed(&caller, &fake_session_str),
+            "precondition: peer transcript must be allowed before worktree invalidation"
+        );
+
+        // Calling `invalidate_seat_resume_binding_for_cwd` (used by remove_worktree /
+        // prune_clean_worktrees) must revoke the stale transcript entry in PeerReadAccessRegistry.
+        daemon
+            .runtime()
+            .invalidate_seat_resume_binding_for_cwd(&peer_seat_id, &peer_wt_str)
+            .await;
+        assert!(
+            !daemon
+                .runtime()
+                .peer_read_access()
+                .is_peer_read_allowed(&caller, &fake_session_str),
+            "worktree removal invalidation must revoke cached peer transcript access"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

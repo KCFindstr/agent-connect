@@ -360,10 +360,14 @@ impl DaemonHandle {
         let attachment_store = Arc::new(crate::prompt_attachments::AttachmentStore::new(
             attachment_root,
         ));
-        let peer_read_access = acr_drivers::peer_access::PeerReadAccessRegistry::new(vec![
-            config.data_dir.clone(),
-            config.blobs_dir.clone(),
-        ]);
+        let peer_read_access =
+            acr_drivers::peer_access::PeerReadAccessRegistry::new_with_allowed_data_subroots(
+                vec![config.data_dir.clone(), config.blobs_dir.clone()],
+                vec![
+                    config.worktrees_dir.clone(),
+                    config.data_dir.join("workspaces"),
+                ],
+            );
         let runtime = Arc::new(
             RuntimeManager::new(store.clone(), events_tx.clone(), Arc::clone(&worktrees))
                 .with_attachment_store(Arc::clone(&attachment_store))
@@ -3399,7 +3403,9 @@ impl DaemonHandle {
             self.runtime.recompute_all_scheduled_wakes(false).await;
         }
         if saved.scope_agents_to_projects != previous.scope_agents_to_projects {
-            self.runtime.refresh_peer_read_access().await;
+            self.runtime
+                .apply_peer_scope_setting(saved.scope_agents_to_projects)
+                .await;
         }
         self.runtime.notify_dispatch();
         if saved.activity_retention < previous.activity_retention

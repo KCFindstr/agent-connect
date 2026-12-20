@@ -251,23 +251,13 @@ async fn enrich_grok_health(health: &mut HarnessHealth, override_path: Option<&s
     }
     let override_str = override_path.and_then(|p| p.to_str());
     if let Ok(resolved) = resolve_sign_in_binary(HarnessKind::Grok, override_str) {
-        let bin = resolved.canonical_path;
-        let models_out = tokio::time::timeout(
+        if let Some(combined) = acr_drivers::health::read_probe_combined_output(
+            &resolved,
+            &["models"],
             Duration::from_secs(6),
-            tokio::process::Command::new(&bin)
-                .arg("models")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output(),
         )
-        .await;
-        if let Ok(Ok(out)) = models_out {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        .await
+        {
             match parse_grok_models_auth(&combined) {
                 HarnessAuth::SignedIn => {
                     health.auth = HarnessAuth::SignedIn;

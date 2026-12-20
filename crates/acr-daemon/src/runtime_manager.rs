@@ -160,6 +160,9 @@ pub struct RuntimeManager {
     active_btws: Arc<Mutex<HashMap<String, btw::ActiveBtw>>>,
     /// Shared live peer read-only access registry consulted by Claude/ACP drivers (Issue #3).
     peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry,
+    /// Serializes peer snapshot resolution & publication so stale refreshes cannot revert
+    /// restrictive `scope_agents_to_projects` updates.
+    peer_refresh_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -253,6 +256,7 @@ impl RuntimeManager {
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
             peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry::default(),
+            peer_refresh_lock: Mutex::new(()),
         }
     }
 
@@ -272,9 +276,31 @@ impl RuntimeManager {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn peer_read_access(&self) -> &acr_drivers::peer_access::PeerReadAccessRegistry {
+        &self.peer_read_access
+    }
+
     /// Resolves validated read-only `workspacePath` and `sessionPath` for all active seats and
     /// synchronizes the shared `PeerReadAccessRegistry` used by Claude and ACP drivers (Issue #3).
     pub(crate) async fn resolve_and_sync_peer_paths(
+        &self,
+        scope_agents_to_projects: bool,
+        seats: &[SeatInstance],
+        projects: &HashMap<String, acr_core::domain::ProjectPod>,
+    ) -> CoreResult<HashMap<SeatId, crate::workspaces::ResolvedPeerPaths>> {
+        let _refresh_guard = self.peer_refresh_lock.lock().await;
+        let authoritative_scope = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|s| s.scope_agents_to_projects)
+            .unwrap_or(scope_agents_to_projects);
+        self.resolve_and_sync_peer_paths_locked(authoritative_scope, seats, projects)
+            .await
+    }
+
+    async fn resolve_and_sync_peer_paths_locked(
         &self,
         scope_agents_to_projects: bool,
         seats: &[SeatInstance],
@@ -340,10 +366,12 @@ impl RuntimeManager {
         Ok(resolved)
     }
 
-    pub(crate) async fn refresh_peer_read_access(&self) {
-        let Ok(settings) = self.store.load_guild_settings().await else {
-            return;
-        };
+    /// Immediately enforces a new `scope_agents_to_projects` setting under `peer_refresh_lock`
+    /// (even if subsequent path resolution fails), then refreshes active peer entries.
+    pub(crate) async fn apply_peer_scope_setting(&self, scope_agents_to_projects: bool) {
+        let _refresh_guard = self.peer_refresh_lock.lock().await;
+        self.peer_read_access
+            .set_scope_agents_to_projects(scope_agents_to_projects);
         let Ok(seats) = self.store.list_seats().await else {
             return;
         };
@@ -357,7 +385,35 @@ impl RuntimeManager {
         let project_map: HashMap<String, acr_core::domain::ProjectPod> =
             projects.into_iter().map(|p| (p.id.clone(), p)).collect();
         let _ = self
-            .resolve_and_sync_peer_paths(
+            .resolve_and_sync_peer_paths_locked(
+                scope_agents_to_projects,
+                &active_seats,
+                &project_map,
+            )
+            .await;
+    }
+
+    pub(crate) async fn refresh_peer_read_access(&self) {
+        let _refresh_guard = self.peer_refresh_lock.lock().await;
+        let Ok(settings) = self.store.load_guild_settings().await else {
+            return;
+        };
+        self.peer_read_access
+            .set_scope_agents_to_projects(settings.scope_agents_to_projects);
+        let Ok(seats) = self.store.list_seats().await else {
+            return;
+        };
+        let active_seats: Vec<SeatInstance> = seats
+            .into_iter()
+            .filter(|s| s.lifecycle_state == acr_core::domain::SeatLifecycleState::Active)
+            .collect();
+        let Ok(projects) = self.store.list_projects().await else {
+            return;
+        };
+        let project_map: HashMap<String, acr_core::domain::ProjectPod> =
+            projects.into_iter().map(|p| (p.id.clone(), p)).collect();
+        let _ = self
+            .resolve_and_sync_peer_paths_locked(
                 settings.scope_agents_to_projects,
                 &active_seats,
                 &project_map,
@@ -587,10 +643,16 @@ impl RuntimeManager {
             true
         } else if self.resume_bindings.read().await.contains_key(seat_id) {
             false
-        } else if let Ok(Some((sid, prior_cwd, _))) =
-            self.store.load_latest_resume_tuple(&seat_id.to_owned()).await
+        } else if let Ok(Some((conn_id, sid, prior_cwd, _))) = self
+            .store
+            .load_latest_resume_tuple_with_connection(&seat_id.to_owned())
+            .await
         {
             if paths_match(&prior_cwd) {
+                self.invalidated_resume_connections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(conn_id, std::time::Instant::now());
                 matched_session_id = Some(sid);
                 true
             } else {
@@ -600,6 +662,7 @@ impl RuntimeManager {
             false
         };
         if !persisted_matched {
+            self.refresh_peer_read_access().await;
             return;
         }
         let broadcast = {
@@ -628,6 +691,7 @@ impl RuntimeManager {
                 derived_animation,
             });
         }
+        self.refresh_peer_read_access().await;
     }
 
     pub(crate) async fn lock_project_policy(

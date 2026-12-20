@@ -986,9 +986,9 @@ pub fn evaluate_acp_permission_with_peers(
                         return AcpPermissionDisposition::AutoSelect { option_id: opt_id };
                     }
                 }
-                // Issue #3: Strictly read-only (`read` | `search`) access to visible peer
-                // workspaces and exact peer session transcript files.
-                if matches!(kind, "read" | "search") && !paths.is_empty() {
+                // Issue #3: Strictly direct file reads (`read`, never recursive `search`) on
+                // visible peer workspaces and exact peer session transcript files.
+                if kind == "read" && !paths.is_empty() {
                     if let Some((registry, caller_seat_id)) = peer_access {
                         if paths.iter().all(|p| {
                             bound_worktree_root
@@ -1017,11 +1017,19 @@ pub fn evaluate_acp_permission_with_peers(
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if matches!(kind, "read" | "search") {
+            // In Smart mode, preserve native Smart-reviewer escalations for local-only requests:
+            // ONLY auto-select direct `read` requests that target at least one outside peer path
+            // where every outside path satisfies `is_peer_read_allowed`.
+            if kind == "read" {
                 if let (Some(paths), Some((registry, caller_seat_id))) =
                     (extract_tool_call_paths(&params.tool_call), peer_access)
                 {
+                    let has_outside_peer = paths.iter().any(|p| {
+                        !bound_worktree_root
+                            .is_some_and(|root| is_path_contained_in_worktree(root, p))
+                    });
                     if !paths.is_empty()
+                        && has_outside_peer
                         && paths.iter().all(|p| {
                             bound_worktree_root
                                 .is_some_and(|root| is_path_contained_in_worktree(root, p))
@@ -1937,9 +1945,13 @@ pub fn normalize_acp_frame(
         return out;
     }
 
-    if method == "$/cancelRequest" && frame.id.is_none() {
-        if let Some(id) = params
-            .get("id")
+    if (method == "$/cancelRequest" || method == "$/cancel_request") && frame.id.is_none() {
+        let raw_id = if method == "$/cancel_request" {
+            params.get("requestId").or_else(|| params.get("id"))
+        } else {
+            params.get("id").or_else(|| params.get("requestId"))
+        };
+        if let Some(id) = raw_id
             .and_then(|id| serde_json::from_value::<AcpRequestId>(id.clone()).ok())
         {
             let native_request_id = NativeRequestId::from(&id);
@@ -4245,7 +4257,9 @@ mod protected_config_tests {
             )
         };
 
-        // Visible peer read & search auto-approve in AutoWorkspace and Smart.
+        let own_file = own_ws.join("local.rs");
+        std::fs::write(&own_file, "fn local() {}\n").unwrap();
+        // Visible peer direct file reads auto-approve in AutoWorkspace and Smart.
         assert_eq!(
             eval(ApprovalMode::AutoWorkspace, "read", &peer_file),
             AcpPermissionDisposition::AutoSelect { option_id: "allow-1".into() }
@@ -4254,9 +4268,19 @@ mod protected_config_tests {
             eval(ApprovalMode::Smart, "read", &peer_session),
             AcpPermissionDisposition::AutoSelect { option_id: "allow-1".into() }
         );
+        // Recursive `search` on peer directory MUST NOT auto-approve, and Smart-mode local-only
+        // reads escalated by the native reviewer MUST stay `AskUser`.
         assert_eq!(
             eval(ApprovalMode::AutoWorkspace, "search", &peer_ws),
-            AcpPermissionDisposition::AutoSelect { option_id: "allow-1".into() }
+            AcpPermissionDisposition::AskUser
+        );
+        assert_eq!(
+            eval(ApprovalMode::Smart, "search", &peer_ws),
+            AcpPermissionDisposition::AskUser
+        );
+        assert_eq!(
+            eval(ApprovalMode::Smart, "read", &own_file),
+            AcpPermissionDisposition::AskUser
         );
         // Edit, execute, Manual mode, blocked .env, and cross-project when scoped MUST ask user.
         assert_eq!(eval(ApprovalMode::AutoWorkspace, "edit", &peer_file), AcpPermissionDisposition::AskUser);

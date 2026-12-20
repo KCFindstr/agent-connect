@@ -12,7 +12,8 @@ use std::sync::{Arc, RwLock};
 
 use acr_core::artifact_fs::{
     check_remote_host_file_allowed_with_context, check_remote_host_file_allowed_with_data_dirs,
-    reject_symlink_or_reparse_ancestors_existing, PinnedContainmentRoot,
+    normalize_windows_verbatim_prefix, reject_symlink_or_reparse_ancestors_existing,
+    PinnedContainmentRoot,
 };
 use acr_core::domain::HarnessKind;
 use acr_core::ids::SeatId;
@@ -35,11 +36,14 @@ pub struct PeerReadAccessEntry {
 pub struct PeerReadAccessSnapshot {
     pub scope_agents_to_projects: bool,
     pub blocked_roots: Vec<PathBuf>,
+    /// Validated workspace subroots under `data_dir` (e.g. `worktrees`, `workspaces`) that are
+    /// exempted from the parent `data_dir` block while keeping sensitive daemon data blocked.
+    pub allowed_data_subroots: Vec<PathBuf>,
     pub peers: Vec<PeerReadAccessEntry>,
 }
 
 /// Thread-safe live registry consulted by Claude `CanUseTool` and ACP `evaluate_acp_permission`
-/// to auto-approve strictly read-only reads on visible peer workspaces and session transcripts.
+/// to auto-approve strictly read-only file reads on visible peer workspaces and session transcripts.
 #[derive(Debug, Clone, Default)]
 pub struct PeerReadAccessRegistry {
     inner: Arc<RwLock<PeerReadAccessSnapshot>>,
@@ -47,10 +51,18 @@ pub struct PeerReadAccessRegistry {
 
 impl PeerReadAccessRegistry {
     pub fn new(blocked_roots: Vec<PathBuf>) -> Self {
+        Self::new_with_allowed_data_subroots(blocked_roots, Vec::new())
+    }
+
+    pub fn new_with_allowed_data_subroots(
+        blocked_roots: Vec<PathBuf>,
+        allowed_data_subroots: Vec<PathBuf>,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(PeerReadAccessSnapshot {
                 scope_agents_to_projects: true,
                 blocked_roots,
+                allowed_data_subroots,
                 peers: Vec::new(),
             })),
         }
@@ -63,6 +75,12 @@ impl PeerReadAccessRegistry {
         guard.peers = peers;
     }
 
+    /// Immediately updates the project-scoping flag without waiting for path discovery.
+    pub fn set_scope_agents_to_projects(&self, scope_agents_to_projects: bool) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.scope_agents_to_projects = scope_agents_to_projects;
+    }
+
     /// Returns a cloned snapshot (primarily for inspection and tests).
     pub fn snapshot(&self) -> PeerReadAccessSnapshot {
         self.inner
@@ -71,9 +89,9 @@ impl PeerReadAccessRegistry {
             .clone()
     }
 
-    /// Returns `true` iff `candidate_raw` is an existing, non-symlink-escaped, non-sensitive
-    /// absolute path safely inside a visible peer's `workspace_path` OR equal to a visible peer's
-    /// exact `session_path` for `caller_seat_id`.
+    /// Returns `true` iff `candidate_raw` is an existing, regular, non-symlink-escaped,
+    /// non-sensitive absolute file path safely inside a validated visible peer's `workspace_path`
+    /// OR equal to a visible peer's exact `session_path` for `caller_seat_id`.
     pub fn is_peer_read_allowed(&self, caller_seat_id: &str, candidate_raw: &str) -> bool {
         if !is_clean_absolute_candidate(candidate_raw) {
             return false;
@@ -85,9 +103,41 @@ impl PeerReadAccessRegistry {
         let Ok(canon_candidate) = std::fs::canonicalize(candidate_path) else {
             return false;
         };
+        if !canon_candidate.is_file() {
+            return false;
+        }
 
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        if check_remote_host_file_allowed_with_data_dirs(&canon_candidate, &guard.blocked_roots)
+        let matched_allowed_subroot = guard.allowed_data_subroots.iter().find_map(|subroot| {
+            if !subroot.is_dir() {
+                return None;
+            }
+            if reject_symlink_or_reparse_ancestors_existing(subroot).is_err() {
+                return None;
+            }
+            let canon_sub = std::fs::canonicalize(subroot).ok()?;
+            if canon_candidate.starts_with(&canon_sub) {
+                Some(canon_sub)
+            } else {
+                None
+            }
+        });
+        let effective_blocked_roots: Vec<PathBuf> = match matched_allowed_subroot {
+            Some(ref canon_sub) => guard
+                .blocked_roots
+                .iter()
+                .filter(|blocked| {
+                    let canon_blocked =
+                        std::fs::canonicalize(blocked).unwrap_or_else(|_| (*blocked).clone());
+                    // Exempt ONLY the ancestor container (`data_dir`) of a validated workspace
+                    // subroot; keep sibling/other blocked roots (`blobs`, etc.) enforced!
+                    !(canon_sub != &canon_blocked && canon_sub.starts_with(&canon_blocked))
+                })
+                .cloned()
+                .collect(),
+            None => guard.blocked_roots.clone(),
+        };
+        if check_remote_host_file_allowed_with_data_dirs(&canon_candidate, &effective_blocked_roots)
             .is_err()
         {
             return false;
@@ -113,20 +163,52 @@ impl PeerReadAccessRegistry {
                 continue;
             }
             if let Some(session_path) = entry.session_path.as_deref() {
-                if canon_candidate.is_file()
-                    && reject_symlink_or_reparse_ancestors_existing(session_path).is_ok()
+                if reject_symlink_or_reparse_ancestors_existing(session_path).is_ok()
                     && std::fs::canonicalize(session_path).ok().as_ref() == Some(&canon_candidate)
                 {
                     return true;
                 }
             }
             if let Some(workspace_path) = entry.workspace_path.as_deref() {
-                if crate::acp::wire::is_path_contained_in_worktree(workspace_path, candidate_raw) {
+                if is_validated_peer_workspace_root(workspace_path)
+                    && crate::acp::wire::is_path_contained_in_worktree(
+                        workspace_path,
+                        candidate_raw,
+                    )
+                {
                     return true;
                 }
             }
         }
         false
+    }
+}
+
+fn is_validated_peer_workspace_root(workspace_path: &Path) -> bool {
+    if !workspace_path.is_dir() {
+        return false;
+    }
+    if reject_symlink_or_reparse_ancestors_existing(workspace_path).is_err() {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(workspace_path) else {
+        return false;
+    };
+    let Ok(norm_canon) = normalize_windows_verbatim_prefix(&canon) else {
+        return false;
+    };
+    let Ok(norm_stored) = normalize_windows_verbatim_prefix(workspace_path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        norm_canon
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_stored.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        norm_canon == norm_stored
     }
 }
 
@@ -261,14 +343,26 @@ fn validate_resolved_transcript_path(
     Some(path.to_path_buf())
 }
 
+fn is_codex_rollout_timestamp(prefix: &str) -> bool {
+    prefix.len() >= 10
+        && prefix.contains('T')
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'T'))
+}
+
 fn find_codex_session_path(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
-    if !is_safe_session_token(session_id) {
+    if !is_safe_session_token(session_id) || uuid::Uuid::parse_str(session_id).is_err() {
         return None;
     }
     let rollout_suffix = format!("-{session_id}.jsonl");
     let exact_name = format!("{session_id}.jsonl");
     let matches_name = |name: &str| {
-        (name.starts_with("rollout-") && name.ends_with(&rollout_suffix)) || name == exact_name
+        name == exact_name
+            || name
+                .strip_prefix("rollout-")
+                .and_then(|rest| rest.strip_suffix(&rollout_suffix))
+                .is_some_and(is_codex_rollout_timestamp)
     };
 
     // 1. Primary `${CODEX_HOME}/sessions/YYYY/MM/DD/rollout-*-<session_id>.jsonl`
@@ -485,8 +579,22 @@ mod tests {
         );
         assert_eq!(resolved_codex.as_deref(), Some(codex_file.as_path()));
 
-        // Codex fallback in archived_sessions/
-        let archived_sid = "019a2b3c-archived-99";
+        // Short suffix of a Codex session UUID must NEVER match.
+        assert_eq!(
+            resolve_seat_session_transcript_path_with_roots(
+                HarnessKind::Codex,
+                "1c2d3e4f5a6b",
+                None,
+                Some(&home),
+                Some(&codex_home),
+                Some(&agy_brain),
+                &[],
+            ),
+            None
+        );
+
+        // Codex fallback in archived_sessions/ (requires full UUID)
+        let archived_sid = "019a2b3c-4d5e-7f80-9a0b-999999999999";
         let archived_dir = codex_home.join("archived_sessions");
         std::fs::create_dir_all(&archived_dir).unwrap();
         let archived_file =
@@ -599,6 +707,66 @@ mod tests {
         assert!(registry.is_peer_read_allowed("seat-caller", &peer_b_file.to_string_lossy()));
         // Unknown/retired caller always fails closed.
         assert!(!registry.is_peer_read_allowed("seat-retired", &peer_a_file.to_string_lossy()));
+        // Peer directory itself is never auto-approved (only direct regular files).
+        assert!(!registry.is_peer_read_allowed("seat-caller", &peer_a_ws.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_read_access_allows_managed_worktrees_under_data_dir_while_blocking_daemon_files() {
+        let root = temp_dir("acr-peer-datadir");
+        let data_dir = root.join("data");
+        let worktrees_dir = data_dir.join("worktrees");
+        let workspaces_dir = data_dir.join("workspaces");
+        let blobs_dir = data_dir.join("blobs");
+        let wt_ws = worktrees_dir.join("proj-1").join("seat-peer");
+        let app_ws = workspaces_dir.join("proj-2");
+        std::fs::create_dir_all(wt_ws.join("src")).unwrap();
+        std::fs::create_dir_all(&app_ws).unwrap();
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+
+        let wt_file = wt_ws.join("src").join("lib.rs");
+        let app_file = app_ws.join("notes.md");
+        let db_file = data_dir.join("guild.sqlite");
+        let blob_file = blobs_dir.join("artifact.txt");
+        std::fs::write(&wt_file, "pub fn ok() {}\n").unwrap();
+        std::fs::write(&app_file, "# notes\n").unwrap();
+        std::fs::write(&db_file, "sqlite").unwrap();
+        std::fs::write(&blob_file, "blob").unwrap();
+
+        let registry = PeerReadAccessRegistry::new_with_allowed_data_subroots(
+            vec![data_dir.clone(), blobs_dir.clone()],
+            vec![worktrees_dir.clone(), workspaces_dir.clone()],
+        );
+        registry.update(
+            false,
+            vec![
+                PeerReadAccessEntry {
+                    seat_id: "seat-caller".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: None,
+                    session_path: None,
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-peer".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: Some(wt_ws.clone()),
+                    session_path: None,
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-app".into(),
+                    project_id: "proj-2".into(),
+                    workspace_path: Some(app_ws.clone()),
+                    session_path: None,
+                },
+            ],
+        );
+
+        assert!(registry.is_peer_read_allowed("seat-caller", &wt_file.to_string_lossy()));
+        assert!(registry.is_peer_read_allowed("seat-caller", &app_file.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &db_file.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &blob_file.to_string_lossy()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

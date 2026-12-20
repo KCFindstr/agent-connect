@@ -9,10 +9,10 @@
 //! - Ordered `PreparedRequest::on_receiving_result` barriers for `session/new` binding and
 //!   `PromptFinalizerBarrier` EOF coordination.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -28,11 +28,13 @@ use futures_util::sink::Sink;
 use futures_util::stream;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::ndjson::{read_ndjson_line, NdjsonRead, MAX_NDJSON_LINE_BYTES};
 use crate::protocol::{DriverError, DriverResult};
-use crate::transport::{AbortOnDrop, NdjsonWriterHandle};
+use crate::transport::{
+    cancel_frame_if_not_writing, AbortOnDrop, NdjsonWriterHandle, FRAME_CANCELLED, FRAME_QUEUED,
+};
 
 use super::wire::AcpRequestId;
 use super::{PromptFinalizerBarrier, PromptFinalizerGuard};
@@ -63,7 +65,9 @@ pub fn acp_request_id_from_sdk(id: &RequestId) -> AcpRequestId {
     }
 }
 
-/// Maps an `agent_client_protocol::Error` into our normalized `DriverError`.
+/// Maps an `agent_client_protocol::Error` into our normalized `DriverError` without echoing
+/// provider-controlled error text (retaining code-only diagnostics so raw messages cannot leak
+/// credentials or prompt text).
 pub fn map_sdk_error(err: agent_client_protocol::Error) -> DriverError {
     if err.code == ErrorCode::from(-32000) {
         return DriverError::AuthRequired;
@@ -83,9 +87,9 @@ pub fn map_sdk_error(err: agent_client_protocol::Error) -> DriverError {
         || lower.contains("connection closed")
         || lower.contains("outgoing queue closed")
     {
-        return DriverError::Transport(err.message);
+        return DriverError::Transport("ACP transport closed".to_string());
     }
-    DriverError::Protocol(format!("acp rpc error {}: {}", err.code, err.message))
+    DriverError::Protocol(format!("ACP RPC error {}", i32::from(err.code)))
 }
 
 type WriteAuthorizer = Box<dyn FnOnce() -> DriverResult<()> + Send>;
@@ -108,43 +112,90 @@ impl PendingResponseWriteGuard {
     }
 }
 
+/// Bounded number of inbound JSON-RPC requests/notifications allowed to be buffered inside
+/// the SDK actor ahead of our handlers (applies read backpressure before unbounded memory growth).
+const MAX_INBOUND_SDK_BUFFERED_FRAMES: usize = 64;
+
+type InboundFrameQueue = Arc<StdMutex<VecDeque<(usize, OwnedSemaphorePermit)>>>;
+
+pub(crate) enum PendingPermissionResponder {
+    /// Fresh SDK responder not yet consumed.
+    Sdk(v1::Responder<Value>),
+    /// Previous attempt consumed the SDK responder but was cancelled BEFORE `FRAME_WRITING`
+    /// (zero bytes hit the OS pipe); retries serialize the JSON-RPC 2.0 response directly through
+    /// `NdjsonWriterHandle` using the preserved `AcpRequestId`.
+    RetryableDirect(AcpRequestId),
+}
+
 pub(crate) type ResponseGuardMap = Arc<StdMutex<HashMap<AcpRequestId, PendingResponseWriteGuard>>>;
-pub(crate) type PendingResponderMap = Arc<StdMutex<HashMap<NativeRequestId, v1::Responder<Value>>>>;
+pub(crate) type PendingResponderMap =
+    Arc<StdMutex<HashMap<NativeRequestId, PendingPermissionResponder>>>;
+
+enum OutgoingLineKind {
+    Request {
+        id: AcpRequestId,
+        allow_while_draining: bool,
+    },
+    Response {
+        id: AcpRequestId,
+    },
+    Notification {
+        allow_while_draining: bool,
+    },
+    Other,
+}
+
+fn parse_jsonrpc_id(val: &Value) -> Option<AcpRequestId> {
+    match val {
+        Value::Number(n) => n.as_i64().map(AcpRequestId::Int),
+        Value::String(s) => Some(AcpRequestId::Str(s.clone())),
+        _ => None,
+    }
+}
 
 /// Inspects an outgoing JSON-RPC line serialized by `agent_client_protocol::Lines`.
-/// Returns `(response_id, allow_while_draining)`.
-fn classify_outgoing_sdk_line(line: &str) -> (Option<AcpRequestId>, bool) {
+fn classify_outgoing_sdk_line(line: &str) -> OutgoingLineKind {
     let Ok(val) = serde_json::from_str::<Value>(line) else {
-        return (None, false);
+        return OutgoingLineKind::Other;
     };
     let Some(obj) = val.as_object() else {
-        return (None, false);
+        return OutgoingLineKind::Other;
     };
     if let Some(method) = obj.get("method").and_then(Value::as_str) {
-        return (None, method == "session/close");
-    }
-    if let Some(id_val) = obj.get("id") {
-        let id = match id_val {
-            Value::Number(n) => n.as_i64().map(AcpRequestId::Int),
-            Value::String(s) => Some(AcpRequestId::Str(s.clone())),
-            _ => None,
+        let allow_while_draining = method == "session/close";
+        if let Some(id) = obj.get("id").and_then(parse_jsonrpc_id) {
+            return OutgoingLineKind::Request {
+                id,
+                allow_while_draining,
+            };
+        }
+        return OutgoingLineKind::Notification {
+            allow_while_draining,
         };
-        return (id, false);
     }
-    (None, false)
+    if let Some(id) = obj.get("id").and_then(parse_jsonrpc_id) {
+        return OutgoingLineKind::Response { id };
+    }
+    OutgoingLineKind::Other
 }
 
 struct SdkLineSink {
     writer: NdjsonWriterHandle,
-    guards: ResponseGuardMap,
+    request_guards: ResponseGuardMap,
+    response_guards: ResponseGuardMap,
     in_flight: Option<Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>>,
 }
 
 impl SdkLineSink {
-    fn new(writer: NdjsonWriterHandle, guards: ResponseGuardMap) -> Self {
+    fn new(
+        writer: NdjsonWriterHandle,
+        request_guards: ResponseGuardMap,
+        response_guards: ResponseGuardMap,
+    ) -> Self {
         Self {
             writer,
-            guards,
+            request_guards,
+            response_guards,
             in_flight: None,
         }
     }
@@ -171,13 +222,29 @@ impl Sink<String> for SdkLineSink {
     }
 
     fn start_send(mut self: Pin<&mut Self>, line: String) -> Result<(), Self::Error> {
-        let (response_id, allow_while_draining) = classify_outgoing_sdk_line(&line);
-        let guard = response_id.and_then(|id| {
-            self.guards
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id)
-        });
+        let (guard, allow_while_draining) = match classify_outgoing_sdk_line(&line) {
+            OutgoingLineKind::Request {
+                id,
+                allow_while_draining,
+            } => (
+                self.request_guards
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id),
+                allow_while_draining,
+            ),
+            OutgoingLineKind::Response { id } => (
+                self.response_guards
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id),
+                false,
+            ),
+            OutgoingLineKind::Notification {
+                allow_while_draining,
+            } => (None, allow_while_draining),
+            OutgoingLineKind::Other => (None, false),
+        };
         let writer = self.writer.clone();
 
         let fut = async move {
@@ -188,18 +255,40 @@ impl Sink<String> for SdkLineSink {
                     }
                     return Ok(());
                 }
+                if guard
+                    .write_state
+                    .as_ref()
+                    .is_some_and(|ws| ws.load(Ordering::Acquire) == FRAME_CANCELLED)
+                {
+                    if let Some(ack_tx) = guard.ack_tx {
+                        let _ = ack_tx.send(Err(DriverError::Timeout(
+                            "outbound frame cancelled before write".to_string(),
+                        )));
+                    }
+                    return Ok(());
+                }
+                let ws_check = guard.write_state.clone();
                 let res = writer
-                    .send_raw_line_authorized(line, false, guard.write_state, guard.authorize)
+                    .send_raw_line_authorized(
+                        line,
+                        allow_while_draining,
+                        guard.write_state,
+                        guard.authorize,
+                    )
                     .await;
+                let cancelled_before_write = ws_check
+                    .as_ref()
+                    .is_some_and(|ws| ws.load(Ordering::Acquire) == FRAME_CANCELLED);
                 let is_policy_suppress = matches!(
                     &res,
                     Err(DriverError::ApprovalRejected(_)) | Err(DriverError::PolicyViolation(_))
                 );
+                let non_fatal = res.is_ok() || is_policy_suppress || cancelled_before_write;
                 if let Some(ack_tx) = guard.ack_tx {
-                    let sink_err = match &res {
-                        Ok(()) => None,
-                        Err(_) if is_policy_suppress => None,
-                        Err(err) => Some(err.to_string()),
+                    let sink_err = if non_fatal {
+                        None
+                    } else {
+                        res.as_ref().err().map(ToString::to_string)
                     };
                     let _ = ack_tx.send(res);
                     if let Some(reason) = sink_err {
@@ -207,7 +296,7 @@ impl Sink<String> for SdkLineSink {
                     }
                     return Ok(());
                 }
-                if is_policy_suppress {
+                if non_fatal {
                     return Ok(());
                 }
                 return res.map_err(|err| std::io::Error::other(err.to_string()));
@@ -239,7 +328,9 @@ struct BoundedReaderState<R> {
     buf: Vec<u8>,
     cancel_rx: watch::Receiver<bool>,
     prompt_activity_tx: Option<watch::Sender<u64>>,
-    last_line_bytes: Arc<AtomicUsize>,
+    inbound_sem: Arc<Semaphore>,
+    inbound_request_frames: InboundFrameQueue,
+    inbound_notif_frames: InboundFrameQueue,
     close_err: Arc<StdMutex<Option<DriverError>>>,
     terminated: bool,
 }
@@ -248,7 +339,9 @@ fn bounded_ndjson_line_stream<R>(
     stdout: R,
     cancel_rx: watch::Receiver<bool>,
     prompt_activity_tx: Option<watch::Sender<u64>>,
-    last_line_bytes: Arc<AtomicUsize>,
+    inbound_sem: Arc<Semaphore>,
+    inbound_request_frames: InboundFrameQueue,
+    inbound_notif_frames: InboundFrameQueue,
     close_err: Arc<StdMutex<Option<DriverError>>>,
 ) -> impl futures_util::Stream<Item = std::io::Result<String>> + Send + 'static
 where
@@ -259,7 +352,9 @@ where
         buf: Vec::new(),
         cancel_rx,
         prompt_activity_tx,
-        last_line_bytes,
+        inbound_sem,
+        inbound_request_frames,
+        inbound_notif_frames,
         close_err,
         terminated: false,
     };
@@ -298,7 +393,52 @@ where
                     if let Some(ref tx) = st.prompt_activity_tx {
                         tx.send_modify(|n| *n = n.wrapping_add(1));
                     }
-                    st.last_line_bytes.store(line.len(), Ordering::Release);
+                    // Gate inbound requests and notifications behind a bounded semaphore and
+                    // record each frame's exact byte length in 1-for-1 FIFO order so slow
+                    // handlers apply backpressure before unbounded SDK buffering and every event
+                    // is charged its exact wire size.
+                    if let Some(method) = val.get("method").and_then(Value::as_str) {
+                        let is_request = matches!(
+                            val.get("id"),
+                            Some(Value::Number(_) | Value::String(_) | Value::Null)
+                        );
+                        let is_notification = val.get("id").is_none();
+                        if is_notification
+                            && method == "$/cancel_request"
+                            && !matches!(
+                                val.pointer("/params/requestId"),
+                                Some(Value::Number(_) | Value::String(_))
+                            )
+                        {
+                            // Skip malformed `$/cancel_request` frames that the SDK rejects before
+                            // invoking `on_receive_notification` so FIFO accounting stays exact.
+                            continue;
+                        }
+                        if is_request || is_notification {
+                            let permit = tokio::select! {
+                                biased;
+                                _ = st.cancel_rx.changed() => {
+                                    if *st.cancel_rx.borrow() {
+                                        return None;
+                                    }
+                                    continue;
+                                }
+                                res = Arc::clone(&st.inbound_sem).acquire_owned() => match res {
+                                    Ok(p) => p,
+                                    Err(_) => return None,
+                                },
+                            };
+                            let queue = if is_request {
+                                &st.inbound_request_frames
+                            } else {
+                                &st.inbound_notif_frames
+                            };
+                            queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push_back((line.len(), permit));
+                        }
+                    }
                     return Some((Ok(line), st));
                 }
                 Err(err) => {
@@ -346,12 +486,88 @@ pub(crate) type InboundNotificationHandler = Arc<
 pub(crate) type TransportCloseHandler =
     Box<dyn FnOnce(Option<DriverError>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
+/// RAII guard cancelling a queued outbound request (`FRAME_QUEUED -> FRAME_CANCELLED`) if its
+/// caller times out or drops before `NdjsonWriterHandle` commits `FRAME_WRITING`.
+struct OutboundRequestCancelGuard {
+    write_state: Arc<AtomicU8>,
+    armed: bool,
+}
+
+impl OutboundRequestCancelGuard {
+    fn new(write_state: Arc<AtomicU8>) -> Self {
+        Self {
+            write_state,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OutboundRequestCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = cancel_frame_if_not_writing(&self.write_state);
+        }
+    }
+}
+
+/// RAII guard restoring a retryable permission responder if a permission reply attempt fails or
+/// drops BEFORE `FRAME_WRITING` (and the permission has not been revoked).
+struct PermissionResponderRestoreGuard {
+    pending_responders: PendingResponderMap,
+    native_id: NativeRequestId,
+    rpc_id: AcpRequestId,
+    write_state: Arc<AtomicU8>,
+    revoked: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl PermissionResponderRestoreGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PermissionResponderRestoreGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && cancel_frame_if_not_writing(&self.write_state)
+            && !self.revoked.load(Ordering::Acquire)
+        {
+            self.pending_responders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.native_id.clone())
+                .or_insert_with(|| PendingPermissionResponder::RetryableDirect(self.rpc_id.clone()));
+        }
+    }
+}
+
+/// Prepared `session/prompt` request whose RPC ID is already reserved before submission, allowing
+/// atomic registration under the normalizer lock prior to publishing on the SDK transport.
+pub(crate) struct PreparedPromptRpc {
+    prepared: v1::PreparedRequest<Value>,
+    rpc_id: AcpRequestId,
+}
+
+impl PreparedPromptRpc {
+    pub(crate) fn rpc_id(&self) -> AcpRequestId {
+        self.rpc_id.clone()
+    }
+}
+
 /// Live `agent-client-protocol` `5.9.0` client transport wrapping supervised stdio streams.
 pub(crate) struct AcpSdkClient {
     cx: ConnectionTo<Agent>,
     writer: NdjsonWriterHandle,
+    request_guards: ResponseGuardMap,
     response_guards: ResponseGuardMap,
     pending_responders: PendingResponderMap,
+    inbound_request_frames: InboundFrameQueue,
+    inbound_notif_frames: InboundFrameQueue,
     keepalive_tx: StdMutex<Option<oneshot::Sender<()>>>,
     conn_task: Mutex<AbortOnDrop>,
     writer_task: Mutex<AbortOnDrop>,
@@ -383,17 +599,26 @@ impl AcpSdkClient {
     {
         let (writer, writer_join) = NdjsonWriterHandle::spawn_with_fault_hook(stdin, on_write_fault);
         let writer_task = AbortOnDrop::new(writer_join);
+        let request_guards: ResponseGuardMap = Arc::new(StdMutex::new(HashMap::new()));
         let response_guards: ResponseGuardMap = Arc::new(StdMutex::new(HashMap::new()));
         let pending_responders: PendingResponderMap = Arc::new(StdMutex::new(HashMap::new()));
-        let last_line_bytes = Arc::new(AtomicUsize::new(0));
+        let inbound_sem = Arc::new(Semaphore::new(MAX_INBOUND_SDK_BUFFERED_FRAMES));
+        let inbound_request_frames: InboundFrameQueue = Arc::new(StdMutex::new(VecDeque::new()));
+        let inbound_notif_frames: InboundFrameQueue = Arc::new(StdMutex::new(VecDeque::new()));
         let close_err_slot: Arc<StdMutex<Option<DriverError>>> = Arc::new(StdMutex::new(None));
 
-        let sink = SdkLineSink::new(writer.clone(), Arc::clone(&response_guards));
+        let sink = SdkLineSink::new(
+            writer.clone(),
+            Arc::clone(&request_guards),
+            Arc::clone(&response_guards),
+        );
         let line_stream = bounded_ndjson_line_stream(
             stdout,
             cancel_rx,
             prompt_activity_tx,
-            Arc::clone(&last_line_bytes),
+            Arc::clone(&inbound_sem),
+            Arc::clone(&inbound_request_frames),
+            Arc::clone(&inbound_notif_frames),
             Arc::clone(&close_err_slot),
         );
         let transport = Lines::new(sink, line_stream);
@@ -421,10 +646,12 @@ impl AcpSdkClient {
             Some(cb(err))
         };
 
-        let req_bytes = Arc::clone(&last_line_bytes);
+        let req_frames = Arc::clone(&inbound_request_frames);
         let req_guards = Arc::clone(&response_guards);
         let req_responders = Arc::clone(&pending_responders);
-        let notif_bytes = Arc::clone(&last_line_bytes);
+        let notif_frames = Arc::clone(&inbound_notif_frames);
+        let close_req_frames = Arc::clone(&inbound_request_frames);
+        let close_notif_frames = Arc::clone(&inbound_notif_frames);
         let on_close_fired = Arc::clone(&close_fired);
         let on_close_cb = Arc::clone(&close_cb);
         let on_close_err = Arc::clone(&close_err_slot);
@@ -442,18 +669,36 @@ impl AcpSdkClient {
                           responder: v1::Responder<Value>,
                           _cx: ConnectionTo<Agent>| {
                         let handler = Arc::clone(&on_request);
-                        let bytes = req_bytes.load(Ordering::Acquire);
+                        let (bytes, _permit) = req_frames
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front()
+                            .map(|(b, p)| (b, Some(p)))
+                            .unwrap_or((0, None));
                         let guards = Arc::clone(&req_guards);
                         let responders = Arc::clone(&req_responders);
-                        async move { handler(req, responder, bytes, guards, responders).await }
+                        async move {
+                            let res = handler(req, responder, bytes, guards, responders).await;
+                            drop(_permit);
+                            res
+                        }
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_notification(
                     move |notif: UntypedMessage, _cx: ConnectionTo<Agent>| {
                         let handler = Arc::clone(&on_notification);
-                        let bytes = notif_bytes.load(Ordering::Acquire);
-                        async move { handler(notif, bytes).await }
+                        let (bytes, _permit) = notif_frames
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front()
+                            .map(|(b, p)| (b, Some(p)))
+                            .unwrap_or((0, None));
+                        async move {
+                            let res = handler(notif, bytes).await;
+                            drop(_permit);
+                            res
+                        }
                     },
                     agent_client_protocol::on_receive_notification!(),
                 )
@@ -479,6 +724,14 @@ impl AcpSdkClient {
                 })
                 .await;
 
+            close_req_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            close_notif_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let fallback_err = res.err().map(map_sdk_error);
             if let Some(fut) = fire_close(&exit_fired, &exit_cb, &exit_err, fallback_err) {
                 fut.await;
@@ -493,8 +746,11 @@ impl AcpSdkClient {
         Ok(Arc::new(Self {
             cx,
             writer,
+            request_guards,
             response_guards,
             pending_responders,
+            inbound_request_frames,
+            inbound_notif_frames,
             keepalive_tx: StdMutex::new(Some(keepalive_tx)),
             conn_task: Mutex::new(conn_task),
             writer_task: Mutex::new(writer_task),
@@ -506,7 +762,7 @@ impl AcpSdkClient {
     }
 
     /// Sends a JSON-RPC 2.0 request via `agent_client_protocol::v1::ConnectionTo` and awaits the
-    /// response with a strict timeout.
+    /// response with a strict timeout, cancelling the queued outbound frame on timeout or drop.
     pub(crate) async fn call_rpc(
         &self,
         method: &str,
@@ -539,10 +795,41 @@ impl AcpSdkClient {
         timeout: Duration,
     ) -> DriverResult<Value> {
         let msg = UntypedMessage::new(method, params).map_err(map_sdk_error)?;
-        let sent = self.cx.send_request(msg);
-        match tokio::time::timeout(timeout, sent.block_task()).await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(map_sdk_error(err)),
+        let prepared = self.cx.prepare_request(msg);
+        let rpc_id = acp_request_id_from_sdk(prepared.id());
+        let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
+        let mut cancel_guard = OutboundRequestCancelGuard::new(Arc::clone(&write_state));
+        self.request_guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                rpc_id.clone(),
+                PendingResponseWriteGuard {
+                    write_state: Some(write_state),
+                    authorize: None,
+                    ack_tx: None,
+                    suppress: false,
+                },
+            );
+        let (tx, rx) = oneshot::channel::<DriverResult<Value>>();
+        if let Err(err) = prepared.on_receiving_result(move |result| async move {
+            let _ = tx.send(result.map_err(map_sdk_error));
+            Ok(())
+        }) {
+            self.request_guards
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&rpc_id);
+            cancel_guard.disarm();
+            return Err(map_sdk_error(err));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => {
+                cancel_guard.disarm();
+                res
+            }
+            Ok(Err(_)) => Err(DriverError::Closed),
             Err(_) => Err(DriverError::Timeout(format!(
                 "ACP `{method}` RPC timed out after {}s",
                 timeout.as_secs()
@@ -552,7 +839,7 @@ impl AcpSdkClient {
 
     /// Sends a JSON-RPC 2.0 request using `PreparedRequest::on_receiving_result` so `on_ordered`
     /// runs synchronously inside the SDK's ordered-response barrier BEFORE the next inbound
-    /// notification is dispatched.
+    /// notification is dispatched. Cancels the queued outbound frame on timeout or drop.
     pub(crate) async fn call_rpc_ordered<F>(
         &self,
         method: &str,
@@ -567,25 +854,48 @@ impl AcpSdkClient {
             return Err(DriverError::Closed);
         }
         let msg = UntypedMessage::new(method, params).map_err(map_sdk_error)?;
+        let prepared = self.cx.prepare_request(msg);
+        let rpc_id = acp_request_id_from_sdk(prepared.id());
+        let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
+        let mut cancel_guard = OutboundRequestCancelGuard::new(Arc::clone(&write_state));
+        self.request_guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                rpc_id.clone(),
+                PendingResponseWriteGuard {
+                    write_state: Some(write_state),
+                    authorize: None,
+                    ack_tx: None,
+                    suppress: false,
+                },
+            );
         let (tx, rx) = oneshot::channel::<DriverResult<Value>>();
-        self.cx
-            .prepare_request(msg)
-            .on_receiving_result(move |result| async move {
-                match result {
-                    Ok(val) => {
-                        on_ordered(&val).await;
-                        let _ = tx.send(Ok(val));
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(map_sdk_error(err)));
-                    }
+        if let Err(err) = prepared.on_receiving_result(move |result| async move {
+            match result {
+                Ok(val) => {
+                    on_ordered(&val).await;
+                    let _ = tx.send(Ok(val));
                 }
-                Ok(())
-            })
-            .map_err(map_sdk_error)?;
+                Err(err) => {
+                    let _ = tx.send(Err(map_sdk_error(err)));
+                }
+            }
+            Ok(())
+        }) {
+            self.request_guards
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&rpc_id);
+            cancel_guard.disarm();
+            return Err(map_sdk_error(err));
+        }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => {
+                cancel_guard.disarm();
+                res
+            }
             Ok(Err(_)) => Err(DriverError::Closed),
             Err(_) => Err(DriverError::Timeout(format!(
                 "ACP `{method}` RPC timed out after {}s",
@@ -594,24 +904,47 @@ impl AcpSdkClient {
         }
     }
 
-    /// Dispatches a `session/prompt` request through the SDK with an ordered-response callback
-    /// wired into `PromptFinalizerBarrier` so clean stdout EOF cannot overtake `TurnTerminal`.
-    pub(crate) fn start_prompt_rpc(
-        &self,
-        params: Value,
-        prompt_barrier: &PromptFinalizerBarrier,
-    ) -> DriverResult<(
-        AcpRequestId,
-        oneshot::Receiver<DriverResult<Value>>,
-        PromptFinalizerGuard,
-    )> {
+    /// Reserves a `session/prompt` request ID before submission so callers can atomically register
+    /// the RPC ID under the normalizer lock prior to publishing it onto the SDK transport.
+    pub(crate) fn prepare_prompt_rpc(&self, params: Value) -> DriverResult<PreparedPromptRpc> {
         if self.writer.is_draining() {
             return Err(DriverError::Closed);
         }
         let msg = UntypedMessage::new("session/prompt", params).map_err(map_sdk_error)?;
         let prepared = self.cx.prepare_request(msg);
         let rpc_id = acp_request_id_from_sdk(prepared.id());
+        Ok(PreparedPromptRpc { prepared, rpc_id })
+    }
+
+    /// Submits a previously prepared `session/prompt` request with both a write-flush
+    /// acknowledgement receiver and an ordered-response callback wired into `PromptFinalizerBarrier`.
+    pub(crate) fn submit_prompt_rpc(
+        &self,
+        prepared: PreparedPromptRpc,
+        prompt_barrier: &PromptFinalizerBarrier,
+    ) -> DriverResult<(
+        oneshot::Receiver<DriverResult<()>>,
+        oneshot::Receiver<DriverResult<Value>>,
+        PromptFinalizerGuard,
+    )> {
+        if self.writer.is_draining() {
+            return Err(DriverError::Closed);
+        }
+        let PreparedPromptRpc { prepared, rpc_id } = prepared;
         let finalizer_guard = prompt_barrier.register(rpc_id.clone());
+        let (write_ack_tx, write_ack_rx) = oneshot::channel::<DriverResult<()>>();
+        self.request_guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                rpc_id.clone(),
+                PendingResponseWriteGuard {
+                    write_state: None,
+                    authorize: None,
+                    ack_tx: Some(write_ack_tx),
+                    suppress: false,
+                },
+            );
         let (tx, rx) = oneshot::channel::<DriverResult<Value>>();
         let barrier = prompt_barrier.clone();
         let id_for_cb = rpc_id.clone();
@@ -624,10 +957,14 @@ impl AcpSdkClient {
             }
             Ok(())
         }) {
+            self.request_guards
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&rpc_id);
             drop(finalizer_guard);
             return Err(map_sdk_error(err));
         }
-        Ok((rpc_id, rx, finalizer_guard))
+        Ok((write_ack_rx, rx, finalizer_guard))
     }
 
     /// Sends a JSON-RPC 2.0 notification via `agent_client_protocol::v1::ConnectionTo`.
@@ -642,6 +979,14 @@ impl AcpSdkClient {
     /// Non-blocking signal to close the SDK transport & writer on fatal fault.
     pub(crate) fn close_transport(&self) {
         self.suppress_all_pending_responders();
+        self.inbound_request_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.inbound_notif_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(tx) = self
             .keepalive_tx
             .lock()
@@ -653,16 +998,18 @@ impl AcpSdkClient {
         self.writer.close();
     }
 
-    /// Replies to a pending `session/request_permission` request via its SDK `Responder` with
-    /// writer-boundary authorization and `FRAME_QUEUED -> FRAME_WRITING` tracking.
+    /// Replies to a pending `session/request_permission` request via its SDK `Responder` (or
+    /// retryable direct writer after a pre-write cancellation) with writer-boundary authorization
+    /// and `FRAME_QUEUED -> FRAME_WRITING` tracking.
     pub(crate) async fn respond_permission_authorized(
         &self,
         native_id: &NativeRequestId,
         result: Value,
         write_state: Arc<AtomicU8>,
+        revoked: Arc<AtomicBool>,
         authorize: WriteAuthorizer,
     ) -> DriverResult<()> {
-        let responder = self
+        let entry = self
             .pending_responders
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -674,27 +1021,55 @@ impl AcpSdkClient {
                 ))
             })?;
         let rpc_id = AcpRequestId::from(native_id);
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.response_guards
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                rpc_id.clone(),
-                PendingResponseWriteGuard {
-                    write_state: Some(write_state),
-                    authorize: Some(authorize),
-                    ack_tx: Some(ack_tx),
-                    suppress: false,
-                },
-            );
-        if let Err(err) = responder.respond(result) {
-            self.response_guards
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&rpc_id);
-            return Err(map_sdk_error(err));
+        let mut restore_guard = PermissionResponderRestoreGuard {
+            pending_responders: Arc::clone(&self.pending_responders),
+            native_id: native_id.clone(),
+            rpc_id: rpc_id.clone(),
+            write_state: Arc::clone(&write_state),
+            revoked,
+            armed: true,
+        };
+
+        let res = match entry {
+            PendingPermissionResponder::Sdk(responder) => {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                self.response_guards
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        rpc_id.clone(),
+                        PendingResponseWriteGuard {
+                            write_state: Some(write_state),
+                            authorize: Some(authorize),
+                            ack_tx: Some(ack_tx),
+                            suppress: false,
+                        },
+                    );
+                if let Err(err) = responder.respond(result) {
+                    self.response_guards
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&rpc_id);
+                    return Err(map_sdk_error(err));
+                }
+                ack_rx.await.map_err(|_| DriverError::Closed)?
+            }
+            PendingPermissionResponder::RetryableDirect(direct_id) => {
+                let line = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": direct_id,
+                    "result": result,
+                }))
+                .map_err(|err| DriverError::Protocol(err.to_string()))?;
+                self.writer
+                    .send_raw_line_authorized(line, false, Some(write_state), Some(authorize))
+                    .await
+            }
+        };
+        if res.is_ok() {
+            restore_guard.disarm();
         }
-        ack_rx.await.map_err(|_| DriverError::Closed)?
+        res
     }
 
     /// Resolves or suppresses revoked permission responders so dropping a revoked responder on a
@@ -712,19 +1087,46 @@ impl AcpSdkClient {
             .response_guards
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut direct_cancels = Vec::new();
         for id in ids {
-            let Some(responder) = responders.remove(id) else {
+            let Some(entry) = responders.remove(id) else {
                 continue;
             };
-            if send_cancelled_reply {
-                let _ = responder.respond(json!({ "outcome": { "outcome": "cancelled" } }));
-            } else {
-                guards.insert(
-                    AcpRequestId::from(id),
-                    PendingResponseWriteGuard::suppressed(),
-                );
-                drop(responder);
+            match entry {
+                PendingPermissionResponder::Sdk(responder) => {
+                    if send_cancelled_reply {
+                        let _ =
+                            responder.respond(json!({ "outcome": { "outcome": "cancelled" } }));
+                    } else {
+                        guards.insert(
+                            AcpRequestId::from(id),
+                            PendingResponseWriteGuard::suppressed(),
+                        );
+                        drop(responder);
+                    }
+                }
+                PendingPermissionResponder::RetryableDirect(rpc_id) => {
+                    if send_cancelled_reply {
+                        direct_cancels.push(rpc_id);
+                    }
+                }
             }
+        }
+        drop(guards);
+        drop(responders);
+        if !direct_cancels.is_empty() && !self.writer.is_closed() {
+            let writer = self.writer.clone();
+            tokio::spawn(async move {
+                for rpc_id in direct_cancels {
+                    let _ = writer
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": { "outcome": { "outcome": "cancelled" } },
+                        }))
+                        .await;
+                }
+            });
         }
     }
 
@@ -744,18 +1146,28 @@ impl AcpSdkClient {
             .response_guards
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (id, responder) in drained {
-            guards.insert(
-                AcpRequestId::from(&id),
-                PendingResponseWriteGuard::suppressed(),
-            );
-            drop(responder);
+        for (id, entry) in drained {
+            if let PendingPermissionResponder::Sdk(responder) = entry {
+                guards.insert(
+                    AcpRequestId::from(&id),
+                    PendingResponseWriteGuard::suppressed(),
+                );
+                drop(responder);
+            }
         }
     }
 
     /// Signals the SDK connection to stop, closes the writer, and joins/aborts background tasks.
     pub(crate) async fn close_and_join(&self) {
         self.suppress_all_pending_responders();
+        self.inbound_request_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.inbound_notif_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(tx) = self
             .keepalive_tx
             .lock()

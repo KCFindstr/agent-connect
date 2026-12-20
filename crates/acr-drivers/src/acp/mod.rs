@@ -52,12 +52,13 @@ use crate::protocol::{
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event, AbortOnDrop,
-    BoundedEventPublisher, EventPublisherMsg, PublisherExitGuard, TryPushBatchErr, FRAME_QUEUED,
-    FRAME_WRITING,
+    BoundedEventPublisher, EventPublisherMsg, PublisherExitGuard, TryPushBatchErr, FRAME_CANCELLED,
+    FRAME_QUEUED, FRAME_WRITING,
 };
 
 use self::sdk_transport::{
-    acp_request_id_from_sdk, build_sdk_initialize_request, AcpSdkClient, PendingResponseWriteGuard,
+    acp_request_id_from_sdk, build_sdk_initialize_request, AcpSdkClient,
+    PendingPermissionResponder, PendingResponseWriteGuard,
 };
 use self::subagent_transcript::AgySubagentTailerManager;
 use self::wire::{
@@ -718,7 +719,10 @@ impl GenericAcpDriver {
                         pending_responders
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(NativeRequestId::from(&rpc_id), responder);
+                            .insert(
+                                NativeRequestId::from(&rpc_id),
+                                PendingPermissionResponder::Sdk(responder),
+                            );
                     } else if is_perm_req {
                         guards
                             .lock()
@@ -835,6 +839,26 @@ impl GenericAcpDriver {
                             return Err(agent_client_protocol::Error::internal_error().data(reason));
                         }
                     }
+                    let cancelled_permission_id = if notif.method == "$/cancelRequest"
+                        || notif.method == "$/cancel_request"
+                    {
+                        let raw_id = if notif.method == "$/cancel_request" {
+                            notif
+                                .params
+                                .get("requestId")
+                                .or_else(|| notif.params.get("id"))
+                        } else {
+                            notif
+                                .params
+                                .get("id")
+                                .or_else(|| notif.params.get("requestId"))
+                        };
+                        raw_id
+                            .and_then(|id| serde_json::from_value::<AcpRequestId>(id.clone()).ok())
+                            .map(|id| NativeRequestId::from(&id))
+                    } else {
+                        None
+                    };
                     let frame = AcpInboundFrame {
                         jsonrpc: Some("2.0".to_string()),
                         id: None,
@@ -844,6 +868,19 @@ impl GenericAcpDriver {
                         error: None,
                     };
                     let (norm_out, _) = ctx.normalize_and_tail(&frame).await;
+                    if let Some(cancelled_id) = cancelled_permission_id {
+                        if let Some(sdk) = ctx
+                            .sdk_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .and_then(std::sync::Weak::upgrade)
+                        {
+                            // Release the SDK responder silently (suppressing any drop error)
+                            // since the agent externally cancelled the permission prompt.
+                            sdk.revoke_permission_responders(&[cancelled_id], false);
+                        }
+                    }
                     if norm_out.events.is_empty() {
                         return Ok(());
                     }
@@ -1444,6 +1481,51 @@ impl GenericAcpDriver {
             *fence_shared.lock().await = bound_fence.clone();
         }
 
+        // agy's plan mode is verified live; other ACP agents keep the badge.
+        let plan_unverified = self.vendor != AcpVendor::Antigravity;
+        let mut bootstrap_commands = Vec::new();
+        let mut bootstrap_native_command_ids = Vec::new();
+        if plan_supported {
+            bootstrap_commands.push(acr_core::command_registry::native_plan_command(
+                plan_unverified,
+            ));
+        }
+        for cmd in init.meta_available_commands() {
+            let hint = cmd
+                .input
+                .as_ref()
+                .and_then(|v| v.get("hint"))
+                .and_then(Value::as_str);
+            if let Some(entry) = acr_core::command_registry::skill_command(
+                &cmd.name,
+                Some(&cmd.description),
+                hint,
+                false,
+                false,
+            ) {
+                if !bootstrap_commands
+                    .iter()
+                    .any(|existing| existing.command_id == entry.command_id)
+                {
+                    bootstrap_native_command_ids.push(entry.command_id.clone());
+                    bootstrap_commands.push(entry);
+                }
+            }
+        }
+        wire::append_supported_acp_controls(
+            &mut bootstrap_commands,
+            stop_control_supported,
+            model_control_supported,
+            mode_control_supported,
+        );
+        if !bootstrap_native_command_ids.is_empty() {
+            let mut norm = normalizer.lock().await;
+            if norm.native_commands.is_empty() {
+                norm.native_commands
+                    .extend(bootstrap_native_command_ids);
+            }
+        }
+
         // Single ordered bind transition (`P1.3`, R9 P1 #4): verify no early fault/overflow/closed
         // writer, publish `SessionBound` into empty `control_tx` (propagating errors to verified
         // teardown!), enqueue `StartupFlush` onto the bounded publisher task, then flip `g.bound = true`!
@@ -1476,41 +1558,6 @@ impl GenericAcpDriver {
                         },
                     })
                     .map_err(|_| DriverError::Closed)?;
-                // agy's plan mode is verified live; other ACP agents keep the badge.
-                let plan_unverified = self.vendor != AcpVendor::Antigravity;
-                let mut bootstrap_commands = Vec::new();
-                if plan_supported {
-                    bootstrap_commands.push(acr_core::command_registry::native_plan_command(
-                        plan_unverified,
-                    ));
-                }
-                for cmd in init.meta_available_commands() {
-                    let hint = cmd
-                        .input
-                        .as_ref()
-                        .and_then(|v| v.get("hint"))
-                        .and_then(Value::as_str);
-                    if let Some(entry) = acr_core::command_registry::skill_command(
-                        &cmd.name,
-                        Some(&cmd.description),
-                        hint,
-                        false,
-                        false,
-                    ) {
-                        if !bootstrap_commands
-                            .iter()
-                            .any(|existing| existing.command_id == entry.command_id)
-                        {
-                            bootstrap_commands.push(entry);
-                        }
-                    }
-                }
-                wire::append_supported_acp_controls(
-                    &mut bootstrap_commands,
-                    stop_control_supported,
-                    model_control_supported,
-                    mode_control_supported,
-                );
                 if !bootstrap_commands.is_empty() {
                     control_tx
                         .try_send(FencedDriverEvent {
@@ -2716,20 +2763,30 @@ where
 }
 
 impl AcpSession {
-    /// Emits a direct ACP control event (`TurnAcknowledged`, etc.) and fences the entire
-    /// transport (`pub_queue`, `reader_cancel_tx`, `sdk`, `fault_tx`) on any
-    /// control-channel backpressure or close failure (R10 P1 #5).
-    async fn emit_control_or_fence(&self, ev: FencedDriverEvent) -> DriverResult<()> {
-        if let Err(err) = emit_fenced_event(&self.control_tx, &self.delta_tx, true, ev).await {
-            let reason = format!("ACP direct control emit faulted: {err}");
-            self.pub_queue.mark_faulted();
-            let _ = self.reader_cancel_tx.send(true);
-            self.sdk.close_transport();
-            emit_fault_bounded(&self.control_tx, self.fence.clone(), reason.clone(), true).await;
-            let _ = self.fault_tx.send(Some(reason));
-            return Err(err);
-        }
-        Ok(())
+    /// Reserves a slot on `control_tx` before sending a lead prompt so an immediate burst of
+    /// inbound server notifications cannot fill `control_tx` and deadlock `TurnAcknowledged`.
+    async fn reserve_control_or_fence(
+        &self,
+    ) -> DriverResult<tokio::sync::mpsc::OwnedPermit<FencedDriverEvent>> {
+        let err = match tokio::time::timeout(
+            crate::transport::CONTROL_SEND_TIMEOUT,
+            self.control_tx.clone().reserve_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => return Ok(permit),
+            Ok(Err(_)) => DriverError::Closed,
+            Err(_) => DriverError::ControlBackpressure(
+                "control event channel backpressure timeout".into(),
+            ),
+        };
+        let reason = format!("ACP direct control emit faulted: {err}");
+        self.pub_queue.mark_faulted();
+        let _ = self.reader_cancel_tx.send(true);
+        self.sdk.close_transport();
+        emit_fault_bounded(&self.control_tx, self.fence.clone(), reason.clone(), true).await;
+        let _ = self.fault_tx.send(Some(reason));
+        Err(err)
     }
 
     /// Dispatches a lead `session/prompt` reserving the single lead turn slot (`P1.10`).
@@ -2769,6 +2826,16 @@ impl AcpSession {
             && self.normalizer.lock().await.is_antigravity;
         let mut blocks = self.prompt_blocks(text, mentions, files)?;
         let turn_id = client_request_id.clone();
+
+        // Reserve control channel slots BEFORE taking `_permit` or flushing `session/prompt` so a
+        // fast server burst after prompt flush cannot saturate `control_tx` and stall
+        // `TurnAcknowledged` (while still never holding `_permit` across control backpressure).
+        let ack_permit = self.reserve_control_or_fence().await?;
+        let compact_permit = if compacting {
+            Some(self.reserve_control_or_fence().await?)
+        } else {
+            None
+        };
 
         let (rpc_id, rx, finalizer_guard) = {
             let _permit = self.dispatch_permit.lock().await;
@@ -2823,14 +2890,11 @@ impl AcpSession {
 {text}"
                 ));
             }
-            let (rpc_id, rx, finalizer_guard) = match self.sdk.start_prompt_rpc(
-                json!({
-                    "sessionId": self.session_id,
-                    "prompt": blocks,
-                }),
-                &self.prompt_barrier,
-            ) {
-                Ok(started) => started,
+            let prepared = match self.sdk.prepare_prompt_rpc(json!({
+                "sessionId": self.session_id,
+                "prompt": blocks,
+            })) {
+                Ok(p) => p,
                 Err(err) => {
                     let mut norm = self.normalizer.lock().await;
                     norm.active_turn_id = None;
@@ -2847,16 +2911,57 @@ impl AcpSession {
                     return Err(err);
                 }
             };
-            self.normalizer
-                .lock()
-                .await
-                .in_flight_prompt_rpcs
-                .insert(rpc_id.clone());
+            let rpc_id = prepared.rpc_id();
+            let (write_ack_rx, rx, finalizer_guard) = {
+                let mut norm = self.normalizer.lock().await;
+                norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
+                match self.sdk.submit_prompt_rpc(prepared, &self.prompt_barrier) {
+                    Ok(submitted) => submitted,
+                    Err(err) => {
+                        norm.active_turn_id = None;
+                        norm.in_flight_prompt_rpcs.clear();
+                        norm.review_plan_active = false;
+                        norm.active_turn_plan = false;
+                        norm.active_turn_compacting = false;
+                        drop(norm);
+                        if guide.is_some() {
+                            *self
+                                .first_prompt_guide
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner()) = guide;
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+            // Await actual OS pipe flush acknowledgement before acknowledging the turn so a
+            // failed/closed pipe never transitions the turn to Accepted.
+            let write_res = match write_ack_rx.await {
+                Ok(res) => res,
+                Err(_) => Err(DriverError::Closed),
+            };
+            if let Err(err) = write_res {
+                let mut norm = self.normalizer.lock().await;
+                norm.active_turn_id = None;
+                norm.in_flight_prompt_rpcs.clear();
+                norm.review_plan_active = false;
+                norm.active_turn_plan = false;
+                norm.active_turn_compacting = false;
+                drop(norm);
+                if guide.is_some() {
+                    *self
+                        .first_prompt_guide
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()) = guide;
+                }
+                drop(finalizer_guard);
+                return Err(err);
+            }
             (rpc_id, rx, finalizer_guard)
         };
-        // `_permit` is dropped BEFORE awaiting control channel send (`P1.10`).
-        // R10 P1 #5: Propagate & fence transport if direct `TurnAcknowledged` delivery fails!
-        self.emit_control_or_fence(FencedDriverEvent {
+        // `_permit` is dropped BEFORE sending `TurnAcknowledged` (`P1.10`).
+        // The reserved permit guarantees instant delivery once the prompt write has flushed.
+        ack_permit.send(FencedDriverEvent {
             fence: self.fence.clone(),
             thread_scope: ThreadScope::Lead,
             origin: EventOrigin::LiveTurn,
@@ -2866,10 +2971,9 @@ impl AcpSession {
                 turn_id: turn_id.clone(),
                 queued: false,
             },
-        })
-        .await?;
-        if compacting {
-            self.emit_control_or_fence(FencedDriverEvent {
+        });
+        if let Some(permit) = compact_permit {
+            permit.send(FencedDriverEvent {
                 fence: self.fence.clone(),
                 thread_scope: ThreadScope::Lead,
                 origin: EventOrigin::LiveTurn,
@@ -2878,8 +2982,7 @@ impl AcpSession {
                     turn_id: turn_id.clone(),
                     activity: TurnActivity::Compacting,
                 },
-            })
-            .await?;
+            });
         }
 
         self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, finalizer_guard, false, None);
@@ -3283,8 +3386,8 @@ impl AcpSession {
 
         let (rpc_id, rx, finalizer_guard) = {
             let _permit = self.dispatch_permit.lock().await;
-            {
-                let norm = self.normalizer.lock().await;
+            let (rpc_id, write_ack_rx, rx, finalizer_guard) = {
+                let mut norm = self.normalizer.lock().await;
                 if norm.downgrade_fenced {
                     return Err(DriverError::PolicyViolation(
                         "ACP session is fenced during/after FullControl downgrade; steer blocked until settled or relaunched"
@@ -3297,19 +3400,42 @@ impl AcpSession {
                         active: norm.active_turn_id.clone(),
                     });
                 }
-            }
-            let (rpc_id, rx, finalizer_guard) = self.sdk.start_prompt_rpc(
-                json!({
+                // Reserve the steer RPC ID atomically under the same lock as `active_turn_id`
+                // validation before submitting to the SDK so `spawn_lead_prompt_waiter` cannot
+                // finalize the turn in between.
+                let prepared = self.sdk.prepare_prompt_rpc(json!({
                     "sessionId": self.session_id,
                     "prompt": blocks,
-                }),
-                &self.prompt_barrier,
-            )?;
-            self.normalizer
-                .lock()
-                .await
-                .in_flight_prompt_rpcs
-                .insert(rpc_id.clone());
+                }))?;
+                let rpc_id = prepared.rpc_id();
+                norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
+                match self.sdk.submit_prompt_rpc(prepared, &self.prompt_barrier) {
+                    Ok((write_ack_rx, rx, finalizer_guard)) => {
+                        (rpc_id, write_ack_rx, rx, finalizer_guard)
+                    }
+                    Err(err) => {
+                        norm.in_flight_prompt_rpcs.remove(&rpc_id);
+                        return Err(err);
+                    }
+                }
+            };
+            let write_res = match write_ack_rx.await {
+                Ok(res) => res,
+                Err(_) => Err(DriverError::Closed),
+            };
+            if let Err(err) = write_res {
+                let became_orphaned = {
+                    let mut norm = self.normalizer.lock().await;
+                    norm.in_flight_prompt_rpcs.remove(&rpc_id);
+                    norm.active_turn_id.as_deref() == Some(expected_turn_id)
+                        && norm.in_flight_prompt_rpcs.is_empty()
+                };
+                if became_orphaned {
+                    self.sdk.close_transport();
+                }
+                drop(finalizer_guard);
+                return Err(err);
+            }
             (rpc_id, rx, finalizer_guard)
         };
 
@@ -3765,6 +3891,7 @@ impl DriverSession for AcpSession {
                         &native_request_id,
                         result_val,
                         Arc::clone(&write_state),
+                        Arc::clone(&revoked_flag),
                         Box::new(move || {
                             if revoked_flag.load(Ordering::Acquire) {
                                 return Err(DriverError::ApprovalRejected(
@@ -3788,9 +3915,15 @@ impl DriverSession for AcpSession {
                     }
                     Err(err) => {
                         claim_guard.disarm();
-                        // P0.4: Fence indeterminate delivery whenever `FRAME_WRITING` started OR Timeout!
+                        // P0.4: Fence indeterminate delivery whenever `FRAME_WRITING` started OR
+                        // OS write timed out after committing; allow retry when definitively
+                        // cancelled/failed before `FRAME_WRITING`.
                         let write_started = write_state.load(Ordering::Acquire) == FRAME_WRITING;
-                        if !write_started && !matches!(err, DriverError::Timeout(_)) {
+                        let cancelled_before_write =
+                            write_state.load(Ordering::Acquire) == FRAME_CANCELLED;
+                        if !write_started
+                            && (!matches!(err, DriverError::Timeout(_)) || cancelled_before_write)
+                        {
                             if let Some(pending) =
                                 norm.pending_permissions.get_mut(&native_request_id)
                             {
@@ -4211,7 +4344,14 @@ fn collect_model_efforts_from_model_state(
         let parsed: Vec<String> = efforts
             .iter()
             .take(16)
-            .filter_map(|v| crate::health::model_field(Some(v), 80))
+            .filter_map(|v| {
+                let raw = match v {
+                    Value::String(_) => Some(v),
+                    Value::Object(map) => map.get("value").or_else(|| map.get("id")),
+                    _ => None,
+                };
+                crate::health::model_field(raw, 80)
+            })
             .collect();
         if !parsed.is_empty() {
             out.entry(id.to_string()).or_insert(parsed);
@@ -6450,5 +6590,55 @@ mod acp_fork_tests {
         assert!(acp_btw_frame_matches_session(&bound, &active, Some("s1")));
         assert!(!acp_btw_frame_matches_session(&bound, &active, Some("s2")));
         assert!(!acp_btw_frame_matches_session(&bound, &active, None));
+    }
+
+    #[test]
+    fn grok_probe_details_parses_reasoning_efforts_objects_and_excludes_xhigh_on_grok_4_5() {
+        let init_raw: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/grok_acp/01_initialize_response.json"
+        ))
+        .expect("init fixture");
+        let session_raw: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/grok_acp/02_session_new_response.json"
+        ))
+        .expect("session fixture");
+        let init: AcpInitializeResult =
+            serde_json::from_value(init_raw["result"].clone()).expect("parse init result");
+        let details = acp_probe_details_with_init(&init, &session_raw["result"], None, None);
+
+        let grok_4_5 = details
+            .models
+            .iter()
+            .find(|m| m.id == "grok-4.5")
+            .expect("grok-4.5 model");
+        assert_eq!(grok_4_5.efforts, vec!["high", "medium", "low"]);
+        assert!(
+            !grok_4_5.efforts.iter().any(|e| e == "xhigh"),
+            "grok-4.5 must not advertise xhigh: {:?}",
+            grok_4_5.efforts
+        );
+
+        let grok_4_7 = details
+            .models
+            .iter()
+            .find(|m| m.id == "grok-4.7")
+            .expect("grok-4.7 model");
+        assert_eq!(grok_4_7.efforts, vec!["xhigh", "high", "medium", "low"]);
+    }
+
+    #[test]
+    fn map_sdk_error_redacts_provider_error_messages() {
+        let secret = "sk-secret-provider-token-12345";
+        let err = agent_client_protocol::Error::new(-32603, format!("upstream failed: {secret}"));
+        let mapped = sdk_transport::map_sdk_error(err);
+        let rendered = mapped.to_string();
+        assert!(
+            !rendered.contains(secret),
+            "mapped SDK error must never echo provider-controlled text: {rendered}"
+        );
+        assert!(
+            rendered.contains("-32603"),
+            "mapped SDK error should retain JSON-RPC code: {rendered}"
+        );
     }
 }
