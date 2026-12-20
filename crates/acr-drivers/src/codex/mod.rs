@@ -4612,10 +4612,37 @@ const MAX_USER_CODEX_CONFIG_BYTES: usize = 256 * 1024;
 /// home's `.codex`. A relative `CODEX_HOME` would resolve against the daemon's working directory,
 /// so it is ignored.
 fn resolve_user_codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
+    resolve_codex_home_from(
+        std::env::var_os("CODEX_HOME").as_deref(),
+        crate::home::os_home_dir,
+    )
+}
+
+fn resolve_codex_home_from(
+    host_codex_home: Option<&std::ffi::OsStr>,
+    os_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    host_codex_home
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
-        .or_else(|| crate::home::os_home_dir().map(|home| home.join(".codex")))
+        .or_else(|| os_home().map(|home| home.join(".codex")))
+}
+
+/// The `CODEX_HOME` a launched Codex must get so it uses the same home as the config lookup:
+/// when the host's value is set but relative or empty, the resolved absolute `<home>/.codex`.
+/// `None` means the host value (absolute, or unset) already matches; the base environment never
+/// forwards a relative `CODEX_HOME`, so with no resolvable home Codex gets none at all.
+fn codex_home_env_override(
+    host_codex_home: Option<&std::ffi::OsStr>,
+    os_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<String> {
+    let host = host_codex_home?;
+    if !host.is_empty() && Path::new(host).is_absolute() {
+        return None;
+    }
+    resolve_codex_home_from(None, os_home)?
+        .to_str()
+        .map(str::to_owned)
 }
 
 /// Reads ONLY the user's own `${CODEX_HOME:-~/.codex}/config.toml` (never a repo `.codex/`),
@@ -4700,7 +4727,15 @@ where
 
 fn collect_codex_provider_env() -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
     let config_toml = read_user_codex_config_toml();
-    collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok())
+    let (mut env, excluded) =
+        collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok());
+    if let Some(home) = codex_home_env_override(
+        std::env::var_os("CODEX_HOME").as_deref(),
+        crate::home::os_home_dir,
+    ) {
+        env.insert("CODEX_HOME".to_string(), RedactedSecret::new(home));
+    }
+    (env, excluded)
 }
 
 /// The session launch's app-server args plus the provider env it forwards, shared by
@@ -4955,6 +4990,49 @@ env_key = "NOT_A_PROVIDER_KEY"
         assert_eq!(keys, vec!["PROXY_KEY", "TEAM_TOKEN"]);
         assert!(parse_codex_provider_env_keys("model_providers = [").is_empty());
         assert!(parse_codex_provider_env_keys("model_providers = \"oops\"").is_empty());
+    }
+
+    #[test]
+    fn relative_host_codex_home_is_replaced_with_the_resolved_absolute_home() {
+        let home = std::env::temp_dir().join("acr-codex-home-user");
+        let resolved = home.join(".codex").to_string_lossy().into_owned();
+        let relative = std::ffi::OsStr::new(".codex");
+        assert_eq!(
+            codex_home_env_override(Some(relative), || Some(home.clone())),
+            Some(resolved.clone())
+        );
+        assert_eq!(
+            resolve_codex_home_from(Some(relative), || Some(home.clone())),
+            Some(PathBuf::from(&resolved))
+        );
+        assert_eq!(
+            codex_home_env_override(Some(std::ffi::OsStr::new("")), || Some(home.clone())),
+            Some(resolved.clone())
+        );
+        assert_eq!(codex_home_env_override(Some(relative), || None), None);
+        let absolute = home.join("custom-codex");
+        assert_eq!(
+            codex_home_env_override(Some(absolute.as_os_str()), || Some(home.clone())),
+            None
+        );
+        assert_eq!(codex_home_env_override(None, || Some(home.clone())), None);
+
+        // The Codex harness extra wins over whatever the base environment carried.
+        let extras = BTreeMap::from([(
+            "CODEX_HOME".to_string(),
+            RedactedSecret::new(resolved.clone()),
+        )]);
+        let env = crate::process::build_sanitized_env_with_harness_extras(
+            4990,
+            &BTreeMap::new(),
+            &extras,
+        );
+        let forwarded: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(forwarded, [resolved.as_str()]);
     }
 
     #[test]

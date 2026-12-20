@@ -1253,33 +1253,32 @@ pub struct GrokAskUserQuestionOption {
 }
 
 /// Stored metadata for one live Grok `_x.ai/ask_user_question` prompt so `SubmitUserInput`
-/// maps positional `q-N` IDs back to the exact original question text and positional `opt-N`
-/// option IDs back to the original option labels. Only redacted text leaves the driver; the
+/// maps positional `q-N` IDs back to the exact original question text and opaque option IDs
+/// back to the original option labels. Only redacted text leaves the driver; the
 /// originals stay here in driver memory.
 #[derive(Debug, Clone)]
 pub struct PendingGrokQuestion {
     pub question_id: String,
     pub question_text: String,
     pub multi_select: bool,
-    /// Original option labels, indexed by the `N` in `opt-N`.
-    pub option_labels: Vec<String>,
+    /// `(option ID shown to the app, original option label)` pairs.
+    pub option_labels: Vec<(String, String)>,
 }
 
-/// Positional option ID shown to the app for a Grok question option.
+/// Opaque option ID shown to the app for a Grok question option. Answers match it exactly, so
+/// look-alikes such as `opt-00` or ordinary free-form text never select an option.
 fn grok_option_id(index: usize) -> String {
-    format!("opt-{index}")
+    format!("__grok_opt_{index}")
 }
 
 impl PendingGrokQuestion {
-    /// Maps a submitted value back to Grok's original option label. Values that are not one of
-    /// this question's `opt-N` IDs are free-form answers and pass through unchanged.
+    /// Maps a submitted value back to Grok's original option label. Values that are not exactly
+    /// one of this question's option IDs are free-form answers and pass through unchanged.
     fn answer_text(&self, value: &str) -> String {
-        value
-            .strip_prefix("opt-")
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse::<usize>().ok())
-            .and_then(|n| self.option_labels.get(n))
-            .cloned()
+        self.option_labels
+            .iter()
+            .find(|(id, _)| id == value)
+            .map(|(_, label)| label.clone())
             .unwrap_or_else(|| value.to_owned())
     }
 }
@@ -1558,6 +1557,9 @@ pub struct ActiveAcpSubagent {
     pub is_idle: bool,
     /// Optional launch description (used to correlate Grok `subagent_spawned` notifications).
     pub description: Option<String>,
+    /// Lead turn that launched this subagent, so a Grok background child's later `FileEdited`
+    /// stays on that turn's diff review instead of whichever lead turn is active when it lands.
+    pub turn_id: Option<String>,
 }
 
 /// What a Grok child's unfinished tool call has shown so far, for its `FileEdited` on completion.
@@ -1565,6 +1567,8 @@ pub struct ActiveAcpSubagent {
 pub struct PendingGrokChildDiff {
     pub diff: Option<Value>,
     pub is_search_replace: bool,
+    /// Lead turn that owns the child, captured when the diff was first seen.
+    pub turn_id: Option<String>,
 }
 
 const MAX_GROK_CHILD_FILE_DIFFS: usize = 32;
@@ -2159,7 +2163,8 @@ pub fn normalize_acp_frame(
                     .options
                     .iter()
                     .take(32)
-                    .map(|opt| opt.label.clone())
+                    .enumerate()
+                    .map(|(n, opt)| (grok_option_id(n), opt.label.clone()))
                     .collect(),
             });
             ui_questions.push(acr_core::runtime::InteractiveQuestion {
@@ -2283,11 +2288,10 @@ pub fn normalize_acp_frame(
                         .is_some_and(|s| s.is_async_launch)
                     {
                         state.active_subagents.remove(&child_id);
-                        let origin = if state.active_turn_id.is_some() {
-                            EventOrigin::LiveTurn
-                        } else {
-                            EventOrigin::AutonomousWake
-                        };
+                        // Child events stay `LiveTurn` even when the lead turn has ended, as with
+                        // parked Antigravity children: they settle the child chat on `Completed`,
+                        // where a wake origin would open a wake chat no lead terminal ever closes.
+                        let origin = EventOrigin::LiveTurn;
                         let output = update
                             .get("output")
                             .and_then(Value::as_str)
@@ -3023,6 +3027,7 @@ pub fn normalize_acp_frame(
                                 launch_ack_received: ack_received,
                                 is_idle: false,
                                 description: launch_desc,
+                                turn_id: state.active_turn_id.clone(),
                             },
                         );
                         if state.is_antigravity
@@ -4212,15 +4217,18 @@ fn normalize_grok_child_session_update(
     if state.quarantining_load_replay {
         return;
     }
-    let origin = if state.active_turn_id.is_some() {
-        EventOrigin::LiveTurn
-    } else {
-        EventOrigin::AutonomousWake
-    };
+    // A parked background child (lead turn over) still reports as `LiveTurn` so its events land
+    // in the child chat, which settles on `Completed`; see `subagent_finished`.
+    let origin = EventOrigin::LiveTurn;
     let turn_id = state
         .active_turn_id
         .clone()
         .unwrap_or_else(|| format!("acp-child-{child_id}"));
+    // `FileEdited` belongs to the lead turn that launched the child, never a later one.
+    let owner_turn_id = state
+        .active_subagents
+        .get(child_id)
+        .and_then(|sub| sub.turn_id.clone());
     let thread_scope = ThreadScope::Child {
         child_id: child_id.to_owned(),
         native_thread_id: Some(child_session_id.to_owned()),
@@ -4351,10 +4359,15 @@ fn normalize_grok_child_session_update(
             {
                 let pending = state.grok_child_file_diffs.remove(&diff_key);
                 if st == "completed" {
+                    let edit_turn_id = pending
+                        .as_ref()
+                        .and_then(|p| p.turn_id.clone())
+                        .or_else(|| owner_turn_id.clone())
+                        .unwrap_or_else(|| turn_id.clone());
                     emit_grok_child_file_edits(
                         fence,
                         &thread_scope,
-                        &turn_id,
+                        &edit_turn_id,
                         origin,
                         now,
                         content.as_ref(),
@@ -4387,7 +4400,13 @@ fn normalize_grok_child_session_update(
                     },
                 ));
             } else {
-                remember_grok_child_diff(state, diff_key, content.as_ref(), is_search_replace);
+                remember_grok_child_diff(
+                    state,
+                    diff_key,
+                    content.as_ref(),
+                    is_search_replace,
+                    owner_turn_id,
+                );
             }
         }
         AcpSessionUpdate::ToolCallUpdate {
@@ -4415,10 +4434,15 @@ fn normalize_grok_child_session_update(
             {
                 let pending = state.grok_child_file_diffs.remove(&diff_key);
                 if st == "completed" {
+                    let edit_turn_id = pending
+                        .as_ref()
+                        .and_then(|p| p.turn_id.clone())
+                        .or_else(|| owner_turn_id.clone())
+                        .unwrap_or_else(|| turn_id.clone());
                     emit_grok_child_file_edits(
                         fence,
                         &thread_scope,
-                        &turn_id,
+                        &edit_turn_id,
                         origin,
                         now,
                         content.as_ref(),
@@ -4451,7 +4475,13 @@ fn normalize_grok_child_session_update(
                     },
                 ));
             } else {
-                remember_grok_child_diff(state, diff_key, content.as_ref(), is_search_replace);
+                remember_grok_child_diff(
+                    state,
+                    diff_key,
+                    content.as_ref(),
+                    is_search_replace,
+                    owner_turn_id,
+                );
             }
         }
         _ => {}
@@ -4467,6 +4497,7 @@ fn remember_grok_child_diff(
     key: (String, String),
     content: Option<&Value>,
     is_search_replace: bool,
+    turn_id: Option<String>,
 ) {
     let diff = content.filter(|c| acp_has_diff(c)).cloned();
     if diff.is_none() && !is_search_replace {
@@ -4479,6 +4510,9 @@ fn remember_grok_child_diff(
     }
     let entry = state.grok_child_file_diffs.entry(key).or_default();
     entry.is_search_replace |= is_search_replace;
+    if entry.turn_id.is_none() {
+        entry.turn_id = turn_id;
+    }
     if diff.is_some() {
         entry.diff = diff;
     }
@@ -4791,9 +4825,9 @@ fn match_grok_spawned_child(
 /// - Reusable launched Antigravity async subagents (`is_antigravity && is_async_launch && launch_ack_received`)
 ///   remain registered and transition to `Idle` (sleeping standby) until explicitly killed via
 ///   `manage_subagents(kill/kill_all)` or session teardown.
-/// - Acknowledged Grok background children (`background: true` / `run_in_background: true`) keep
-///   running across a successful lead turn, with their `grok_child_sessions` entry intact, until
-///   Grok sends `subagent_finished`; any other lead outcome retires them.
+/// - Acknowledged Grok background children (`background: true` / `run_in_background: true`) with
+///   a correlated `grok_child_sessions` entry keep running across a successful lead turn until
+///   Grok sends `subagent_finished`; uncorrelated launches and any other lead outcome retire them.
 /// - One-shot / unacked / other subagents retire immediately with `SubagentEvent::Completed`
 ///   so no zombie subagents ever linger.
 pub fn drain_active_subagent_events(
@@ -4821,10 +4855,13 @@ pub fn drain_active_subagent_events(
     for (id, child) in state.active_subagents.iter_mut() {
         let reusable_idle =
             state.is_antigravity && child.is_async_launch && child.launch_ack_received;
+        // Only a launch `subagent_spawned` tied to a child session can ever hear
+        // `subagent_finished`; an uncorrelated one would pin the session forever, so it retires.
         let grok_background = is_grok
             && child.is_async_launch
             && child.launch_ack_received
-            && *outcome == TurnOutcome::Completed;
+            && *outcome == TurnOutcome::Completed
+            && state.grok_child_sessions.values().any(|cid| cid == id);
         if grok_background {
             continue;
         }
@@ -7550,8 +7587,8 @@ mod grok_wire_tests {
             panic!("expected UserInputRequested, got {:?}", event.event);
         };
         let options = &payload.questions[0].options;
-        assert_eq!(options[0].id, "opt-0");
-        assert_eq!(options[1].id, "opt-1");
+        assert_eq!(options[0].id, "__grok_opt_0");
+        assert_eq!(options[1].id, "__grok_opt_1");
         assert!(!options[0].label.contains(SECRET), "{:?}", options[0]);
         assert!(!format!("{payload:?}").contains(SECRET));
 
@@ -7562,7 +7599,7 @@ mod grok_wire_tests {
             .expect("pending Grok question");
         let reply = build_grok_ask_user_reply(
             &pending,
-            &BTreeMap::from([("q-0".to_string(), vec!["opt-0".to_string()])]),
+            &BTreeMap::from([("q-0".to_string(), vec!["__grok_opt_0".to_string()])]),
         )
         .unwrap();
         assert_eq!(
@@ -7586,17 +7623,25 @@ mod grok_wire_tests {
             question_id: "q-0".into(),
             question_text: "Which?".into(),
             multi_select: true,
-            option_labels: vec!["Alpha".into(), "Beta".into()],
+            option_labels: vec![
+                (grok_option_id(0), "Alpha".into()),
+                (grok_option_id(1), "Beta".into()),
+            ],
         }];
+        let picks = ["__grok_opt_1", "__grok_opt_0", "__grok_opt_00", "opt-0", "__grok_opt_9"];
         let reply = build_grok_ask_user_reply(
             &pending,
             &BTreeMap::from([(
                 "q-0".to_string(),
-                vec!["opt-1".to_string(), "opt-0".to_string(), "opt-9".to_string()],
+                picks.iter().map(|p| (*p).to_string()).collect(),
             )]),
         )
         .unwrap();
-        assert_eq!(reply["answers"]["Which?"], json!("Beta, Alpha, opt-9"));
+        // Only exact IDs select an option; look-alikes pass through as free-form text.
+        assert_eq!(
+            reply["answers"]["Which?"],
+            json!("Beta, Alpha, __grok_opt_00, opt-0, __grok_opt_9")
+        );
     }
 
     #[test]
@@ -7666,6 +7711,111 @@ mod grok_wire_tests {
         assert_eq!(completed_child_ids(&finished.events), ["spawn-bg"]);
         assert!(state.active_subagents.is_empty());
         assert!(state.grok_child_sessions.is_empty());
+    }
+
+    /// Launches, acks and correlates a background child in `turn-1`, then ends that lead turn.
+    fn park_background_child(state: &mut AcpNormalizerState) {
+        launch_child(state, "spawn-bg", "Watch the build", true);
+        ack_child(state, "spawn-bg");
+        run(state, &spawned(CHILD, Some("Watch the build")));
+        drain_active_subagent_events(
+            &fence(),
+            state,
+            EventOrigin::LiveTurn,
+            &TurnOutcome::Completed,
+            Utc::now(),
+        );
+        state.active_turn_id = None;
+    }
+
+    #[test]
+    fn grok_parked_child_events_stay_live_turn_not_autonomous_wake() {
+        let mut state = grok_state();
+        park_background_child(&mut state);
+        let chunk = run(
+            &mut state,
+            &session_update(
+                CHILD,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "still building" }
+                }),
+            ),
+        );
+        let finished = run(
+            &mut state,
+            &notification(json!({
+                "sessionUpdate": "subagent_finished",
+                "child_session_id": CHILD,
+                "output": "build is green"
+            })),
+        );
+        assert!(!chunk.events.is_empty());
+        assert_eq!(completed_child_ids(&finished.events), ["spawn-bg"]);
+        for (_, ev) in chunk.events.iter().chain(&finished.events) {
+            assert_eq!(ev.origin, EventOrigin::LiveTurn, "{:?}", ev.event);
+        }
+    }
+
+    #[test]
+    fn grok_uncorrelated_background_launch_retires_at_lead_turn_end() {
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-a", "Same task", true);
+        launch_child(&mut state, "spawn-b", "Same task", true);
+        ack_child(&mut state, "spawn-a");
+        ack_child(&mut state, "spawn-b");
+        run(&mut state, &spawned("child-x", Some("Same task")));
+        assert!(state.grok_child_sessions.is_empty());
+        let drained = drain_active_subagent_events(
+            &fence(),
+            &mut state,
+            EventOrigin::LiveTurn,
+            &TurnOutcome::Completed,
+            Utc::now(),
+        );
+        assert_eq!(completed_child_ids(&drained), ["spawn-a", "spawn-b"]);
+        assert!(state.active_subagents.is_empty());
+    }
+
+    #[test]
+    fn grok_background_child_file_edit_keeps_its_launching_turn() {
+        let mut state = grok_state();
+        park_background_child(&mut state);
+        state.active_turn_id = Some("turn-2".into());
+        let diff = json!([{ "type": "diff", "path": "/repo/bg.txt", "oldText": "a", "newText": "b" }]);
+        run(
+            &mut state,
+            &session_update(
+                CHILD,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-edit",
+                    "title": "search_replace",
+                    "status": "in_progress",
+                    "content": diff
+                }),
+            ),
+        );
+        let finished = run(
+            &mut state,
+            &session_update(
+                CHILD,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "bg-edit",
+                    "status": "completed"
+                }),
+            ),
+        );
+        let turns: Vec<_> = finished
+            .events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.event {
+                DriverEvent::FileEdited { turn_id, .. } => Some(turn_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns, ["turn-1"], "{:?}", finished.events);
     }
 
     #[test]

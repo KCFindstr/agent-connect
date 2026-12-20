@@ -159,6 +159,11 @@ pub fn build_sanitized_env(
             continue;
         }
         if let Ok(val) = std::env::var(key) {
+            // A relative `CODEX_HOME` would resolve against each child's (possibly repo) cwd,
+            // not the home the driver validated; the Codex driver forwards the resolved one.
+            if key == "CODEX_HOME" && !Path::new(&val).is_absolute() {
+                continue;
+            }
             if !key.contains('\0') && !key.contains('=') && !val.contains('\0') {
                 env.insert(key.to_string(), val);
             }

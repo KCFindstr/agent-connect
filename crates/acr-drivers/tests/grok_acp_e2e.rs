@@ -1117,10 +1117,10 @@ async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
                             .iter()
                             .map(|o| o.id.as_str())
                             .collect();
-                        assert_eq!(option_ids, ["opt-0", "opt-1"]);
+                        assert_eq!(option_ids, ["__grok_opt_0", "__grok_opt_1"]);
                         assert_eq!(payload.questions[0].options[0].label, "A");
                         let mut answers = BTreeMap::new();
-                        answers.insert("q-0".to_string(), vec!["opt-0".to_string()]);
+                        answers.insert("q-0".to_string(), vec!["__grok_opt_0".to_string()]);
                         session
                             .send_fenced(
                                 &fence,
