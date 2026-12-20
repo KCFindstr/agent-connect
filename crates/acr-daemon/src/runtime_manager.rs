@@ -366,12 +366,20 @@ impl RuntimeManager {
         Ok(resolved)
     }
 
-    /// Immediately enforces a new `scope_agents_to_projects` setting under `peer_refresh_lock`
-    /// (even if subsequent path resolution fails), then refreshes active peer entries.
-    pub(crate) async fn apply_peer_scope_setting(&self, scope_agents_to_projects: bool) {
+    /// Immediately enforces the authoritative `scope_agents_to_projects` setting under
+    /// `peer_refresh_lock` (reloaded from the store so an older concurrent settings save can never
+    /// reopen cross-project access, even if subsequent path resolution fails), then refreshes
+    /// active peer entries.
+    pub(crate) async fn apply_peer_scope_setting(&self, fallback_scope: bool) {
         let _refresh_guard = self.peer_refresh_lock.lock().await;
+        let authoritative_scope = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|s| s.scope_agents_to_projects)
+            .unwrap_or(fallback_scope);
         self.peer_read_access
-            .set_scope_agents_to_projects(scope_agents_to_projects);
+            .set_scope_agents_to_projects(authoritative_scope);
         let Ok(seats) = self.store.list_seats().await else {
             return;
         };
@@ -386,7 +394,7 @@ impl RuntimeManager {
             projects.into_iter().map(|p| (p.id.clone(), p)).collect();
         let _ = self
             .resolve_and_sync_peer_paths_locked(
-                scope_agents_to_projects,
+                authoritative_scope,
                 &active_seats,
                 &project_map,
             )

@@ -567,6 +567,7 @@ async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_
         let mut writer = server_out;
         let mut line = String::new();
         let mut saw_compact_prompt = false;
+        let mut saw_cancelled_permission_reply = false;
         let mut saw_spurious_error_reply = false;
 
         // 1) initialize + session/new
@@ -603,7 +604,8 @@ async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_
         let prompt_id = req["id"].clone();
 
         // Send a permission request and immediately cancel it with standard ACP `$/cancel_request`
-        // (`requestId`), verifying no spurious JSON-RPC error response is written back!
+        // (`requestId`). Cooperative ACP requires a `{ outcome: { outcome: "cancelled" } }` reply
+        // to the permission request BEFORE the peer sends the prompt result!
         let perm_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 9001,
@@ -626,16 +628,37 @@ async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_
             "method": "$/cancel_request",
             "params": { "requestId": 9001 }
         });
+        for frame in [perm_req, cancel_notif] {
+            let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+            writer.write_all(raw.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+
+        // Wait for the client's cooperative cancelled reply to permission 9001 BEFORE sending the
+        // prompt completion!
+        line.clear();
+        let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for cancelled permission response")
+            .expect("read permission reply");
+        assert!(n > 0, "expected cancelled permission reply on wire");
+        let reply: Value = serde_json::from_str(&line).expect("valid json reply");
+        assert_eq!(reply.get("id"), Some(&serde_json::json!(9001)));
+        if reply.get("error").is_some() {
+            saw_spurious_error_reply = true;
+        }
+        if reply.pointer("/result/outcome/outcome").and_then(Value::as_str) == Some("cancelled") {
+            saw_cancelled_permission_reply = true;
+        }
+
         let prompt_res = serde_json::json!({
             "jsonrpc": "2.0",
             "id": prompt_id,
             "result": { "stopReason": "end_turn" }
         });
-        for frame in [perm_req, cancel_notif, prompt_res] {
-            let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
-            writer.write_all(raw.as_bytes()).await.unwrap();
-            writer.flush().await.unwrap();
-        }
+        let raw = format!("{}\n", serde_json::to_string(&prompt_res).unwrap());
+        writer.write_all(raw.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
 
         // Read until shutdown (`session/close` or EOF) and ensure no spurious error reply for 9001.
         loop {
@@ -661,7 +684,11 @@ async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_
                 }
             }
         }
-        (saw_compact_prompt, saw_spurious_error_reply)
+        (
+            saw_compact_prompt,
+            saw_cancelled_permission_reply,
+            saw_spurious_error_reply,
+        )
     });
 
     let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
@@ -717,8 +744,13 @@ async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_
         .expect("shutdown");
     drop(session);
 
-    let (saw_compact_prompt, saw_spurious_error_reply) = server.await.expect("server task");
+    let (saw_compact_prompt, saw_cancelled_permission_reply, saw_spurious_error_reply) =
+        server.await.expect("server task");
     assert!(saw_compact_prompt, "expected `/compact` prompt on wire");
+    assert!(
+        saw_cancelled_permission_reply,
+        "client must reply with cancelled permission outcome before prompt result"
+    );
     assert!(
         !saw_spurious_error_reply,
         "releasing cancelled SDK permission responder must never send a spurious JSON-RPC error"

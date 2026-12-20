@@ -3387,53 +3387,15 @@ pub fn normalize_acp_frame(
                 }
             }
             AcpSessionUpdate::AvailableCommandsUpdate { available_commands } => {
-                let mut entries = Vec::new();
-                let mut seen_ids = std::collections::HashSet::new();
-                state.native_commands.clear();
-                if state.review_plan_supported {
-                    let plan =
-                        acr_core::command_registry::native_plan_command(!state.is_antigravity);
-                    seen_ids.insert(plan.command_id.clone());
-                    entries.push(plan);
-                }
-                for command in available_commands.into_iter().take(500) {
-                    if command.user_invocable == Some(false)
-                        || matches!(command.name.as_str(), "rewind" | "undo")
-                    {
-                        continue;
-                    }
-                    let hint = command
-                        .input
-                        .as_ref()
-                        .and_then(|input| input["hint"].as_str());
-                    if let Some(control) =
-                        acp_native_control_command(&command.name, Some(&command.description), hint)
-                    {
-                        if seen_ids.insert(control.command_id.clone()) {
-                            entries.push(control);
-                        }
-                        continue;
-                    }
-                    if let Some(entry) = acr_core::command_registry::skill_command(
-                        &command.name,
-                        Some(&command.description),
-                        hint,
-                        command.name.contains(':') || command.source.as_deref() == Some("plugin"),
-                        false,
-                    ) {
-                        if state.native_commands.insert(entry.command_id.clone())
-                            && seen_ids.insert(entry.command_id.clone())
-                        {
-                            entries.push(entry);
-                        }
-                    }
-                }
-                append_supported_acp_controls(
-                    &mut entries,
+                let (entries, native_commands) = build_acp_command_catalog(
+                    &available_commands,
+                    state.review_plan_supported,
+                    state.is_antigravity,
                     state.supports_stop_control,
                     state.supports_model_control,
                     state.supports_mode_control,
                 );
+                state.native_commands = native_commands;
                 out.events.push((
                     true,
                     FencedDriverEvent {
@@ -6331,6 +6293,70 @@ pub(crate) fn acp_native_control_command(
         unverified: false,
         scheduling_policy: acr_core::commands::CommandSchedulingPolicy::ImmediateControl,
     })
+}
+
+/// Builds the normalized ACP command catalog and dispatchable native-skill ID set using the
+/// exact same filtering (`userInvocable: false`, `rewind`, `undo`) and classification (native
+/// controls vs plugin/user skills) for both `initialize._meta.availableCommands` bootstrap and
+/// live `available_commands_update` notifications.
+pub(crate) fn build_acp_command_catalog(
+    available_commands: &[AcpAvailableCommand],
+    review_plan_supported: bool,
+    is_antigravity: bool,
+    supports_stop_control: bool,
+    supports_model_control: bool,
+    supports_mode_control: bool,
+) -> (
+    Vec<acr_core::commands::CommandEntry>,
+    std::collections::HashSet<String>,
+) {
+    let mut entries = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut native_commands = std::collections::HashSet::new();
+    if review_plan_supported {
+        let plan = acr_core::command_registry::native_plan_command(!is_antigravity);
+        seen_ids.insert(plan.command_id.clone());
+        entries.push(plan);
+    }
+    for command in available_commands.iter().take(500) {
+        if command.user_invocable == Some(false)
+            || matches!(command.name.as_str(), "rewind" | "undo")
+        {
+            continue;
+        }
+        let hint = command
+            .input
+            .as_ref()
+            .and_then(|input| input["hint"].as_str());
+        if let Some(control) =
+            acp_native_control_command(&command.name, Some(&command.description), hint)
+        {
+            if seen_ids.insert(control.command_id.clone()) {
+                entries.push(control);
+            }
+            continue;
+        }
+        if let Some(entry) = acr_core::command_registry::skill_command(
+            &command.name,
+            Some(&command.description),
+            hint,
+            command.name.contains(':') || command.source.as_deref() == Some("plugin"),
+            false,
+        ) {
+            if native_commands.insert(entry.command_id.clone())
+                && seen_ids.insert(entry.command_id.clone())
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    append_supported_acp_controls(
+        &mut entries,
+        supports_stop_control,
+        supports_model_control,
+        supports_mode_control,
+    );
+    (entries, native_commands)
 }
 
 pub(crate) fn append_supported_acp_controls(

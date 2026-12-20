@@ -876,9 +876,10 @@ impl GenericAcpDriver {
                             .as_ref()
                             .and_then(std::sync::Weak::upgrade)
                         {
-                            // Release the SDK responder silently (suppressing any drop error)
-                            // since the agent externally cancelled the permission prompt.
-                            sdk.revoke_permission_responders(&[cancelled_id], false);
+                            // Standard ACP `$/cancel_request` is cooperative: respond to the
+                            // cancelled permission request with the `cancelled` outcome so the
+                            // agent does not stall waiting for a reply.
+                            sdk.revoke_permission_responders(&[cancelled_id], true);
                         }
                     }
                     if norm_out.events.is_empty() {
@@ -1483,46 +1484,21 @@ impl GenericAcpDriver {
 
         // agy's plan mode is verified live; other ACP agents keep the badge.
         let plan_unverified = self.vendor != AcpVendor::Antigravity;
-        let mut bootstrap_commands = Vec::new();
-        let mut bootstrap_native_command_ids = Vec::new();
-        if plan_supported {
-            bootstrap_commands.push(acr_core::command_registry::native_plan_command(
-                plan_unverified,
-            ));
-        }
-        for cmd in init.meta_available_commands() {
-            let hint = cmd
-                .input
-                .as_ref()
-                .and_then(|v| v.get("hint"))
-                .and_then(Value::as_str);
-            if let Some(entry) = acr_core::command_registry::skill_command(
-                &cmd.name,
-                Some(&cmd.description),
-                hint,
-                false,
-                false,
-            ) {
-                if !bootstrap_commands
-                    .iter()
-                    .any(|existing| existing.command_id == entry.command_id)
-                {
-                    bootstrap_native_command_ids.push(entry.command_id.clone());
-                    bootstrap_commands.push(entry);
-                }
-            }
-        }
-        wire::append_supported_acp_controls(
-            &mut bootstrap_commands,
+        // Reuse the exact same catalog filtering & classification as live
+        // `available_commands_update` (excluding `userInvocable: false`, `rewind`, `undo`,
+        // preserving native controls vs plugin/user skills).
+        let (bootstrap_commands, bootstrap_native_commands) = wire::build_acp_command_catalog(
+            &init.meta_available_commands(),
+            plan_supported,
+            !plan_unverified,
             stop_control_supported,
             model_control_supported,
             mode_control_supported,
         );
-        if !bootstrap_native_command_ids.is_empty() {
+        if !bootstrap_native_commands.is_empty() {
             let mut norm = normalizer.lock().await;
             if norm.native_commands.is_empty() {
-                norm.native_commands
-                    .extend(bootstrap_native_command_ids);
+                norm.native_commands = bootstrap_native_commands;
             }
         }
 
@@ -2915,7 +2891,10 @@ impl AcpSession {
             let (write_ack_rx, rx, finalizer_guard) = {
                 let mut norm = self.normalizer.lock().await;
                 norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
-                match self.sdk.submit_prompt_rpc(prepared, &self.prompt_barrier) {
+                match self
+                    .sdk
+                    .submit_prompt_rpc(prepared, &self.prompt_barrier, None)
+                {
                     Ok(submitted) => submitted,
                     Err(err) => {
                         norm.active_turn_id = None;
@@ -2985,12 +2964,13 @@ impl AcpSession {
             });
         }
 
-        self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, finalizer_guard, false, None);
+        self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, finalizer_guard, false, None, None);
         Ok(())
     }
 
     /// Awaits an ACP lead or steer `session/prompt` RPC and coordinates handoff when multiple
     /// `session/prompt` RPCs are concurrently in-flight for the same lead turn.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_lead_prompt_waiter(
         &self,
         turn_id: String,
@@ -2999,6 +2979,10 @@ impl AcpSession {
         finalizer_guard: PromptFinalizerGuard,
         is_steer: bool,
         early_reject_tx: Option<tokio::sync::oneshot::Sender<DriverResult<()>>>,
+        write_ack: Option<(
+            tokio::sync::oneshot::Receiver<DriverResult<()>>,
+            tokio::sync::oneshot::Sender<DriverResult<()>>,
+        )>,
     ) {
         let fence = self.fence.clone();
         let control_tx = self.control_tx.clone();
@@ -3016,6 +3000,27 @@ impl AcpSession {
         let subagent_tailers = Arc::clone(&self.subagent_tailers);
         let activity_rx = self.prompt_activity_tx.subscribe();
         tokio::spawn(async move {
+            if let Some((write_ack_rx, write_done_tx)) = write_ack {
+                let write_res = match write_ack_rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(DriverError::Closed),
+                };
+                if let Err(err) = write_res {
+                    let became_orphaned = {
+                        let mut norm = normalizer.lock().await;
+                        norm.in_flight_prompt_rpcs.remove(&rpc_id);
+                        norm.active_turn_id.as_deref() == Some(turn_id.as_str())
+                            && norm.in_flight_prompt_rpcs.is_empty()
+                    };
+                    if became_orphaned {
+                        sdk.close_transport();
+                    }
+                    drop(finalizer_guard);
+                    let _ = write_done_tx.send(Err(err));
+                    return;
+                }
+                let _ = write_done_tx.send(Ok(()));
+            }
             // P1.10: Bound idle `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
             let mut timed_out = false;
             let mut reported_events = Vec::new();
@@ -3384,8 +3389,9 @@ impl AcpSession {
         tokio::pin!(handoff_notified);
         handoff_notified.as_mut().enable();
 
-        let (rpc_id, rx, finalizer_guard) = {
+        let early_reject_rx = {
             let _permit = self.dispatch_permit.lock().await;
+            let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
             let (rpc_id, write_ack_rx, rx, finalizer_guard) = {
                 let mut norm = self.normalizer.lock().await;
                 if norm.downgrade_fenced {
@@ -3409,7 +3415,11 @@ impl AcpSession {
                 }))?;
                 let rpc_id = prepared.rpc_id();
                 norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
-                match self.sdk.submit_prompt_rpc(prepared, &self.prompt_barrier) {
+                match self.sdk.submit_prompt_rpc(
+                    prepared,
+                    &self.prompt_barrier,
+                    Some(Arc::clone(&write_state)),
+                ) {
                     Ok((write_ack_rx, rx, finalizer_guard)) => {
                         (rpc_id, write_ack_rx, rx, finalizer_guard)
                     }
@@ -3419,36 +3429,52 @@ impl AcpSession {
                     }
                 }
             };
-            let write_res = match write_ack_rx.await {
-                Ok(res) => res,
-                Err(_) => Err(DriverError::Closed),
-            };
-            if let Err(err) = write_res {
-                let became_orphaned = {
-                    let mut norm = self.normalizer.lock().await;
-                    norm.in_flight_prompt_rpcs.remove(&rpc_id);
-                    norm.active_turn_id.as_deref() == Some(expected_turn_id)
-                        && norm.in_flight_prompt_rpcs.is_empty()
-                };
-                if became_orphaned {
-                    self.sdk.close_transport();
-                }
-                drop(finalizer_guard);
-                return Err(err);
-            }
-            (rpc_id, rx, finalizer_guard)
-        };
 
-        if confirm {
-            let (early_reject_tx, early_reject_rx) = tokio::sync::oneshot::channel();
+            // Spawn the cancellation-safe write-ack + waiter handoff task immediately so even if
+            // the caller times out/drops while awaiting pipe flush, `in_flight_prompt_rpcs` is
+            // ALWAYS cleaned up (removing on pre-write cancel, or tracking through settlement once
+            // `FRAME_WRITING` has committed).
+            struct SteerPreWriteCancelGuard {
+                write_state: Arc<AtomicU8>,
+                armed: bool,
+            }
+            impl Drop for SteerPreWriteCancelGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = cancel_frame_if_not_writing(&self.write_state);
+                    }
+                }
+            }
+            let mut cancel_guard = SteerPreWriteCancelGuard {
+                write_state,
+                armed: true,
+            };
+            let (write_done_tx, write_done_rx) = tokio::sync::oneshot::channel();
+            let (early_reject_tx, early_reject_rx) = if confirm {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             self.spawn_lead_prompt_waiter(
                 expected_turn_id.to_owned(),
                 rpc_id,
                 rx,
                 finalizer_guard,
                 true,
-                Some(early_reject_tx),
+                early_reject_tx,
+                Some((write_ack_rx, write_done_tx)),
             );
+            let write_res = match write_done_rx.await {
+                Ok(res) => res,
+                Err(_) => Err(DriverError::Closed),
+            };
+            cancel_guard.armed = false;
+            write_res?;
+            early_reject_rx
+        };
+
+        if let Some(early_reject_rx) = early_reject_rx {
             // Wait for actual handoff confirmation (older RPC settling) or the steer RPC's own
             // response/rejection. Never fabricate success after a short sleep — the outer caller
             // bounds total wait and surfaces Indeterminate if the server never confirms handoff.
@@ -3463,14 +3489,6 @@ impl AcpSession {
                 _ = &mut handoff_notified => Ok(()),
             }
         } else {
-            self.spawn_lead_prompt_waiter(
-                expected_turn_id.to_owned(),
-                rpc_id,
-                rx,
-                finalizer_guard,
-                true,
-                None,
-            );
             Ok(())
         }
     }
@@ -6640,5 +6658,69 @@ mod acp_fork_tests {
             rendered.contains("-32603"),
             "mapped SDK error should retain JSON-RPC code: {rendered}"
         );
+    }
+
+    #[test]
+    fn bootstrap_command_catalog_filters_non_invocable_and_rewind_undo_and_preserves_controls() {
+        let cmds = vec![
+            wire::AcpAvailableCommand {
+                name: "compact".into(),
+                description: "Compact context".into(),
+                input: None,
+                source: None,
+                user_invocable: Some(true),
+            },
+            wire::AcpAvailableCommand {
+                name: "hidden-internal".into(),
+                description: "Internal only".into(),
+                input: None,
+                source: None,
+                user_invocable: Some(false),
+            },
+            wire::AcpAvailableCommand {
+                name: "rewind".into(),
+                description: "Rewind".into(),
+                input: None,
+                source: None,
+                user_invocable: Some(true),
+            },
+            wire::AcpAvailableCommand {
+                name: "undo".into(),
+                description: "Undo".into(),
+                input: None,
+                source: None,
+                user_invocable: Some(true),
+            },
+            wire::AcpAvailableCommand {
+                name: "review".into(),
+                description: "Review PR".into(),
+                input: None,
+                source: Some("plugin".into()),
+                user_invocable: None,
+            },
+            wire::AcpAvailableCommand {
+                name: "model".into(),
+                description: "Switch model".into(),
+                input: None,
+                source: None,
+                user_invocable: Some(true),
+            },
+        ];
+
+        let (entries, native_commands) =
+            wire::build_acp_command_catalog(&cmds, false, false, true, true, false);
+        let ids: Vec<&str> = entries.iter().map(|e| e.command_id.as_str()).collect();
+        assert!(ids.contains(&"skill:compact"), "got {ids:?}");
+        assert!(ids.contains(&"plugin:review"), "got {ids:?}");
+        assert!(ids.contains(&"acp:model"), "got {ids:?}");
+        assert!(!ids.contains(&"skill:hidden-internal"), "got {ids:?}");
+        assert!(!ids.contains(&"skill:rewind"), "got {ids:?}");
+        assert!(!ids.contains(&"skill:undo"), "got {ids:?}");
+        assert!(native_commands.contains("skill:compact"));
+        assert!(native_commands.contains("plugin:review"));
+        assert!(!native_commands.contains("skill:hidden-internal"));
+        assert!(!native_commands.contains("skill:rewind"));
+        assert!(!native_commands.contains("skill:undo"));
+        assert!(!native_commands.contains("acp:model"));
     }
 }

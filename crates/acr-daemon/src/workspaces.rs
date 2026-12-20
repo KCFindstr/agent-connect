@@ -312,6 +312,7 @@ fn resolve_transcript_path_cached_blocking(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.map.remove(&key);
+        guard.order.retain(|k| k != &key);
     }
 
     let resolved = acr_drivers::peer_access::resolve_seat_session_transcript_path(

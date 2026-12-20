@@ -23,7 +23,9 @@ use agent_client_protocol::v1::schema::{
     ClientCapabilities, FileSystemCapabilities, Implementation, InitializeRequest, RequestId,
 };
 use agent_client_protocol::v1::{self, ConnectionTo};
-use agent_client_protocol::{Agent, Client, ErrorCode, Lines, UntypedMessage};
+use agent_client_protocol::{
+    Agent, Client, ErrorCode, Lines, RawJsonRpcMessage, RawJsonRpcParams, UntypedMessage,
+};
 use futures_util::sink::Sink;
 use futures_util::stream;
 use serde_json::{json, Value};
@@ -335,6 +337,41 @@ struct BoundedReaderState<R> {
     terminated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundFrameBucket {
+    Request,
+    Notification,
+    Response,
+}
+
+/// Validates a line against the SDK's exact `RawJsonRpcMessage` envelope BEFORE acquiring any
+/// inbound semaphore permit or pushing into the FIFO byte queues. Malformed envelopes (non-JSON,
+/// array batches, invalid `params`/`id`, or malformed `$/cancel_request`) return `None` and are
+/// skipped without leaking permits or shifting byte accounting.
+fn classify_inbound_sdk_line(line: &str) -> Option<InboundFrameBucket> {
+    let parsed: RawJsonRpcMessage = serde_json::from_str(line).ok()?;
+    match parsed {
+        RawJsonRpcMessage::Request(_) => Some(InboundFrameBucket::Request),
+        RawJsonRpcMessage::Notification(notif) => {
+            if notif.method.as_ref() == "$/cancel_request" {
+                let has_valid_req_id = matches!(
+                    notif.params,
+                    Some(RawJsonRpcParams::Object(ref map))
+                        if matches!(
+                            map.get("requestId"),
+                            Some(Value::Number(_) | Value::String(_))
+                        )
+                );
+                if !has_valid_req_id {
+                    return None;
+                }
+            }
+            Some(InboundFrameBucket::Notification)
+        }
+        RawJsonRpcMessage::Response(_) => Some(InboundFrameBucket::Response),
+    }
+}
+
 fn bounded_ndjson_line_stream<R>(
     stdout: R,
     cancel_rx: watch::Receiver<bool>,
@@ -382,14 +419,13 @@ where
                     return None;
                 }
                 Ok(NdjsonRead::Line(line)) => {
-                    // Enforce JSON-RPC 2.0 envelope and silently skip non-JSON diagnostic banners
-                    // before feeding `agent_client_protocol::Lines`.
-                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    // Enforce the SDK's exact `RawJsonRpcMessage` envelope BEFORE acquiring any
+                    // inbound permit or feeding `agent_client_protocol::Lines`. Non-JSON banners
+                    // and malformed envelopes are skipped without leaking permits or shifting FIFO
+                    // byte accounting.
+                    let Some(bucket) = classify_inbound_sdk_line(&line) else {
                         continue;
                     };
-                    if val.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-                        continue;
-                    }
                     if let Some(ref tx) = st.prompt_activity_tx {
                         tx.send_modify(|n| *n = n.wrapping_add(1));
                     }
@@ -397,24 +433,8 @@ where
                     // record each frame's exact byte length in 1-for-1 FIFO order so slow
                     // handlers apply backpressure before unbounded SDK buffering and every event
                     // is charged its exact wire size.
-                    if let Some(method) = val.get("method").and_then(Value::as_str) {
-                        let is_request = matches!(
-                            val.get("id"),
-                            Some(Value::Number(_) | Value::String(_) | Value::Null)
-                        );
-                        let is_notification = val.get("id").is_none();
-                        if is_notification
-                            && method == "$/cancel_request"
-                            && !matches!(
-                                val.pointer("/params/requestId"),
-                                Some(Value::Number(_) | Value::String(_))
-                            )
-                        {
-                            // Skip malformed `$/cancel_request` frames that the SDK rejects before
-                            // invoking `on_receive_notification` so FIFO accounting stays exact.
-                            continue;
-                        }
-                        if is_request || is_notification {
+                    match bucket {
+                        InboundFrameBucket::Request | InboundFrameBucket::Notification => {
                             let permit = tokio::select! {
                                 biased;
                                 _ = st.cancel_rx.changed() => {
@@ -428,7 +448,7 @@ where
                                     Err(_) => return None,
                                 },
                             };
-                            let queue = if is_request {
+                            let queue = if bucket == InboundFrameBucket::Request {
                                 &st.inbound_request_frames
                             } else {
                                 &st.inbound_notif_frames
@@ -438,6 +458,7 @@ where
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push_back((line.len(), permit));
                         }
+                        InboundFrameBucket::Response => {}
                     }
                     return Some((Ok(line), st));
                 }
@@ -916,12 +937,14 @@ impl AcpSdkClient {
         Ok(PreparedPromptRpc { prepared, rpc_id })
     }
 
-    /// Submits a previously prepared `session/prompt` request with both a write-flush
-    /// acknowledgement receiver and an ordered-response callback wired into `PromptFinalizerBarrier`.
+    /// Submits a previously prepared `session/prompt` request with optional pre-write cancellation
+    /// state, a write-flush acknowledgement receiver, and an ordered-response callback wired into
+    /// `PromptFinalizerBarrier`.
     pub(crate) fn submit_prompt_rpc(
         &self,
         prepared: PreparedPromptRpc,
         prompt_barrier: &PromptFinalizerBarrier,
+        write_state: Option<Arc<AtomicU8>>,
     ) -> DriverResult<(
         oneshot::Receiver<DriverResult<()>>,
         oneshot::Receiver<DriverResult<Value>>,
@@ -939,7 +962,7 @@ impl AcpSdkClient {
             .insert(
                 rpc_id.clone(),
                 PendingResponseWriteGuard {
-                    write_state: None,
+                    write_state,
                     authorize: None,
                     ack_tx: Some(write_ack_tx),
                     suppress: false,
@@ -1187,5 +1210,76 @@ impl AcpSdkClient {
             .await
             .join_or_abort_bounded(Duration::from_millis(250), Duration::from_millis(100))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn malformed_sdk_envelopes_do_not_acquire_or_leak_inbound_permits() {
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let sem = Arc::new(Semaphore::new(2));
+        let req_frames: InboundFrameQueue = Arc::new(StdMutex::new(VecDeque::new()));
+        let notif_frames: InboundFrameQueue = Arc::new(StdMutex::new(VecDeque::new()));
+        let close_err: Arc<StdMutex<Option<DriverError>>> = Arc::new(StdMutex::new(None));
+
+        let mut stream = Box::pin(bounded_ndjson_line_stream(
+            reader,
+            cancel_rx,
+            None,
+            Arc::clone(&sem),
+            Arc::clone(&req_frames),
+            Arc::clone(&notif_frames),
+            close_err,
+        ));
+
+        // Send >2 malformed JSON-RPC envelopes (more than the semaphore cap of 2!), followed by
+        // one valid notification and one valid request.
+        let malformed_lines = [
+            "not json at all\n",
+            "[]\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"bad_params\",\"params\":123}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"bad_id\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"1.0\",\"method\":\"wrong_ver\"}\n",
+        ];
+        for line in malformed_lines {
+            writer.write_all(line.as_bytes()).await.unwrap();
+        }
+        let valid_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}\n";
+        let valid_req =
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{}}\n";
+        writer.write_all(valid_notif.as_bytes()).await.unwrap();
+        writer.write_all(valid_req.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        let first = stream
+            .next()
+            .await
+            .expect("valid notification")
+            .expect("ok");
+        assert!(first.contains("session/update"));
+        let second = stream.next().await.expect("valid request").expect("ok");
+        assert!(second.contains("session/request_permission"));
+        assert!(stream.next().await.is_none());
+
+        // Exactly 1 notification entry and 1 request entry recorded, consuming 2 permits total;
+        // zero permits leaked on the 6 malformed lines!
+        assert_eq!(sem.available_permits(), 0);
+        let (n_bytes, n_permit) = notif_frames.lock().unwrap().pop_front().expect("notif entry");
+        assert_eq!(n_bytes, valid_notif.trim_end().len());
+        let (r_bytes, r_permit) = req_frames.lock().unwrap().pop_front().expect("req entry");
+        assert_eq!(r_bytes, valid_req.trim_end().len());
+        assert!(notif_frames.lock().unwrap().is_empty());
+        assert!(req_frames.lock().unwrap().is_empty());
+        drop(n_permit);
+        drop(r_permit);
+        assert_eq!(sem.available_permits(), 2);
     }
 }

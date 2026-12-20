@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use acr_core::artifact_fs::{
-    check_remote_host_file_allowed_with_context, check_remote_host_file_allowed_with_data_dirs,
+    check_remote_host_file_allowed_with_context,
+    check_remote_host_file_allowed_with_data_dirs_and_allowed_subroots,
     normalize_windows_verbatim_prefix, reject_symlink_or_reparse_ancestors_existing,
     PinnedContainmentRoot,
 };
@@ -93,6 +94,25 @@ impl PeerReadAccessRegistry {
     /// non-sensitive absolute file path safely inside a validated visible peer's `workspace_path`
     /// OR equal to a visible peer's exact `session_path` for `caller_seat_id`.
     pub fn is_peer_read_allowed(&self, caller_seat_id: &str, candidate_raw: &str) -> bool {
+        self.is_peer_read_allowed_inner(caller_seat_id, candidate_raw, None)
+    }
+
+    #[cfg(test)]
+    fn is_peer_read_allowed_with_homes(
+        &self,
+        caller_seat_id: &str,
+        candidate_raw: &str,
+        home_dirs: &[PathBuf],
+    ) -> bool {
+        self.is_peer_read_allowed_inner(caller_seat_id, candidate_raw, Some(home_dirs))
+    }
+
+    fn is_peer_read_allowed_inner(
+        &self,
+        caller_seat_id: &str,
+        candidate_raw: &str,
+        override_home_dirs: Option<&[PathBuf]>,
+    ) -> bool {
         if !is_clean_absolute_candidate(candidate_raw) {
             return false;
         }
@@ -122,24 +142,23 @@ impl PeerReadAccessRegistry {
                 None
             }
         });
-        let effective_blocked_roots: Vec<PathBuf> = match matched_allowed_subroot {
-            Some(ref canon_sub) => guard
-                .blocked_roots
-                .iter()
-                .filter(|blocked| {
-                    let canon_blocked =
-                        std::fs::canonicalize(blocked).unwrap_or_else(|_| (*blocked).clone());
-                    // Exempt ONLY the ancestor container (`data_dir`) of a validated workspace
-                    // subroot; keep sibling/other blocked roots (`blobs`, etc.) enforced!
-                    !(canon_sub != &canon_blocked && canon_sub.starts_with(&canon_blocked))
-                })
-                .cloned()
-                .collect(),
-            None => guard.blocked_roots.clone(),
+        let allowed_subroots: Vec<PathBuf> = matched_allowed_subroot.into_iter().collect();
+        let host_check = match override_home_dirs {
+            Some(homes) => {
+                acr_core::artifact_fs::check_remote_host_file_allowed_with_context_and_subroots(
+                    &canon_candidate,
+                    homes,
+                    &guard.blocked_roots,
+                    &allowed_subroots,
+                )
+            }
+            None => check_remote_host_file_allowed_with_data_dirs_and_allowed_subroots(
+                &canon_candidate,
+                &guard.blocked_roots,
+                &allowed_subroots,
+            ),
         };
-        if check_remote_host_file_allowed_with_data_dirs(&canon_candidate, &effective_blocked_roots)
-            .is_err()
-        {
+        if host_check.is_err() {
             return false;
         }
         if is_protected_peer_config_path(&canon_candidate) {
@@ -769,5 +788,83 @@ mod tests {
         assert!(!registry.is_peer_read_allowed("seat-caller", &blob_file.to_string_lossy()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_read_access_allows_default_home_dot_agent_connect_worktrees_while_blocking_secrets() {
+        let home = temp_dir("acr-peer-default-home");
+        let data_dir = home.join(".agent-connect");
+        let worktrees_dir = data_dir.join("worktrees");
+        let workspaces_dir = data_dir.join("workspaces");
+        let wt_ws = worktrees_dir.join("proj-1").join("seat-peer");
+        std::fs::create_dir_all(wt_ws.join("src")).unwrap();
+        std::fs::create_dir_all(&workspaces_dir).unwrap();
+
+        let allowed_file = wt_ws.join("src").join("main.rs");
+        let wt_auth_file = wt_ws.join("auth.json");
+        let wt_env_file = wt_ws.join(".env");
+        let db_file = data_dir.join("guild.sqlite");
+        std::fs::write(&allowed_file, "fn main() {}\n").unwrap();
+        std::fs::write(&wt_auth_file, "{\"token\":\"secret\"}\n").unwrap();
+        std::fs::write(&wt_env_file, "SECRET=1\n").unwrap();
+        std::fs::write(&db_file, "sqlite").unwrap();
+
+        let registry = PeerReadAccessRegistry::new_with_allowed_data_subroots(
+            vec![data_dir.clone()],
+            vec![worktrees_dir.clone(), workspaces_dir.clone()],
+        );
+        registry.update(
+            true,
+            vec![
+                PeerReadAccessEntry {
+                    seat_id: "seat-caller".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: None,
+                    session_path: None,
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-peer".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: Some(wt_ws.clone()),
+                    session_path: None,
+                },
+            ],
+        );
+
+        let homes = vec![std::fs::canonicalize(&home).unwrap()];
+        assert!(
+            registry.is_peer_read_allowed_with_homes(
+                "seat-caller",
+                &allowed_file.to_string_lossy(),
+                &homes,
+            ),
+            "validated worktree under ~/.agent-connect/worktrees must be readable by peers"
+        );
+        assert!(
+            !registry.is_peer_read_allowed_with_homes(
+                "seat-caller",
+                &db_file.to_string_lossy(),
+                &homes,
+            ),
+            "~/.agent-connect/guild.sqlite must remain blocked"
+        );
+        assert!(
+            !registry.is_peer_read_allowed_with_homes(
+                "seat-caller",
+                &wt_auth_file.to_string_lossy(),
+                &homes,
+            ),
+            "auth.json inside a managed worktree must remain blocked"
+        );
+        assert!(
+            !registry.is_peer_read_allowed_with_homes(
+                "seat-caller",
+                &wt_env_file.to_string_lossy(),
+                &homes,
+            ),
+            ".env inside a managed worktree must remain blocked"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

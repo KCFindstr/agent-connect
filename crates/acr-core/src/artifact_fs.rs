@@ -74,7 +74,41 @@ pub fn check_remote_host_file_allowed_with_data_dirs(
             }
         }
     }
-    check_remote_host_file_allowed_with_context(canonical_path, &homes, extra_blocked_roots)
+    check_remote_host_file_allowed_with_context_and_subroots(
+        canonical_path,
+        &homes,
+        extra_blocked_roots,
+        &[],
+    )
+}
+
+/// Checks remote host file policy while allowing validated managed workspace subroots (e.g.
+/// `~/.agent-connect/worktrees` and `~/.agent-connect/workspaces`) inside ACR's data directory,
+/// while still enforcing all non-workspace daemon data blocks and all sensitive-file leaf checks.
+pub fn check_remote_host_file_allowed_with_data_dirs_and_allowed_subroots(
+    canonical_path: &Path,
+    extra_blocked_roots: &[PathBuf],
+    allowed_data_subroots: &[PathBuf],
+) -> CoreResult<()> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let canon = p.canonicalize().unwrap_or(p);
+                if !homes.contains(&canon) {
+                    homes.push(canon);
+                }
+            }
+        }
+    }
+    check_remote_host_file_allowed_with_context_and_subroots(
+        canonical_path,
+        &homes,
+        extra_blocked_roots,
+        allowed_data_subroots,
+    )
 }
 
 /// Testable core for `check_remote_host_file_allowed` with injectable user home directories.
@@ -82,7 +116,7 @@ pub fn check_remote_host_file_allowed_with_homes(
     canonical_path: &Path,
     home_dirs: &[PathBuf],
 ) -> CoreResult<()> {
-    check_remote_host_file_allowed_with_context(canonical_path, home_dirs, &[])
+    check_remote_host_file_allowed_with_context_and_subroots(canonical_path, home_dirs, &[], &[])
 }
 
 /// Full testable core for remote host file blocklist checks with injectable home directories
@@ -91,6 +125,22 @@ pub fn check_remote_host_file_allowed_with_context(
     canonical_path: &Path,
     home_dirs: &[PathBuf],
     extra_blocked_roots: &[PathBuf],
+) -> CoreResult<()> {
+    check_remote_host_file_allowed_with_context_and_subroots(
+        canonical_path,
+        home_dirs,
+        extra_blocked_roots,
+        &[],
+    )
+}
+
+/// Full testable core for remote host file blocklist checks with injectable home directories,
+/// explicit blocked roots, and narrowly exempted validated managed workspace subroots.
+pub fn check_remote_host_file_allowed_with_context_and_subroots(
+    canonical_path: &Path,
+    home_dirs: &[PathBuf],
+    extra_blocked_roots: &[PathBuf],
+    allowed_data_subroots: &[PathBuf],
 ) -> CoreResult<()> {
     let blocked = |reason: &str| {
         CoreError::rejected(
@@ -108,14 +158,46 @@ pub fn check_remote_host_file_allowed_with_context(
         return Err(blocked("empty path"));
     }
 
+    let matched_allowed_subroot_segs: Option<Vec<String>> =
+        allowed_data_subroots.iter().find_map(|subroot| {
+            let sub_norm = normalize_blocklist_path(subroot).ok()?;
+            let sub_segs: Vec<String> = sub_norm
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !sub_segs.is_empty()
+                && segments.len() > sub_segs.len()
+                && segments
+                    .iter()
+                    .zip(sub_segs.iter())
+                    .all(|(a, b)| *a == b.as_str())
+            {
+                Some(sub_segs)
+            } else {
+                None
+            }
+        });
+    let in_allowed_data_subroot = matched_allowed_subroot_segs.is_some();
+
     // 0. Block ACR's entire configured data/blobs roots outright (covers `ACR_DATA_DIR`,
     // `run/local-user.token`, `run/dev-http.token`, `run/mcp-seat-*.json`, `vault.json`,
-    // `guild.sqlite*`, etc. regardless of filename or directory layout).
+    // `guild.sqlite*`, etc. regardless of filename or directory layout), exempting ONLY the
+    // ancestor container of a validated managed workspace subroot.
     for root in extra_blocked_roots {
         if let Ok(root_norm) = normalize_blocklist_path(root) {
             let root_segs: Vec<&str> = root_norm.split('/').filter(|s| !s.is_empty()).collect();
             if !root_segs.is_empty() && segments.starts_with(&root_segs) {
-                return Err(blocked("application data directory"));
+                let exempt_container = matched_allowed_subroot_segs.as_ref().is_some_and(|sub| {
+                    sub.len() > root_segs.len()
+                        && sub
+                            .iter()
+                            .zip(root_segs.iter())
+                            .all(|(s, r)| s.as_str() == *r)
+                });
+                if !exempt_container {
+                    return Err(blocked("application data directory"));
+                }
             }
         }
     }
@@ -155,8 +237,8 @@ pub fn check_remote_host_file_allowed_with_context(
         &["root", ".gnupg"],
         &["root", ".aws"],
         &["root", ".kube"],
-        &["root", ".agent-connect"],
     ];
+    const BLOCKED_UNIX_ACR_DATA_PREFIXES: &[&[&str]] = &[&["root", ".agent-connect"]];
     const BLOCKED_WIN_PREFIXES: &[&[&str]] = &[
         &["windows", "system32", "config"],
         &["windows", "repair"],
@@ -168,6 +250,13 @@ pub fn check_remote_host_file_allowed_with_context(
         for prefix in BLOCKED_UNIX_PREFIXES {
             if after_drive.starts_with(prefix) {
                 return Err(blocked("system credential path"));
+            }
+        }
+        if !in_allowed_data_subroot {
+            for prefix in BLOCKED_UNIX_ACR_DATA_PREFIXES {
+                if after_drive.starts_with(prefix) {
+                    return Err(blocked("system credential path"));
+                }
             }
         }
         if matches!(after_drive.first(), Some(&"proc") | Some(&"sys")) {
@@ -182,7 +271,7 @@ pub fn check_remote_host_file_allowed_with_context(
     }
 
     // 2. Home-relative sensitive credential / key / browser-secret / ACR data directories.
-    const BLOCKED_HOME_PREFIXES: &[&[&str]] = &[
+    const BLOCKED_ACR_DATA_HOME_PREFIXES: &[&[&str]] = &[
         // ACR's entire default data directory (tokens, vault, SQLite + WAL/SHM, MCP configs).
         &[".agent-connect"],
         &["appdata", "roaming", "agent-connect"],
@@ -190,6 +279,8 @@ pub fn check_remote_host_file_allowed_with_context(
         &["library", "application support", "agent-connect"],
         &[".local", "share", "agent-connect"],
         &[".config", "agent-connect"],
+    ];
+    const BLOCKED_HOME_PREFIXES: &[&[&str]] = &[
         // Cloud, SSH, GPG, container, VCS, package manager, and IaC credentials.
         &[".ssh"],
         &[".gnupg"],
@@ -267,6 +358,13 @@ pub fn check_remote_host_file_allowed_with_context(
     ];
 
     let check_home_rel = |rel: &[&str]| -> CoreResult<()> {
+        if !in_allowed_data_subroot {
+            for prefix in BLOCKED_ACR_DATA_HOME_PREFIXES {
+                if rel.starts_with(prefix) {
+                    return Err(blocked("sensitive user credential directory"));
+                }
+            }
+        }
         for prefix in BLOCKED_HOME_PREFIXES {
             if rel.starts_with(prefix) {
                 return Err(blocked("sensitive user credential directory"));
