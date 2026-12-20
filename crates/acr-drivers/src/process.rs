@@ -127,6 +127,7 @@ const OVERRIDE_ENV_ALLOWLIST: &[&str] = &[
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
     "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
     "CODEX_HOME",
 ];
 
@@ -199,6 +200,69 @@ pub fn is_allowed_override_key(key: &str) -> bool {
     OVERRIDE_ENV_ALLOWLIST
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(key))
+}
+
+/// Validates a harness-scoped environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes)
+/// while always rejecting internal `ACR_*` secrets and dynamic loader/interpreter hooks.
+pub(crate) fn is_valid_env_var_name(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("ACR_") {
+        return false;
+    }
+    !matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "BASH_ENV"
+            | "ENV"
+            | "PROMPT_COMMAND"
+    )
+}
+
+/// Builds a strictly positive-allowlisted child environment (`P0.7`) plus validated,
+/// harness-scoped extra variables (e.g., third-party provider base URLs / API keys forwarded
+/// exclusively to the driver that owns them — never globally in `BASE_ENV_ALLOWLIST`).
+pub(crate) fn build_sanitized_env_with_harness_extras(
+    port_base: u16,
+    overrides: &BTreeMap<String, RedactedSecret>,
+    harness_extras: &BTreeMap<String, RedactedSecret>,
+) -> BTreeMap<String, String> {
+    let mut env = build_sanitized_env(port_base, overrides);
+    for (key, secret) in harness_extras {
+        if !is_valid_env_var_name(key) || secret.expose_secret().contains('\0') {
+            tracing::warn!(
+                env_key = %key,
+                "rejected invalid or unsafe harness-scoped environment variable"
+            );
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        }
+        env.insert(key.clone(), secret.expose_secret().to_string());
+    }
+    env
 }
 
 /// Bounded ring buffer capturing child `stderr` output.
@@ -1783,7 +1847,30 @@ pub fn spawn_supervised_stdio(
     port_base: u16,
     env_allowlist: &BTreeMap<String, RedactedSecret>,
 ) -> DriverResult<SupervisedStdioProcess> {
-    let sanitized_env = build_sanitized_env(port_base, env_allowlist);
+    spawn_supervised_stdio_with_harness_env(
+        connection_id,
+        executable,
+        args,
+        cwd,
+        port_base,
+        env_allowlist,
+        &BTreeMap::new(),
+    )
+}
+
+/// Spawns a native executable over raw stdio pipes with strict positive env allowlisting plus
+/// validated harness-scoped variables (never exposed globally to other harnesses).
+pub(crate) fn spawn_supervised_stdio_with_harness_env(
+    connection_id: ConnectionId,
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    port_base: u16,
+    env_allowlist: &BTreeMap<String, RedactedSecret>,
+    harness_extras: &BTreeMap<String, RedactedSecret>,
+) -> DriverResult<SupervisedStdioProcess> {
+    let sanitized_env =
+        build_sanitized_env_with_harness_extras(port_base, env_allowlist, harness_extras);
     let names = sanitized_env.keys().cloned().collect();
     let mut process = spawn_with_env(connection_id, executable, args, cwd, sanitized_env)?;
     process.environment_names = names;
@@ -2795,7 +2882,12 @@ mod tests {
         overrides.insert("LD_PRELOAD".into(), RedactedSecret::new("/evil.so"));
         overrides.insert("NODE_OPTIONS".into(), RedactedSecret::new("--require=evil"));
         overrides.insert("OPENAI_API_KEY".into(), RedactedSecret::new("sk-12345"));
+        overrides.insert("ANTHROPIC_API_KEY".into(), RedactedSecret::new("sk-ant-12345"));
         overrides.insert("NO_COLOR".into(), RedactedSecret::new("1"));
+        overrides.insert(
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+            RedactedSecret::new("1"),
+        );
 
         let env = build_sanitized_env(4300, &overrides);
         assert!(!env.contains_key("ACR_AGENT_TOKEN"));
@@ -2803,12 +2895,51 @@ mod tests {
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("NODE_OPTIONS"));
         assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert_eq!(env.get("PORT_BASE").map(String::as_str), Some("4300"));
         assert_eq!(env.get("NO_COLOR").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING")
+                .map(String::as_str),
+            Some("1")
+        );
         assert_eq!(
             env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn harness_scoped_extras_forward_provider_keys_but_still_block_acr_and_loader_hooks() {
+        let mut extras = BTreeMap::new();
+        extras.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            RedactedSecret::new("https://api.deepseek.com/anthropic"),
+        );
+        extras.insert(
+            "DEEPSEEK_API_KEY".into(),
+            RedactedSecret::new("sk-deepseek-test"),
+        );
+        extras.insert("ACR_SECRET".into(), RedactedSecret::new("blocked"));
+        extras.insert("LD_PRELOAD".into(), RedactedSecret::new("/evil.so"));
+        extras.insert("NODE_OPTIONS".into(), RedactedSecret::new("--require=evil"));
+        extras.insert("123BAD".into(), RedactedSecret::new("bad"));
+        extras.insert("BAD=KEY".into(), RedactedSecret::new("bad"));
+
+        let env = build_sanitized_env_with_harness_extras(4301, &BTreeMap::new(), &extras);
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("https://api.deepseek.com/anthropic")
+        );
+        assert_eq!(
+            env.get("DEEPSEEK_API_KEY").map(String::as_str),
+            Some("sk-deepseek-test")
+        );
+        assert!(!env.contains_key("ACR_SECRET"));
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("NODE_OPTIONS"));
+        assert!(!env.contains_key("123BAD"));
+        assert!(!env.contains_key("BAD=KEY"));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use acr_core::commands::{
     CommandSource,
 };
 use acr_core::domain::{ApprovalMode, ChildAddressHandle, HarnessKind, SubagentInteractionTier};
-use acr_core::ids::NativeRequestId;
+use acr_core::ids::{NativeRequestId, RedactedSecret};
 use acr_core::runtime::{SessionFence, ThreadScope};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -42,7 +42,9 @@ use crate::discovery::{
 };
 use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::{compose_literal_prompt, sanitize_outbound_text};
-use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, SupervisedChild};
+use crate::process::{
+    spawn_supervised_stdio_with_harness_env, ProcessTreeGuard, StderrRing, SupervisedChild,
+};
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
@@ -173,7 +175,12 @@ impl CodexDriver {
     )> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
-        let args = codex_runtime_args(cwd, false);
+        let (codex_env, excluded_env) = if isolated {
+            (BTreeMap::new(), Vec::new())
+        } else {
+            collect_codex_provider_env()
+        };
+        let args = codex_runtime_args_with_excluded_env(cwd, false, &excluded_env);
         let mut proc = if isolated {
             crate::process::spawn_isolated_handshake(
                 "codex-probe".into(),
@@ -183,13 +190,14 @@ impl CodexDriver {
                 4990,
             )?
         } else {
-            spawn_supervised_stdio(
+            spawn_supervised_stdio_with_harness_env(
                 "codex-probe".into(),
                 &resolved.canonical_path,
                 &args,
                 cwd,
                 4990,
                 &BTreeMap::new(),
+                &codex_env,
             )?
         };
 
@@ -345,8 +353,21 @@ impl CodexDriver {
                     rate_limits: None,
                     rate_limits_by_limit_id: HashMap::new(),
                 });
-            let mut details =
-                codex_probe_details(account.as_ref(), &quota, models.as_ref(), config.as_ref());
+            let mut details = codex_probe_details_with_env(
+                account.as_ref(),
+                &quota,
+                models.as_ref(),
+                config.as_ref(),
+                |key| {
+                    codex_env.keys().any(|existing| {
+                        if cfg!(windows) {
+                            existing.eq_ignore_ascii_case(key)
+                        } else {
+                            existing == key
+                        }
+                    })
+                },
+            );
             details.smart_approval = codex_smart_approval(&init.user_agent);
             if cfg!(windows) {
                 let readiness = read(5, "windowsSandbox/readiness", json!({})).await;
@@ -1607,18 +1628,21 @@ impl AgentDriver for CodexDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let args = codex_runtime_args(
+        let (codex_env, excluded_env) = collect_codex_provider_env();
+        let args = codex_runtime_args_with_excluded_env(
             &cwd,
             plan.request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+            &excluded_env,
         );
 
-        let proc = spawn_supervised_stdio(
+        let proc = spawn_supervised_stdio_with_harness_env(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
             &args,
             &cwd,
             plan.request.port_base,
             &plan.request.env_allowlist,
+            &codex_env,
         )?;
 
         let mut launch_details = codex_launch_details(
@@ -1663,14 +1687,16 @@ impl AgentDriver for CodexDriver {
         use crate::btw::BtwDriverEvent;
         let resolved = self.resolve_executable()?;
         let cwd = PathBuf::from(&req.canonical_cwd);
-        let args = codex_btw_runtime_args(&cwd);
-        let mut proc = spawn_supervised_stdio(
+        let (codex_env, excluded_env) = collect_codex_provider_env();
+        let args = codex_btw_runtime_args_with_excluded_env(&cwd, &excluded_env);
+        let mut proc = spawn_supervised_stdio_with_harness_env(
             format!("btw-codex-{}", req.btw_id),
             &resolved.canonical_path,
             &args,
             &cwd,
             req.port_base,
             &BTreeMap::new(),
+            &codex_env,
         )?;
 
         let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
@@ -4172,31 +4198,65 @@ async fn read_codex_models(
     Some(json!({ "data": models }))
 }
 
+#[cfg(test)]
 fn codex_probe_details(
     account: Option<&Value>,
     limits: &CodexRateLimitsEnvelope,
     models: Option<&Value>,
     config: Option<&Value>,
 ) -> crate::health::ProbeDetails {
+    codex_probe_details_with_env(account, limits, models, config, |_| true)
+}
+
+fn codex_probe_details_with_env<F>(
+    account: Option<&Value>,
+    limits: &CodexRateLimitsEnvelope,
+    models: Option<&Value>,
+    config: Option<&Value>,
+    has_env_key: F,
+) -> crate::health::ProbeDetails
+where
+    F: Fn(&str) -> bool,
+{
     use crate::health::{model_field, model_option, plan_label};
     use acr_core::harness_health::{HarnessAuth, HarnessQuotaWindow};
 
+    let requires_openai_auth = account
+        .and_then(|response| response.get("requiresOpenaiAuth"))
+        .and_then(Value::as_bool);
     let auth = match account.and_then(|response| response.get("account")) {
-        Some(Value::Null)
-            if account
-                .and_then(|response| response.get("requiresOpenaiAuth"))
-                .and_then(Value::as_bool)
-                != Some(false) =>
-        {
-            HarnessAuth::SignedOut
-        }
+        Some(Value::Null) if requires_openai_auth != Some(false) => HarnessAuth::SignedOut,
         Some(Value::Object(_)) => HarnessAuth::SignedIn,
         _ => HarnessAuth::Unknown,
     };
-    let account_label = account
+    let mut account_label = account
         .and_then(|response| response.pointer("/account/planType"))
         .and_then(Value::as_str)
         .and_then(|plan| plan_label("ChatGPT", plan));
+    if account_label.is_none() && requires_openai_auth == Some(false) {
+        if let Some(provider_id) =
+            model_field(config.and_then(|response| response.pointer("/config/model_provider")), 80)
+        {
+            let provider = config
+                .and_then(|response| response.get("config"))
+                .and_then(|cfg| cfg.get("model_providers"))
+                .and_then(|providers| providers.get(&provider_id));
+            let display_name = model_field(provider.and_then(|entry| entry.get("name")), 80)
+                .unwrap_or_else(|| provider_id.clone());
+            let missing_env_key = model_field(provider.and_then(|entry| entry.get("env_key")), 128)
+                .filter(|key| !has_env_key(key));
+            if let Some(missing_key) = missing_env_key {
+                tracing::warn!(
+                    provider = %provider_id,
+                    env_key = %missing_key,
+                    "Codex custom model_provider env_key is not set in host environment"
+                );
+                account_label = Some(format!("{display_name} ({missing_key} not set)"));
+            } else {
+                account_label = Some(display_name);
+            }
+        }
+    }
     let primary = limits
         .rate_limits
         .as_ref()
@@ -4548,12 +4608,370 @@ async fn refuse_unhandled_codex_requests(
     }
 }
 
+const CODEX_STATIC_PROVIDER_ENV_KEYS: &[&str] = &["OPENAI_BASE_URL", "OPENAI_API_KEY"];
+const MAX_USER_CODEX_CONFIG_BYTES: usize = 256 * 1024;
+
+/// Reads ONLY the user's own `${CODEX_HOME:-~/.codex}/config.toml` (never a repo `.codex/`).
+fn read_user_codex_config_toml() -> Option<String> {
+    let codex_home = std::env::var("CODEX_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::home::os_home_dir().map(|home| home.join(".codex")))?;
+    let path = codex_home.join("config.toml");
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() as usize > MAX_USER_CODEX_CONFIG_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'=' {
+            return Some((line[..i].trim(), line[i + 1..].trim()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 2 {
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then(|| inner.to_string());
+    }
+    if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    _ => return None,
+                }
+            } else if ch == '"' {
+                return None;
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn split_toml_key_path(raw: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() && current.is_empty() {
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if !current.is_empty() {
+                return None;
+            }
+            let quote = ch;
+            let mut literal = String::new();
+            literal.push(quote);
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                literal.push(c);
+                if quote == '"' && c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        literal.push(esc);
+                    }
+                    continue;
+                }
+                if c == quote {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            segments.push(parse_toml_string_literal(&literal)?);
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            match chars.next() {
+                Some('.') => {}
+                None => break,
+                Some(_) => return None,
+            }
+        } else if ch == '.' {
+            let trimmed = current.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            segments.push(trimmed.to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        segments.push(tail.to_string());
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn parse_toml_inline_table_values(raw: &str) -> Vec<String> {
+    let Some(inner) = raw.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b',' {
+            entries.push(&inner[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    entries.push(&inner[start..]);
+    entries
+        .into_iter()
+        .filter_map(|entry| split_toml_key_value(entry.trim()).map(|(_, val)| val))
+        .filter_map(parse_toml_string_literal)
+        .collect()
+}
+
+/// Extracts validated `env_key` and `env_http_headers` environment variable names from a user's
+/// Codex `config.toml` `[model_providers.*]` tables without needing an external TOML crate.
+pub(crate) fn parse_codex_provider_env_keys(config_toml: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Root,
+        Provider,
+        ProviderEnvHeaders,
+        Other,
+    }
+    let mut section = Section::Root;
+    let mut out = Vec::new();
+    let mut push_valid = |candidate: String| {
+        if crate::process::is_valid_env_var_name(&candidate) && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+
+    for raw_line in config_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") {
+                section = Section::Other;
+                continue;
+            }
+            let header = &line[1..line.len() - 1];
+            section = match split_toml_key_path(header).as_deref() {
+                Some([first, _]) if first == "model_providers" => Section::Provider,
+                Some([first, _, third])
+                    if first == "model_providers" && third == "env_http_headers" =>
+                {
+                    Section::ProviderEnvHeaders
+                }
+                _ => Section::Other,
+            };
+            continue;
+        }
+        let Some((raw_key, raw_val)) = split_toml_key_value(line) else {
+            continue;
+        };
+        let Some(key_path) = split_toml_key_path(raw_key) else {
+            continue;
+        };
+        match section {
+            Section::Provider => match key_path.as_slice() {
+                [k] if k == "env_key" => {
+                    if let Some(val) = parse_toml_string_literal(raw_val) {
+                        push_valid(val);
+                    }
+                }
+                [k] if k == "env_http_headers" => {
+                    for val in parse_toml_inline_table_values(raw_val) {
+                        push_valid(val);
+                    }
+                }
+                [first, _] if first == "env_http_headers" => {
+                    if let Some(val) = parse_toml_string_literal(raw_val) {
+                        push_valid(val);
+                    }
+                }
+                _ => {}
+            },
+            Section::ProviderEnvHeaders => {
+                if let Some(val) = parse_toml_string_literal(raw_val) {
+                    push_valid(val);
+                }
+            }
+            Section::Root => match key_path.as_slice() {
+                [first, _, third] if first == "model_providers" && third == "env_key" => {
+                    if let Some(val) = parse_toml_string_literal(raw_val) {
+                        push_valid(val);
+                    }
+                }
+                [first, _, third] if first == "model_providers" && third == "env_http_headers" => {
+                    for val in parse_toml_inline_table_values(raw_val) {
+                        push_valid(val);
+                    }
+                }
+                [first, _, third, _]
+                    if first == "model_providers" && third == "env_http_headers" =>
+                {
+                    if let Some(val) = parse_toml_string_literal(raw_val) {
+                        push_valid(val);
+                    }
+                }
+                _ => {}
+            },
+            Section::Other => {}
+        }
+    }
+    out
+}
+
+/// Collects Codex-scoped third-party provider env vars from host environment:
+/// - `OPENAI_BASE_URL` / `OPENAI_API_KEY` (strictly scoped to `CodexDriver`)
+/// - exact `env_key` and `env_http_headers` variable names configured in the user's own `config.toml`
+/// Returns `(forwarded_env, custom_secret_key_names_to_exclude_from_tool_shells)`.
+pub(crate) fn collect_codex_provider_env_from<F>(
+    config_toml: Option<&str>,
+    lookup: F,
+) -> (BTreeMap<String, RedactedSecret>, Vec<String>)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut env = BTreeMap::new();
+    let mut custom_keys = Vec::new();
+    for &key in CODEX_STATIC_PROVIDER_ENV_KEYS {
+        if let Some(val) = lookup(key) {
+            if !val.is_empty() && !val.contains('\0') {
+                env.insert(key.to_string(), RedactedSecret::new(val));
+            }
+        }
+    }
+    if let Some(toml_text) = config_toml {
+        for key in parse_codex_provider_env_keys(toml_text) {
+            if let Some(val) = lookup(&key) {
+                if !val.is_empty() && !val.contains('\0') {
+                    env.insert(key.clone(), RedactedSecret::new(val));
+                    if !custom_keys.contains(&key) {
+                        custom_keys.push(key);
+                    }
+                }
+            }
+        }
+    }
+    (env, custom_keys)
+}
+
+fn collect_codex_provider_env() -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
+    let config_toml = read_user_codex_config_toml();
+    collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok())
+}
+
+#[cfg(test)]
 fn codex_btw_runtime_args(cwd: &std::path::Path) -> Vec<String> {
+    codex_btw_runtime_args_with_excluded_env(cwd, &[])
+}
+
+fn codex_btw_runtime_args_with_excluded_env(
+    cwd: &std::path::Path,
+    extra_excluded_env: &[String],
+) -> Vec<String> {
     // Force project trust to `untrusted` across all ancestors so repo `.codex/` configs cannot
     // run, and disable user-level hooks and plugins. Inherited MCP servers are read via
     // `config/read` and explicitly disabled via dotted `mcp_servers.<name>.enabled=false`
     // overrides on `thread/fork` and `thread/start`.
-    let mut args = codex_runtime_args(cwd, false);
+    let mut args = codex_runtime_args_with_excluded_env(cwd, false, extra_excluded_env);
     args.extend([
         "-c".into(),
         "features.hooks=false".into(),
@@ -4564,13 +4982,34 @@ fn codex_btw_runtime_args(cwd: &std::path::Path) -> Vec<String> {
 }
 
 fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
+    codex_runtime_args_with_excluded_env(cwd, trusted, &[])
+}
+
+fn codex_runtime_args_with_excluded_env(
+    cwd: &std::path::Path,
+    trusted: bool,
+    extra_excluded_env: &[String],
+) -> Vec<String> {
+    let mut exclude_entries = vec![toml_basic_string("ACR_*")];
+    for key in extra_excluded_env {
+        if crate::process::is_valid_env_var_name(key) && !key.eq_ignore_ascii_case("ACR_*") {
+            let encoded = toml_basic_string(key);
+            if !exclude_entries.contains(&encoded) {
+                exclude_entries.push(encoded);
+            }
+        }
+    }
+    let exclude_arg = format!(
+        "shell_environment_policy.exclude=[{}]",
+        exclude_entries.join(",")
+    );
     let mut args = vec![
         "app-server".into(),
         "--stdio".into(),
         "-c".into(),
         "thread_unload_delay_secs=0".into(),
         "-c".into(),
-        "shell_environment_policy.exclude=[\"ACR_*\"]".into(),
+        exclude_arg,
     ];
     // Preserve user-level hooks, plugins, and MCPs, while applying Codex's native project trust
     // level (`untrusted` for untrusted workspaces so repo `.codex/` configs cannot affect the
@@ -4735,6 +5174,94 @@ mod probe_regressions {
         assert_eq!(
             fallback_defaults[0].default_effort.as_deref(),
             Some("medium")
+        );
+    }
+
+    #[test]
+    fn codex_third_party_provider_env_parser_and_probe_details_work_cleanly() {
+        let toml = r#"
+model = "deepseek-chat"
+model_provider = "deepseek"
+
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+env_key = "DEEPSEEK_API_KEY" # inline comment
+env_http_headers = { "X-Org" = "DEEPSEEK_ORG_TOKEN", "X-Bad" = "ACR_LEAK" }
+
+[model_providers."open-router".env_http_headers]
+HTTP-Referer = 'OPENROUTER_REFERER'
+Authorization = "LD_PRELOAD"
+X-Invalid = "123_BAD"
+"#;
+        let keys = parse_codex_provider_env_keys(toml);
+        assert_eq!(
+            keys,
+            vec!["DEEPSEEK_API_KEY", "DEEPSEEK_ORG_TOKEN", "OPENROUTER_REFERER"]
+        );
+
+        let host = BTreeMap::from([
+            ("DEEPSEEK_API_KEY", "sk-ds-123"),
+            ("OPENROUTER_REFERER", "https://example.com"),
+            ("OPENAI_BASE_URL", "https://proxy.example/v1"),
+            ("ANTHROPIC_API_KEY", "sk-ant-should-not-forward"),
+        ]);
+        let (env, excluded) =
+            collect_codex_provider_env_from(Some(toml), |k| host.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            env.get("DEEPSEEK_API_KEY")
+                .map(RedactedSecret::expose_secret),
+            Some("sk-ds-123")
+        );
+        assert_eq!(
+            env.get("OPENAI_BASE_URL")
+                .map(RedactedSecret::expose_secret),
+            Some("https://proxy.example/v1")
+        );
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+        assert_eq!(excluded, vec!["DEEPSEEK_API_KEY", "OPENROUTER_REFERER"]);
+
+        let args = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
+        assert!(args.iter().any(|a| {
+            a == r#"shell_environment_policy.exclude=["ACR_*","DEEPSEEK_API_KEY","OPENROUTER_REFERER"]"#
+        }));
+
+        let empty_limits = CodexRateLimitsEnvelope {
+            ordinary_usage_allowed: None,
+            rate_limits: None,
+            rate_limits_by_limit_id: HashMap::new(),
+        };
+        let account = json!({ "account": null, "requiresOpenaiAuth": false });
+        let config = json!({
+            "config": {
+                "model": "deepseek-chat",
+                "model_provider": "deepseek",
+                "model_providers": {
+                    "deepseek": { "name": "DeepSeek", "env_key": "DEEPSEEK_API_KEY" }
+                }
+            }
+        });
+        let present = codex_probe_details_with_env(
+            Some(&account),
+            &empty_limits,
+            None,
+            Some(&config),
+            |k| k == "DEEPSEEK_API_KEY",
+        );
+        assert_eq!(present.auth, acr_core::harness_health::HarnessAuth::Unknown);
+        assert_eq!(present.account_label.as_deref(), Some("DeepSeek"));
+
+        let missing = codex_probe_details_with_env(
+            Some(&account),
+            &empty_limits,
+            None,
+            Some(&config),
+            |_| false,
+        );
+        assert_eq!(missing.auth, acr_core::harness_health::HarnessAuth::Unknown);
+        assert_eq!(
+            missing.account_label.as_deref(),
+            Some("DeepSeek (DEEPSEEK_API_KEY not set)")
         );
     }
 

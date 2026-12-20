@@ -561,16 +561,27 @@ pub(crate) async fn read_probe_stdout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<Vec<u8>> {
+    read_probe_stdout_with_env(binary, cwd, args, timeout, &std::collections::BTreeMap::new()).await
+}
+
+pub(crate) async fn read_probe_stdout_with_env(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     const MAX_BYTES: u64 = 65536;
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let mut process = crate::process::spawn_supervised_stdio(
+    let mut process = crate::process::spawn_supervised_stdio_with_harness_env(
         "harness-status-probe".into(),
         &binary.canonical_path,
         &args,
         cwd,
         4993,
         &Default::default(),
+        harness_env,
     )
     .ok()?;
     let _stderr = crate::transport::AbortOnDrop::new(process.stderr_task);
@@ -647,12 +658,24 @@ pub(crate) async fn read_probe_json_timeout(
     serde_json::from_slice(&bytes).ok()
 }
 
+#[cfg(test)]
 pub(crate) async fn read_probe_json(
     binary: &ResolvedBinary,
     cwd: &Path,
     args: &[&str],
 ) -> Option<Value> {
     read_probe_json_timeout(binary, cwd, args, Duration::from_secs(5)).await
+}
+
+pub(crate) async fn read_probe_json_with_env(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    args: &[&str],
+    harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+) -> Option<Value> {
+    let bytes =
+        read_probe_stdout_with_env(binary, cwd, args, Duration::from_secs(5), harness_env).await?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]

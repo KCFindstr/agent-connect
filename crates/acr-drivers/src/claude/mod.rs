@@ -41,7 +41,9 @@ use crate::discovery::{
 };
 use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::compose_literal_prompt;
-use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, SupervisedChild};
+use crate::process::{
+    spawn_supervised_stdio_with_harness_env, ProcessTreeGuard, StderrRing, SupervisedChild,
+};
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
@@ -68,6 +70,106 @@ pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.346";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
+
+/// Documented Claude Code third-party / API-compatible environment variables forwarded exclusively
+/// to `ClaudeCodeDriver` child processes (never globally via `BASE_ENV_ALLOWLIST`).
+const CLAUDE_PROVIDER_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+const CLAUDE_BEDROCK_ENV_KEYS: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"];
+const CLAUDE_VERTEX_ENV_KEYS: &[&str] = &["CLOUD_ML_REGION", "ANTHROPIC_VERTEX_PROJECT_ID"];
+
+fn env_flag_enabled(value: Option<&RedactedSecret>) -> bool {
+    value.is_some_and(|secret| {
+        let trimmed = secret.expose_secret().trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+pub(crate) fn collect_claude_provider_env_from<F>(lookup: F) -> BTreeMap<String, RedactedSecret>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut env = BTreeMap::new();
+    for &key in CLAUDE_PROVIDER_ENV_KEYS {
+        if let Some(val) = lookup(key) {
+            if !val.contains('\0') && (!val.is_empty() || key == "ANTHROPIC_API_KEY") {
+                env.insert(key.to_string(), RedactedSecret::new(val));
+            }
+        }
+    }
+    if env_flag_enabled(env.get("CLAUDE_CODE_USE_BEDROCK")) {
+        for &key in CLAUDE_BEDROCK_ENV_KEYS {
+            if let Some(val) = lookup(key) {
+                if !val.is_empty() && !val.contains('\0') {
+                    env.insert(key.to_string(), RedactedSecret::new(val));
+                }
+            }
+        }
+    }
+    if env_flag_enabled(env.get("CLAUDE_CODE_USE_VERTEX")) {
+        for &key in CLAUDE_VERTEX_ENV_KEYS {
+            if let Some(val) = lookup(key) {
+                if !val.is_empty() && !val.contains('\0') {
+                    env.insert(key.to_string(), RedactedSecret::new(val));
+                }
+            }
+        }
+    }
+    env
+}
+
+fn collect_claude_provider_env() -> BTreeMap<String, RedactedSecret> {
+    collect_claude_provider_env_from(|key| std::env::var(key).ok())
+}
+
+fn should_probe_claude_usage(
+    usage_requested: bool,
+    status: Option<&Value>,
+    claude_env: &BTreeMap<String, RedactedSecret>,
+) -> bool {
+    if !usage_requested && status.is_none() {
+        return false;
+    }
+    if let Some(base_url) = claude_env.get("ANTHROPIC_BASE_URL") {
+        let trimmed = base_url.expose_secret().trim().trim_end_matches('/');
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("https://api.anthropic.com") {
+            return false;
+        }
+    }
+    if let Some(status) = status {
+        if status
+            .get("authMethod")
+            .and_then(Value::as_str)
+            .is_some_and(|method| method.eq_ignore_ascii_case("api_key"))
+        {
+            return false;
+        }
+        let has_subscription = status
+            .get("subscriptionType")
+            .and_then(Value::as_str)
+            .is_some_and(|sub| !sub.trim().is_empty());
+        if !has_subscription {
+            return false;
+        }
+    }
+    true
+}
 
 /// Optional OS process ownership held by a live `ClaudeSession` (`None` in duplex replay tests).
 pub struct ClaudeProcessHandle {
@@ -181,9 +283,16 @@ impl ClaudeCodeDriver {
     ) -> DriverResult<(Value, Value, crate::health::ProbeDetails)> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
+        let claude_env = if isolated {
+            BTreeMap::new()
+        } else {
+            collect_claude_provider_env()
+        };
         let auth_args = ["auth", "status", "--json"];
         let verified_status = if !isolated {
-            let status = crate::health::read_probe_json(resolved, cwd, &auth_args).await;
+            let status =
+                crate::health::read_probe_json_with_env(resolved, cwd, &auth_args, &claude_env)
+                    .await;
             match status
                 .as_ref()
                 .and_then(|value| value.get("loggedIn"))
@@ -209,7 +318,13 @@ impl ClaudeCodeDriver {
             "--permission-prompts".to_string(),
             "host".to_string(),
             "--setting-sources".to_string(),
-            String::new(),
+            if isolated {
+                String::new()
+            } else {
+                "user".to_string()
+            },
+            "--settings".to_string(),
+            r#"{"disableAllHooks":true}"#.to_string(),
             "--strict-mcp-config".to_string(),
             "--no-session-persistence".to_string(),
         ];
@@ -223,13 +338,14 @@ impl ClaudeCodeDriver {
                 4991,
             )?
         } else {
-            spawn_supervised_stdio(
+            spawn_supervised_stdio_with_harness_env(
                 "claude-probe".into(),
                 &resolved.canonical_path,
                 &args,
                 cwd,
                 4991,
                 &BTreeMap::new(),
+                &claude_env,
             )?
         };
 
@@ -286,7 +402,8 @@ impl ClaudeCodeDriver {
                     "Claude initialize missing commands or models".into(),
                 ));
             }
-            let should_fetch_usage = usage_requested || verified_status.is_some();
+            let should_fetch_usage =
+                should_probe_claude_usage(usage_requested, verified_status.as_ref(), &claude_env);
             if !should_fetch_usage {
                 return Ok((init, Value::Null));
             }
@@ -1572,13 +1689,15 @@ impl AgentDriver for ClaudeCodeDriver {
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
             RedactedSecret::new("1"),
         );
-        let proc = spawn_supervised_stdio(
+        let claude_env = collect_claude_provider_env();
+        let proc = spawn_supervised_stdio_with_harness_env(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
             &args,
             &cwd,
             plan.request.port_base,
             &environment,
+            &claude_env,
         )?;
 
         let mut launch_details = claude_launch_details(
@@ -1664,7 +1783,7 @@ pub(crate) fn build_claude_btw_args(
         "Read,Glob,Grep".to_string(),
         "--strict-mcp-config".to_string(),
         "--setting-sources".to_string(),
-        String::new(),
+        "user".to_string(),
         "--settings".to_string(),
         r#"{"disableAllHooks":true}"#.to_string(),
         "--permission-mode".to_string(),
@@ -1737,13 +1856,15 @@ async fn run_claude_btw_once(
 
     let cwd = PathBuf::from(&req.canonical_cwd);
     let args = build_claude_btw_args(req, fork_source);
-    let mut proc = spawn_supervised_stdio(
+    let claude_env = collect_claude_provider_env();
+    let mut proc = spawn_supervised_stdio_with_harness_env(
         format!("btw-claude-{}", req.btw_id),
         exe,
         &args,
         &cwd,
         req.port_base,
         &BTreeMap::new(),
+        &claude_env,
     )
     .map_err(|err| (err, false))?;
 
@@ -3235,7 +3356,7 @@ mod project_settings_tests {
             .any(|p| p == ["--permission-prompts", "none"]));
         assert!(forked
             .windows(2)
-            .any(|p| p == ["--setting-sources", ""]));
+            .any(|p| p == ["--setting-sources", "user"]));
         assert!(forked
             .windows(2)
             .any(|p| p == ["--settings", r#"{"disableAllHooks":true}"#]));
@@ -3254,7 +3375,7 @@ mod project_settings_tests {
         let trusted_args = build_claude_btw_args(&trusted_req, false);
         assert!(trusted_args
             .windows(2)
-            .any(|p| p == ["--setting-sources", ""]));
+            .any(|p| p == ["--setting-sources", "user"]));
         assert!(trusted_args
             .windows(2)
             .any(|p| p == ["--settings", r#"{"disableAllHooks":true}"#]));
@@ -3487,6 +3608,81 @@ mod attachment_frame_tests {
             .unwrap();
         assert_eq!(opus.used_percent, Some(80.0));
         assert_eq!(opus.window_minutes, Some(10080));
+    }
+
+    #[test]
+    fn claude_provider_env_collector_and_usage_gate_support_third_party_apis() {
+        let host = BTreeMap::from([
+            ("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic"),
+            ("ANTHROPIC_AUTH_TOKEN", "sk-deepseek-token"),
+            ("ANTHROPIC_API_KEY", ""),
+            ("ANTHROPIC_MODEL", "deepseek-chat"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("AWS_REGION", "us-east-1"),
+            ("CLOUD_ML_REGION", "us-central1"),
+            ("OPENAI_API_KEY", "sk-should-not-leak-to-claude"),
+        ]);
+        let collected = collect_claude_provider_env_from(|k| host.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            collected
+                .get("ANTHROPIC_BASE_URL")
+                .map(RedactedSecret::expose_secret),
+            Some("https://api.deepseek.com/anthropic")
+        );
+        assert_eq!(
+            collected
+                .get("ANTHROPIC_AUTH_TOKEN")
+                .map(RedactedSecret::expose_secret),
+            Some("sk-deepseek-token")
+        );
+        assert_eq!(
+            collected
+                .get("ANTHROPIC_API_KEY")
+                .map(RedactedSecret::expose_secret),
+            Some("")
+        );
+        assert_eq!(
+            collected
+                .get("AWS_REGION")
+                .map(RedactedSecret::expose_secret),
+            Some("us-east-1")
+        );
+        assert!(!collected.contains_key("CLOUD_ML_REGION"));
+        assert!(!collected.contains_key("OPENAI_API_KEY"));
+
+        let sub_status = json!({
+            "loggedIn": true,
+            "authMethod": "claudeai",
+            "subscriptionType": "max"
+        });
+        let api_key_status = json!({
+            "loggedIn": true,
+            "authMethod": "api_key"
+        });
+        let token_no_sub_status = json!({
+            "loggedIn": true,
+            "authMethod": "oauth_token"
+        });
+        assert!(should_probe_claude_usage(
+            false,
+            Some(&sub_status),
+            &BTreeMap::new()
+        ));
+        assert!(!should_probe_claude_usage(
+            true,
+            Some(&sub_status),
+            &collected
+        ));
+        assert!(!should_probe_claude_usage(
+            true,
+            Some(&api_key_status),
+            &BTreeMap::new()
+        ));
+        assert!(!should_probe_claude_usage(
+            true,
+            Some(&token_no_sub_status),
+            &BTreeMap::new()
+        ));
     }
 
     #[test]
