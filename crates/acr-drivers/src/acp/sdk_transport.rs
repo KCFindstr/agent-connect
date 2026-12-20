@@ -354,14 +354,19 @@ struct BoundedReaderState<R> {
     reader: BufReader<R>,
     buf: Vec<u8>,
     cancel_rx: watch::Receiver<bool>,
-    local_reply_rx: mpsc::UnboundedReceiver<String>,
-    local_reply_closed: bool,
+    stdout_eof_tx: watch::Sender<bool>,
     prompt_activity_tx: Option<watch::Sender<u64>>,
     inbound_sem: Arc<Semaphore>,
     inbound_request_frames: InboundFrameQueue,
     inbound_notif_frames: InboundFrameQueue,
     close_err: Arc<StdMutex<Option<DriverError>>>,
     terminated: bool,
+}
+
+impl<R> Drop for BoundedReaderState<R> {
+    fn drop(&mut self) {
+        let _ = self.stdout_eof_tx.send(true);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,12 +418,14 @@ fn bounded_ndjson_line_stream<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
+    let (stdout_eof_tx, stdout_eof_rx) = watch::channel(false);
+    let local_cancel_rx = cancel_rx.clone();
+
     let state = BoundedReaderState {
         reader: BufReader::new(stdout),
         buf: Vec::new(),
         cancel_rx,
-        local_reply_rx,
-        local_reply_closed: false,
+        stdout_eof_tx,
         prompt_activity_tx,
         inbound_sem,
         inbound_request_frames,
@@ -427,40 +434,32 @@ where
         terminated: false,
     };
 
-    stream::unfold(state, |mut st| async move {
+    // Keep stdout NDJSON reads in their own sequential stream so a local synthetic reply can
+    // NEVER cancel or reset an in-progress partial `read_ndjson_line` future!
+    let stdout_stream = Box::pin(stream::unfold(state, |mut st| async move {
         if st.terminated {
+            let _ = st.stdout_eof_tx.send(true);
             return None;
         }
         loop {
             if *st.cancel_rx.borrow() {
+                let _ = st.stdout_eof_tx.send(true);
                 return None;
             }
             let read_res = tokio::select! {
                 biased;
                 _ = st.cancel_rx.changed() => {
                     if *st.cancel_rx.borrow() {
+                        let _ = st.stdout_eof_tx.send(true);
                         return None;
                     }
                     continue;
-                }
-                maybe_reply = st.local_reply_rx.recv(), if !st.local_reply_closed => {
-                    match maybe_reply {
-                        Some(synthetic_reply) => {
-                            // Local synthetic JSON-RPC error response for a pre-write cancelled
-                            // outgoing request: retires the SDK's internal `pending_replies` entry
-                            // cleanly without touching the OS pipe or acquiring inbound permits.
-                            return Some((Ok(synthetic_reply), st));
-                        }
-                        None => {
-                            st.local_reply_closed = true;
-                            continue;
-                        }
-                    }
                 }
                 res = read_ndjson_line(&mut st.reader, &mut st.buf, MAX_NDJSON_LINE_BYTES) => res,
             };
             match read_res {
                 Ok(NdjsonRead::Eof) => {
+                    let _ = st.stdout_eof_tx.send(true);
                     return None;
                 }
                 Ok(NdjsonRead::Line(line)) => {
@@ -484,13 +483,17 @@ where
                                 biased;
                                 _ = st.cancel_rx.changed() => {
                                     if *st.cancel_rx.borrow() {
+                                        let _ = st.stdout_eof_tx.send(true);
                                         return None;
                                     }
                                     continue;
                                 }
                                 res = Arc::clone(&st.inbound_sem).acquire_owned() => match res {
                                     Ok(p) => p,
-                                    Err(_) => return None,
+                                    Err(_) => {
+                                        let _ = st.stdout_eof_tx.send(true);
+                                        return None;
+                                    }
                                 },
                             };
                             let queue = if bucket == InboundFrameBucket::Request {
@@ -516,11 +519,47 @@ where
                         }
                     }
                     st.terminated = true;
+                    let _ = st.stdout_eof_tx.send(true);
                     return Some((Err(std::io::Error::other(msg)), st));
                 }
             }
         }
-    })
+    }));
+
+    // Local synthetic JSON-RPC error responses for pre-write cancelled outgoing requests:
+    // retires the SDK's internal `pending_replies` entry cleanly without touching the OS pipe or
+    // acquiring inbound permits, and terminates immediately once stdout reaches EOF or cancels.
+    let local_reply_stream = Box::pin(stream::unfold(
+        (local_reply_rx, local_cancel_rx, stdout_eof_rx),
+        |(mut rx, mut cancel_rx, mut eof_rx)| async move {
+            loop {
+                if *cancel_rx.borrow() {
+                    return None;
+                }
+                if *eof_rx.borrow() {
+                    return rx.try_recv().ok().map(|reply| (Ok(reply), (rx, cancel_rx, eof_rx)));
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return None;
+                        }
+                    }
+                    _ = eof_rx.changed() => {
+                        if *eof_rx.borrow() {
+                            return rx.try_recv().ok().map(|reply| (Ok(reply), (rx, cancel_rx, eof_rx)));
+                        }
+                    }
+                    maybe_reply = rx.recv() => {
+                        return maybe_reply.map(|reply| (Ok(reply), (rx, cancel_rx, eof_rx)));
+                    }
+                }
+            }
+        },
+    ));
+
+    stream::select(stdout_stream, local_reply_stream)
 }
 
 /// Callback invoked for each inbound JSON-RPC 2.0 request from the ACP agent
@@ -725,6 +764,8 @@ impl AcpSdkClient {
         let close_resp_guards = Arc::clone(&response_guards);
         let on_close_req_guards = Arc::clone(&request_guards);
         let on_close_resp_guards = Arc::clone(&response_guards);
+        let on_close_writer = writer.clone();
+        let exit_writer = writer.clone();
         let on_close_fired = Arc::clone(&close_fired);
         let on_close_cb = Arc::clone(&close_cb);
         let on_close_err = Arc::clone(&close_err_slot);
@@ -776,6 +817,9 @@ impl AcpSdkClient {
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .on_close(move |_cx: ConnectionTo<Agent>| async move {
+                    // Fence writer BEFORE clearing guards so no buffered SDK frame can bypass a
+                    // cleared guard and reach the OS pipe.
+                    on_close_writer.close();
                     on_close_req_guards
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -805,6 +849,7 @@ impl AcpSdkClient {
                 })
                 .await;
 
+            exit_writer.close();
             close_req_guards
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1069,6 +1114,8 @@ impl AcpSdkClient {
 
     /// Non-blocking signal to close the SDK transport & writer on fatal fault.
     pub(crate) fn close_transport(&self) {
+        // Fence writer FIRST before clearing any request/response guards.
+        self.writer.close();
         self.suppress_all_pending_responders();
         self.request_guards
             .lock()
@@ -1094,7 +1141,6 @@ impl AcpSdkClient {
         {
             let _ = tx.send(());
         }
-        self.writer.close();
     }
 
     /// Replies to a pending `session/request_permission` request via its SDK `Responder` (or
@@ -1258,6 +1304,8 @@ impl AcpSdkClient {
 
     /// Signals the SDK connection to stop, closes the writer, and joins/aborts background tasks.
     pub(crate) async fn close_and_join(&self) {
+        // Fence writer FIRST before clearing any request/response guards.
+        self.writer.close();
         self.suppress_all_pending_responders();
         self.request_guards
             .lock()
@@ -1283,7 +1331,6 @@ impl AcpSdkClient {
         {
             let _ = tx.send(());
         }
-        self.writer.close();
         self.conn_task
             .lock()
             .await
@@ -1448,5 +1495,75 @@ mod tests {
             "drained guard must drop ack_tx and wake waiter with RecvError"
         );
         sdk.close_and_join().await;
+    }
+
+    #[tokio::test]
+    async fn partial_stdout_ndjson_line_survives_mid_frame_synthetic_cancel_reply() {
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (local_reply_tx, local_reply_rx) = mpsc::unbounded_channel::<String>();
+        let sem = Arc::new(Semaphore::new(4));
+        let req_frames: InboundFrameQueue = Arc::new(StdMutex::new(VecDeque::new()));
+        let notif_frames: InboundFrameQueue = Arc::new(StdMutex::new(VecDeque::new()));
+        let close_err: Arc<StdMutex<Option<DriverError>>> = Arc::new(StdMutex::new(None));
+
+        let mut stream = Box::pin(bounded_ndjson_line_stream(
+            reader,
+            cancel_rx,
+            local_reply_rx,
+            None,
+            Arc::clone(&sem),
+            Arc::clone(&req_frames),
+            Arc::clone(&notif_frames),
+            close_err,
+        ));
+
+        // Write ONLY the first half of an NDJSON notification (no newline yet).
+        let first_half = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","#;
+        let second_half = "\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n";
+        writer.write_all(first_half.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // Poll the stream briefly so `read_ndjson_line` reads `first_half` into its buffer and
+        // parks mid-frame awaiting the rest of the line, THEN inject a synthetic cancel reply!
+        let next_fut = stream.next();
+        tokio::pin!(next_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut next_fut)
+                .await
+                .is_err(),
+            "stream should be parked mid-line before second half arrives"
+        );
+        let synthetic = r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32800,"message":"cancelled"}}"#;
+        local_reply_tx.send(synthetic.to_string()).unwrap();
+
+        let first_out = tokio::time::timeout(Duration::from_secs(2), next_fut)
+            .await
+            .expect("synthetic reply should yield immediately")
+            .expect("stream item")
+            .expect("ok");
+        assert_eq!(first_out, synthetic);
+
+        // Now write the second half of the split stdout line — it MUST reassemble completely
+        // with zero lost prefix bytes!
+        writer.write_all(second_half.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        let second_out = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("split stdout line should arrive cleanly")
+            .expect("stream item")
+            .expect("ok");
+        assert_eq!(
+            second_out,
+            format!("{first_half}{}", second_half.trim_end())
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("stream must terminate cleanly on stdout EOF")
+                .is_none()
+        );
     }
 }

@@ -1636,7 +1636,7 @@ impl GenericAcpDriver {
             prompt_activity_tx,
             turn_settled_notify,
             steer_handoff_notify: Arc::new(Notify::new()),
-            deferred_lead_terminal: Arc::new(std::sync::Mutex::new(None)),
+            deferred_turn: Arc::new(std::sync::Mutex::new(DeferredTurnState::default())),
             process_handles: Arc::new(Mutex::new(process_handles)),
             publisher_task: Mutex::new(publisher_task),
             subagent_tailers,
@@ -2668,6 +2668,18 @@ impl PromptFinalizerBarrier {
     }
 }
 
+#[derive(Default)]
+struct DeferredTurnState {
+    /// Latest settled prompt result stashed on handoff:
+    /// `(turn_id, outcome, plan, compacting, finalizer_guard)`.
+    /// Keeping the resolved prompt's `PromptFinalizerGuard` ensures `wait_resolved_enqueued`
+    /// waits until deferred settlement enqueues `TurnTerminal` (or a later prompt supersedes it).
+    stashed: Option<(String, TurnOutcome, bool, bool, PromptFinalizerGuard)>,
+    /// Set to `true` under `normalizer` lock once deferred settlement is claimed (cleared when
+    /// `active_turn_id` is cleared) so no new steer can race with deferred finalization.
+    settling: bool,
+}
+
 struct AcpSession {
     reported_effort: Arc<std::sync::Mutex<Option<String>>>,
     vendor: AcpVendor,
@@ -2702,7 +2714,7 @@ struct AcpSession {
     prompt_activity_tx: watch::Sender<u64>,
     turn_settled_notify: Arc<Notify>,
     steer_handoff_notify: Arc<Notify>,
-    deferred_lead_terminal: Arc<std::sync::Mutex<Option<(String, TurnOutcome, bool, bool)>>>,
+    deferred_turn: Arc<std::sync::Mutex<DeferredTurnState>>,
     process_handles: Arc<Mutex<Option<AcpProcessHandles>>>,
     publisher_task: Mutex<AbortOnDrop>,
 }
@@ -2832,10 +2844,14 @@ impl AcpSession {
                 }
                 norm.active_turn_id = Some(turn_id.clone());
                 norm.in_flight_prompt_rpcs.clear();
-                *self
-                    .deferred_lead_terminal
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                {
+                    let mut dt = self
+                        .deferred_turn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    dt.stashed = None;
+                    dt.settling = false;
+                }
                 norm.review_plan_active = plan;
                 norm.active_turn_plan = plan;
                 norm.active_turn_compacting = compacting;
@@ -3000,7 +3016,7 @@ impl AcpSession {
         let normalizer = Arc::clone(&self.normalizer);
         let turn_settled = Arc::clone(&self.turn_settled_notify);
         let steer_handoff = Arc::clone(&self.steer_handoff_notify);
-        let deferred_lead_terminal = Arc::clone(&self.deferred_lead_terminal);
+        let deferred_turn = Arc::clone(&self.deferred_turn);
         let turn_epoch = Arc::clone(&self.turn_epoch);
         let sdk = Arc::clone(&self.sdk);
         let harness_kind = self.vendor.harness_kind();
@@ -3008,6 +3024,7 @@ impl AcpSession {
         let subagent_tailers = Arc::clone(&self.subagent_tailers);
         let activity_rx = self.prompt_activity_tx.subscribe();
         tokio::spawn(async move {
+            let mut finalizer_guard = Some(finalizer_guard);
             let mut early_reject_tx = early_reject_tx;
             let mut deferred_settlement: Option<(TurnOutcome, bool, bool)> = None;
             if let Some((write_ack_rx, write_done_tx, write_state)) = write_ack {
@@ -3023,26 +3040,41 @@ impl AcpSession {
                         norm.in_flight_prompt_rpcs.remove(&rpc_id);
                         let empty = norm.active_turn_id.as_deref() == Some(turn_id.as_str())
                             && norm.in_flight_prompt_rpcs.is_empty();
+                        let mut dt = deferred_turn.lock().unwrap_or_else(|e| e.into_inner());
                         let stashed = if empty && cancelled_pre_write {
-                            deferred_lead_terminal
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                            let claimed = dt
+                                .stashed
                                 .take()
-                                .filter(|(tid, _, _, _)| tid == &turn_id)
+                                .filter(|(tid, _, _, _, _)| tid == &turn_id);
+                            if claimed.is_some() {
+                                dt.settling = true;
+                            }
+                            claimed
                         } else {
+                            if empty {
+                                // Clear any stashed EOF guard when closing on a real write fault
+                                // so `on_close` EOF waiting cannot hang on it.
+                                dt.stashed = None;
+                            }
                             None
                         };
                         (empty, stashed)
                     };
                     let _ = write_done_tx.send(Err(err));
-                    if let Some((_, deferred_outcome, deferred_plan, deferred_compacting)) =
-                        deferred
+                    if let Some((
+                        _,
+                        deferred_outcome,
+                        deferred_plan,
+                        deferred_compacting,
+                        deferred_guard,
+                    )) = deferred
                     {
                         // The queued steer was definitively cancelled pre-write (never hit the OS
-                        // pipe) after the lead RPC had already completed and handed off to it:
-                        // finalize the preserved lead completion cleanly WITHOUT closing the
-                        // healthy transport!
+                        // pipe) after an earlier prompt RPC had already completed and handed off to
+                        // it: adopt the resolved prompt's EOF barrier guard and finalize the
+                        // preserved completion cleanly WITHOUT closing the healthy transport!
                         early_reject_tx = None;
+                        finalizer_guard = Some(deferred_guard);
                         deferred_settlement =
                             Some((deferred_outcome, deferred_plan, deferred_compacting));
                     } else {
@@ -3147,23 +3179,30 @@ impl AcpSession {
                         }
                     };
 
+                    let is_rejected_steer =
+                        is_steer && (rpc_error.is_some() || outcome != TurnOutcome::Completed);
                     let (handed_off, plan, compacting) = {
                         let mut norm = normalizer.lock().await;
                         norm.in_flight_prompt_rpcs.remove(&rpc_id);
                         let still_active_same_turn = !timed_out
                             && norm.active_turn_id.as_deref() == Some(turn_id.as_str())
                             && !norm.in_flight_prompt_rpcs.is_empty();
-                        if still_active_same_turn && !is_steer {
-                            // Preserve the completed lead terminal state in case the queued steer
-                            // that we handed off to is cancelled pre-write (`FRAME_CANCELLED`).
-                            *deferred_lead_terminal
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some((
-                                turn_id.clone(),
-                                outcome.clone(),
-                                norm.active_turn_plan,
-                                norm.active_turn_compacting,
-                            ));
+                        if still_active_same_turn && !is_rejected_steer {
+                            // Preserve the latest completed prompt terminal state AND its EOF
+                            // barrier guard (for both lead and chained steers) in case the next
+                            // queued steer is cancelled pre-write (`FRAME_CANCELLED`).
+                            if let Some(guard) = finalizer_guard.take() {
+                                deferred_turn
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .stashed = Some((
+                                    turn_id.clone(),
+                                    outcome.clone(),
+                                    norm.active_turn_plan,
+                                    norm.active_turn_compacting,
+                                    guard,
+                                ));
+                            }
                         }
                         if timed_out {
                             norm.in_flight_prompt_rpcs.clear();
@@ -3281,9 +3320,11 @@ impl AcpSession {
                     norm.active_turn_id = None;
                     norm.cancel_in_progress = false;
                 }
-                *deferred_lead_terminal
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                {
+                    let mut dt = deferred_turn.lock().unwrap_or_else(|e| e.into_inner());
+                    dt.stashed = None;
+                    dt.settling = false;
+                }
                 norm.review_plan_active = false;
                 norm.active_turn_plan = false;
                 norm.active_turn_compacting = false;
@@ -3475,6 +3516,17 @@ impl AcpSession {
                     return Err(DriverError::StaleTurn {
                         expected: expected_turn_id.to_string(),
                         active: norm.active_turn_id.clone(),
+                    });
+                }
+                if self
+                    .deferred_turn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settling
+                {
+                    return Err(DriverError::StaleTurn {
+                        expected: expected_turn_id.to_string(),
+                        active: None,
                     });
                 }
                 // Reserve the steer RPC ID atomically under the same lock as `active_turn_id`
