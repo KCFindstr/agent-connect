@@ -2582,11 +2582,16 @@ fn resolve_acp_btw_mode_action(mode_state: &Value) -> DriverResult<Option<&'stat
 struct PromptFinalizerBarrierState {
     active: std::collections::HashSet<AcpRequestId>,
     awaiting_enqueue: std::collections::HashSet<AcpRequestId>,
+    /// Count of handoff waiters currently publishing `reported_events` onto the ordered queue so
+    /// EOF cannot overtake handoff usage/context events if a later steer releases `finalizer_guard`.
+    pending_handoffs: usize,
+    /// Monotonic sequence assigned in ordered SDK response arrival order (`mark_resolved`).
+    next_response_seq: u64,
 }
 
 /// Coordinates clean stdout EOF with already-resolved `session/prompt` RPCs so an ACP peer
 /// that exits immediately after replying cannot push `TransportFault("ACP stdout closed")`
-/// ahead of the turn's `TurnTerminal` in `BoundedEventPublisher`.
+/// ahead of the turn's `TurnTerminal` or handoff usage/context events in `BoundedEventPublisher`.
 #[derive(Clone, Default)]
 pub(crate) struct PromptFinalizerBarrier {
     state: Arc<std::sync::Mutex<PromptFinalizerBarrierState>>,
@@ -2606,6 +2611,16 @@ impl Drop for PromptFinalizerGuard {
     }
 }
 
+struct PromptHandoffGuard {
+    barrier: PromptFinalizerBarrier,
+}
+
+impl Drop for PromptHandoffGuard {
+    fn drop(&mut self) {
+        self.barrier.finish_handoff();
+    }
+}
+
 impl PromptFinalizerBarrier {
     fn register(&self, rpc_id: AcpRequestId) -> PromptFinalizerGuard {
         {
@@ -2618,20 +2633,45 @@ impl PromptFinalizerBarrier {
         }
     }
 
-    fn mark_resolved(&self, rpc_id: &AcpRequestId) -> bool {
+    fn hold_handoff(&self) -> PromptHandoffGuard {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_handoffs = g.pending_handoffs.saturating_add(1);
+        }
+        PromptHandoffGuard {
+            barrier: self.clone(),
+        }
+    }
+
+    fn finish_handoff(&self) {
+        let notify_now = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_handoffs = g.pending_handoffs.saturating_sub(1);
+            g.awaiting_enqueue.is_empty() && g.pending_handoffs == 0
+        };
+        if notify_now {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn mark_resolved(&self, rpc_id: &AcpRequestId) -> (bool, u64) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.next_response_seq = g.next_response_seq.saturating_add(1);
+        let seq = g.next_response_seq;
         if g.active.contains(rpc_id) {
             g.awaiting_enqueue.insert(rpc_id.clone());
-            true
+            (true, seq)
         } else {
-            false
+            (false, seq)
         }
     }
 
     fn clear_resolved(&self, rpc_id: &AcpRequestId) {
         let notify_now = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.awaiting_enqueue.remove(rpc_id) && g.awaiting_enqueue.is_empty()
+            g.awaiting_enqueue.remove(rpc_id)
+                && g.awaiting_enqueue.is_empty()
+                && g.pending_handoffs == 0
         };
         if notify_now {
             self.notify.notify_waiters();
@@ -2642,7 +2682,9 @@ impl PromptFinalizerBarrier {
         let notify_now = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.active.remove(rpc_id);
-            g.awaiting_enqueue.remove(rpc_id) && g.awaiting_enqueue.is_empty()
+            g.awaiting_enqueue.remove(rpc_id)
+                && g.awaiting_enqueue.is_empty()
+                && g.pending_handoffs == 0
         };
         if notify_now {
             self.notify.notify_waiters();
@@ -2657,7 +2699,7 @@ impl PromptFinalizerBarrier {
                 notified.as_mut().enable();
                 {
                     let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.awaiting_enqueue.is_empty() {
+                    if g.awaiting_enqueue.is_empty() && g.pending_handoffs == 0 {
                         return;
                     }
                 }
@@ -2671,13 +2713,35 @@ impl PromptFinalizerBarrier {
 #[derive(Default)]
 struct DeferredTurnState {
     /// Latest settled prompt result stashed on handoff:
-    /// `(turn_id, outcome, plan, compacting, finalizer_guard)`.
-    /// Keeping the resolved prompt's `PromptFinalizerGuard` ensures `wait_resolved_enqueued`
-    /// waits until deferred settlement enqueues `TurnTerminal` (or a later prompt supersedes it).
-    stashed: Option<(String, TurnOutcome, bool, bool, PromptFinalizerGuard)>,
+    /// `(turn_id, response_seq, outcome, plan, compacting, finalizer_guard)`.
+    /// Ordered by SDK response arrival (`response_seq`) so an older waiter finishing slower can
+    /// never overwrite a newer prompt's outcome. Keeping the resolved prompt's
+    /// `PromptFinalizerGuard` ensures `wait_resolved_enqueued` waits until deferred settlement
+    /// enqueues `TurnTerminal` (or a later prompt supersedes it).
+    stashed: Option<(String, u64, TurnOutcome, bool, bool, PromptFinalizerGuard)>,
     /// Set to `true` under `normalizer` lock once deferred settlement is claimed (cleared when
     /// `active_turn_id` is cleared) so no new steer can race with deferred finalization.
     settling: bool,
+}
+
+impl DeferredTurnState {
+    fn stash_if_newer(
+        &mut self,
+        turn_id: String,
+        response_seq: u64,
+        outcome: TurnOutcome,
+        plan: bool,
+        compacting: bool,
+        guard: PromptFinalizerGuard,
+    ) {
+        let should_replace = self
+            .stashed
+            .as_ref()
+            .is_none_or(|(prev_tid, prev_seq, ..)| prev_tid != &turn_id || response_seq > *prev_seq);
+        if should_replace {
+            self.stashed = Some((turn_id, response_seq, outcome, plan, compacting, guard));
+        }
+    }
 }
 
 struct AcpSession {
@@ -2719,12 +2783,12 @@ struct AcpSession {
     publisher_task: Mutex<AbortOnDrop>,
 }
 
-async fn wait_for_lead_prompt<F, Fut>(
-    mut rx: tokio::sync::oneshot::Receiver<DriverResult<Value>>,
+async fn wait_for_lead_prompt<T, F, Fut>(
+    mut rx: tokio::sync::oneshot::Receiver<T>,
     mut activity_rx: watch::Receiver<u64>,
     idle_timeout: Duration,
     has_pending_approval: F,
-) -> Result<Result<DriverResult<Value>, tokio::sync::oneshot::error::RecvError>, ()>
+) -> Result<Result<T, tokio::sync::oneshot::error::RecvError>, ()>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -2997,7 +3061,7 @@ impl AcpSession {
         &self,
         turn_id: String,
         rpc_id: AcpRequestId,
-        rx: tokio::sync::oneshot::Receiver<DriverResult<Value>>,
+        rx: tokio::sync::oneshot::Receiver<(u64, DriverResult<Value>)>,
         finalizer_guard: PromptFinalizerGuard,
         is_steer: bool,
         early_reject_tx: Option<tokio::sync::oneshot::Sender<DriverResult<()>>>,
@@ -3045,7 +3109,7 @@ impl AcpSession {
                             let claimed = dt
                                 .stashed
                                 .take()
-                                .filter(|(tid, _, _, _, _)| tid == &turn_id);
+                                .filter(|(tid, _, _, _, _, _)| tid == &turn_id);
                             if claimed.is_some() {
                                 dt.settling = true;
                             }
@@ -3062,6 +3126,7 @@ impl AcpSession {
                     };
                     let _ = write_done_tx.send(Err(err));
                     if let Some((
+                        _,
                         _,
                         deferred_outcome,
                         deferred_plan,
@@ -3106,6 +3171,7 @@ impl AcpSession {
                     let mut timed_out = false;
                     let mut reported_events = Vec::new();
                     let mut rpc_error: Option<DriverError> = None;
+                    let mut response_seq: u64 = 0;
                     let outcome = match wait_for_lead_prompt(
                         rx,
                         activity_rx,
@@ -3117,7 +3183,8 @@ impl AcpSession {
                     )
                     .await
                     {
-                        Ok(Ok(Ok(val))) => {
+                        Ok(Ok((seq, Ok(val)))) => {
+                            response_seq = seq;
                             let norm = normalizer.lock().await;
                             let actual_model =
                                 acp_reported_model(&val).or_else(|| norm.actual_model.clone());
@@ -3158,7 +3225,8 @@ impl AcpSession {
                             }
                             acp_stop_reason_outcome(&val)
                         }
-                        Ok(Ok(Err(err))) => {
+                        Ok(Ok((seq, Err(err)))) => {
+                            response_seq = seq;
                             let msg = err.to_string();
                             rpc_error = Some(err);
                             TurnOutcome::Failed { error_message: msg }
@@ -3181,6 +3249,7 @@ impl AcpSession {
 
                     let is_rejected_steer =
                         is_steer && (rpc_error.is_some() || outcome != TurnOutcome::Completed);
+                    let mut handoff_guard: Option<PromptHandoffGuard> = None;
                     let (handed_off, plan, compacting) = {
                         let mut norm = normalizer.lock().await;
                         norm.in_flight_prompt_rpcs.remove(&rpc_id);
@@ -3188,20 +3257,28 @@ impl AcpSession {
                             && norm.active_turn_id.as_deref() == Some(turn_id.as_str())
                             && !norm.in_flight_prompt_rpcs.is_empty();
                         if still_active_same_turn && !is_rejected_steer {
-                            // Preserve the latest completed prompt terminal state AND its EOF
-                            // barrier guard (for both lead and chained steers) in case the next
+                            // Acquire EOF handoff protection BEFORE transferring `finalizer_guard`
+                            // into `dt.stashed` so a subsequent steer releasing `finalizer_guard`
+                            // cannot let stdout EOF overtake our handoff `reported_events`!
+                            if !reported_events.is_empty() {
+                                handoff_guard =
+                                    finalizer_guard.as_ref().map(|g| g.barrier.hold_handoff());
+                            }
+                            // Preserve the latest prompt terminal state in SDK response order
+                            // (`response_seq`) along with its EOF barrier guard in case the next
                             // queued steer is cancelled pre-write (`FRAME_CANCELLED`).
                             if let Some(guard) = finalizer_guard.take() {
                                 deferred_turn
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .stashed = Some((
-                                    turn_id.clone(),
-                                    outcome.clone(),
-                                    norm.active_turn_plan,
-                                    norm.active_turn_compacting,
-                                    guard,
-                                ));
+                                    .stash_if_newer(
+                                        turn_id.clone(),
+                                        response_seq,
+                                        outcome.clone(),
+                                        norm.active_turn_plan,
+                                        norm.active_turn_compacting,
+                                        guard,
+                                    );
                             }
                         }
                         if timed_out {
@@ -3261,23 +3338,29 @@ impl AcpSession {
                         if let Some(tx) = early_reject_tx {
                             let _ = tx.send(Ok(()));
                         }
-                        // Emit usage/model updates from the superseded RPC without closing the turn,
-                        // then wake any steer caller waiting for handoff confirmation.
-                        for event in reported_events {
-                            let _ = emit_fenced_event(
-                                &control_tx,
-                                &delta_tx,
-                                true,
-                                FencedDriverEvent {
-                                    fence: fence.clone(),
-                                    thread_scope: ThreadScope::Lead,
-                                    origin: EventOrigin::LiveTurn,
-                                    emitted_at: Utc::now(),
-                                    event,
-                                },
-                            )
-                            .await;
+                        // Enqueue usage/model updates from the superseded RPC onto the ordered
+                        // publisher BEFORE releasing `handoff_guard` so immediate stdout EOF can
+                        // never place `TransportFaulted` ahead of these handoff events, then wake
+                        // any steer caller waiting for handoff confirmation.
+                        if !reported_events.is_empty() {
+                            let handoff_events: Vec<(bool, FencedDriverEvent)> = reported_events
+                                .into_iter()
+                                .map(|event| {
+                                    (
+                                        true,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Lead,
+                                            origin: EventOrigin::LiveTurn,
+                                            emitted_at: Utc::now(),
+                                            event,
+                                        },
+                                    )
+                                })
+                                .collect();
+                            let _ = pub_queue.enqueue_ordered(handoff_events);
                         }
+                        drop(handoff_guard);
                         steer_handoff.notify_waiters();
                         return;
                     }
@@ -7115,5 +7198,67 @@ mod acp_fork_tests {
             prompts_seen, 2,
             "pre-write cancelled steer must NOT have been written to server"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_turn_preserves_response_order_and_handoff_guard_blocks_eof() {
+        let barrier = PromptFinalizerBarrier::default();
+        let g1 = barrier.register(AcpRequestId::Int(1));
+        let g2 = barrier.register(AcpRequestId::Int(2));
+
+        // SDK response 1 arrives first, response 2 arrives second (monotonic `response_seq`).
+        let (t1, seq1) = barrier.mark_resolved(&AcpRequestId::Int(1));
+        let (t2, seq2) = barrier.mark_resolved(&AcpRequestId::Int(2));
+        assert!(t1 && t2 && seq2 > seq1);
+
+        // Hold a handoff guard for response 1 before transferring `g1` into `DeferredTurnState`.
+        let handoff_guard = barrier.hold_handoff();
+
+        // Simulate waiter 2 (e.g. fast RPC error) stashing BEFORE waiter 1 (slower success):
+        // waiter 1's older `seq1` must NOT overwrite waiter 2's newer `seq2` outcome!
+        let mut dt = DeferredTurnState::default();
+        dt.stash_if_newer(
+            "turn-ord".into(),
+            seq2,
+            TurnOutcome::Failed {
+                error_message: "newer failure".into(),
+            },
+            false,
+            false,
+            g2,
+        );
+        dt.stash_if_newer(
+            "turn-ord".into(),
+            seq1,
+            TurnOutcome::Completed,
+            false,
+            false,
+            g1,
+        );
+        let (_, kept_seq, kept_outcome, _, _, kept_guard) =
+            dt.stashed.take().expect("stashed entry");
+        assert_eq!(kept_seq, seq2);
+        assert_eq!(
+            kept_outcome,
+            TurnOutcome::Failed {
+                error_message: "newer failure".into()
+            }
+        );
+
+        // Dropping `kept_guard` clears `awaiting_enqueue`, yet `wait_resolved_enqueued` MUST
+        // remain blocked while `handoff_guard` is held for handoff `reported_events`!
+        drop(kept_guard);
+        let wait_fut = barrier.wait_resolved_enqueued(Duration::from_secs(2));
+        tokio::pin!(wait_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut wait_fut)
+                .await
+                .is_err(),
+            "EOF barrier must wait while handoff_guard is held"
+        );
+        drop(handoff_guard);
+        tokio::time::timeout(Duration::from_secs(1), wait_fut)
+            .await
+            .expect("EOF barrier should release once handoff_guard drops");
     }
 }

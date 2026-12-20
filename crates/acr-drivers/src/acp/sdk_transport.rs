@@ -1060,7 +1060,7 @@ impl AcpSdkClient {
         write_state: Option<Arc<AtomicU8>>,
     ) -> DriverResult<(
         oneshot::Receiver<DriverResult<()>>,
-        oneshot::Receiver<DriverResult<Value>>,
+        oneshot::Receiver<(u64, DriverResult<Value>)>,
         PromptFinalizerGuard,
     )> {
         if self.writer.is_draining() {
@@ -1081,13 +1081,13 @@ impl AcpSdkClient {
                     suppress: false,
                 },
             );
-        let (tx, rx) = oneshot::channel::<DriverResult<Value>>();
+        let (tx, rx) = oneshot::channel::<(u64, DriverResult<Value>)>();
         let barrier = prompt_barrier.clone();
         let id_for_cb = rpc_id.clone();
         if let Err(err) = prepared.on_receiving_result(move |result| async move {
             let mapped = result.map_err(map_sdk_error);
-            let tracked = barrier.mark_resolved(&id_for_cb);
-            let delivered = tx.send(mapped).is_ok();
+            let (tracked, response_seq) = barrier.mark_resolved(&id_for_cb);
+            let delivered = tx.send((response_seq, mapped)).is_ok();
             if tracked && !delivered {
                 barrier.clear_resolved(&id_for_cb);
             }
@@ -1452,7 +1452,7 @@ mod tests {
             matches!(ack, Err(DriverError::Timeout(_))),
             "pre-write cancel should return Timeout ack, got {ack:?}"
         );
-        let resp = tokio::time::timeout(Duration::from_secs(2), resp_rx)
+        let (_seq, resp) = tokio::time::timeout(Duration::from_secs(2), resp_rx)
             .await
             .expect("SDK callback must be retired promptly for pre-write cancelled request")
             .expect("resp channel");
