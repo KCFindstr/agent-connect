@@ -2742,6 +2742,50 @@ impl DeferredTurnState {
             self.stashed = Some((turn_id, response_seq, outcome, plan, compacting, guard));
         }
     }
+
+    fn take_if_newer(
+        &mut self,
+        turn_id: &str,
+        response_seq: u64,
+    ) -> Option<(TurnOutcome, bool, bool)> {
+        if response_seq == 0 {
+            return None;
+        }
+        let is_newer = self
+            .stashed
+            .as_ref()
+            .is_some_and(|(tid, stashed_seq, ..)| tid == turn_id && *stashed_seq > response_seq);
+        if is_newer {
+            self.stashed
+                .take()
+                .map(|(_, _, outcome, plan, compacting, _guard)| (outcome, plan, compacting))
+        } else {
+            None
+        }
+    }
+
+    /// Called by the last prompt waiter settling `turn_id` under the `normalizer` lock.
+    /// Marks `settling = true` to reject racing steers during finalization, adopts any stashed
+    /// outcome for `turn_id` with a strictly newer SDK `response_seq` (when `!timed_out`), and
+    /// clears `stashed`.
+    fn settle_final_outcome(
+        &mut self,
+        turn_id: &str,
+        response_seq: u64,
+        timed_out: bool,
+        outcome: TurnOutcome,
+        plan: bool,
+        compacting: bool,
+    ) -> (TurnOutcome, bool, bool) {
+        self.settling = true;
+        let adopted = if !timed_out {
+            self.take_if_newer(turn_id, response_seq)
+        } else {
+            None
+        };
+        self.stashed = None;
+        adopted.unwrap_or((outcome, plan, compacting))
+    }
 }
 
 struct AcpSession {
@@ -3154,7 +3198,7 @@ impl AcpSession {
                 }
             }
 
-            let (outcome, mut reported_events, timed_out, plan, compacting, rpc_error) =
+            let (outcome, mut reported_events, timed_out, plan, compacting, own_steer_result) =
                 if let Some((deferred_outcome, deferred_plan, deferred_compacting)) =
                     deferred_settlement
                 {
@@ -3164,7 +3208,7 @@ impl AcpSession {
                         false,
                         deferred_plan,
                         deferred_compacting,
-                        None,
+                        Ok(()),
                     )
                 } else {
                     // P1.10: Bound idle `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
@@ -3250,12 +3294,16 @@ impl AcpSession {
                     let is_rejected_steer =
                         is_steer && (rpc_error.is_some() || outcome != TurnOutcome::Completed);
                     let mut handoff_guard: Option<PromptHandoffGuard> = None;
-                    let (handed_off, plan, compacting) = {
+                    let (handed_off, final_outcome, plan, compacting) = {
                         let mut norm = normalizer.lock().await;
                         norm.in_flight_prompt_rpcs.remove(&rpc_id);
-                        let still_active_same_turn = !timed_out
-                            && norm.active_turn_id.as_deref() == Some(turn_id.as_str())
-                            && !norm.in_flight_prompt_rpcs.is_empty();
+                        let same_turn =
+                            norm.active_turn_id.as_deref() == Some(turn_id.as_str());
+                        let still_active_same_turn =
+                            !timed_out && same_turn && !norm.in_flight_prompt_rpcs.is_empty();
+                        let mut final_outcome = outcome.clone();
+                        let mut final_plan = norm.active_turn_plan;
+                        let mut final_compacting = norm.active_turn_compacting;
                         if still_active_same_turn && !is_rejected_steer {
                             // Acquire EOF handoff protection BEFORE transferring `finalizer_guard`
                             // into `dt.stashed` so a subsequent steer releasing `finalizer_guard`
@@ -3280,14 +3328,34 @@ impl AcpSession {
                                         guard,
                                     );
                             }
+                        } else if !still_active_same_turn && same_turn {
+                            // Last prompt waiter settling `turn_id`: adopt any stashed outcome
+                            // with a strictly newer SDK `response_seq` and mark `settling` before
+                            // releasing `normalizer` so racing steers cannot attach mid-settlement.
+                            let (adopted_outcome, adopted_plan, adopted_compacting) =
+                                deferred_turn
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .settle_final_outcome(
+                                        &turn_id,
+                                        response_seq,
+                                        timed_out,
+                                        outcome.clone(),
+                                        norm.active_turn_plan,
+                                        norm.active_turn_compacting,
+                                    );
+                            final_outcome = adopted_outcome;
+                            final_plan = adopted_plan;
+                            final_compacting = adopted_compacting;
                         }
                         if timed_out {
                             norm.in_flight_prompt_rpcs.clear();
                         }
                         (
                             still_active_same_turn,
-                            norm.active_turn_plan,
-                            norm.active_turn_compacting,
+                            final_outcome,
+                            final_plan,
+                            final_compacting,
                         )
                     };
 
@@ -3364,22 +3432,29 @@ impl AcpSession {
                         steer_handoff.notify_waiters();
                         return;
                     }
-                    (outcome, reported_events, timed_out, plan, compacting, rpc_error)
+                    let own_steer_result = if is_steer {
+                        if let Some(err) = rpc_error {
+                            Err(err)
+                        } else if let TurnOutcome::Failed { error_message } = &outcome {
+                            Err(DriverError::Protocol(error_message.clone()))
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    (
+                        final_outcome,
+                        reported_events,
+                        timed_out,
+                        plan,
+                        compacting,
+                        own_steer_result,
+                    )
                 };
 
             if let Some(tx) = early_reject_tx {
-                let steer_result = if is_steer {
-                    if let Some(err) = rpc_error {
-                        Err(err)
-                    } else if let TurnOutcome::Failed { error_message } = &outcome {
-                        Err(DriverError::Protocol(error_message.clone()))
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Ok(())
-                };
-                let _ = tx.send(steer_result);
+                let _ = tx.send(own_steer_result);
             }
 
             if plan && !timed_out {
@@ -7260,5 +7335,114 @@ mod acp_fork_tests {
         tokio::time::timeout(Duration::from_secs(1), wait_fut)
             .await
             .expect("EOF barrier should release once handoff_guard drops");
+    }
+
+    #[tokio::test]
+    async fn last_prompt_waiter_adopts_newer_stashed_outcome_in_both_settlement_orders() {
+        let newer_failure = TurnOutcome::Failed {
+            error_message: "lead rpc failed at seq 2".into(),
+        };
+
+        // Order 1: Waiter B (seq 2, Failed) stashes -> Waiter A (seq 1, Completed) hands off
+        // while queued steer C is in flight -> steer C cancels pre-write and claims stashed.
+        let barrier1 = PromptFinalizerBarrier::default();
+        let g1_a = barrier1.register(AcpRequestId::Int(1));
+        let g1_b = barrier1.register(AcpRequestId::Int(2));
+        let (_, seq1) = barrier1.mark_resolved(&AcpRequestId::Int(1));
+        let (_, seq2) = barrier1.mark_resolved(&AcpRequestId::Int(2));
+        assert!(seq2 > seq1);
+
+        let mut dt1 = DeferredTurnState::default();
+        dt1.stash_if_newer("turn-1".into(), seq2, newer_failure.clone(), true, false, g1_b);
+        dt1.stash_if_newer("turn-1".into(), seq1, TurnOutcome::Completed, false, false, g1_a);
+        let (_, _, claimed_outcome, claimed_plan, _, _) =
+            dt1.stashed.take().expect("steer pre-write cancel claims stashed");
+        assert_eq!(claimed_outcome, newer_failure);
+        assert!(claimed_plan);
+
+        // Order 2: Waiter B (seq 2, Failed) stashes -> queued steer C cancels pre-write BEFORE
+        // Waiter A (seq 1, Completed) acquires the normalizer -> Waiter A settles last and MUST
+        // adopt the newer stashed `Failed` outcome (and set `settling = true` while its own
+        // `finalizer_guard` keeps the EOF barrier alive).
+        let barrier2 = PromptFinalizerBarrier::default();
+        let g2_a = barrier2.register(AcpRequestId::Int(10));
+        let g2_b = barrier2.register(AcpRequestId::Int(11));
+        let (_, seq_a) = barrier2.mark_resolved(&AcpRequestId::Int(10));
+        let (_, seq_b) = barrier2.mark_resolved(&AcpRequestId::Int(11));
+        assert!(seq_b > seq_a);
+
+        let mut dt2 = DeferredTurnState::default();
+        dt2.stash_if_newer("turn-2".into(), seq_b, newer_failure.clone(), true, false, g2_b);
+        let (settled_outcome, settled_plan, settled_compacting) = dt2.settle_final_outcome(
+            "turn-2",
+            seq_a,
+            false,
+            TurnOutcome::Completed,
+            false,
+            false,
+        );
+        assert_eq!(settled_outcome, newer_failure);
+        assert!(settled_plan);
+        assert!(!settled_compacting);
+        assert!(dt2.settling, "last settling waiter must mark settling=true");
+        assert!(dt2.stashed.is_none(), "stashed entry must be cleared on settlement");
+
+        // Waiter A's own guard `g2_a` still keeps EOF barrier blocked until Waiter A enqueues
+        // `TurnTerminal` and drops `g2_a`.
+        let wait_fut = barrier2.wait_resolved_enqueued(Duration::from_secs(2));
+        tokio::pin!(wait_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut wait_fut)
+                .await
+                .is_err(),
+            "Waiter A's own guard must preserve EOF barrier after adopting stashed outcome"
+        );
+        drop(g2_a);
+        tokio::time::timeout(Duration::from_secs(1), wait_fut)
+            .await
+            .expect("EOF barrier releases once Waiter A drops its guard");
+
+        // Boundary guards: transport crash (`response_seq == 0`) and timeout (`timed_out == true`)
+        // must NOT adopt an earlier stashed `Completed` outcome, and a newer settling waiter
+        // (`seq_b > seq_a`) keeps its own outcome.
+        let barrier3 = PromptFinalizerBarrier::default();
+        let g3 = barrier3.register(AcpRequestId::Int(20));
+        let (_, s1) = barrier3.mark_resolved(&AcpRequestId::Int(20));
+        let mut dt3 = DeferredTurnState::default();
+        dt3.stash_if_newer("turn-3".into(), s1, TurnOutcome::Completed, false, false, g3);
+        let (crash_outcome, _, _) =
+            dt3.settle_final_outcome("turn-3", 0, false, TurnOutcome::Interrupted, false, false);
+        assert_eq!(crash_outcome, TurnOutcome::Interrupted);
+
+        let g4 = barrier3.register(AcpRequestId::Int(21));
+        let (_, s2) = barrier3.mark_resolved(&AcpRequestId::Int(21));
+        let mut dt4 = DeferredTurnState::default();
+        dt4.stash_if_newer("turn-4".into(), s2, TurnOutcome::Completed, false, false, g4);
+        let timeout_outcome = TurnOutcome::Failed {
+            error_message: "timed out".into(),
+        };
+        let (settled_timeout, _, _) = dt4.settle_final_outcome(
+            "turn-4",
+            s2.saturating_sub(1),
+            true,
+            timeout_outcome.clone(),
+            false,
+            false,
+        );
+        assert_eq!(settled_timeout, timeout_outcome);
+
+        let g5 = barrier3.register(AcpRequestId::Int(22));
+        let (_, s3) = barrier3.mark_resolved(&AcpRequestId::Int(22));
+        let mut dt5 = DeferredTurnState::default();
+        dt5.stash_if_newer("turn-5".into(), s3, newer_failure, false, false, g5);
+        let (newer_settled, _, _) = dt5.settle_final_outcome(
+            "turn-5",
+            s3 + 1,
+            false,
+            TurnOutcome::Completed,
+            false,
+            false,
+        );
+        assert_eq!(newer_settled, TurnOutcome::Completed);
     }
 }
