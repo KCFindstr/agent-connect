@@ -24,7 +24,7 @@ use acr_core::runtime::ThreadScope;
 use acr_drivers::btw::BtwDriverRequest;
 use acr_drivers::{
     AcpVendor, AgentDriver, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
-    GenericAcpDriver, ResumeBinding, TurnOutcome,
+    GenericAcpDriver, ResumeBinding, SubagentEvent, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -32,6 +32,14 @@ use tokio::sync::{mpsc, watch};
 
 const LIVE_CAPTURE_NDJSON: &str =
     include_str!("fixtures/grok_acp/grok_1.0.116_acp_live_capture.ndjson");
+const PLAN_AND_TOOLS_NDJSON: &str =
+    include_str!("fixtures/grok_acp/08_plan_and_tools_turn.ndjson");
+const ASK_USER_QUESTION_NDJSON: &str =
+    include_str!("fixtures/grok_acp/09_ask_user_question_turn.ndjson");
+const SUBAGENT_TURN_NDJSON: &str =
+    include_str!("fixtures/grok_acp/10_subagent_turn.ndjson");
+const CANCEL_AND_RESUME_NDJSON: &str =
+    include_str!("fixtures/grok_acp/11_cancel_and_resume.ndjson");
 
 struct CapturedEntry {
     dir: String,
@@ -755,4 +763,821 @@ async fn grok_initialize_meta_commands_are_dispatchable_before_first_prompt_and_
         !saw_spurious_error_reply,
         "releasing cancelled SDK permission responder must never send a spurious JSON-RPC error"
     );
+}
+
+fn load_fixture_ndjson(raw: &str) -> Vec<CapturedEntry> {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let v: Value = serde_json::from_str(line).expect("valid fixture json");
+            CapturedEntry {
+                dir: v["dir"].as_str().expect("dir").to_string(),
+                frame: v["frame"].clone(),
+            }
+        })
+        .collect()
+}
+
+/// Groups captured server (`dir == "in"`) frames by each client (`dir == "out"`) JSON-RPC request
+/// (`method` present), preserving the original request `id` so response remapping never alters
+/// unrelated stray response frames (e.g. `"skills-reload"`).
+fn segment_fixture_by_request(entries: &[CapturedEntry]) -> Vec<(String, Option<Value>, Vec<Value>)> {
+    let mut segments: Vec<(String, Option<Value>, Vec<Value>)> = Vec::new();
+    for entry in entries {
+        if entry.dir == "out" {
+            if let Some(method) = entry.frame.get("method").and_then(Value::as_str) {
+                segments.push((method.to_string(), entry.frame.get("id").cloned(), Vec::new()));
+            }
+        } else if entry.dir == "in" {
+            if let Some(last) = segments.last_mut() {
+                last.2.push(entry.frame.clone());
+            }
+        }
+    }
+    segments
+}
+
+fn fast_grok_launch_request(resume_binding: Option<ResumeBinding>) -> DriverLaunchRequest {
+    DriverLaunchRequest {
+        model_slug: "grok-4.7-build-fast".into(),
+        effort: Some("low".into()),
+        canonical_cwd: "/workspace/grok-probe".into(),
+        ..base_grok_launch_request(resume_binding)
+    }
+}
+
+#[tokio::test]
+async fn grok_1_0_116_plan_tools_diffs_and_structured_outputs_e2e() {
+    assert_eq!(
+        AcpVendor::Grok.base_args(),
+        vec!["agent", "--no-leader", "stdio"],
+        "Grok seats must pass --no-leader so seats do not collide on ~/.grok/leader.sock"
+    );
+
+    let entries = load_fixture_ndjson(PLAN_AND_TOOLS_NDJSON);
+    let segments = segment_fixture_by_request(&entries);
+    assert_eq!(segments.len(), 7);
+    assert_eq!(segments[0].0, "initialize");
+    assert_eq!(segments[1].0, "session/new");
+    assert_eq!(segments[2].0, "session/set_config_option");
+    assert_eq!(segments[3].0, "session/set_config_option");
+    assert_eq!(segments[4].0, "session/prompt");
+    assert_eq!(segments[5].0, "session/prompt");
+    assert_eq!(segments[6].0, "session/close");
+
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let mut line = String::new();
+        for (expected_method, orig_id, server_frames) in segments {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read client req");
+            assert!(n > 0, "expected client request `{expected_method}`");
+            let req: Value = serde_json::from_str(&line).expect("valid client jsonrpc");
+            assert_eq!(req["method"].as_str(), Some(expected_method.as_str()));
+            let req_id = req["id"].clone();
+            for mut frame in server_frames {
+                if frame.get("method").is_none()
+                    && orig_id.is_some()
+                    && frame.get("id") == orig_id.as_ref()
+                {
+                    frame["id"] = req_id.clone();
+                }
+                let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+                writer.write_all(raw.as_bytes()).await.expect("write frame");
+                writer.flush().await.expect("flush frame");
+            }
+        }
+    });
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            fast_grok_launch_request(None),
+            "1.0.116".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .expect("spawn Grok ACP session");
+
+    let fence = session.fence().clone();
+    let mut saw_plan_command = false;
+    let bootstrap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Some(ev)) =
+        tokio::time::timeout_at(bootstrap_deadline, channels.control.recv()).await
+    {
+        if let DriverEvent::CommandCatalogDiscovered { entries } = ev.event {
+            saw_plan_command = entries.iter().any(|e| e.command_id == "plan");
+            break;
+        }
+    }
+    assert!(
+        saw_plan_command,
+        "Grok must advertise native `plan` mode support even when session/new omits `modes`"
+    );
+
+    // Turn 1: todo_write + ACP `plan` + read_file
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::StartTurn {
+                client_request_id: "grok-plan-turn-1".into(),
+                prompt_text: "Create a 3-step plan and read sample.txt".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start turn 1");
+
+    let mut task_lists: Vec<Vec<String>> = Vec::new();
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline1, channels.control.recv())
+            .await
+            .expect("turn 1 timeout")
+            .expect("control open");
+        match ev.event {
+            DriverEvent::TaskListUpdated { items, .. } => {
+                task_lists.push(items.into_iter().map(|i| i.content).collect());
+            }
+            DriverEvent::TurnTerminal { outcome, .. } => {
+                assert_eq!(outcome, TurnOutcome::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    while channels.deltas.try_recv().is_ok() {}
+    assert!(
+        task_lists
+            .iter()
+            .any(|items| items == &vec!["Read sample.txt", "Compute sum", "Reply"]),
+        "expected ACP `plan` entries normalized into TaskListUpdated, got {task_lists:?}"
+    );
+
+    // Turn 2: write (whole_file=true) + search_replace (whole_file=false) + Bash (clean summary)
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::StartTurn {
+                client_request_id: "grok-tools-turn-2".into(),
+                prompt_text: "Write output.txt, edit sum=6, run echo grok-probe-ok".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start turn 2");
+
+    let mut file_edits: Vec<(String, bool, Option<String>, Option<String>)> = Vec::new();
+    let mut tool_summaries: Vec<Option<String>> = Vec::new();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::select! {
+            res = tokio::time::timeout_at(deadline2, channels.control.recv()) => {
+                let ev = res.expect("turn 2 timeout").expect("control open");
+                match ev.event {
+                    DriverEvent::FileEdited { path, whole_file, before, after, .. } => {
+                        file_edits.push((path, whole_file, before, after));
+                    }
+                    DriverEvent::TurnTerminal { outcome, .. } => {
+                        assert_eq!(outcome, TurnOutcome::Completed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Some(ev) = channels.deltas.recv() => {
+                if let DriverEvent::ToolCompleted { output_summary, .. } = ev.event {
+                    tool_summaries.push(output_summary);
+                }
+            }
+        }
+    }
+    while let Ok(ev) = channels.deltas.try_recv() {
+        if let DriverEvent::ToolCompleted { output_summary, .. } = ev.event {
+            tool_summaries.push(output_summary);
+        }
+    }
+
+    assert!(
+        file_edits
+            .iter()
+            .any(|(p, whole, _, _)| p.ends_with("output.txt") && *whole),
+        "write file creation must emit FileEdited with whole_file=true, got {file_edits:?}"
+    );
+    assert!(
+        file_edits.iter().any(|(p, whole, before, after)| {
+            p.ends_with("output.txt")
+                && !*whole
+                && before.as_deref() == Some("sum=6")
+                && after.as_deref() == Some("sum=6_ok")
+        }),
+        "search_replace partial hunk must emit FileEdited with whole_file=false, got {file_edits:?}"
+    );
+    assert!(
+        tool_summaries.iter().any(|s| {
+            s.as_deref()
+                .is_some_and(|text| text.contains("grok-probe-ok") && !text.contains("[103,"))
+        }),
+        "Bash ToolCompleted must emit clean output_for_prompt summary without byte-array JSON, got {tool_summaries:?}"
+    );
+
+    session
+        .send_fenced(&fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown");
+    drop(session);
+    server.await.expect("server exited cleanly");
+}
+
+#[tokio::test]
+async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
+    let entries = load_fixture_ndjson(ASK_USER_QUESTION_NDJSON);
+    let segments = segment_fixture_by_request(&entries);
+    assert_eq!(segments.len(), 6);
+    assert_eq!(segments[4].0, "session/prompt");
+    assert_eq!(segments[5].0, "session/close");
+
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let mut line = String::new();
+        let mut received_ask_reply: Option<Value> = None;
+
+        for (expected_method, orig_id, server_frames) in segments {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read client req");
+            assert!(n > 0, "expected client request `{expected_method}`");
+            let req: Value = serde_json::from_str(&line).expect("valid client jsonrpc");
+            assert_eq!(req["method"].as_str(), Some(expected_method.as_str()));
+            let req_id = req["id"].clone();
+
+            for mut frame in server_frames {
+                if frame.get("method").is_none()
+                    && orig_id.is_some()
+                    && frame.get("id") == orig_id.as_ref()
+                {
+                    frame["id"] = req_id.clone();
+                }
+                let is_ask_req =
+                    frame.get("method").and_then(Value::as_str) == Some("_x.ai/ask_user_question");
+                let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+                writer.write_all(raw.as_bytes()).await.expect("write frame");
+                writer.flush().await.expect("flush frame");
+
+                if is_ask_req {
+                    // Wait for the client's real JSON-RPC reply to `_x.ai/ask_user_question`!
+                    line.clear();
+                    let rn = reader
+                        .read_line(&mut line)
+                        .await
+                        .expect("read ask_user_question reply");
+                    assert!(rn > 0, "expected client reply to _x.ai/ask_user_question");
+                    received_ask_reply = Some(serde_json::from_str(&line).expect("valid reply"));
+                }
+            }
+        }
+        received_ask_reply
+    });
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            fast_grok_launch_request(None),
+            "1.0.116".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .expect("spawn Grok ACP session");
+
+    let fence = session.fence().clone();
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::StartTurn {
+                client_request_id: "grok-ask-turn-1".into(),
+                prompt_text: "Ask me A or B".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start ask turn");
+
+    let mut assistant_text = String::new();
+    let mut ask_tool_summary: Option<String> = None;
+    let mut saw_question = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::select! {
+            res = tokio::time::timeout_at(deadline, channels.control.recv()) => {
+                let ev = res.expect("ask turn timeout").expect("control open");
+                match ev.event {
+                    DriverEvent::UserInputRequested { payload } => {
+                        saw_question = true;
+                        assert_eq!(payload.questions.len(), 1);
+                        assert_eq!(payload.questions[0].question_id, "q-0");
+                        assert_eq!(payload.questions[0].prompt, "Pick A or B?");
+                        let mut answers = BTreeMap::new();
+                        answers.insert("q-0".to_string(), vec!["A".to_string()]);
+                        session
+                            .send_fenced(
+                                &fence,
+                                DriverRequest::SubmitUserInput {
+                                    native_request_id: payload.native_request_id,
+                                    answers,
+                                    contains_secret: false,
+                                },
+                            )
+                            .await
+                            .expect("submit ask_user_question answer");
+                    }
+                    DriverEvent::TurnTerminal { outcome, .. } => {
+                        assert_eq!(outcome, TurnOutcome::Completed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Some(ev) = channels.deltas.recv() => {
+                match ev.event {
+                    DriverEvent::AssistantDelta { text_delta, .. } => {
+                        assistant_text.push_str(&text_delta);
+                    }
+                    DriverEvent::ToolCompleted { succeeded: true, output_summary, .. } => {
+                        ask_tool_summary = output_summary;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    while let Ok(ev) = channels.deltas.try_recv() {
+        match ev.event {
+            DriverEvent::AssistantDelta { text_delta, .. } => assistant_text.push_str(&text_delta),
+            DriverEvent::ToolCompleted {
+                succeeded: true,
+                output_summary,
+                ..
+            } => ask_tool_summary = output_summary,
+            _ => {}
+        }
+    }
+
+    assert!(saw_question, "must emit UserInputRequested for _x.ai/ask_user_question");
+    assert!(
+        assistant_text.contains("CHOSEN:A"),
+        "expected final assistant reply CHOSEN:A, got `{assistant_text}`"
+    );
+    assert!(
+        ask_tool_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("User has answered your questions")),
+        "expected clean AskUserQuestion output_summary, got {ask_tool_summary:?}"
+    );
+
+    session
+        .send_fenced(&fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown");
+    drop(session);
+
+    let reply = server
+        .await
+        .expect("server exited cleanly")
+        .expect("server must receive reply to _x.ai/ask_user_question");
+    assert_eq!(reply["id"], serde_json::json!(0));
+    assert_eq!(
+        reply["result"],
+        serde_json::json!({
+            "outcome": "accepted",
+            "answers": { "Pick A or B?": "A" }
+        })
+    );
+}
+
+#[tokio::test]
+async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
+    let entries = load_fixture_ndjson(SUBAGENT_TURN_NDJSON);
+    let segments = segment_fixture_by_request(&entries);
+    assert_eq!(segments.len(), 6);
+    assert_eq!(segments[4].0, "session/prompt");
+    assert_eq!(segments[5].0, "session/close");
+
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let mut line = String::new();
+        for (expected_method, orig_id, server_frames) in segments {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read client req");
+            assert!(n > 0, "expected client request `{expected_method}`");
+            let req: Value = serde_json::from_str(&line).expect("valid client jsonrpc");
+            assert_eq!(req["method"].as_str(), Some(expected_method.as_str()));
+            let req_id = req["id"].clone();
+            for mut frame in server_frames {
+                // Skip unrelated stray responses (like `"skills-reload"`) so only the actual
+                // RPC response is remapped to `req_id`.
+                if frame.get("method").is_none() {
+                    if orig_id.is_some() && frame.get("id") == orig_id.as_ref() {
+                        frame["id"] = req_id.clone();
+                    } else {
+                        continue;
+                    }
+                }
+                let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+                writer.write_all(raw.as_bytes()).await.expect("write frame");
+                writer.flush().await.expect("flush frame");
+            }
+        }
+    });
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            fast_grok_launch_request(None),
+            "1.0.116".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .expect("spawn Grok ACP session");
+
+    let fence = session.fence().clone();
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::StartTurn {
+                client_request_id: "grok-subagent-turn-1".into(),
+                prompt_text: "Delegate sample.txt beta lookup to explore subagent".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start subagent turn");
+
+    let mut spawned_child_id: Option<String> = None;
+    let mut completed_summary: Option<String> = None;
+    let mut child_tools_started: Vec<(Option<String>, String, Option<String>)> = Vec::new();
+    let mut child_tools_completed: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut child_snapshot_text: Option<String> = None;
+    let mut usage_samples: Vec<i64> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::select! {
+            res = tokio::time::timeout_at(deadline, channels.control.recv()) => {
+                let ev = res.expect("subagent turn timeout").expect("control open");
+                match ev.event {
+                    DriverEvent::Subagent { event: SubagentEvent::Spawned { child_id, .. } } => {
+                        spawned_child_id = Some(child_id);
+                    }
+                    DriverEvent::Subagent { event: SubagentEvent::Completed { summary, .. } } => {
+                        completed_summary = summary;
+                    }
+                    DriverEvent::UsageReported { sample } => {
+                        usage_samples.push(sample.input_tokens);
+                    }
+                    DriverEvent::TurnTerminal { outcome, .. } => {
+                        assert_eq!(outcome, TurnOutcome::Completed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Some(ev) = channels.snapshots.recv() => {
+                if let (ThreadScope::Child { .. }, DriverEvent::AssistantSnapshot { text, .. }) =
+                    (&ev.thread_scope, ev.event)
+                {
+                    child_snapshot_text = Some(text);
+                }
+            }
+            Some(ev) = channels.deltas.recv() => {
+                match (&ev.thread_scope, ev.event) {
+                    (
+                        ThreadScope::Child { native_thread_id, .. },
+                        DriverEvent::ToolStarted { child_id, tool_name, .. },
+                    ) => {
+                        child_tools_started.push((child_id, tool_name, native_thread_id.clone()));
+                    }
+                    (
+                        ThreadScope::Child { .. },
+                        DriverEvent::ToolCompleted { child_id, output_summary, .. },
+                    ) => {
+                        child_tools_completed.push((child_id, output_summary));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    while let Ok(ev) = channels.snapshots.try_recv() {
+        if let (ThreadScope::Child { .. }, DriverEvent::AssistantSnapshot { text, .. }) =
+            (&ev.thread_scope, ev.event)
+        {
+            child_snapshot_text = Some(text);
+        }
+    }
+    while let Ok(ev) = channels.deltas.try_recv() {
+        match (&ev.thread_scope, ev.event) {
+            (
+                ThreadScope::Child {
+                    native_thread_id, ..
+                },
+                DriverEvent::ToolStarted {
+                    child_id,
+                    tool_name,
+                    ..
+                },
+            ) => child_tools_started.push((child_id, tool_name, native_thread_id.clone())),
+            (
+                ThreadScope::Child { .. },
+                DriverEvent::ToolCompleted {
+                    child_id,
+                    output_summary,
+                    ..
+                },
+            ) => child_tools_completed.push((child_id, output_summary)),
+            _ => {}
+        }
+    }
+
+    let child_id = spawned_child_id.expect("spawn_subagent must emit SubagentEvent::Spawned");
+    assert!(
+        child_tools_started.iter().any(|(cid, name, native)| {
+            cid.as_deref() == Some(child_id.as_str())
+                && name == "read_file"
+                && native.as_deref() == Some("01a294be-6dd4-78a3-bcdf-12f69e60d12b")
+        }),
+        "live child session/update ToolCall must route to ThreadScope::Child, got {child_tools_started:?}"
+    );
+    assert!(
+        child_tools_completed.iter().any(|(cid, summary)| {
+            cid.as_deref() == Some(child_id.as_str())
+                && summary
+                    .as_deref()
+                    .is_some_and(|s| s.contains("beta=2") && !s.contains("FileContent"))
+        }),
+        "live child ToolCompleted must carry clean ReadFile summary, got {child_tools_completed:?}"
+    );
+    assert_eq!(
+        completed_summary.as_deref(),
+        Some("2"),
+        "SubagentCompleted must extract clean `output` instead of raw JSON"
+    );
+    assert_eq!(child_snapshot_text.as_deref(), Some("2"));
+    assert_eq!(
+        usage_samples,
+        vec![64_121],
+        "UsageReported must fire exactly once from parent session/prompt (no child double-count)"
+    );
+
+    session
+        .send_fenced(&fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown");
+    drop(session);
+    server.await.expect("server exited cleanly");
+}
+
+#[tokio::test]
+async fn grok_1_0_116_cancel_mid_turn_and_session_resume_e2e() {
+    let entries = load_fixture_ndjson(CANCEL_AND_RESUME_NDJSON);
+    let split_idx = entries
+        .iter()
+        .position(|e| e.dir == "meta")
+        .expect("fresh_resume_process marker");
+    let cancel_entries = &entries[..split_idx];
+    let resume_entries = &entries[split_idx + 1..];
+
+    // Part A: Mid-turn `session/cancel` -> `stopReason: "cancelled"` -> `TurnOutcome::Cancelled`.
+    let cancel_segments = segment_fixture_by_request(cancel_entries);
+    // Segments: initialize, session/new, set_config(model), set_config(effort),
+    // session/prompt (frames before cancel), session/cancel (frames after cancel incl. prompt resp),
+    // session/close.
+    assert_eq!(cancel_segments.len(), 7);
+    assert_eq!(cancel_segments[4].0, "session/prompt");
+    assert_eq!(cancel_segments[5].0, "session/cancel");
+    assert_eq!(cancel_segments[6].0, "session/close");
+
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+
+    let cancel_server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let mut line = String::new();
+        let mut prompt_req_id: Option<Value> = None;
+        let mut prompt_orig_id: Option<Value> = None;
+
+        for (expected_method, orig_id, server_frames) in cancel_segments {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read client msg");
+            assert!(n > 0, "expected client `{expected_method}`");
+            let msg: Value = serde_json::from_str(&line).expect("valid client jsonrpc");
+            assert_eq!(msg["method"].as_str(), Some(expected_method.as_str()));
+            let msg_id = msg.get("id").cloned();
+            if expected_method == "session/prompt" {
+                prompt_req_id = msg_id.clone();
+                prompt_orig_id = orig_id.clone();
+            }
+            for mut frame in server_frames {
+                if frame.get("method").is_none() {
+                    if expected_method == "session/cancel"
+                        && prompt_orig_id.is_some()
+                        && frame.get("id") == prompt_orig_id.as_ref()
+                    {
+                        if let Some(pid) = prompt_req_id.clone() {
+                            frame["id"] = pid;
+                        }
+                    } else if orig_id.is_some() && frame.get("id") == orig_id.as_ref() {
+                        if let Some(mid) = msg_id.clone() {
+                            frame["id"] = mid;
+                        }
+                    }
+                }
+                let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+                writer.write_all(raw.as_bytes()).await.expect("write frame");
+                writer.flush().await.expect("flush frame");
+            }
+        }
+    });
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            fast_grok_launch_request(None),
+            "1.0.116".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .expect("spawn Grok ACP session");
+
+    let fence = session.fence().clone();
+    let cancelled_sid = fence
+        .harness_session_id
+        .clone()
+        .expect("bound session id");
+    assert_eq!(cancelled_sid, "01a294be-da87-74c2-ad9c-4a7cb05f0099");
+
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::StartTurn {
+                client_request_id: "grok-cancel-turn-1".into(),
+                prompt_text: "Write a long prime essay".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start cancel turn");
+
+    // Wait for first thought delta, then issue InterruptTurn (`session/cancel`).
+    let first_delta = tokio::time::timeout(Duration::from_secs(3), channels.deltas.recv())
+        .await
+        .expect("thought delta timeout")
+        .expect("deltas open");
+    assert!(
+        matches!(first_delta.event, DriverEvent::Thinking { .. }),
+        "expected initial thought chunk before cancel, got {:?}",
+        first_delta.event
+    );
+
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::InterruptTurn {
+                correlation_id: Some("corr-grok-cancel".into()),
+                turn_id: Some("grok-cancel-turn-1".into()),
+                target_thread: ThreadScope::Lead,
+                child_thread_lineage: Vec::new(),
+            },
+        )
+        .await
+        .expect("send session/cancel");
+
+    let mut saw_cancelled_terminal = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+        if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+            if turn_id == "grok-cancel-turn-1" {
+                assert_eq!(outcome, TurnOutcome::Cancelled);
+                saw_cancelled_terminal = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_cancelled_terminal, "cancelled turn must settle as TurnOutcome::Cancelled");
+
+    session
+        .send_fenced(&fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown cancel session");
+    drop(session);
+    cancel_server.await.expect("cancel server exited cleanly");
+
+    // Part B: Fresh process `session/resume` (response omits top-level `sessionId`, zero replay).
+    let resume_segments = segment_fixture_by_request(resume_entries);
+    assert_eq!(resume_segments.len(), 3);
+    assert_eq!(resume_segments[0].0, "initialize");
+    assert_eq!(resume_segments[1].0, "session/resume");
+    assert_eq!(resume_segments[2].0, "session/close");
+
+    let (client_in2, server_in2) = tokio::io::duplex(256 * 1024);
+    let (server_out2, client_out2) = tokio::io::duplex(256 * 1024);
+
+    let resume_server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in2);
+        let mut writer = server_out2;
+        let mut line = String::new();
+        for (expected_method, orig_id, server_frames) in resume_segments {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read resume req");
+            assert!(n > 0, "expected resume `{expected_method}`");
+            let req: Value = serde_json::from_str(&line).expect("valid resume jsonrpc");
+            assert_eq!(req["method"].as_str(), Some(expected_method.as_str()));
+            let req_id = req["id"].clone();
+            for mut frame in server_frames {
+                if frame.get("method").is_none()
+                    && orig_id.is_some()
+                    && frame.get("id") == orig_id.as_ref()
+                {
+                    frame["id"] = req_id.clone();
+                }
+                let raw = format!("{}\n", serde_json::to_string(&frame).unwrap());
+                writer.write_all(raw.as_bytes()).await.expect("write frame");
+                writer.flush().await.expect("flush frame");
+            }
+        }
+    });
+
+    let resume = ResumeBinding {
+        harness_session_id: "01a294bd-f204-7e31-8eee-32cba1a6be6a".into(),
+        canonical_cwd: "/workspace/grok-probe".into(),
+        trust_profile: TrustProfile::UserTrusted,
+        fork_session: false,
+        claude_fork: None,
+    };
+    let (resumed, mut resumed_channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            DriverLaunchRequest {
+                canonical_cwd: "/workspace/grok-probe".into(),
+                ..base_grok_launch_request(Some(resume))
+            },
+            "1.0.116".into(),
+            2,
+            client_out2,
+            client_in2,
+            None,
+        )
+        .await
+        .expect("session/resume without top-level sessionId must succeed");
+
+    let resumed_fence = resumed.fence().clone();
+    assert_eq!(
+        resumed_fence.harness_session_id.as_deref(),
+        Some("01a294bd-f204-7e31-8eee-32cba1a6be6a")
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while !*resumed_channels.startup_done.borrow() {
+            if resumed_channels.startup_done.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    while let Ok(ev) = resumed_channels.deltas.try_recv() {
+        panic!("session/resume must emit zero replayed deltas, got {:?}", ev.event);
+    }
+
+    resumed
+        .send_fenced(&resumed_fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown resumed session");
+    drop(resumed);
+    resume_server.await.expect("resume server exited cleanly");
 }

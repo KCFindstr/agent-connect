@@ -1223,11 +1223,112 @@ pub fn build_acp_permission_cancelled_reply(id: AcpRequestId) -> AcpResponse<Val
     }
 }
 
+/// Live-verified `_x.ai/ask_user_question` server-initiated JSON-RPC request payload (Grok ACP).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrokAskUserQuestionParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<GrokAskUserQuestionItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrokAskUserQuestionItem {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<GrokAskUserQuestionOption>,
+    #[serde(default)]
+    pub multi_select: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrokAskUserQuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Stored metadata for one live Grok `_x.ai/ask_user_question` prompt so `SubmitUserInput`
+/// maps positional `q-N` IDs back to the exact original question text.
+#[derive(Debug, Clone)]
+pub struct PendingGrokQuestion {
+    pub question_id: String,
+    pub question_text: String,
+    pub multi_select: bool,
+}
+
+/// Builds a fail-closed cancelled reply for Grok `_x.ai/ask_user_question`.
+pub fn build_grok_ask_user_cancelled_reply(id: AcpRequestId) -> AcpResponse<Value> {
+    AcpResponse {
+        jsonrpc: "2.0",
+        id,
+        result: json!({ "outcome": "cancelled" }),
+    }
+}
+
+/// Validates `SubmitUserInput` answers against a pending Grok `_x.ai/ask_user_question` request
+/// and builds the live-verified `{ "outcome": "accepted", "answers": { ... } }` reply payload.
+pub fn build_grok_ask_user_reply(
+    questions: &[PendingGrokQuestion],
+    answers: &BTreeMap<String, Vec<String>>,
+) -> DriverResult<Value> {
+    if answers.is_empty() {
+        return Err(DriverError::InvalidApprovalChoice(
+            "provide an answer for each Grok question".into(),
+        ));
+    }
+    let mut answer_map = serde_json::Map::new();
+    for (qid, vals) in answers {
+        let Some(q) = questions.iter().find(|q| q.question_id == *qid) else {
+            return Err(DriverError::InvalidApprovalChoice(format!(
+                "unknown Grok question id `{qid}`"
+            )));
+        };
+        if q.multi_select {
+            if vals.is_empty() {
+                return Err(DriverError::InvalidApprovalChoice(format!(
+                    "multi-select Grok question `{qid}` requires at least one selection"
+                )));
+            }
+            answer_map.insert(q.question_text.clone(), Value::String(vals.join(", ")));
+        } else {
+            if vals.len() > 1 {
+                return Err(DriverError::InvalidApprovalChoice(format!(
+                    "single-select Grok question `{qid}` received {} answers",
+                    vals.len()
+                )));
+            }
+            answer_map.insert(
+                q.question_text.clone(),
+                Value::String(vals.first().cloned().unwrap_or_default()),
+            );
+        }
+    }
+    if !questions
+        .iter()
+        .all(|q| answers.contains_key(&q.question_id))
+    {
+        return Err(DriverError::InvalidApprovalChoice(
+            "missing answer for one or more Grok questions".into(),
+        ));
+    }
+    Ok(json!({
+        "outcome": "accepted",
+        "answers": answer_map,
+    }))
+}
+
 /// Live tracked pending ACP permission request with lock-free revocation (`P0.4`).
 #[derive(Debug, Clone)]
 pub struct PendingAcpPermission {
     pub options: Vec<AcpPermissionOption>,
     pub is_question: bool,
+    /// Present when this entry originated from Grok's `_x.ai/ask_user_question` JSON-RPC request.
+    pub ask_user_questions: Option<Vec<PendingGrokQuestion>>,
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub claimed: bool,
 }
@@ -1431,6 +1532,8 @@ pub struct ActiveAcpSubagent {
     pub launch_ack_received: bool,
     /// True while a reusable async child is parked in idle/sleeping standby between lead turns.
     pub is_idle: bool,
+    /// Optional launch description (used to correlate Grok `subagent_spawned` notifications).
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1649,6 +1752,10 @@ pub struct AcpNormalizerState {
     /// Active ACP subagent tool calls (`toolCallId` -> lifecycle metadata) so `tool_call_update`
     /// never leaks orphaned `ToolCompleted` cards on launch acknowledgments.
     pub active_subagents: BTreeMap<String, ActiveAcpSubagent>,
+    /// Active Grok subagent child `sessionId` -> parent `spawn_subagent` `toolCallId` (`child_id`),
+    /// populated from `_x.ai/session_notification` (`subagent_spawned`) so live child
+    /// `session/update` frames route to `ThreadScope::Child` instead of being dropped.
+    pub grok_child_sessions: HashMap<String, String>,
     /// Queued Antigravity subagent transcript tailing requests drained by `acp/mod.rs`.
     pub subagent_transcript_requests: Vec<super::subagent_transcript::AgySubagentTranscriptRequest>,
     /// Queued Antigravity async launch ACKs `(child_id, authoritative_conversation_id)` drained
@@ -1941,6 +2048,243 @@ pub fn normalize_acp_frame(
     let params = frame.params.as_ref().unwrap_or(&Value::Null);
     let now = Utc::now();
 
+    if method == "_x.ai/ask_user_question" {
+        let Some(req_id) = &frame.id else {
+            return out;
+        };
+        let Ok(parsed) = serde_json::from_value::<GrokAskUserQuestionParams>(params.clone()) else {
+            out.immediate_replies
+                .push(build_grok_ask_user_cancelled_reply(req_id.clone()));
+            return out;
+        };
+        let Some(bound) = state.bound_session_id.as_deref() else {
+            out.immediate_replies
+                .push(build_grok_ask_user_cancelled_reply(req_id.clone()));
+            return out;
+        };
+        let (child_id, thread_scope) = if parsed.session_id == bound {
+            (None, ThreadScope::Lead)
+        } else if let Some(cid) = state.grok_child_sessions.get(&parsed.session_id).cloned() {
+            (
+                Some(cid.clone()),
+                ThreadScope::Child {
+                    child_id: cid,
+                    native_thread_id: Some(parsed.session_id.clone()),
+                },
+            )
+        } else {
+            out.immediate_replies
+                .push(build_grok_ask_user_cancelled_reply(req_id.clone()));
+            return out;
+        };
+
+        let native_id = NativeRequestId::from(req_id);
+        let has_valid_questions = !parsed.questions.is_empty()
+            && parsed.questions.len() <= 32
+            && parsed
+                .questions
+                .iter()
+                .all(|q| !q.question.trim().is_empty());
+        if state.quarantining_load_replay
+            || state.cancel_in_progress
+            || !has_valid_questions
+            || !state.record_seen_permission_id(&native_id)
+            || state.pending_permissions.len() >= MAX_PENDING_ACP_PERMISSIONS
+        {
+            out.immediate_replies
+                .push(build_grok_ask_user_cancelled_reply(req_id.clone()));
+            return out;
+        }
+
+        let mut pending_questions = Vec::with_capacity(parsed.questions.len());
+        let mut ui_questions = Vec::with_capacity(parsed.questions.len());
+        for (idx, item) in parsed.questions.iter().enumerate() {
+            let question_id = format!("q-{idx}");
+            let multi_select = item.multi_select.unwrap_or(false);
+            pending_questions.push(PendingGrokQuestion {
+                question_id: question_id.clone(),
+                question_text: item.question.clone(),
+                multi_select,
+            });
+            ui_questions.push(acr_core::runtime::InteractiveQuestion {
+                question_id,
+                prompt: redact_sensitive_text(&item.question),
+                options: item
+                    .options
+                    .iter()
+                    .take(32)
+                    .map(|opt| acr_core::runtime::InteractiveQuestionOption {
+                        id: opt.label.clone(),
+                        label: redact_sensitive_text(&opt.label),
+                        description: opt.description.as_deref().map(redact_sensitive_text),
+                    })
+                    .collect(),
+                multi_select,
+                allow_freeform: true,
+                is_secret: false,
+                optional: false,
+                default_answers: Vec::new(),
+                rules: None,
+            });
+        }
+
+        let title = ui_questions
+            .first()
+            .map(|q| q.prompt.clone())
+            .unwrap_or_else(|| "Question from agent".into());
+        let (origin, turn_id) = if let Some(tid) = &state.active_turn_id {
+            (EventOrigin::LiveTurn, Some(tid.clone()))
+        } else {
+            let wake_id = state.ensure_detached_wake_id(&parsed.session_id);
+            (EventOrigin::AutonomousWake, Some(wake_id))
+        };
+
+        state.pending_permissions.insert(
+            native_id.clone(),
+            PendingAcpPermission {
+                options: Vec::new(),
+                is_question: true,
+                ask_user_questions: Some(pending_questions),
+                revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                claimed: false,
+            },
+        );
+
+        out.events.push((
+            true,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope,
+                origin,
+                emitted_at: now,
+                event: DriverEvent::UserInputRequested {
+                    payload: crate::protocol::UserInputRequestPayload {
+                        native_request_id: native_id,
+                        child_id,
+                        thread_id: Some(parsed.session_id),
+                        turn_id,
+                        title,
+                        questions: ui_questions,
+                        deadline_at: None,
+                    },
+                },
+            },
+        ));
+        return out;
+    }
+
+    if method == "_x.ai/session_notification" && frame.id.is_none() {
+        let Some(bound) = state.bound_session_id.as_deref() else {
+            return out;
+        };
+        let notif_sid = params.get("sessionId").and_then(Value::as_str);
+        if notif_sid != Some(bound) || state.quarantining_load_replay {
+            return out;
+        }
+        let Some(update) = params.get("update") else {
+            return out;
+        };
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("subagent_spawned") => {
+                let child_sid = update
+                    .get("child_session_id")
+                    .or_else(|| update.get("subagent_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(child_sid) = child_sid {
+                    let desc = update
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let matched_key = state
+                        .active_subagents
+                        .iter()
+                        .find(|(_, sub)| {
+                            sub.conversation_id.is_none()
+                                && desc.is_some()
+                                && sub.description.as_deref().map(str::trim) == desc
+                        })
+                        .or_else(|| {
+                            state
+                                .active_subagents
+                                .iter()
+                                .find(|(_, sub)| sub.conversation_id.is_none())
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(tool_call_id) = matched_key {
+                        if let Some(sub) = state.active_subagents.get_mut(&tool_call_id) {
+                            sub.conversation_id = Some(child_sid.to_owned());
+                            sub.authoritative_conversation_id = Some(child_sid.to_owned());
+                        }
+                        if state.grok_child_sessions.len() < 64 {
+                            state
+                                .grok_child_sessions
+                                .insert(child_sid.to_owned(), tool_call_id);
+                        }
+                    }
+                }
+            }
+            Some("subagent_finished") => {
+                let child_sid = update
+                    .get("child_session_id")
+                    .or_else(|| update.get("subagent_id"))
+                    .and_then(Value::as_str);
+                if let Some(child_id) = child_sid.and_then(|s| state.grok_child_sessions.remove(s))
+                {
+                    if state
+                        .active_subagents
+                        .get(&child_id)
+                        .is_some_and(|s| s.is_async_launch)
+                    {
+                        state.active_subagents.remove(&child_id);
+                        let origin = if state.active_turn_id.is_some() {
+                            EventOrigin::LiveTurn
+                        } else {
+                            EventOrigin::AutonomousWake
+                        };
+                        let output = update
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(redact_sensitive_text);
+                        if let Some(ref reply_text) = output {
+                            let child_turn_id = state
+                                .active_turn_id
+                                .clone()
+                                .unwrap_or_else(|| format!("acp-child-{child_id}"));
+                            out.events.push((
+                                false,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Child {
+                                        child_id: child_id.clone(),
+                                        native_thread_id: child_sid.map(str::to_owned),
+                                    },
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::AssistantSnapshot {
+                                        turn_id: child_turn_id,
+                                        item_id: Some(format!("acp-async-{child_id}")),
+                                        text: reply_text.clone(),
+                                        truncated: false,
+                                    },
+                                },
+                            ));
+                        }
+                        out.events.push(acp_child_completed(
+                            fence, origin, now, child_id, output,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        return out;
+    }
+
     if method.starts_with("_x.ai/") || method.starts_with("_auth/") {
         return out;
     }
@@ -2066,6 +2410,7 @@ pub fn normalize_acp_frame(
             PendingAcpPermission {
                 options: parsed.options.clone(),
                 is_question,
+                ask_user_questions: None,
                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 claimed: false,
             },
@@ -2207,11 +2552,27 @@ pub fn normalize_acp_frame(
             return out;
         };
 
-        // P0.5: Ignore unbound or foreign-session `session/update` notifications!
+        // P0.5: Route tracked Grok child subagent sessions to `ThreadScope::Child`, and ignore
+        // unbound or foreign-session `session/update` notifications!
         let Some(bound) = state.bound_session_id.as_deref() else {
             return out;
         };
         if update_params.session_id != bound {
+            if let Some(child_id) = state
+                .grok_child_sessions
+                .get(&update_params.session_id)
+                .cloned()
+            {
+                normalize_grok_child_session_update(
+                    fence,
+                    state,
+                    &child_id,
+                    &update_params.session_id,
+                    update_params.update,
+                    now,
+                    &mut out,
+                );
+            }
             return out;
         }
 
@@ -2306,12 +2667,16 @@ pub fn normalize_acp_frame(
                     format!("acp-replay-{}", update_params.session_id)
                 };
                 if status.as_deref() == Some("completed") {
+                    let is_search_replace = name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
                     let emitted = acp_file_edits(
                         fence,
                         &turn_id,
                         origin,
                         now,
                         content.as_ref(),
+                        is_search_replace,
                         &mut out.events,
                     );
                     if emitted == 0 && state.is_antigravity {
@@ -2599,6 +2964,11 @@ pub fn normalize_acp_frame(
                         } else {
                             None
                         };
+                        let launch_desc = effective_input
+                            .and_then(|v| v.get("description").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
                         state.active_subagents.insert(
                             tool_call_id.clone(),
                             ActiveAcpSubagent {
@@ -2607,6 +2977,7 @@ pub fn normalize_acp_frame(
                                 authoritative_conversation_id: conversation_id.clone(),
                                 launch_ack_received: ack_received,
                                 is_idle: false,
+                                description: launch_desc,
                             },
                         );
                         if state.is_antigravity
@@ -2821,6 +3192,12 @@ pub fn normalize_acp_frame(
                         }
                         let redacted_val = raw_output.as_ref().map(redact_json_value);
                         let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
+                        let output_summary = acp_tool_completed_summary(
+                            state.vendor,
+                            raw_output.as_ref(),
+                            content.as_ref(),
+                            redacted_out,
+                        );
                         let fallback_content_val = if redacted_val.is_none() {
                             content.as_ref().map(redact_json_value)
                         } else {
@@ -2830,7 +3207,7 @@ pub fn normalize_acp_frame(
                             .parse_output(
                                 title.as_deref().unwrap_or_default(),
                                 redacted_val.as_ref().or(fallback_content_val.as_ref()),
-                                redacted_out.as_deref(),
+                                output_summary.as_deref(),
                             );
                         out.events.push((
                             false,
@@ -2844,7 +3221,7 @@ pub fn normalize_acp_frame(
                                     child_id: None,
                                     tool_call_id,
                                     succeeded: tc_succeeded,
-                                    output_summary: redacted_out,
+                                    output_summary,
                                     parsed_output,
                                 },
                             },
@@ -3063,12 +3440,14 @@ pub fn normalize_acp_frame(
                         },
                     ));
                 }
-                if matches!(
+                let removed_card = if matches!(
                     status.as_deref(),
                     Some("completed" | "failed" | "cancelled")
                 ) {
-                    state.started_tool_cards.remove(&tool_call_id);
-                }
+                    state.started_tool_cards.remove(&tool_call_id)
+                } else {
+                    None
+                };
                 let raw_content = content;
                 let diff_content = raw_content.as_ref().filter(|c| acp_has_diff(c)).cloned();
                 let st = status.as_deref();
@@ -3196,12 +3575,17 @@ pub fn normalize_acp_frame(
                         }
                     }
                     if st == "completed" {
+                        let is_search_replace = name
+                            .as_deref()
+                            .or_else(|| removed_card.as_ref().and_then(|c| c.name.as_deref()))
+                            .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
                         let emitted = acp_file_edits(
                             fence,
                             &turn_id,
                             origin,
                             now,
                             diff_content.as_ref().or(pending_diff.as_ref()),
+                            is_search_replace,
                             &mut out.events,
                         );
                         if emitted == 0 {
@@ -3221,6 +3605,12 @@ pub fn normalize_acp_frame(
                     if !card_already_settled {
                         let redacted_val = raw_output.as_ref().map(redact_json_value);
                         let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
+                        let output_summary = acp_tool_completed_summary(
+                            state.vendor,
+                            raw_output.as_ref(),
+                            raw_content.as_ref(),
+                            redacted_out,
+                        );
                         let fallback_content_val = if redacted_val.is_none() {
                             raw_content.as_ref().map(redact_json_value)
                         } else {
@@ -3230,7 +3620,7 @@ pub fn normalize_acp_frame(
                             .parse_output(
                                 title.as_deref().unwrap_or_default(),
                                 redacted_val.as_ref().or(fallback_content_val.as_ref()),
-                                redacted_out.as_deref(),
+                                output_summary.as_deref(),
                             );
                         out.events.push((
                             false,
@@ -3244,7 +3634,7 @@ pub fn normalize_acp_frame(
                                     child_id: None,
                                     tool_call_id,
                                     succeeded: st == "completed",
-                                    output_summary: redacted_out,
+                                    output_summary,
                                     parsed_output,
                                 },
                             },
@@ -3653,8 +4043,10 @@ fn is_acp_async_subagent_launch(
         return true;
     }
     raw_input.and_then(Value::as_object).is_some_and(|obj| {
-        (obj.contains_key("Role") || obj.contains_key("role"))
-            && (obj.contains_key("TypeName") || obj.contains_key("type_name"))
+        obj.get("background").and_then(Value::as_bool) == Some(true)
+            || obj.get("run_in_background").and_then(Value::as_bool) == Some(true)
+            || ((obj.contains_key("Role") || obj.contains_key("role"))
+                && (obj.contains_key("TypeName") || obj.contains_key("type_name")))
     })
 }
 
@@ -3703,6 +4095,278 @@ fn extract_acp_subagent_metadata(
     (nickname, role_label)
 }
 
+fn extract_grok_structured_raw_output(out: &Value) -> Option<&str> {
+    if let Some(kind) = out.get("type").and_then(Value::as_str) {
+        let candidate = match kind {
+            "Bash" => out.get("output_for_prompt").and_then(Value::as_str),
+            "SubagentCompleted" => out.get("output").and_then(Value::as_str),
+            "SearchReplace" => out
+                .pointer("/EditsApplied/tool_output_for_prompt_concise")
+                .or_else(|| out.pointer("/EditsApplied/tool_output_for_prompt"))
+                .and_then(Value::as_str),
+            "ReadFile" => out
+                .pointer("/FileContent/content_concise")
+                .or_else(|| out.pointer("/FileContent/content"))
+                .and_then(Value::as_str),
+            "Todo" => out
+                .pointer("/TodosUpdated/summary_for_prompt")
+                .and_then(Value::as_str),
+            "AskUserQuestion" => out
+                .pointer("/UserAnswered/message")
+                .and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(s) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s);
+        }
+    }
+    if out.get("error").is_some() {
+        if let Some(msg) = out
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(msg);
+        }
+    }
+    None
+}
+
+fn acp_tool_completed_summary(
+    vendor: super::AcpVendor,
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+    fallback_redacted_out: Option<String>,
+) -> Option<String> {
+    if raw_output
+        .and_then(extract_grok_structured_raw_output)
+        .is_some()
+        || vendor == super::AcpVendor::Grok
+    {
+        extract_acp_tool_output_summary(raw_output, content).or(fallback_redacted_out)
+    } else {
+        fallback_redacted_out
+    }
+}
+
+fn normalize_grok_child_session_update(
+    fence: &SessionFence,
+    state: &AcpNormalizerState,
+    child_id: &str,
+    child_session_id: &str,
+    update: AcpSessionUpdate,
+    now: DateTime<Utc>,
+    out: &mut AcpNormalizeOutput,
+) {
+    if state.quarantining_load_replay {
+        return;
+    }
+    let origin = if state.active_turn_id.is_some() {
+        EventOrigin::LiveTurn
+    } else {
+        EventOrigin::AutonomousWake
+    };
+    let turn_id = state
+        .active_turn_id
+        .clone()
+        .unwrap_or_else(|| format!("acp-child-{child_id}"));
+    let thread_scope = ThreadScope::Child {
+        child_id: child_id.to_owned(),
+        native_thread_id: Some(child_session_id.to_owned()),
+    };
+
+    match update {
+        AcpSessionUpdate::AgentMessageChunk { content } => {
+            if let Some(text) = content.get("text").and_then(Value::as_str) {
+                out.events.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::AssistantDelta {
+                            turn_id,
+                            child_id: Some(child_id.to_owned()),
+                            item_id: None,
+                            text_delta: text.to_string(),
+                        },
+                    },
+                ));
+            }
+        }
+        AcpSessionUpdate::AgentThoughtChunk { content } => {
+            if let Some(text) = content.get("text").and_then(Value::as_str) {
+                out.events.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::Thinking {
+                            turn_id,
+                            child_id: Some(child_id.to_owned()),
+                            item_id: None,
+                            text: text.to_string(),
+                            snapshot: false,
+                        },
+                    },
+                ));
+            }
+        }
+        AcpSessionUpdate::ToolCall {
+            tool_call_id,
+            name,
+            args,
+            title,
+            kind,
+            raw_input,
+            locations,
+            status,
+            content,
+            raw_output,
+            meta,
+        } => {
+            let xai_tool = meta.as_ref().and_then(|m| m.get("x.ai/tool"));
+            let name = name.or_else(|| {
+                xai_tool
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            let kind = kind.or_else(|| {
+                xai_tool
+                    .and_then(|t| t.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            let tool_name = title
+                .clone()
+                .or_else(|| name.clone())
+                .or_else(|| kind.clone())
+                .unwrap_or_else(|| "tool".to_string());
+            let input = raw_input
+                .as_ref()
+                .or(args.as_ref())
+                .map(redact_json_value)
+                .unwrap_or(Value::Null);
+            let parsed_command = Some(
+                crate::tool_parser::acp_tool_parser(state.vendor).parse_command(
+                    &crate::tool_parser::ToolCommandContext {
+                        tool_name: &tool_name,
+                        native_name: name.as_deref(),
+                        title: title.as_deref(),
+                        category: kind.as_deref(),
+                        input: &input,
+                        locations: locations.as_ref(),
+                    },
+                ),
+            );
+            out.events.push((
+                false,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: thread_scope.clone(),
+                    origin,
+                    emitted_at: now,
+                    event: DriverEvent::ToolStarted {
+                        turn_id: turn_id.clone(),
+                        child_id: Some(child_id.to_owned()),
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        input,
+                        category: kind,
+                        parsed_command,
+                    },
+                },
+            ));
+            out.events.push(acp_child_updated(
+                fence,
+                origin,
+                now,
+                child_id.to_owned(),
+                "Running".to_string(),
+                Some(tool_name),
+                Some(acr_core::domain::SubagentLifecycleState::Running),
+            ));
+            if let Some(st) = status
+                .as_deref()
+                .filter(|s| matches!(*s, "completed" | "failed" | "cancelled"))
+            {
+                let output_summary =
+                    extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref());
+                let redacted_val = raw_output.as_ref().map(redact_json_value);
+                let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
+                    .parse_output(
+                        title.as_deref().unwrap_or_default(),
+                        redacted_val.as_ref(),
+                        output_summary.as_deref(),
+                    );
+                out.events.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::ToolCompleted {
+                            turn_id,
+                            child_id: Some(child_id.to_owned()),
+                            tool_call_id,
+                            succeeded: st == "completed",
+                            output_summary,
+                            parsed_output,
+                        },
+                    },
+                ));
+            }
+        }
+        AcpSessionUpdate::ToolCallUpdate {
+            tool_call_id,
+            status,
+            title,
+            raw_output,
+            content,
+            ..
+        } => {
+            if let Some(st) = status
+                .as_deref()
+                .filter(|s| matches!(*s, "completed" | "failed" | "cancelled"))
+            {
+                let output_summary =
+                    extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref());
+                let redacted_val = raw_output.as_ref().map(redact_json_value);
+                let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
+                    .parse_output(
+                        title.as_deref().unwrap_or_default(),
+                        redacted_val.as_ref(),
+                        output_summary.as_deref(),
+                    );
+                out.events.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::ToolCompleted {
+                            turn_id,
+                            child_id: Some(child_id.to_owned()),
+                            tool_call_id,
+                            succeeded: st == "completed",
+                            output_summary,
+                            parsed_output,
+                        },
+                    },
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_acp_tool_output_summary(
     raw_output: Option<&Value>,
     content: Option<&Value>,
@@ -3710,26 +4374,21 @@ fn extract_acp_tool_output_summary(
     const MAX_SUMMARY_BYTES: usize = 4096;
     let mut text = String::new();
     if let Some(out) = raw_output {
-        match out {
-            Value::Null => {}
-            Value::String(s) => {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    crate::protocol::append_bounded_text(
-                        &mut text,
-                        &redact_sensitive_text(trimmed),
-                        MAX_SUMMARY_BYTES,
-                    );
-                }
+        if let Value::String(s) = out {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                crate::protocol::append_bounded_text(
+                    &mut text,
+                    &redact_sensitive_text(trimmed),
+                    MAX_SUMMARY_BYTES,
+                );
             }
-            Value::Object(map) if map.is_empty() => {}
-            Value::Array(arr) if arr.is_empty() => {}
-            other => {
-                let rendered = redact_json_value(other).to_string();
-                if !rendered.trim().is_empty() {
-                    crate::protocol::append_bounded_text(&mut text, &rendered, MAX_SUMMARY_BYTES);
-                }
-            }
+        } else if let Some(structured) = extract_grok_structured_raw_output(out) {
+            crate::protocol::append_bounded_text(
+                &mut text,
+                &redact_sensitive_text(structured),
+                MAX_SUMMARY_BYTES,
+            );
         }
     }
     if text.is_empty() {
@@ -3770,6 +4429,25 @@ fn extract_acp_tool_output_summary(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(out) = raw_output {
+            match out {
+                Value::Null | Value::String(_) => {}
+                Value::Object(map) if map.is_empty() => {}
+                Value::Array(arr) if arr.is_empty() => {}
+                other => {
+                    let rendered = redact_json_value(other).to_string();
+                    if !rendered.trim().is_empty() {
+                        crate::protocol::append_bounded_text(
+                            &mut text,
+                            &rendered,
+                            MAX_SUMMARY_BYTES,
+                        );
+                    }
+                }
             }
         }
     }
@@ -3939,6 +4617,7 @@ pub fn drain_active_subagent_events(
 ) -> Vec<(bool, FencedDriverEvent)> {
     state.pending_subagent_stops.clear();
     if state.active_subagents.is_empty() {
+        state.grok_child_sessions.clear();
         return Vec::new();
     }
     let summary = match outcome {
@@ -3979,6 +4658,9 @@ pub fn drain_active_subagent_events(
             summary.clone(),
         ));
     }
+    state
+        .grok_child_sessions
+        .retain(|_, child_id| state.active_subagents.contains_key(child_id));
     events
 }
 
@@ -4392,6 +5074,7 @@ fn acp_file_edits(
     origin: EventOrigin,
     now: chrono::DateTime<Utc>,
     content: Option<&Value>,
+    is_search_replace: bool,
     events: &mut Vec<(bool, FencedDriverEvent)>,
 ) -> usize {
     let mut emitted = 0;
@@ -4408,8 +5091,16 @@ fn acp_file_edits(
             continue;
         };
         let path = strip_windows_uri_leading_slash(raw_path);
-        let before = diff["oldText"].as_str().map(crate::edit_report::content);
+        let old_text = diff["oldText"].as_str();
+        let before = old_text.map(crate::edit_report::content);
         let after = diff["newText"].as_str().map(crate::edit_report::content);
+        let has_hunk_meta = diff.pointer("/_meta/old_line").is_some()
+            || diff
+                .pointer("/_meta/details")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+        let whole_file =
+            !(has_hunk_meta && (old_text.is_some_and(|s| !s.is_empty()) || is_search_replace));
         events.push((
             true,
             FencedDriverEvent {
@@ -4423,7 +5114,7 @@ fn acp_file_edits(
                     before,
                     after,
                     patch: None,
-                    whole_file: true,
+                    whole_file,
                     change_kind: None,
                     old_path: None,
                 },

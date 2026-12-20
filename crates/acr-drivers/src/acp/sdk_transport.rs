@@ -122,11 +122,25 @@ type InboundFrameQueue = Arc<StdMutex<VecDeque<(usize, OwnedSemaphorePermit)>>>;
 
 pub(crate) enum PendingPermissionResponder {
     /// Fresh SDK responder not yet consumed.
-    Sdk(v1::Responder<Value>),
+    Sdk {
+        responder: v1::Responder<Value>,
+        is_ask_user: bool,
+    },
     /// Previous attempt consumed the SDK responder but was cancelled BEFORE `FRAME_WRITING`
     /// (zero bytes hit the OS pipe); retries serialize the JSON-RPC 2.0 response directly through
     /// `NdjsonWriterHandle` using the preserved `AcpRequestId`.
-    RetryableDirect(AcpRequestId),
+    RetryableDirect {
+        rpc_id: AcpRequestId,
+        is_ask_user: bool,
+    },
+}
+
+fn cancelled_responder_payload(is_ask_user: bool) -> Value {
+    if is_ask_user {
+        json!({ "outcome": "cancelled" })
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
 }
 
 pub(crate) type ResponseGuardMap = Arc<StdMutex<HashMap<AcpRequestId, PendingResponseWriteGuard>>>;
@@ -625,6 +639,7 @@ struct PermissionResponderRestoreGuard {
     pending_responders: PendingResponderMap,
     native_id: NativeRequestId,
     rpc_id: AcpRequestId,
+    is_ask_user: bool,
     write_state: Arc<AtomicU8>,
     revoked: Arc<AtomicBool>,
     armed: bool,
@@ -646,7 +661,10 @@ impl Drop for PermissionResponderRestoreGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(self.native_id.clone())
-                .or_insert_with(|| PendingPermissionResponder::RetryableDirect(self.rpc_id.clone()));
+                .or_insert_with(|| PendingPermissionResponder::RetryableDirect {
+                    rpc_id: self.rpc_id.clone(),
+                    is_ask_user: self.is_ask_user,
+                });
         }
     }
 }
@@ -1166,17 +1184,22 @@ impl AcpSdkClient {
                 ))
             })?;
         let rpc_id = AcpRequestId::from(native_id);
+        let is_ask_user = match &entry {
+            PendingPermissionResponder::Sdk { is_ask_user, .. }
+            | PendingPermissionResponder::RetryableDirect { is_ask_user, .. } => *is_ask_user,
+        };
         let mut restore_guard = PermissionResponderRestoreGuard {
             pending_responders: Arc::clone(&self.pending_responders),
             native_id: native_id.clone(),
             rpc_id: rpc_id.clone(),
+            is_ask_user,
             write_state: Arc::clone(&write_state),
             revoked,
             armed: true,
         };
 
         let res = match entry {
-            PendingPermissionResponder::Sdk(responder) => {
+            PendingPermissionResponder::Sdk { responder, .. } => {
                 let (ack_tx, ack_rx) = oneshot::channel();
                 self.response_guards
                     .lock()
@@ -1199,7 +1222,9 @@ impl AcpSdkClient {
                 }
                 ack_rx.await.map_err(|_| DriverError::Closed)?
             }
-            PendingPermissionResponder::RetryableDirect(direct_id) => {
+            PendingPermissionResponder::RetryableDirect {
+                rpc_id: direct_id, ..
+            } => {
                 let line = serde_json::to_string(&json!({
                     "jsonrpc": "2.0",
                     "id": direct_id,
@@ -1232,16 +1257,18 @@ impl AcpSdkClient {
             .response_guards
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut direct_cancels = Vec::new();
+        let mut direct_cancels: Vec<(AcpRequestId, bool)> = Vec::new();
         for id in ids {
             let Some(entry) = responders.remove(id) else {
                 continue;
             };
             match entry {
-                PendingPermissionResponder::Sdk(responder) => {
+                PendingPermissionResponder::Sdk {
+                    responder,
+                    is_ask_user,
+                } => {
                     if send_cancelled_reply {
-                        let _ =
-                            responder.respond(json!({ "outcome": { "outcome": "cancelled" } }));
+                        let _ = responder.respond(cancelled_responder_payload(is_ask_user));
                     } else {
                         guards.insert(
                             AcpRequestId::from(id),
@@ -1250,9 +1277,12 @@ impl AcpSdkClient {
                         drop(responder);
                     }
                 }
-                PendingPermissionResponder::RetryableDirect(rpc_id) => {
+                PendingPermissionResponder::RetryableDirect {
+                    rpc_id,
+                    is_ask_user,
+                } => {
                     if send_cancelled_reply {
-                        direct_cancels.push(rpc_id);
+                        direct_cancels.push((rpc_id, is_ask_user));
                     }
                 }
             }
@@ -1262,12 +1292,12 @@ impl AcpSdkClient {
         if !direct_cancels.is_empty() && !self.writer.is_closed() {
             let writer = self.writer.clone();
             tokio::spawn(async move {
-                for rpc_id in direct_cancels {
+                for (rpc_id, is_ask_user) in direct_cancels {
                     let _ = writer
                         .send_json(&json!({
                             "jsonrpc": "2.0",
                             "id": rpc_id,
-                            "result": { "outcome": { "outcome": "cancelled" } },
+                            "result": cancelled_responder_payload(is_ask_user),
                         }))
                         .await;
                 }
@@ -1292,7 +1322,7 @@ impl AcpSdkClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (id, entry) in drained {
-            if let PendingPermissionResponder::Sdk(responder) = entry {
+            if let PendingPermissionResponder::Sdk { responder, .. } = entry {
                 guards.insert(
                     AcpRequestId::from(&id),
                     PendingResponseWriteGuard::suppressed(),

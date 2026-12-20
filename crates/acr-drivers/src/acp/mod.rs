@@ -139,7 +139,11 @@ impl AcpVendor {
             }
             Self::GeminiCli => vec!["--acp".to_string()],
             Self::OpenCode => vec!["acp".to_string()],
-            Self::Grok => vec!["agent".to_string(), "stdio".to_string()],
+            Self::Grok => vec![
+                "agent".to_string(),
+                "--no-leader".to_string(),
+                "stdio".to_string(),
+            ],
         }
     }
 }
@@ -673,7 +677,9 @@ impl GenericAcpDriver {
                         result: None,
                         error: None,
                     };
-                    let is_perm_req = req.method == "session/request_permission";
+                    let is_ask_user_req = req.method == "_x.ai/ask_user_question";
+                    let is_perm_req =
+                        req.method == "session/request_permission" || is_ask_user_req;
                     let captured_policy_epoch = ctx.policy_epoch.load(Ordering::Acquire);
                     let captured_turn_epoch = ctx.turn_epoch.load(Ordering::Acquire);
                     let (norm_out, stored_pending) = ctx.normalize_and_tail(&frame).await;
@@ -721,7 +727,10 @@ impl GenericAcpDriver {
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(
                                 NativeRequestId::from(&rpc_id),
-                                PendingPermissionResponder::Sdk(responder),
+                                PendingPermissionResponder::Sdk {
+                                    responder,
+                                    is_ask_user: is_ask_user_req,
+                                },
                             );
                     } else if is_perm_req {
                         guards
@@ -1424,21 +1433,27 @@ impl GenericAcpDriver {
             }
         }
 
-        let plan_supported = mode_state["availableModes"]
-            .as_array()
-            .is_some_and(|modes| modes.iter().any(|mode| mode["id"] == "plan"));
+        let plan_supported = self.vendor == AcpVendor::Grok
+            || mode_state["availableModes"]
+                .as_array()
+                .is_some_and(|modes| modes.iter().any(|mode| mode["id"] == "plan"));
         let stop_control_supported = true;
         let model_control_supported = config_options
             .iter()
             .any(|opt| opt["id"] == "model" || opt["category"] == "model")
             || actual_model.is_some();
-        let mode_control_supported = config_options
-            .iter()
-            .any(|opt| opt["id"] == "mode" || opt["category"] == "mode")
+        let mode_control_supported = self.vendor == AcpVendor::Grok
+            || config_options
+                .iter()
+                .any(|opt| opt["id"] == "mode" || opt["category"] == "mode")
             || mode_state["availableModes"]
                 .as_array()
                 .is_some_and(|modes| !modes.is_empty());
-        let mut smart_approval = acp_smart_approval(&mode_state);
+        let mut smart_approval = if self.vendor == AcpVendor::Grok {
+            acr_core::approval_modes::SmartApproval::default()
+        } else {
+            acp_smart_approval(&mode_state)
+        };
         let native_mode = mode_state.get("currentModeId").and_then(Value::as_str);
         let desired = if request.approval_mode == ApprovalMode::Smart && smart_approval.available {
             Some("auto")
@@ -1482,8 +1497,8 @@ impl GenericAcpDriver {
             *fence_shared.lock().await = bound_fence.clone();
         }
 
-        // agy's plan mode is verified live; other ACP agents keep the badge.
-        let plan_unverified = self.vendor != AcpVendor::Antigravity;
+        // agy and Grok plan modes are verified live; other ACP agents keep the badge.
+        let plan_unverified = !matches!(self.vendor, AcpVendor::Antigravity | AcpVendor::Grok);
         // Reuse the exact same catalog filtering & classification as live
         // `available_commands_update` (excluding `userInvocable: false`, `rewind`, `undo`,
         // preserving native controls vs plugin/user skills).
@@ -3458,7 +3473,9 @@ impl AcpSession {
             }
 
             if plan && !timed_out {
-                let mode = if normalizer.lock().await.approval_mode == ApprovalMode::Smart {
+                let mode = if harness_kind != HarnessKind::Grok
+                    && normalizer.lock().await.approval_mode == ApprovalMode::Smart
+                {
                     "auto"
                 } else {
                     "default"
@@ -3881,6 +3898,68 @@ impl AcpSession {
         }
         Ok(outcome)
     }
+
+    async fn send_authorized_pending_reply(
+        &self,
+        native_request_id: NativeRequestId,
+        result_val: Value,
+        revoked_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> DriverResult<()> {
+        let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
+        let mut claim_guard = AcpClaimGuard {
+            normalizer: Arc::clone(&self.normalizer),
+            id: Some(native_request_id.clone()),
+            write_state: Arc::clone(&write_state),
+        };
+
+        let write_res = self
+            .sdk
+            .respond_permission_authorized(
+                &native_request_id,
+                result_val,
+                Arc::clone(&write_state),
+                Arc::clone(&revoked_flag),
+                Box::new(move || {
+                    if revoked_flag.load(Ordering::Acquire) {
+                        return Err(DriverError::ApprovalRejected(
+                            "ACP pending request invalidated before OS pipe write".into(),
+                        ));
+                    }
+                    Ok(())
+                }),
+            )
+            .await;
+
+        let mut norm = self.normalizer.lock().await;
+        match write_res {
+            Ok(()) => {
+                claim_guard.disarm();
+                if let Some(p) = norm.pending_permissions.remove(&native_request_id) {
+                    p.revoked.store(true, Ordering::Release);
+                }
+                self.prompt_activity_tx
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                Ok(())
+            }
+            Err(err) => {
+                claim_guard.disarm();
+                // P0.4: Fence indeterminate delivery whenever `FRAME_WRITING` started OR
+                // OS write timed out after committing; allow retry when definitively
+                // cancelled/failed before `FRAME_WRITING`.
+                let write_started = write_state.load(Ordering::Acquire) == FRAME_WRITING;
+                let cancelled_before_write =
+                    write_state.load(Ordering::Acquire) == FRAME_CANCELLED;
+                if !write_started
+                    && (!matches!(err, DriverError::Timeout(_)) || cancelled_before_write)
+                {
+                    if let Some(pending) = norm.pending_permissions.get_mut(&native_request_id) {
+                        pending.claimed = false;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -4150,7 +4229,7 @@ impl DriverSession for AcpSession {
                 ..
             } => {
                 // P0.4: Check expiry, claim with RAII drop guard, and authorize AT THE WRITER BOUNDARY!
-                let (selected_option, revoked_flag) = {
+                let (result_val, revoked_flag) = {
                     let mut norm = self.normalizer.lock().await;
                     let Some(pending) = norm.pending_permissions.get_mut(&native_request_id) else {
                         return Err(DriverError::ApprovalRejected(format!(
@@ -4164,74 +4243,35 @@ impl DriverSession for AcpSession {
                             native_request_id
                         )));
                     }
-                    let resolved =
-                        resolve_acp_permission_option(pending, choice_id.as_deref(), choice)?;
-                    pending.claimed = true;
-                    (resolved, Arc::clone(&pending.revoked))
-                };
-
-                let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
-                let mut claim_guard = AcpClaimGuard {
-                    normalizer: Arc::clone(&self.normalizer),
-                    id: Some(native_request_id.clone()),
-                    write_state: Arc::clone(&write_state),
-                };
-
-                let result_val = match selected_option {
-                    Some(opt_id) => {
-                        json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
-                    }
-                    None => json!({ "outcome": { "outcome": "cancelled" } }),
-                };
-
-                let write_res = self
-                    .sdk
-                    .respond_permission_authorized(
-                        &native_request_id,
-                        result_val,
-                        Arc::clone(&write_state),
-                        Arc::clone(&revoked_flag),
-                        Box::new(move || {
-                            if revoked_flag.load(Ordering::Acquire) {
-                                return Err(DriverError::ApprovalRejected(
-                                    "ACP permission invalidated before OS pipe write".into(),
+                    let result_val = if pending.ask_user_questions.is_some() {
+                        match choice {
+                            acr_core::runtime::ApprovalChoice::Cancel
+                            | acr_core::runtime::ApprovalChoice::RejectOnce
+                            | acr_core::runtime::ApprovalChoice::RejectAlways => {
+                                json!({ "outcome": "cancelled" })
+                            }
+                            acr_core::runtime::ApprovalChoice::AllowOnce
+                            | acr_core::runtime::ApprovalChoice::AllowAlways => {
+                                return Err(DriverError::InvalidApprovalChoice(
+                                    "use SubmitUserInput to answer Grok ask_user_question".into(),
                                 ));
                             }
-                            Ok(())
-                        }),
-                    )
-                    .await;
-
-                let mut norm = self.normalizer.lock().await;
-                match write_res {
-                    Ok(()) => {
-                        claim_guard.disarm();
-                        if let Some(p) = norm.pending_permissions.remove(&native_request_id) {
-                            p.revoked.store(true, Ordering::Release);
                         }
-                        self.prompt_activity_tx
-                            .send_modify(|n| *n = n.wrapping_add(1));
-                    }
-                    Err(err) => {
-                        claim_guard.disarm();
-                        // P0.4: Fence indeterminate delivery whenever `FRAME_WRITING` started OR
-                        // OS write timed out after committing; allow retry when definitively
-                        // cancelled/failed before `FRAME_WRITING`.
-                        let write_started = write_state.load(Ordering::Acquire) == FRAME_WRITING;
-                        let cancelled_before_write =
-                            write_state.load(Ordering::Acquire) == FRAME_CANCELLED;
-                        if !write_started
-                            && (!matches!(err, DriverError::Timeout(_)) || cancelled_before_write)
+                    } else {
+                        match resolve_acp_permission_option(pending, choice_id.as_deref(), choice)?
                         {
-                            if let Some(pending) =
-                                norm.pending_permissions.get_mut(&native_request_id)
-                            {
-                                pending.claimed = false;
+                            Some(opt_id) => {
+                                json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
                             }
+                            None => json!({ "outcome": { "outcome": "cancelled" } }),
                         }
-                        return Err(err);
-                    }
-                }
+                    };
+                    pending.claimed = true;
+                    (result_val, Arc::clone(&pending.revoked))
+                };
+
+                self.send_authorized_pending_reply(native_request_id, result_val, revoked_flag)
+                    .await?;
             }
             DriverRequest::SubmitUserInput {
                 native_request_id,
@@ -4239,50 +4279,93 @@ impl DriverSession for AcpSession {
                 ..
             } => {
                 use acr_core::runtime::ApprovalChoice;
-                let (choice_id, choice) = {
-                    let norm = self.normalizer.lock().await;
+                enum SubmitPath {
+                    GrokAskUser {
+                        result_val: Value,
+                        revoked_flag: Arc<std::sync::atomic::AtomicBool>,
+                    },
+                    PermissionOption {
+                        choice_id: Option<String>,
+                        choice: ApprovalChoice,
+                    },
+                }
+                let path = {
+                    let mut norm = self.normalizer.lock().await;
                     let pending = norm
                         .pending_permissions
-                        .get(&native_request_id)
+                        .get_mut(&native_request_id)
                         .filter(|request| request.is_question)
                         .ok_or_else(|| {
                             DriverError::ApprovalRejected("no matching ACP question".into())
                         })?;
-                    let answer = answers
-                        .get("question")
-                        .filter(|values| values.len() == 1 && answers.len() == 1)
-                        .and_then(|values| values.first());
-                    let option = answer
-                        .and_then(|answer| {
-                            pending
-                                .options
-                                .iter()
-                                .find(|option| option.option_id == *answer)
-                        })
-                        .ok_or_else(|| {
-                            DriverError::InvalidApprovalChoice(
-                                "choose one offered ACP question option".into(),
-                            )
-                        })?;
-                    let choice = match option.kind.as_str() {
-                        "allow_once" => ApprovalChoice::AllowOnce,
-                        "allow_always" => ApprovalChoice::AllowAlways,
-                        "reject_always" => ApprovalChoice::RejectAlways,
-                        _ => ApprovalChoice::RejectOnce,
-                    };
-                    (Some(option.option_id.clone()), choice)
-                };
-                return self
-                    .send_fenced(
-                        expected_fence,
-                        DriverRequest::ResolveApproval {
-                            native_request_id,
-                            choice_id,
+                    if let Some(ref questions) = pending.ask_user_questions {
+                        if pending.claimed {
+                            return Err(DriverError::ApprovalRejected(format!(
+                                "Grok ask_user_question {:?} is already being resolved",
+                                native_request_id
+                            )));
+                        }
+                        let result_val = wire::build_grok_ask_user_reply(questions, &answers)?;
+                        pending.claimed = true;
+                        SubmitPath::GrokAskUser {
+                            result_val,
+                            revoked_flag: Arc::clone(&pending.revoked),
+                        }
+                    } else {
+                        let answer = answers
+                            .get("question")
+                            .filter(|values| values.len() == 1 && answers.len() == 1)
+                            .and_then(|values| values.first());
+                        let option = answer
+                            .and_then(|answer| {
+                                pending
+                                    .options
+                                    .iter()
+                                    .find(|option| option.option_id == *answer)
+                            })
+                            .ok_or_else(|| {
+                                DriverError::InvalidApprovalChoice(
+                                    "choose one offered ACP question option".into(),
+                                )
+                            })?;
+                        let choice = match option.kind.as_str() {
+                            "allow_once" => ApprovalChoice::AllowOnce,
+                            "allow_always" => ApprovalChoice::AllowAlways,
+                            "reject_always" => ApprovalChoice::RejectAlways,
+                            _ => ApprovalChoice::RejectOnce,
+                        };
+                        SubmitPath::PermissionOption {
+                            choice_id: Some(option.option_id.clone()),
                             choice,
-                            note: None,
-                        },
-                    )
-                    .await;
+                        }
+                    }
+                };
+                match path {
+                    SubmitPath::GrokAskUser {
+                        result_val,
+                        revoked_flag,
+                    } => {
+                        self.send_authorized_pending_reply(
+                            native_request_id,
+                            result_val,
+                            revoked_flag,
+                        )
+                        .await?;
+                    }
+                    SubmitPath::PermissionOption { choice_id, choice } => {
+                        return self
+                            .send_fenced(
+                                expected_fence,
+                                DriverRequest::ResolveApproval {
+                                    native_request_id,
+                                    choice_id,
+                                    choice,
+                                    note: None,
+                                },
+                            )
+                            .await;
+                    }
+                }
             }
             DriverRequest::SetApprovalMode { approval_mode } => {
                 // P0.6: Hold ONE single cutover gate (`dispatch_permit`).

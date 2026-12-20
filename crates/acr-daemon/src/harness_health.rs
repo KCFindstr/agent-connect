@@ -220,26 +220,45 @@ fn parse_grok_models_auth(output: &str) -> HarnessAuth {
 }
 
 fn grok_config_supports_permission(toml_text: &str) -> bool {
-    let mut in_features = false;
+    let mut section: Option<&str> = None;
+    let mut support_permission = false;
+    let mut local_auto_approve = false;
     for raw_line in toml_text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
-            in_features = section == "features";
+            section = Some(line[1..line.len() - 1].trim());
             continue;
         }
-        if in_features {
-            if let Some((key, val)) = line.split_once('=') {
-                if key.trim() == "support_permission" {
-                    return val.trim().eq_ignore_ascii_case("true");
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match section {
+            Some("features") if key == "support_permission" => {
+                support_permission = val.eq_ignore_ascii_case("true");
+            }
+            None if key == "permission_mode" => {
+                let unquoted = val.trim_matches(|c| c == '"' || c == '\'').trim();
+                if unquoted.eq_ignore_ascii_case("auto")
+                    || unquoted.eq_ignore_ascii_case("bypassPermissions")
+                    || unquoted.eq_ignore_ascii_case("dontAsk")
+                {
+                    local_auto_approve = true;
                 }
             }
+            None if key == "always_approve" => {
+                if val.eq_ignore_ascii_case("true") {
+                    local_auto_approve = true;
+                }
+            }
+            _ => {}
         }
     }
-    false
+    support_permission && !local_auto_approve
 }
 
 async fn enrich_grok_health(health: &mut HarnessHealth, override_path: Option<&std::path::Path>) {
@@ -1521,6 +1540,18 @@ mod tests {
 
         assert!(grok_config_supports_permission(
             "[features]\nsupport_permission = true\n"
+        ));
+        assert!(grok_config_supports_permission(
+            "permission_mode = \"default\"\n[features]\nsupport_permission = true\n"
+        ));
+        assert!(!grok_config_supports_permission(
+            "permission_mode = \"auto\"\n[features]\nsupport_permission = true\n"
+        ));
+        assert!(!grok_config_supports_permission(
+            "permission_mode = \"bypassPermissions\"\n[features]\nsupport_permission = true\n"
+        ));
+        assert!(!grok_config_supports_permission(
+            "always_approve = true\n[features]\nsupport_permission = true\n"
         ));
         assert!(!grok_config_supports_permission(
             "[features]\nsupport_permission = false\n"
