@@ -1636,6 +1636,7 @@ impl GenericAcpDriver {
             prompt_activity_tx,
             turn_settled_notify,
             steer_handoff_notify: Arc::new(Notify::new()),
+            deferred_lead_terminal: Arc::new(std::sync::Mutex::new(None)),
             process_handles: Arc::new(Mutex::new(process_handles)),
             publisher_task: Mutex::new(publisher_task),
             subagent_tailers,
@@ -2701,6 +2702,7 @@ struct AcpSession {
     prompt_activity_tx: watch::Sender<u64>,
     turn_settled_notify: Arc<Notify>,
     steer_handoff_notify: Arc<Notify>,
+    deferred_lead_terminal: Arc<std::sync::Mutex<Option<(String, TurnOutcome, bool, bool)>>>,
     process_handles: Arc<Mutex<Option<AcpProcessHandles>>>,
     publisher_task: Mutex<AbortOnDrop>,
 }
@@ -2830,6 +2832,10 @@ impl AcpSession {
                 }
                 norm.active_turn_id = Some(turn_id.clone());
                 norm.in_flight_prompt_rpcs.clear();
+                *self
+                    .deferred_lead_terminal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 norm.review_plan_active = plan;
                 norm.active_turn_plan = plan;
                 norm.active_turn_compacting = compacting;
@@ -2982,6 +2988,7 @@ impl AcpSession {
         write_ack: Option<(
             tokio::sync::oneshot::Receiver<DriverResult<()>>,
             tokio::sync::oneshot::Sender<DriverResult<()>>,
+            Arc<AtomicU8>,
         )>,
     ) {
         let fence = self.fence.clone();
@@ -2993,6 +3000,7 @@ impl AcpSession {
         let normalizer = Arc::clone(&self.normalizer);
         let turn_settled = Arc::clone(&self.turn_settled_notify);
         let steer_handoff = Arc::clone(&self.steer_handoff_notify);
+        let deferred_lead_terminal = Arc::clone(&self.deferred_lead_terminal);
         let turn_epoch = Arc::clone(&self.turn_epoch);
         let sdk = Arc::clone(&self.sdk);
         let harness_kind = self.vendor.harness_kind();
@@ -3000,182 +3008,242 @@ impl AcpSession {
         let subagent_tailers = Arc::clone(&self.subagent_tailers);
         let activity_rx = self.prompt_activity_tx.subscribe();
         tokio::spawn(async move {
-            if let Some((write_ack_rx, write_done_tx)) = write_ack {
+            let mut early_reject_tx = early_reject_tx;
+            let mut deferred_settlement: Option<(TurnOutcome, bool, bool)> = None;
+            if let Some((write_ack_rx, write_done_tx, write_state)) = write_ack {
                 let write_res = match write_ack_rx.await {
                     Ok(res) => res,
                     Err(_) => Err(DriverError::Closed),
                 };
                 if let Err(err) = write_res {
-                    let became_orphaned = {
+                    let cancelled_pre_write =
+                        write_state.load(Ordering::Acquire) == FRAME_CANCELLED;
+                    let (became_empty, deferred) = {
                         let mut norm = normalizer.lock().await;
                         norm.in_flight_prompt_rpcs.remove(&rpc_id);
-                        norm.active_turn_id.as_deref() == Some(turn_id.as_str())
-                            && norm.in_flight_prompt_rpcs.is_empty()
+                        let empty = norm.active_turn_id.as_deref() == Some(turn_id.as_str())
+                            && norm.in_flight_prompt_rpcs.is_empty();
+                        let stashed = if empty && cancelled_pre_write {
+                            deferred_lead_terminal
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .filter(|(tid, _, _, _)| tid == &turn_id)
+                        } else {
+                            None
+                        };
+                        (empty, stashed)
                     };
-                    if became_orphaned {
-                        sdk.close_transport();
-                    }
-                    drop(finalizer_guard);
                     let _ = write_done_tx.send(Err(err));
-                    return;
-                }
-                let _ = write_done_tx.send(Ok(()));
-            }
-            // P1.10: Bound idle `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
-            let mut timed_out = false;
-            let mut reported_events = Vec::new();
-            let mut rpc_error: Option<DriverError> = None;
-            let outcome =
-                match wait_for_lead_prompt(rx, activity_rx, ACP_LEAD_PROMPT_IDLE_TIMEOUT, || {
-                    let normalizer = Arc::clone(&normalizer);
-                    async move { !normalizer.lock().await.pending_permissions.is_empty() }
-                })
-                .await
-                {
-                    Ok(Ok(Ok(val))) => {
-                        let norm = normalizer.lock().await;
-                        let actual_model =
-                            acp_reported_model(&val).or_else(|| norm.actual_model.clone());
-                        if let Some(model) = &actual_model {
-                            reported_events.push(DriverEvent::TurnModelReported {
-                                turn_id: turn_id.clone(),
-                                actual_model: model.clone(),
-                            });
-                        }
-                        let context_window = actual_model
-                            .as_deref()
-                            .and_then(|m| norm.model_context_windows.get(m).copied())
-                            .or_else(|| {
-                                norm.model_context_windows
-                                    .get(&norm.requested_model)
-                                    .copied()
-                            });
-                        if let Some(metrics) = acp_prompt_context_metrics(
-                            &fence,
-                            &session_id,
-                            &val,
-                            context_window,
-                            Utc::now(),
-                        ) {
-                            reported_events.push(DriverEvent::ContextMetricsUpdated { metrics });
-                        }
-                        if let Some(sample) = acp_prompt_usage(
-                            &fence,
-                            harness_kind,
-                            &turn_id,
-                            &rpc_id,
-                            norm.requested_model.clone(),
-                            actual_model,
-                            &val,
-                            Utc::now(),
-                        ) {
-                            reported_events.push(DriverEvent::UsageReported { sample });
-                        }
-                        acp_stop_reason_outcome(&val)
-                    }
-                    Ok(Ok(Err(err))) => {
-                        let msg = err.to_string();
-                        rpc_error = Some(err);
-                        TurnOutcome::Failed { error_message: msg }
-                    }
-                    Ok(Err(_)) => TurnOutcome::Interrupted,
-                    Err(_) => {
-                        timed_out = true;
-                        // P1.10: Close transport to fence further dispatch because native execution
-                        // may still be running after lead timeout!
-                        sdk.close_transport();
-                        TurnOutcome::Failed {
-                            error_message: if is_steer {
-                                "ACP steer session/prompt timed out".to_string()
-                            } else {
-                                "ACP lead session/prompt timed out".to_string()
-                            },
-                        }
-                    }
-                };
-
-            let (handed_off, plan, compacting) = {
-                let mut norm = normalizer.lock().await;
-                norm.in_flight_prompt_rpcs.remove(&rpc_id);
-                let still_active_same_turn = !timed_out
-                    && norm.active_turn_id.as_deref() == Some(turn_id.as_str())
-                    && !norm.in_flight_prompt_rpcs.is_empty();
-                if timed_out {
-                    norm.in_flight_prompt_rpcs.clear();
-                }
-                (
-                    still_active_same_turn,
-                    norm.active_turn_plan,
-                    norm.active_turn_compacting,
-                )
-            };
-
-            if handed_off {
-                // Another `session/prompt` RPC is still running for this lead turn.
-                let steer_failure: Option<DriverError> = if is_steer {
-                    if let Some(err) = rpc_error {
-                        Some(err)
-                    } else if let TurnOutcome::Failed { error_message } = &outcome {
-                        Some(DriverError::Protocol(error_message.clone()))
-                    } else if outcome != TurnOutcome::Completed {
-                        Some(DriverError::Protocol(
-                            "ACP steer session/prompt did not take over active turn".to_string(),
-                        ))
+                    if let Some((_, deferred_outcome, deferred_plan, deferred_compacting)) =
+                        deferred
+                    {
+                        // The queued steer was definitively cancelled pre-write (never hit the OS
+                        // pipe) after the lead RPC had already completed and handed off to it:
+                        // finalize the preserved lead completion cleanly WITHOUT closing the
+                        // healthy transport!
+                        early_reject_tx = None;
+                        deferred_settlement =
+                            Some((deferred_outcome, deferred_plan, deferred_compacting));
                     } else {
-                        None
+                        if became_empty {
+                            sdk.close_transport();
+                        }
+                        drop(finalizer_guard);
+                        return;
                     }
                 } else {
-                    None
-                };
-                if let Some(err) = steer_failure {
-                    // Another prompt RPC is still actively running for this lead turn, so a
-                    // rejected steer (even if it arrives after the caller timed out) must never
-                    // emit `TransportFaulted` and kill the healthy active turn.
-                    match early_reject_tx {
-                        Some(tx) => {
-                            if let Err(Err(undelivered)) = tx.send(Err(err)) {
-                                tracing::warn!(
-                                    seat_id = %fence.seat_id,
-                                    turn_id = %turn_id,
-                                    error = %undelivered,
-                                    "ACP steer session/prompt rejected after caller stopped waiting; keeping active turn alive"
-                                );
-                            }
-                        }
-                        None => {
-                            tracing::warn!(
-                                seat_id = %fence.seat_id,
-                                turn_id = %turn_id,
-                                error = %err,
-                                "unconfirmed ACP steer session/prompt rejected; keeping active turn alive"
-                            );
-                        }
-                    }
-                    return;
+                    let _ = write_done_tx.send(Ok(()));
                 }
-                if let Some(tx) = early_reject_tx {
-                    let _ = tx.send(Ok(()));
-                }
-                // Emit usage/model updates from the superseded RPC without closing the turn,
-                // then wake any steer caller waiting for handoff confirmation.
-                for event in reported_events {
-                    let _ = emit_fenced_event(
-                        &control_tx,
-                        &delta_tx,
-                        true,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin: EventOrigin::LiveTurn,
-                            emitted_at: Utc::now(),
-                            event,
+            }
+
+            let (outcome, mut reported_events, timed_out, plan, compacting, rpc_error) =
+                if let Some((deferred_outcome, deferred_plan, deferred_compacting)) =
+                    deferred_settlement
+                {
+                    (
+                        deferred_outcome,
+                        Vec::new(),
+                        false,
+                        deferred_plan,
+                        deferred_compacting,
+                        None,
+                    )
+                } else {
+                    // P1.10: Bound idle `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
+                    let mut timed_out = false;
+                    let mut reported_events = Vec::new();
+                    let mut rpc_error: Option<DriverError> = None;
+                    let outcome = match wait_for_lead_prompt(
+                        rx,
+                        activity_rx,
+                        ACP_LEAD_PROMPT_IDLE_TIMEOUT,
+                        || {
+                            let normalizer = Arc::clone(&normalizer);
+                            async move { !normalizer.lock().await.pending_permissions.is_empty() }
                         },
                     )
-                    .await;
-                }
-                steer_handoff.notify_waiters();
-                return;
-            }
+                    .await
+                    {
+                        Ok(Ok(Ok(val))) => {
+                            let norm = normalizer.lock().await;
+                            let actual_model =
+                                acp_reported_model(&val).or_else(|| norm.actual_model.clone());
+                            if let Some(model) = &actual_model {
+                                reported_events.push(DriverEvent::TurnModelReported {
+                                    turn_id: turn_id.clone(),
+                                    actual_model: model.clone(),
+                                });
+                            }
+                            let context_window = actual_model
+                                .as_deref()
+                                .and_then(|m| norm.model_context_windows.get(m).copied())
+                                .or_else(|| {
+                                    norm.model_context_windows
+                                        .get(&norm.requested_model)
+                                        .copied()
+                                });
+                            if let Some(metrics) = acp_prompt_context_metrics(
+                                &fence,
+                                &session_id,
+                                &val,
+                                context_window,
+                                Utc::now(),
+                            ) {
+                                reported_events.push(DriverEvent::ContextMetricsUpdated { metrics });
+                            }
+                            if let Some(sample) = acp_prompt_usage(
+                                &fence,
+                                harness_kind,
+                                &turn_id,
+                                &rpc_id,
+                                norm.requested_model.clone(),
+                                actual_model,
+                                &val,
+                                Utc::now(),
+                            ) {
+                                reported_events.push(DriverEvent::UsageReported { sample });
+                            }
+                            acp_stop_reason_outcome(&val)
+                        }
+                        Ok(Ok(Err(err))) => {
+                            let msg = err.to_string();
+                            rpc_error = Some(err);
+                            TurnOutcome::Failed { error_message: msg }
+                        }
+                        Ok(Err(_)) => TurnOutcome::Interrupted,
+                        Err(_) => {
+                            timed_out = true;
+                            // P1.10: Close transport to fence further dispatch because native execution
+                            // may still be running after lead timeout!
+                            sdk.close_transport();
+                            TurnOutcome::Failed {
+                                error_message: if is_steer {
+                                    "ACP steer session/prompt timed out".to_string()
+                                } else {
+                                    "ACP lead session/prompt timed out".to_string()
+                                },
+                            }
+                        }
+                    };
+
+                    let (handed_off, plan, compacting) = {
+                        let mut norm = normalizer.lock().await;
+                        norm.in_flight_prompt_rpcs.remove(&rpc_id);
+                        let still_active_same_turn = !timed_out
+                            && norm.active_turn_id.as_deref() == Some(turn_id.as_str())
+                            && !norm.in_flight_prompt_rpcs.is_empty();
+                        if still_active_same_turn && !is_steer {
+                            // Preserve the completed lead terminal state in case the queued steer
+                            // that we handed off to is cancelled pre-write (`FRAME_CANCELLED`).
+                            *deferred_lead_terminal
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some((
+                                turn_id.clone(),
+                                outcome.clone(),
+                                norm.active_turn_plan,
+                                norm.active_turn_compacting,
+                            ));
+                        }
+                        if timed_out {
+                            norm.in_flight_prompt_rpcs.clear();
+                        }
+                        (
+                            still_active_same_turn,
+                            norm.active_turn_plan,
+                            norm.active_turn_compacting,
+                        )
+                    };
+
+                    if handed_off {
+                        // Another `session/prompt` RPC is still running for this lead turn.
+                        let steer_failure: Option<DriverError> = if is_steer {
+                            if let Some(err) = rpc_error {
+                                Some(err)
+                            } else if let TurnOutcome::Failed { error_message } = &outcome {
+                                Some(DriverError::Protocol(error_message.clone()))
+                            } else if outcome != TurnOutcome::Completed {
+                                Some(DriverError::Protocol(
+                                    "ACP steer session/prompt did not take over active turn"
+                                        .to_string(),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(err) = steer_failure {
+                            // Another prompt RPC is still actively running for this lead turn, so a
+                            // rejected steer (even if it arrives after the caller timed out) must never
+                            // emit `TransportFaulted` and kill the healthy active turn.
+                            match early_reject_tx {
+                                Some(tx) => {
+                                    if let Err(Err(undelivered)) = tx.send(Err(err)) {
+                                        tracing::warn!(
+                                            seat_id = %fence.seat_id,
+                                            turn_id = %turn_id,
+                                            error = %undelivered,
+                                            "ACP steer session/prompt rejected after caller stopped waiting; keeping active turn alive"
+                                        );
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        seat_id = %fence.seat_id,
+                                        turn_id = %turn_id,
+                                        error = %err,
+                                        "unconfirmed ACP steer session/prompt rejected; keeping active turn alive"
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(tx) = early_reject_tx {
+                            let _ = tx.send(Ok(()));
+                        }
+                        // Emit usage/model updates from the superseded RPC without closing the turn,
+                        // then wake any steer caller waiting for handoff confirmation.
+                        for event in reported_events {
+                            let _ = emit_fenced_event(
+                                &control_tx,
+                                &delta_tx,
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin: EventOrigin::LiveTurn,
+                                    emitted_at: Utc::now(),
+                                    event,
+                                },
+                            )
+                            .await;
+                        }
+                        steer_handoff.notify_waiters();
+                        return;
+                    }
+                    (outcome, reported_events, timed_out, plan, compacting, rpc_error)
+                };
 
             if let Some(tx) = early_reject_tx {
                 let steer_result = if is_steer {
@@ -3213,6 +3281,9 @@ impl AcpSession {
                     norm.active_turn_id = None;
                     norm.cancel_in_progress = false;
                 }
+                *deferred_lead_terminal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 norm.review_plan_active = false;
                 norm.active_turn_plan = false;
                 norm.active_turn_compacting = false;
@@ -3446,7 +3517,7 @@ impl AcpSession {
                 }
             }
             let mut cancel_guard = SteerPreWriteCancelGuard {
-                write_state,
+                write_state: Arc::clone(&write_state),
                 armed: true,
             };
             let (write_done_tx, write_done_rx) = tokio::sync::oneshot::channel();
@@ -3463,7 +3534,7 @@ impl AcpSession {
                 finalizer_guard,
                 true,
                 early_reject_tx,
-                Some((write_ack_rx, write_done_tx)),
+                Some((write_ack_rx, write_done_tx, write_state)),
             );
             let write_res = match write_done_rx.await {
                 Ok(res) => res,
@@ -6722,5 +6793,275 @@ mod acp_fork_tests {
         assert!(!native_commands.contains("skill:rewind"));
         assert!(!native_commands.contains("skill:undo"));
         assert!(!native_commands.contains("acp:model"));
+    }
+
+    #[tokio::test]
+    async fn lead_completion_is_preserved_and_transport_stays_open_when_queued_steer_cancels_pre_write() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let worktree =
+            std::env::temp_dir().join(format!("acr-steer-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let readme = worktree.join("README.md");
+        std::fs::write(&readme, "hello\n").unwrap();
+        let readme_str = readme.to_string_lossy().into_owned();
+
+        // Tiny client->server duplex buffer so an auto-approved >256B permission reply blocks
+        // `NdjsonWriterHandle` inside `write_all`, holding the subsequent steer strictly in
+        // `FRAME_QUEUED` until AFTER lead turn 1 settles and `steer_fut` is dropped!
+        let (client_in, server_in) = tokio::io::duplex(256);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let (release_lead_tx, release_lead_rx) = tokio::sync::oneshot::channel();
+        let (lead_done_tx, lead_done_rx) = tokio::sync::oneshot::channel();
+        let (drain_pipe_tx, drain_pipe_rx) = tokio::sync::oneshot::channel();
+        let blocker_option_id = format!("allow-{}", "x".repeat(1024));
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in);
+            let mut writer = server_out;
+            let mut line = String::new();
+            let mut turn_count = 0usize;
+            let mut release_lead_rx = Some(release_lead_rx);
+            let mut lead_done_tx = Some(lead_done_tx);
+            let mut drain_pipe_rx = Some(drain_pipe_rx);
+
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).expect("json");
+                let method = req["method"].as_str().unwrap_or("");
+                let id = req["id"].clone();
+                match method {
+                    "initialize" => {
+                        let res = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": { "loadSession": true, "promptCapabilities": {} },
+                                "agentInfo": { "name": "antigravity", "version": "1.5.30" }
+                            }
+                        });
+                        writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let res = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "sess-steer-cancel",
+                                "modes": { "currentModeId": "default", "availableModes": [{ "id": "default", "name": "Default" }] }
+                            }
+                        });
+                        writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        turn_count += 1;
+                        if turn_count == 1 {
+                            // Trigger an auto-approved >1 KiB permission reply that fills the 256B
+                            // duplex pipe while we are NOT reading `server_in`, blocking the writer
+                            // task so the subsequent steer stays strictly in `FRAME_QUEUED`!
+                            let perm = json!({
+                                "jsonrpc": "2.0",
+                                "id": 777,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": "sess-steer-cancel",
+                                    "toolCall": {
+                                        "toolCallId": "tc-blocker",
+                                        "title": "Read file",
+                                        "kind": "read",
+                                        "locations": [{ "path": readme_str }]
+                                    },
+                                    "options": [
+                                        { "optionId": blocker_option_id, "name": "Allow", "kind": "allow_once" }
+                                    ]
+                                }
+                            });
+                            writer.write_all(format!("{perm}\n").as_bytes()).await.unwrap();
+                            writer.flush().await.unwrap();
+
+                            // Wait until the test has queued the steer behind the blocked pipe.
+                            if let Some(rx) = release_lead_rx.take() {
+                                let _ = rx.await;
+                            }
+                            let res = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                            writer.flush().await.unwrap();
+                            if let Some(tx) = lead_done_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            // Stay paused (not reading `server_in`) until AFTER the test drops
+                            // `steer_fut` and flips `FRAME_QUEUED -> FRAME_CANCELLED`!
+                            if let Some(rx) = drain_pipe_rx.take() {
+                                let _ = rx.await;
+                            }
+                        } else {
+                            let res = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                            writer.flush().await.unwrap();
+                        }
+                    }
+                    _ => {
+                        if !method.is_empty() && !id.is_null() {
+                            let res = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                            writer.flush().await.unwrap();
+                        }
+                    }
+                }
+            }
+            turn_count
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-steer-cancel".into(),
+            seat_id: "seat-steer-cancel".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: worktree.to_string_lossy().into_owned(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::AutoWorkspace,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44390,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.30".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp session");
+        let fence = session.fence().clone();
+
+        // Start turn 1 (lead prompt).
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-1".into(),
+                    prompt_text: "lead work".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start turn 1");
+
+        // Give the client a moment to receive the auto-approved permission request and block
+        // `NdjsonWriterHandle` inside `write_all` on the 256B pipe.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Start a steer prompt inside an inner scope so dropping the scope simulates steer timeout
+        // while still `FRAME_QUEUED` AFTER lead turn 1 has already settled and handed off!
+        {
+            let steer_fut = session.send_fenced(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-1".into(),
+                    expected_turn_id: "turn-1".into(),
+                    input_text: "queued steer".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            );
+            tokio::pin!(steer_fut);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), &mut steer_fut)
+                    .await
+                    .is_err(),
+                "steer should wait behind blocked pipe"
+            );
+
+            // Now resolve lead turn 1 (which sees steer in `in_flight_prompt_rpcs`, stashes
+            // `deferred_lead_terminal`, and hands off!) BEFORE dropping `steer_fut`!
+            let _ = release_lead_tx.send(());
+            lead_done_rx.await.expect("server resolved lead turn 1");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // `steer_fut` is now dropped (`FRAME_QUEUED -> FRAME_CANCELLED`); unblock the pipe so the
+        // writer finishes the permission reply and skips the cancelled steer!
+        let _ = drain_pipe_tx.send(());
+
+        // Verify lead turn 1's preserved `TurnTerminal` arrives cleanly with `Completed` and NO
+        // `TransportFaulted`!
+        let mut saw_turn1_completed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, channels.control.recv()).await {
+            match ev.event {
+                DriverEvent::TransportFaulted { reason, .. } => {
+                    panic!("healthy transport must not fault on pre-write steer cancel: {reason}");
+                }
+                DriverEvent::TurnTerminal { turn_id, outcome } if turn_id == "turn-1" => {
+                    assert_eq!(outcome, TurnOutcome::Completed);
+                    saw_turn1_completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_turn1_completed,
+            "preserved lead TurnTerminal must be emitted after pre-write steer cancel"
+        );
+
+        // Verify the transport is STILL OPEN and healthy by running a second turn cleanly!
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "turn-2".into(),
+                    prompt_text: "follow-up".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("second turn must succeed on healthy open transport");
+        let mut saw_turn2_completed = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline2, channels.control.recv()).await {
+            if let DriverEvent::TurnTerminal { turn_id, outcome } = ev.event {
+                if turn_id == "turn-2" {
+                    assert_eq!(outcome, TurnOutcome::Completed);
+                    saw_turn2_completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_turn2_completed, "second turn must complete cleanly");
+
+        session
+            .send_fenced(&fence, DriverRequest::Shutdown)
+            .await
+            .expect("shutdown");
+        drop(session);
+        let prompts_seen = server.await.expect("server");
+        let _ = std::fs::remove_dir_all(&worktree);
+        assert_eq!(
+            prompts_seen, 2,
+            "pre-write cancelled steer must NOT have been written to server"
+        );
     }
 }
