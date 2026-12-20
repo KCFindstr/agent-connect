@@ -12,6 +12,7 @@ import type {
   CommandEntry,
   DispatchTarget,
   FileMention,
+  HarnessKind,
   OperationAdmissionRequest,
   WhiteboardArtifact,
 } from "@acr/shared-types";
@@ -565,6 +566,11 @@ export function replaceRange(value: string, start: number, end: number, insert: 
 
 const BTW_DRAFT = /^\/btw(?:\s+([\s\S]*))?$/i;
 
+/** True when a seat's harness supports read-only `/btw` side questions (matching daemon `btw.rs`). */
+export function seatSupportsBtw(harness: HarnessKind | null | undefined): boolean {
+  return harness === "codex" || harness === "claude_code" || harness === "acp";
+}
+
 /**
  * The side question when Send should open a `/btw` card instead of a turn, `""` for a bare `/btw`, or
  * `null` to send as usual. A catalog pick wins: another command spelled `/btw` (or an unresolved
@@ -573,9 +579,10 @@ const BTW_DRAFT = /^\/btw(?:\s+([\s\S]*))?$/i;
 export function btwQuestionFor(
   draft: string,
   match: CommandMatch | null,
-  { commandSeatId, plain, enabled }: { commandSeatId: string | null; plain: boolean; enabled: boolean },
+  { commandSeatId, plain, enabled, harness }: { commandSeatId: string | null; plain: boolean; enabled: boolean; harness?: HarnessKind | null },
 ): string | null {
   if (plain || commandSeatId === null || !enabled) return null;
+  if (harness !== undefined && !seatSupportsBtw(harness)) return null;
   if (match?.kind === "match") return match.entry.commandId === "btw" ? match.args.trim() : null;
   if (match?.kind === "ambiguous") return null;
   const found = BTW_DRAFT.exec(draft.trim());

@@ -40,6 +40,7 @@ import type { SelectedCommand } from "./composerModel";
 import {
   argumentSpan,
   btwQuestionFor,
+  seatSupportsBtw,
   detectToken,
   filterArtifacts,
   filterCommands,
@@ -258,8 +259,12 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const hydration = useGuildStore((state) => state.hydration);
   const refreshCommandCatalog = useGuildStore((state) => state.refreshCommandCatalog);
   const canComplete = useGuildStore((state) => state.capabilities.commandCompletion);
-  const canAskBtw = useGuildStore((state) => state.capabilities.btwQuestion);
+  const btwCapability = useGuildStore((state) => state.capabilities.btwQuestion);
   const snapshot = useGuildStore((state) => state.snapshot);
+  const commandSeatHarness = commandSeatId
+    ? (snapshot?.seats.find((candidate) => candidate.seatId === commandSeatId)?.harness ?? null)
+    : null;
+  const canAskBtw = btwCapability && seatSupportsBtw(commandSeatHarness);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const invokeSlashCommand = useGuildStore((state) => state.invokeSlashCommand);
   const completeCommand = useGuildStore((state) => state.completeCommand);

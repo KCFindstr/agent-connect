@@ -13,6 +13,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useMentionDirectory, useUiStore } from "../../stores";
 import { GuildButton, GuildPanel } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
+import { seatSupportsBtw } from "../inspector/composer/composerModel";
 import { TargetSuggestions } from "../shared/TargetSuggestions";
 import { useQuickPromptTemplates } from "./quickPromptTemplates";
 
@@ -181,7 +182,7 @@ export function QuickPromptPill(): ReactElement {
         autoFocus
         onSubmitted={() => setExpanded(false)}
         // The composer already opened the seat's `/btw` workbench tab: just get out of the way.
-        onBtw={() => setExpanded(false)}
+        onBtw={activeOption.seat && seatSupportsBtw(activeOption.seat.harness) ? () => setExpanded(false) : undefined}
         onEscape={() => {
           setExpanded(false);
           return true;

@@ -504,7 +504,7 @@ export function duplicateTab(state: WorkbenchState, groupId: string, tabId: stri
   if (!group) return state;
   const index = group.tabs.findIndex((tab) => tab.id === tabId);
   const source = group.tabs[index];
-  if (!source) return state;
+  if (!source || source.kind === "btw") return state;
 
   const duplicate = cloneTab(state, source);
   const tabs = group.tabs.slice();
@@ -610,6 +610,8 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
   if (tabIndex < 0) return state;
   const sourceTab = sourceGroup.tabs[tabIndex];
   if (!sourceTab) return state;
+  // A seat owns one `/btw` side question, so splitting a lone `/btw` tab must not clone it.
+  if (sourceGroup.tabs.length === 1 && sourceTab.kind === "btw") return state;
 
   const splitWeight = sourceGroup.weight / 2;
   const pinnedSplitTab: WorkbenchTab = sourceGroup.tabs.length === 1

@@ -523,8 +523,12 @@ export function runWorkbenchReducerTests(): { passed: number } {
     assert(withoutEphemeralTabs(saved) === saved, "a workbench without /btw tabs saves as is");
     const onlyBtw = withoutEphemeralTabs(openTab(createInitialWorkbenchState(), btw("s3"), { preview: false }));
     assert(onlyBtw.mode === "closed" && onlyBtw.groups.length === 0, "a workbench holding only /btw tabs saves closed");
-    const split = splitTabRight(openTab(createInitialWorkbenchState(), btw("s4"), { preview: false }));
-    assert(withoutEphemeralTabs(split).groups.length === 0, "split /btw columns all drop out");
+    const loneBtw = openTab(createInitialWorkbenchState(), btw("s4"), { preview: false });
+    assert(splitTabRight(loneBtw) === loneBtw, "splitTabRight does not clone a lone /btw tab");
+    assert(duplicateTab(loneBtw, loneBtw.groups[0]!.id, "btw:s4") === loneBtw, "duplicateTab does not clone a /btw tab");
+    const twoBtws = openTab(loneBtw, btw("s4b"), { preview: false });
+    const split = splitTabRight(twoBtws);
+    assert(split.groups.length === 2 && withoutEphemeralTabs(split).groups.length === 0, "splitting a multi-tab /btw group moves without cloning and drops all /btw columns on save");
 
     const chatTarget = resolveActiveConversationTarget(state);
     assert(chatTarget?.kind === "seat" && chatTarget.seatId === "s1", "an open conversation still wins over a focused /btw tab");

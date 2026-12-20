@@ -1458,8 +1458,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         if (!trimmed) {
           throw new DaemonClientError("INVALID_INPUT", "Side question prompt cannot be empty");
         }
-        if (seat.harness === "byok") {
-          throw new DaemonClientError("INVALID_INPUT", "Ephemeral /btw side questions are not supported for BYOK seats");
+        if (seat.harness !== "codex" && seat.harness !== "claude_code" && seat.harness !== "acp") {
+          throw new DaemonClientError("INVALID_INPUT", "Ephemeral /btw side questions are not supported for this harness");
         }
         // Cancel any prior in-flight demo /btw on this seat.
         for (const [existingId, active] of activeDemoBtws) {

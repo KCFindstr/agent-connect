@@ -34,6 +34,8 @@ export interface BtwEntry {
 
 export interface BtwState {
   bySeat: Readonly<Record<SeatId, BtwEntry>>;
+  /** Unsent follow-up drafts per seat (session-only, never persisted) so switching tabs preserves typed text. */
+  draftBySeat: Readonly<Record<SeatId, string>>;
 }
 
 export interface BtwActions {
@@ -41,6 +43,7 @@ export interface BtwActions {
   cancelBtw: (seatId: SeatId) => Promise<void>;
   dismissBtw: (seatId: SeatId) => void;
   openBtw: (seatId: SeatId) => void;
+  setDraft: (seatId: SeatId, value: string) => void;
   applyBtwEvent: (event: BtwUpdatedEvent) => void;
   interruptActive: (reason?: string) => void;
   resetAll: () => void;
@@ -185,11 +188,25 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
 
   return {
     bySeat: {},
+    draftBySeat: {},
 
     openBtw: (seatId) => {
       // An open card (running, answered, or idle) already offers its own ask field.
       if (get().bySeat[seatId]) return;
       set((state) => ({ bySeat: { ...state.bySeat, [seatId]: freshEntry(seatId, "", "idle") } }));
+    },
+
+    setDraft: (seatId, value) => {
+      set((state) => {
+        const current = state.draftBySeat[seatId] ?? "";
+        if (current === value) return state;
+        if (value === "") {
+          if (!(seatId in state.draftBySeat)) return state;
+          const { [seatId]: _removed, ...rest } = state.draftBySeat;
+          return { draftBySeat: rest };
+        }
+        return { draftBySeat: { ...state.draftBySeat, [seatId]: value } };
+      });
     },
 
     startBtw: async (seatId, rawQuestion) => {
@@ -206,7 +223,10 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
       dropPendingForSeat(seatId);
       const entry = freshEntry(seatId, question, "starting");
       const seq = entry.requestSeq;
-      set((state) => ({ bySeat: { ...state.bySeat, [seatId]: entry } }));
+      set((state) => {
+        const { [seatId]: _clearedDraft, ...restDrafts } = state.draftBySeat;
+        return { bySeat: { ...state.bySeat, [seatId]: entry }, draftBySeat: restDrafts };
+      });
 
       let result: BtwStartResult;
       try {
@@ -268,7 +288,15 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
 
     dismissBtw: (seatId) => {
       const entry = get().bySeat[seatId];
-      if (!entry) return;
+      if (!entry) {
+        if (seatId in get().draftBySeat) {
+          set((state) => {
+            const { [seatId]: _removedDraft, ...restDrafts } = state.draftBySeat;
+            return { draftBySeat: restDrafts };
+          });
+        }
+        return;
+      }
       if (entry.btwId) {
         if (isBtwActive(entry)) cancelQuietly(entry.btwId);
         retire(entry.btwId);
@@ -276,7 +304,8 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
       dropPendingForSeat(seatId);
       set((state) => {
         const { [seatId]: _removed, ...rest } = state.bySeat;
-        return { bySeat: rest };
+        const { [seatId]: _removedDraft, ...restDrafts } = state.draftBySeat;
+        return { bySeat: rest, draftBySeat: restDrafts };
       });
     },
 
@@ -311,7 +340,9 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
     resetAll: () => {
       pendingEventsByBtwId.clear();
       retiredBtwIds.clear();
-      if (Object.keys(get().bySeat).length > 0) set({ bySeat: {} });
+      if (Object.keys(get().bySeat).length > 0 || Object.keys(get().draftBySeat).length > 0) {
+        set({ bySeat: {}, draftBySeat: {} });
+      }
     },
   };
 });

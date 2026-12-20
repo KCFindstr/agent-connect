@@ -222,6 +222,23 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     assert(entry()?.phase === "cancelled", "Stop returning { cancelled: false } settles a stranded streaming card");
     passed += 1;
 
+    // Draft persistence across tab switches: stored in session memory, cleared on submit, dismiss, or resetAll.
+    reset();
+    btw().openBtw(SEAT);
+    btw().setDraft(SEAT, "follow-up question");
+    assert(btw().draftBySeat[SEAT] === "follow-up question", "unsent draft is preserved in btwStore");
+    void btw().startBtw(SEAT, "follow-up question");
+    assert(btw().draftBySeat[SEAT] === undefined, "submitting a side question clears the seat draft");
+    starts[0]!.resolve({ btwId: "b11", seatId: SEAT, forkedFromSession: true });
+    await tick();
+    btw().setDraft(SEAT, "unsent before dismiss");
+    btw().dismissBtw(SEAT);
+    assert(btw().draftBySeat[SEAT] === undefined, "dismissBtw clears the seat draft");
+    btw().setDraft(SEAT, "unsent before reset");
+    btw().resetAll();
+    assert(btw().draftBySeat[SEAT] === undefined, "resetAll clears all drafts");
+    passed += 1;
+
     // The desktop `/btw` tab owns the side question: a tab dropped for any reason (here the seat retires) cancels it.
     reset();
     installBtwTabSync();

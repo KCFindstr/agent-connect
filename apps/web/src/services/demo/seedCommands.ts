@@ -136,7 +136,7 @@ function catalog(seatId: SeatId, harness: HarnessKind, cached: boolean, revision
   };
   const entries = [
     ...all[harness],
-    ...(harness === "byok" ? [] : [btwEntry]),
+    ...(harness === "codex" || harness === "claude_code" || harness === "acp" ? [btwEntry] : []),
     ...all.guild,
   ].map((entry) =>
     cached && entry.availability === "available" ? { ...entry, availability: "cached_offline" as const } : entry,

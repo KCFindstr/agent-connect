@@ -70,7 +70,8 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
     const settings = resolveSettings(draft.settings);
     validateSettings(settings);
     if (id !== null) assertWritable(id);
-    if (id === null && presets.size >= 67) throw new DaemonClientError("CONFLICT", "Custom preset limit reached");
+    const customCount = [...presets.values()].filter((preset) => !preset.builtIn).length;
+    if (id === null && customCount >= 64) throw new DaemonClientError("CONFLICT", "Custom preset limit reached");
     const preset = { id: id ?? randomId("preset"), name, builtIn: false, settings };
     presets.set(preset.id, preset);
     return preset;

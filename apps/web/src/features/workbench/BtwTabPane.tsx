@@ -13,6 +13,7 @@ import type { BtwEntry } from "../../stores";
 import { isBtwActive, useBtwStore, useGuildStore, useSeat, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildButton, cx } from "../../ui";
 import { BtwAskForm, BtwBadge, BtwContextBadge, BtwErrorCallout, BtwStatusBadge, BtwToolChips, useCopyAnswer } from "../inspector/BtwPanel";
+import { seatSupportsBtw } from "../inspector/composer/composerModel";
 import type { MarkdownRichContext } from "../shared/MarkdownLite";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
@@ -24,6 +25,8 @@ export interface BtwTabViewProps {
   entry: BtwEntry | null;
   canAsk: boolean;
   richContext?: MarkdownRichContext;
+  draft?: string;
+  onDraftChange?: (value: string) => void;
   onAsk: (question: string) => void;
   onStop: () => void;
   onOpenConversation: () => void;
@@ -31,7 +34,7 @@ export interface BtwTabViewProps {
 }
 
 /** Presentational tab body (kept free of the stores so it renders on its own). */
-export function BtwTabView({ seat, entry, canAsk, richContext, onAsk, onStop, onOpenConversation, onClose }: BtwTabViewProps): ReactElement {
+export function BtwTabView({ seat, entry, canAsk, richContext, draft, onDraftChange, onAsk, onStop, onOpenConversation, onClose }: BtwTabViewProps): ReactElement {
   const { t } = useI18n();
   const text = entry?.text ?? "";
   const { copied, copy } = useCopyAnswer(text);
@@ -40,43 +43,46 @@ export function BtwTabView({ seat, entry, canAsk, richContext, onAsk, onStop, on
   const question = entry?.question ?? "";
 
   const header = (
-    <div className="@container flex min-w-0 flex-1 items-center gap-1.5">
-      <span title={seat.displayName} className="inline-flex max-w-[40%] min-w-0 flex-none items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated py-0.5 ps-0.5 pe-2">
-        <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={20} showCrown={false} framed={false} />
+    <div className="@container flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+      <span title={seat.displayName} className="inline-flex max-w-full min-w-0 shrink items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated py-0.5 ps-0.5 pe-2">
+        <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={20} showCrown={false} framed={false} className="flex-none" />
         <span className="min-w-0 truncate text-[12.5px] font-extrabold text-ink">{seat.displayName}</span>
       </span>
       <BtwBadge />
       <BtwContextBadge forkedFromSession={entry?.forkedFromSession ?? null} />
-      <span className="min-w-0 flex-1" />
-      {entry ? <BtwStatusBadge phase={entry.phase} /> : null}
-      {active ? (
-        <GuildButton size="xs" variant="ghost" leadingIcon={<Square className="fill-current" />} title={t("btw.stop")} onClick={onStop} className="text-rose-deep">
-          {t("btw.stop")}
+      <div className="ms-auto flex flex-none items-center gap-1">
+        {entry ? <BtwStatusBadge phase={entry.phase} /> : null}
+        {active ? (
+          <GuildButton size="xs" variant="ghost" leadingIcon={<Square className="fill-current" />} title={t("btw.stop")} onClick={onStop} className="text-rose-deep">
+            {t("btw.stop")}
+          </GuildButton>
+        ) : null}
+        <GuildButton size="xs" variant="ghost" leadingIcon={<MessageSquare />} title={t("btw.openConversation")} aria-label={t("btw.openConversation")} onClick={onOpenConversation}>
+          <span className="hidden @[34rem]:inline">{t("btw.openConversation")}</span>
         </GuildButton>
-      ) : null}
-      <GuildButton size="xs" variant="ghost" leadingIcon={<MessageSquare />} title={t("btw.openConversation")} aria-label={t("btw.openConversation")} onClick={onOpenConversation}>
-        <span className="hidden @[34rem]:inline">{t("btw.openConversation")}</span>
-      </GuildButton>
-      {hasText ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          title={copied ? t("common.copied") : t("btw.copy")}
-          aria-label={copied ? t("common.copied") : t("btw.copy")}
-          onClick={() => void copy()}
-          className={cx(copied && "text-mint-deep")}
-        >
-          {copied ? <Check /> : <Copy />}
+        {hasText ? (
+          <GuildButton
+            size="xs"
+            variant="ghost"
+            iconOnly
+            title={copied ? t("common.copied") : t("btw.copy")}
+            aria-label={copied ? t("common.copied") : t("btw.copy")}
+            onClick={() => void copy()}
+            className={cx(copied && "text-mint-deep")}
+          >
+            {copied ? <Check /> : <Copy />}
+          </GuildButton>
+        ) : null}
+        <GuildButton size="xs" variant="ghost" iconOnly title={t("btw.dismiss")} aria-label={t("btw.dismiss")} onClick={onClose}>
+          <X />
         </GuildButton>
-      ) : null}
-      <GuildButton size="xs" variant="ghost" iconOnly title={t("btw.dismiss")} aria-label={t("btw.dismiss")} onClick={onClose}>
-        <X />
-      </GuildButton>
+      </div>
     </div>
   );
 
-  const footer = canAsk ? <BtwAskForm onAsk={onAsk} busy={active} autoFocus={!entry || entry.phase === "idle"} size="md" /> : null;
+  const footer = canAsk ? (
+    <BtwAskForm onAsk={onAsk} value={draft} onChange={onDraftChange} busy={active} autoFocus={!entry || entry.phase === "idle"} size="md" />
+  ) : null;
 
   return (
     <WorkbenchPaneLayout header={header} footer={footer}>
@@ -121,9 +127,13 @@ export function BtwTabPane({ groupId, tab }: BtwTabPaneProps): ReactElement {
   const seatId = tab.seatId ?? null;
   const seat = useSeat(seatId);
   const entry = useBtwStore((state) => (seatId ? (state.bySeat[seatId] ?? null) : null));
-  const canAsk = useGuildStore((state) => state.capabilities.btwQuestion);
+  const draft = useBtwStore((state) => (seatId ? (state.draftBySeat[seatId] ?? "") : ""));
+  const canAsk = useGuildStore((state) => state.capabilities.btwQuestion) && seatSupportsBtw(seat?.harness);
   const richContext = useMemo(() => (seat ? { projectId: seat.projectId, seatId: seat.seatId } : undefined), [seat]);
 
+  const onDraftChange = useCallback((value: string) => {
+    if (seatId) useBtwStore.getState().setDraft(seatId, value);
+  }, [seatId]);
   const onAsk = useCallback((question: string) => {
     if (seatId) void useBtwStore.getState().startBtw(seatId, question);
   }, [seatId]);
@@ -142,6 +152,8 @@ export function BtwTabPane({ groupId, tab }: BtwTabPaneProps): ReactElement {
       entry={entry}
       canAsk={canAsk}
       richContext={richContext}
+      draft={draft}
+      onDraftChange={onDraftChange}
       onAsk={onAsk}
       onStop={onStop}
       onOpenConversation={onOpenConversation}

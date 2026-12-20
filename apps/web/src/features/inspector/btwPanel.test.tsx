@@ -14,7 +14,7 @@ import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import type { WorkbenchTab } from "../workbench/workbenchTypes";
 import { BtwCard } from "./BtwPanel";
 import type { CommandMatch } from "./composer/composerModel";
-import { btwQuestionFor } from "./composer/composerModel";
+import { btwQuestionFor, seatSupportsBtw } from "./composer/composerModel";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`btwPanel: ${message}`);
@@ -57,6 +57,17 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   assert(btwQuestionFor("/btw why", null, { ...on, plain: true }) === null, "Send as plain text skips the side question");
   assert(btwQuestionFor("/btw why", null, { ...on, enabled: false }) === null, "a transport without /btw sends as usual");
   assert(btwQuestionFor("/btw why", null, { ...on, commandSeatId: null }) === null, "a child or project thread sends as usual");
+  assert(
+    seatSupportsBtw("codex") && seatSupportsBtw("claude_code") && seatSupportsBtw("acp") &&
+      !seatSupportsBtw("grok") && !seatSupportsBtw("byok") && !seatSupportsBtw(null),
+    "only Codex, Claude Code, and ACP seats support /btw",
+  );
+  assert(
+    btwQuestionFor("/btw why", null, { ...on, harness: "grok" }) === null &&
+      btwQuestionFor("/btw why", match("btw", "why"), { ...on, harness: "byok" }) === null &&
+      btwQuestionFor("/btw why", null, { ...on, harness: "codex" }) === "why",
+    "btwQuestionFor rejects Grok and BYOK harnesses",
+  );
   passed += 1;
 
   // The card: header pills, tool activity, streamed Markdown, and the right controls per phase.

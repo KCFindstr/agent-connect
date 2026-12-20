@@ -1,6 +1,8 @@
 import type { CampusSnapshot, ProjectPod, SeatInstance, SeatPreset, TownObject, WorkspaceTrustEntry } from "@acr/shared-types";
 import { MAX_ACTIVE_AGENTS_PER_PROJECT } from "@acr/shared-types";
 
+import { createDemoSeatManagement } from "../../services/demo/management";
+import type { DemoWorld } from "../../services/demo/world";
 import { isProjectTrusted, modeNeedsTrust } from "../shared/projectTrust";
 import { activeEntryCount, groupTrustEntries } from "../trust/trustReviewModel";
 import { addAgentApprovalModes, defaultAgentName, formForPreset, freeStations, isValidAgentName, isValidModelId, openRoles, seatDraftOf } from "./agentDraft";
@@ -140,6 +142,33 @@ export function runAgentManagementTests(): { passed: number } {
       effortTierVariant("high") === null &&
       effortTierVariant(null) === null,
     "non-persistent tiers keep standard button styling",
+  );
+  passed += 1;
+
+  // Demo seat presets: 64 custom presets allowed alongside all built-ins (including Grok), 65th rejected.
+  const demoWorld = {
+    snapshot: { projects: [], seats: [], runtimes: [], townObjects: [] },
+    settings: { defaultApprovalMode: "manual", defaultAutonomyMode: "living" },
+  } as unknown as DemoWorld;
+  const mgmt = createDemoSeatManagement(demoWorld);
+  for (let i = 0; i < 64; i += 1) {
+    mgmt.savePreset(null, {
+      name: `Custom ${i}`,
+      settings: { harness: "codex", family: "gpt", modelId: "", effort: null },
+    });
+  }
+  let overflowRejected = false;
+  try {
+    mgmt.savePreset(null, {
+      name: "Custom 65",
+      settings: { harness: "codex", family: "gpt", modelId: "", effort: null },
+    });
+  } catch {
+    overflowRejected = true;
+  }
+  assert(
+    mgmt.listPresets().filter((p) => !p.builtIn).length === 64 && overflowRejected,
+    "demo allows 64 custom presets alongside built-ins and rejects the 65th",
   );
   passed += 1;
 

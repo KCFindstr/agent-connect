@@ -129,6 +129,9 @@ export function BtwErrorCallout({ error }: { error: string | null }): ReactEleme
 
 export interface BtwAskFormProps {
   onAsk: (question: string) => void;
+  /** Optional controlled draft so unsent follow-ups survive switching tabs. */
+  value?: string;
+  onChange?: (value: string) => void;
   autoFocus?: boolean;
   /** Typing stays open, but Send waits until the running answer settles. */
   busy?: boolean;
@@ -137,10 +140,13 @@ export interface BtwAskFormProps {
 }
 
 /** One-line ask field: a new side question replaces the current one. */
-export function BtwAskForm({ onAsk, autoFocus = false, busy = false, size = "sm" }: BtwAskFormProps): ReactElement {
+export function BtwAskForm({ onAsk, value, onChange, autoFocus = false, busy = false, size = "sm" }: BtwAskFormProps): ReactElement {
   const { t } = useI18n();
   const inputId = useId();
-  const [draft, setDraft] = useState("");
+  const [localDraft, setLocalDraft] = useState("");
+  const controlled = value !== undefined && onChange !== undefined;
+  const draft = controlled ? value : localDraft;
+  const setDraft = controlled ? onChange : setLocalDraft;
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     const question = draft.trim();
@@ -186,13 +192,15 @@ export interface BtwCardProps {
   /** Phone layout: a shorter answer column so the composer stays in reach. */
   compact?: boolean;
   className?: string;
+  draft?: string;
+  onDraftChange?: (value: string) => void;
   onAsk: (question: string) => void;
   onStop: () => void;
   onDismiss: () => void;
 }
 
 /** Compact presentational card (kept free of the store so it renders on its own). */
-export function BtwCard({ entry, richContext, compact = false, className, onAsk, onStop, onDismiss }: BtwCardProps): ReactElement {
+export function BtwCard({ entry, richContext, compact = false, className, draft, onDraftChange, onAsk, onStop, onDismiss }: BtwCardProps): ReactElement {
   const { t } = useI18n();
   const { copied, copy } = useCopyAnswer(entry.text);
   const active = isBtwActive(entry);
@@ -260,7 +268,7 @@ export function BtwCard({ entry, richContext, compact = false, className, onAsk,
           </div>
         ) : null}
         {entry.phase === "failed" ? <BtwErrorCallout error={entry.error} /> : null}
-        {active ? null : <BtwAskForm onAsk={onAsk} autoFocus={entry.phase === "idle"} />}
+        {active ? null : <BtwAskForm onAsk={onAsk} value={draft} onChange={onDraftChange} autoFocus={entry.phase === "idle"} />}
       </div>
     </section>
   );
@@ -276,6 +284,8 @@ export interface BtwPanelProps {
 /** The seat's compact `/btw` card (Pocket Companion), or nothing when no side question is open. */
 export function BtwPanel({ seatId, richContext, compact, className }: BtwPanelProps): ReactElement | null {
   const entry = useBtwStore((state) => state.bySeat[seatId] ?? null);
+  const draft = useBtwStore((state) => state.draftBySeat[seatId] ?? "");
+  const onDraftChange = useCallback((value: string) => useBtwStore.getState().setDraft(seatId, value), [seatId]);
   const onAsk = useCallback((question: string) => void useBtwStore.getState().startBtw(seatId, question), [seatId]);
   const onStop = useCallback(() => void useBtwStore.getState().cancelBtw(seatId), [seatId]);
   const onDismiss = useCallback(() => useBtwStore.getState().dismissBtw(seatId), [seatId]);
@@ -287,6 +297,8 @@ export function BtwPanel({ seatId, richContext, compact, className }: BtwPanelPr
       richContext={richContext}
       compact={compact}
       className={className}
+      draft={draft}
+      onDraftChange={onDraftChange}
       onAsk={onAsk}
       onStop={onStop}
       onDismiss={onDismiss}
