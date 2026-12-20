@@ -178,7 +178,7 @@ impl CodexDriver {
         let (codex_env, excluded_env) = if isolated {
             (BTreeMap::new(), Vec::new())
         } else {
-            collect_codex_provider_env()
+            collect_codex_provider_env(&BTreeMap::new())
         };
         let args = codex_runtime_args_with_excluded_env(cwd, false, &excluded_env);
         let mut proc = if isolated {
@@ -1684,7 +1684,7 @@ impl AgentDriver for CodexDriver {
         use crate::btw::BtwDriverEvent;
         let resolved = self.resolve_executable()?;
         let cwd = PathBuf::from(&req.canonical_cwd);
-        let (codex_env, excluded_env) = collect_codex_provider_env();
+        let (codex_env, excluded_env) = collect_codex_provider_env(&BTreeMap::new());
         let args = codex_btw_runtime_args_with_excluded_env(&cwd, &excluded_env);
         let mut proc = spawn_supervised_stdio_with_harness_env(
             format!("btw-codex-{}", req.btw_id),
@@ -4608,17 +4608,10 @@ async fn refuse_unhandled_codex_requests(
 const CODEX_STATIC_PROVIDER_ENV_KEYS: &[&str] = &["OPENAI_BASE_URL", "OPENAI_API_KEY"];
 const MAX_USER_CODEX_CONFIG_BYTES: usize = 256 * 1024;
 
-/// Resolves the user's Codex home: an absolute, non-empty `CODEX_HOME`, otherwise the OS account
+/// Resolves a Codex home: an absolute, non-empty host `CODEX_HOME`, otherwise the OS account
 /// home's `.codex`. A relative `CODEX_HOME` would resolve against the daemon's working directory,
-/// so it is ignored.
-fn resolve_user_codex_home() -> Option<PathBuf> {
-    resolve_codex_home_from(
-        std::env::var_os("CODEX_HOME").as_deref(),
-        crate::home::os_home_dir,
-    )
-}
-
-fn resolve_codex_home_from(
+/// so it is ignored. Shared with peer transcript discovery so both look where Codex writes.
+pub(crate) fn resolve_codex_home_from(
     host_codex_home: Option<&std::ffi::OsStr>,
     os_home: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
@@ -4628,27 +4621,41 @@ fn resolve_codex_home_from(
         .or_else(|| os_home().map(|home| home.join(".codex")))
 }
 
-/// The `CODEX_HOME` a launched Codex must get so it uses the same home as the config lookup:
-/// when the host's value is set but relative or empty, the resolved absolute `<home>/.codex`.
-/// `None` means the host value (absolute, or unset) already matches; the base environment never
-/// forwards a relative `CODEX_HOME`, so with no resolvable home Codex gets none at all.
-fn codex_home_env_override(
-    host_codex_home: Option<&std::ffi::OsStr>,
-    os_home: impl FnOnce() -> Option<PathBuf>,
-) -> Option<String> {
-    let host = host_codex_home?;
-    if !host.is_empty() && Path::new(host).is_absolute() {
-        return None;
-    }
-    resolve_codex_home_from(None, os_home)?
-        .to_str()
-        .map(str::to_owned)
+/// The seat's own `CODEX_HOME` from `env_allowlist`, matched the way the override filter matches.
+fn seat_codex_home(env_allowlist: &BTreeMap<String, RedactedSecret>) -> Option<&str> {
+    env_allowlist
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+        .map(|(_, value)| value.expose_secret())
 }
 
-/// Reads ONLY the user's own `${CODEX_HOME:-~/.codex}/config.toml` (never a repo `.codex/`),
-/// refusing symlinks and reparse points anywhere on the path.
-fn read_user_codex_config_toml() -> Option<String> {
-    let path = resolve_user_codex_home()?.join("config.toml");
+/// The Codex home a launch reads `config.toml` from, plus the `CODEX_HOME` harness extra the
+/// launch must force so Codex uses that same home (harness extras win over seat overrides).
+/// An absolute seat value wins and is never overwritten. A relative or empty seat or host value
+/// is ignored and replaced with the resolved home; `None` means what Codex already gets (an
+/// absolute host value, or nothing) matches, and with no resolvable home nothing is forced.
+fn resolve_launch_codex_home(
+    seat_codex_home: Option<&str>,
+    host_codex_home: Option<&std::ffi::OsStr>,
+    os_home: impl FnOnce() -> Option<PathBuf>,
+) -> (Option<PathBuf>, Option<String>) {
+    if let Some(seat) = seat_codex_home.filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
+        return (Some(PathBuf::from(seat)), None);
+    }
+    let home = resolve_codex_home_from(host_codex_home, os_home);
+    let host_matches = host_codex_home.is_none_or(|v| !v.is_empty() && Path::new(v).is_absolute());
+    let forced = if seat_codex_home.is_some() || !host_matches {
+        home.as_deref().and_then(Path::to_str).map(str::to_owned)
+    } else {
+        None
+    };
+    (home, forced)
+}
+
+/// Reads ONLY the user's own `<codex_home>/config.toml` (never a repo `.codex/`), refusing
+/// symlinks and reparse points anywhere on the path.
+fn read_user_codex_config_toml(codex_home: &Path) -> Option<String> {
+    let path = codex_home.join("config.toml");
     let bytes =
         acr_core::artifact_fs::read_no_follow_bounded(&path, MAX_USER_CODEX_CONFIG_BYTES).ok()?;
     String::from_utf8(bytes).ok()
@@ -4725,14 +4732,19 @@ where
     (env, custom_keys)
 }
 
-fn collect_codex_provider_env() -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
-    let config_toml = read_user_codex_config_toml();
-    let (mut env, excluded) =
-        collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok());
-    if let Some(home) = codex_home_env_override(
+/// `env_allowlist` is the seat's own overrides (empty for probes and `/btw`, which have none).
+fn collect_codex_provider_env(
+    env_allowlist: &BTreeMap<String, RedactedSecret>,
+) -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
+    let (codex_home, forced_home) = resolve_launch_codex_home(
+        seat_codex_home(env_allowlist),
         std::env::var_os("CODEX_HOME").as_deref(),
         crate::home::os_home_dir,
-    ) {
+    );
+    let config_toml = codex_home.as_deref().and_then(read_user_codex_config_toml);
+    let (mut env, excluded) =
+        collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok());
+    if let Some(home) = forced_home {
         env.insert("CODEX_HOME".to_string(), RedactedSecret::new(home));
     }
     (env, excluded)
@@ -4743,7 +4755,7 @@ fn collect_codex_provider_env() -> (BTreeMap<String, RedactedSecret>, Vec<String
 fn codex_session_launch(
     request: &DriverLaunchRequest,
 ) -> (Vec<String>, BTreeMap<String, RedactedSecret>) {
-    let (codex_env, excluded_env) = collect_codex_provider_env();
+    let (codex_env, excluded_env) = collect_codex_provider_env(&request.env_allowlist);
     let args = codex_runtime_args_with_excluded_env(
         std::path::Path::new(&request.canonical_cwd),
         request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
@@ -4990,6 +5002,37 @@ env_key = "NOT_A_PROVIDER_KEY"
         assert_eq!(keys, vec!["PROXY_KEY", "TEAM_TOKEN"]);
         assert!(parse_codex_provider_env_keys("model_providers = [").is_empty());
         assert!(parse_codex_provider_env_keys("model_providers = \"oops\"").is_empty());
+    }
+
+    fn codex_home_env_override(
+        host: Option<&std::ffi::OsStr>,
+        os_home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<String> {
+        resolve_launch_codex_home(None, host, os_home).1
+    }
+
+    #[test]
+    fn explicit_absolute_seat_codex_home_wins_over_a_relative_host_value() {
+        let home = std::env::temp_dir().join("acr-codex-home-seat");
+        let seat = home.join("seat-codex").to_string_lossy().into_owned();
+        let relative = Some(std::ffi::OsStr::new(".codex"));
+        let allowlist =
+            BTreeMap::from([("CODEX_HOME".to_string(), RedactedSecret::new(seat.clone()))]);
+        assert_eq!(seat_codex_home(&allowlist), Some(seat.as_str()));
+        // Config is read from the seat's home, and no fallback extra overwrites it.
+        assert_eq!(
+            resolve_launch_codex_home(seat_codex_home(&allowlist), relative, || Some(home.clone())),
+            (Some(PathBuf::from(&seat)), None)
+        );
+        // A relative seat value is ignored: the resolved `<home>/.codex` is used and forced.
+        let fallback = home.join(".codex");
+        assert_eq!(
+            resolve_launch_codex_home(Some("seat-rel"), relative, || Some(home.clone())),
+            (
+                Some(fallback.clone()),
+                Some(fallback.to_string_lossy().into_owned())
+            )
+        );
     }
 
     #[test]

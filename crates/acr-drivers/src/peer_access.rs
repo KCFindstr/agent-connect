@@ -239,10 +239,7 @@ pub fn resolve_seat_session_transcript_path(
     canonical_cwd: Option<&Path>,
 ) -> Option<PathBuf> {
     let home = crate::home::os_home_dir();
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+    let codex_home = codex_home_root(std::env::var_os("CODEX_HOME").as_deref(), home.as_deref());
     let agy_brain = crate::acp::subagent_transcript::antigravity_brain_dir();
     let claude_config_dir = crate::claude::resolve_claude_config_dir();
     resolve_seat_session_transcript_path_with_roots(
@@ -255,6 +252,15 @@ pub fn resolve_seat_session_transcript_path(
         agy_brain.as_deref(),
         &[],
     )
+}
+
+/// Codex's home exactly as the Codex driver resolves it: an absolute, non-empty `CODEX_HOME`,
+/// otherwise `<home>/.codex` (a relative value would search under the daemon's working directory).
+fn codex_home_root(
+    host_codex_home: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    crate::codex::resolve_codex_home_from(host_codex_home, || home_dir.map(Path::to_path_buf))
 }
 
 /// Testable variant allowing explicit home/harness roots and blocked data directories.
@@ -531,6 +537,21 @@ fn percent_encode_cwd(cwd: &str) -> String {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn relative_codex_home_falls_back_to_the_account_codex_dir() {
+        let home = std::env::temp_dir().join("acr-peer-codex-home");
+        let fallback = Some(home.join(".codex"));
+        for host in [".codex", "rel/codex", ""] {
+            let host = Some(std::ffi::OsStr::new(host));
+            assert_eq!(codex_home_root(host, Some(&home)), fallback);
+        }
+        let absolute = home.join("custom-codex");
+        assert_eq!(
+            codex_home_root(Some(absolute.as_os_str()), Some(&home)),
+            Some(absolute)
+        );
+    }
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
