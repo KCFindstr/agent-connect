@@ -265,6 +265,18 @@ pub(crate) fn build_sanitized_env_with_harness_extras(
     env
 }
 
+/// Names (never values) of the environment `spawn_supervised_stdio_with_harness_env` would hand
+/// the child, for launch previews.
+pub(crate) fn sanitized_env_names_with_harness_extras(
+    port_base: u16,
+    overrides: &BTreeMap<String, RedactedSecret>,
+    harness_extras: &BTreeMap<String, RedactedSecret>,
+) -> Vec<String> {
+    build_sanitized_env_with_harness_extras(port_base, overrides, harness_extras)
+        .into_keys()
+        .collect()
+}
+
 /// Bounded ring buffer capturing child `stderr` output.
 /// Deliberately does NOT derive `Debug` over raw bytes and redacts tokens on snapshot (`P0.7`).
 #[derive(Clone)]

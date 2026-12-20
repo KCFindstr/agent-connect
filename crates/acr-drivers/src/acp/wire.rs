@@ -1253,12 +1253,35 @@ pub struct GrokAskUserQuestionOption {
 }
 
 /// Stored metadata for one live Grok `_x.ai/ask_user_question` prompt so `SubmitUserInput`
-/// maps positional `q-N` IDs back to the exact original question text.
+/// maps positional `q-N` IDs back to the exact original question text and positional `opt-N`
+/// option IDs back to the original option labels. Only redacted text leaves the driver; the
+/// originals stay here in driver memory.
 #[derive(Debug, Clone)]
 pub struct PendingGrokQuestion {
     pub question_id: String,
     pub question_text: String,
     pub multi_select: bool,
+    /// Original option labels, indexed by the `N` in `opt-N`.
+    pub option_labels: Vec<String>,
+}
+
+/// Positional option ID shown to the app for a Grok question option.
+fn grok_option_id(index: usize) -> String {
+    format!("opt-{index}")
+}
+
+impl PendingGrokQuestion {
+    /// Maps a submitted value back to Grok's original option label. Values that are not one of
+    /// this question's `opt-N` IDs are free-form answers and pass through unchanged.
+    fn answer_text(&self, value: &str) -> String {
+        value
+            .strip_prefix("opt-")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| self.option_labels.get(n))
+            .cloned()
+            .unwrap_or_else(|| value.to_owned())
+    }
 }
 
 /// Builds a fail-closed cancelled reply for Grok `_x.ai/ask_user_question`.
@@ -1294,7 +1317,8 @@ pub fn build_grok_ask_user_reply(
                     "multi-select Grok question `{qid}` requires at least one selection"
                 )));
             }
-            answer_map.insert(q.question_text.clone(), Value::String(vals.join(", ")));
+            let picks: Vec<String> = vals.iter().map(|v| q.answer_text(v)).collect();
+            answer_map.insert(q.question_text.clone(), Value::String(picks.join(", ")));
         } else {
             if vals.len() > 1 {
                 return Err(DriverError::InvalidApprovalChoice(format!(
@@ -1304,7 +1328,7 @@ pub fn build_grok_ask_user_reply(
             }
             answer_map.insert(
                 q.question_text.clone(),
-                Value::String(vals.first().cloned().unwrap_or_default()),
+                Value::String(vals.first().map(|v| q.answer_text(v)).unwrap_or_default()),
             );
         }
     }
@@ -1536,6 +1560,15 @@ pub struct ActiveAcpSubagent {
     pub description: Option<String>,
 }
 
+/// What a Grok child's unfinished tool call has shown so far, for its `FileEdited` on completion.
+#[derive(Debug, Clone, Default)]
+pub struct PendingGrokChildDiff {
+    pub diff: Option<Value>,
+    pub is_search_replace: bool,
+}
+
+const MAX_GROK_CHILD_FILE_DIFFS: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct PendingAcpBgTool {
     pub tool_kind: AcpBgToolKind,
@@ -1756,6 +1789,9 @@ pub struct AcpNormalizerState {
     /// populated from `_x.ai/session_notification` (`subagent_spawned`) so live child
     /// `session/update` frames route to `ThreadScope::Child` instead of being dropped.
     pub grok_child_sessions: HashMap<String, String>,
+    /// Diff content and tool identity seen on a Grok child's unfinished tool calls, keyed by
+    /// `(child sessionId, toolCallId)` so child IDs never collide with lead `pending_file_diffs`.
+    pub grok_child_file_diffs: HashMap<(String, String), PendingGrokChildDiff>,
     /// Queued Antigravity subagent transcript tailing requests drained by `acp/mod.rs`.
     pub subagent_transcript_requests: Vec<super::subagent_transcript::AgySubagentTranscriptRequest>,
     /// Queued Antigravity async launch ACKs `(child_id, authoritative_conversation_id)` drained
@@ -1831,6 +1867,10 @@ pub struct AcpNormalizerState {
 }
 
 impl AcpNormalizerState {
+    pub fn is_grok(&self) -> bool {
+        self.vendor == super::AcpVendor::Grok
+    }
+
     fn alloc_suppressed_update_steps_seq(&mut self, key: u64) -> u64 {
         if let Some(&seq) = self.suppressed_update_steps.get(&key) {
             return seq;
@@ -2079,12 +2119,22 @@ pub fn normalize_acp_frame(
         };
 
         let native_id = NativeRequestId::from(req_id);
+        // Grok keys its answers by question text, so two identical questions would let one
+        // answer silently overwrite the other: refuse the whole request instead.
+        let mut seen_questions = std::collections::HashSet::new();
         let has_valid_questions = !parsed.questions.is_empty()
             && parsed.questions.len() <= 32
             && parsed
                 .questions
                 .iter()
-                .all(|q| !q.question.trim().is_empty());
+                .all(|q| !q.question.trim().is_empty() && seen_questions.insert(q.question.as_str()));
+        // A parked session (no active lead turn) has no loop to surface the question, so
+        // answering `cancelled` now is the only way Grok doesn't wait forever.
+        let Some(active_turn_id) = state.active_turn_id.clone() else {
+            out.immediate_replies
+                .push(build_grok_ask_user_cancelled_reply(req_id.clone()));
+            return out;
+        };
         if state.quarantining_load_replay
             || state.cancel_in_progress
             || !has_valid_questions
@@ -2105,6 +2155,12 @@ pub fn normalize_acp_frame(
                 question_id: question_id.clone(),
                 question_text: item.question.clone(),
                 multi_select,
+                option_labels: item
+                    .options
+                    .iter()
+                    .take(32)
+                    .map(|opt| opt.label.clone())
+                    .collect(),
             });
             ui_questions.push(acr_core::runtime::InteractiveQuestion {
                 question_id,
@@ -2113,8 +2169,9 @@ pub fn normalize_acp_frame(
                     .options
                     .iter()
                     .take(32)
-                    .map(|opt| acr_core::runtime::InteractiveQuestionOption {
-                        id: opt.label.clone(),
+                    .enumerate()
+                    .map(|(n, opt)| acr_core::runtime::InteractiveQuestionOption {
+                        id: grok_option_id(n),
                         label: redact_sensitive_text(&opt.label),
                         description: opt.description.as_deref().map(redact_sensitive_text),
                     })
@@ -2132,12 +2189,7 @@ pub fn normalize_acp_frame(
             .first()
             .map(|q| q.prompt.clone())
             .unwrap_or_else(|| "Question from agent".into());
-        let (origin, turn_id) = if let Some(tid) = &state.active_turn_id {
-            (EventOrigin::LiveTurn, Some(tid.clone()))
-        } else {
-            let wake_id = state.ensure_detached_wake_id(&parsed.session_id);
-            (EventOrigin::AutonomousWake, Some(wake_id))
-        };
+        let (origin, turn_id) = (EventOrigin::LiveTurn, Some(active_turn_id));
 
         state.pending_permissions.insert(
             native_id.clone(),
@@ -2198,21 +2250,8 @@ pub fn normalize_acp_frame(
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let matched_key = state
-                        .active_subagents
-                        .iter()
-                        .find(|(_, sub)| {
-                            sub.conversation_id.is_none()
-                                && desc.is_some()
-                                && sub.description.as_deref().map(str::trim) == desc
-                        })
-                        .or_else(|| {
-                            state
-                                .active_subagents
-                                .iter()
-                                .find(|(_, sub)| sub.conversation_id.is_none())
-                        })
-                        .map(|(k, _)| k.clone());
+                    let matched_key =
+                        match_grok_spawned_child(&state.active_subagents, child_sid, desc);
                     if let Some(tool_call_id) = matched_key {
                         if let Some(sub) = state.active_subagents.get_mut(&tool_call_id) {
                             sub.conversation_id = Some(child_sid.to_owned());
@@ -2231,6 +2270,11 @@ pub fn normalize_acp_frame(
                     .get("child_session_id")
                     .or_else(|| update.get("subagent_id"))
                     .and_then(Value::as_str);
+                if let Some(sid) = child_sid {
+                    state
+                        .grok_child_file_diffs
+                        .retain(|(child, _), _| child != sid);
+                }
                 if let Some(child_id) = child_sid.and_then(|s| state.grok_child_sessions.remove(s))
                 {
                     if state
@@ -2672,6 +2716,7 @@ pub fn normalize_acp_frame(
                         .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
                     let emitted = acp_file_edits(
                         fence,
+                        &ThreadScope::Lead,
                         &turn_id,
                         origin,
                         now,
@@ -3059,7 +3104,7 @@ pub fn normalize_acp_frame(
                         ));
                     }
                     if matches!(st, Some("failed" | "cancelled")) {
-                        let summary = extract_acp_tool_output_summary(None, content.as_ref())
+                        let summary = extract_acp_tool_output_summary(None, content.as_ref(), state.is_grok())
                             .or_else(|| st.map(str::to_owned));
                         out.events.push(acp_child_completed(
                             fence,
@@ -3070,7 +3115,7 @@ pub fn normalize_acp_frame(
                         ));
                     } else if st == Some("completed") && !is_async_launch {
                         if let Some(summary) =
-                            extract_acp_tool_output_summary(None, content.as_ref())
+                            extract_acp_tool_output_summary(None, content.as_ref(), state.is_grok())
                         {
                             state.active_subagents.remove(&tool_call_id);
                             out.events.push(acp_child_completed(
@@ -3190,25 +3235,12 @@ pub fn normalize_acp_frame(
                         if state.bg_tool_call_to_task_id.contains_key(&tool_call_id) {
                             state.note_settled_bg_tool_call(&tool_call_id);
                         }
-                        let redacted_val = raw_output.as_ref().map(redact_json_value);
-                        let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
-                        let output_summary = acp_tool_completed_summary(
+                        let (output_summary, parsed_output) = acp_tool_completion(
                             state.vendor,
+                            title.as_deref(),
                             raw_output.as_ref(),
                             content.as_ref(),
-                            redacted_out,
                         );
-                        let fallback_content_val = if redacted_val.is_none() {
-                            content.as_ref().map(redact_json_value)
-                        } else {
-                            None
-                        };
-                        let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
-                            .parse_output(
-                                title.as_deref().unwrap_or_default(),
-                                redacted_val.as_ref().or(fallback_content_val.as_ref()),
-                                output_summary.as_deref(),
-                            );
                         out.events.push((
                             false,
                             FencedDriverEvent {
@@ -3292,6 +3324,7 @@ pub fn normalize_acp_frame(
                         }
                     }
                 }
+                let is_grok = state.is_grok();
                 if let Some(active_sub) = state.active_subagents.get_mut(&tool_call_id) {
                     let st = status.as_deref();
                     if active_sub.is_async_launch
@@ -3315,7 +3348,7 @@ pub fn normalize_acp_frame(
                         }
                     }
                     let summary =
-                        extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref());
+                        extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref(), is_grok);
                     match st {
                         Some("failed" | "cancelled") => {
                             state.active_subagents.remove(&tool_call_id);
@@ -3581,6 +3614,7 @@ pub fn normalize_acp_frame(
                             .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
                         let emitted = acp_file_edits(
                             fence,
+                            &ThreadScope::Lead,
                             &turn_id,
                             origin,
                             now,
@@ -3603,25 +3637,12 @@ pub fn normalize_acp_frame(
                         }
                     }
                     if !card_already_settled {
-                        let redacted_val = raw_output.as_ref().map(redact_json_value);
-                        let redacted_out = redacted_val.as_ref().map(|v| v.to_string());
-                        let output_summary = acp_tool_completed_summary(
+                        let (output_summary, parsed_output) = acp_tool_completion(
                             state.vendor,
+                            title.as_deref(),
                             raw_output.as_ref(),
                             raw_content.as_ref(),
-                            redacted_out,
                         );
-                        let fallback_content_val = if redacted_val.is_none() {
-                            raw_content.as_ref().map(redact_json_value)
-                        } else {
-                            None
-                        };
-                        let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
-                            .parse_output(
-                                title.as_deref().unwrap_or_default(),
-                                redacted_val.as_ref().or(fallback_content_val.as_ref()),
-                                output_summary.as_deref(),
-                            );
                         out.events.push((
                             false,
                             FencedDriverEvent {
@@ -3777,10 +3798,11 @@ pub fn normalize_acp_frame(
                 }
             }
             AcpSessionUpdate::AvailableCommandsUpdate { available_commands } => {
+                // agy and Grok plan modes are verified live, matching the bootstrap catalog.
                 let (entries, native_commands) = build_acp_command_catalog(
                     &available_commands,
                     state.review_plan_supported,
-                    state.is_antigravity,
+                    state.is_antigravity || state.is_grok(),
                     state.supports_stop_control,
                     state.supports_model_control,
                     state.supports_mode_control,
@@ -4133,26 +4155,54 @@ fn extract_grok_structured_raw_output(out: &Value) -> Option<&str> {
     None
 }
 
-fn acp_tool_completed_summary(
+/// Builds a finished tool card's `output_summary` and `parsed_output`. Grok's typed `rawOutput`
+/// objects are unpacked only for `AcpVendor::Grok`; when one yields clean text (`Bash`,
+/// `ReadFile`, `SearchReplace`, ...), that same text feeds `parsed_output` in place of the raw
+/// object, which can carry byte arrays. Other vendors keep the redacted raw JSON as before.
+fn acp_tool_completion(
     vendor: super::AcpVendor,
+    title: Option<&str>,
     raw_output: Option<&Value>,
     content: Option<&Value>,
-    fallback_redacted_out: Option<String>,
-) -> Option<String> {
-    if raw_output
-        .and_then(extract_grok_structured_raw_output)
-        .is_some()
-        || vendor == super::AcpVendor::Grok
+) -> (
+    Option<String>,
+    Option<acr_core::tool_command::ParsedToolOutput>,
+) {
+    let parser = crate::tool_parser::acp_tool_parser(vendor);
+    let title = title.unwrap_or_default();
+    let is_grok = vendor == super::AcpVendor::Grok;
+    let redacted_val = raw_output.map(redact_json_value);
+    if is_grok
+        && raw_output
+            .and_then(extract_grok_structured_raw_output)
+            .is_some()
     {
-        extract_acp_tool_output_summary(raw_output, content).or(fallback_redacted_out)
-    } else {
-        fallback_redacted_out
+        let summary = extract_acp_tool_output_summary(raw_output, content, true);
+        let parsed = parser.parse_output(title, None, summary.as_deref());
+        return (summary, parsed);
     }
+    let redacted_out = redacted_val.as_ref().map(Value::to_string);
+    let summary = if is_grok {
+        extract_acp_tool_output_summary(raw_output, content, true).or(redacted_out)
+    } else {
+        redacted_out
+    };
+    let fallback_content_val = if redacted_val.is_none() {
+        content.map(redact_json_value)
+    } else {
+        None
+    };
+    let parsed = parser.parse_output(
+        title,
+        redacted_val.as_ref().or(fallback_content_val.as_ref()),
+        summary.as_deref(),
+    );
+    (summary, parsed)
 }
 
 fn normalize_grok_child_session_update(
     fence: &SessionFence,
-    state: &AcpNormalizerState,
+    state: &mut AcpNormalizerState,
     child_id: &str,
     child_session_id: &str,
     update: AcpSessionUpdate,
@@ -4291,19 +4341,34 @@ fn normalize_grok_child_session_update(
                 Some(tool_name),
                 Some(acr_core::domain::SubagentLifecycleState::Running),
             ));
+            let is_search_replace = name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
+            let diff_key = (child_session_id.to_owned(), tool_call_id.clone());
             if let Some(st) = status
                 .as_deref()
                 .filter(|s| matches!(*s, "completed" | "failed" | "cancelled"))
             {
-                let output_summary =
-                    extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref());
-                let redacted_val = raw_output.as_ref().map(redact_json_value);
-                let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
-                    .parse_output(
-                        title.as_deref().unwrap_or_default(),
-                        redacted_val.as_ref(),
-                        output_summary.as_deref(),
+                let pending = state.grok_child_file_diffs.remove(&diff_key);
+                if st == "completed" {
+                    emit_grok_child_file_edits(
+                        fence,
+                        &thread_scope,
+                        &turn_id,
+                        origin,
+                        now,
+                        content.as_ref(),
+                        pending,
+                        is_search_replace,
+                        &mut out.events,
                     );
+                }
+                let (output_summary, parsed_output) = acp_tool_completion(
+                    state.vendor,
+                    title.as_deref(),
+                    raw_output.as_ref(),
+                    content.as_ref(),
+                );
                 out.events.push((
                     false,
                     FencedDriverEvent {
@@ -4321,29 +4386,53 @@ fn normalize_grok_child_session_update(
                         },
                     },
                 ));
+            } else {
+                remember_grok_child_diff(state, diff_key, content.as_ref(), is_search_replace);
             }
         }
         AcpSessionUpdate::ToolCallUpdate {
             tool_call_id,
+            name,
             status,
             title,
             raw_output,
             content,
+            meta,
             ..
         } => {
+            let is_search_replace = name
+                .as_deref()
+                .or_else(|| {
+                    meta.as_ref()
+                        .and_then(|m| m.pointer("/x.ai~1tool/name"))
+                        .and_then(Value::as_str)
+                })
+                .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
+            let diff_key = (child_session_id.to_owned(), tool_call_id.clone());
             if let Some(st) = status
                 .as_deref()
                 .filter(|s| matches!(*s, "completed" | "failed" | "cancelled"))
             {
-                let output_summary =
-                    extract_acp_tool_output_summary(raw_output.as_ref(), content.as_ref());
-                let redacted_val = raw_output.as_ref().map(redact_json_value);
-                let parsed_output = crate::tool_parser::acp_tool_parser(state.vendor)
-                    .parse_output(
-                        title.as_deref().unwrap_or_default(),
-                        redacted_val.as_ref(),
-                        output_summary.as_deref(),
+                let pending = state.grok_child_file_diffs.remove(&diff_key);
+                if st == "completed" {
+                    emit_grok_child_file_edits(
+                        fence,
+                        &thread_scope,
+                        &turn_id,
+                        origin,
+                        now,
+                        content.as_ref(),
+                        pending,
+                        is_search_replace,
+                        &mut out.events,
                     );
+                }
+                let (output_summary, parsed_output) = acp_tool_completion(
+                    state.vendor,
+                    title.as_deref(),
+                    raw_output.as_ref(),
+                    content.as_ref(),
+                );
                 out.events.push((
                     false,
                     FencedDriverEvent {
@@ -4361,15 +4450,74 @@ fn normalize_grok_child_session_update(
                         },
                     },
                 ));
+            } else {
+                remember_grok_child_diff(state, diff_key, content.as_ref(), is_search_replace);
             }
         }
         _ => {}
     }
 }
 
+/// `is_grok` gates the Grok-only typed `rawOutput` unpacking; other vendors read plain strings
+/// and `content` text only.
+/// Keeps a Grok child's in-progress diff (and whether the call is `search_replace`) until the
+/// call finishes. Bounded so a child can never grow this map without limit.
+fn remember_grok_child_diff(
+    state: &mut AcpNormalizerState,
+    key: (String, String),
+    content: Option<&Value>,
+    is_search_replace: bool,
+) {
+    let diff = content.filter(|c| acp_has_diff(c)).cloned();
+    if diff.is_none() && !is_search_replace {
+        return;
+    }
+    if state.grok_child_file_diffs.len() >= MAX_GROK_CHILD_FILE_DIFFS
+        && !state.grok_child_file_diffs.contains_key(&key)
+    {
+        return;
+    }
+    let entry = state.grok_child_file_diffs.entry(key).or_default();
+    entry.is_search_replace |= is_search_replace;
+    if diff.is_some() {
+        entry.diff = diff;
+    }
+}
+
+/// Emits `FileEdited` on the child's thread for a Grok child tool call that finished
+/// successfully, from the final frame's diff or the one kept from an earlier update.
+#[allow(clippy::too_many_arguments)]
+fn emit_grok_child_file_edits(
+    fence: &SessionFence,
+    thread_scope: &ThreadScope,
+    turn_id: &str,
+    origin: EventOrigin,
+    now: DateTime<Utc>,
+    content: Option<&Value>,
+    pending: Option<PendingGrokChildDiff>,
+    is_search_replace: bool,
+    events: &mut Vec<(bool, FencedDriverEvent)>,
+) {
+    let final_diff = content.filter(|c| acp_has_diff(c));
+    let is_search_replace =
+        is_search_replace || pending.as_ref().is_some_and(|p| p.is_search_replace);
+    let pending_diff = pending.and_then(|p| p.diff);
+    acp_file_edits(
+        fence,
+        thread_scope,
+        turn_id,
+        origin,
+        now,
+        final_diff.or(pending_diff.as_ref()),
+        is_search_replace,
+        events,
+    );
+}
+
 fn extract_acp_tool_output_summary(
     raw_output: Option<&Value>,
     content: Option<&Value>,
+    is_grok: bool,
 ) -> Option<String> {
     const MAX_SUMMARY_BYTES: usize = 4096;
     let mut text = String::new();
@@ -4383,7 +4531,10 @@ fn extract_acp_tool_output_summary(
                     MAX_SUMMARY_BYTES,
                 );
             }
-        } else if let Some(structured) = extract_grok_structured_raw_output(out) {
+        } else if let Some(structured) = is_grok
+            .then(|| extract_grok_structured_raw_output(out))
+            .flatten()
+        {
             crate::protocol::append_bounded_text(
                 &mut text,
                 &redact_sensitive_text(structured),
@@ -4602,11 +4753,48 @@ fn antigravity_task_list_event(
     )
 }
 
+/// Picks the pending `spawn_subagent` launch a Grok `subagent_spawned` belongs to: the launch
+/// already bound to this `subagent_id`, else the one unbound launch with exactly this description,
+/// else the only unbound launch. With two or more equally plausible launches it returns `None`
+/// rather than guess, so a child's output can never land on a sibling's card.
+fn match_grok_spawned_child(
+    active_subagents: &BTreeMap<String, ActiveAcpSubagent>,
+    child_sid: &str,
+    description: Option<&str>,
+) -> Option<String> {
+    if let Some((key, _)) = active_subagents.iter().find(|(_, sub)| {
+        sub.authoritative_conversation_id.as_deref() == Some(child_sid)
+            || sub.conversation_id.as_deref() == Some(child_sid)
+    }) {
+        return Some(key.clone());
+    }
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let unbound: Vec<(&String, &ActiveAcpSubagent)> = active_subagents
+        .iter()
+        .filter(|(_, sub)| sub.conversation_id.is_none())
+        .collect();
+    if let Some(wanted) = description.map(normalize).filter(|d| !d.is_empty()) {
+        let mut by_description = unbound.iter().filter(|(_, sub)| {
+            sub.description.as_deref().map(normalize).as_deref() == Some(wanted.as_str())
+        });
+        if let (Some((key, _)), None) = (by_description.next(), by_description.next()) {
+            return Some((*key).clone());
+        }
+    }
+    match unbound.as_slice() {
+        [(key, _)] => Some((*key).clone()),
+        _ => None,
+    }
+}
+
 /// Settles active ACP subagents when the lead turn (or detached wake) terminates:
 /// - Reusable launched Antigravity async subagents (`is_antigravity && is_async_launch && launch_ack_received`)
 ///   remain registered and transition to `Idle` (sleeping standby) until explicitly killed via
 ///   `manage_subagents(kill/kill_all)` or session teardown.
-/// - One-shot / unacked / non-Antigravity subagents retire immediately with `SubagentEvent::Completed`
+/// - Acknowledged Grok background children (`background: true` / `run_in_background: true`) keep
+///   running across a successful lead turn, with their `grok_child_sessions` entry intact, until
+///   Grok sends `subagent_finished`; any other lead outcome retires them.
+/// - One-shot / unacked / other subagents retire immediately with `SubagentEvent::Completed`
 ///   so no zombie subagents ever linger.
 pub fn drain_active_subagent_events(
     fence: &SessionFence,
@@ -4618,6 +4806,7 @@ pub fn drain_active_subagent_events(
     state.pending_subagent_stops.clear();
     if state.active_subagents.is_empty() {
         state.grok_child_sessions.clear();
+        state.grok_child_file_diffs.clear();
         return Vec::new();
     }
     let summary = match outcome {
@@ -4628,9 +4817,17 @@ pub fn drain_active_subagent_events(
     };
     let mut events = Vec::new();
     let mut retire_ids = Vec::new();
+    let is_grok = state.is_grok();
     for (id, child) in state.active_subagents.iter_mut() {
         let reusable_idle =
             state.is_antigravity && child.is_async_launch && child.launch_ack_received;
+        let grok_background = is_grok
+            && child.is_async_launch
+            && child.launch_ack_received
+            && *outcome == TurnOutcome::Completed;
+        if grok_background {
+            continue;
+        }
         if reusable_idle {
             if !child.is_idle {
                 child.is_idle = true;
@@ -4661,6 +4858,9 @@ pub fn drain_active_subagent_events(
     state
         .grok_child_sessions
         .retain(|_, child_id| state.active_subagents.contains_key(child_id));
+    state
+        .grok_child_file_diffs
+        .retain(|(child_sid, _), _| state.grok_child_sessions.contains_key(child_sid));
     events
 }
 
@@ -5068,8 +5268,10 @@ pub(crate) fn strip_windows_uri_leading_slash(raw: &str) -> &str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acp_file_edits(
     fence: &SessionFence,
+    thread_scope: &ThreadScope,
     turn_id: &str,
     origin: EventOrigin,
     now: chrono::DateTime<Utc>,
@@ -5105,7 +5307,7 @@ fn acp_file_edits(
             true,
             FencedDriverEvent {
                 fence: fence.clone(),
-                thread_scope: ThreadScope::Lead,
+                thread_scope: thread_scope.clone(),
                 origin,
                 emitted_at: now,
                 event: DriverEvent::FileEdited {
@@ -6993,7 +7195,7 @@ pub(crate) fn acp_native_control_command(
 pub(crate) fn build_acp_command_catalog(
     available_commands: &[AcpAvailableCommand],
     review_plan_supported: bool,
-    is_antigravity: bool,
+    plan_verified: bool,
     supports_stop_control: bool,
     supports_model_control: bool,
     supports_mode_control: bool,
@@ -7005,7 +7207,7 @@ pub(crate) fn build_acp_command_catalog(
     let mut seen_ids = std::collections::HashSet::new();
     let mut native_commands = std::collections::HashSet::new();
     if review_plan_supported {
-        let plan = acr_core::command_registry::native_plan_command(!is_antigravity);
+        let plan = acr_core::command_registry::native_plan_command(!plan_verified);
         seen_ids.insert(plan.command_id.clone());
         entries.push(plan);
     }
@@ -7185,5 +7387,474 @@ mod acp_command_discovery_tests {
         assert!(entries.iter().any(|e| e.command_id == "skill:goal"));
         assert!(entries.iter().any(|e| e.command_id == "skill:compact"));
         assert!(entries.iter().any(|e| e.command_id == "skill:schedule"));
+    }
+}
+
+#[cfg(test)]
+mod grok_wire_tests {
+    use super::*;
+
+    const LEAD: &str = "grok-lead-session";
+    const CHILD: &str = "grok-child-session";
+    const SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    fn fence() -> SessionFence {
+        SessionFence {
+            connection_id: "grok-conn".into(),
+            seat_id: "grok-seat".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some(LEAD.into()),
+        }
+    }
+
+    fn grok_state() -> AcpNormalizerState {
+        AcpNormalizerState {
+            vendor: crate::acp::AcpVendor::Grok,
+            bound_session_id: Some(LEAD.into()),
+            active_turn_id: Some("turn-1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn frame(method: &str, id: Option<i64>, params: Value) -> AcpInboundFrame {
+        AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: id.map(AcpRequestId::Int),
+            method: Some(method.into()),
+            params: Some(params),
+            result: None,
+            error: None,
+        }
+    }
+
+    fn run(state: &mut AcpNormalizerState, frame: &AcpInboundFrame) -> AcpNormalizeOutput {
+        normalize_acp_frame(&fence(), state, frame)
+    }
+
+    fn session_update(session: &str, update: Value) -> AcpInboundFrame {
+        frame(
+            "session/update",
+            None,
+            json!({ "sessionId": session, "update": update }),
+        )
+    }
+
+    fn notification(update: Value) -> AcpInboundFrame {
+        frame(
+            "_x.ai/session_notification",
+            None,
+            json!({ "sessionId": LEAD, "update": update }),
+        )
+    }
+
+    fn ask(id: i64, questions: Value) -> AcpInboundFrame {
+        frame(
+            "_x.ai/ask_user_question",
+            Some(id),
+            json!({ "sessionId": LEAD, "toolCallId": "ask-call", "questions": questions }),
+        )
+    }
+
+    fn is_cancelled_reply(out: &AcpNormalizeOutput) -> bool {
+        out.events.is_empty()
+            && matches!(
+                out.immediate_replies.as_slice(),
+                [reply] if reply.result == json!({ "outcome": "cancelled" })
+            )
+    }
+
+    /// Launches a Grok `spawn_subagent` and acknowledges it, as Grok does before the child runs.
+    fn launch_child(
+        state: &mut AcpNormalizerState,
+        tool_call_id: &str,
+        description: &str,
+        background: bool,
+    ) {
+        run(
+            state,
+            &session_update(
+                LEAD,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tool_call_id,
+                    "title": "spawn_subagent",
+                    "rawInput": {
+                        "description": description,
+                        "prompt": "look around",
+                        "background": background
+                    }
+                }),
+            ),
+        );
+    }
+
+    fn ack_child(state: &mut AcpNormalizerState, tool_call_id: &str) {
+        run(
+            state,
+            &session_update(
+                LEAD,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tool_call_id,
+                    "status": "completed",
+                    "rawOutput": { "type": "SubagentStarted" }
+                }),
+            ),
+        );
+    }
+
+    fn spawned(child_session: &str, description: Option<&str>) -> AcpInboundFrame {
+        let mut update = json!({
+            "sessionUpdate": "subagent_spawned",
+            "subagent_id": child_session,
+            "child_session_id": child_session,
+        });
+        if let Some(description) = description {
+            update["description"] = json!(description);
+        }
+        notification(update)
+    }
+
+    fn completed_child_ids(events: &[(bool, FencedDriverEvent)]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.event {
+                DriverEvent::Subagent {
+                    event: SubagentEvent::Completed { child_id, .. },
+                } => Some(child_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grok_question_options_use_opaque_ids_and_translate_back_on_reply() {
+        let mut state = grok_state();
+        let label = format!("Use key {SECRET}");
+        let out = run(
+            &mut state,
+            &ask(
+                7,
+                json!([{
+                    "question": "Which credential?",
+                    "options": [{ "label": label }, { "label": "None" }]
+                }]),
+            ),
+        );
+        assert!(out.immediate_replies.is_empty());
+        let [(_, event)] = out.events.as_slice() else {
+            panic!("expected one UserInputRequested, got {:?}", out.events);
+        };
+        let DriverEvent::UserInputRequested { payload } = &event.event else {
+            panic!("expected UserInputRequested, got {:?}", event.event);
+        };
+        let options = &payload.questions[0].options;
+        assert_eq!(options[0].id, "opt-0");
+        assert_eq!(options[1].id, "opt-1");
+        assert!(!options[0].label.contains(SECRET), "{:?}", options[0]);
+        assert!(!format!("{payload:?}").contains(SECRET));
+
+        let pending = state
+            .pending_permissions
+            .get(&payload.native_request_id)
+            .and_then(|p| p.ask_user_questions.clone())
+            .expect("pending Grok question");
+        let reply = build_grok_ask_user_reply(
+            &pending,
+            &BTreeMap::from([("q-0".to_string(), vec!["opt-0".to_string()])]),
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({ "outcome": "accepted", "answers": { "Which credential?": label } })
+        );
+        let freeform = build_grok_ask_user_reply(
+            &pending,
+            &BTreeMap::from([("q-0".to_string(), vec!["something else".to_string()])]),
+        )
+        .unwrap();
+        assert_eq!(
+            freeform["answers"]["Which credential?"],
+            json!("something else")
+        );
+    }
+
+    #[test]
+    fn grok_multi_select_answers_translate_every_pick() {
+        let pending = [PendingGrokQuestion {
+            question_id: "q-0".into(),
+            question_text: "Which?".into(),
+            multi_select: true,
+            option_labels: vec!["Alpha".into(), "Beta".into()],
+        }];
+        let reply = build_grok_ask_user_reply(
+            &pending,
+            &BTreeMap::from([(
+                "q-0".to_string(),
+                vec!["opt-1".to_string(), "opt-0".to_string(), "opt-9".to_string()],
+            )]),
+        )
+        .unwrap();
+        assert_eq!(reply["answers"]["Which?"], json!("Beta, Alpha, opt-9"));
+    }
+
+    #[test]
+    fn grok_duplicate_question_texts_are_cancelled() {
+        let mut state = grok_state();
+        let out = run(
+            &mut state,
+            &ask(
+                8,
+                json!([
+                    { "question": "Proceed?", "options": [{ "label": "Yes" }] },
+                    { "question": "Proceed?", "options": [{ "label": "No" }] }
+                ]),
+            ),
+        );
+        assert!(is_cancelled_reply(&out), "{out:?}");
+        assert!(state.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn grok_question_without_an_active_lead_turn_is_cancelled_at_once() {
+        let mut state = grok_state();
+        state.active_turn_id = None;
+        let out = run(
+            &mut state,
+            &ask(9, json!([{ "question": "Still there?", "options": [] }])),
+        );
+        assert!(is_cancelled_reply(&out), "{out:?}");
+        assert!(state.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn grok_background_child_survives_a_successful_lead_turn_until_subagent_finished() {
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-bg", "Watch the build", true);
+        ack_child(&mut state, "spawn-bg");
+        run(&mut state, &spawned(CHILD, Some("Watch the build")));
+        assert_eq!(
+            state.grok_child_sessions.get(CHILD).map(String::as_str),
+            Some("spawn-bg")
+        );
+
+        let drained = drain_active_subagent_events(
+            &fence(),
+            &mut state,
+            EventOrigin::LiveTurn,
+            &TurnOutcome::Completed,
+            Utc::now(),
+        );
+        assert!(completed_child_ids(&drained).is_empty(), "{drained:?}");
+        assert!(state.active_subagents.contains_key("spawn-bg"));
+        assert_eq!(
+            state.grok_child_sessions.get(CHILD).map(String::as_str),
+            Some("spawn-bg")
+        );
+
+        state.active_turn_id = None;
+        let finished = run(
+            &mut state,
+            &notification(json!({
+                "sessionUpdate": "subagent_finished",
+                "child_session_id": CHILD,
+                "status": "completed",
+                "output": "build is green"
+            })),
+        );
+        assert_eq!(completed_child_ids(&finished.events), ["spawn-bg"]);
+        assert!(state.active_subagents.is_empty());
+        assert!(state.grok_child_sessions.is_empty());
+    }
+
+    #[test]
+    fn grok_background_child_retires_when_the_lead_turn_fails() {
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-bg", "Watch the build", true);
+        ack_child(&mut state, "spawn-bg");
+        run(&mut state, &spawned(CHILD, Some("Watch the build")));
+        let drained = drain_active_subagent_events(
+            &fence(),
+            &mut state,
+            EventOrigin::LiveTurn,
+            &TurnOutcome::Failed {
+                error_message: "boom".into(),
+            },
+            Utc::now(),
+        );
+        assert_eq!(completed_child_ids(&drained), ["spawn-bg"]);
+        assert!(state.grok_child_sessions.is_empty());
+    }
+
+    #[test]
+    fn grok_spawn_correlation_never_guesses_between_ambiguous_launches() {
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-a", "Same task", false);
+        launch_child(&mut state, "spawn-b", "Same task", false);
+        run(&mut state, &spawned("child-x", Some("Same task")));
+        run(&mut state, &spawned("child-y", None));
+        assert!(state.grok_child_sessions.is_empty());
+        assert!(state
+            .active_subagents
+            .values()
+            .all(|sub| sub.conversation_id.is_none()));
+
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-a", "Read  the\tdocs", false);
+        launch_child(&mut state, "spawn-b", "Write tests", false);
+        run(&mut state, &spawned("child-b", Some("Write tests")));
+        run(&mut state, &spawned("child-a", Some("Read the docs")));
+        assert_eq!(
+            state.grok_child_sessions.get("child-a").map(String::as_str),
+            Some("spawn-a")
+        );
+        assert_eq!(
+            state.grok_child_sessions.get("child-b").map(String::as_str),
+            Some("spawn-b")
+        );
+        // A repeat notification for a bound child keeps its authoritative binding.
+        run(&mut state, &spawned("child-a", None));
+        assert_eq!(
+            state.grok_child_sessions.get("child-a").map(String::as_str),
+            Some("spawn-a")
+        );
+
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-only", "Anything", false);
+        run(&mut state, &spawned("child-only", None));
+        assert_eq!(
+            state.grok_child_sessions.get("child-only").map(String::as_str),
+            Some("spawn-only")
+        );
+    }
+
+    #[test]
+    fn grok_child_search_replace_emits_child_file_edited_without_touching_lead_diffs() {
+        let mut state = grok_state();
+        state
+            .grok_child_sessions
+            .insert(CHILD.into(), "spawn-1".into());
+        let lead_diff = json!([{ "type": "diff", "path": "/repo/lead.txt", "newText": "lead" }]);
+        state
+            .pending_file_diffs
+            .insert("tool-1".into(), lead_diff.clone());
+
+        let started = run(
+            &mut state,
+            &session_update(
+                CHILD,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-1",
+                    "title": "search_replace",
+                    "status": "in_progress",
+                    "content": [{
+                        "type": "diff",
+                        "path": "/repo/child.txt",
+                        "oldText": "sum=6",
+                        "newText": "sum=6_ok",
+                        "_meta": { "old_line": 1 }
+                    }],
+                    "_meta": { "x.ai/tool": { "name": "search_replace", "kind": "edit" } }
+                }),
+            ),
+        );
+        assert!(!started
+            .events
+            .iter()
+            .any(|(_, ev)| matches!(ev.event, DriverEvent::FileEdited { .. })));
+
+        let finished = run(
+            &mut state,
+            &session_update(
+                CHILD,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-1",
+                    "status": "completed",
+                    "rawOutput": {
+                        "type": "SearchReplace",
+                        "EditsApplied": { "tool_output_for_prompt_concise": "Applied 1 edit" }
+                    }
+                }),
+            ),
+        );
+        let edits: Vec<_> = finished
+            .events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.event {
+                DriverEvent::FileEdited {
+                    path,
+                    before,
+                    after,
+                    whole_file,
+                    ..
+                } => Some((
+                    ev.thread_scope.clone(),
+                    path.clone(),
+                    before.clone(),
+                    after.clone(),
+                    *whole_file,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edits.len(), 1, "{:?}", finished.events);
+        let (scope, path, before, after, whole_file) = &edits[0];
+        assert!(matches!(
+            scope,
+            ThreadScope::Child { child_id, native_thread_id }
+                if child_id == "spawn-1" && native_thread_id.as_deref() == Some(CHILD)
+        ));
+        assert_eq!(path, "/repo/child.txt");
+        assert_eq!(before.as_deref(), Some("sum=6"));
+        assert_eq!(after.as_deref(), Some("sum=6_ok"));
+        assert!(!whole_file);
+        assert!(state.grok_child_file_diffs.is_empty());
+        assert_eq!(state.pending_file_diffs.get("tool-1"), Some(&lead_diff));
+
+        let completed = finished.events.iter().find_map(|(_, ev)| match &ev.event {
+            DriverEvent::ToolCompleted {
+                output_summary,
+                parsed_output,
+                ..
+            } => Some((output_summary.clone(), parsed_output.clone())),
+            _ => None,
+        });
+        assert!(matches!(
+            completed,
+            Some((Some(summary), Some(acr_core::tool_command::ParsedToolOutput::Text { text, .. })))
+                if summary == "Applied 1 edit" && text == "Applied 1 edit"
+        ));
+    }
+
+    #[test]
+    fn grok_structured_raw_output_is_unpacked_only_for_grok() {
+        let raw = json!({
+            "type": "Bash",
+            "output_for_prompt": "grok-probe-ok",
+            "stdout": [103, 114, 111, 107]
+        });
+        let (summary, parsed) =
+            acp_tool_completion(crate::acp::AcpVendor::Grok, Some("bash"), Some(&raw), None);
+        assert_eq!(summary.as_deref(), Some("grok-probe-ok"));
+        assert!(matches!(
+            parsed,
+            Some(acr_core::tool_command::ParsedToolOutput::Text { text, .. }) if text == "grok-probe-ok"
+        ));
+
+        let (summary, _) =
+            acp_tool_completion(crate::acp::AcpVendor::OpenCode, Some("bash"), Some(&raw), None);
+        assert_eq!(summary, Some(raw.to_string()));
+        // Other vendors fall back to the redacted JSON, never Grok's typed field.
+        assert_eq!(
+            extract_acp_tool_output_summary(Some(&raw), None, false),
+            Some(raw.to_string())
+        );
+        assert_eq!(
+            extract_acp_tool_output_summary(Some(&raw), None, true).as_deref(),
+            Some("grok-probe-ok")
+        );
     }
 }

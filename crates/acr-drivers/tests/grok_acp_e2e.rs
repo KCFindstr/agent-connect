@@ -21,6 +21,7 @@ use acr_core::domain::{
 };
 use acr_core::ledgers::UsageCostSource;
 use acr_core::runtime::ThreadScope;
+use acr_core::tool_command::ParsedToolOutput;
 use acr_drivers::btw::BtwDriverRequest;
 use acr_drivers::{
     AcpVendor, AgentDriver, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
@@ -939,6 +940,7 @@ async fn grok_1_0_116_plan_tools_diffs_and_structured_outputs_e2e() {
 
     let mut file_edits: Vec<(String, bool, Option<String>, Option<String>)> = Vec::new();
     let mut tool_summaries: Vec<Option<String>> = Vec::new();
+    let mut tool_parsed: Vec<Option<ParsedToolOutput>> = Vec::new();
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         tokio::select! {
@@ -956,15 +958,22 @@ async fn grok_1_0_116_plan_tools_diffs_and_structured_outputs_e2e() {
                 }
             }
             Some(ev) = channels.deltas.recv() => {
-                if let DriverEvent::ToolCompleted { output_summary, .. } = ev.event {
+                if let DriverEvent::ToolCompleted { output_summary, parsed_output, .. } = ev.event {
                     tool_summaries.push(output_summary);
+                    tool_parsed.push(parsed_output);
                 }
             }
         }
     }
     while let Ok(ev) = channels.deltas.try_recv() {
-        if let DriverEvent::ToolCompleted { output_summary, .. } = ev.event {
+        if let DriverEvent::ToolCompleted {
+            output_summary,
+            parsed_output,
+            ..
+        } = ev.event
+        {
             tool_summaries.push(output_summary);
+            tool_parsed.push(parsed_output);
         }
     }
 
@@ -989,6 +998,14 @@ async fn grok_1_0_116_plan_tools_diffs_and_structured_outputs_e2e() {
                 .is_some_and(|text| text.contains("grok-probe-ok") && !text.contains("[103,"))
         }),
         "Bash ToolCompleted must emit clean output_for_prompt summary without byte-array JSON, got {tool_summaries:?}"
+    );
+    assert!(
+        tool_parsed.iter().any(|p| matches!(
+            p,
+            Some(ParsedToolOutput::Text { text, .. })
+                if text.contains("grok-probe-ok") && !text.contains("[103,")
+        )),
+        "Bash ToolCompleted parsed_output must be the clean output_for_prompt text, got {tool_parsed:?}"
     );
 
     session
@@ -1081,6 +1098,7 @@ async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
 
     let mut assistant_text = String::new();
     let mut ask_tool_summary: Option<String> = None;
+    let mut ask_tool_parsed: Option<ParsedToolOutput> = None;
     let mut saw_question = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1093,8 +1111,16 @@ async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
                         assert_eq!(payload.questions.len(), 1);
                         assert_eq!(payload.questions[0].question_id, "q-0");
                         assert_eq!(payload.questions[0].prompt, "Pick A or B?");
+                        // Option IDs are opaque positions; the label goes back to Grok on reply.
+                        let option_ids: Vec<&str> = payload.questions[0]
+                            .options
+                            .iter()
+                            .map(|o| o.id.as_str())
+                            .collect();
+                        assert_eq!(option_ids, ["opt-0", "opt-1"]);
+                        assert_eq!(payload.questions[0].options[0].label, "A");
                         let mut answers = BTreeMap::new();
-                        answers.insert("q-0".to_string(), vec!["A".to_string()]);
+                        answers.insert("q-0".to_string(), vec!["opt-0".to_string()]);
                         session
                             .send_fenced(
                                 &fence,
@@ -1119,8 +1145,9 @@ async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
                     DriverEvent::AssistantDelta { text_delta, .. } => {
                         assistant_text.push_str(&text_delta);
                     }
-                    DriverEvent::ToolCompleted { succeeded: true, output_summary, .. } => {
+                    DriverEvent::ToolCompleted { succeeded: true, output_summary, parsed_output, .. } => {
                         ask_tool_summary = output_summary;
+                        ask_tool_parsed = parsed_output;
                     }
                     _ => {}
                 }
@@ -1133,8 +1160,12 @@ async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
             DriverEvent::ToolCompleted {
                 succeeded: true,
                 output_summary,
+                parsed_output,
                 ..
-            } => ask_tool_summary = output_summary,
+            } => {
+                ask_tool_summary = output_summary;
+                ask_tool_parsed = parsed_output;
+            }
             _ => {}
         }
     }
@@ -1149,6 +1180,14 @@ async fn grok_1_0_116_ask_user_question_live_round_trip_e2e() {
             .as_deref()
             .is_some_and(|s| s.contains("User has answered your questions")),
         "expected clean AskUserQuestion output_summary, got {ask_tool_summary:?}"
+    );
+    assert!(
+        matches!(
+            &ask_tool_parsed,
+            Some(ParsedToolOutput::Text { text, .. })
+                if text.contains("User has answered your questions")
+        ),
+        "expected clean AskUserQuestion parsed_output, got {ask_tool_parsed:?}"
     );
 
     session
@@ -1240,7 +1279,7 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
     let mut spawned_child_id: Option<String> = None;
     let mut completed_summary: Option<String> = None;
     let mut child_tools_started: Vec<(Option<String>, String, Option<String>)> = Vec::new();
-    let mut child_tools_completed: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut child_tools_completed: Vec<(Option<String>, Option<String>, Option<ParsedToolOutput>)> = Vec::new();
     let mut child_snapshot_text: Option<String> = None;
     let mut usage_samples: Vec<i64> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1282,9 +1321,9 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
                     }
                     (
                         ThreadScope::Child { .. },
-                        DriverEvent::ToolCompleted { child_id, output_summary, .. },
+                        DriverEvent::ToolCompleted { child_id, output_summary, parsed_output, .. },
                     ) => {
-                        child_tools_completed.push((child_id, output_summary));
+                        child_tools_completed.push((child_id, output_summary, parsed_output));
                     }
                     _ => {}
                 }
@@ -1315,9 +1354,10 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
                 DriverEvent::ToolCompleted {
                     child_id,
                     output_summary,
+                    parsed_output,
                     ..
                 },
-            ) => child_tools_completed.push((child_id, output_summary)),
+            ) => child_tools_completed.push((child_id, output_summary, parsed_output)),
             _ => {}
         }
     }
@@ -1332,11 +1372,16 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
         "live child session/update ToolCall must route to ThreadScope::Child, got {child_tools_started:?}"
     );
     assert!(
-        child_tools_completed.iter().any(|(cid, summary)| {
+        child_tools_completed.iter().any(|(cid, summary, parsed)| {
             cid.as_deref() == Some(child_id.as_str())
                 && summary
                     .as_deref()
                     .is_some_and(|s| s.contains("beta=2") && !s.contains("FileContent"))
+                && matches!(
+                    parsed,
+                    Some(ParsedToolOutput::Text { text, .. })
+                        if text.contains("beta=2") && !text.contains("FileContent")
+                )
         }),
         "live child ToolCompleted must carry clean ReadFile summary, got {child_tools_completed:?}"
     );

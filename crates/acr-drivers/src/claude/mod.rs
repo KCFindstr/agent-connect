@@ -85,7 +85,6 @@ const CLAUDE_PROVIDER_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-    "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
@@ -93,6 +92,35 @@ const CLAUDE_PROVIDER_ENV_KEYS: &[&str] = &[
 
 const CLAUDE_BEDROCK_ENV_KEYS: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"];
 const CLAUDE_VERTEX_ENV_KEYS: &[&str] = &["CLOUD_ML_REGION", "ANTHROPIC_VERTEX_PROJECT_ID"];
+const CLAUDE_FOUNDRY_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+];
+/// Forwarded credentials that Claude Code must strip from its Bash, hook, and MCP subprocesses.
+const CLAUDE_CREDENTIAL_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+];
+/// Claude Code removes provider credentials from the environment of every subprocess it spawns.
+const CLAUDE_SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
+
+/// Accepts a `CLAUDE_CONFIG_DIR` value only when it is an absolute path. A relative one would
+/// resolve against each process's own working directory, so the CLI and the daemon would disagree.
+fn valid_claude_config_dir(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(value);
+    (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
+}
+
+/// The Claude Code config dir every launch and transcript lookup agrees on: an absolute
+/// `CLAUDE_CONFIG_DIR`, otherwise `<OS account home>/.claude`.
+pub(crate) fn resolve_claude_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .as_deref()
+        .and_then(valid_claude_config_dir)
+        .or_else(|| crate::home::os_home_dir().map(|home| home.join(".claude")))
+}
 
 fn env_flag_enabled(value: Option<&RedactedSecret>) -> bool {
     value.is_some_and(|secret| {
@@ -131,11 +159,51 @@ where
             }
         }
     }
+    if env_flag_enabled(env.get("CLAUDE_CODE_USE_FOUNDRY")) {
+        for &key in CLAUDE_FOUNDRY_ENV_KEYS {
+            if let Some(val) = lookup(key) {
+                if !val.is_empty() && !val.contains('\0') {
+                    env.insert(key.to_string(), RedactedSecret::new(val));
+                }
+            }
+        }
+    }
+    if let Some(dir) = lookup("CLAUDE_CONFIG_DIR") {
+        if !dir.contains('\0') && valid_claude_config_dir(dir.as_ref()).is_some() {
+            env.insert("CLAUDE_CONFIG_DIR".to_string(), RedactedSecret::new(dir));
+        }
+    }
+    let forwards_credentials = CLAUDE_CREDENTIAL_ENV_KEYS.iter().any(|key| {
+        env.get(*key)
+            .is_some_and(|secret| !secret.expose_secret().is_empty())
+    });
+    if forwards_credentials {
+        env.insert(
+            CLAUDE_SUBPROCESS_ENV_SCRUB.to_string(),
+            RedactedSecret::new("1"),
+        );
+    }
     env
 }
 
 fn collect_claude_provider_env() -> BTreeMap<String, RedactedSecret> {
     collect_claude_provider_env_from(|key| std::env::var(key).ok())
+}
+
+/// The session's per-seat env plus the provider env it forwards, shared by `preview_launch` and
+/// `spawn_session` so the preview lists exactly the variable names the session receives.
+fn claude_session_env(
+    request: &DriverLaunchRequest,
+) -> (
+    BTreeMap<String, RedactedSecret>,
+    BTreeMap<String, RedactedSecret>,
+) {
+    let mut environment = request.env_allowlist.clone();
+    environment.insert(
+        "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+        RedactedSecret::new("1"),
+    );
+    (environment, collect_claude_provider_env())
 }
 
 fn should_probe_claude_usage(
@@ -1574,9 +1642,9 @@ impl AgentDriver for ClaudeCodeDriver {
     }
 
     async fn fork_checkpoint(&self, session: &str) -> Option<String> {
-        let home = crate::home::os_home_dir()?;
+        let config_dir = resolve_claude_config_dir()?;
         let session = session.to_owned();
-        tokio::task::spawn_blocking(move || transcript::fork_checkpoint(&home, &session))
+        tokio::task::spawn_blocking(move || transcript::fork_checkpoint(&config_dir, &session))
             .await
             .ok()
             .flatten()
@@ -1587,10 +1655,10 @@ impl AgentDriver for ClaudeCodeDriver {
         session: &str,
         turn: &str,
     ) -> Option<crate::protocol::ClaudeRewindParent> {
-        let home = crate::home::os_home_dir()?;
+        let config_dir = resolve_claude_config_dir()?;
         let session = session.to_owned();
         let turn = turn.to_owned();
-        tokio::task::spawn_blocking(move || transcript::rewind_parent(&home, &session, &turn))
+        tokio::task::spawn_blocking(move || transcript::rewind_parent(&config_dir, &session, &turn))
             .await
             .ok()?
     }
@@ -1603,10 +1671,10 @@ impl AgentDriver for ClaudeCodeDriver {
         if !acr_core::transcript::is_native_session_uuid(session_id) {
             return None;
         }
-        let home = crate::home::os_home_dir()?;
+        let config_dir = resolve_claude_config_dir()?;
         let session = session_id.to_owned();
         let turn = turn_id.to_owned();
-        tokio::task::spawn_blocking(move || transcript::read(&home, &session, &turn))
+        tokio::task::spawn_blocking(move || transcript::read(&config_dir, &session, &turn))
             .await
             .ok()?
     }
@@ -1625,7 +1693,13 @@ impl AgentDriver for ClaudeCodeDriver {
         {
             args.extend(["--append-system-prompt-file".into(), "[generated]".into()]);
         }
-        claude_launch_details(request, executable.as_deref(), &args, None)
+        let (environment, claude_env) = claude_session_env(request);
+        let environment = crate::process::sanitized_env_names_with_harness_extras(
+            request.port_base,
+            &environment,
+            &claude_env,
+        );
+        claude_launch_details(request, executable.as_deref(), &args, Some(environment))
     }
 
     async fn prepare_launch(
@@ -1684,12 +1758,7 @@ impl AgentDriver for ClaudeCodeDriver {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
         let args = build_claude_launch_args(&plan.request);
-        let mut environment = plan.request.env_allowlist.clone();
-        environment.insert(
-            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
-            RedactedSecret::new("1"),
-        );
-        let claude_env = collect_claude_provider_env();
+        let (environment, claude_env) = claude_session_env(&plan.request);
         let proc = spawn_supervised_stdio_with_harness_env(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
@@ -3608,6 +3677,77 @@ mod attachment_frame_tests {
             .unwrap();
         assert_eq!(opus.used_percent, Some(80.0));
         assert_eq!(opus.window_minutes, Some(10080));
+    }
+
+    fn collect_from_host(host: &[(&str, &str)]) -> BTreeMap<String, RedactedSecret> {
+        let host: BTreeMap<&str, &str> = host.iter().copied().collect();
+        collect_claude_provider_env_from(|k| host.get(k).map(|v| (*v).to_string()))
+    }
+
+    fn exposed<'a>(env: &'a BTreeMap<String, RedactedSecret>, key: &str) -> Option<&'a str> {
+        env.get(key).map(RedactedSecret::expose_secret)
+    }
+
+    #[test]
+    fn claude_forwarded_credentials_turn_on_subprocess_env_scrub() {
+        for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+            let env = collect_from_host(&[(key, "sk-secret")]);
+            assert_eq!(exposed(&env, key), Some("sk-secret"));
+            assert_eq!(exposed(&env, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"), "{key}");
+        }
+        let blank = collect_from_host(&[
+            ("ANTHROPIC_API_KEY", ""),
+            ("ANTHROPIC_BASE_URL", "https://proxy.example"),
+        ]);
+        assert_eq!(exposed(&blank, "ANTHROPIC_API_KEY"), Some(""));
+        assert!(!blank.contains_key(CLAUDE_SUBPROCESS_ENV_SCRUB));
+        assert!(collect_from_host(&[]).is_empty());
+    }
+
+    #[test]
+    fn claude_foundry_provider_vars_forward_only_when_foundry_is_on() {
+        let foundry = [
+            ("ANTHROPIC_FOUNDRY_RESOURCE", "my-resource"),
+            ("ANTHROPIC_FOUNDRY_BASE_URL", "https://my-resource.services.ai.azure.com"),
+            ("ANTHROPIC_FOUNDRY_API_KEY", "foundry-secret"),
+        ];
+        let off = collect_from_host(&foundry);
+        assert!(off.is_empty());
+
+        let mut on_host = foundry.to_vec();
+        on_host.push(("CLAUDE_CODE_USE_FOUNDRY", "true"));
+        let on = collect_from_host(&on_host);
+        for (key, value) in foundry {
+            assert_eq!(exposed(&on, key), Some(value));
+        }
+        assert_eq!(exposed(&on, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"));
+
+        let keyless = collect_from_host(&[
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+            ("ANTHROPIC_FOUNDRY_RESOURCE", "my-resource"),
+        ]);
+        assert_eq!(exposed(&keyless, "ANTHROPIC_FOUNDRY_RESOURCE"), Some("my-resource"));
+        assert!(!keyless.contains_key(CLAUDE_SUBPROCESS_ENV_SCRUB));
+    }
+
+    #[test]
+    fn claude_config_dir_forwards_only_absolute_paths() {
+        let absolute = if cfg!(windows) {
+            r"C:\Users\someone\claude-alt"
+        } else {
+            "/home/someone/claude-alt"
+        };
+        let env = collect_from_host(&[("CLAUDE_CONFIG_DIR", absolute)]);
+        assert_eq!(exposed(&env, "CLAUDE_CONFIG_DIR"), Some(absolute));
+        assert_eq!(
+            valid_claude_config_dir(absolute.as_ref()),
+            Some(PathBuf::from(absolute))
+        );
+        for relative in ["claude-alt", "./claude-alt", "..", ""] {
+            let env = collect_from_host(&[("CLAUDE_CONFIG_DIR", relative)]);
+            assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{relative:?}");
+            assert_eq!(valid_claude_config_dir(relative.as_ref()), None);
+        }
     }
 
     #[test]

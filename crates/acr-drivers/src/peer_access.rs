@@ -244,11 +244,13 @@ pub fn resolve_seat_session_transcript_path(
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".codex")));
     let agy_brain = crate::acp::subagent_transcript::antigravity_brain_dir();
+    let claude_config_dir = crate::claude::resolve_claude_config_dir();
     resolve_seat_session_transcript_path_with_roots(
         harness,
         session_id,
         canonical_cwd,
         home.as_deref(),
+        claude_config_dir.as_deref(),
         codex_home.as_deref(),
         agy_brain.as_deref(),
         &[],
@@ -256,11 +258,13 @@ pub fn resolve_seat_session_transcript_path(
 }
 
 /// Testable variant allowing explicit home/harness roots and blocked data directories.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_seat_session_transcript_path_with_roots(
     harness: HarnessKind,
     session_id: &str,
     canonical_cwd: Option<&Path>,
     home_dir: Option<&Path>,
+    claude_config_dir: Option<&Path>,
     codex_home: Option<&Path>,
     antigravity_brain_dir: Option<&Path>,
     blocked_roots: &[PathBuf],
@@ -272,8 +276,8 @@ pub fn resolve_seat_session_transcript_path_with_roots(
 
     let resolved = match harness {
         HarnessKind::ClaudeCode => {
-            let home = home_dir?;
-            crate::claude::transcript::find_session_path(home, trimmed)?
+            let config_dir = claude_config_dir?;
+            crate::claude::transcript::find_session_path(config_dir, trimmed)?
         }
         HarnessKind::Acp => {
             let brain = antigravity_brain_dir?;
@@ -553,6 +557,7 @@ mod tests {
             &claude_sid,
             None,
             Some(&home),
+            Some(&home.join(".claude")),
             Some(&codex_home),
             Some(&agy_brain),
             &[],
@@ -571,6 +576,7 @@ mod tests {
             &agy_sid,
             None,
             Some(&home),
+            Some(&home.join(".claude")),
             Some(&codex_home),
             Some(&agy_brain),
             &[],
@@ -592,6 +598,7 @@ mod tests {
             codex_sid,
             None,
             Some(&home),
+            Some(&home.join(".claude")),
             Some(&codex_home),
             Some(&agy_brain),
             &[],
@@ -605,6 +612,7 @@ mod tests {
                 "1c2d3e4f5a6b",
                 None,
                 Some(&home),
+                Some(&home.join(".claude")),
                 Some(&codex_home),
                 Some(&agy_brain),
                 &[],
@@ -624,6 +632,7 @@ mod tests {
             archived_sid,
             None,
             Some(&home),
+            Some(&home.join(".claude")),
             Some(&codex_home),
             Some(&agy_brain),
             &[],
@@ -638,6 +647,7 @@ mod tests {
                     bad,
                     None,
                     Some(&home),
+                    Some(&home.join(".claude")),
                     Some(&codex_home),
                     Some(&agy_brain),
                     &[],
@@ -650,6 +660,7 @@ mod tests {
                     bad,
                     None,
                     Some(&home),
+                    Some(&home.join(".claude")),
                     Some(&codex_home),
                     Some(&agy_brain),
                     &[],

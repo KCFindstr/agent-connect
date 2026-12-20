@@ -39,9 +39,10 @@ pub enum AsksQuestions {
 impl HarnessKind {
     pub fn asks_questions(self) -> AsksQuestions {
         match self {
-            Self::ClaudeCode => AsksQuestions::Native,
+            // Grok asks through its native `_x.ai/ask_user_question` request.
+            Self::ClaudeCode | Self::Grok => AsksQuestions::Native,
             Self::Codex => AsksQuestions::PlanOnly,
-            Self::Acp | Self::Grok | Self::Byok => AsksQuestions::None,
+            Self::Acp | Self::Byok => AsksQuestions::None,
         }
     }
 }

@@ -9,19 +9,25 @@ use serde_json::Value;
 const MAX_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 
-pub(super) fn read(home: &Path, session_id: &str, turn_id: &str) -> Option<TurnTranscript> {
+// Every lookup takes the Claude config dir from `super::resolve_claude_config_dir` (or a test
+// root), never a home dir, so transcripts follow the same `CLAUDE_CONFIG_DIR` the CLI was given.
+
+pub(super) fn read(config_dir: &Path, session_id: &str, turn_id: &str) -> Option<TurnTranscript> {
     parse(
-        BufReader::new(open_session(home, session_id)?.take(MAX_SCAN_BYTES + 1)),
+        BufReader::new(open_session(config_dir, session_id)?.take(MAX_SCAN_BYTES + 1)),
         session_id,
         turn_id,
     )
 }
 
-pub(crate) fn find_session_path(home: &Path, session_id: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn find_session_path(
+    config_dir: &Path,
+    session_id: &str,
+) -> Option<std::path::PathBuf> {
     if !is_native_session_uuid(session_id) {
         return None;
     }
-    let projects_root = home.join(".claude").join("projects");
+    let projects_root = config_dir.join("projects");
     let projects = PinnedContainmentRoot::open(&projects_root).ok()?;
     let file_name = format!("{session_id}.jsonl");
     let mut found: Option<std::path::PathBuf> = None;
@@ -45,11 +51,11 @@ pub(crate) fn find_session_path(home: &Path, session_id: &str) -> Option<std::pa
     found
 }
 
-fn open_session(home: &Path, session_id: &str) -> Option<std::fs::File> {
+fn open_session(config_dir: &Path, session_id: &str) -> Option<std::fs::File> {
     if !is_native_session_uuid(session_id) {
         return None;
     }
-    let projects = PinnedContainmentRoot::open(&home.join(".claude").join("projects")).ok()?;
+    let projects = PinnedContainmentRoot::open(&config_dir.join("projects")).ok()?;
     let file_name = format!("{session_id}.jsonl");
     let mut found = None;
     for name in projects.child_names_bounded(4096).ok()? {
@@ -72,8 +78,8 @@ fn open_session(home: &Path, session_id: &str) -> Option<std::fs::File> {
 }
 
 /// Match --resume-session-at to the last completed, main-chain conversation record.
-pub(super) fn fork_checkpoint(home: &Path, session: &str) -> Option<String> {
-    let file = open_session(home, session)?;
+pub(super) fn fork_checkpoint(config_dir: &Path, session: &str) -> Option<String> {
+    let file = open_session(config_dir, session)?;
     if file.metadata().ok()?.len() > MAX_SCAN_BYTES {
         return None;
     }
@@ -107,12 +113,12 @@ pub(super) fn fork_checkpoint(home: &Path, session: &str) -> Option<String> {
 }
 
 pub(super) fn rewind_parent(
-    home: &Path,
+    config_dir: &Path,
     session_id: &str,
     turn_id: &str,
 ) -> Option<crate::protocol::ClaudeRewindParent> {
     use crate::protocol::ClaudeRewindParent;
-    let mut reader = BufReader::new(open_session(home, session_id)?.take(MAX_SCAN_BYTES));
+    let mut reader = BufReader::new(open_session(config_dir, session_id)?.take(MAX_SCAN_BYTES));
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
@@ -450,12 +456,13 @@ mod tests {
             r#"{"type":"user","uuid":"wanted","message":{"content":"hello"}}"#,
         )
         .unwrap();
-        assert!(read(&home, session, "wanted").is_some());
-        assert!(read(&home, "../../escape", "wanted").is_none());
+        let config_dir = home.join(".claude");
+        assert!(read(&config_dir, session, "wanted").is_some());
+        assert!(read(&config_dir, "../../escape", "wanted").is_none());
         let duplicate = project.with_file_name("other-project");
         std::fs::create_dir(&duplicate).unwrap();
         std::fs::copy(&file, duplicate.join(file.file_name().unwrap())).unwrap();
-        assert!(read(&home, session, "wanted").is_none());
+        assert!(read(&config_dir, session, "wanted").is_none());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -479,7 +486,10 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(fork_checkpoint(&home, session).as_deref(), Some(valid_uuid));
+        assert_eq!(
+            fork_checkpoint(&home.join(".claude"), session).as_deref(),
+            Some(valid_uuid)
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -471,7 +471,10 @@ async fn migration_v3_to_v4_adds_avatar_family_and_roundtrips() {
 
     // Opening with current SqliteStore runs additive v4 migration cleanly.
     let store = SqliteStore::open(&db.path(), false).await.unwrap();
-    assert_eq!(stored(store.pool(), "schema_version").await.as_deref(), Some("4"));
+    assert_eq!(
+        stored(store.pool(), "schema_version").await.as_deref(),
+        Some(SCHEMA_VERSION.to_string().as_str())
+    );
     let before = store.get_seat("seat-v3").await.unwrap();
     assert_eq!(before.avatar_family, None);
 

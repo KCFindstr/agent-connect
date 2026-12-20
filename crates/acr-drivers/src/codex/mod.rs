@@ -1578,11 +1578,13 @@ impl AgentDriver for CodexDriver {
             .resolve_executable()
             .ok()
             .map(|path| path.path.to_string_lossy().into_owned());
-        let args = codex_runtime_args(
-            std::path::Path::new(&request.canonical_cwd),
-            request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+        let (args, codex_env) = codex_session_launch(request);
+        let environment = crate::process::sanitized_env_names_with_harness_extras(
+            request.port_base,
+            &request.env_allowlist,
+            &codex_env,
         );
-        codex_launch_details(request, executable.as_deref(), &args, None)
+        codex_launch_details(request, executable.as_deref(), &args, Some(environment))
     }
 
     async fn prepare_launch(
@@ -1628,12 +1630,7 @@ impl AgentDriver for CodexDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let (codex_env, excluded_env) = collect_codex_provider_env();
-        let args = codex_runtime_args_with_excluded_env(
-            &cwd,
-            plan.request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
-            &excluded_env,
-        );
+        let (args, codex_env) = codex_session_launch(&plan.request);
 
         let proc = spawn_supervised_stdio_with_harness_env(
             plan.request.connection_id.clone(),
@@ -4611,308 +4608,52 @@ async fn refuse_unhandled_codex_requests(
 const CODEX_STATIC_PROVIDER_ENV_KEYS: &[&str] = &["OPENAI_BASE_URL", "OPENAI_API_KEY"];
 const MAX_USER_CODEX_CONFIG_BYTES: usize = 256 * 1024;
 
-/// Reads ONLY the user's own `${CODEX_HOME:-~/.codex}/config.toml` (never a repo `.codex/`).
-fn read_user_codex_config_toml() -> Option<String> {
-    let codex_home = std::env::var("CODEX_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+/// Resolves the user's Codex home: an absolute, non-empty `CODEX_HOME`, otherwise the OS account
+/// home's `.codex`. A relative `CODEX_HOME` would resolve against the daemon's working directory,
+/// so it is ignored.
+fn resolve_user_codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| crate::home::os_home_dir().map(|home| home.join(".codex")))?;
-    let path = codex_home.join("config.toml");
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() as usize > MAX_USER_CODEX_CONFIG_BYTES {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+        .or_else(|| crate::home::os_home_dir().map(|home| home.join(".codex")))
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == b'#' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
+/// Reads ONLY the user's own `${CODEX_HOME:-~/.codex}/config.toml` (never a repo `.codex/`),
+/// refusing symlinks and reparse points anywhere on the path.
+fn read_user_codex_config_toml() -> Option<String> {
+    let path = resolve_user_codex_home()?.join("config.toml");
+    let bytes =
+        acr_core::artifact_fs::read_no_follow_bounded(&path, MAX_USER_CODEX_CONFIG_BYTES).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
-fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == b'=' {
-            return Some((line[..i].trim(), line[i + 1..].trim()));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_toml_string_literal(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.len() < 2 {
-        return None;
-    }
-    if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-        return (!inner.contains('\'')).then(|| inner.to_string());
-    }
-    if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next()? {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    _ => return None,
-                }
-            } else if ch == '"' {
-                return None;
-            } else {
-                out.push(ch);
-            }
-        }
-        return Some(out);
-    }
-    None
-}
-
-fn split_toml_key_path(raw: &str) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut chars = raw.trim().chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch.is_whitespace() && current.is_empty() {
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            if !current.is_empty() {
-                return None;
-            }
-            let quote = ch;
-            let mut literal = String::new();
-            literal.push(quote);
-            let mut closed = false;
-            while let Some(c) = chars.next() {
-                literal.push(c);
-                if quote == '"' && c == '\\' {
-                    if let Some(esc) = chars.next() {
-                        literal.push(esc);
-                    }
-                    continue;
-                }
-                if c == quote {
-                    closed = true;
-                    break;
-                }
-            }
-            if !closed {
-                return None;
-            }
-            segments.push(parse_toml_string_literal(&literal)?);
-            while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                chars.next();
-            }
-            match chars.next() {
-                Some('.') => {}
-                None => break,
-                Some(_) => return None,
-            }
-        } else if ch == '.' {
-            let trimmed = current.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            segments.push(trimmed.to_string());
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-    }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        segments.push(tail.to_string());
-    }
-    (!segments.is_empty()).then_some(segments)
-}
-
-fn parse_toml_inline_table_values(raw: &str) -> Vec<String> {
-    let Some(inner) = raw.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    let mut start = 0;
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == b',' {
-            entries.push(&inner[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    entries.push(&inner[start..]);
-    entries
-        .into_iter()
-        .filter_map(|entry| split_toml_key_value(entry.trim()).map(|(_, val)| val))
-        .filter_map(parse_toml_string_literal)
-        .collect()
-}
-
-/// Extracts validated `env_key` and `env_http_headers` environment variable names from a user's
-/// Codex `config.toml` `[model_providers.*]` tables without needing an external TOML crate.
+/// Extracts validated `env_key` and `env_http_headers` environment variable names from the
+/// top-level `model_providers` table of a user's Codex `config.toml`.
 pub(crate) fn parse_codex_provider_env_keys(config_toml: &str) -> Vec<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Root,
-        Provider,
-        ProviderEnvHeaders,
-        Other,
-    }
-    let mut section = Section::Root;
     let mut out = Vec::new();
-    let mut push_valid = |candidate: String| {
-        if crate::process::is_valid_env_var_name(&candidate) && !out.contains(&candidate) {
-            out.push(candidate);
+    let Ok(config) = toml::from_str::<toml::Value>(config_toml) else {
+        return out;
+    };
+    let Some(providers) = config.get("model_providers").and_then(toml::Value::as_table) else {
+        return out;
+    };
+    let mut push_valid = |candidate: &str| {
+        if crate::process::is_valid_env_var_name(candidate) && !out.iter().any(|k| k == candidate)
+        {
+            out.push(candidate.to_owned());
         }
     };
-
-    for raw_line in config_toml.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
+    for provider in providers.values().filter_map(toml::Value::as_table) {
+        if let Some(key) = provider.get("env_key").and_then(toml::Value::as_str) {
+            push_valid(key);
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            if line.starts_with("[[") {
-                section = Section::Other;
-                continue;
+        if let Some(headers) = provider
+            .get("env_http_headers")
+            .and_then(toml::Value::as_table)
+        {
+            for key in headers.values().filter_map(toml::Value::as_str) {
+                push_valid(key);
             }
-            let header = &line[1..line.len() - 1];
-            section = match split_toml_key_path(header).as_deref() {
-                Some([first, _]) if first == "model_providers" => Section::Provider,
-                Some([first, _, third])
-                    if first == "model_providers" && third == "env_http_headers" =>
-                {
-                    Section::ProviderEnvHeaders
-                }
-                _ => Section::Other,
-            };
-            continue;
-        }
-        let Some((raw_key, raw_val)) = split_toml_key_value(line) else {
-            continue;
-        };
-        let Some(key_path) = split_toml_key_path(raw_key) else {
-            continue;
-        };
-        match section {
-            Section::Provider => match key_path.as_slice() {
-                [k] if k == "env_key" => {
-                    if let Some(val) = parse_toml_string_literal(raw_val) {
-                        push_valid(val);
-                    }
-                }
-                [k] if k == "env_http_headers" => {
-                    for val in parse_toml_inline_table_values(raw_val) {
-                        push_valid(val);
-                    }
-                }
-                [first, _] if first == "env_http_headers" => {
-                    if let Some(val) = parse_toml_string_literal(raw_val) {
-                        push_valid(val);
-                    }
-                }
-                _ => {}
-            },
-            Section::ProviderEnvHeaders => {
-                if let Some(val) = parse_toml_string_literal(raw_val) {
-                    push_valid(val);
-                }
-            }
-            Section::Root => match key_path.as_slice() {
-                [first, _, third] if first == "model_providers" && third == "env_key" => {
-                    if let Some(val) = parse_toml_string_literal(raw_val) {
-                        push_valid(val);
-                    }
-                }
-                [first, _, third] if first == "model_providers" && third == "env_http_headers" => {
-                    for val in parse_toml_inline_table_values(raw_val) {
-                        push_valid(val);
-                    }
-                }
-                [first, _, third, _]
-                    if first == "model_providers" && third == "env_http_headers" =>
-                {
-                    if let Some(val) = parse_toml_string_literal(raw_val) {
-                        push_valid(val);
-                    }
-                }
-                _ => {}
-            },
-            Section::Other => {}
         }
     }
     out
@@ -4921,7 +4662,8 @@ pub(crate) fn parse_codex_provider_env_keys(config_toml: &str) -> Vec<String> {
 /// Collects Codex-scoped third-party provider env vars from host environment:
 /// - `OPENAI_BASE_URL` / `OPENAI_API_KEY` (strictly scoped to `CodexDriver`)
 /// - exact `env_key` and `env_http_headers` variable names configured in the user's own `config.toml`
-/// Returns `(forwarded_env, custom_secret_key_names_to_exclude_from_tool_shells)`.
+/// Returns `(forwarded_env, secret_key_names_to_exclude_from_tool_shells)`. A forwarded
+/// `OPENAI_API_KEY` is always excluded too: Codex itself needs it, its tool shells never do.
 pub(crate) fn collect_codex_provider_env_from<F>(
     config_toml: Option<&str>,
     lookup: F,
@@ -4935,6 +4677,9 @@ where
         if let Some(val) = lookup(key) {
             if !val.is_empty() && !val.contains('\0') {
                 env.insert(key.to_string(), RedactedSecret::new(val));
+                if key == "OPENAI_API_KEY" {
+                    custom_keys.push(key.to_string());
+                }
             }
         }
     }
@@ -4956,6 +4701,20 @@ where
 fn collect_codex_provider_env() -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
     let config_toml = read_user_codex_config_toml();
     collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok())
+}
+
+/// The session launch's app-server args plus the provider env it forwards, shared by
+/// `preview_launch` and `spawn_session` so the preview shows exactly what the session gets.
+fn codex_session_launch(
+    request: &DriverLaunchRequest,
+) -> (Vec<String>, BTreeMap<String, RedactedSecret>) {
+    let (codex_env, excluded_env) = collect_codex_provider_env();
+    let args = codex_runtime_args_with_excluded_env(
+        std::path::Path::new(&request.canonical_cwd),
+        request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+        &excluded_env,
+    );
+    (args, codex_env)
 }
 
 #[cfg(test)]
@@ -4981,6 +4740,7 @@ fn codex_btw_runtime_args_with_excluded_env(
     args
 }
 
+#[cfg(test)]
 fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
     codex_runtime_args_with_excluded_env(cwd, trusted, &[])
 }
@@ -5175,6 +4935,51 @@ mod probe_regressions {
             fallback_defaults[0].default_effort.as_deref(),
             Some("medium")
         );
+    }
+
+    #[test]
+    fn codex_provider_env_parser_reads_real_toml_tables_only() {
+        let toml = r#"
+notes = """
+[model_providers.fake]
+env_key = "FAKE_FROM_MULTILINE"
+"""
+model_providers.proxy = { name = "Proxy", env_key = "PROXY_KEY" }
+model_providers.headers = { name = "H", env_http_headers = { "X-Team" = "TEAM_TOKEN", "X-Bad" = "NODE_OPTIONS" } }
+
+[profiles.other]
+env_key = "NOT_A_PROVIDER_KEY"
+"#;
+        let mut keys = parse_codex_provider_env_keys(toml);
+        keys.sort();
+        assert_eq!(keys, vec!["PROXY_KEY", "TEAM_TOKEN"]);
+        assert!(parse_codex_provider_env_keys("model_providers = [").is_empty());
+        assert!(parse_codex_provider_env_keys("model_providers = \"oops\"").is_empty());
+    }
+
+    #[test]
+    fn codex_forwarded_openai_api_key_is_excluded_from_tool_shells() {
+        let host = BTreeMap::from([
+            ("OPENAI_API_KEY", "sk-openai-secret"),
+            ("OPENAI_BASE_URL", "https://proxy.example/v1"),
+        ]);
+        let (env, excluded) =
+            collect_codex_provider_env_from(None, |k| host.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(RedactedSecret::expose_secret),
+            Some("sk-openai-secret")
+        );
+        assert_eq!(excluded, vec!["OPENAI_API_KEY"]);
+        let exclude = r#"shell_environment_policy.exclude=["ACR_*","OPENAI_API_KEY"]"#;
+        let session = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
+        assert!(session.iter().any(|a| a == exclude));
+        let btw = codex_btw_runtime_args_with_excluded_env(Path::new("/tmp/repo"), &excluded);
+        assert!(btw.iter().any(|a| a == exclude));
+
+        let (_, none_excluded) = collect_codex_provider_env_from(None, |k| {
+            (k == "OPENAI_BASE_URL").then(|| "https://proxy.example/v1".to_string())
+        });
+        assert!(none_excluded.is_empty());
     }
 
     #[test]
