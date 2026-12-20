@@ -5,7 +5,7 @@ import { useLayoutEffect, useRef } from "react";
 
 import { useI18n } from "../../i18n";
 import { estimateColdWakeTokens, findRuntime, useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 import { useFormatters } from "./format";
 
 export interface TargetSuggestion {
@@ -106,7 +106,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
             >
               {seat ? (
                 <CharacterPortraitFrame
-                  family={seat.canonicalModelFamily}
+                  family={seatVisualFamily(seat)}
                   name={seat.displayName}
                   seatRole={seat.seatRole}
                   animationState={runtime?.derivedAnimation ?? null}

@@ -18,8 +18,9 @@ export {
   packBaseUrlForTheme,
   portraitSrc,
   resolvePortraitFamily,
+  seatVisualFamily,
 } from "./assets";
-export type { AssetIconName, PortraitFamily } from "./assets";
+export type { AssetIconName, PortraitFamily, SeatVisualSource } from "./assets";
 
 export { SHAPE_KINDS, parseShapeGlyph } from "./shapes";
 export type { ShapeKind } from "./shapes";

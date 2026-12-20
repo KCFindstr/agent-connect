@@ -236,6 +236,8 @@ export interface GuildSeatActions {
   /** Fork an agent into a new agent & seat (with copied chat history + native CLI fork when supported). */
   forkSeat: (sourceSeatId: SeatId, displayName?: string, seatObjectId?: ObjectId | null) => Promise<SeatInstance | null>;
   updateSeat: (seatId: SeatId, patch: UpdateSeatPatch) => Promise<SeatInstance | null>;
+  /** Character appearance override (`null` = the harness default); shows at once, reverts if the daemon refuses. */
+  setSeatAvatarFamily: (seatId: SeatId, family: string | null) => Promise<boolean>;
   /** Stops the agent and frees its desk; its chat history stays. */
   retireSeat: (seatId: SeatId) => Promise<boolean>;
   /** Retired agents of a project; `null` when the transport cannot bring agents back or the list could not be read. */

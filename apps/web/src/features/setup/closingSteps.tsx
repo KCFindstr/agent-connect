@@ -11,7 +11,7 @@ import { newClientRequestId, seatThreadKey } from "../../services";
 import { findRuntime, healthFor, useGuildStore, useHarnessHealth, useUiStore } from "../../stores";
 import type { SetupTestRun } from "../../stores/setupWizardStore";
 import { useSetupWizard } from "../../stores/setupWizardStore";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTextField, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTextField, cx, seatVisualFamily } from "../../ui";
 import { LaunchRejectionNote, MANAGED_HARNESSES, isUsable } from "../harness";
 import { useQueuedPrompts } from "../inspector/composer/QueuedPrompts";
 import { MarkdownLite } from "../shared/MarkdownLite";
@@ -174,7 +174,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
                 selected ? "border-sky bg-parchment-elevated shadow-md" : "border-gold/40 bg-vellum/50 hover:border-gold",
               )}
             >
-              <CharacterPortraitFrame family={candidate.canonicalModelFamily} name={candidate.displayName} size={40} showCrown={false} />
+              <CharacterPortraitFrame family={seatVisualFamily(candidate)} name={candidate.displayName} size={40} showCrown={false} />
               <span className="pcr-display truncate text-[14px] text-ink">{candidate.displayName}</span>
               {seatPhase === "answered" ? (
                 <CircleCheck size={15} aria-hidden="true" className="flex-none text-mint-deep" />
@@ -193,7 +193,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
       </form>
       {progress === null ? null : (
         <div aria-live="polite" className={cx("flex min-w-0 items-start gap-3 rounded-2xl border-s-4 bg-vellum/55 p-3", progress.phase === "answered" ? "border-mint" : busy ? "border-sky" : "border-rose")}>
-          <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} size={56} showCrown={false} />
+          <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} size={56} showCrown={false} />
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <p className="pcr-display flex items-center gap-1.5 text-[14px] leading-tight text-ink">
               {progress.phase === "answered" ? <CircleCheck size={17} aria-hidden="true" className="flex-none text-mint-deep" /> : busy ? <LoaderCircle size={17} aria-hidden="true" className="pcr-spin flex-none text-sky-deep" /> : null}
@@ -288,7 +288,7 @@ export function FinishStep({ pod }: { pod: ProjectPod | null }): ReactElement {
             <span className="flex min-w-0 flex-wrap gap-2">
               {seats.map((seat) => (
                 <span key={seat.seatId} className="flex min-w-0 items-center gap-1.5">
-                  <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} size={32} showCrown={false} framed={false} />
+                  <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} size={32} showCrown={false} framed={false} />
                   <span className="truncate">{seat.displayName}</span>
                   {asleep(seat) ? (
                     <GuildBadge size="sm" tone="gold">{t("setup.finish.asleep")}</GuildBadge>

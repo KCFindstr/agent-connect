@@ -11,7 +11,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { findRuntime, seatsInPod, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 import type { GuildTabItem } from "../../ui";
 import { TurnGroup, WorkingTreeBody, useWorkingTree } from "../inspector/ChangesSection";
 import { GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
@@ -106,7 +106,7 @@ function WorkingTreeCard({
     <span className="flex min-w-0 items-center gap-1.5">
       {seat ? (
         <CharacterPortraitFrame
-          family={seat.canonicalModelFamily}
+          family={seatVisualFamily(seat)}
           name={seat.displayName}
           seatRole={seat.seatRole}
           size={20}
@@ -215,7 +215,7 @@ function ProjectByTurn({ seats }: { seats: readonly SeatInstance[] }): ReactElem
                 )}
               >
                 <CharacterPortraitFrame
-                  family={seat.canonicalModelFamily}
+                  family={seatVisualFamily(seat)}
                   name={seat.displayName}
                   seatRole={seat.seatRole}
                   size={15}

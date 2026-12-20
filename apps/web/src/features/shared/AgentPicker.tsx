@@ -10,7 +10,7 @@ import { useId, useMemo, useRef, useState } from "react";
 
 import { isImeComposing } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { GuildPopover, cx } from "../../ui";
+import { GuildPopover, cx, seatVisualFamily } from "../../ui";
 import { AgentChip } from "./RichChips";
 import { TargetSuggestions, type TargetSuggestion } from "./TargetSuggestions";
 
@@ -150,7 +150,7 @@ export function AgentPicker({
       {hasAssigned ? (
         <AgentChip
           label={selectedSeat?.displayName ?? fallbackSeatId ?? placeholder}
-          modelFamily={selectedSeat?.canonicalModelFamily ?? null}
+          modelFamily={selectedSeat ? seatVisualFamily(selectedSeat) : null}
           interactive={!disabled}
           onOpen={toggle}
           buttonRef={anchorRef}

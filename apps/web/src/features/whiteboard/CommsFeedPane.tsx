@@ -13,7 +13,7 @@ import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { useGuildStore, useRuntime, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, cx } from "../../ui";
+import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, cx, seatVisualFamily } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { useFormatters } from "../shared/format";
@@ -153,7 +153,7 @@ function PostCard({
     >
       <span className="flex-none pt-0.5">
         {author ? (
-          <CharacterPortraitFrame family={author.canonicalModelFamily} name={author.displayName} seatRole={author.seatRole} size={34} showCrown={false} framed={false} />
+          <CharacterPortraitFrame family={seatVisualFamily(author)} name={author.displayName} seatRole={author.seatRole} size={34} showCrown={false} framed={false} />
         ) : (
           <GuildAssetIcon name="shield" size={34} />
         )}
@@ -198,7 +198,7 @@ function PostCard({
                 <li key={seatId} className="max-w-full">
                   <AgentChip
                     label={name}
-                    modelFamily={seat?.canonicalModelFamily ?? null}
+                    modelFamily={seat ? seatVisualFamily(seat) : null}
                     interactive={interactive}
                     onOpen={openMentionedAgent(seatId, name)}
                     title={`${t("richOutput.link.openAgent", { name })}\n${t("richOutput.link.shiftClickBeside")}`}

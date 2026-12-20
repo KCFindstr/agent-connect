@@ -5,7 +5,7 @@ import type { ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, cx, seatVisualFamily } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { formatDuration, formatUsd, useFormatters } from "../shared/format";
 import { OUTCOME_VISUALS, outcomeOf, principalName } from "./turnMath";
@@ -52,7 +52,7 @@ export function TurnCard({ turn, seatsById, onRead }: TurnCardProps): ReactEleme
   return (
     <li className="rounded-2xl border-2 border-gold/40 bg-parchment-elevated">
       <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((value) => !value)} className="flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-start">
-        <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? model ?? ""} name={name} seatRole={seat?.seatRole} size={34} showCrown={false} framed={false} />
+        <CharacterPortraitFrame family={seat ? seatVisualFamily(seat) : model ?? ""} name={name} seatRole={seat?.seatRole} size={34} showCrown={false} framed={false} />
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="text-[13px] font-extrabold text-ink">{name}</span>

@@ -25,7 +25,7 @@ import { Fragment, useMemo, useReducer } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, cx, seatVisualFamily } from "../../ui";
 import type { HtmlViewMode } from "./artifactPreview";
 import {
   ArtifactFullscreenModal,
@@ -237,7 +237,7 @@ export function ArtifactCard({
           {pinnedBy ? (
             <>
               <CharacterPortraitFrame
-                family={pinnedBy.canonicalModelFamily}
+                family={seatVisualFamily(pinnedBy)}
                 name={pinnedBy.displayName}
                 seatRole={pinnedBy.seatRole}
                 size={24}

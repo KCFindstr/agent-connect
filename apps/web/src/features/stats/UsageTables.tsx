@@ -3,7 +3,7 @@ import type { HarnessKind, ProjectPod, SeatInstance, UsageSample } from "@acr/sh
 import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
-import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import type { UsageGroup, UsageSlice } from "./usageMath";
 
@@ -33,7 +33,7 @@ function SliceName({ slice, group, seatsById, projects }: SliceContext & { slice
   const below = group === "child" ? slice.key.slice(slice.key.indexOf("|") + 1) : slice.models.join(", ") || t("agents.field.model.default");
   return (
     <span className="flex min-w-0 items-center gap-2">
-      <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? below} name={seat?.displayName ?? slice.key} seatRole={seat?.seatRole} size={28} showCrown={false} framed={false} />
+      <CharacterPortraitFrame family={seat ? seatVisualFamily(seat) : below} name={seat?.displayName ?? slice.key} seatRole={seat?.seatRole} size={28} showCrown={false} framed={false} />
       <span className="min-w-0">
         <span className="block truncate font-bold">{seat?.displayName ?? slice.seatId ?? slice.key}</span>
         <span className="block max-w-[16rem] truncate font-mono text-[11.5px] text-ink-muted" title={below}>{below}</span>

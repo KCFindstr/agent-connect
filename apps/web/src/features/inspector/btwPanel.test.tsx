@@ -41,7 +41,7 @@ const entry = (patch: Partial<BtwEntry>): BtwEntry => ({
 });
 
 const render = (value: BtwEntry): string =>
-  renderToStaticMarkup(<BtwCard entry={value} onAsk={noop} onStop={noop} onDismiss={noop} />);
+  renderToStaticMarkup(<BtwCard entry={value} seatName="Grok" onAsk={noop} onStop={noop} onDismiss={noop} />);
 
 export async function runBtwPanelTests(): Promise<{ passed: number }> {
   let passed = 0;
@@ -76,6 +76,13 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   assert(streaming.includes("Read src/config.ts") && streaming.includes("<strong") && streaming.includes("max-h-56"), "tool pills and a bounded Markdown answer render");
   assert(streaming.includes("Stop") && streaming.includes("Copy answer") && streaming.includes("Dismiss side question"), "Stop, Copy, and Dismiss are offered while streaming");
   assert(!streaming.includes("Ask a read-only side question"), "no follow-up field while the answer streams");
+  assert(
+    streaming.includes('role="log"') && streaming.includes("rounded-br-md border-2 border-sky/60 bg-sky/10") && streaming.includes("rounded-bl-md border-2 border-gold/50 bg-parchment-elevated"),
+    "the card reuses the regular chat bubbles inside a log, so every theme styles them like the conversation",
+  );
+  assert(!streaming.includes("italic") && !streaming.includes("line-clamp-2") && streaming.includes("Guild Master") && streaming.includes(">Grok<"), "the question is a plain user bubble under the user's name, the answer under the seat's");
+  const starting = render(entry({ phase: "starting", text: "" }));
+  assert(starting.includes("rounded-bl-md") && starting.includes('role="status"') && starting.includes("Starting"), "the assistant bubble waits with a loader before the first token");
   const done = render(entry({ phase: "completed", text: "Done.", forkedFromSession: false }));
   assert(done.includes("Fresh read-only") && done.includes("Ask a read-only side question") && !done.includes(">Stop<"), "a settled answer offers a follow-up and no Stop");
   const idle = render(entry({ btwId: null, phase: "idle", question: "", forkedFromSession: null }));
@@ -209,7 +216,13 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
     );
     assert(pane.includes("/btw") && pane.includes("Grok") && pane.includes("Read-only fork") && pane.includes("Answering"), "the tab header shows the seat, badge, context, and status");
     assert(pane.includes("Open conversation") && pane.includes(">Stop<") && pane.includes("Copy answer") && pane.includes("Dismiss side question"), "Open conversation, Stop, Copy, and Close sit in the header");
-    assert(pane.includes("<blockquote") && pane.includes("Where is the retry limit set?") && pane.includes("Read src/config.ts") && pane.includes("<strong"), "quoted question, tool chips, and the Markdown answer render");
+    assert(!pane.includes("<blockquote") && !pane.includes("italic") && pane.includes('role="log"'), "no quote styling: the tab renders a regular conversation log");
+    const userBubble = pane.indexOf("rounded-br-md border-2 border-sky/60 bg-sky/10");
+    const questionAt = pane.indexOf("Where is the retry limit set?");
+    const toolsAt = pane.indexOf("Read src/config.ts");
+    const answerBubble = pane.indexOf("rounded-bl-md border-2 border-gold/50 bg-parchment-elevated");
+    assert(userBubble >= 0 && questionAt > userBubble && pane.includes("items-end gap-1 self-end"), "the question sits in the right-aligned user bubble");
+    assert(toolsAt > questionAt && answerBubble > toolsAt && pane.indexOf("<strong") > answerBubble && pane.includes("items-start gap-1 self-start"), "the seat's turn shows its tool chips, then the Markdown answer in the left-aligned bubble");
     assert(!pane.includes("max-h-56") && !pane.includes("line-clamp-2"), "the tab answer is not squeezed into the card's bounded column");
     assert(pane.includes("Ask a read-only side question"), "a follow-up field is docked at the bottom");
     const empty = renderToStaticMarkup(<BtwTabView seat={seat} entry={null} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />);

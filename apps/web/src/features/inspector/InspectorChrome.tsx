@@ -12,7 +12,7 @@ import { childThreadKey, seatThreadKey, type ChatEntry } from "../../services";
 import { findPod, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
 import { captureScopeOrigin, isScopeOriginActive, reportError, type ScopeOrigin } from "../../stores/guild/support";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildMenu, GuildModal, cx, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildMenu, GuildModal, cx, pushToast, seatVisualFamily } from "../../ui";
 import type { GuildMenuEntry } from "../../ui";
 import { SeatModelButton } from "../agents";
 import {
@@ -63,7 +63,7 @@ export function InspectorChromeTitle({
         title={profileLabel}
         onClick={() => (onSelectTab ? onSelectTab("profile") : openInspector(seat.seatId, { childId: null, tab: "profile" }))}
       >
-        <CharacterPortraitFrame as="span" family={seat.canonicalModelFamily} name={name} seatRole={child ? "worker" : seat.seatRole} size={26} showCrown={false} framed={false} className="flex-none" />
+        <CharacterPortraitFrame as="span" family={seatVisualFamily(seat)} name={name} seatRole={child ? "worker" : seat.seatRole} size={26} showCrown={false} framed={false} className="flex-none" />
         <span className="min-w-0 truncate leading-tight decoration-gold-deep/60 underline-offset-2 group-hover:underline">{name}</span>
       </button>
       <span

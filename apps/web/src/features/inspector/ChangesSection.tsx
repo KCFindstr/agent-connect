@@ -12,7 +12,7 @@ import { mentionHandle } from "../../services";
 import { findPod, findRuntime, useChatThread, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { JewelTone } from "../../ui";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx, pushToast, seatVisualFamily } from "../../ui";
 import { buildPeerReviewRecipients, type PeerDiffReviewFile, type PeerDiffReviewInput } from "../review/peerDiffReview";
 import { PeerReviewPickerModal } from "../review/PeerReviewPickerModal";
 import { diffReviewKey, projectDiffReviewKey } from "../review/reviewDraftStore";
@@ -198,7 +198,7 @@ export function TurnGroup({
           <span className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px]">
             {showAuthor ? (
               <span className="inline-flex min-w-0 items-center gap-1.5">
-                <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={18} showCrown={false} framed={false} className="flex-none" />
+                <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} size={18} showCrown={false} framed={false} className="flex-none" />
                 <span className="max-w-[9rem] truncate font-extrabold text-ink">{seat.displayName}</span>
               </span>
             ) : null}

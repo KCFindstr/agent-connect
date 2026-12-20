@@ -9,7 +9,7 @@ import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { findRuntime, seatsInPod, useGuildStore, useSeatApprovals } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, cx, seatVisualFamily } from "../../ui";
 import { AddAgentModal, useSeatModelLabel } from "../agents";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, SEAT_LIVE_STATE_TONE, seatLiveState } from "../shared/seatLiveState";
@@ -32,7 +32,7 @@ function RosterRow({ seat, onOpen }: { seat: SeatInstance; onOpen: () => void })
         className="group flex w-full items-center gap-3 rounded-2xl border-2 border-gold/50 bg-parchment-elevated px-2.5 py-2 text-start transition-colors hover:border-gold hover:bg-vellum focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
       >
         <CharacterPortraitFrame
-          family={seat.canonicalModelFamily}
+          family={seatVisualFamily(seat)}
           name={seat.displayName}
           seatRole={seat.seatRole}
           roleMonogram={seat.roleMonogram}

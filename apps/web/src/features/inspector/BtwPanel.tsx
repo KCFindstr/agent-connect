@@ -11,7 +11,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { BtwEntry } from "../../stores";
-import { isBtwActive, useBtwStore } from "../../stores";
+import { isBtwActive, useBtwStore, useGuildStore, useSeat } from "../../stores";
 import { GuildBadge, cx } from "../../ui";
 import { showManualCopy, writeClipboardText } from "../shared/clipboard";
 import type { MarkdownRichContext } from "../shared/MarkdownLite";
@@ -186,8 +186,73 @@ export function BtwAskForm({ onAsk, value, onChange, autoFocus = false, busy = f
   );
 }
 
+const BUBBLE_HEADER_CLASS = "flex min-w-0 max-w-full items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted";
+
+export interface BtwConversationProps {
+  entry: BtwEntry;
+  /** The answering seat's name, shown over its bubble like a regular chat turn. */
+  seatName: string;
+  richContext?: MarkdownRichContext;
+  /** Phone card: slightly smaller type. */
+  compact?: boolean;
+  className?: string;
+}
+
+/**
+ * The side question and its answer as regular chat bubbles: the question in the right-aligned user bubble, the
+ * tools it used and the streamed answer in the left-aligned assistant bubble. The `role="log"` wrapper lets
+ * the Modern and Cyberpunk themes style these bubbles exactly like the conversation's.
+ */
+export function BtwConversation({ entry, seatName, richContext, compact = false, className }: BtwConversationProps): ReactElement | null {
+  const { t } = useI18n();
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
+  const active = isBtwActive(entry);
+  const hasText = entry.text.length > 0;
+  const failed = entry.phase === "failed";
+  const showAnswer = hasText || active || failed || entry.toolActivities.length > 0;
+  if (!entry.question && !showAnswer) return null;
+  const typeScale = compact ? "text-[12.5px] leading-[1.45]" : undefined;
+  return (
+    <div role="log" aria-label={t("btw.title")} className={cx("flex min-w-0 flex-col", compact ? "gap-2" : "gap-2.5", className)}>
+      {entry.question ? (
+        <div className="flex max-w-[92%] flex-col items-end gap-1 self-end">
+          <div className={cx(BUBBLE_HEADER_CLASS, "justify-end")}>
+            <span className="truncate">{preferredUserName || t("chat.guildMaster")}</span>
+          </div>
+          <div className="max-w-full rounded-2xl rounded-br-md border-2 border-sky/60 bg-sky/10 px-2.5 py-1.5 shadow-xs">
+            <p className={cx("whitespace-pre-wrap break-words text-ink", typeScale ?? "text-[13px] leading-[1.45]")}>{entry.question}</p>
+          </div>
+        </div>
+      ) : null}
+      {showAnswer ? (
+        <div aria-busy={active} className="flex max-w-[92%] min-w-0 flex-col items-start gap-1 self-start">
+          <div className={BUBBLE_HEADER_CLASS}>
+            <span className="truncate">{seatName}</span>
+          </div>
+          <BtwToolChips activities={entry.toolActivities} />
+          {hasText || active ? (
+            <div className="max-w-full min-w-0 rounded-2xl rounded-bl-md border-2 border-gold/50 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
+              {hasText ? (
+                <MarkdownLite text={entry.text} className={typeScale} richContext={richContext} />
+              ) : (
+                <p role="status" className="flex items-center gap-1.5 text-[12.5px] text-ink-muted">
+                  <Loader2 size={13} aria-hidden="true" className="pcr-spin flex-none text-sky-deep" />
+                  {t(entry.phase === "starting" ? "btw.status.starting" : "btw.status.streaming")}
+                </p>
+              )}
+            </div>
+          ) : null}
+          {failed ? <BtwErrorCallout error={entry.error} /> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export interface BtwCardProps {
   entry: BtwEntry;
+  /** The answering seat's name over the answer bubble. */
+  seatName: string;
   richContext?: MarkdownRichContext;
   /** Phone layout: a shorter answer column so the composer stays in reach. */
   compact?: boolean;
@@ -199,12 +264,13 @@ export interface BtwCardProps {
   onDismiss: () => void;
 }
 
-/** Compact presentational card (kept free of the store so it renders on its own). */
-export function BtwCard({ entry, richContext, compact = false, className, draft, onDraftChange, onAsk, onStop, onDismiss }: BtwCardProps): ReactElement {
+/** Compact presentational card (takes the side question as props so it renders on its own). */
+export function BtwCard({ entry, seatName, richContext, compact = false, className, draft, onDraftChange, onAsk, onStop, onDismiss }: BtwCardProps): ReactElement {
   const { t } = useI18n();
   const { copied, copy } = useCopyAnswer(entry.text);
   const active = isBtwActive(entry);
   const hasText = entry.text.length > 0;
+  const hasConversation = entry.question.length > 0 || hasText || active || entry.phase === "failed" || entry.toolActivities.length > 0;
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
@@ -256,18 +322,15 @@ export function BtwCard({ entry, richContext, compact = false, className, draft,
         </button>
       </header>
       <div className="flex min-w-0 flex-col gap-1.5 border-t border-sky/30 px-2 py-1.5">
-        {entry.question ? (
-          <p title={entry.question} className="line-clamp-2 min-w-0 break-words border-s-2 border-sky/50 ps-2 text-[12px] leading-snug text-ink-soft italic">
-            {entry.question}
-          </p>
+        {hasConversation ? (
+          <BtwConversation
+            entry={entry}
+            seatName={seatName}
+            richContext={richContext}
+            compact
+            className={cx("pcr-scroll overflow-y-auto pe-1 pt-0.5", compact ? "max-h-[min(14rem,35vh)]" : "max-h-56")}
+          />
         ) : null}
-        <BtwToolChips activities={entry.toolActivities} />
-        {hasText ? (
-          <div aria-busy={active} className={cx("pcr-scroll min-w-0 overflow-y-auto pe-1", compact ? "max-h-[min(14rem,35vh)]" : "max-h-56")}>
-            <MarkdownLite text={entry.text} className="text-[12.5px] leading-[1.45]" richContext={richContext} />
-          </div>
-        ) : null}
-        {entry.phase === "failed" ? <BtwErrorCallout error={entry.error} /> : null}
         {active ? null : <BtwAskForm onAsk={onAsk} value={draft} onChange={onDraftChange} autoFocus={entry.phase === "idle"} />}
       </div>
     </section>
@@ -283,6 +346,7 @@ export interface BtwPanelProps {
 
 /** The seat's compact `/btw` card (Pocket Companion), or nothing when no side question is open. */
 export function BtwPanel({ seatId, richContext, compact, className }: BtwPanelProps): ReactElement | null {
+  const seatName = useSeat(seatId)?.displayName ?? "";
   const entry = useBtwStore((state) => state.bySeat[seatId] ?? null);
   const draft = useBtwStore((state) => state.draftBySeat[seatId] ?? "");
   const onDraftChange = useCallback((value: string) => useBtwStore.getState().setDraft(seatId, value), [seatId]);
@@ -294,6 +358,7 @@ export function BtwPanel({ seatId, richContext, compact, className }: BtwPanelPr
     <BtwCard
       key={entry.requestSeq}
       entry={entry}
+      seatName={seatName}
       richContext={richContext}
       compact={compact}
       className={className}

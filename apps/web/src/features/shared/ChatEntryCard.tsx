@@ -16,7 +16,7 @@ import type {
 } from "../../services";
 import { findSeat, useGuildStore, useUiStore } from "../../stores";
 import type { JewelTone } from "../../ui";
-import { GuildBadge, cx, toneClass } from "../../ui";
+import { GuildBadge, cx, seatVisualFamily, toneClass } from "../../ui";
 import { diffReviewKey } from "../review/reviewDraftStore";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { BidiSafeText } from "./bidiSafe";
@@ -320,7 +320,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
         {prefix.trim() ? <span>{prefix.trim()}</span> : null}
         <AgentChip
           label={<BidiSafeText text={label} />}
-          modelFamily={peerSeat?.canonicalModelFamily ?? null}
+          modelFamily={peerSeat ? seatVisualFamily(peerSeat) : null}
           interactive={interactive && peerSeat !== null}
           onOpen={
             peerSeat

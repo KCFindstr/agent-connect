@@ -31,7 +31,7 @@ import { SUPPORTED_LOCALES, localeDescriptor, useI18n } from "../../i18n";
 import { configureAmbient, getAmbientConfig, syncAmbientScene } from "../../services/ambientAudio";
 import { liveSeats, selectLocale, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
-import { LIGHTING_MOODS } from "../../ui";
+import { LIGHTING_MOODS, seatVisualFamily } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode/projectFounding";
 import { rankMatches } from "../shared/fuzzy";
 
@@ -172,7 +172,7 @@ export function buildPaletteCatalog(context: CatalogContext): PaletteItem[] {
     group: "seats",
     title: seat.displayName,
     subtitle: [t(`seat.role.${seat.seatRole}`), podName(seat.projectId), seat.modelSlug].filter(Boolean).join(" · "),
-    keywords: `${seat.harness} ${seat.canonicalModelFamily}`,
+    keywords: `${seat.harness} ${seat.canonicalModelFamily} ${seatVisualFamily(seat)}`,
     visual: { kind: "seat", seat },
     run: () => {
       canvas.focusSeat(seat.seatId);
@@ -188,7 +188,7 @@ export function buildPaletteCatalog(context: CatalogContext): PaletteItem[] {
       title: child.nickname,
       subtitle: `${child.roleLabel} · ${t("inspector.childOf", { name: parent.displayName })}`,
       keywords: `${child.statusLabel} ${child.activeTool ?? ""}`,
-      visual: { kind: "subagent" as const, family: parent.canonicalModelFamily, name: child.nickname },
+      visual: { kind: "subagent" as const, family: seatVisualFamily(parent), name: child.nickname },
       run: () => {
         canvas.focusSeat(parent.seatId);
         ui().openInspector(parent.seatId, { childId: child.childId, tab: "chat" });

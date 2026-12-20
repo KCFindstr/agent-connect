@@ -10,13 +10,14 @@ import { useEffect, useId, useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore, usePod, useUiStore } from "../../stores";
-import { ApprovalModeChip, CharacterPortraitFrame, GuildBadge, GuildButton, PodShapeGlyph } from "../../ui";
+import { ApprovalModeChip, CharacterPortraitFrame, GuildBadge, GuildButton, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import { SeatModelButton, useSeatModelLabel } from "../agents";
 import { isValidAgentName } from "../agents/agentDraft";
 import { LaunchRejectionNote } from "../harness";
 import { PersonaSection } from "../persona";
 import { SeatLiveStatus } from "../shared/SeatLiveStatus";
 import { RuntimeDiagnostics } from "./RuntimeDiagnostics";
+import { SeatAppearancePicker } from "./SeatAppearancePicker";
 import { SeatBriefingButton } from "./SeatBriefingModal";
 import { SeatModeControls } from "./SeatModeControls";
 import { TIER_TONE } from "./tierMeta";
@@ -32,6 +33,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
   const ime = useImeGuard();
   const selectChild = useUiStore((state) => state.selectChild);
   const updateSeat = useGuildStore((state) => state.updateSeat);
+  const setSeatAvatarFamily = useGuildStore((state) => state.setSeatAvatarFamily);
   const canManageSeat = useGuildStore((state) => state.capabilities.seatLifecycle);
   const canRename = !child && seat.lifecycleState !== "retired" && canManageSeat;
   const modelLabel = useSeatModelLabel(seat);
@@ -69,124 +71,127 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
   };
 
   return (
-    <section aria-label={t("inspector.tab.profile")} className="flex items-start gap-3 rounded-2xl bg-vellum/60 p-3">
-      <CharacterPortraitFrame
-        family={seat.canonicalModelFamily}
-        name={child ? child.nickname : seat.displayName}
-        seatRole={child ? "worker" : seat.seatRole}
-        roleMonogram={child ? null : seat.roleMonogram}
-        animationState={animation}
-        size={child ? "sm" : "md"}
-      />
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        {renaming && canRename ? (
-          <form
-            className="flex min-w-0 items-center gap-1"
-            {...ime.compositionHandlers}
-            onSubmit={ime.guardSubmit(() => void commitRename())}
-          >
-            <input
-              type="text"
-              autoFocus
-              maxLength={64}
-              value={nameDraft}
-              disabled={savingName}
-              aria-label={t("agents.field.name")}
-              onChange={(event) => setNameDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape" && !ime.isComposing(event)) {
-                  event.preventDefault();
+    <section aria-label={t("inspector.tab.profile")} className="flex flex-col gap-2.5 rounded-2xl bg-vellum/60 p-3">
+      <div className="flex items-start gap-3">
+        <CharacterPortraitFrame
+          family={seatVisualFamily(seat)}
+          name={child ? child.nickname : seat.displayName}
+          seatRole={child ? "worker" : seat.seatRole}
+          roleMonogram={child ? null : seat.roleMonogram}
+          animationState={animation}
+          size={child ? "sm" : "md"}
+        />
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+          {renaming && canRename ? (
+            <form
+              className="flex min-w-0 items-center gap-1"
+              {...ime.compositionHandlers}
+              onSubmit={ime.guardSubmit(() => void commitRename())}
+            >
+              <input
+                type="text"
+                autoFocus
+                maxLength={64}
+                value={nameDraft}
+                disabled={savingName}
+                aria-label={t("agents.field.name")}
+                onChange={(event) => setNameDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && !ime.isComposing(event)) {
+                    event.preventDefault();
+                    setRenaming(false);
+                    setNameDraft(seat.displayName);
+                  }
+                }}
+                className="min-w-0 flex-1 rounded-lg border-2 border-gold/70 bg-parchment px-2 py-0.5 text-[14px] font-bold text-ink focus:border-sky focus:outline-none"
+              />
+              <GuildButton
+                type="submit"
+                size="xs"
+                variant="gold"
+                iconOnly
+                loading={savingName}
+                disabled={!nameValid || savingName}
+                aria-label={t("common.save")}
+                title={t("common.save")}
+              >
+                <Check />
+              </GuildButton>
+              <GuildButton
+                type="button"
+                size="xs"
+                variant="ghost"
+                iconOnly
+                disabled={savingName}
+                aria-label={t("common.cancel")}
+                title={t("common.cancel")}
+                onClick={() => {
                   setRenaming(false);
                   setNameDraft(seat.displayName);
-                }
-              }}
-              className="min-w-0 flex-1 rounded-lg border-2 border-gold/70 bg-parchment px-2 py-0.5 text-[14px] font-bold text-ink focus:border-sky focus:outline-none"
-            />
-            <GuildButton
-              type="submit"
-              size="xs"
-              variant="gold"
-              iconOnly
-              loading={savingName}
-              disabled={!nameValid || savingName}
-              aria-label={t("common.save")}
-              title={t("common.save")}
-            >
-              <Check />
-            </GuildButton>
-            <GuildButton
-              type="button"
-              size="xs"
-              variant="ghost"
-              iconOnly
-              disabled={savingName}
-              aria-label={t("common.cancel")}
-              title={t("common.cancel")}
-              onClick={() => {
-                setRenaming(false);
-                setNameDraft(seat.displayName);
-              }}
-            >
-              <X />
-            </GuildButton>
-          </form>
-        ) : (
-          <div className="flex min-w-0 items-center gap-1">
-            <p className="pcr-display truncate text-[15px] leading-tight text-ink">{child ? child.nickname : seat.displayName}</p>
-            {canRename ? (
-              <button
-                type="button"
-                aria-label={t("agents.rename.action", { name: seat.displayName })}
-                title={t("agents.rename.action", { name: seat.displayName })}
-                onClick={() => {
-                  setNameDraft(seat.displayName);
-                  setRenaming(true);
                 }}
-                className="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-parchment-elevated hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
               >
-                <Pencil size={12} strokeWidth={2.2} aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-        )}
-        <div className="flex flex-wrap items-center gap-1">
-          <GuildBadge size="sm" tone="wood">{t(`harness.${seat.harness}`)}</GuildBadge>
-          {child ? (
-            <GuildBadge size="sm" tone="neutral" variant="outline">{modelLabel}</GuildBadge>
+                <X />
+              </GuildButton>
+            </form>
           ) : (
-            <SeatModelButton key={seat.seatId} seat={seat} size="sm" />
-          )}
-          <GuildBadge size="sm" tone={seat.seatRole === "lead" ? "gold" : "sky"}>{t(`seat.role.${seat.seatRole}`)}</GuildBadge>
-          {child ? null : <ApprovalModeChip mode={seat.approvalMode} size="sm" />}
-        </div>
-        {child ? (
-          <>
-            <div className="flex flex-wrap items-center gap-1">
-              <GuildBadge size="sm" tone={TIER_TONE[child.interactionTier]}>{t(`inspector.tier.${child.interactionTier}`)}</GuildBadge>
-              <GuildBadge size="sm" tone="neutral" variant="outline">{child.roleLabel}</GuildBadge>
+            <div className="flex min-w-0 items-center gap-1">
+              <p className="pcr-display truncate text-[15px] leading-tight text-ink">{child ? child.nickname : seat.displayName}</p>
+              {canRename ? (
+                <button
+                  type="button"
+                  aria-label={t("agents.rename.action", { name: seat.displayName })}
+                  title={t("agents.rename.action", { name: seat.displayName })}
+                  onClick={() => {
+                    setNameDraft(seat.displayName);
+                    setRenaming(true);
+                  }}
+                  className="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-parchment-elevated hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+                >
+                  <Pencil size={12} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              ) : null}
             </div>
-            <p className="text-[12.5px] leading-snug text-ink-soft">
-              {child.statusLabel}
-              {child.activeTool ? <code className="ms-1 font-mono text-ink-muted">· {child.activeTool}</code> : null}
-            </p>
-            <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} className="self-start" onClick={() => selectChild(null)}>
-              {t("inspector.backToLead", { name: seat.displayName })}
-            </GuildButton>
-          </>
-        ) : (
-          <>
-            {pod ? <PodShapeGlyph pod={pod} size={16} showName /> : null}
-            {runtime?.activeOperation?.summary ? (
+          )}
+          <div className="flex flex-wrap items-center gap-1">
+            <GuildBadge size="sm" tone="wood">{t(`harness.${seat.harness}`)}</GuildBadge>
+            {child ? (
+              <GuildBadge size="sm" tone="neutral" variant="outline">{modelLabel}</GuildBadge>
+            ) : (
+              <SeatModelButton key={seat.seatId} seat={seat} size="sm" />
+            )}
+            <GuildBadge size="sm" tone={seat.seatRole === "lead" ? "gold" : "sky"}>{t(`seat.role.${seat.seatRole}`)}</GuildBadge>
+            {child ? null : <ApprovalModeChip mode={seat.approvalMode} size="sm" />}
+          </div>
+          {child ? (
+            <>
+              <div className="flex flex-wrap items-center gap-1">
+                <GuildBadge size="sm" tone={TIER_TONE[child.interactionTier]}>{t(`inspector.tier.${child.interactionTier}`)}</GuildBadge>
+                <GuildBadge size="sm" tone="neutral" variant="outline">{child.roleLabel}</GuildBadge>
+              </div>
               <p className="text-[12.5px] leading-snug text-ink-soft">
-                {runtime.activeOperation.state === "indeterminate"
-                  ? runtime.activeOperation.summary
-                  : t("inspector.workingOn", { summary: runtime.activeOperation.summary })}
+                {child.statusLabel}
+                {child.activeTool ? <code className="ms-1 font-mono text-ink-muted">· {child.activeTool}</code> : null}
               </p>
-            ) : null}
-            <SeatLiveStatus seatId={seat.seatId} projectId={seat.projectId} />
-          </>
-        )}
+              <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} className="self-start" onClick={() => selectChild(null)}>
+                {t("inspector.backToLead", { name: seat.displayName })}
+              </GuildButton>
+            </>
+          ) : (
+            <>
+              {pod ? <PodShapeGlyph pod={pod} size={16} showName /> : null}
+              {runtime?.activeOperation?.summary ? (
+                <p className="text-[12.5px] leading-snug text-ink-soft">
+                  {runtime.activeOperation.state === "indeterminate"
+                    ? runtime.activeOperation.summary
+                    : t("inspector.workingOn", { summary: runtime.activeOperation.summary })}
+                </p>
+              ) : null}
+              <SeatLiveStatus seatId={seat.seatId} projectId={seat.projectId} />
+            </>
+          )}
+        </div>
       </div>
+      {canRename ? <SeatAppearancePicker seat={seat} onPick={(family) => void setSeatAvatarFamily(seat.seatId, family)} /> : null}
     </section>
   );
 }

@@ -7,7 +7,7 @@ import { useState } from "react";
 import { useI18n } from "../../i18n";
 import { healthFor, useGuildStore, useHarnessHealth } from "../../stores";
 import { useTrustReview } from "../../stores/trustReviewStore";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildSelect, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildSelect, cx, seatVisualFamily } from "../../ui";
 import { AddAgentModal, AgentEditSection, SeatModelButton } from "../agents";
 import { LaunchRejectionNote, isUsable } from "../harness";
 import { PersonaSection } from "../persona";
@@ -24,7 +24,7 @@ function SeatRow({ seat, children }: { seat: SeatInstance; children: ReactNode }
   const { t } = useI18n();
   return (
     <li className="flex min-w-0 flex-wrap items-start gap-x-4 gap-y-2 rounded-2xl bg-vellum/55 p-3">
-      <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={64} />
+      <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} size={64} />
       <div className="flex min-w-0 flex-1 basis-64 flex-col gap-2">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
           <span className="pcr-display truncate text-[15px] text-ink">{seat.displayName}</span>

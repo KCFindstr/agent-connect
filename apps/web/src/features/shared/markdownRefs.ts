@@ -8,6 +8,7 @@ import type { CampusSnapshot, ProjectId } from "@acr/shared-types";
 
 import type { MentionDirectoryEntry } from "../../services";
 import { MENTION_SEPARATOR, buildMentionDirectory, podSlug, resolveMention } from "../../services";
+import { seatVisualFamily } from "../../ui/lib/assets";
 import type { MarkdownAstBlock, MarkdownInlineNode } from "./markdownParser";
 
 export interface MarkdownMentionRef {
@@ -165,7 +166,7 @@ export function refsNeedSeats(refs: MarkdownRefs): boolean {
 type BoardLookup = Readonly<Record<string, { artifacts: ReadonlyArray<{ artifactId: string; title: string }> }>>;
 
 function seatRef(entry: MentionDirectoryEntry, consumed: string): ResolvedSeatRef {
-  return { seatId: entry.seat.seatId, displayName: entry.seat.displayName, modelFamily: entry.seat.canonicalModelFamily, consumed };
+  return { seatId: entry.seat.seatId, displayName: entry.seat.displayName, modelFamily: seatVisualFamily(entry.seat), consumed };
 }
 
 /**

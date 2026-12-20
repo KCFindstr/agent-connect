@@ -21,7 +21,7 @@ import {
   useUiStore,
 } from "../../stores";
 import { childThreadKey } from "../../services";
-import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx, monogramOf } from "../../ui";
+import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx, monogramOf, seatVisualFamily } from "../../ui";
 import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
 import { AddAgentModal } from "../agents";
 import {
@@ -168,7 +168,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     clearSuppressTimer();
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     canvasRef.current?.startExternalDrag(
-      { seatId: seat.seatId, presetId: seat.presetId, family: seat.canonicalModelFamily, displayName: seat.displayName },
+      { seatId: seat.seatId, presetId: seat.presetId, family: seatVisualFamily(seat), displayName: seat.displayName },
       event.clientX,
       event.clientY,
       event.pointerId,
@@ -232,7 +232,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
           className={cx("touch-none rounded-full transition-transform hover:-translate-y-1", selectedSeatId === seat.seatId && "-translate-y-1")}
         >
           <CharacterPortraitFrame
-            family={seat.canonicalModelFamily}
+            family={seatVisualFamily(seat)}
             name={seat.displayName}
             seatRole={seat.seatRole}
             roleMonogram={seat.roleMonogram}
@@ -272,7 +272,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
               )}
             >
               <CharacterPortraitFrame
-                family={seat.canonicalModelFamily}
+                family={seatVisualFamily(seat)}
                 name={child.nickname}
                 seatRole="worker"
                 animationState={childAnim}

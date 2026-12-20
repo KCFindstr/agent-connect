@@ -7,7 +7,9 @@ import { buildRichMenuEntries } from "../shared/RichContextMenu";
 import { richMenuCapabilitiesFor } from "../shared/richMenu";
 import { changedFileMenu } from "./ChangesFileRow";
 import { WorkingTreeBody, WorkingTreeScopedSections } from "./ChangesSection";
-import { GitCommitBox, GitWorkingTreeHeader, splitWorkingTreeFiles } from "./GitActionsBar";
+import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
+import type { GitWorkingTreeMenuState } from "./GitActionsBar";
+import { GitCommitBox, GitWorkingTreeHeader, gitWorkingTreeMenuItems, splitWorkingTreeFiles, unstagedPaths } from "./GitActionsBar";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`gitChangesModel: ${message}`);
@@ -139,6 +141,59 @@ export function runGitChangesModelTests(): { passed: number } {
     entries.some((entry) => entry.id === "copyRelativePath") && entries[entries.length - 2]?.kind === "separator" && last?.id === "openInDiffViewer",
     "shared path actions first, then the viewer entry after a separator",
   );
+  passed += 1;
+
+  // 6. VS Code style header: branch and count on the left, only Refresh + `⋯` on the right; the actions live in the menu.
+  const headerHtml = renderToStaticMarkup(
+    <GitWorkingTreeHeader target={{ projectId: "proj-1" }} tree={tree} loading={false} busy={false} onRefresh={() => undefined} onRunAction={noopRun} />,
+  );
+  assert(headerHtml.includes('aria-label="More Git actions"') && headerHtml.includes('aria-haspopup="menu"'), "the header offers the ⋯ menu button");
+  assert(headerHtml.includes('aria-label="Refresh"') && headerHtml.includes("main") && headerHtml.includes("2 files"), "Refresh, branch, and file count stay visible");
+  assert(!headerHtml.includes(">Stage all<") && !headerHtml.includes(">Unstage all<") && !headerHtml.includes(">Push<"), "no inline Stage all / Unstage all / Push buttons");
+  const noGitHtml = renderToStaticMarkup(
+    <GitWorkingTreeHeader target={{ projectId: "proj-1" }} tree={{ git: false, branch: null, files: [], truncated: false }} loading={false} busy={false} onRefresh={() => undefined} onRunAction={noopRun} />,
+  );
+  assert(!noGitHtml.includes("More Git actions") && noGitHtml.includes('aria-label="Refresh"'), "a folder without Git keeps only Refresh");
+  assert(unstagedPaths([dualFile, untrackedFile, dualFile]).join() === "src/app.ts,notes.md", "discard-all targets each unstaged path once");
+  passed += 1;
+
+  // 7. The ⋯ menu: grouped like VS Code Source Control, with disabled states and handlers wired.
+  const fired: string[] = [];
+  const handlers = {
+    onStageAll: () => fired.push("stage"),
+    onUnstageAll: () => fired.push("unstage"),
+    onDiscardAll: () => fired.push("discard"),
+    onPush: () => fired.push("push"),
+    onRefresh: () => fired.push("refresh"),
+  };
+  const base: GitWorkingTreeMenuState = {
+    git: true, branch: "main", hasStaged: true, hasUnstaged: true, discardPaths: ["src/app.ts", "notes.md"], truncated: false, busy: false, preparingPush: false,
+  };
+  const isItem = (entry: GuildMenuEntry): entry is GuildMenuItem => entry.kind !== "separator" && entry.kind !== "title";
+  const itemOf = (entries: GuildMenuEntry[], id: string): GuildMenuItem => {
+    const found = entries.find((entry): entry is GuildMenuItem => isItem(entry) && entry.id === id);
+    if (!found) throw new Error(`gitChangesModel: menu item ${id}`);
+    return found;
+  };
+  const menu7 = gitWorkingTreeMenuItems(t, base, handlers);
+  assert(
+    menu7.map((entry) => entry.id).join() === "changes,stageAll,unstageAll,discardAll,sep-remote,remote,push,refresh",
+    "Changes section, separator, then Branch & remote with Push... and Refresh",
+  );
+  assert(itemOf(menu7, "push").label === "Push..." && itemOf(menu7, "discardAll").danger === true, "Push... opens the preview, Discard is the danger action");
+  assert(menu7.filter(isItem).every((entry) => !entry.disabled), "everything is enabled with staged and unstaged changes on a branch");
+  for (const id of ["stageAll", "unstageAll", "discardAll", "push", "refresh"]) itemOf(menu7, id).onSelect();
+  assert(fired.join() === "stage,unstage,discard,push,refresh", "each item runs its own handler");
+
+  const clean = gitWorkingTreeMenuItems(t, { ...base, hasStaged: false, hasUnstaged: false, discardPaths: [] }, handlers);
+  assert(itemOf(clean, "stageAll").disabled && itemOf(clean, "unstageAll").disabled && itemOf(clean, "discardAll").disabled && !itemOf(clean, "push").disabled, "a clean tree can still push");
+  const truncatedMenu = gitWorkingTreeMenuItems(t, { ...base, truncated: true, discardPaths: [] }, handlers);
+  assert(itemOf(truncatedMenu, "discardAll").disabled && itemOf(truncatedMenu, "discardAll").title === translate("en", "git.discardAllTruncated"), "a truncated list never discards blindly");
+  const detached = gitWorkingTreeMenuItems(t, { ...base, branch: null }, handlers);
+  assert(itemOf(detached, "push").disabled && itemOf(detached, "push").title === translate("en", "git.pushNoBranch"), "detached HEAD cannot push");
+  const busyMenu = gitWorkingTreeMenuItems(t, { ...base, busy: true }, handlers);
+  assert(busyMenu.filter(isItem).every((entry) => entry.disabled), "a running action disables the whole menu");
+  assert(gitWorkingTreeMenuItems(t, { ...base, git: false }, handlers).map((entry) => entry.id).join() === "refresh", "without Git only Refresh remains");
   passed += 1;
 
   return { passed };

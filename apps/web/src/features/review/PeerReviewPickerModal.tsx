@@ -10,7 +10,7 @@ import { useMemo, useRef } from "react";
 import { useI18n } from "../../i18n";
 import { findSeat } from "../../stores";
 import { useGuildStore } from "../../stores/guildStore";
-import { CharacterPortraitFrame } from "../../ui";
+import { CharacterPortraitFrame, seatVisualFamily } from "../../ui";
 import { rankMatches } from "../shared/fuzzy";
 import type { SearchPickerItem } from "../shared/SearchPicker";
 import { SearchPickerModal } from "../shared/SearchPicker";
@@ -40,7 +40,7 @@ export function PeerReviewPickerModal({ open, onClose, authorSeatId, projectId, 
       return {
         ...recipient,
         visual: seat ? (
-          <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={28} showCrown={false} framed={false} />
+          <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} size={28} showCrown={false} framed={false} />
         ) : null,
       };
     });

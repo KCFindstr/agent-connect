@@ -8,7 +8,7 @@ import { useState } from "react";
 import { useI18n } from "../../i18n";
 import type { SeatRelocationStrategy } from "../../services";
 import { findPod, findRuntime, findSeat, isSeatActive, useGuildStore, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, PodShapeGlyph, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 
 /** True when the seat is running a turn or waiting on an approval, so Summary Fork would conflict. */
 export function isSeatBusyForFork(runtime: SeatRuntimeSnapshot | null): boolean {
@@ -113,7 +113,7 @@ export function SeatMoveConfirmModal(): ReactElement {
       {seat && fromPod && toPod ? (
         <div className="flex flex-col gap-3">
           <div className="flex items-center gap-3 rounded-2xl border-2 border-gold/50 bg-vellum/60 px-3 py-2">
-            <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} animationState={runtime?.derivedAnimation ?? null} size={48} />
+            <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} animationState={runtime?.derivedAnimation ?? null} size={48} />
             <div className="min-w-0 flex-1">
               <p className="pcr-display flex flex-wrap items-center gap-1.5 text-[15px] text-ink">
                 {seat.displayName}

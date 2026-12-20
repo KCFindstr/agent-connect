@@ -1,3 +1,5 @@
+import type { SeatInstance } from "@acr/shared-types";
+
 import type { GuildTheme } from "./theme";
 import { packIdForTheme } from "./theme";
 
@@ -79,4 +81,15 @@ export function resolvePortraitFamily(modelFamily: string): PortraitFamily | nul
 /** Signature accent colour token for a model family (gold for unknown families). */
 export function familyAccentColor(family: PortraitFamily | null): string {
   return family ? `var(--color-family-${family})` : "var(--color-gold)";
+}
+
+/** The seat fields that decide which character a seat looks like. */
+export type SeatVisualSource = Pick<SeatInstance, "avatarFamily" | "canonicalModelFamily" | "modelSlug">;
+
+/**
+ * The family to draw a seat as: its Profile appearance override, else the harness model family.
+ * Visual only (portraits, rigs, accent colours); domain logic keeps reading `canonicalModelFamily`.
+ */
+export function seatVisualFamily(seat: SeatVisualSource): string {
+  return seat.avatarFamily?.trim() || seat.canonicalModelFamily || seat.modelSlug || "claude";
 }

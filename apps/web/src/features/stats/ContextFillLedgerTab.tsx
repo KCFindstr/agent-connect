@@ -10,7 +10,7 @@ import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { isContextCurrent, useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, DEFAULT_GAUGE_THRESHOLDS, GuildBadge, GuildGaugeBar } from "../../ui";
+import { CharacterPortraitFrame, DEFAULT_GAUGE_THRESHOLDS, GuildBadge, GuildGaugeBar, seatVisualFamily } from "../../ui";
 import { shortHash, useFormatters } from "../shared/format";
 
 function fillOf(metrics: SessionContextMetrics): number {
@@ -50,7 +50,7 @@ export function ContextFillLedgerTab(): ReactElement {
         return (
           <li key={`${metrics.seatId}:${metrics.harnessSessionId}`} className="flex items-start gap-3 rounded-2xl border-2 border-gold/50 bg-parchment-elevated px-3 py-2.5">
             <CharacterPortraitFrame
-              family={seat?.canonicalModelFamily ?? metrics.seatId}
+              family={seat ? seatVisualFamily(seat) : metrics.seatId}
               name={seat?.displayName ?? metrics.seatId}
               seatRole={seat?.seatRole}
               animationState={runtime?.derivedAnimation ?? null}

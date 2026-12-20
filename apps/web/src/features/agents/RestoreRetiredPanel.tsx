@@ -6,7 +6,7 @@ import type { ReactElement } from "react";
 import { useI18n } from "../../i18n";
 import { seatThreadKey } from "../../services";
 import { useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, seatVisualFamily } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { useSeatModelLabel } from "./SeatModelButton";
 
@@ -34,7 +34,7 @@ function RetiredCard({ seat, blocked, busy, disabled, onRestore }: RetiredCardPr
   });
   return (
     <li className="flex min-w-0 items-center gap-2.5 rounded-2xl border-2 border-dashed border-gold/50 bg-vellum/40 px-2.5 py-1.5">
-      <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} size={36} />
+      <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} size={36} />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="pcr-display truncate text-[13.5px] text-ink">
           <IsolatedLabel text={seat.displayName} />

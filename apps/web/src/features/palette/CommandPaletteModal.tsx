@@ -7,7 +7,7 @@ import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildModal, PodShapeGlyph } from "../../ui";
+import { CharacterPortraitFrame, GuildModal, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import { SearchPicker, usePickerOpening } from "../shared/SearchPicker";
 import type { CanvasActions, PaletteVisual } from "./paletteItems";
 import { usePaletteResults } from "./paletteItems";
@@ -23,7 +23,7 @@ function ItemVisual({ visual }: { visual: PaletteVisual }): ReactElement {
       );
     }
     case "seat":
-      return <CharacterPortraitFrame family={visual.seat.canonicalModelFamily} name={visual.seat.displayName} seatRole={visual.seat.seatRole} size={32} showCrown={false} framed={false} />;
+      return <CharacterPortraitFrame family={seatVisualFamily(visual.seat)} name={visual.seat.displayName} seatRole={visual.seat.seatRole} size={32} showCrown={false} framed={false} />;
     case "subagent":
       return <CharacterPortraitFrame family={visual.family} name={visual.name} size={28} showCrown={false} framed={false} className="mx-0.5" />;
     case "pod":

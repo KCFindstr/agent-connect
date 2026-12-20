@@ -20,7 +20,7 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { usePod, useSeat, useSubagent } from "../../stores";
-import { CharacterPortraitFrame } from "../../ui";
+import { CharacterPortraitFrame, seatVisualFamily } from "../../ui";
 import type { WorkbenchTab, WorkbenchTabKind } from "./workbenchTypes";
 
 /** Tab kinds whose content belongs to one agent: they show the agent's mini avatar. */
@@ -125,7 +125,7 @@ export function WorkbenchTabIcon({ tab, seat, pod }: { tab: WorkbenchTab; seat: 
     <span aria-hidden="true" className="inline-flex flex-none items-center gap-1">
       {agentScoped ? (
         seat ? (
-          <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={tab.childId ? "worker" : seat.seatRole} size={16} showCrown={false} framed={false} />
+          <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={tab.childId ? "worker" : seat.seatRole} size={16} showCrown={false} framed={false} />
         ) : (
           <span className="size-2 rounded-full bg-ink-muted/60" />
         )

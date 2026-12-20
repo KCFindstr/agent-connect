@@ -23,6 +23,16 @@ function nameOf(value: string): string {
   return name;
 }
 
+/** Character appearances a seat can wear (matches the daemon's `VALID_AVATAR_FAMILIES`). */
+const AVATAR_FAMILIES: readonly string[] = ["gemini", "claude", "gpt", "grok"];
+
+function avatarFamilyOf(raw: string | null): string | null {
+  if (raw === null) return null;
+  const family = raw.trim().toLowerCase();
+  if (!AVATAR_FAMILIES.includes(family)) throw new DaemonClientError("INVALID_INPUT", `Invalid avatarFamily; expected one of: ${AVATAR_FAMILIES.join(", ")}`);
+  return family;
+}
+
 function validateId(value: string, max: number): void {
   if (value.length > max || !/^[A-Za-z0-9][A-Za-z0-9_./:@+-]*$/.test(value)) {
     throw new DaemonClientError("INVALID_INPUT", "Identifier has an invalid length or character");
@@ -205,7 +215,8 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
       const updated = { ...seat, displayName: patch.displayName === undefined ? seat.displayName : nameOf(patch.displayName),
         modelSlug: patch.modelId ?? seat.modelSlug, effort: patch.effort === undefined ? seat.effort ?? null : patch.effort,
         approvalMode: patch.approvalMode ?? seat.approvalMode, autonomyMode: patch.autonomyMode ?? seat.autonomyMode,
-        autoWake: patch.autoWake === undefined ? seat.autoWake ?? null : patch.autoWake };
+        autoWake: patch.autoWake === undefined ? seat.autoWake ?? null : patch.autoWake,
+        avatarFamily: patch.avatarFamily === undefined ? seat.avatarFamily ?? null : avatarFamilyOf(patch.avatarFamily) };
       world.snapshot = patchSeat(world.snapshot, seatId, updated);
       return updated;
     },

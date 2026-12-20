@@ -11,7 +11,7 @@ import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { findRuntime, liveSeats, useChatUnreadStore, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph } from "../../ui";
+import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { canInterrupt } from "../inspector/useSeatControls";
 import { goToPocketTab } from "./pocketStore";
@@ -37,7 +37,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
     <li className="pcr-pocket-seat-card flex flex-col gap-2 p-3">
       <div className="flex items-center gap-3">
         <CharacterPortraitFrame
-          family={seat.canonicalModelFamily}
+          family={seatVisualFamily(seat)}
           name={seat.displayName}
           seatRole={seat.seatRole}
           roleMonogram={seat.roleMonogram}

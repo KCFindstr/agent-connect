@@ -6,7 +6,7 @@ import { useId, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildSelect, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildSelect, cx, seatVisualFamily } from "../../ui";
 import { BidiSafeText, IsolatedLabel } from "../shared/bidiSafe";
 import { formatDuration, useFormatters } from "../shared/format";
 import { OakConsole } from "../shared/OakConsole";
@@ -45,7 +45,7 @@ function ApprovalCard({ row, seatsById }: { row: ApprovalHistoryRow; seatsById: 
   return (
     <li className="rounded-2xl border-2 border-gold/40 bg-parchment-elevated">
       <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((value) => !value)} className="flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-start">
-        <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? ""} name={nameOf(row.seatId)} seatRole={seat?.seatRole} size={34} showCrown={false} framed={false} />
+        <CharacterPortraitFrame family={seat ? seatVisualFamily(seat) : ""} name={nameOf(row.seatId)} seatRole={seat?.seatRole} size={34} showCrown={false} framed={false} />
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="truncate text-[13px] font-bold text-ink"><IsolatedLabel text={row.title} reveal="all" /></span>
           <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-ink-soft">

@@ -3,7 +3,7 @@ import type { DerivedAnimationState, ProjectId, SeatId, SeatRuntimeSnapshot } fr
 
 import { buildAgentHoverStats } from "../features/shared/AgentHoverCard";
 import { isSeatActive } from "../stores/selectors";
-import { monogramOf } from "../ui";
+import { monogramOf, seatVisualFamily } from "../ui";
 import { isSubagentIdle } from "./CharacterLayer";
 import { MAX_VISIBLE_SUBAGENTS } from "./constants";
 import { seatAnimationState, type SceneIndex } from "./sceneModel";
@@ -183,7 +183,7 @@ export function buildOverlayItems(
       key: overlayKey("edge_arrow", mentioned.seatId),
       seatId: mentioned.seatId,
       displayName: mentioned.displayName,
-      family: mentioned.canonicalModelFamily || mentioned.modelSlug,
+      family: seatVisualFamily(mentioned),
     });
   }
 

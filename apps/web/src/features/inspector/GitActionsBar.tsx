@@ -1,17 +1,20 @@
 /**
  * Basic Git actions for uncommitted working-tree views (branch switch/create, stage/unstage,
- * discard with confirmation, and commit). Wired directly to daemon Git actions on desktop.
+ * discard with confirmation, push, and commit). The header keeps the branch and file count on the left and
+ * a VS Code style Refresh + `⋯` menu on the right. Wired directly to daemon Git actions on desktop.
  */
 import type { GitAction, GitBranchInfo, GitPushTarget, ProjectId, SeatId, WorkingTreeChanges, WorkingTreeFile } from "@acr/shared-types";
-import { Check, ChevronDown, GitBranch, GitCommitHorizontal, Minus, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { Check, ChevronDown, GitBranch, GitCommitHorizontal, Minus, MoreHorizontal, Plus, RefreshCw, Trash2, Upload, type LucideIcon } from "lucide-react";
 import type { FormEvent, ReactElement } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import { findRuntime, useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildButton, GuildModal, GuildPopover, cx, pushToast } from "../../ui";
+import type { GuildMenuEntry } from "../../ui";
+import { GuildButton, GuildMenu, GuildModal, GuildPopover, cx, pushToast } from "../../ui";
 
 export type WorkingTreeChangeScope = "staged" | "unstaged";
 
@@ -188,7 +191,7 @@ export function GitBranchPicker({
         onClick={() => setOpen((v) => !v)}
         title={t("git.branch.switchTitle")}
         className={cx(
-          "inline-flex max-w-[11rem] items-center gap-1 rounded-full border border-gold/60 bg-parchment-elevated px-2 py-0.5 font-mono text-[11.5px] font-bold text-ink transition-colors",
+          "inline-flex max-w-[11rem] min-w-0 items-center gap-1 rounded-full border border-gold/60 bg-parchment-elevated px-2 py-0.5 font-mono text-[11.5px] font-bold text-ink transition-colors",
           "hover:border-gold-deep hover:bg-vellum focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50",
           busy && "opacity-60",
         )}
@@ -250,52 +253,136 @@ export function GitBranchPicker({
   );
 }
 
-function PushButton({ target, disabled, onRun }: {
-  target: GitRepoTarget;
-  disabled: boolean;
-  onRun: ReturnType<typeof useGitActionRunner>["run"];
-}): ReactElement {
+/**
+ * Push flow shared by every entry point: `preview_push` first, then a confirmation modal that names the exact
+ * branch, commit, and remote before `{ kind: "push", target }` runs. The caller renders `modal` once.
+ */
+export function useGitPushFlow(
+  target: GitRepoTarget,
+  disabled: boolean,
+  onRun: ReturnType<typeof useGitActionRunner>["run"],
+  resetKey: string,
+): { preparing: boolean; prepare: () => void; modal: ReactElement | null } {
   const { t } = useI18n();
   const [preview, setPreview] = useState<GitPushTarget | null>(null);
-  const [pending, setPending] = useState(false);
-  const prepare = async (): Promise<void> => {
-    setPending(true);
-    try {
-      const result = await getClient().runGitAction({ ...target, action: { kind: "preview_push" } });
-      if (!result.push) throw new Error(t("git.actionFailed"));
-      setPreview(result.push);
-    } catch (error) {
-      pushToast({ tone: "danger", title: t("git.actionFailed"), message: toDaemonClientError(error).message });
-    } finally {
-      setPending(false);
-    }
-  };
-  return (
-    <>
-      <GuildButton size="xs" variant="ghost" leadingIcon={<Upload size={12} />}
-        loading={pending} disabled={disabled || pending} onClick={() => void prepare()}>
-        {t("git.push")}
-      </GuildButton>
-      {preview && (
-        <GuildModal open size="sm" tone="sky" title={t("git.pushTitle")}
-          onClose={() => setPreview(null)}
-          footer={<div className="flex justify-end gap-2">
-            <GuildButton size="sm" variant="ghost" onClick={() => setPreview(null)}>{t("common.cancel")}</GuildButton>
-            <GuildButton size="sm" variant="gold" disabled={disabled} onClick={() => {
+  const [preparing, setPreparing] = useState(false);
+  const { projectId, seatId } = target;
+
+  // A different checkout or branch never confirms a push prepared for the previous one.
+  useEffect(() => {
+    setPreview(null);
+  }, [resetKey]);
+
+  const prepare = useCallback((): void => {
+    if (preparing) return;
+    setPreparing(true);
+    void (async () => {
+      try {
+        const result = await getClient().runGitAction({ projectId, ...(seatId ? { seatId } : {}), action: { kind: "preview_push" } });
+        if (!result.push) throw new Error(t("git.actionFailed"));
+        setPreview(result.push);
+      } catch (error) {
+        pushToast({ tone: "danger", title: t("git.actionFailed"), message: toDaemonClientError(error).message });
+      } finally {
+        setPreparing(false);
+      }
+    })();
+  }, [preparing, projectId, seatId, t]);
+
+  const modal = preview ? (
+    <GuildModal
+      open
+      size="sm"
+      tone="sky"
+      title={t("git.pushTitle")}
+      onClose={() => setPreview(null)}
+      footer={
+        <div className="flex justify-end gap-2">
+          <GuildButton size="sm" variant="ghost" onClick={() => setPreview(null)}>{t("common.cancel")}</GuildButton>
+          <GuildButton
+            size="sm"
+            variant="gold"
+            leadingIcon={<Upload size={13} />}
+            disabled={disabled}
+            onClick={() => {
               setPreview(null);
               void onRun({ kind: "push", target: preview }, () => t("git.pushed", { branch: preview.destination }));
-            }}>{t("git.push")}</GuildButton>
-          </div>}>
-          <div className="flex flex-col gap-1.5 text-[13px] text-ink-soft">
-            <p className="break-all font-mono font-bold text-ink">{preview.branch} · {preview.commit.slice(0, 8)}</p>
-            <p className="break-all font-mono">→ {preview.remote}/{preview.destination}</p>
-            <p className="break-all">{preview.repository}</p>
-            <p>{t(preview.publish ? "git.publishHint" : "git.pushHint")}</p>
-          </div>
-        </GuildModal>
-      )}
-    </>
-  );
+            }}
+          >
+            {t("git.push")}
+          </GuildButton>
+        </div>
+      }
+    >
+      <div className="flex flex-col gap-1.5 text-[13px] text-ink-soft">
+        <p className="break-all font-mono font-bold text-ink">{preview.branch} · {preview.commit.slice(0, 8)}</p>
+        <p className="break-all font-mono">→ {preview.remote}/{preview.destination}</p>
+        <p className="break-all">{preview.repository}</p>
+        <p>{t(preview.publish ? "git.publishHint" : "git.pushHint")}</p>
+      </div>
+    </GuildModal>
+  ) : null;
+
+  return { preparing, prepare, modal };
+}
+
+/** Unique unstaged paths of a working tree (what "Discard all unstaged changes" reverts). */
+export function unstagedPaths(files: readonly WorkingTreeFile[]): string[] {
+  return [...new Set(splitWorkingTreeFiles(files).unstaged.map((entry) => entry.file.path))];
+}
+
+export interface GitWorkingTreeMenuState {
+  git: boolean;
+  branch: string | null;
+  hasStaged: boolean;
+  hasUnstaged: boolean;
+  /** Paths "Discard all" may revert; empty when there are none or the list is truncated. */
+  discardPaths: readonly string[];
+  truncated: boolean;
+  busy: boolean;
+  preparingPush: boolean;
+}
+
+export interface GitWorkingTreeMenuHandlers {
+  onStageAll: () => void;
+  onUnstageAll: () => void;
+  onDiscardAll: () => void;
+  onPush: () => void;
+  onRefresh: () => void;
+}
+
+/** VS Code Source Control style `⋯` menu: Changes, then Branch & remote. Pure so it can be tested on its own. */
+export function gitWorkingTreeMenuItems(t: TranslateFn, state: GitWorkingTreeMenuState, handlers: GitWorkingTreeMenuHandlers): GuildMenuEntry[] {
+  const icon = (Icon: LucideIcon): ReactElement => <Icon size={13} strokeWidth={2.3} className="text-oak" />;
+  const items: GuildMenuEntry[] = [];
+  if (state.git) {
+    items.push(
+      { kind: "title", id: "changes", label: t("git.menu.changes") },
+      { id: "stageAll", label: t("git.stageAll"), icon: icon(Plus), disabled: state.busy || !state.hasUnstaged, onSelect: handlers.onStageAll },
+      { id: "unstageAll", label: t("git.unstageAll"), icon: icon(Minus), disabled: state.busy || !state.hasStaged, onSelect: handlers.onUnstageAll },
+      {
+        id: "discardAll",
+        label: t("git.discardAllUnstaged"),
+        icon: <Trash2 size={13} strokeWidth={2.3} />,
+        danger: true,
+        disabled: state.busy || state.discardPaths.length === 0,
+        title: state.truncated ? t("git.discardAllTruncated") : undefined,
+        onSelect: handlers.onDiscardAll,
+      },
+      { kind: "separator", id: "sep-remote" },
+      { kind: "title", id: "remote", label: t("git.menu.remote") },
+      {
+        id: "push",
+        label: t("git.pushEllipsis"),
+        icon: icon(Upload),
+        disabled: state.busy || state.preparingPush || !state.branch,
+        title: state.branch ? undefined : t("git.pushNoBranch"),
+        onSelect: handlers.onPush,
+      },
+    );
+  }
+  items.push({ id: "refresh", label: t("changes.refresh"), icon: icon(RefreshCw), disabled: state.busy, onSelect: handlers.onRefresh });
+  return items;
 }
 
 export function GitWorkingTreeHeader({
@@ -316,13 +403,40 @@ export function GitWorkingTreeHeader({
   leading?: ReactElement;
 }): ReactElement {
   const { t } = useI18n();
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const files = tree?.files ?? [];
-  const hasUnstaged =
-    files.some((file) => file.unstaged !== false && (!file.staged || file.unstaged === true)) || Boolean(tree?.truncated);
-  const hasStaged = files.some((file) => file.staged === true) || Boolean(tree?.truncated);
+  const truncated = Boolean(tree?.truncated);
+  const discardable = unstagedPaths(files);
+  const hasUnstaged = discardable.length > 0 || truncated;
+  const hasStaged = files.some((file) => file.staged === true) || truncated;
+  const blocked = busy || loading;
+  const push = useGitPushFlow(target, blocked, onRunAction, [target.projectId, target.seatId, tree?.branch].join(":"));
+
+  const items = gitWorkingTreeMenuItems(
+    t,
+    {
+      git: Boolean(tree?.git),
+      branch: tree?.branch ?? null,
+      hasStaged,
+      hasUnstaged,
+      discardPaths: truncated ? [] : discardable,
+      truncated,
+      busy: blocked,
+      preparingPush: push.preparing,
+    },
+    {
+      onStageAll: () => void onRunAction({ kind: "stage_all" }),
+      onUnstageAll: () => void onRunAction({ kind: "unstage_all" }),
+      onDiscardAll: () => setConfirmDiscard(true),
+      onPush: push.prepare,
+      onRefresh,
+    },
+  );
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px] text-ink-soft">
+    <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-ink-soft">
       {leading}
       {tree?.git ? (
         <GitBranchPicker
@@ -333,7 +447,7 @@ export function GitWorkingTreeHeader({
         />
       ) : null}
       {tree ? (
-        <span className="flex-none text-[11.5px] text-ink-muted">
+        <span className="flex-none whitespace-nowrap text-[11.5px] text-ink-muted">
           {tree.truncated
             ? files.length > 0
               ? t("git.filesTruncated", { count: files.length })
@@ -341,45 +455,79 @@ export function GitWorkingTreeHeader({
             : t(files.length === 1 ? "changes.files.one" : "changes.files", { count: files.length })}
         </span>
       ) : null}
-      <div className="ms-auto flex flex-none items-center gap-1">
-        {tree?.git && tree.branch ? (
-          <PushButton key={[target.projectId, target.seatId, tree.branch].join(":")}
-            target={target} disabled={busy || loading} onRun={onRunAction} />
-        ) : null}
-        {tree?.git && hasUnstaged ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            disabled={busy || loading}
-            onClick={() => void onRunAction({ kind: "stage_all" })}
-            title={t("git.stageAll")}
-          >
-            {t("git.stageAll")}
-          </GuildButton>
-        ) : null}
-        {tree?.git && hasStaged ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            disabled={busy || loading}
-            onClick={() => void onRunAction({ kind: "unstage_all" })}
-            title={t("git.unstageAll")}
-          >
-            {t("git.unstageAll")}
-          </GuildButton>
-        ) : null}
+      <div className="ms-auto flex flex-none items-center gap-0.5">
         <GuildButton
           size="xs"
           variant="ghost"
           iconOnly
           aria-label={t("changes.refresh")}
           title={t("changes.refresh")}
-          disabled={loading || busy}
+          disabled={blocked}
           onClick={onRefresh}
         >
           <RefreshCw className={cx(loading && "animate-spin")} />
         </GuildButton>
+        {tree?.git ? (
+          <>
+            <GuildButton
+              ref={menuRef}
+              size="xs"
+              variant="ghost"
+              iconOnly
+              loading={push.preparing}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={t("git.moreActions")}
+              title={t("git.moreActions")}
+              onClick={() => setMenuOpen((open) => !open)}
+            >
+              <MoreHorizontal />
+            </GuildButton>
+            <GuildMenu
+              open={menuOpen}
+              onClose={() => setMenuOpen(false)}
+              anchorRef={menuRef}
+              align="end"
+              label={t("git.moreActions")}
+              className="w-60"
+              restoreFocusOnSelect
+              items={items}
+            />
+          </>
+        ) : null}
       </div>
+      {push.modal}
+      <GuildModal
+        open={confirmDiscard}
+        onClose={() => setConfirmDiscard(false)}
+        size="sm"
+        tone="rose"
+        title={t("git.discardAllUnstagedTitle")}
+        footer={
+          <div className="flex justify-end gap-2">
+            <GuildButton size="sm" variant="ghost" onClick={() => setConfirmDiscard(false)}>
+              {t("git.discardCancel")}
+            </GuildButton>
+            <GuildButton
+              size="sm"
+              variant="rose"
+              leadingIcon={<Trash2 size={13} />}
+              disabled={busy || truncated || discardable.length === 0}
+              onClick={() => {
+                void onRunAction({ kind: "discard_files", paths: discardable, scope: "unstaged" }).then((ok) => {
+                  if (ok) setConfirmDiscard(false);
+                });
+              }}
+            >
+              {t("git.discardAllUnstagedConfirm")}
+            </GuildButton>
+          </div>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-ink-soft">
+          {t(discardable.length === 1 ? "git.discardAllUnstagedBody.one" : "git.discardAllUnstagedBody", { count: discardable.length })}
+        </p>
+      </GuildModal>
     </div>
   );
 }

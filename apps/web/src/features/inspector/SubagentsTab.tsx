@@ -6,7 +6,7 @@ import type { ReactElement } from "react";
 import { isSubagentIdle } from "../../campus/CharacterLayer";
 import { useI18n } from "../../i18n";
 import { useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, cx, seatVisualFamily } from "../../ui";
 import { TIER_TONE } from "./tierMeta";
 
 export interface SubagentsTabProps {
@@ -44,7 +44,7 @@ export function SubagentsTab({ seat, runtime, selectedChildId }: SubagentsTabPro
             )}
           >
             <CharacterPortraitFrame
-              family={seat.canonicalModelFamily}
+              family={seatVisualFamily(seat)}
               name={child.nickname}
               seatRole="worker"
               size={44}

@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import { findPod, findSeat, useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import type { ToneName } from "../../ui";
-import { CharacterPortraitFrame, GuildBadge, GuildButton } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, seatVisualFamily } from "../../ui";
 import { useFormatters } from "../shared/format";
 import { isActive, startsWhen } from "./chainMath";
 import { useChains } from "./useChains";
@@ -74,7 +74,7 @@ function ChainRow({ chain, showProject, onStopped }: { chain: CausalChain; showP
             const name = nameOf(id);
             return (
               <li key={id} title={chain.runningSeatIds.includes(id) ? t("chains.seatRunning", { name }) : name} className={chain.runningSeatIds.includes(id) ? "rounded-full ring-2 ring-mint" : undefined}>
-                <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? ""} name={name} seatRole="worker" size={28} />
+                <CharacterPortraitFrame family={seat ? seatVisualFamily(seat) : ""} name={name} seatRole="worker" size={28} />
               </li>
             );
           })}

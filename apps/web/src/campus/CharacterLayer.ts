@@ -26,6 +26,7 @@ import {
   Vector3,
 } from "three";
 
+import { seatVisualFamily } from "../ui";
 import type { AssetPackLoader } from "./AssetPackLoader";
 import type { ScreenPoint } from "./CameraController";
 import { LEAD_WALK_SPEED_TILES, MAX_VISIBLE_SUBAGENTS, SUBAGENT_WALK_SPEED_TILES } from "./constants";
@@ -144,6 +145,38 @@ interface CharacterEntity {
   transition: SubagentTransitionState | null;
   /** Per-character light sample buffer so rim direction history stays isolated per character (zero alloc). */
   lightSample: CharacterLightSample;
+}
+
+/** Where-and-how state a character keeps when its rig is rebuilt for a new appearance. */
+type CarriedMotion = Pick<
+  CharacterEntity,
+  | "pos" | "target" | "placement" | "mood" | "speed" | "sitBlend" | "dragging" | "dragPoint" | "air" | "settleT" | "slot" | "feet"
+  | "idleFaceDir" | "idleVisitAssetId" | "waypoints" | "subagentDelayS" | "pendingSubagentTarget" | "transition"
+> & { facing: 1 | -1; back: boolean };
+
+function carriedMotion(entity: CharacterEntity): CarriedMotion {
+  return {
+    pos: { ...entity.pos },
+    target: { ...entity.target },
+    placement: entity.placement,
+    mood: entity.mood,
+    speed: entity.speed,
+    sitBlend: entity.sitBlend,
+    dragging: entity.dragging,
+    dragPoint: { ...entity.dragPoint },
+    air: entity.air,
+    settleT: entity.settleT,
+    slot: entity.slot,
+    feet: { ...entity.feet },
+    idleFaceDir: entity.idleFaceDir,
+    idleVisitAssetId: entity.idleVisitAssetId,
+    waypoints: [...entity.waypoints],
+    subagentDelayS: entity.subagentDelayS,
+    pendingSubagentTarget: entity.pendingSubagentTarget,
+    transition: entity.transition,
+    facing: entity.rig.facingSign,
+    back: entity.rig.isBackView,
+  };
 }
 
 export interface SubagentTransitionState {
@@ -500,7 +533,7 @@ export class CharacterLayer {
       this.seatToObject.set(seat.seatId, seatObjectId);
       const home = this.pending.get(seat.seatId)?.home ?? homes.get(seat.seatId);
       if (!home) continue;
-      const family = resolveRigFamily(seat.canonicalModelFamily || seat.modelSlug, this.deps.rigs);
+      const family = resolveRigFamily(seatVisualFamily(seat), this.deps.rigs);
       const existed = this.entities.has(seat.seatId);
       const lead = this.ensureEntity(seat.seatId, "lead", seat.seatId, null, family, home.point);
       const mood = seatAnimationState(index, seat.seatId);
@@ -1060,6 +1093,9 @@ export class CharacterLayer {
   ): CharacterEntity {
     const existing = this.entities.get(key);
     if (existing && existing.family === family) return existing;
+    // An appearance swap (Profile tab) rebuilds the rig but keeps the character where it stands.
+    const carried = existing ? carriedMotion(existing) : null;
+    const carriedDrag = existing !== undefined && this.dragKey === key;
     if (existing) this.removeEntity(key);
     const { rigs, loader, palette, shadow } = this.deps;
     const spec = rigs.characters[family] ?? Object.values(rigs.characters)[0];
@@ -1107,6 +1143,14 @@ export class CharacterLayer {
       transition: null,
       lightSample: createNeutralLightSample(),
     };
+    if (carried) {
+      const { facing, back, ...motion } = carried;
+      Object.assign(entity, motion);
+      rig.setFacing(facing);
+      rig.setView(back);
+      if (carriedDrag) this.dragKey = key;
+      if (this.hasSyncedOnce && kind !== "dock_ghost") this.spawnPuff(entity.pos, 0.6);
+    }
     this.entities.set(key, entity);
     this.matricesDirty = true;
     return entity;

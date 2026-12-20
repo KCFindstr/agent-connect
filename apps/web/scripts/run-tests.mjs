@@ -157,6 +157,7 @@ try {
     ["/src/stores/liveTaskList.test.ts", "runLiveTaskListTests"],
     ["/src/stores/btwStore.test.ts", "runBtwStoreTests"],
     ["/src/features/inspector/btwPanel.test.tsx", "runBtwPanelTests"],
+    ["/src/features/inspector/seatAppearance.test.tsx", "runSeatAppearanceTests"],
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
     ["/src/features/build-mode/wallsAndFurniture.test.ts", "runWallsAndFurnitureTests"],
   ]) {

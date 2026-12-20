@@ -18,7 +18,7 @@ import {
   withResolvedUserTitle,
 } from "../../persona";
 import { useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, cx, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, cx, pushToast, seatVisualFamily } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { PersonaEditor } from "./PersonaEditor";
 
@@ -444,7 +444,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
               </div>
             ))}
             <header className="flex items-start gap-3">
-              <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} size="lg" showCrown={false} />
+              <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} size="lg" showCrown={false} />
               <div className="flex min-w-0 flex-col gap-1">
                 <h3 className="pcr-display text-[20px] leading-tight text-ink">{pickText(selected.name, locale)}</h3>
                 <p className="text-[13.5px] leading-snug text-ink-soft">{pickText(selected.archetype, locale)}</p>

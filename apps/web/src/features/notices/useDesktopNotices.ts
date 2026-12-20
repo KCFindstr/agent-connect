@@ -43,7 +43,7 @@ import {
 import { getClient } from "../../stores/guild/support";
 import type { NoticeKind } from "../../stores/noticeChoices";
 import { isNoticeOn, isReplyAlertOn } from "../../stores/noticeChoices";
-import { dismissToastByKey, pushToast, type ToastAvatar } from "../../ui";
+import { dismissToastByKey, pushToast, seatVisualFamily, type ToastAvatar } from "../../ui";
 import { goToPocketTab } from "../companion/pocketStore";
 import { longChain } from "../shared/chainsWire";
 import { formatDuration } from "../shared/format";
@@ -341,7 +341,7 @@ function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText:
     senderName = pod?.name ?? null;
     if (coordinator) {
       avatar = {
-        family: coordinator.canonicalModelFamily,
+        family: seatVisualFamily(coordinator),
         name: coordinator.displayName,
         seatRole: coordinator.seatRole,
       };
@@ -352,7 +352,7 @@ function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText:
     senderName = child?.nickname ?? seat?.displayName ?? null;
     if (seat) {
       avatar = {
-        family: seat.canonicalModelFamily,
+        family: seatVisualFamily(seat),
         name: child?.nickname ?? seat.displayName,
         seatRole: "worker",
       };
@@ -362,7 +362,7 @@ function deliverIncomingNotice(threadKey: string, entryId: string, fallbackText:
     senderName = seat?.displayName ?? null;
     if (seat) {
       avatar = {
-        family: seat.canonicalModelFamily,
+        family: seatVisualFamily(seat),
         name: seat.displayName,
         seatRole: seat.seatRole,
       };

@@ -5,7 +5,7 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { useSeatApprovals, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, seatVisualFamily } from "../../ui";
 import { TIER_TONE } from "../inspector/tierMeta";
 
 export interface RosterSeatRowProps {
@@ -29,7 +29,7 @@ export function RosterSeatRow({ seat, runtime, onFocusSeat }: RosterSeatRowProps
   return (
     <li className="flex flex-col gap-1.5 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-2.5">
       <div className="flex items-center gap-2.5">
-        <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} animationState={runtime?.derivedAnimation ?? null} size={44} />
+        <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} animationState={runtime?.derivedAnimation ?? null} size={44} />
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-center gap-1.5">
             <span className="pcr-display truncate text-[14px] text-ink">{seat.displayName}</span>

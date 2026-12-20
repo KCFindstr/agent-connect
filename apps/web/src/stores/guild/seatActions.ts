@@ -460,6 +460,10 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       return seat;
     },
     updateSeat: (seatId, patch) => manageSeats((client) => client.updateSeat(seatId, patch)),
+    setSeatAvatarFamily: async (seatId, family) => {
+      if (!capable("seatLifecycle", translateCurrent("agents.manage"))) return false;
+      return optimisticSeat(seatId, { avatarFamily: family }, (client) => client.updateSeat(seatId, { avatarFamily: family }));
+    },
     retireSeat: async (seatId) => (await manageSeats((client) => client.retireSeat(seatId))) !== null,
     listRetiredSeats: async (projectId) =>
       get().capabilities.seatRestore ? manageSeats((client) => client.listRetiredSeats(projectId), false) : null,
