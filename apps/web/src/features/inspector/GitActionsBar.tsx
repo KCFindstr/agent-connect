@@ -257,6 +257,11 @@ export function GitBranchPicker({
  * Settles `request` only while `generation` is still `current()`: a reply (or failure) that belongs to an older
  * checkout, branch, or preview is dropped silently. Returns whether the outcome was applied.
  */
+/** Starts a request on a microtask so a synchronous throw (e.g. a queue refusal) rejects the promise instead of escaping. */
+export function deferredRequest<T>(start: () => Promise<T>): Promise<T> {
+  return Promise.resolve().then(start);
+}
+
 export async function settleFenced<T>(
   generation: number,
   current: () => number,
@@ -305,12 +310,12 @@ export function useGitPushFlow(
     requestGenRef.current += 1;
     const generation = requestGenRef.current;
     setPreparing(true);
-    const request = getClient()
-      .runGitAction({ projectId, ...(seatId ? { seatId } : {}), action: { kind: "preview_push" } })
-      .then((result) => {
-        if (!result.push) throw new Error(t("git.actionFailed"));
-        return result.push;
-      });
+    const request = deferredRequest(() =>
+      getClient().runGitAction({ projectId, ...(seatId ? { seatId } : {}), action: { kind: "preview_push" } }),
+    ).then((result) => {
+      if (!result.push) throw new Error(t("git.actionFailed"));
+      return result.push;
+    });
     void settleFenced(
       generation,
       () => requestGenRef.current,
@@ -380,6 +385,15 @@ export function pendingDiscardStillValid(pending: PendingBulkDiscard, resetKey: 
   if (pending.resetKey !== resetKey || pending.paths.length !== paths.length) return false;
   const current = new Set(paths);
   return current.size === paths.length && pending.paths.every((path) => current.has(path));
+}
+
+/** Whether a "Discard all" confirmation may still run: never on a truncated or conflicted tree, else as above. */
+export function pendingDiscardConfirmable(
+  pending: PendingBulkDiscard | null,
+  resetKey: string,
+  state: { truncated: boolean; conflicted: boolean; paths: readonly string[] },
+): pending is PendingBulkDiscard {
+  return pending !== null && !state.truncated && !state.conflicted && pendingDiscardStillValid(pending, resetKey, state.paths);
 }
 
 export interface GitWorkingTreeMenuState {
@@ -465,7 +479,6 @@ export function GitWorkingTreeHeader({
   const conflicted = hasConflictedUnstaged(files);
   const discardable = unstagedPaths(files);
   const discardPaths = truncated || conflicted ? [] : discardable;
-  const discardKey = discardPaths.join("\u0000");
   const hasUnstaged = discardable.length > 0 || truncated;
   const hasStaged = files.some((file) => file.staged === true) || truncated;
   const blocked = busy || loading;
@@ -473,13 +486,14 @@ export function GitWorkingTreeHeader({
   const push = useGitPushFlow(target, blocked, onRunAction, resetKey);
 
   // The confirmation only ever deletes what the user reviewed: a new checkout or branch, or any change to the
-  // discardable paths, closes it and asks them to open it again.
+  // discardable paths, closes it and asks them to open it again. The render-time check also disables the confirm
+  // button before this passive effect runs, so a click in between can never submit stale paths.
+  const discardStillValid = pendingDiscardConfirmable(pendingDiscard, resetKey, { truncated, conflicted, paths: discardPaths });
   useEffect(() => {
-    if (!pendingDiscard || discarding) return;
-    if (pendingDiscardStillValid(pendingDiscard, resetKey, discardKey ? discardKey.split("\u0000") : [])) return;
+    if (!pendingDiscard || discarding || discardStillValid) return;
     setPendingDiscard(null);
     pushToast({ tone: "warning", title: t("git.discardAllStale") });
-  }, [discardKey, discarding, pendingDiscard, resetKey, t]);
+  }, [discardStillValid, discarding, pendingDiscard, t]);
 
   const items = gitWorkingTreeMenuItems(
     t,
@@ -583,8 +597,9 @@ export function GitWorkingTreeHeader({
                 size="sm"
                 variant="rose"
                 leadingIcon={<Trash2 size={13} />}
-                disabled={blocked || discarding}
+                disabled={blocked || discarding || !discardStillValid}
                 onClick={() => {
+                  if (!discardStillValid || !pendingDiscard) return;
                   const reviewed = pendingDiscard;
                   setDiscarding(true);
                   void onRunAction({ kind: "discard_files", paths: [...reviewed.paths], scope: "unstaged" }).then((ok) => {

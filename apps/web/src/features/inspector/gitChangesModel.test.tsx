@@ -10,10 +10,12 @@ import { WorkingTreeBody, WorkingTreeScopedSections } from "./ChangesSection";
 import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
 import type { GitWorkingTreeMenuState } from "./GitActionsBar";
 import {
+  deferredRequest,
   GitCommitBox,
   GitWorkingTreeHeader,
   gitWorkingTreeMenuItems,
   hasConflictedUnstaged,
+  pendingDiscardConfirmable,
   pendingDiscardStillValid,
   settleFenced,
   splitWorkingTreeFiles,
@@ -235,6 +237,11 @@ export async function runGitChangesModelTests(): Promise<{ passed: number }> {
   assert(!pendingDiscardStillValid(reviewed, "proj-1::main", ["src/app.ts"]), "a vanished file invalidates it");
   assert(!pendingDiscardStillValid(reviewed, "proj-1::main", ["src/app.ts", "other.md"]), "a swapped file invalidates it");
   assert(!pendingDiscardStillValid(reviewed, "proj-1::main", []), "a list emptied by truncation or a conflict invalidates it");
+  const samePaths = ["src/app.ts", "notes.md"];
+  assert(pendingDiscardConfirmable(reviewed, "proj-1::main", { truncated: false, conflicted: false, paths: samePaths }), "an unchanged clean tree stays confirmable");
+  assert(!pendingDiscardConfirmable(reviewed, "proj-1::main", { truncated: true, conflicted: false, paths: samePaths }), "a truncated tree is never confirmable");
+  assert(!pendingDiscardConfirmable(reviewed, "proj-1::main", { truncated: false, conflicted: true, paths: samePaths }), "a conflicted tree is never confirmable");
+  assert(!pendingDiscardConfirmable(null, "proj-1::main", { truncated: false, conflicted: false, paths: samePaths }), "no pending confirmation is never confirmable");
   passed += 1;
 
   // 10. A preview_push reply from an older generation (checkout/branch switch or newer preview) is dropped.
@@ -250,6 +257,15 @@ export async function runGitChangesModelTests(): Promise<{ passed: number }> {
   const fresh = await settleFenced(generation, () => generation, Promise.resolve("main"), (v) => outcomes.push(`value:${v}`), () => outcomes.push("error"));
   const freshFailure = await settleFenced(generation, () => generation, Promise.reject(new Error("nope")), (v) => outcomes.push(`value:${v}`), () => outcomes.push("error"));
   assert(fresh && freshFailure && outcomes.join() === "value:main,error", "the current generation applies its value or error");
+  const thrown: unknown[] = [];
+  const syncThrow = await settleFenced(
+    generation,
+    () => generation,
+    deferredRequest<string>(() => { throw new Error("queue closed"); }),
+    () => thrown.push("value"),
+    (error) => thrown.push(error),
+  );
+  assert(syncThrow && thrown.length === 1 && thrown[0] instanceof Error && thrown[0].message === "queue closed", "a synchronous throw while starting the request reaches the error handler");
   passed += 1;
 
   return { passed };
