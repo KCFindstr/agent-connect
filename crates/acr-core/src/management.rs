@@ -125,6 +125,12 @@ pub struct UpdateSeatRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub auto_wake: Option<Option<crate::auto_wake::AutoWakeOverride>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub avatar_family: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

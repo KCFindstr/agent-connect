@@ -87,6 +87,7 @@ impl DaemonHandle {
                 approval_mode: None,
                 autonomy_mode: Some(autonomy_mode),
                 auto_wake: None,
+                avatar_family: None,
             })
             .await?;
         self.runtime().recompute_seat_scheduled_wake(seat_id).await;

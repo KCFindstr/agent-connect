@@ -484,6 +484,7 @@ impl SqliteStore {
             harness: settings.harness,
             driver_id: default_driver_id_for_harness(settings.harness),
             canonical_model_family: settings.family.to_ascii_lowercase(),
+            avatar_family: None,
             model_slug: settings.model_id,
             effort: settings.effort,
             seat_role: draft.seat_role,
@@ -504,8 +505,7 @@ impl SqliteStore {
             seat.approval_mode = ApprovalMode::Manual;
         }
         super::seats::require_mode_trust(seat.trust_profile, seat.approval_mode)?;
-        insert_seat_tx(&mut tx, &mut seat).await?;
-        if let Some(source_id) = fork_from {
+        let fork_source = if let Some(source_id) = fork_from {
             let source = get_seat_tx(&mut tx, source_id).await?;
             if source.project_id != seat.project_id
                 || source.harness != seat.harness
@@ -513,6 +513,13 @@ impl SqliteStore {
             {
                 return Err(conflict("Fork source changed. Refresh and retry."));
             }
+            seat.avatar_family = source.avatar_family.clone();
+            Some(source_id)
+        } else {
+            None
+        };
+        insert_seat_tx(&mut tx, &mut seat).await?;
+        if let Some(source_id) = fork_source {
             let persona = super::personas::persona_json_tx(&mut tx, source_id).await?;
             super::personas::copy_persona_tx(&mut tx, persona, &seat.seat_id).await?;
             fork_history(&mut tx, &seat, source_id, self.daemon_epoch(), origin).await?;
@@ -589,6 +596,11 @@ impl SqliteStore {
             )?),
             None => None,
         };
+        let normalized_avatar_family = match &request.avatar_family {
+            Some(Some(raw)) => Some(Some(crate::domain::normalize_avatar_family(raw)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -606,10 +618,14 @@ impl SqliteStore {
         if let Some(auto_wake) = normalized_auto_wake {
             seat.auto_wake = auto_wake;
         }
-        sqlx::query("UPDATE seat_instances SET display_name = ?, model_slug = ?, effort = ?, approval_mode = ?, autonomy_mode = ?, auto_wake_json = ? WHERE seat_id = ?")
+        if let Some(avatar_family) = normalized_avatar_family {
+            seat.avatar_family = avatar_family;
+        }
+        sqlx::query("UPDATE seat_instances SET display_name = ?, model_slug = ?, effort = ?, approval_mode = ?, autonomy_mode = ?, auto_wake_json = ?, avatar_family = ? WHERE seat_id = ?")
             .bind(&seat.display_name).bind(&seat.model_slug).bind(&seat.effort)
             .bind(enum_str(&seat.approval_mode)?).bind(enum_str(&seat.autonomy_mode)?)
             .bind(crate::auto_wake::encode_auto_wake_override(seat.auto_wake.as_ref())?)
+            .bind(&seat.avatar_family)
             .bind(&seat.seat_id)
             .execute(&mut *tx).await.map_err(storage)?;
         tx.commit().await.map_err(storage)?;
@@ -1295,5 +1311,94 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_wire_rejection().code, RejectionCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn update_managed_seat_avatar_family_set_keep_reset_validate_and_fork_inherit() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let epoch = store.daemon_epoch();
+
+        // 1. Set explicit override (case + whitespace normalized).
+        let set_req: UpdateSeatRequest = serde_json::from_value(serde_json::json!({
+            "expectedDaemonEpoch": epoch,
+            "seatId": "seat-claude-lead",
+            "avatarFamily": "  Gemini "
+        }))
+        .unwrap();
+        let updated = store.update_managed_seat(&set_req).await.unwrap();
+        assert_eq!(updated.avatar_family.as_deref(), Some("gemini"));
+
+        // 2. Omitted avatarFamily leaves existing override untouched.
+        let keep_req: UpdateSeatRequest = serde_json::from_value(serde_json::json!({
+            "expectedDaemonEpoch": epoch,
+            "seatId": "seat-claude-lead",
+            "displayName": "Renamed Claude"
+        }))
+        .unwrap();
+        let kept = store.update_managed_seat(&keep_req).await.unwrap();
+        assert_eq!(kept.display_name, "Renamed Claude");
+        assert_eq!(kept.avatar_family.as_deref(), Some("gemini"));
+
+        // 3. Forking inherits source.avatar_family.
+        let fork_req = CreateSeatRequest {
+            expected_daemon_epoch: epoch,
+            client_request_id: "fork-avatar-1".into(),
+            draft: crate::management::SeatDraft {
+                project_id: kept.project_id.clone(),
+                display_name: "Forked Claude".into(),
+                seat_object_id: None,
+                seat_role: crate::domain::SeatRole::Worker,
+                source: SeatSource::Custom {
+                    settings: crate::management::SeatSettingsDraft {
+                        harness: kept.harness,
+                        family: kept.canonical_model_family.clone(),
+                        model_id: kept.model_slug.clone(),
+                        effort: kept.effort.clone(),
+                        approval_mode: Some(kept.approval_mode),
+                        autonomy_mode: Some(kept.autonomy_mode),
+                    },
+                },
+            },
+        };
+        let forked = store
+            .create_managed_seat_with_smart(
+                &fork_req,
+                Some(&kept.seat_id),
+                None,
+                |_| Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forked.avatar_family.as_deref(), Some("gemini"));
+
+        // 4. Explicit null resets avatar_family back to None (harness default).
+        let reset_req: UpdateSeatRequest = serde_json::from_value(serde_json::json!({
+            "expectedDaemonEpoch": epoch,
+            "seatId": "seat-claude-lead",
+            "avatarFamily": null
+        }))
+        .unwrap();
+        let reset = store.update_managed_seat(&reset_req).await.unwrap();
+        assert_eq!(reset.avatar_family, None);
+        assert_eq!(store.get_seat("seat-claude-lead").await.unwrap().avatar_family, None);
+
+        // 5. Invalid values are rejected with InvalidInput.
+        for bad in ["../evil", "", "   ", "unknown"] {
+            let bad_req: UpdateSeatRequest = serde_json::from_value(serde_json::json!({
+                "expectedDaemonEpoch": epoch,
+                "seatId": "seat-claude-lead",
+                "avatarFamily": bad
+            }))
+            .unwrap();
+            let err = store.update_managed_seat(&bad_req).await.unwrap_err();
+            assert_eq!(
+                err.to_wire_rejection().code,
+                RejectionCode::InvalidInput,
+                "expected InvalidInput for `{bad}`"
+            );
+        }
     }
 }

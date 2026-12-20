@@ -171,6 +171,7 @@ async fn lasting_states_pause_schedule_and_transient_skips_deduplicate_by_reason
                         interval_minutes: Some(None),
                         ..Default::default()
                     })),
+                    avatar_family: None,
                 },
             )
             .await
@@ -893,6 +894,7 @@ async fn headless_daemon_runs_scheduled_wake_with_placeholders_inbox_system_row_
                     interval_minutes: Some(Some(30)),
                     ..Default::default()
                 })),
+                avatar_family: None,
             },
         )
         .await

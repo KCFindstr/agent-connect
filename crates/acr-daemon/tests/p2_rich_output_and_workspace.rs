@@ -97,6 +97,7 @@ async fn seed_project_and_seat(
             harness: HarnessKind::ClaudeCode,
             driver_id: None,
             canonical_model_family: "claude-sonnet".into(),
+            avatar_family: None,
             model_slug: "claude-sonnet-4-5".into(),
             effort: None,
             seat_role: SeatRole::Lead,

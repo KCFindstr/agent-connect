@@ -268,6 +268,8 @@ export interface SeatInstance {
   harness: HarnessKind;
   driverId?: string | null;
   canonicalModelFamily: string;
+  /** Optional per-seat character appearance override (`gemini` | `claude` | `gpt` | `grok`). */
+  avatarFamily?: string | null;
   modelSlug: string;
   effort?: string | null;
   userAsleep?: boolean;

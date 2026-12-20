@@ -499,6 +499,25 @@ pub struct AgentPreset {
     pub system_prompt_override: Option<String>,
 }
 
+/// Valid character appearance families matching `assets/pack-fantasy/rigs.json` & `PORTRAIT_FAMILIES`.
+pub const VALID_AVATAR_FAMILIES: &[&str] = &["gemini", "claude", "gpt", "grok"];
+
+/// Validates and normalizes an explicit per-seat avatar appearance override.
+pub fn normalize_avatar_family(raw: &str) -> crate::error::CoreResult<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if VALID_AVATAR_FAMILIES.contains(&trimmed.as_str()) {
+        Ok(trimmed)
+    } else {
+        Err(crate::error::CoreError::rejected(
+            crate::error::RejectionCode::InvalidInput,
+            format!(
+                "invalid avatarFamily `{raw}`; expected one of: {}",
+                VALID_AVATAR_FAMILIES.join(", ")
+            ),
+        ))
+    }
+}
+
 /// Placed Seat instance inside a Project Pod (`seat_instances`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -515,6 +534,10 @@ pub struct SeatInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_id: Option<String>,
     pub canonical_model_family: String,
+    /// Optional per-seat character appearance override (`gemini` | `claude` | `gpt` | `grok`).
+    /// When `None`, the UI defaults to `canonical_model_family`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_family: Option<String>,
     pub model_slug: String,
     #[serde(default)]
     pub effort: Option<String>,

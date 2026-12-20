@@ -64,6 +64,7 @@ export interface UpdateSeatPatch {
   approvalMode?: ApprovalMode;
   autonomyMode?: AutonomyMode;
   autoWake?: AutoWakeOverride | null;
+  avatarFamily?: string | null;
 }
 
 export interface UpdateSeatRequest extends UpdateSeatPatch {

@@ -440,3 +440,63 @@ async fn the_step_check_accepts_additions_and_finds_breaking_changes() {
         "CREATE TABLE t (a INT)"
     ));
 }
+
+#[tokio::test]
+async fn migration_v3_to_v4_adds_avatar_family_and_roundtrips() {
+    let db = TestDb::new();
+    // Create and seed a database at schema v3 before v4 exists.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db.path())
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    prepare_schema(&pool, Some(&db.path()), &MIGRATIONS[..3], APP_VERSION)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, created_at, created_at_ms)
+         VALUES ('p1', 'Proj', '#fff', '◆', 'guild_swarm', '2026-01-01T00:00:00Z', 1767225600000);
+         INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, user_paused)
+         VALUES ('seat-v3', 'p1', 'preset-claude', 'Claude', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Opening with current SqliteStore runs additive v4 migration cleanly.
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    assert_eq!(stored(store.pool(), "schema_version").await.as_deref(), Some("4"));
+    let before = store.get_seat("seat-v3").await.unwrap();
+    assert_eq!(before.avatar_family, None);
+
+    let updated = store
+        .update_managed_seat(&crate::management::UpdateSeatRequest {
+            expected_daemon_epoch: store.daemon_epoch(),
+            seat_id: "seat-v3".into(),
+            display_name: None,
+            model_id: None,
+            effort: None,
+            approval_mode: None,
+            autonomy_mode: None,
+            auto_wake: None,
+            avatar_family: Some(Some("grok".into())),
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.avatar_family.as_deref(), Some("grok"));
+    store.close().await;
+
+    // Reopen from disk and confirm avatar_family persisted cleanly.
+    let reopened = SqliteStore::open(&db.path(), false).await.unwrap();
+    assert_eq!(
+        reopened.get_seat("seat-v3").await.unwrap().avatar_family.as_deref(),
+        Some("grok")
+    );
+    reopened.close().await;
+}

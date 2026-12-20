@@ -463,8 +463,8 @@ impl SqliteStore {
 
         for seat in &seed.seats {
             sqlx::query(
-                "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, driver_id, canonical_model_family, avatar_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&seat.seat_id)
             .bind(&seat.project_id)
@@ -473,6 +473,7 @@ impl SqliteStore {
             .bind(enum_str(&seat.harness)?)
             .bind(&seat.driver_id)
             .bind(&seat.canonical_model_family)
+            .bind(&seat.avatar_family)
             .bind(&seat.model_slug)
             .bind(enum_str(&seat.seat_role)?)
             .bind(enum_str(&seat.lifecycle_state)?)
@@ -570,6 +571,12 @@ const MIGRATIONS: &[MigrationStep] = &[
         name: "0003_town_walls",
         sql: "CREATE TABLE IF NOT EXISTS town_walls (side TEXT NOT NULL CHECK (side IN ('nw', 'ne')), slot INTEGER NOT NULL, style TEXT NOT NULL, PRIMARY KEY (side, slot));
               CREATE TABLE IF NOT EXISTS town_wall_undo_log (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, inverse_request_json TEXT NOT NULL, created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+        min_app_version: "0.1.0",
+    },
+    MigrationStep {
+        version: 4,
+        name: "0004_seat_avatar_family",
+        sql: "ALTER TABLE seat_instances ADD COLUMN avatar_family TEXT;",
         min_app_version: "0.1.0",
     },
 ];
@@ -1956,6 +1963,7 @@ mod tests {
                  ALTER TABLE tool_calls ADD COLUMN parent_tool_use_id TEXT;
                  DROP TRIGGER IF EXISTS trg_whiteboard_artifacts_immutable;
                  ALTER TABLE whiteboard_artifacts ADD COLUMN blob_path TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE seat_instances DROP COLUMN avatar_family;
                  DELETE FROM daemon_meta WHERE key = 'acp_executable';
                  UPDATE daemon_meta SET value = '1' WHERE key = 'schema_version';",
             )

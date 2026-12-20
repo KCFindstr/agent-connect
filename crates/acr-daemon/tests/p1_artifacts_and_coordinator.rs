@@ -90,6 +90,7 @@ async fn create_second_project_and_seat(daemon: &DaemonHandle, repo_path: Option
             harness: HarnessKind::ClaudeCode,
             driver_id: None,
             canonical_model_family: "claude-sonnet".into(),
+            avatar_family: None,
             model_slug: "claude-sonnet-4-5".into(),
             effort: None,
             seat_role: SeatRole::Lead,
@@ -850,6 +851,7 @@ async fn board_list_tasks_and_task_management_lifecycle() {
             approval_mode: None,
             autonomy_mode: None,
             auto_wake: None,
+            avatar_family: None,
         })
         .await
         .unwrap();
@@ -1012,6 +1014,7 @@ async fn partner_rename_uses_live_names_and_stable_seat_mentions() {
             approval_mode: None,
             autonomy_mode: None,
             auto_wake: None,
+            avatar_family: None,
         })
         .await
         .unwrap();
@@ -1315,6 +1318,7 @@ async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
             approval_mode: None,
             autonomy_mode: Some(acr_core::domain::AutonomyMode::WorkFocused),
             auto_wake: None,
+            avatar_family: None,
         })
         .await
         .unwrap();
