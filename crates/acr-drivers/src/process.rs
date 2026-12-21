@@ -8,8 +8,10 @@
 //!   third-party API provider variables reach every CLI unchanged. One blocklist
 //!   ([`is_blocked_env_key`]) drops daemon-internal `ACR_*` values and dynamic loader,
 //!   interpreter and shell injection hooks (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`,
-//!   `BASH_ENV`, ...) from host inheritance, per-seat overrides and harness extras alike, and a
-//!   relative `CODEX_HOME` / `CLAUDE_CONFIG_DIR` is never handed on. The Claude and Codex drivers
+//!   `JAVA_TOOL_OPTIONS`, `BASH_ENV`, `BASH_FUNC_*`, ...) and Git repository selection / config
+//!   injection (`GIT_DIR`, `GIT_CONFIG_PARAMETERS`, ...) from host inheritance, per-seat
+//!   overrides and harness extras alike, and a relative `CODEX_HOME` / `CLAUDE_CONFIG_DIR` is
+//!   never handed on. The Claude and Codex drivers
 //!   keep inherited provider credentials out of their agents' tool shells.
 //! - **Windows Pre-Execution Job Object Containment (`P0.2`):** Spawns via `CreateProcessW` with
 //!   `CREATE_SUSPENDED | CREATE_NO_WINDOW` and unique overlapped Named Pipe stdio handles, binds
@@ -65,11 +67,35 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "IFS",
     "CDPATH",
     "ZDOTDIR",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    // Git repository selection and config injection: a daemon started from a Git hook or an IDE
+    // shell must never point an agent's `git` at another repository, index or config (the same
+    // names `acr-daemon`'s `git_actions::history::SCRUBBED_ENV` clears).
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
 ];
 
 /// Name prefixes blocked the same way (case-insensitive): daemon-internal `ACR_*` secrets, tokens
-/// and ports, and the whole macOS loader `DYLD_*` family (`DYLD_INSERT_LIBRARIES`, ...).
-const BLOCKED_ENV_PREFIXES: &[&str] = &["ACR_", "DYLD_"];
+/// and ports, the whole macOS loader `DYLD_*` family (`DYLD_INSERT_LIBRARIES`, ...), and exported
+/// Bash functions (`BASH_FUNC_name%%`), which every Bash the child starts defines.
+const BLOCKED_ENV_PREFIXES: &[&str] = &["ACR_", "DYLD_", "BASH_FUNC_"];
+
+/// Names a per-seat override may not set even though a child may inherit them. Claude transcript
+/// lookup and peer access resolve the config dir from the daemon's own `CLAUDE_CONFIG_DIR`, so a
+/// seat value would send the CLI somewhere they never look.
+const DAEMON_ONLY_ENV_KEYS: &[&str] = &["CLAUDE_CONFIG_DIR"];
 
 /// CLI home locations a child only gets as absolute paths. A relative (or empty) value would
 /// resolve against the child's working directory, which is often an untrusted repo, instead of
@@ -134,8 +160,10 @@ pub fn build_sanitized_env(
 ///   provider keys, ...) except names rejected by [`is_blocked_env_key`], non-UTF-8 entries,
 ///   values with embedded NULs, and non-absolute `CODEX_HOME` / `CLAUDE_CONFIG_DIR`.
 /// - On Windows, keys are deduplicated case-insensitively (the first spelling wins).
-/// - `PORT_BASE`, `PYTHONUTF8=1` and [`AGY_DISABLE_AUTO_UPDATE_ENV`] are always set.
-/// - Per-seat `overrides` go through the same checks and replace any inherited spelling.
+/// - Per-seat `overrides` go through the same checks and replace any inherited spelling; they
+///   may not set `CLAUDE_CONFIG_DIR` (see [`is_allowed_override_key`]).
+/// - `PORT_BASE`, `PYTHONUTF8=1` and [`AGY_DISABLE_AUTO_UPDATE_ENV`] are set last, so no inherited
+///   value or override (in any spelling) replaces them.
 pub fn build_sanitized_env_from(
     host: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     port_base: u16,
@@ -158,10 +186,6 @@ pub fn build_sanitized_env_from(
         }
         env.insert(key, val);
     }
-    set_child_env_var(&mut env, "PORT_BASE", port_base.to_string());
-    set_child_env_var(&mut env, "PYTHONUTF8", "1".to_string());
-    let (agy_key, agy_value) = AGY_DISABLE_AUTO_UPDATE_ENV;
-    set_child_env_var(&mut env, agy_key, agy_value.to_string());
 
     for (key, secret) in overrides {
         if key.is_empty() || key.contains('\0') || key.contains('=') {
@@ -170,6 +194,10 @@ pub fn build_sanitized_env_from(
         }
         if is_blocked_env_key(key) {
             tracing::warn!(env_key = %key, "rejected blocklisted environment override");
+            continue;
+        }
+        if !is_allowed_override_key(key) {
+            tracing::warn!(env_key = %key, "rejected daemon-only environment override");
             continue;
         }
         let value = secret.expose_secret();
@@ -182,13 +210,34 @@ pub fn build_sanitized_env_from(
         }
         set_child_env_var(&mut env, key, value.to_string());
     }
+
+    set_child_env_var(&mut env, "PORT_BASE", port_base.to_string());
+    set_child_env_var(&mut env, "PYTHONUTF8", "1".to_string());
+    let (agy_key, agy_value) = AGY_DISABLE_AUTO_UPDATE_ENV;
+    set_child_env_var(&mut env, agy_key, agy_value.to_string());
     env
 }
 
 /// Whether a per-seat override key reaches the child; the exact rule [`build_sanitized_env`]
-/// applies (values are checked separately).
+/// applies (values are checked separately). Blocklisted and daemon-only names are rejected.
 pub fn is_allowed_override_key(key: &str) -> bool {
     !is_blocked_env_key(key)
+        && !DAEMON_ONLY_ENV_KEYS
+            .iter()
+            .any(|daemon_only| daemon_only.eq_ignore_ascii_case(key))
+}
+
+/// The value the child gets for `key` from an environment [`build_sanitized_env_from`] built:
+/// matched case-insensitively on Windows (where that map holds one spelling per name), exactly
+/// elsewhere.
+pub(crate) fn child_env_value<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if cfg!(windows) {
+        env.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    } else {
+        env.get(key).map(String::as_str)
+    }
 }
 
 /// Validates a harness-scoped environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes)
@@ -2890,6 +2939,24 @@ mod tests {
         "IFS",
         "CDPATH",
         "ZDOTDIR",
+        "BASH_FUNC_evil%%",
+        "bash_func_lower%%",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "git_dir",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
     ];
 
     /// Proxy, CA and third-party provider variables that must pass through untouched.
@@ -2937,6 +3004,9 @@ mod tests {
             "MY_ENV",
             "NODE_ENV",
             "PYTHONUTF8",
+            "BASH",
+            "JAVA_HOME",
+            "GIT_AUTHOR_NAME",
         ] {
             assert!(!is_blocked_env_key(key), "{key} must be allowed");
         }
@@ -3046,6 +3116,59 @@ mod tests {
             .map(|(_, value)| value.as_str())
             .collect();
         assert_eq!(paths, ["/seat/bin"]);
+    }
+
+    #[test]
+    fn git_repository_selection_is_stripped_from_host_and_overrides() {
+        let git = [
+            ("GIT_DIR", "/elsewhere/.git"),
+            ("GIT_WORK_TREE", "/elsewhere"),
+            ("GIT_INDEX_FILE", "/elsewhere/.git/index"),
+        ];
+        let env = build_sanitized_env_from(host(&git), 4303, &secrets(&git));
+        for (key, _) in git {
+            assert!(
+                !env.keys().any(|name| name.eq_ignore_ascii_case(key)),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_cannot_replace_runtime_vars_or_the_daemon_claude_config_dir() {
+        let mut pairs = vec![
+            ("PORT_BASE", "1"),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", "false"),
+            ("PYTHONUTF8", "0"),
+        ];
+        if cfg!(windows) {
+            pairs.extend([("port_base", "2"), ("agy_cli_disable_auto_update", "false")]);
+        }
+        let (daemon_dir, seat_dir) = if cfg!(windows) {
+            (r"C:\Users\someone\.claude", r"C:\seat\claude")
+        } else {
+            ("/home/someone/.claude", "/seat/claude")
+        };
+        pairs.push(("CLAUDE_CONFIG_DIR", seat_dir));
+        assert!(!is_allowed_override_key("CLAUDE_CONFIG_DIR"));
+        assert!(!is_allowed_override_key("claude_config_dir"));
+
+        let env = build_sanitized_env_from(
+            host(&[("CLAUDE_CONFIG_DIR", daemon_dir)]),
+            4304,
+            &secrets(&pairs),
+        );
+        let only = |key: &str| -> Vec<&str> {
+            env.iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
+                .collect()
+        };
+        assert_eq!(only("PORT_BASE"), ["4304"]);
+        assert_eq!(only("PYTHONUTF8"), ["1"]);
+        assert_eq!(only("AGY_CLI_DISABLE_AUTO_UPDATE"), ["true"]);
+        assert_eq!(only("CLAUDE_CONFIG_DIR"), [daemon_dir]);
+        assert_eq!(child_env_value(&env, "CLAUDE_CONFIG_DIR"), Some(daemon_dir));
     }
 
     #[test]

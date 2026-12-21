@@ -176,7 +176,7 @@ impl CodexDriver {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
         let (codex_env, excluded_env) = if isolated {
-            (BTreeMap::new(), Vec::new())
+            (BTreeMap::new(), CodexShellExclusions::default())
         } else {
             collect_codex_provider_env(&BTreeMap::new())
         };
@@ -4614,11 +4614,18 @@ pub(crate) fn resolve_codex_home_from(
         .or_else(|| os_home().map(|home| home.join(".codex")))
 }
 
-/// The seat's own `CODEX_HOME` from `env_allowlist`, matched the way the override filter matches.
+/// The seat's own `CODEX_HOME` from `env_allowlist`, matched the way the override filter matches:
+/// case-insensitively on Windows, where the last spelling is the one applied, exactly elsewhere.
 fn seat_codex_home(env_allowlist: &BTreeMap<String, RedactedSecret>) -> Option<&str> {
     env_allowlist
         .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+        .rfind(|(key, _)| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case("CODEX_HOME")
+            } else {
+                key.as_str() == "CODEX_HOME"
+            }
+        })
         .map(|(_, value)| value.expose_secret())
 }
 
@@ -4646,12 +4653,36 @@ fn resolve_launch_codex_home(
 }
 
 /// Reads ONLY the user's own `<codex_home>/config.toml` (never a repo `.codex/`), refusing
-/// symlinks and reparse points anywhere on the path.
-fn read_user_codex_config_toml(codex_home: &Path) -> Option<String> {
+/// symlinks and reparse points anywhere on the path. `Ok(None)` when it does not exist; `Err(())`
+/// when it exists but cannot be safely read (symlink or reparse point, oversized, not UTF-8, I/O
+/// error) or is not valid TOML, so its custom provider keys are unknown.
+fn read_user_codex_config_toml(codex_home: &Path) -> Result<Option<String>, ()> {
     let path = codex_home.join("config.toml");
     let bytes =
-        acr_core::artifact_fs::read_no_follow_bounded(&path, MAX_USER_CODEX_CONFIG_BYTES).ok()?;
-    String::from_utf8(bytes).ok()
+        match acr_core::artifact_fs::read_no_follow_bounded(&path, MAX_USER_CODEX_CONFIG_BYTES) {
+            Ok(bytes) => bytes,
+            Err(acr_core::error::CoreError::NotFound(_)) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not safely read the user's Codex config.toml");
+                return Err(());
+            }
+        };
+    let text = String::from_utf8(bytes).map_err(|_| ())?;
+    if toml::from_str::<toml::Value>(&text).is_err() {
+        tracing::warn!("the user's Codex config.toml is not valid TOML");
+        return Err(());
+    }
+    Ok(Some(text))
+}
+
+/// What a Codex launch hides from its tool shells: the provider credential names set in the
+/// child's environment, and whether to force Codex's built-in `*KEY*` / `*SECRET*` / `*TOKEN*`
+/// default excludes back on because the user's `config.toml` exists but could not be read, so
+/// its custom provider keys are unknown (fail closed).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CodexShellExclusions {
+    names: Vec<String>,
+    force_default_excludes: bool,
 }
 
 /// Extracts validated `env_key` and `env_http_headers` environment variable names from the
@@ -4713,34 +4744,33 @@ where
 /// The Codex launch's harness extras and tool-shell exclusions. Provider variables are inherited,
 /// so the only extra is a forced, absolute `CODEX_HOME` when the seat's or host's value would not
 /// resolve to the home whose `config.toml` was read. `env_allowlist` is the seat's own overrides
-/// (empty for probes and `/btw`, which have none); a seat value replaces the inherited one.
+/// (empty for probes and `/btw`, which have none); which credentials are set is judged from the
+/// deduplicated environment the child really gets.
 fn collect_codex_provider_env(
     env_allowlist: &BTreeMap<String, RedactedSecret>,
-) -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
+) -> (BTreeMap<String, RedactedSecret>, CodexShellExclusions) {
     let (codex_home, forced_home) = resolve_launch_codex_home(
         seat_codex_home(env_allowlist),
         std::env::var_os("CODEX_HOME").as_deref(),
         crate::home::os_home_dir,
     );
-    let config_toml = codex_home.as_deref().and_then(read_user_codex_config_toml);
-    let excluded = collect_codex_provider_secret_names_from(config_toml.as_deref(), |key| {
-        env_allowlist
-            .iter()
-            .find(|(name, _)| {
-                if cfg!(windows) {
-                    name.eq_ignore_ascii_case(key)
-                } else {
-                    name.as_str() == key
-                }
-            })
-            .map(|(_, value)| value.expose_secret().to_string())
-            .or_else(|| std::env::var(key).ok())
-    });
+    let config_toml = codex_home
+        .as_deref()
+        .map_or(Ok(None), read_user_codex_config_toml);
+    let effective = crate::process::build_sanitized_env(0, env_allowlist);
+    let names = collect_codex_provider_secret_names_from(
+        config_toml.as_ref().ok().and_then(Option::as_deref),
+        |key| crate::process::child_env_value(&effective, key).map(str::to_owned),
+    );
     let mut env = BTreeMap::new();
     if let Some(home) = forced_home {
         env.insert("CODEX_HOME".to_string(), RedactedSecret::new(home));
     }
-    (env, excluded)
+    let exclusions = CodexShellExclusions {
+        names,
+        force_default_excludes: config_toml.is_err(),
+    };
+    (env, exclusions)
 }
 
 /// Whether a probe's Codex child has `key` set: inherited from the daemon, non-empty, and not
@@ -4765,12 +4795,12 @@ fn codex_session_launch(
 
 #[cfg(test)]
 fn codex_btw_runtime_args(cwd: &std::path::Path) -> Vec<String> {
-    codex_btw_runtime_args_with_excluded_env(cwd, &[])
+    codex_btw_runtime_args_with_excluded_env(cwd, &CodexShellExclusions::default())
 }
 
 fn codex_btw_runtime_args_with_excluded_env(
     cwd: &std::path::Path,
-    extra_excluded_env: &[String],
+    extra_excluded_env: &CodexShellExclusions,
 ) -> Vec<String> {
     // Force project trust to `untrusted` across all ancestors so repo `.codex/` configs cannot
     // run, and disable user-level hooks and plugins. Inherited MCP servers are read via
@@ -4788,16 +4818,16 @@ fn codex_btw_runtime_args_with_excluded_env(
 
 #[cfg(test)]
 fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
-    codex_runtime_args_with_excluded_env(cwd, trusted, &[])
+    codex_runtime_args_with_excluded_env(cwd, trusted, &CodexShellExclusions::default())
 }
 
 fn codex_runtime_args_with_excluded_env(
     cwd: &std::path::Path,
     trusted: bool,
-    extra_excluded_env: &[String],
+    extra_excluded_env: &CodexShellExclusions,
 ) -> Vec<String> {
     let mut exclude_entries = vec![toml_basic_string("ACR_*")];
-    for key in extra_excluded_env {
+    for key in &extra_excluded_env.names {
         if crate::process::is_valid_env_var_name(key) && !key.eq_ignore_ascii_case("ACR_*") {
             let encoded = toml_basic_string(key);
             if !exclude_entries.contains(&encoded) {
@@ -4817,6 +4847,12 @@ fn codex_runtime_args_with_excluded_env(
         "-c".into(),
         exclude_arg,
     ];
+    if extra_excluded_env.force_default_excludes {
+        args.extend([
+            "-c".into(),
+            "shell_environment_policy.ignore_default_excludes=false".into(),
+        ]);
+    }
     // Preserve user-level hooks, plugins, and MCPs, while applying Codex's native project trust
     // level (`untrusted` for untrusted workspaces so repo `.codex/` configs cannot affect the
     // harness, and `trusted` for trusted workspaces).
@@ -5078,6 +5114,38 @@ env_key = "NOT_A_PROVIDER_KEY"
     }
 
     #[test]
+    fn codex_unreadable_user_config_fails_closed_on_tool_shell_excludes() {
+        let home = std::env::temp_dir().join(format!("acr-codex-config-{}", uuid::Uuid::new_v4()));
+        // No home, or a home without `config.toml`: a normal OAuth user, nothing extra.
+        assert_eq!(read_user_codex_config_toml(&home), Ok(None));
+        std::fs::create_dir(&home).unwrap();
+        assert_eq!(read_user_codex_config_toml(&home), Ok(None));
+
+        let config = home.join("config.toml");
+        std::fs::write(&config, "model = \"gpt-5\"\n").unwrap();
+        assert_eq!(
+            read_user_codex_config_toml(&home),
+            Ok(Some("model = \"gpt-5\"\n".to_string()))
+        );
+        std::fs::write(&config, "[model_providers.deepseek\nenv_key = \"DS_KEY\"\n").unwrap();
+        assert_eq!(read_user_codex_config_toml(&home), Err(()));
+        std::fs::write(&config, vec![b'#'; MAX_USER_CODEX_CONFIG_BYTES + 1]).unwrap();
+        assert_eq!(read_user_codex_config_toml(&home), Err(()));
+        std::fs::remove_dir_all(&home).unwrap();
+
+        let fail_closed = CodexShellExclusions {
+            names: Vec::new(),
+            force_default_excludes: true,
+        };
+        let policy = "shell_environment_policy.ignore_default_excludes=false";
+        let session =
+            codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &fail_closed);
+        assert!(session.iter().any(|a| a == policy));
+        let btw = codex_btw_runtime_args_with_excluded_env(Path::new("/tmp/repo"), &fail_closed);
+        assert!(btw.iter().any(|a| a == policy));
+    }
+
+    #[test]
     fn codex_inherited_openai_api_key_is_excluded_from_tool_shells() {
         let host = BTreeMap::from([
             ("OPENAI_API_KEY", "sk-openai-secret"),
@@ -5102,10 +5170,18 @@ env_key = "NOT_A_PROVIDER_KEY"
             Some("https://proxy.example/v1")
         );
         let exclude = r#"shell_environment_policy.exclude=["ACR_*","OPENAI_API_KEY"]"#;
-        let session = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
+        let excluded = CodexShellExclusions {
+            names: excluded,
+            force_default_excludes: false,
+        };
+        let session =
+            codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
         assert!(session.iter().any(|a| a == exclude));
         let btw = codex_btw_runtime_args_with_excluded_env(Path::new("/tmp/repo"), &excluded);
         assert!(btw.iter().any(|a| a == exclude));
+        assert!(!session
+            .iter()
+            .any(|a| a.contains("ignore_default_excludes")));
 
         let none_excluded = collect_codex_provider_secret_names_from(None, |k| {
             (k == "OPENAI_BASE_URL").then(|| "https://proxy.example/v1".to_string())
@@ -5115,6 +5191,17 @@ env_key = "NOT_A_PROVIDER_KEY"
             (k == "OPENAI_API_KEY").then(String::new)
         });
         assert!(blank.is_empty());
+
+        // Judged from the deduplicated child env: on Windows the later spelling is the one Codex
+        // gets, so a blank first spelling must not hide the key from the exclusion list.
+        if cfg!(windows) {
+            let seat = BTreeMap::from([
+                ("OPENAI_API_KEY".to_string(), RedactedSecret::new("")),
+                ("openai_api_key".to_string(), RedactedSecret::new("sk-seat")),
+            ]);
+            let (_, exclusions) = collect_codex_provider_env(&seat);
+            assert!(exclusions.names.iter().any(|name| name == "OPENAI_API_KEY"));
+        }
     }
 
     #[test]
@@ -5164,6 +5251,10 @@ X-Invalid = "123_BAD"
             Some("https://example.com")
         );
 
+        let excluded = CodexShellExclusions {
+            names: excluded,
+            force_default_excludes: false,
+        };
         let args = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
         assert!(args.iter().any(|a| {
             a == r#"shell_environment_policy.exclude=["ACR_*","DEEPSEEK_API_KEY","OPENROUTER_REFERER"]"#

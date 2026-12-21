@@ -1448,6 +1448,12 @@ async fn process_tree_env_blocklist_and_verified_termination() {
         ("PYTHONPATH", "/tmp/evil"),
         ("BASH_ENV", "/tmp/evil.sh"),
         ("ENV", "/tmp/evil.sh"),
+        ("BASH_FUNC_git%%", "() { /tmp/evil.sh; }"),
+        ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/evil.jar"),
+        ("JDK_JAVA_OPTIONS", "-javaagent:/tmp/evil.jar"),
+        ("_JAVA_OPTIONS", "-javaagent:/tmp/evil.jar"),
+        ("GIT_DIR", "/tmp/other/.git"),
+        ("GIT_CONFIG_PARAMETERS", "'core.hooksPath'='/tmp/evil'"),
         ("CODEX_HOME", "relative-codex"),
         ("CLAUDE_CONFIG_DIR", "relative-claude"),
     ];
@@ -1487,7 +1493,7 @@ async fn process_tree_env_blocklist_and_verified_termination() {
             "{key} accepted as an override"
         );
     }
-    for (key, _) in blocked.iter().take(8) {
+    for (key, _) in blocked.iter().filter(|(key, _)| is_blocked_env_key(key)) {
         assert!(!env.contains_key(*key), "{key}");
     }
 

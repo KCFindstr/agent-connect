@@ -71,13 +71,19 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
 
-/// Provider credentials Claude Code reads from its inherited environment (direct API key, gateway
-/// token, Microsoft Foundry key). When one is set, Claude Code must strip them from its Bash,
-/// hook, and MCP subprocesses.
+/// Provider credentials Claude Code reads from its inherited environment: direct API key, gateway
+/// token, Microsoft Foundry key, OAuth token, Bedrock (AWS secret, session and bearer tokens) and
+/// Vertex (Google service-account file). When one is set, Claude Code must strip them from its
+/// Bash, hook, and MCP subprocesses.
 const CLAUDE_CREDENTIAL_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "GOOGLE_APPLICATION_CREDENTIALS",
 ];
 /// Claude Code removes provider credentials from the environment of every subprocess it spawns.
 const CLAUDE_SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
@@ -104,6 +110,8 @@ pub(crate) fn resolve_claude_config_dir() -> Option<PathBuf> {
 ///   so Claude Code's own Bash, hook and MCP subprocesses never see it;
 /// - an absolute `CLAUDE_CONFIG_DIR`, so the CLI reads the same config dir every launch and
 ///   transcript lookup agree on. A relative one is never forwarded (nor inherited).
+///
+/// `lookup` reads the child's effective environment (see [`collect_claude_provider_env_for`]).
 pub(crate) fn collect_claude_provider_env_from<F>(lookup: F) -> BTreeMap<String, RedactedSecret>
 where
     F: Fn(&str) -> Option<String>,
@@ -126,8 +134,21 @@ where
     env
 }
 
+/// The harness extras for a launch with per-seat `overrides`, judged from the deduplicated
+/// environment the child really gets, so a seat value (in whichever spelling wins on Windows)
+/// decides exactly as it does for the CLI. Seats cannot set `CLAUDE_CONFIG_DIR`, so the one
+/// forwarded is always the daemon's, which [`resolve_claude_config_dir`] reads too.
+fn collect_claude_provider_env_for(
+    overrides: &BTreeMap<String, RedactedSecret>,
+) -> BTreeMap<String, RedactedSecret> {
+    let effective = crate::process::build_sanitized_env(0, overrides);
+    collect_claude_provider_env_from(|key| {
+        crate::process::child_env_value(&effective, key).map(str::to_owned)
+    })
+}
+
 fn collect_claude_provider_env() -> BTreeMap<String, RedactedSecret> {
-    collect_claude_provider_env_from(|key| std::env::var(key).ok())
+    collect_claude_provider_env_for(&BTreeMap::new())
 }
 
 /// The session's per-seat env plus the provider env it forwards, shared by `preview_launch` and
@@ -143,21 +164,7 @@ fn claude_session_env(
         "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
         RedactedSecret::new("1"),
     );
-    // A seat override replaces the inherited value, so it decides what the CLI really gets.
-    let claude_env = collect_claude_provider_env_from(|key| {
-        request
-            .env_allowlist
-            .iter()
-            .find(|(name, _)| {
-                if cfg!(windows) {
-                    name.eq_ignore_ascii_case(key)
-                } else {
-                    name.as_str() == key
-                }
-            })
-            .map(|(_, value)| value.expose_secret().to_string())
-            .or_else(|| std::env::var(key).ok())
-    });
+    let claude_env = collect_claude_provider_env_for(&environment);
     (environment, claude_env)
 }
 
@@ -3651,11 +3658,7 @@ mod attachment_frame_tests {
 
     #[test]
     fn claude_inherited_credentials_turn_on_subprocess_env_scrub() {
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_FOUNDRY_API_KEY",
-        ] {
+        for &key in CLAUDE_CREDENTIAL_ENV_KEYS {
             let env = collect_from_host(&[(key, "sk-secret")]);
             // The credential itself is inherited by default, never copied into the extras.
             assert!(!env.contains_key(key), "{key}");
@@ -3691,6 +3694,48 @@ mod attachment_frame_tests {
         );
         assert_eq!(exposed(&claude_env, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"));
         assert!(!claude_env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+
+        // Judged from the deduplicated child env: on Windows the later spelling is the one the CLI
+        // gets, so a blank first spelling must not hide the credential.
+        if cfg!(windows) {
+            let mut request = super::project_settings_tests::request();
+            request
+                .env_allowlist
+                .insert("AWS_BEARER_TOKEN_BEDROCK".into(), RedactedSecret::new(""));
+            request.env_allowlist.insert(
+                "aws_bearer_token_bedrock".into(),
+                RedactedSecret::new("bedrock-token"),
+            );
+            let (_, claude_env) = claude_session_env(&request);
+            assert_eq!(exposed(&claude_env, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"));
+        }
+    }
+
+    #[test]
+    fn claude_seat_config_dir_never_diverges_from_transcript_lookup() {
+        let seat_dir = if cfg!(windows) {
+            r"C:\seat\claude-elsewhere"
+        } else {
+            "/seat/claude-elsewhere"
+        };
+        let mut request = super::project_settings_tests::request();
+        request
+            .env_allowlist
+            .insert("CLAUDE_CONFIG_DIR".into(), RedactedSecret::new(seat_dir));
+        let (environment, claude_env) = claude_session_env(&request);
+        let child = crate::process::build_sanitized_env_with_harness_extras(
+            4200,
+            &environment,
+            &claude_env,
+        );
+        let daemon_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .as_deref()
+            .and_then(valid_claude_config_dir);
+        assert_eq!(
+            crate::process::child_env_value(&child, "CLAUDE_CONFIG_DIR").map(PathBuf::from),
+            daemon_dir
+        );
+        assert_ne!(exposed(&claude_env, "CLAUDE_CONFIG_DIR"), Some(seat_dir));
     }
 
     #[test]
