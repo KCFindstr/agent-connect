@@ -7,8 +7,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { DEFAULT_PERSONA_ID, PERSONA_PRESETS } from "../../persona";
 import { usePersonaStore } from "../../persona/personaStore";
+import { planPersonaUploads } from "../../persona/personaSync";
 import type { Persona, PersonaAssignment } from "../../persona/types";
 import type { DaemonClient } from "../../services";
+import portraitCss from "../../styles/portrait.css?raw";
 import { createDemoSeatManagement } from "../../services/demo/management";
 import type { DemoWorld } from "../../services/demo/world";
 import { createDemoWorld } from "../../services/demo/world";
@@ -60,6 +62,11 @@ export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
   assert(trigger.includes("cursor-pointer") && trigger.includes("group-hover/avatar:opacity-100") && trigger.includes("group-focus-visible/avatar:"), "hover and focus indicators");
   assert(trigger.includes("-left-0.5") && trigger.includes(">RS<"), "the swap badge sits bottom-left, clear of the role monogram");
   assert(!trigger.includes('role="radiogroup"') && !trigger.includes('role="dialog"'), "no options render until the popover opens");
+  // A span frame inside the button must keep its size: an inline .pcr-portrait collapsed to 0x0 in the browser.
+  assert(/<button[^>]*class="group\/avatar relative inline-flex flex-none /.test(trigger), "the trigger wraps its portrait as an inline-flex box");
+  assert(/<span role="img"[^>]*class="pcr-portrait /.test(trigger), "the trigger's portrait renders as a span");
+  const portraitRule = /\.pcr-portrait \{([^}]*)\}/.exec(portraitCss)?.[1] ?? "";
+  assert(/\bdisplay: block;/.test(portraitRule) && /width: var\(--pf-size\)/.test(portraitRule), ".pcr-portrait is block-level so a span frame keeps its size");
   const plain = renderToStaticMarkup(<SeatAppearanceMenu seat={codex} onPick={noop} />);
   assert(plain.includes('role="radiogroup"') && (plain.match(/role="radio"/g) ?? []).length === 5, "five options: Default and the four characters");
   assert(plain.includes(">Character appearance<") && !plain.includes("Wearing "), "a short header and no override note without an override");
@@ -147,6 +154,9 @@ export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
   return { passed };
 }
 
+/** Whether the seat's persona uploads were held while each `updateSeat` call was in flight. */
+const heldDuringUpdate: boolean[] = [];
+
 async function withGuild<T>(seat: SeatInstance, seatPersonas: CampusSnapshot["seatPersonas"], run: (calls: string[]) => Promise<T>, refuse = false): Promise<T> {
   const calls: string[] = [];
   const client = {
@@ -155,6 +165,7 @@ async function withGuild<T>(seat: SeatInstance, seatPersonas: CampusSnapshot["se
     dispose: () => undefined,
     updateSeat: async (seatId: string, patch: { avatarFamily?: string | null }) => {
       calls.push(`${seatId}:${patch.avatarFamily ?? "null"}`);
+      heldDuringUpdate.push(usePersonaStore.getState().pendingAvatarSeats.has(seatId));
       if (refuse) throw new Error("refused");
       return { ...seat, avatarFamily: patch.avatarFamily ?? null };
     },
@@ -175,7 +186,7 @@ async function withGuild<T>(seat: SeatInstance, seatPersonas: CampusSnapshot["se
   } finally {
     if (previousClient) installClient(previousClient, () => undefined);
     useGuildStore.setState(previousGuild);
-    usePersonaStore.setState({ customs: previousPersona.customs, seats: previousPersona.seats, pending: previousPersona.pending });
+    usePersonaStore.setState({ customs: previousPersona.customs, seats: previousPersona.seats, pending: previousPersona.pending, pendingAvatarSeats: previousPersona.pendingAvatarSeats });
   }
 }
 
@@ -211,10 +222,11 @@ async function profileTabChecks(lead: SeatInstance, manage: (on: boolean) => voi
 }
 
 const SEAT = "seat-look";
-const seatPersona = (personaId: string): SeatPersona =>
-  ({ personaId, strength: "normal", name: { en: "x", zh: "x" }, selfName: { en: "", zh: "" }, userTitle: { en: "", zh: "" }, voice: { en: "", zh: "" }, examples: { en: [], zh: [] } }) as SeatPersona;
+const seatPersona = (personaId: string, strength: PersonaAssignment["strength"] = "normal"): SeatPersona =>
+  ({ personaId, strength, name: { en: "x", zh: "x" }, selfName: { en: "", zh: "" }, userTitle: { en: "", zh: "" }, voice: { en: "", zh: "" }, examples: { en: [], zh: [] } }) as SeatPersona;
 
 async function personaFollowsAppearanceTests(): Promise<number> {
+  let passed = 1;
   const customPersona: Persona = { ...PERSONA_PRESETS.find((p) => p.family === "claude")!, id: "custom.mine-0001", builtIn: false };
   const handPicked = PERSONA_PRESETS.find((p) => p.family === "gpt" && p.id !== DEFAULT_PERSONA_ID.gpt)!;
   const setLocal = (assignment: PersonaAssignment | null): void =>
@@ -272,5 +284,66 @@ async function personaFollowsAppearanceTests(): Promise<number> {
     assert(local()?.personaId === DEFAULT_PERSONA_ID.gpt && !isPending(), "a refused update leaves the persona alone");
     assert(useGuildStore.getState().snapshot?.seats[0]?.avatarFamily == null, "and rolls the appearance back");
   }, true);
+  assert(heldDuringUpdate.length > 0 && heldDuringUpdate.every(Boolean), "persona uploads are held while every appearance update is in flight");
+  assert(usePersonaStore.getState().pendingAvatarSeats.size === 0, "the hold is released once each update settles, refused or not");
+  passed += await personaRecordTests(change, local, isPending);
+  passed += heldUploadTests();
+  return passed;
+}
+
+const records = (persona: SeatPersona | null, revision = 3): CampusSnapshot["seatPersonas"] => ({ [SEAT]: { persona, revision } }) as CampusSnapshot["seatPersonas"];
+
+/** The daemon's stored record before local hydration, and legacy harness defaults on an existing override. */
+async function personaRecordTests(
+  change: (family: string | null) => Promise<boolean>,
+  local: () => PersonaAssignment | undefined,
+  isPending: () => boolean,
+): Promise<number> {
+  const empty = (): void => usePersonaStore.setState({ seats: {}, pending: new Set() });
+  // Taken off by the user: the record exists with `persona: null`, and a new look never puts one back on.
+  await withGuild(seatOf({}), records(null, 4), async (calls) => {
+    empty();
+    assert(await change("gemini"), "the appearance change applies");
+    assert(calls.join() === `${SEAT}:gemini` && local() === undefined && !isPending(), "an explicitly removed persona stays removed");
+  });
+  // A stored default keeps the daemon's strength, so an off persona is not switched back on.
+  for (const strength of ["off", "full"] as const) {
+    await withGuild(seatOf({}), records(seatPersona(DEFAULT_PERSONA_ID.gpt, strength)), async () => {
+      empty();
+      await change("claude");
+      assert(local()?.personaId === DEFAULT_PERSONA_ID.claude && local()?.strength === strength && isPending(), `a stored "${strength}" strength is kept before hydration`);
+    });
+  }
+  // Legacy: a Gemini look still wearing the harness (GPT) default moves onto the new character's default.
+  await withGuild(seatOf({ avatarFamily: "gemini" }), {}, async () => {
+    usePersonaStore.setState({ seats: { [SEAT]: { personaId: DEFAULT_PERSONA_ID.gpt, strength: "subtle" } }, pending: new Set() });
+    await change("grok");
+    assert(local()?.personaId === DEFAULT_PERSONA_ID.grok && local()?.strength === "subtle" && isPending(), "a legacy harness default on an override follows the new look");
+  });
+  await withGuild(seatOf({ avatarFamily: "gemini" }), records(seatPersona(DEFAULT_PERSONA_ID.gpt, "off")), async () => {
+    empty();
+    await change("claude");
+    assert(local()?.personaId === DEFAULT_PERSONA_ID.claude && local()?.strength === "off", "a stored legacy harness default follows too, keeping its strength");
+  });
+  // A non-default built-in on an override is still left alone.
+  const handPicked = PERSONA_PRESETS.find((p) => p.family === "gemini" && p.id !== DEFAULT_PERSONA_ID.gemini)!;
+  await withGuild(seatOf({ avatarFamily: "gemini" }), {}, async () => {
+    usePersonaStore.setState({ seats: { [SEAT]: { personaId: handPicked.id, strength: "normal" } }, pending: new Set() });
+    await change("grok");
+    assert(local()?.personaId === handPicked.id && !isPending(), "a hand-picked preset on an override is preserved");
+  });
+  return 1;
+}
+
+/** A seat whose appearance change is unconfirmed uploads nothing until it settles. */
+function heldUploadTests(): number {
+  const seat = seatOf({ avatarFamily: "gemini" });
+  const snapshot = { daemonEpoch: 7, projects: [], seats: [seat], runtimes: [], townObjects: [], seatPersonas: {} } as unknown as CampusSnapshot;
+  const data = { customs: [], seats: { [SEAT]: { personaId: null, strength: "normal" as const } } };
+  const chosen = new Set([SEAT]);
+  const open = planPersonaUploads(data, snapshot, chosen, "Ada");
+  assert(open.length === 1 && open[0]?.persona.personaId === DEFAULT_PERSONA_ID.gemini, "a confirmed look uploads its default persona");
+  assert(planPersonaUploads(data, snapshot, chosen, "Ada", new Set([SEAT])).length === 0, "an unconfirmed look uploads nothing");
+  assert(planPersonaUploads(data, snapshot, chosen, "Ada", new Set(["seat-other"])).length === 1, "only the held seat waits");
   return 1;
 }

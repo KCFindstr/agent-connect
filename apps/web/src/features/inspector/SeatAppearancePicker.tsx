@@ -6,7 +6,7 @@
 import type { SeatInstance } from "@acr/shared-types";
 import { Check, LoaderCircle, Repeat2 } from "lucide-react";
 import type { KeyboardEvent, ReactElement, RefObject } from "react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { CharacterPortraitFrameProps, PortraitFamily } from "../../ui";
@@ -146,6 +146,14 @@ export function SeatAppearanceAvatar({ seat, busy = false, onPick, portrait }: S
   const override = seatAppearanceOverride(seat);
   const label = t("inspector.appearance.change", { name: seat.displayName });
 
+  // GuildPopover stays `visibility: hidden` until its layout pass places it, and a hidden element ignores focus,
+  // so move focus onto the checked option a frame later, once the panel is visible.
+  useEffect(() => {
+    if (!open || typeof requestAnimationFrame !== "function") return undefined;
+    const frame = requestAnimationFrame(() => activeRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
+
   const pick = (family: PortraitFamily | null): void => {
     setOpen(false);
     anchorRef.current?.focus({ preventScroll: true });
@@ -164,7 +172,7 @@ export function SeatAppearanceAvatar({ seat, busy = false, onPick, portrait }: S
         title={label}
         data-appearance-trigger=""
         onClick={() => setOpen((value) => !value)}
-        className="group/avatar relative flex-none cursor-pointer rounded-full outline-none transition-transform duration-200 ease-out hover:scale-[1.04] focus-visible:scale-[1.04] active:scale-[0.98] aria-expanded:scale-[1.04] motion-reduce:transition-none motion-reduce:hover:scale-100 motion-reduce:focus-visible:scale-100 motion-reduce:aria-expanded:scale-100"
+        className="group/avatar relative inline-flex flex-none cursor-pointer rounded-full outline-none transition-transform duration-200 ease-out hover:scale-[1.04] focus-visible:scale-[1.04] active:scale-[0.98] aria-expanded:scale-[1.04] motion-reduce:transition-none motion-reduce:hover:scale-100 motion-reduce:focus-visible:scale-100 motion-reduce:aria-expanded:scale-100"
       >
         <CharacterPortraitFrame as="span" {...portrait} />
         {/* Hover / focus / open ring that hugs the medallion. */}

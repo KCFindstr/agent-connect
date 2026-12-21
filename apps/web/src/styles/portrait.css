@@ -16,6 +16,8 @@
         var(--color-gold),
         #fff0c2
       );
+    /* Block-level so an `as="span"` frame inside a button keeps its size instead of collapsing inline. */
+    display: block;
     position: relative;
     flex: none;
     width: var(--pf-size);

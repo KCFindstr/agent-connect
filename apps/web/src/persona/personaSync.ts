@@ -89,19 +89,24 @@ export interface PersonaUpload {
   persona: SeatPersona;
 }
 
+const NO_SEATS: ReadonlySet<SeatId> = new Set<SeatId>();
+
 /**
  * What has to be sent: a seat that never had a persona, a new choice, or a persona whose text was edited.
- * An unknown custom persona this browser does not know is never overwritten on its own.
+ * An unknown custom persona this browser does not know is never overwritten on its own, and a seat whose
+ * appearance change is still unconfirmed (`heldSeats`) waits, since its character may yet roll back.
  */
 export function planPersonaUploads(
   data: PersonaData,
   snapshot: CampusSnapshot,
   pending: ReadonlySet<SeatId>,
   preferredUserName?: string,
+  heldSeats: ReadonlySet<SeatId> = NO_SEATS,
 ): PersonaUpload[] {
   if (!snapshot.seatPersonas) return [];
   const uploads: PersonaUpload[] = [];
   for (const seat of activeSeats(snapshot)) {
+    if (heldSeats.has(seat.seatId)) continue;
     const persona = resolvePersona(data, seat.seatId, seatVisualFamily(seat));
     if (!persona) continue;
     const record = Object.hasOwn(snapshot.seatPersonas, seat.seatId) ? snapshot.seatPersonas[seat.seatId] : undefined;

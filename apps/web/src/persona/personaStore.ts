@@ -34,6 +34,11 @@ export interface RemoveCustomOptions {
 export interface PersonaStore extends PersonaData {
   /** Seats whose choice has not reached the daemon yet. */
   pending: ReadonlySet<SeatId>;
+  /**
+   * Seats with an appearance change the daemon has not confirmed: their persona is not sent until it settles,
+   * so an optimistic look that is rolled back never uploads a default persona for the wrong character.
+   */
+  pendingAvatarSeats: ReadonlySet<SeatId>;
   /** Active SQLite database scope key (`store:<storeId>`), or `null` before snapshot / in demo. */
   activeScopeKey: string | null;
   /** Whether an authoritative server snapshot has arrived for `activeScopeKey`. */
@@ -61,6 +66,8 @@ export interface PersonaStore extends PersonaData {
   settle: (seatId: SeatId | null) => void;
   /** Looks at a seat's choice again. */
   touch: (seatId: SeatId) => void;
+  /** Holds or releases a seat's persona uploads around an unconfirmed appearance change. */
+  holdAvatar: (seatId: SeatId, held: boolean) => void;
 }
 
 let activeDisplayCacheKey: string | null = null;
@@ -140,6 +147,7 @@ export const usePersonaStore = create<PersonaStore>()((set, get) => {
   return {
     ...initLegacyFreeze(),
     pending: new Set<SeatId>(),
+    pendingAvatarSeats: new Set<SeatId>(),
     activeScopeKey: null,
     hasAuthoritativeSnapshot: false,
     serverRevisions: {},
@@ -226,6 +234,14 @@ export const usePersonaStore = create<PersonaStore>()((set, get) => {
         return { pending };
       }),
     touch: (seatId) => set((state) => ({ pending: new Set(state.pending).add(seatId) })),
+    holdAvatar: (seatId, held) =>
+      set((state) => {
+        if (state.pendingAvatarSeats.has(seatId) === held) return state;
+        const pendingAvatarSeats = new Set(state.pendingAvatarSeats);
+        if (held) pendingAvatarSeats.add(seatId);
+        else pendingAvatarSeats.delete(seatId);
+        return { pendingAvatarSeats };
+      }),
   };
 });
 

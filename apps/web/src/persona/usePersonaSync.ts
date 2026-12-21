@@ -135,6 +135,7 @@ export function usePersonaSync(): void {
   const customs = usePersonaStore((state) => state.customs);
   const seats = usePersonaStore((state) => state.seats);
   const pending = usePersonaStore((state) => state.pending);
+  const pendingAvatarSeats = usePersonaStore((state) => state.pendingAvatarSeats);
   const inFlight = useRef<Set<SeatId>>(new Set());
   /** The last text sent for each seat, so a refused one is not sent again until it changes. */
   const sent = useRef<Map<SeatId, string>>(new Map());
@@ -367,11 +368,11 @@ export function usePersonaSync(): void {
       }
     }
     if (!canStore || !settingsLoaded) return;
-    const uploads = planPersonaUploads(data, snapshot, store.pending, preferredUserName);
+    const uploads = planPersonaUploads(data, snapshot, store.pending, preferredUserName, store.pendingAvatarSeats);
     const planned = new Set(uploads.map((upload) => upload.seatId));
     for (const seatId of store.pending) {
-      // Chosen again before it changed anything: there is nothing to send.
-      if (!planned.has(seatId) && !inFlight.current.has(seatId)) store.settle(seatId);
+      // Chosen again before it changed anything: there is nothing to send. A held seat is planned once it settles.
+      if (!planned.has(seatId) && !inFlight.current.has(seatId) && !store.pendingAvatarSeats.has(seatId)) store.settle(seatId);
     }
     for (const { seatId, expectedRevision, persona } of uploads) {
       const key = JSON.stringify([expectedRevision, persona]);
@@ -388,6 +389,7 @@ export function usePersonaSync(): void {
         // A newer choice made meanwhile is still to be sent. Without settings the name is unknown,
         // so keep the seat pending and let the effect replan once they load.
         if (stored && !settings) now.touch(seatId);
+        else if (stored && now.pendingAvatarSeats.has(seatId)) now.touch(seatId);
         else if (stored && latest && settings && planPersonaUploads(now, latest, now.pending, settings.preferredUserName ?? "").some((upload) => upload.seatId === seatId)) now.touch(seatId);
         else now.settle(seatId);
         if (!stored && chosen) sent.current.delete(seatId);
@@ -397,5 +399,5 @@ export function usePersonaSync(): void {
         .setSeatPersona(seatId, expectedRevision, persona, { silentInitialConflict: !chosen })
         .then(done, () => done(false));
     }
-  }, [snapshot, canStore, settingsLoaded, customs, seats, pending, preferredUserName, scopeKey, customController]);
+  }, [snapshot, canStore, settingsLoaded, customs, seats, pending, pendingAvatarSeats, preferredUserName, scopeKey, customController]);
 }

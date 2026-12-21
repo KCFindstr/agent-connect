@@ -28,6 +28,7 @@ import {
 import { assignmentFor } from "../../persona/personaModel";
 import { usePersonaStore } from "../../persona/personaStore";
 import { DEFAULT_PERSONA_ID } from "../../persona/presets";
+import type { PersonaStrength } from "../../persona/types";
 import { fireRewardBurst, pushToast } from "../../ui";
 import type { PortraitFamily } from "../../ui/lib/assets";
 import { resolvePortraitFamily, seatVisualFamily } from "../../ui/lib/assets";
@@ -136,16 +137,34 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
   /**
    * A seat wearing its character's default persona follows a new appearance onto the new character's default.
    * A user-added or hand-picked persona stays as it is. `assign` marks the seat pending, so the choice syncs.
+   * Before this browser has the seat, the daemon's record decides: a persona the user took off (`persona: null`)
+   * stays off, and a stored one keeps its strength.
    */
-  const switchDefaultPersona = (seatId: SeatId, prevFamily: PortraitFamily | null, nextFamily: PortraitFamily): void => {
+  const switchDefaultPersona = (prevSeat: SeatInstance, prevFamily: PortraitFamily | null, nextFamily: PortraitFamily): void => {
+    const { seatId } = prevSeat;
     const personas = usePersonaStore.getState();
-    const local = Object.hasOwn(personas.seats, seatId) ? assignmentFor(personas, seatId).personaId : undefined;
     const snapshot = get().snapshot;
-    const stored = snapshot?.seatPersonas && Object.hasOwn(snapshot.seatPersonas, seatId) ? snapshot.seatPersonas[seatId]?.persona : undefined;
-    const carried = (findSeat(snapshot, seatId) as (SeatInstance & { persona?: { personaId: string } | null }) | null)?.persona;
-    const currentId = local !== undefined ? local : (stored?.personaId ?? carried?.personaId ?? null);
-    const isDefaultForPrev = currentId === null || (prevFamily !== null && currentId === DEFAULT_PERSONA_ID[prevFamily]);
-    if (isDefaultForPrev) personas.assign(seatId, { personaId: DEFAULT_PERSONA_ID[nextFamily] });
+    let currentId: string | null;
+    let strength: PersonaStrength | undefined;
+    if (Object.hasOwn(personas.seats, seatId)) {
+      currentId = assignmentFor(personas, seatId).personaId;
+    } else {
+      const record = snapshot?.seatPersonas && Object.hasOwn(snapshot.seatPersonas, seatId) ? snapshot.seatPersonas[seatId] : undefined;
+      if (record && record.persona === null) return;
+      const carried = (findSeat(snapshot, seatId) as (SeatInstance & { persona?: { personaId: string; strength: PersonaStrength } | null }) | null)?.persona;
+      const worn = record?.persona ?? carried ?? null;
+      currentId = worn?.personaId ?? null;
+      strength = worn?.strength;
+    }
+    // Seats changed before the appearance picker existed may still carry the harness character's default.
+    const harnessFamily = resolvePortraitFamily(prevSeat.canonicalModelFamily);
+    const wearsDefault =
+      currentId === null ||
+      (prevFamily !== null && currentId === DEFAULT_PERSONA_ID[prevFamily]) ||
+      (harnessFamily !== null && currentId === DEFAULT_PERSONA_ID[harnessFamily]);
+    if (!wearsDefault) return;
+    const personaId = DEFAULT_PERSONA_ID[nextFamily];
+    personas.assign(seatId, strength === undefined ? { personaId } : { personaId, strength });
   };
 
   const dropView = (approvalId: ApprovalId): void =>
@@ -485,9 +504,15 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       const prevSeat = findSeat(get().snapshot, seatId);
       const prevFamily = prevSeat ? resolvePortraitFamily(seatVisualFamily(prevSeat)) : null;
       const nextFamily = prevSeat ? resolvePortraitFamily(seatVisualFamily({ ...prevSeat, avatarFamily: family })) : null;
-      const ok = await optimisticSeat(seatId, { avatarFamily: family }, (client) => client.updateSeat(seatId, { avatarFamily: family }));
-      if (ok && nextFamily && prevFamily !== nextFamily) switchDefaultPersona(seatId, prevFamily, nextFamily);
-      return ok;
+      // Hold this seat's persona uploads until the daemon confirms or refuses the new look.
+      usePersonaStore.getState().holdAvatar(seatId, true);
+      try {
+        const ok = await optimisticSeat(seatId, { avatarFamily: family }, (client) => client.updateSeat(seatId, { avatarFamily: family }));
+        if (ok && prevSeat && nextFamily && prevFamily !== nextFamily) switchDefaultPersona(prevSeat, prevFamily, nextFamily);
+        return ok;
+      } finally {
+        usePersonaStore.getState().holdAvatar(seatId, false);
+      }
     },
     retireSeat: async (seatId) => (await manageSeats((client) => client.retireSeat(seatId))) !== null,
     listRetiredSeats: async (projectId) =>
