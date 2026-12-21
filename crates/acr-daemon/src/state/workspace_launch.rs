@@ -202,11 +202,18 @@ pub(super) fn workspace_reveal_command(
     {
         if kind == ContainedEntryKind::Directory {
             #[cfg(windows)]
-            let program = "explorer.exe";
+            let command = {
+                use std::os::windows::process::CommandExt;
+                let mut command = std::process::Command::new("explorer.exe");
+                command.raw_arg(windows_explorer_open_dir_raw_arg(path)?);
+                command
+            };
             #[cfg(not(windows))]
-            let program = "xdg-open";
-            let mut command = std::process::Command::new(program);
-            command.arg(path);
+            let command = {
+                let mut command = std::process::Command::new("xdg-open");
+                command.arg(path);
+                command
+            };
             return Ok(command);
         }
         #[cfg(windows)]
@@ -235,11 +242,25 @@ pub(super) fn reveal_workspace_path(path: &Path, kind: ContainedEntryKind) -> Co
         .map_err(|err| CoreError::Storage(format!("could not open workspace path: {err}")))
 }
 
+/// Explorer's argument for opening the folder `path` itself, quoted so commas in folder names
+/// (`src\a,b`) are not read as argument separators. Pass it with `raw_arg`.
+#[cfg(windows)]
+pub(super) fn windows_explorer_open_dir_raw_arg(path: &Path) -> CoreResult<String> {
+    let path = path.to_str().ok_or_else(|| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace path cannot be revealed in Explorer",
+        )
+    })?;
+    super::windows_explorer_quoted_path(path)
+}
+
 pub(super) fn open_workspace_root_in_explorer(root: &Path) -> CoreResult<()> {
     #[cfg(windows)]
     let mut command = {
+        use std::os::windows::process::CommandExt;
         let mut command = std::process::Command::new("explorer.exe");
-        command.arg(root);
+        command.raw_arg(windows_explorer_open_dir_raw_arg(root)?);
         command
     };
     #[cfg(target_os = "macos")]
@@ -503,7 +524,9 @@ mod tests {
         let (dir, file) = ("/work space/repo/src", "/work space/repo/src/main.rs");
 
         let folder = workspace_reveal_command(Path::new(dir), ContainedEntryKind::Directory).unwrap();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        assert_eq!(args_of(&folder), vec![format!("\"{dir}\"")], "a folder opens as itself, never `/select`");
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         assert_eq!(args_of(&folder), vec![dir.to_owned()], "a folder opens as itself, never `/select`");
         let selected = workspace_reveal_command(Path::new(file), ContainedEntryKind::File).unwrap();
 
@@ -528,6 +551,22 @@ mod tests {
             assert_eq!(selected.get_program(), "xdg-open");
             assert_eq!(args_of(&selected), vec![dir.to_owned()], "a file opens its parent folder");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_explorer_folder_args_quote_commas_and_spaces() {
+        let dir = r"C:\work space\repo\src\a,b";
+        assert_eq!(
+            windows_explorer_open_dir_raw_arg(Path::new(r"\\?\C:/work space/repo/src/a,b"))
+                .unwrap(),
+            format!("\"{dir}\"")
+        );
+        let folder =
+            workspace_reveal_command(Path::new(dir), ContainedEntryKind::Directory).unwrap();
+        assert_eq!(args_of(&folder), vec![format!("\"{dir}\"")]);
+        assert!(windows_explorer_open_dir_raw_arg(Path::new(r#"C:\bad"quote"#)).is_err());
+        assert!(windows_explorer_open_dir_raw_arg(Path::new("C:\\bad\ttab")).is_err());
     }
 
     #[test]

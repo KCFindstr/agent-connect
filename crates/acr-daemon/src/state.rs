@@ -4478,6 +4478,13 @@ fn build_whiteboard_handoff_chunks<'a>(
 
 #[cfg(windows)]
 fn windows_explorer_select_raw_arg(path: &str) -> CoreResult<String> {
+    Ok(format!("/select,{}", windows_explorer_quoted_path(path)?))
+}
+
+/// `"path"` for an Explorer command line, passed with `raw_arg`. Explorer splits unquoted
+/// arguments at commas, and `.arg()` only quotes arguments that contain whitespace.
+#[cfg(windows)]
+fn windows_explorer_quoted_path(path: &str) -> CoreResult<String> {
     let trimmed = path.trim();
     if trimmed.is_empty()
         || trimmed.contains('"')
@@ -4493,7 +4500,7 @@ fn windows_explorer_select_raw_arg(path: &str) -> CoreResult<String> {
         .strip_prefix(r"\\?\")
         .unwrap_or(trimmed)
         .replace('/', "\\");
-    Ok(format!("/select,\"{normalized}\""))
+    Ok(format!("\"{normalized}\""))
 }
 
 #[cfg(test)]

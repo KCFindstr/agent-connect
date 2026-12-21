@@ -36,7 +36,7 @@ pub enum BtwDriverEvent {
 pub fn format_btw_prompt(question: &str) -> String {
     let trimmed = question.trim();
     format!(
-        "[Side question (/btw) — read-only ephemeral fork]\n\
+        "[Side question (/btw): read-only ephemeral fork]\n\
          Answer this quick side question directly and concisely. \
          You may inspect files read-only if needed, but do NOT modify files, run commands, or alter workspace state.\n\n\
          {trimmed}"

@@ -124,6 +124,8 @@ pub struct ProjectActionRunsQuery {
 }
 
 impl SaveProjectAction {
+    // Only the `sqlite` store calls this and the input helpers below.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) fn validate(&mut self) -> CoreResult<()> {
         self.name = self.name.trim().to_owned();
         if !(1..=60).contains(&self.name.chars().count()) {
@@ -172,6 +174,7 @@ impl SaveProjectAction {
     }
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 fn valid_key(key: &str) -> bool {
     let mut bytes = key.bytes();
     (1..=32).contains(&key.len())
@@ -179,6 +182,7 @@ fn valid_key(key: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn input_values<'a>(
     inputs: &'a [ActionInput],
     provided: &'a BTreeMap<String, String>,
@@ -201,6 +205,7 @@ pub(crate) fn input_values<'a>(
     Ok(values)
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn expand(text: &str, values: &BTreeMap<&str, &str>) -> String {
     let mut output = String::with_capacity(text.len());
     let mut tail = text;
@@ -220,6 +225,7 @@ pub(crate) fn expand(text: &str, values: &BTreeMap<&str, &str>) -> String {
     output
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 fn invalid(message: &str) -> CoreError {
     CoreError::rejected(RejectionCode::InvalidInput, message)
 }

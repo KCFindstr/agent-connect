@@ -14,7 +14,8 @@ const ADDITIVE_NEXT: MigrationStep = MigrationStep {
           ALTER TABLE messages ADD COLUMN future_note TEXT;
           ALTER TABLE messages ADD COLUMN future_flag INTEGER NOT NULL DEFAULT 7;
           CREATE INDEX future_messages ON messages(future_note);",
-    min_app_version: "0.1.0",
+    // Additive, so it repeats the latest released step's minimum.
+    min_app_version: MIGRATIONS[MIGRATIONS.len() - 1].min_app_version,
 };
 const BREAKING_NEXT: MigrationStep = MigrationStep {
     version: SCHEMA_VERSION + 2,
@@ -502,4 +503,43 @@ async fn migration_v3_to_v4_adds_avatar_family_and_roundtrips() {
         Some("grok")
     );
     reopened.close().await;
+}
+
+#[tokio::test]
+async fn migration_v4_to_v5_adds_the_grok_preset_and_locks_out_0_1_1() {
+    let db = TestDb::new();
+    std::fs::write(db.path(), b"").unwrap();
+    db.upgrade(&MIGRATIONS[..4], "0.1.1").await.unwrap();
+    let grok = "SELECT harness FROM agent_presets WHERE id = 'preset-grok'";
+    let pool = db.raw().await;
+    let before: Option<String> = sqlx::query_scalar(grok)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, None);
+    pool.close().await;
+
+    db.upgrade(MIGRATIONS, APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    let after: Option<String> = sqlx::query_scalar(grok)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after.as_deref(), Some("grok"));
+    assert_eq!(
+        stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.1.2")
+    );
+    pool.close().await;
+
+    // 0.1.1 cannot read `harness = 'grok'`, so it refuses the database and the v4 backup opens.
+    let error = db.upgrade(&MIGRATIONS[..4], "0.1.1").await.err().unwrap();
+    assert!(matches!(error, CoreError::NewerDatabase(_)), "{error:?}");
+    let backups = db.backups();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(append_db_suffix(&db.path(), suffix));
+    }
+    std::fs::copy(&backups[0], db.path()).unwrap();
+    db.upgrade(&MIGRATIONS[..4], "0.1.1").await.unwrap();
 }

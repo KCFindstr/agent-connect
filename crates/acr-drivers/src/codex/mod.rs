@@ -4676,13 +4676,39 @@ fn read_user_codex_config_toml(codex_home: &Path) -> Result<Option<String>, ()> 
 }
 
 /// What a Codex launch hides from its tool shells: the provider credential names set in the
-/// child's environment, and whether to restrict tool shells to Codex's `core` env (`HOME`,
-/// `PATH`, ...) because the user's `config.toml` exists but could not be read, so its custom
-/// provider keys (any name, e.g. `PROXY_AUTH`) are unknown (fail closed).
+/// child's environment, the user's own `shell_environment_policy.exclude` globs (our `-c`
+/// override replaces that list, so they are carried over), and whether to restrict tool shells
+/// to Codex's `core` env (`HOME`, `PATH`, ...) because the user's `config.toml` exists but could
+/// not be read, so its custom provider keys (any name, e.g. `PROXY_AUTH`) are unknown (fail
+/// closed).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct CodexShellExclusions {
     names: Vec<String>,
+    user_globs: Vec<String>,
     force_default_excludes: bool,
+}
+
+/// The user's own `shell_environment_policy.exclude` globs from their Codex `config.toml`, kept
+/// verbatim (they are patterns such as `AWS_*` or `*TOKEN*`, not variable names). Empty entries,
+/// entries containing NUL, and non-string entries are dropped.
+pub(crate) fn parse_codex_shell_exclude_globs(config_toml: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Ok(config) = toml::from_str::<toml::Value>(config_toml) else {
+        return out;
+    };
+    let Some(entries) = config
+        .get("shell_environment_policy")
+        .and_then(|policy| policy.get("exclude"))
+        .and_then(toml::Value::as_array)
+    else {
+        return out;
+    };
+    for glob in entries.iter().filter_map(toml::Value::as_str) {
+        if !glob.is_empty() && !glob.contains('\0') && !out.iter().any(|g| g == glob) {
+            out.push(glob.to_owned());
+        }
+    }
+    out
 }
 
 /// Extracts validated `env_key` and `env_http_headers` environment variable names from the
@@ -4758,16 +4784,20 @@ fn collect_codex_provider_env(
         .as_deref()
         .map_or(Ok(None), read_user_codex_config_toml);
     let effective = crate::process::build_sanitized_env(0, env_allowlist);
-    let names = collect_codex_provider_secret_names_from(
-        config_toml.as_ref().ok().and_then(Option::as_deref),
-        |key| crate::process::child_env_value(&effective, key).map(str::to_owned),
-    );
+    let user_toml = config_toml.as_ref().ok().and_then(Option::as_deref);
+    let names = collect_codex_provider_secret_names_from(user_toml, |key| {
+        crate::process::child_env_value(&effective, key).map(str::to_owned)
+    });
+    let user_globs = user_toml
+        .map(parse_codex_shell_exclude_globs)
+        .unwrap_or_default();
     let mut env = BTreeMap::new();
     if let Some(home) = forced_home {
         env.insert("CODEX_HOME".to_string(), RedactedSecret::new(home));
     }
     let exclusions = CodexShellExclusions {
         names,
+        user_globs,
         force_default_excludes: config_toml.is_err(),
     };
     (env, exclusions)
@@ -4830,6 +4860,15 @@ fn codex_runtime_args_with_excluded_env(
     for key in &extra_excluded_env.names {
         if crate::process::is_valid_env_var_name(key) && !key.eq_ignore_ascii_case("ACR_*") {
             let encoded = toml_basic_string(key);
+            if !exclude_entries.contains(&encoded) {
+                exclude_entries.push(encoded);
+            }
+        }
+    }
+    // Our `-c` override replaces the user's own exclude list, so carry their globs over.
+    for glob in &extra_excluded_env.user_globs {
+        if !glob.is_empty() && !glob.contains('\0') {
+            let encoded = toml_basic_string(glob);
             if !exclude_entries.contains(&encoded) {
                 exclude_entries.push(encoded);
             }
@@ -5134,6 +5173,7 @@ env_key = "NOT_A_PROVIDER_KEY"
 
         let fail_closed = CodexShellExclusions {
             names: Vec::new(),
+            user_globs: Vec::new(),
             force_default_excludes: true,
         };
         let policy = "shell_environment_policy.inherit=core";
@@ -5171,6 +5211,7 @@ env_key = "NOT_A_PROVIDER_KEY"
         let exclude = r#"shell_environment_policy.exclude=["ACR_*","OPENAI_API_KEY"]"#;
         let excluded = CodexShellExclusions {
             names: excluded,
+            user_globs: Vec::new(),
             force_default_excludes: false,
         };
         let session =
@@ -5201,6 +5242,35 @@ env_key = "NOT_A_PROVIDER_KEY"
             let (_, exclusions) = collect_codex_provider_env(&seat);
             assert!(exclusions.names.iter().any(|name| name == "OPENAI_API_KEY"));
         }
+    }
+
+    #[test]
+    fn codex_user_shell_exclude_globs_are_kept_alongside_ours() {
+        let toml = r#"
+[shell_environment_policy]
+exclude = ["AWS_*", "GITHUB_TOKEN", "", "AWS_*", 7, "ACR_*"]
+
+[model_providers.deepseek]
+env_key = "DEEPSEEK_API_KEY"
+"#;
+        let globs = parse_codex_shell_exclude_globs(toml);
+        assert_eq!(globs, vec!["AWS_*", "GITHUB_TOKEN", "ACR_*"]);
+        assert!(parse_codex_shell_exclude_globs("model = \"gpt-5\"\n").is_empty());
+
+        let names = collect_codex_provider_secret_names_from(Some(toml), |k| {
+            (k == "DEEPSEEK_API_KEY").then(|| "sk-ds".to_string())
+        });
+        let excluded = CodexShellExclusions {
+            names,
+            user_globs: globs,
+            force_default_excludes: false,
+        };
+        let expected = r#"shell_environment_policy.exclude=["ACR_*","DEEPSEEK_API_KEY","AWS_*","GITHUB_TOKEN"]"#;
+        let session =
+            codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
+        assert!(session.iter().any(|a| a == expected), "{session:?}");
+        let btw = codex_btw_runtime_args_with_excluded_env(Path::new("/tmp/repo"), &excluded);
+        assert!(btw.iter().any(|a| a == expected), "{btw:?}");
     }
 
     #[test]
@@ -5252,6 +5322,7 @@ X-Invalid = "123_BAD"
 
         let excluded = CodexShellExclusions {
             names: excluded,
+            user_globs: Vec::new(),
             force_default_excludes: false,
         };
         let args = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);

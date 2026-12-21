@@ -1574,7 +1574,7 @@ mod tests {
             .expect("ok");
         assert_eq!(first_out, synthetic);
 
-        // Now write the second half of the split stdout line — it MUST reassemble completely
+        // Now write the second half of the split stdout line: it MUST reassemble completely
         // with zero lost prefix bytes!
         writer.write_all(second_half.as_bytes()).await.unwrap();
         writer.flush().await.unwrap();

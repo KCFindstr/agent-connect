@@ -71,8 +71,9 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "JDK_JAVA_OPTIONS",
     "_JAVA_OPTIONS",
     // Git repository selection and config injection: a daemon started from a Git hook or an IDE
-    // shell must never point an agent's `git` at another repository, index or config (the same
-    // names `acr-daemon`'s `git_actions::history::SCRUBBED_ENV` clears).
+    // shell must never point an agent's `git` at another repository, index or config. This list
+    // overlaps with, but is not the same as, `acr-daemon`'s `git_actions::history::SCRUBBED_ENV`
+    // (which also clears pager, SSH, askpass and trace variables for its own `git log` calls).
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
