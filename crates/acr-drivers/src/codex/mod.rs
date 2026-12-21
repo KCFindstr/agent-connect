@@ -4676,9 +4676,9 @@ fn read_user_codex_config_toml(codex_home: &Path) -> Result<Option<String>, ()> 
 }
 
 /// What a Codex launch hides from its tool shells: the provider credential names set in the
-/// child's environment, and whether to force Codex's built-in `*KEY*` / `*SECRET*` / `*TOKEN*`
-/// default excludes back on because the user's `config.toml` exists but could not be read, so
-/// its custom provider keys are unknown (fail closed).
+/// child's environment, and whether to restrict tool shells to Codex's `core` env (`HOME`,
+/// `PATH`, ...) because the user's `config.toml` exists but could not be read, so its custom
+/// provider keys (any name, e.g. `PROXY_AUTH`) are unknown (fail closed).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct CodexShellExclusions {
     names: Vec<String>,
@@ -4848,10 +4848,7 @@ fn codex_runtime_args_with_excluded_env(
         exclude_arg,
     ];
     if extra_excluded_env.force_default_excludes {
-        args.extend([
-            "-c".into(),
-            "shell_environment_policy.ignore_default_excludes=false".into(),
-        ]);
+        args.extend(["-c".into(), "shell_environment_policy.inherit=core".into()]);
     }
     // Preserve user-level hooks, plugins, and MCPs, while applying Codex's native project trust
     // level (`untrusted` for untrusted workspaces so repo `.codex/` configs cannot affect the
@@ -5115,7 +5112,9 @@ env_key = "NOT_A_PROVIDER_KEY"
 
     #[test]
     fn codex_unreadable_user_config_fails_closed_on_tool_shell_excludes() {
-        let home = std::env::temp_dir().join(format!("acr-codex-config-{}", uuid::Uuid::new_v4()));
+        let temp =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let home = temp.join(format!("acr-codex-config-{}", uuid::Uuid::new_v4()));
         // No home, or a home without `config.toml`: a normal OAuth user, nothing extra.
         assert_eq!(read_user_codex_config_toml(&home), Ok(None));
         std::fs::create_dir(&home).unwrap();
@@ -5137,7 +5136,7 @@ env_key = "NOT_A_PROVIDER_KEY"
             names: Vec::new(),
             force_default_excludes: true,
         };
-        let policy = "shell_environment_policy.ignore_default_excludes=false";
+        let policy = "shell_environment_policy.inherit=core";
         let session =
             codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &fail_closed);
         assert!(session.iter().any(|a| a == policy));
@@ -5181,7 +5180,7 @@ env_key = "NOT_A_PROVIDER_KEY"
         assert!(btw.iter().any(|a| a == exclude));
         assert!(!session
             .iter()
-            .any(|a| a.contains("ignore_default_excludes")));
+            .any(|a| a.contains("shell_environment_policy.inherit")));
 
         let none_excluded = collect_codex_provider_secret_names_from(None, |k| {
             (k == "OPENAI_BASE_URL").then(|| "https://proxy.example/v1".to_string())

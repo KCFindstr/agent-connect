@@ -71,19 +71,30 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
 
-/// Provider credentials Claude Code reads from its inherited environment: direct API key, gateway
-/// token, Microsoft Foundry key, OAuth token, Bedrock (AWS secret, session and bearer tokens) and
-/// Vertex (Google service-account file). When one is set, Claude Code must strip them from its
-/// Bash, hook, and MCP subprocesses.
+/// Provider credentials Claude Code always reads from its inherited environment: direct API key,
+/// gateway token, Microsoft Foundry key and OAuth token. When one is set, Claude Code must strip
+/// them from its Bash, hook, and MCP subprocesses.
 const CLAUDE_CREDENTIAL_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_FOUNDRY_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "GOOGLE_APPLICATION_CREDENTIALS",
+];
+/// Cloud credentials that are only Claude Code's when its provider switch is on, so ordinary
+/// AWS / GCP shell credentials do not turn on the scrub for an OAuth session.
+const CLAUDE_PROVIDER_SWITCHED_CREDENTIAL_ENV_KEYS: &[(&str, &[&str])] = &[
+    (
+        "CLAUDE_CODE_USE_BEDROCK",
+        &[
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+        ],
+    ),
+    (
+        "CLAUDE_CODE_USE_VERTEX",
+        &["GOOGLE_APPLICATION_CREDENTIALS"],
+    ),
 ];
 /// Claude Code removes provider credentials from the environment of every subprocess it spawns.
 const CLAUDE_SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
@@ -122,9 +133,17 @@ where
             env.insert("CLAUDE_CONFIG_DIR".to_string(), RedactedSecret::new(dir));
         }
     }
-    let has_credentials = CLAUDE_CREDENTIAL_ENV_KEYS
-        .iter()
-        .any(|key| lookup(key).is_some_and(|value| !value.is_empty()));
+    let is_set = |key: &str| lookup(key).is_some_and(|value| !value.is_empty());
+    let is_truthy = |key: &str| {
+        lookup(key).is_some_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        })
+    };
+    let has_credentials = CLAUDE_CREDENTIAL_ENV_KEYS.iter().any(|key| is_set(key))
+        || CLAUDE_PROVIDER_SWITCHED_CREDENTIAL_ENV_KEYS
+            .iter()
+            .any(|(switch, keys)| is_truthy(switch) && keys.iter().any(|key| is_set(key)));
     if has_credentials {
         env.insert(
             CLAUDE_SUBPROCESS_ENV_SCRUB.to_string(),
@@ -3668,6 +3687,25 @@ mod attachment_frame_tests {
                 "{key}"
             );
         }
+        for &(switch, keys) in CLAUDE_PROVIDER_SWITCHED_CREDENTIAL_ENV_KEYS {
+            for &key in keys {
+                // An unrelated AWS / GCP shell credential alone leaves an OAuth session alone.
+                for off in [None, Some("0"), Some("false"), Some("")] {
+                    let mut host = vec![(key, "cloud-secret")];
+                    host.extend(off.map(|v| (switch, v)));
+                    assert!(collect_from_host(&host).is_empty(), "{key} {off:?}");
+                }
+                for on in ["1", "true", "YES"] {
+                    let env = collect_from_host(&[(key, "cloud-secret"), (switch, on)]);
+                    assert!(!env.contains_key(key), "{key}");
+                    assert_eq!(
+                        exposed(&env, CLAUDE_SUBPROCESS_ENV_SCRUB),
+                        Some("1"),
+                        "{key} {on}"
+                    );
+                }
+            }
+        }
         let blank = collect_from_host(&[
             ("ANTHROPIC_API_KEY", ""),
             ("ANTHROPIC_BASE_URL", "https://proxy.example"),
@@ -3699,6 +3737,9 @@ mod attachment_frame_tests {
         // gets, so a blank first spelling must not hide the credential.
         if cfg!(windows) {
             let mut request = super::project_settings_tests::request();
+            request
+                .env_allowlist
+                .insert("CLAUDE_CODE_USE_BEDROCK".into(), RedactedSecret::new("1"));
             request
                 .env_allowlist
                 .insert("AWS_BEARER_TOKEN_BEDROCK".into(), RedactedSecret::new(""));
