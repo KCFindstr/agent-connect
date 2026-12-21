@@ -389,7 +389,8 @@ export function usePersonaSync(): void {
         // A newer choice made meanwhile is still to be sent. Without settings the name is unknown,
         // so keep the seat pending and let the effect replan once they load.
         if (stored && !settings) now.touch(seatId);
-        else if (stored && now.pendingAvatarSeats.has(seatId)) now.touch(seatId);
+        // Held by an appearance change: leave pending as it is, so an automatic upload never turns into a choice.
+        else if (stored && now.pendingAvatarSeats.has(seatId)) return;
         else if (stored && latest && settings && planPersonaUploads(now, latest, now.pending, settings.preferredUserName ?? "").some((upload) => upload.seatId === seatId)) now.touch(seatId);
         else now.settle(seatId);
         if (!stored && chosen) sent.current.delete(seatId);

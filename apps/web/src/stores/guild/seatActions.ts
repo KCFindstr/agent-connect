@@ -146,11 +146,12 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     const snapshot = get().snapshot;
     let currentId: string | null;
     let strength: PersonaStrength | undefined;
+    const record = snapshot?.seatPersonas && Object.hasOwn(snapshot.seatPersonas, seatId) ? snapshot.seatPersonas[seatId] : undefined;
+    // An unsent local copy never outranks the daemon's removal.
+    if (!personas.pending.has(seatId) && record && record.persona === null) return;
     if (Object.hasOwn(personas.seats, seatId)) {
       currentId = assignmentFor(personas, seatId).personaId;
     } else {
-      const record = snapshot?.seatPersonas && Object.hasOwn(snapshot.seatPersonas, seatId) ? snapshot.seatPersonas[seatId] : undefined;
-      if (record && record.persona === null) return;
       const carried = (findSeat(snapshot, seatId) as (SeatInstance & { persona?: { personaId: string; strength: PersonaStrength } | null }) | null)?.persona;
       const worn = record?.persona ?? carried ?? null;
       currentId = worn?.personaId ?? null;
@@ -500,6 +501,8 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     },
     updateSeat: (seatId, patch) => manageSeats((client) => client.updateSeat(seatId, patch)),
     setSeatAvatarFamily: async (seatId, family) => {
+      // One appearance change per seat at a time, so a second call can never release the first one's hold.
+      if (usePersonaStore.getState().pendingAvatarSeats.has(seatId)) return false;
       if (!capable("seatLifecycle", translateCurrent("agents.manage"))) return false;
       const prevSeat = findSeat(get().snapshot, seatId);
       const prevFamily = prevSeat ? resolvePortraitFamily(seatVisualFamily(prevSeat)) : null;

@@ -306,6 +306,20 @@ async function personaRecordTests(
     assert(await change("gemini"), "the appearance change applies");
     assert(calls.join() === `${SEAT}:gemini` && local() === undefined && !isPending(), "an explicitly removed persona stays removed");
   });
+  // A stale, unsent local copy of the default does not outrank the daemon's removal.
+  await withGuild(seatOf({}), records(null, 4), async () => {
+    usePersonaStore.setState({ seats: { [SEAT]: { personaId: DEFAULT_PERSONA_ID.gpt, strength: "normal" } }, pending: new Set() });
+    await change("gemini");
+    assert(local()?.personaId === DEFAULT_PERSONA_ID.gpt && !isPending(), "a cached local default stays removed when the daemon removed it");
+  });
+  // A second change while the first is in flight is refused and sends nothing; the first still releases the hold.
+  await withGuild(seatOf({}), {}, async (calls) => {
+    empty();
+    const first = change("gemini");
+    assert(!(await change("claude")), "a concurrent appearance change on the same seat is refused");
+    assert(await first, "the first appearance change still applies");
+    assert(calls.join() === `${SEAT}:gemini` && usePersonaStore.getState().pendingAvatarSeats.size === 0, "only the first change reaches updateSeat and its hold is released");
+  });
   // A stored default keeps the daemon's strength, so an off persona is not switched back on.
   for (const strength of ["off", "full"] as const) {
     await withGuild(seatOf({}), records(seatPersona(DEFAULT_PERSONA_ID.gpt, strength)), async () => {
