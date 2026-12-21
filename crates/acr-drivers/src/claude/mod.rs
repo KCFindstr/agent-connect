@@ -71,33 +71,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
 
-/// Documented Claude Code third-party / API-compatible environment variables forwarded exclusively
-/// to `ClaudeCodeDriver` child processes (never globally via `BASE_ENV_ALLOWLIST`).
-const CLAUDE_PROVIDER_ENV_KEYS: &[&str] = &[
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-];
-
-const CLAUDE_BEDROCK_ENV_KEYS: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"];
-const CLAUDE_VERTEX_ENV_KEYS: &[&str] = &["CLOUD_ML_REGION", "ANTHROPIC_VERTEX_PROJECT_ID"];
-const CLAUDE_FOUNDRY_ENV_KEYS: &[&str] = &[
-    "ANTHROPIC_FOUNDRY_RESOURCE",
-    "ANTHROPIC_FOUNDRY_BASE_URL",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-];
-/// Forwarded credentials that Claude Code must strip from its Bash, hook, and MCP subprocesses.
+/// Provider credentials Claude Code reads from its inherited environment (direct API key, gateway
+/// token, Microsoft Foundry key). When one is set, Claude Code must strip them from its Bash,
+/// hook, and MCP subprocesses.
 const CLAUDE_CREDENTIAL_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -122,62 +98,26 @@ pub(crate) fn resolve_claude_config_dir() -> Option<PathBuf> {
         .or_else(|| crate::home::os_home_dir().map(|home| home.join(".claude")))
 }
 
-fn env_flag_enabled(value: Option<&RedactedSecret>) -> bool {
-    value.is_some_and(|secret| {
-        let trimmed = secret.expose_secret().trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-    })
-}
-
+/// The harness extras every Claude Code launch forces. Host provider variables (`ANTHROPIC_*`,
+/// Bedrock, Vertex, Foundry) are already inherited by default, so this only adds:
+/// - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` whenever a provider credential is set and non-empty,
+///   so Claude Code's own Bash, hook and MCP subprocesses never see it;
+/// - an absolute `CLAUDE_CONFIG_DIR`, so the CLI reads the same config dir every launch and
+///   transcript lookup agree on. A relative one is never forwarded (nor inherited).
 pub(crate) fn collect_claude_provider_env_from<F>(lookup: F) -> BTreeMap<String, RedactedSecret>
 where
     F: Fn(&str) -> Option<String>,
 {
     let mut env = BTreeMap::new();
-    for &key in CLAUDE_PROVIDER_ENV_KEYS {
-        if let Some(val) = lookup(key) {
-            if !val.contains('\0') && (!val.is_empty() || key == "ANTHROPIC_API_KEY") {
-                env.insert(key.to_string(), RedactedSecret::new(val));
-            }
-        }
-    }
-    if env_flag_enabled(env.get("CLAUDE_CODE_USE_BEDROCK")) {
-        for &key in CLAUDE_BEDROCK_ENV_KEYS {
-            if let Some(val) = lookup(key) {
-                if !val.is_empty() && !val.contains('\0') {
-                    env.insert(key.to_string(), RedactedSecret::new(val));
-                }
-            }
-        }
-    }
-    if env_flag_enabled(env.get("CLAUDE_CODE_USE_VERTEX")) {
-        for &key in CLAUDE_VERTEX_ENV_KEYS {
-            if let Some(val) = lookup(key) {
-                if !val.is_empty() && !val.contains('\0') {
-                    env.insert(key.to_string(), RedactedSecret::new(val));
-                }
-            }
-        }
-    }
-    if env_flag_enabled(env.get("CLAUDE_CODE_USE_FOUNDRY")) {
-        for &key in CLAUDE_FOUNDRY_ENV_KEYS {
-            if let Some(val) = lookup(key) {
-                if !val.is_empty() && !val.contains('\0') {
-                    env.insert(key.to_string(), RedactedSecret::new(val));
-                }
-            }
-        }
-    }
     if let Some(dir) = lookup("CLAUDE_CONFIG_DIR") {
         if !dir.contains('\0') && valid_claude_config_dir(dir.as_ref()).is_some() {
             env.insert("CLAUDE_CONFIG_DIR".to_string(), RedactedSecret::new(dir));
         }
     }
-    let forwards_credentials = CLAUDE_CREDENTIAL_ENV_KEYS.iter().any(|key| {
-        env.get(*key)
-            .is_some_and(|secret| !secret.expose_secret().is_empty())
-    });
-    if forwards_credentials {
+    let has_credentials = CLAUDE_CREDENTIAL_ENV_KEYS
+        .iter()
+        .any(|key| lookup(key).is_some_and(|value| !value.is_empty()));
+    if has_credentials {
         env.insert(
             CLAUDE_SUBPROCESS_ENV_SCRUB.to_string(),
             RedactedSecret::new("1"),
@@ -203,19 +143,34 @@ fn claude_session_env(
         "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
         RedactedSecret::new("1"),
     );
-    (environment, collect_claude_provider_env())
+    // A seat override replaces the inherited value, so it decides what the CLI really gets.
+    let claude_env = collect_claude_provider_env_from(|key| {
+        request
+            .env_allowlist
+            .iter()
+            .find(|(name, _)| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(key)
+                } else {
+                    name.as_str() == key
+                }
+            })
+            .map(|(_, value)| value.expose_secret().to_string())
+            .or_else(|| std::env::var(key).ok())
+    });
+    (environment, claude_env)
 }
 
 fn should_probe_claude_usage(
     usage_requested: bool,
     status: Option<&Value>,
-    claude_env: &BTreeMap<String, RedactedSecret>,
+    anthropic_base_url: Option<&str>,
 ) -> bool {
     if !usage_requested && status.is_none() {
         return false;
     }
-    if let Some(base_url) = claude_env.get("ANTHROPIC_BASE_URL") {
-        let trimmed = base_url.expose_secret().trim().trim_end_matches('/');
+    if let Some(base_url) = anthropic_base_url {
+        let trimmed = base_url.trim().trim_end_matches('/');
         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("https://api.anthropic.com") {
             return false;
         }
@@ -356,6 +311,9 @@ impl ClaudeCodeDriver {
         } else {
             collect_claude_provider_env()
         };
+        // Both probe kinds inherit the host's `ANTHROPIC_BASE_URL`, so a 3P endpoint skips the
+        // subscription usage request either way.
+        let anthropic_base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
         let auth_args = ["auth", "status", "--json"];
         let verified_status = if !isolated {
             let status =
@@ -470,8 +428,11 @@ impl ClaudeCodeDriver {
                     "Claude initialize missing commands or models".into(),
                 ));
             }
-            let should_fetch_usage =
-                should_probe_claude_usage(usage_requested, verified_status.as_ref(), &claude_env);
+            let should_fetch_usage = should_probe_claude_usage(
+                usage_requested,
+                verified_status.as_ref(),
+                anthropic_base_url.as_deref(),
+            );
             if !should_fetch_usage {
                 return Ok((init, Value::Null));
             }
@@ -3285,7 +3246,7 @@ mod project_settings_tests {
     use acr_core::domain::{AutonomyMode, CollaborationMode};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    fn request() -> DriverLaunchRequest {
+    pub(super) fn request() -> DriverLaunchRequest {
         DriverLaunchRequest {
             connection_id: "connection".into(),
             seat_id: "seat".into(),
@@ -3689,45 +3650,47 @@ mod attachment_frame_tests {
     }
 
     #[test]
-    fn claude_forwarded_credentials_turn_on_subprocess_env_scrub() {
-        for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+    fn claude_inherited_credentials_turn_on_subprocess_env_scrub() {
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+        ] {
             let env = collect_from_host(&[(key, "sk-secret")]);
-            assert_eq!(exposed(&env, key), Some("sk-secret"));
-            assert_eq!(exposed(&env, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"), "{key}");
+            // The credential itself is inherited by default, never copied into the extras.
+            assert!(!env.contains_key(key), "{key}");
+            assert_eq!(
+                exposed(&env, CLAUDE_SUBPROCESS_ENV_SCRUB),
+                Some("1"),
+                "{key}"
+            );
         }
         let blank = collect_from_host(&[
             ("ANTHROPIC_API_KEY", ""),
             ("ANTHROPIC_BASE_URL", "https://proxy.example"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+            ("ANTHROPIC_FOUNDRY_RESOURCE", "my-resource"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("AWS_REGION", "us-east-1"),
         ]);
-        assert_eq!(exposed(&blank, "ANTHROPIC_API_KEY"), Some(""));
-        assert!(!blank.contains_key(CLAUDE_SUBPROCESS_ENV_SCRUB));
+        assert!(blank.is_empty(), "no credential, no scrub: {blank:?}");
         assert!(collect_from_host(&[]).is_empty());
     }
 
     #[test]
-    fn claude_foundry_provider_vars_forward_only_when_foundry_is_on() {
-        let foundry = [
-            ("ANTHROPIC_FOUNDRY_RESOURCE", "my-resource"),
-            ("ANTHROPIC_FOUNDRY_BASE_URL", "https://my-resource.services.ai.azure.com"),
-            ("ANTHROPIC_FOUNDRY_API_KEY", "foundry-secret"),
-        ];
-        let off = collect_from_host(&foundry);
-        assert!(off.is_empty());
-
-        let mut on_host = foundry.to_vec();
-        on_host.push(("CLAUDE_CODE_USE_FOUNDRY", "true"));
-        let on = collect_from_host(&on_host);
-        for (key, value) in foundry {
-            assert_eq!(exposed(&on, key), Some(value));
-        }
-        assert_eq!(exposed(&on, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"));
-
-        let keyless = collect_from_host(&[
-            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
-            ("ANTHROPIC_FOUNDRY_RESOURCE", "my-resource"),
-        ]);
-        assert_eq!(exposed(&keyless, "ANTHROPIC_FOUNDRY_RESOURCE"), Some("my-resource"));
-        assert!(!keyless.contains_key(CLAUDE_SUBPROCESS_ENV_SCRUB));
+    fn claude_seat_override_credentials_also_turn_on_the_scrub() {
+        let mut request = super::project_settings_tests::request();
+        request.env_allowlist.insert(
+            "ANTHROPIC_AUTH_TOKEN".into(),
+            RedactedSecret::new("sk-seat-token"),
+        );
+        let (environment, claude_env) = claude_session_env(&request);
+        assert_eq!(
+            exposed(&environment, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"),
+            Some("1")
+        );
+        assert_eq!(exposed(&claude_env, CLAUDE_SUBPROCESS_ENV_SCRUB), Some("1"));
+        assert!(!claude_env.contains_key("ANTHROPIC_AUTH_TOKEN"));
     }
 
     #[test]
@@ -3747,49 +3710,22 @@ mod attachment_frame_tests {
             let env = collect_from_host(&[("CLAUDE_CONFIG_DIR", relative)]);
             assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{relative:?}");
             assert_eq!(valid_claude_config_dir(relative.as_ref()), None);
+            // Neither inheritance nor a seat override hands a relative one to the CLI.
+            let seat = BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                RedactedSecret::new(relative),
+            )]);
+            let child = crate::process::build_sanitized_env_from(
+                vec![("CLAUDE_CONFIG_DIR".into(), relative.into())],
+                4200,
+                &seat,
+            );
+            assert!(!child.contains_key("CLAUDE_CONFIG_DIR"), "{relative:?}");
         }
     }
 
     #[test]
-    fn claude_provider_env_collector_and_usage_gate_support_third_party_apis() {
-        let host = BTreeMap::from([
-            ("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic"),
-            ("ANTHROPIC_AUTH_TOKEN", "sk-deepseek-token"),
-            ("ANTHROPIC_API_KEY", ""),
-            ("ANTHROPIC_MODEL", "deepseek-chat"),
-            ("CLAUDE_CODE_USE_BEDROCK", "1"),
-            ("AWS_REGION", "us-east-1"),
-            ("CLOUD_ML_REGION", "us-central1"),
-            ("OPENAI_API_KEY", "sk-should-not-leak-to-claude"),
-        ]);
-        let collected = collect_claude_provider_env_from(|k| host.get(k).map(|v| (*v).to_string()));
-        assert_eq!(
-            collected
-                .get("ANTHROPIC_BASE_URL")
-                .map(RedactedSecret::expose_secret),
-            Some("https://api.deepseek.com/anthropic")
-        );
-        assert_eq!(
-            collected
-                .get("ANTHROPIC_AUTH_TOKEN")
-                .map(RedactedSecret::expose_secret),
-            Some("sk-deepseek-token")
-        );
-        assert_eq!(
-            collected
-                .get("ANTHROPIC_API_KEY")
-                .map(RedactedSecret::expose_secret),
-            Some("")
-        );
-        assert_eq!(
-            collected
-                .get("AWS_REGION")
-                .map(RedactedSecret::expose_secret),
-            Some("us-east-1")
-        );
-        assert!(!collected.contains_key("CLOUD_ML_REGION"));
-        assert!(!collected.contains_key("OPENAI_API_KEY"));
-
+    fn claude_usage_gate_skips_third_party_and_api_key_endpoints() {
         let sub_status = json!({
             "loggedIn": true,
             "authMethod": "claudeai",
@@ -3803,26 +3739,28 @@ mod attachment_frame_tests {
             "loggedIn": true,
             "authMethod": "oauth_token"
         });
+        assert!(should_probe_claude_usage(false, Some(&sub_status), None));
         assert!(should_probe_claude_usage(
-            false,
+            true,
             Some(&sub_status),
-            &BTreeMap::new()
+            Some("https://api.anthropic.com/")
         ));
         assert!(!should_probe_claude_usage(
             true,
             Some(&sub_status),
-            &collected
+            Some("https://api.deepseek.com/anthropic")
         ));
         assert!(!should_probe_claude_usage(
             true,
             Some(&api_key_status),
-            &BTreeMap::new()
+            None
         ));
         assert!(!should_probe_claude_usage(
             true,
             Some(&token_no_sub_status),
-            &BTreeMap::new()
+            None
         ));
+        assert!(!should_probe_claude_usage(false, None, None));
     }
 
     #[test]

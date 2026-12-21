@@ -358,15 +358,7 @@ impl CodexDriver {
                 &quota,
                 models.as_ref(),
                 config.as_ref(),
-                |key| {
-                    codex_env.keys().any(|existing| {
-                        if cfg!(windows) {
-                            existing.eq_ignore_ascii_case(key)
-                        } else {
-                            existing == key
-                        }
-                    })
-                },
+                codex_child_has_env,
             );
             details.smart_approval = codex_smart_approval(&init.user_agent);
             if cfg!(windows) {
@@ -4605,7 +4597,8 @@ async fn refuse_unhandled_codex_requests(
     }
 }
 
-const CODEX_STATIC_PROVIDER_ENV_KEYS: &[&str] = &["OPENAI_BASE_URL", "OPENAI_API_KEY"];
+/// The built-in OpenAI provider's credential, read by Codex from its inherited environment.
+const CODEX_OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 const MAX_USER_CODEX_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Resolves a Codex home: an absolute, non-empty host `CODEX_HOME`, otherwise the OS account
@@ -4693,46 +4686,34 @@ pub(crate) fn parse_codex_provider_env_keys(config_toml: &str) -> Vec<String> {
     out
 }
 
-/// Collects Codex-scoped third-party provider env vars from host environment:
-/// - `OPENAI_BASE_URL` / `OPENAI_API_KEY` (strictly scoped to `CodexDriver`)
-/// - exact `env_key` and `env_http_headers` variable names configured in the user's own `config.toml`
-/// Returns `(forwarded_env, secret_key_names_to_exclude_from_tool_shells)`. A forwarded
-/// `OPENAI_API_KEY` is always excluded too: Codex itself needs it, its tool shells never do.
-pub(crate) fn collect_codex_provider_env_from<F>(
+/// Names of the provider credentials Codex reads from its inherited environment that are set
+/// (non-empty) for this launch: `OPENAI_API_KEY` plus every validated `env_key` /
+/// `env_http_headers` name in the user's own `config.toml`. Host provider variables reach Codex
+/// by default; Codex itself needs these, its tool shells never do, so every launch lists them in
+/// `shell_environment_policy.exclude`.
+pub(crate) fn collect_codex_provider_secret_names_from<F>(
     config_toml: Option<&str>,
     lookup: F,
-) -> (BTreeMap<String, RedactedSecret>, Vec<String>)
+) -> Vec<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut env = BTreeMap::new();
-    let mut custom_keys = Vec::new();
-    for &key in CODEX_STATIC_PROVIDER_ENV_KEYS {
-        if let Some(val) = lookup(key) {
-            if !val.is_empty() && !val.contains('\0') {
-                env.insert(key.to_string(), RedactedSecret::new(val));
-                if key == "OPENAI_API_KEY" {
-                    custom_keys.push(key.to_string());
-                }
-            }
-        }
-    }
+    let mut names = vec![CODEX_OPENAI_API_KEY_ENV.to_string()];
     if let Some(toml_text) = config_toml {
         for key in parse_codex_provider_env_keys(toml_text) {
-            if let Some(val) = lookup(&key) {
-                if !val.is_empty() && !val.contains('\0') {
-                    env.insert(key.clone(), RedactedSecret::new(val));
-                    if !custom_keys.contains(&key) {
-                        custom_keys.push(key);
-                    }
-                }
+            if !names.contains(&key) {
+                names.push(key);
             }
         }
     }
-    (env, custom_keys)
+    names.retain(|key| lookup(key).is_some_and(|value| !value.is_empty()));
+    names
 }
 
-/// `env_allowlist` is the seat's own overrides (empty for probes and `/btw`, which have none).
+/// The Codex launch's harness extras and tool-shell exclusions. Provider variables are inherited,
+/// so the only extra is a forced, absolute `CODEX_HOME` when the seat's or host's value would not
+/// resolve to the home whose `config.toml` was read. `env_allowlist` is the seat's own overrides
+/// (empty for probes and `/btw`, which have none); a seat value replaces the inherited one.
 fn collect_codex_provider_env(
     env_allowlist: &BTreeMap<String, RedactedSecret>,
 ) -> (BTreeMap<String, RedactedSecret>, Vec<String>) {
@@ -4742,12 +4723,30 @@ fn collect_codex_provider_env(
         crate::home::os_home_dir,
     );
     let config_toml = codex_home.as_deref().and_then(read_user_codex_config_toml);
-    let (mut env, excluded) =
-        collect_codex_provider_env_from(config_toml.as_deref(), |key| std::env::var(key).ok());
+    let excluded = collect_codex_provider_secret_names_from(config_toml.as_deref(), |key| {
+        env_allowlist
+            .iter()
+            .find(|(name, _)| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(key)
+                } else {
+                    name.as_str() == key
+                }
+            })
+            .map(|(_, value)| value.expose_secret().to_string())
+            .or_else(|| std::env::var(key).ok())
+    });
+    let mut env = BTreeMap::new();
     if let Some(home) = forced_home {
         env.insert("CODEX_HOME".to_string(), RedactedSecret::new(home));
     }
     (env, excluded)
+}
+
+/// Whether a probe's Codex child has `key` set: inherited from the daemon, non-empty, and not
+/// dropped by the child-environment blocklist.
+fn codex_child_has_env(key: &str) -> bool {
+    !crate::process::is_blocked_env_key(key) && std::env::var(key).is_ok_and(|v| !v.is_empty())
 }
 
 /// The session launch's app-server args plus the provider env it forwards, shared by
@@ -5079,28 +5078,43 @@ env_key = "NOT_A_PROVIDER_KEY"
     }
 
     #[test]
-    fn codex_forwarded_openai_api_key_is_excluded_from_tool_shells() {
+    fn codex_inherited_openai_api_key_is_excluded_from_tool_shells() {
         let host = BTreeMap::from([
             ("OPENAI_API_KEY", "sk-openai-secret"),
             ("OPENAI_BASE_URL", "https://proxy.example/v1"),
         ]);
-        let (env, excluded) =
-            collect_codex_provider_env_from(None, |k| host.get(k).map(|v| (*v).to_string()));
+        let excluded = collect_codex_provider_secret_names_from(None, |k| {
+            host.get(k).map(|v| (*v).to_string())
+        });
+        assert_eq!(excluded, vec!["OPENAI_API_KEY"]);
+        // Codex itself inherits both by default; only tool shells lose the key.
+        let child = crate::process::build_sanitized_env_from(
+            host.iter().map(|(k, v)| ((*k).into(), (*v).into())),
+            4990,
+            &BTreeMap::new(),
+        );
         assert_eq!(
-            env.get("OPENAI_API_KEY").map(RedactedSecret::expose_secret),
+            child.get("OPENAI_API_KEY").map(String::as_str),
             Some("sk-openai-secret")
         );
-        assert_eq!(excluded, vec!["OPENAI_API_KEY"]);
+        assert_eq!(
+            child.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://proxy.example/v1")
+        );
         let exclude = r#"shell_environment_policy.exclude=["ACR_*","OPENAI_API_KEY"]"#;
         let session = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
         assert!(session.iter().any(|a| a == exclude));
         let btw = codex_btw_runtime_args_with_excluded_env(Path::new("/tmp/repo"), &excluded);
         assert!(btw.iter().any(|a| a == exclude));
 
-        let (_, none_excluded) = collect_codex_provider_env_from(None, |k| {
+        let none_excluded = collect_codex_provider_secret_names_from(None, |k| {
             (k == "OPENAI_BASE_URL").then(|| "https://proxy.example/v1".to_string())
         });
         assert!(none_excluded.is_empty());
+        let blank = collect_codex_provider_secret_names_from(None, |k| {
+            (k == "OPENAI_API_KEY").then(String::new)
+        });
+        assert!(blank.is_empty());
     }
 
     #[test]
@@ -5132,20 +5146,23 @@ X-Invalid = "123_BAD"
             ("OPENAI_BASE_URL", "https://proxy.example/v1"),
             ("ANTHROPIC_API_KEY", "sk-ant-should-not-forward"),
         ]);
-        let (env, excluded) =
-            collect_codex_provider_env_from(Some(toml), |k| host.get(k).map(|v| (*v).to_string()));
+        let excluded = collect_codex_provider_secret_names_from(Some(toml), |k| {
+            host.get(k).map(|v| (*v).to_string())
+        });
+        assert_eq!(excluded, vec!["DEEPSEEK_API_KEY", "OPENROUTER_REFERER"]);
+        let child = crate::process::build_sanitized_env_from(
+            host.iter().map(|(k, v)| ((*k).into(), (*v).into())),
+            4990,
+            &BTreeMap::new(),
+        );
         assert_eq!(
-            env.get("DEEPSEEK_API_KEY")
-                .map(RedactedSecret::expose_secret),
+            child.get("DEEPSEEK_API_KEY").map(String::as_str),
             Some("sk-ds-123")
         );
         assert_eq!(
-            env.get("OPENAI_BASE_URL")
-                .map(RedactedSecret::expose_secret),
-            Some("https://proxy.example/v1")
+            child.get("OPENROUTER_REFERER").map(String::as_str),
+            Some("https://example.com")
         );
-        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
-        assert_eq!(excluded, vec!["DEEPSEEK_API_KEY", "OPENROUTER_REFERER"]);
 
         let args = codex_runtime_args_with_excluded_env(Path::new("/tmp/repo"), false, &excluded);
         assert!(args.iter().any(|a| {

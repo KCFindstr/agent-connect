@@ -1,11 +1,16 @@
-//! Supervised child-process spawning, strict POSITIVE environment allowlisting (`P0.7`),
-//! redacted async `stderr` draining, and zero-escape OS process-tree containment (`P0.2`).
+//! Supervised child-process spawning, default-inherit environment with a security blocklist
+//! (`P0.7`), redacted async `stderr` draining, and zero-escape OS process-tree containment (`P0.2`).
 //!
 //! Security & containment invariants (`production_design_spec.md` §5.2, §6.1, Gates `G1`, `G8`):
-//! - **Positive Environment Allowlist (`P0.7`):** Clears all inherited variables, restores only
-//!   minimal OS runtime keys (no proxies by default, no loader/interpreter hooks like `LD_PRELOAD`
-//!   or `NODE_OPTIONS`, no BYOK API keys, no `ACR_*` secrets!), and accepts only explicitly
-//!   allowlisted per-seat override keys.
+//! - **Default-Inherit Environment Blocklist (`P0.7`):** Children inherit the daemon's whole
+//!   environment, so proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and
+//!   their lowercase forms), `SSL_CERT_FILE` / `SSL_CERT_DIR` / `NODE_EXTRA_CA_CERTS`, and
+//!   third-party API provider variables reach every CLI unchanged. One blocklist
+//!   ([`is_blocked_env_key`]) drops daemon-internal `ACR_*` values and dynamic loader,
+//!   interpreter and shell injection hooks (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`,
+//!   `BASH_ENV`, ...) from host inheritance, per-seat overrides and harness extras alike, and a
+//!   relative `CODEX_HOME` / `CLAUDE_CONFIG_DIR` is never handed on. The Claude and Codex drivers
+//!   keep inherited provider credentials out of their agents' tool shells.
 //! - **Windows Pre-Execution Job Object Containment (`P0.2`):** Spawns via `CreateProcessW` with
 //!   `CREATE_SUSPENDED | CREATE_NO_WINDOW` and unique overlapped Named Pipe stdio handles, binds
 //!   the owned `PROCESS_INFORMATION.hProcess` directly to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
@@ -39,97 +44,37 @@ use crate::protocol::{DriverError, DriverResult, ProcessTreeTerminationProof};
 /// Bounded stderr ring buffer capacity (`64 KiB`, fits 16 KiB `agy` OAuth URLs cleanly).
 pub const STDERR_RING_CAPACITY: usize = 64 * 1024;
 
-/// Minimal baseline host environment keys forwarded to native CLI seats (`P0.7`).
-/// Deliberately excludes proxies, loader hooks (`LD_PRELOAD`, `NODE_OPTIONS`), BYOK keys, and `ACR_*`.
-const BASE_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "Path",
-    "PATHEXT",
-    "SYSTEMROOT",
-    "SystemRoot",
-    "SYSTEMDRIVE",
-    "SystemDrive",
-    "PROGRAMDATA",
-    "ProgramData",
-    "WINDIR",
-    "COMSPEC",
-    "HOME",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "LANG",
-    "LC_ALL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "UV_CACHE_DIR",
-    "PNPM_HOME",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    // Non-secret Windows system locations and identity names. Browser discovery
-    // (`%ProgramFiles%\Google\Chrome`, `%ProgramFiles(x86)%\Microsoft\Edge`), PowerShell module
-    // loading and many installers resolve paths through these; Windows matches them
-    // case-insensitively, so one spelling each is enough there.
-    "ProgramFiles",
-    "ProgramFiles(x86)",
-    "ProgramW6432",
-    "CommonProgramFiles",
-    "CommonProgramFiles(x86)",
-    "CommonProgramW6432",
-    "PUBLIC",
-    "OS",
-    "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS",
-    "USERNAME",
-    "USERDOMAIN",
-    "COMPUTERNAME",
-    "SESSIONNAME",
-    "PSModulePath",
-    // Codex home plus the local handles its bundled browser / computer use plugins read through
-    // `mcp_servers.*.env_vars`. They name a home folder, a pipe path and a pipe peer identity;
-    // none of them is a credential that grants access off this machine.
-    "CODEX_HOME",
-    "BROWSER_USE_ACCESS_EXECUTOR_ID",
-    "BROWSER_USE_ACCESS_PIPE_PATH",
-    "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
-    "CODEX_WINDOWS_REGISTERED_CORE",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
+/// Dynamic linker, interpreter start-up and shell start-up hooks that a child never inherits or
+/// receives (matched case-insensitively). Each one makes the CLI, or every shell and script it
+/// starts, load or run code named by the variable's value.
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "LD_PROFILE",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "RUBYOPT",
+    "PERL5OPT",
+    "PERL5LIB",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "IFS",
+    "CDPATH",
+    "ZDOTDIR",
 ];
 
-/// Strict positive allowlist of per-seat override env keys accepted into CLI child processes (`P0.7`).
-const OVERRIDE_ENV_ALLOWLIST: &[&str] = &[
-    "NO_COLOR",
-    "FORCE_COLOR",
-    "RUST_LOG",
-    "TZ",
-    "LANG",
-    "LC_ALL",
-    "TERM",
-    "COLORTERM",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
-    "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
-    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
-    "CODEX_HOME",
-];
+/// Name prefixes blocked the same way (case-insensitive): daemon-internal `ACR_*` secrets, tokens
+/// and ports, and the whole macOS loader `DYLD_*` family (`DYLD_INSERT_LIBRARIES`, ...).
+const BLOCKED_ENV_PREFIXES: &[&str] = &["ACR_", "DYLD_"];
+
+/// CLI home locations a child only gets as absolute paths. A relative (or empty) value would
+/// resolve against the child's working directory, which is often an untrusted repo, instead of
+/// the home the drivers resolved; the Codex and Claude drivers forward the resolved one.
+const ABSOLUTE_PATH_ENV_KEYS: &[&str] = &["CODEX_HOME", "CLAUDE_CONFIG_DIR"];
 
 /// Per-tree high-entropy environment marker injected into POSIX supervised process trees so
 /// escaped/reparented descendants remain attributable to their exact seat without global subreapers.
@@ -142,10 +87,57 @@ pub const PROCESS_TREE_TOKEN_ENV: &str = "ACR_PROCESS_TREE_TOKEN";
 /// outside the app keep updating as usual; other CLIs ignore the variable.
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
-/// Builds a strictly positive-allowlisted child environment (`P0.7`, Gate `G8`).
-/// Deduplicates keys case-insensitively on Windows so `CreateProcessW` never receives duplicate
-/// `PATH`/`Path` or `SYSTEMROOT`/`SystemRoot` entries, and strips any entry containing embedded NULs.
+/// The single security blocklist for child environments (`P0.7`), shared by host inheritance,
+/// per-seat overrides and harness-scoped extras. Rejects malformed names (empty, or containing
+/// NUL or `=`, which also drops the hidden Windows `=C:` drive-cwd entries), internal `ACR_*`
+/// values, and loader / interpreter / shell injection hooks. Everything else is allowed.
+pub fn is_blocked_env_key(key: &str) -> bool {
+    if key.is_empty() || key.contains('\0') || key.contains('=') {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    BLOCKED_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || BLOCKED_ENV_KEYS.contains(&upper.as_str())
+}
+
+/// Whether a value may not be handed to a child under `key`: values with embedded NULs, and
+/// non-absolute `CODEX_HOME` / `CLAUDE_CONFIG_DIR` values.
+fn is_unsafe_env_value(key: &str, value: &str) -> bool {
+    value.contains('\0')
+        || (ABSOLUTE_PATH_ENV_KEYS
+            .iter()
+            .any(|path_key| path_key.eq_ignore_ascii_case(key))
+            && !Path::new(value).is_absolute())
+}
+
+/// Inserts `key`, first dropping any other spelling of it on Windows, where names are
+/// case-insensitive and `CreateProcessW` must never receive both `PATH` and `Path`.
+pub(crate) fn set_child_env_var(env: &mut BTreeMap<String, String>, key: &str, value: String) {
+    #[cfg(windows)]
+    env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+    env.insert(key.to_string(), value);
+}
+
+/// Builds a child environment from the daemon's own environment (`P0.7`, Gate `G8`).
+/// See [`build_sanitized_env_from`] for the policy.
 pub fn build_sanitized_env(
+    port_base: u16,
+    overrides: &BTreeMap<String, RedactedSecret>,
+) -> BTreeMap<String, String> {
+    build_sanitized_env_from(std::env::vars_os(), port_base, overrides)
+}
+
+/// Builds a default-inherit child environment from `host` (`P0.7`, Gate `G8`):
+/// - Every host variable is inherited (proxies, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`, third-party
+///   provider keys, ...) except names rejected by [`is_blocked_env_key`], non-UTF-8 entries,
+///   values with embedded NULs, and non-absolute `CODEX_HOME` / `CLAUDE_CONFIG_DIR`.
+/// - On Windows, keys are deduplicated case-insensitively (the first spelling wins).
+/// - `PORT_BASE`, `PYTHONUTF8=1` and [`AGY_DISABLE_AUTO_UPDATE_ENV`] are always set.
+/// - Per-seat `overrides` go through the same checks and replace any inherited spelling.
+pub fn build_sanitized_env_from(
+    host: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
 ) -> BTreeMap<String, String> {
@@ -153,62 +145,54 @@ pub fn build_sanitized_env(
     #[cfg(windows)]
     let mut seen_upper = std::collections::HashSet::<String>::new();
 
-    for &key in BASE_ENV_ALLOWLIST {
+    for (key, val) in host {
+        let (Ok(key), Ok(val)) = (key.into_string(), val.into_string()) else {
+            continue;
+        };
+        if is_blocked_env_key(&key) || is_unsafe_env_value(&key, &val) {
+            continue;
+        }
         #[cfg(windows)]
         if !seen_upper.insert(key.to_ascii_uppercase()) {
             continue;
         }
-        if let Ok(val) = std::env::var(key) {
-            // A relative `CODEX_HOME` would resolve against each child's (possibly repo) cwd,
-            // not the home the driver validated; the Codex driver forwards the resolved one.
-            if key == "CODEX_HOME" && !Path::new(&val).is_absolute() {
-                continue;
-            }
-            if !key.contains('\0') && !key.contains('=') && !val.contains('\0') {
-                env.insert(key.to_string(), val);
-            }
-        }
+        env.insert(key, val);
     }
-    env.insert("PORT_BASE".to_string(), port_base.to_string());
-    env.insert("PYTHONUTF8".to_string(), "1".to_string());
+    set_child_env_var(&mut env, "PORT_BASE", port_base.to_string());
+    set_child_env_var(&mut env, "PYTHONUTF8", "1".to_string());
     let (agy_key, agy_value) = AGY_DISABLE_AUTO_UPDATE_ENV;
-    env.insert(agy_key.to_string(), agy_value.to_string());
+    set_child_env_var(&mut env, agy_key, agy_value.to_string());
 
     for (key, secret) in overrides {
-        if key.is_empty()
-            || key.contains('\0')
-            || key.contains('=')
-            || secret.expose_secret().contains('\0')
-        {
+        if key.is_empty() || key.contains('\0') || key.contains('=') {
+            tracing::warn!("rejected environment override with an invalid key");
+            continue;
+        }
+        if is_blocked_env_key(key) {
+            tracing::warn!(env_key = %key, "rejected blocklisted environment override");
+            continue;
+        }
+        let value = secret.expose_secret();
+        if is_unsafe_env_value(key, value) {
             tracing::warn!(
-                "rejected malformed environment override containing NUL or invalid key syntax"
+                env_key = %key,
+                "rejected environment override with a NUL or a non-absolute home path"
             );
             continue;
         }
-        if is_allowed_override_key(key) {
-            #[cfg(windows)]
-            {
-                env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
-            }
-            env.insert(key.clone(), secret.expose_secret().to_string());
-        } else {
-            tracing::warn!(
-                env_key = %key,
-                "rejected non-allowlisted override key from harness child environment"
-            );
-        }
+        set_child_env_var(&mut env, key, value.to_string());
     }
     env
 }
 
+/// Whether a per-seat override key reaches the child; the exact rule [`build_sanitized_env`]
+/// applies (values are checked separately).
 pub fn is_allowed_override_key(key: &str) -> bool {
-    OVERRIDE_ENV_ALLOWLIST
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(key))
+    !is_blocked_env_key(key)
 }
 
 /// Validates a harness-scoped environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes)
-/// while always rejecting internal `ACR_*` secrets and dynamic loader/interpreter hooks.
+/// that also passes the shared [`is_blocked_env_key`] blocklist.
 pub(crate) fn is_valid_env_var_name(key: &str) -> bool {
     let bytes = key.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
@@ -223,30 +207,11 @@ pub(crate) fn is_valid_env_var_name(key: &str) -> bool {
     {
         return false;
     }
-    let upper = key.to_ascii_uppercase();
-    if upper.starts_with("ACR_") {
-        return false;
-    }
-    !matches!(
-        upper.as_str(),
-        "LD_PRELOAD"
-            | "LD_LIBRARY_PATH"
-            | "DYLD_INSERT_LIBRARIES"
-            | "DYLD_LIBRARY_PATH"
-            | "NODE_OPTIONS"
-            | "PYTHONPATH"
-            | "PYTHONSTARTUP"
-            | "RUBYOPT"
-            | "PERL5OPT"
-            | "BASH_ENV"
-            | "ENV"
-            | "PROMPT_COMMAND"
-    )
+    !is_blocked_env_key(key)
 }
 
-/// Builds a strictly positive-allowlisted child environment (`P0.7`) plus validated,
-/// harness-scoped extra variables (e.g., third-party provider base URLs / API keys forwarded
-/// exclusively to the driver that owns them — never globally in `BASE_ENV_ALLOWLIST`).
+/// Builds the default-inherit child environment plus validated harness-scoped extras that the
+/// owning driver forces (they win over inherited values and per-seat overrides).
 pub(crate) fn build_sanitized_env_with_harness_extras(
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
@@ -254,24 +219,21 @@ pub(crate) fn build_sanitized_env_with_harness_extras(
 ) -> BTreeMap<String, String> {
     let mut env = build_sanitized_env(port_base, overrides);
     for (key, secret) in harness_extras {
-        if !is_valid_env_var_name(key) || secret.expose_secret().contains('\0') {
+        let value = secret.expose_secret();
+        if !is_valid_env_var_name(key) || is_unsafe_env_value(key, value) {
             tracing::warn!(
                 env_key = %key,
                 "rejected invalid or unsafe harness-scoped environment variable"
             );
             continue;
         }
-        #[cfg(windows)]
-        {
-            env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
-        }
-        env.insert(key.clone(), secret.expose_secret().to_string());
+        set_child_env_var(&mut env, key, value.to_string());
     }
     env
 }
 
 /// Names (never values) of the environment `spawn_supervised_stdio_with_harness_env` would hand
-/// the child, for launch previews.
+/// the child, for launch previews. Sorted, since they come from a `BTreeMap`.
 pub(crate) fn sanitized_env_names_with_harness_extras(
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
@@ -1854,7 +1816,7 @@ pub struct SupervisedStdioProcess {
     pub tree_guard: ProcessTreeGuard,
 }
 
-/// Spawns a native executable over raw stdio pipes with strict positive env allowlisting,
+/// Spawns a native executable over raw stdio pipes with the default-inherit blocklisted env,
 /// pre-execution OS process-tree containment (`P0.2`), and async 64 KiB redacted `stderr` draining.
 pub fn spawn_supervised_stdio(
     connection_id: ConnectionId,
@@ -1875,7 +1837,7 @@ pub fn spawn_supervised_stdio(
     )
 }
 
-/// Spawns a native executable over raw stdio pipes with strict positive env allowlisting plus
+/// Spawns a native executable over raw stdio pipes with the default-inherit blocklisted env plus
 /// validated harness-scoped variables (never exposed globally to other harnesses).
 pub(crate) fn spawn_supervised_stdio_with_harness_env(
     connection_id: ConnectionId,
@@ -1911,13 +1873,15 @@ pub(crate) fn spawn_isolated_handshake(
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
     ] {
-        env.insert(key.into(), cwd.to_string_lossy().into_owned());
+        set_child_env_var(&mut env, key, cwd.to_string_lossy().into_owned());
     }
-    env.remove("HOMEDRIVE");
-    env.remove("HOMEPATH");
+    env.retain(|key, _| {
+        !key.eq_ignore_ascii_case("HOMEDRIVE") && !key.eq_ignore_ascii_case("HOMEPATH")
+    });
     spawn_with_env(connection_id, executable, args, cwd, env)
 }
 
@@ -2888,42 +2852,200 @@ fn spawn_windows_suspended_in_job(
 mod tests {
     use super::*;
 
+    fn host(vars: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        vars.iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect()
+    }
+
+    fn secrets(vars: &[(&str, &str)]) -> BTreeMap<String, RedactedSecret> {
+        vars.iter()
+            .map(|(key, value)| ((*key).to_string(), RedactedSecret::new(*value)))
+            .collect()
+    }
+
+    /// Keys that must never reach a child, from the host or from an override.
+    const BLOCKED_SAMPLES: &[&str] = &[
+        "ACR_AGENT_TOKEN",
+        "ACR_MCP_BOOTSTRAP_NONCE",
+        "acr_lowercase_secret",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_PROFILE",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "NODE_OPTIONS",
+        "node_options",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "IFS",
+        "CDPATH",
+        "ZDOTDIR",
+    ];
+
+    /// Proxy, CA and third-party provider variables that must pass through untouched.
+    const INHERITED_SAMPLES: &[(&str, &str)] = &[
+        ("HTTP_PROXY", "http://proxy.example:8080"),
+        ("HTTPS_PROXY", "http://proxy.example:8443"),
+        ("ALL_PROXY", "socks5://proxy.example:1080"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+        ("SSL_CERT_FILE", "/etc/ssl/corp.pem"),
+        ("SSL_CERT_DIR", "/etc/ssl/certs"),
+        ("NODE_EXTRA_CA_CERTS", "/etc/ssl/corp.pem"),
+        ("OPENAI_API_KEY", "sk-openai"),
+        ("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic"),
+        ("DEEPSEEK_API_KEY", "sk-deepseek"),
+        ("MY_TEAM_SETTING", "anything"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    ];
+
     #[test]
-    fn env_builder_enforces_positive_allowlist_blocking_loader_hooks_and_secrets() {
-        let mut overrides = BTreeMap::new();
-        overrides.insert("ACR_AGENT_TOKEN".into(), RedactedSecret::new("leaked"));
-        overrides.insert(
-            "ACR_MCP_BOOTSTRAP_NONCE".into(),
-            RedactedSecret::new("nonce"),
-        );
-        overrides.insert("LD_PRELOAD".into(), RedactedSecret::new("/evil.so"));
-        overrides.insert("NODE_OPTIONS".into(), RedactedSecret::new("--require=evil"));
-        overrides.insert("OPENAI_API_KEY".into(), RedactedSecret::new("sk-12345"));
-        overrides.insert("ANTHROPIC_API_KEY".into(), RedactedSecret::new("sk-ant-12345"));
-        overrides.insert("NO_COLOR".into(), RedactedSecret::new("1"));
-        overrides.insert(
-            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
-            RedactedSecret::new("1"),
+    fn blocklist_rejects_only_malformed_names_acr_values_and_injection_hooks() {
+        for key in BLOCKED_SAMPLES {
+            assert!(is_blocked_env_key(key), "{key} must be blocked");
+            assert!(
+                !is_allowed_override_key(key),
+                "{key} must not be an override"
+            );
+        }
+        for key in ["", "=C:", "=ExitCode", "BAD=KEY", "NUL\0KEY"] {
+            assert!(is_blocked_env_key(key), "{key:?} is malformed");
+        }
+        for (key, _) in INHERITED_SAMPLES {
+            assert!(!is_blocked_env_key(key), "{key} must be allowed");
+            assert!(is_allowed_override_key(key), "{key} is a valid override");
+        }
+        for key in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "PATH",
+            "HOME",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "LD_BIND_NOW_IS_NOT_LISTED",
+            "MY_ENV",
+            "NODE_ENV",
+            "PYTHONUTF8",
+        ] {
+            assert!(!is_blocked_env_key(key), "{key} must be allowed");
+        }
+    }
+
+    #[test]
+    fn default_inherit_env_keeps_proxies_and_provider_vars_but_drops_blocklisted_host_vars() {
+        let mut vars = INHERITED_SAMPLES.to_vec();
+        if !cfg!(windows) {
+            // Windows names are case-insensitive, so these would collide with the upper case ones.
+            vars.extend([
+                ("http_proxy", "http://lower.example:8080"),
+                ("https_proxy", "http://lower.example:8443"),
+                ("all_proxy", "socks5://lower.example:1080"),
+                ("no_proxy", "localhost"),
+            ]);
+        }
+        let blocked: Vec<(&str, &str)> = BLOCKED_SAMPLES.iter().map(|key| (*key, "x")).collect();
+        vars.extend(blocked.iter().copied());
+        vars.extend([
+            ("=C:", r"C:\repo"),
+            ("NUL_VALUE", "a\0b"),
+            ("CODEX_HOME", "relative-codex"),
+            ("CLAUDE_CONFIG_DIR", "./relative-claude"),
+            ("PORT_BASE", "1"),
+            ("PYTHONUTF8", "0"),
+        ]);
+
+        let env = build_sanitized_env_from(host(&vars), 4300, &BTreeMap::new());
+        let inherited_total = if cfg!(windows) { 12 } else { 16 };
+        for (key, value) in vars.iter().take(inherited_total) {
+            assert_eq!(env.get(*key).map(String::as_str), Some(*value), "{key}");
+        }
+        for key in BLOCKED_SAMPLES {
+            assert!(!env.contains_key(*key), "{key} leaked from the host");
+        }
+        for key in ["=C:", "NUL_VALUE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+            assert!(!env.contains_key(key), "{key} leaked from the host");
+        }
+        assert_eq!(env.get("PORT_BASE").map(String::as_str), Some("4300"));
+        assert_eq!(env.get("PYTHONUTF8").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+            Some("true")
         );
 
-        let env = build_sanitized_env(4300, &overrides);
-        assert!(!env.contains_key("ACR_AGENT_TOKEN"));
-        assert!(!env.contains_key("ACR_MCP_BOOTSTRAP_NONCE"));
-        assert!(!env.contains_key("LD_PRELOAD"));
-        assert!(!env.contains_key("NODE_OPTIONS"));
-        assert!(!env.contains_key("OPENAI_API_KEY"));
-        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
-        assert_eq!(env.get("PORT_BASE").map(String::as_str), Some("4300"));
+        let absolute = if cfg!(windows) {
+            r"C:\Users\someone\.codex"
+        } else {
+            "/home/someone/.codex"
+        };
+        let env = build_sanitized_env_from(
+            host(&[("CODEX_HOME", absolute), ("CLAUDE_CONFIG_DIR", absolute)]),
+            4300,
+            &BTreeMap::new(),
+        );
+        assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some(absolute));
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    fn overrides_accept_any_unblocked_key_and_reject_blocklisted_ones() {
+        let mut pairs: Vec<(&str, &str)> = INHERITED_SAMPLES.to_vec();
+        pairs.extend([
+            ("NO_COLOR", "1"),
+            ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"),
+        ]);
+        pairs.extend(BLOCKED_SAMPLES.iter().map(|key| (*key, "x")));
+        pairs.extend([
+            ("BAD=KEY", "x"),
+            ("NUL_VALUE", "a\0b"),
+            ("CODEX_HOME", "relative-codex"),
+            ("CLAUDE_CONFIG_DIR", ""),
+        ]);
+        let env = build_sanitized_env_from(Vec::new(), 4301, &secrets(&pairs));
+        for (key, value) in INHERITED_SAMPLES {
+            assert_eq!(env.get(*key).map(String::as_str), Some(*value), "{key}");
+        }
         assert_eq!(env.get("NO_COLOR").map(String::as_str), Some("1"));
         assert_eq!(
             env.get("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING")
                 .map(String::as_str),
             Some("1")
         );
-        assert_eq!(
-            env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
-            Some("true")
+        for key in BLOCKED_SAMPLES.iter().chain(&[
+            "BAD=KEY",
+            "NUL_VALUE",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+        ]) {
+            assert!(!env.contains_key(*key), "{key} accepted as an override");
+        }
+
+        // An override replaces the inherited value; on Windows also its other spellings.
+        let inherited = if cfg!(windows) { "Path" } else { "PATH" };
+        let env = build_sanitized_env_from(
+            host(&[(inherited, "/host/bin")]),
+            4301,
+            &secrets(&[("PATH", "/seat/bin")]),
         );
+        let paths: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(paths, ["/seat/bin"]);
     }
 
     #[test]
@@ -2940,6 +3062,12 @@ mod tests {
         extras.insert("ACR_SECRET".into(), RedactedSecret::new("blocked"));
         extras.insert("LD_PRELOAD".into(), RedactedSecret::new("/evil.so"));
         extras.insert("NODE_OPTIONS".into(), RedactedSecret::new("--require=evil"));
+        extras.insert(
+            "DYLD_INSERT_LIBRARIES".into(),
+            RedactedSecret::new("/evil.dylib"),
+        );
+        extras.insert("BASH_ENV".into(), RedactedSecret::new("/evil.sh"));
+        extras.insert("CLAUDE_CONFIG_DIR".into(), RedactedSecret::new("rel"));
         extras.insert("123BAD".into(), RedactedSecret::new("bad"));
         extras.insert("BAD=KEY".into(), RedactedSecret::new("bad"));
 
@@ -2952,61 +3080,53 @@ mod tests {
             env.get("DEEPSEEK_API_KEY").map(String::as_str),
             Some("sk-deepseek-test")
         );
-        assert!(!env.contains_key("ACR_SECRET"));
-        assert!(!env.contains_key("LD_PRELOAD"));
-        assert!(!env.contains_key("NODE_OPTIONS"));
-        assert!(!env.contains_key("123BAD"));
-        assert!(!env.contains_key("BAD=KEY"));
+        for key in [
+            "ACR_SECRET",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "123BAD",
+            "BAD=KEY",
+        ] {
+            assert!(!env.contains_key(key), "{key}");
+        }
+        if let Some(value) = env.get("CLAUDE_CONFIG_DIR") {
+            assert_ne!(value, "rel");
+        }
+        for key in BLOCKED_SAMPLES {
+            assert!(!is_valid_env_var_name(key), "{key}");
+        }
     }
 
     #[test]
-    fn env_builder_keeps_windows_locations_and_codex_plugin_handles_but_no_credentials() {
-        for key in [
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "CommonProgramFiles",
-            "CommonProgramFiles(x86)",
-            "OS",
-            "USERNAME",
-            "COMPUTERNAME",
-            "SESSIONNAME",
-            "PSModulePath",
-            "CODEX_HOME",
-            "BROWSER_USE_ACCESS_EXECUTOR_ID",
-            "BROWSER_USE_ACCESS_PIPE_PATH",
-            "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
-            "CODEX_WINDOWS_REGISTERED_CORE",
-        ] {
-            assert!(BASE_ENV_ALLOWLIST.contains(&key), "{key} is forwarded");
-        }
-        for key in BASE_ENV_ALLOWLIST {
-            let upper = key.to_ascii_uppercase();
-            for marker in ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "ACR_"] {
-                assert!(!upper.contains(marker), "{key} looks like a credential");
+    fn daemon_env_is_inherited_without_duplicate_windows_spellings() {
+        let env = build_sanitized_env(4302, &BTreeMap::new());
+        for (key, value) in std::env::vars_os() {
+            let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
+                continue;
+            };
+            if is_blocked_env_key(&key) || is_unsafe_env_value(&key, &value) {
+                assert!(!env.contains_key(&key), "{key}");
+            } else if !matches!(
+                key.to_ascii_uppercase().as_str(),
+                "PORT_BASE" | "PYTHONUTF8" | "AGY_CLI_DISABLE_AUTO_UPDATE"
+            ) {
+                let forwarded = env
+                    .iter()
+                    .find(|(name, _)| {
+                        if cfg!(windows) {
+                            name.eq_ignore_ascii_case(&key)
+                        } else {
+                            **name == key
+                        }
+                    })
+                    .map(|(_, value)| value.as_str());
+                assert_eq!(forwarded, Some(value.as_str()), "{key}");
             }
-            assert!(
-                !matches!(upper.as_str(), "NODE_OPTIONS" | "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES"),
-                "{key} is a loader hook"
-            );
-        }
-        // Windows reads these case-insensitively, so each new name is listed in one spelling.
-        for key in ["ProgramFiles", "ProgramFiles(x86)", "CODEX_HOME", "PSModulePath"] {
-            let spellings = BASE_ENV_ALLOWLIST
-                .iter()
-                .filter(|listed| listed.eq_ignore_ascii_case(key))
-                .count();
-            assert_eq!(spellings, 1, "{key}");
         }
         #[cfg(windows)]
         {
-            let env = build_sanitized_env(4302, &BTreeMap::new());
-            if let Ok(program_files) = std::env::var("ProgramFiles") {
-                let forwarded = env
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("ProgramFiles"))
-                    .map(|(_, value)| value.as_str());
-                assert_eq!(forwarded, Some(program_files.as_str()));
-            }
             let mut upper = std::collections::HashSet::new();
             assert!(env.keys().all(|key| upper.insert(key.to_ascii_uppercase())));
         }

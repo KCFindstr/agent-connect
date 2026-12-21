@@ -28,7 +28,9 @@ use acr_drivers::claude::wire::{
 use acr_drivers::claude::ClaudeCodeDriver;
 use acr_drivers::codex::wire::{normalize_codex_frame, CodexInboundFrame, CodexNormalizerState};
 use acr_drivers::codex::CodexDriver;
-use acr_drivers::process::{build_sanitized_env, spawn_supervised_stdio};
+use acr_drivers::process::{
+    build_sanitized_env, build_sanitized_env_from, is_blocked_env_key, spawn_supervised_stdio,
+};
 use acr_drivers::{
     AgentDriver, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin,
     FakeDriver, FaultProfile, ReconcileOutcome, ReconcileScope, SchemaCompatibility, SubagentEvent,
@@ -1412,25 +1414,82 @@ async fn r2_regressions_acp_unbound_spoof_codex_crash_reconnect_and_g5_literal_w
 }
 
 #[tokio::test]
-async fn process_tree_strict_env_allowlist_and_verified_termination() {
-    // P0.7: Positive allowlist strips hostile loader hooks, proxies, and daemon/BYOK secrets.
-    let mut overrides = BTreeMap::new();
-    overrides.insert("LD_PRELOAD".into(), RedactedSecret::new("/tmp/evil.so"));
-    overrides.insert(
-        "NODE_OPTIONS".into(),
-        RedactedSecret::new("--require=/tmp/evil.js"),
-    );
-    overrides.insert("ACR_AGENT_TOKEN".into(), RedactedSecret::new("secret-tok"));
-    overrides.insert("OPENAI_API_KEY".into(), RedactedSecret::new("sk-secret"));
-    overrides.insert("NO_COLOR".into(), RedactedSecret::new("1"));
-
-    let env = build_sanitized_env(4510, &overrides);
+async fn process_tree_env_blocklist_and_verified_termination() {
+    // P0.7: Default-inherit environment. Proxies, CA bundles, 3P provider keys and arbitrary user
+    // variables pass through; `ACR_*`, loader / interpreter / shell hooks and relative CLI homes
+    // never reach a child, from the host or from a per-seat override.
+    let passthrough: &[(&str, &str)] = &[
+        ("HTTP_PROXY", "http://proxy.example:8080"),
+        ("HTTPS_PROXY", "http://proxy.example:8443"),
+        ("ALL_PROXY", "socks5://proxy.example:1080"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+        ("SSL_CERT_FILE", "/etc/ssl/corp.pem"),
+        ("NODE_EXTRA_CA_CERTS", "/etc/ssl/corp.pem"),
+        ("OPENAI_API_KEY", "sk-openai"),
+        ("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic"),
+        ("DEEPSEEK_API_KEY", "sk-deepseek"),
+        ("SOME_USER_SETTING", "kept"),
+    ];
+    // Windows names are case-insensitive, so the lowercase proxies would collide there.
+    let lowercase_proxies: &[(&str, &str)] = if cfg!(windows) {
+        &[]
+    } else {
+        &[
+            ("http_proxy", "http://lower.example:8080"),
+            ("https_proxy", "http://lower.example:8443"),
+        ]
+    };
+    let blocked: &[(&str, &str)] = &[
+        ("ACR_AGENT_TOKEN", "secret-tok"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("LD_LIBRARY_PATH", "/tmp/evil"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+        ("NODE_OPTIONS", "--require=/tmp/evil.js"),
+        ("PYTHONPATH", "/tmp/evil"),
+        ("BASH_ENV", "/tmp/evil.sh"),
+        ("ENV", "/tmp/evil.sh"),
+        ("CODEX_HOME", "relative-codex"),
+        ("CLAUDE_CONFIG_DIR", "relative-claude"),
+    ];
+    let host: Vec<(std::ffi::OsString, std::ffi::OsString)> = passthrough
+        .iter()
+        .chain(lowercase_proxies)
+        .chain(blocked)
+        .map(|(key, value)| ((*key).into(), (*value).into()))
+        .collect();
+    let env = build_sanitized_env_from(host, 4510, &BTreeMap::new());
     assert_eq!(env.get("PORT_BASE").map(String::as_str), Some("4510"));
+    for (key, value) in passthrough.iter().chain(lowercase_proxies) {
+        assert_eq!(env.get(*key).map(String::as_str), Some(*value), "{key}");
+    }
+    for (key, _) in blocked {
+        assert!(!env.contains_key(*key), "{key} inherited from the host");
+        assert!(
+            *key == "CODEX_HOME" || *key == "CLAUDE_CONFIG_DIR" || is_blocked_env_key(key),
+            "{key}"
+        );
+    }
+
+    let mut overrides = BTreeMap::new();
+    for (key, value) in passthrough.iter().chain(blocked) {
+        overrides.insert((*key).to_string(), RedactedSecret::new(*value));
+    }
+    overrides.insert("NO_COLOR".into(), RedactedSecret::new("1"));
+    let env = build_sanitized_env(4510, &overrides);
     assert_eq!(env.get("NO_COLOR").map(String::as_str), Some("1"));
-    assert!(!env.contains_key("LD_PRELOAD"));
-    assert!(!env.contains_key("NODE_OPTIONS"));
-    assert!(!env.contains_key("ACR_AGENT_TOKEN"));
-    assert!(!env.contains_key("OPENAI_API_KEY"));
+    for (key, value) in passthrough {
+        assert_eq!(env.get(*key).map(String::as_str), Some(*value), "{key}");
+    }
+    for (key, value) in blocked {
+        assert_ne!(
+            env.get(*key).map(String::as_str),
+            Some(*value),
+            "{key} accepted as an override"
+        );
+    }
+    for (key, _) in blocked.iter().take(8) {
+        assert!(!env.contains_key(*key), "{key}");
+    }
 
     // P0.2: Spawn a real supervised OS process inside Job Object / process group and verify death!
     #[cfg(windows)]
