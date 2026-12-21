@@ -25,7 +25,12 @@ import {
   systemMessage,
   toDaemonClientError,
 } from "../../services";
+import { assignmentFor } from "../../persona/personaModel";
+import { usePersonaStore } from "../../persona/personaStore";
+import { DEFAULT_PERSONA_ID } from "../../persona/presets";
 import { fireRewardBurst, pushToast } from "../../ui";
+import type { PortraitFamily } from "../../ui/lib/assets";
+import { resolvePortraitFamily, seatVisualFamily } from "../../ui/lib/assets";
 import { selectConfirmedRemotePolicy, selectConfirmedRequireStepUp } from "../companionConfigStore";
 import { clearQuestionDraft, questionDraftKey } from "../questionDraftStore";
 import {
@@ -126,6 +131,21 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
       return false;
     }
+  };
+
+  /**
+   * A seat wearing its character's default persona follows a new appearance onto the new character's default.
+   * A user-added or hand-picked persona stays as it is. `assign` marks the seat pending, so the choice syncs.
+   */
+  const switchDefaultPersona = (seatId: SeatId, prevFamily: PortraitFamily | null, nextFamily: PortraitFamily): void => {
+    const personas = usePersonaStore.getState();
+    const local = Object.hasOwn(personas.seats, seatId) ? assignmentFor(personas, seatId).personaId : undefined;
+    const snapshot = get().snapshot;
+    const stored = snapshot?.seatPersonas && Object.hasOwn(snapshot.seatPersonas, seatId) ? snapshot.seatPersonas[seatId]?.persona : undefined;
+    const carried = (findSeat(snapshot, seatId) as (SeatInstance & { persona?: { personaId: string } | null }) | null)?.persona;
+    const currentId = local !== undefined ? local : (stored?.personaId ?? carried?.personaId ?? null);
+    const isDefaultForPrev = currentId === null || (prevFamily !== null && currentId === DEFAULT_PERSONA_ID[prevFamily]);
+    if (isDefaultForPrev) personas.assign(seatId, { personaId: DEFAULT_PERSONA_ID[nextFamily] });
   };
 
   const dropView = (approvalId: ApprovalId): void =>
@@ -462,7 +482,12 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     updateSeat: (seatId, patch) => manageSeats((client) => client.updateSeat(seatId, patch)),
     setSeatAvatarFamily: async (seatId, family) => {
       if (!capable("seatLifecycle", translateCurrent("agents.manage"))) return false;
-      return optimisticSeat(seatId, { avatarFamily: family }, (client) => client.updateSeat(seatId, { avatarFamily: family }));
+      const prevSeat = findSeat(get().snapshot, seatId);
+      const prevFamily = prevSeat ? resolvePortraitFamily(seatVisualFamily(prevSeat)) : null;
+      const nextFamily = prevSeat ? resolvePortraitFamily(seatVisualFamily({ ...prevSeat, avatarFamily: family })) : null;
+      const ok = await optimisticSeat(seatId, { avatarFamily: family }, (client) => client.updateSeat(seatId, { avatarFamily: family }));
+      if (ok && nextFamily && prevFamily !== nextFamily) switchDefaultPersona(seatId, prevFamily, nextFamily);
+      return ok;
     },
     retireSeat: async (seatId) => (await manageSeats((client) => client.retireSeat(seatId))) !== null,
     listRetiredSeats: async (projectId) =>

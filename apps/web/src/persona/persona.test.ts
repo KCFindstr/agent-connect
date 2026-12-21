@@ -113,7 +113,16 @@ function testResolutionAndStrength(): void {
   const custom = customFrom(PERSONA_PRESETS.find((p) => p.family === "gpt")!, "custom.mine-0001");
   const data = { customs: [custom], seats: { a: { personaId: custom.id, strength: "full" as const } } };
   assert(resolvePersona(data, "a", "gpt-x")?.id === custom.id, "assigned custom persona");
-  assert(resolvePersona(data, "a", "claude-x")?.id === DEFAULT_PERSONA_ID.claude, "a persona never crosses to another character");
+  assert(resolvePersona(data, "a", "claude-x")?.id === custom.id, "a user-added persona is shared by every character");
+  for (const family of ["gemini", "claude", "gpt", "grok"] as const) {
+    const offered = personasForFamily(family, [custom]);
+    assert(offered.some((p) => p.id === custom.id), `${family} offers user-added personas`);
+    assert(offered.filter((p) => p.builtIn).every((p) => p.family === family), `${family} offers only its own presets`);
+  }
+  const geminiPick = PERSONA_PRESETS.find((p) => p.family === "gemini" && p.id !== DEFAULT_PERSONA_ID.gemini) ?? PERSONA_PRESETS.find((p) => p.family === "gemini")!;
+  const picked = { customs: [], seats: { a: { personaId: geminiPick.id, strength: "normal" as const } } };
+  assert(resolvePersona(picked, "a", "claude-x")?.id === geminiPick.id, "a hand-picked preset survives a new appearance");
+  assert(resolvePersona({ customs: [], seats: { a: { personaId: "gone.persona", strength: "normal" as const } } }, "a", "grok")?.id === DEFAULT_PERSONA_ID.grok, "an unknown persona falls back to the default");
   assert(resolvePersona({ ...data, customs: [] }, "a", "gpt-x")?.id === DEFAULT_PERSONA_ID.gpt, "a deleted persona falls back");
   for (const strength of PERSONA_STRENGTHS) {
     assert(effectiveStrength(strength, "living") === strength, "living keeps the chosen strength");

@@ -101,21 +101,25 @@ export function parsePersonaData(raw: string | null): PersonaData {
   return { customs: [...customs.values()], seats };
 }
 
+/** The character's own built-in presets, then every user-added persona (those are shared by all characters). */
 export function personasForFamily(family: Persona["family"], customs: readonly Persona[]): Persona[] {
-  return [...PERSONA_PRESETS, ...customs].filter((p) => p.family === family);
+  return [...PERSONA_PRESETS.filter((p) => p.family === family), ...customs];
 }
 
 export function assignmentFor(data: PersonaData, seatId: SeatId): PersonaAssignment {
   return Object.hasOwn(data.seats, seatId) ? (data.seats[seatId] ?? DEFAULT_ASSIGNMENT) : DEFAULT_ASSIGNMENT;
 }
 
-/** The persona a seat wears: its own choice when it still exists for that family, else the family default. */
+/**
+ * The persona a seat wears: its own choice while that persona still exists (any custom persona or built-in preset,
+ * so a new appearance never resets it), else the default of the character it looks like.
+ */
 export function resolvePersona(data: PersonaData, seatId: SeatId, modelFamily: string): Persona | null {
   const family = resolvePortraitFamily(modelFamily);
   if (!family) return null;
   const { personaId } = assignmentFor(data, seatId);
-  const all = personasForFamily(family, data.customs);
-  return all.find((p) => p.id === personaId) ?? all.find((p) => p.id === DEFAULT_PERSONA_ID[family]) ?? null;
+  const chosen = personaId === null ? undefined : (data.customs.find((p) => p.id === personaId) ?? PERSONA_PRESETS.find((p) => p.id === personaId));
+  return chosen ?? PERSONA_PRESETS.find((p) => p.id === DEFAULT_PERSONA_ID[family]) ?? null;
 }
 
 /** Work-focused and silent seats never go above subtle. */

@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import type { PersonaStrength } from "../../persona";
 import { PERSONA_STRENGTHS, assignmentFor, effectiveStrength, pickText, resolvePersona, usePersonaStore } from "../../persona";
 import { useGuildStore } from "../../stores";
-import { GuildButton, GuildSelect } from "../../ui";
+import { GuildButton, GuildSelect, seatVisualFamily } from "../../ui";
 import { PersonaStudioModal } from "./PersonaStudioModal";
 
 export function PersonaSection({ seat }: { seat: SeatInstance }): ReactElement {
@@ -20,7 +20,7 @@ export function PersonaSection({ seat }: { seat: SeatInstance }): ReactElement {
   const assign = usePersonaStore((state) => state.assign);
   const canChange = useGuildStore((state) => state.capabilities.seatPersona);
   const data = { customs, seats };
-  const persona = resolvePersona(data, seat.seatId, seat.canonicalModelFamily);
+  const persona = resolvePersona(data, seat.seatId, seatVisualFamily(seat));
   const { strength } = assignmentFor(data, seat.seatId);
   const effective = effectiveStrength(strength, seat.autonomyMode);
 

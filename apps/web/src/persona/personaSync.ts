@@ -5,8 +5,9 @@
  */
 import type { CampusSnapshot, CompanionSeatPersona, SeatId, SeatPersona } from "@acr/shared-types";
 
-import { PORTRAIT_FAMILIES, resolvePortraitFamily } from "../ui/lib/assets";
-import { PERSONA_LIMITS, assignmentFor, parseCustomPersona, personasForFamily, resolvePersona, withResolvedUserTitle } from "./personaModel";
+import { resolvePortraitFamily, seatVisualFamily } from "../ui/lib/assets";
+import { PERSONA_LIMITS, assignmentFor, parseCustomPersona, resolvePersona, withResolvedUserTitle } from "./personaModel";
+import { PERSONA_PRESETS } from "./presets";
 import type { PersonaData } from "./personaModel";
 import type { Persona, PersonaAssignment, PersonaStrength } from "./types";
 import { PERSONA_LINE_KINDS } from "./types";
@@ -62,10 +63,13 @@ export function adoptWorn(data: PersonaData, snapshot: CampusSnapshot, pending: 
   let seats: Record<SeatId, PersonaAssignment> | null = null;
   for (const seat of activeSeats(snapshot)) {
     const worn = wornBy(snapshot, seat);
-    const family = resolvePortraitFamily(seat.canonicalModelFamily);
+    const family = resolvePortraitFamily(seatVisualFamily(seat));
     if (!worn || !family || pending.has(seat.seatId)) continue;
     const record = snapshot.seatPersonas?.[seat.seatId]?.persona;
-    const known = personasForFamily(family, customs ?? data.customs).some((persona) => persona.id === worn.personaId);
+    // Any custom persona or built-in preset is accepted as worn, whichever character it was made for.
+    const known =
+      (customs ?? data.customs).some((persona) => persona.id === worn.personaId) ||
+      PERSONA_PRESETS.some((persona) => persona.id === worn.personaId);
     if (!known && record && (customs ?? data.customs).length < PERSONA_LIMITS.customs) {
       const restored = customFromSeatPersona(record, family);
       if (restored && !(customs ?? data.customs).some((persona) => persona.id === restored.id)) customs = [...(customs ?? data.customs), restored];
@@ -98,8 +102,7 @@ export function planPersonaUploads(
   if (!snapshot.seatPersonas) return [];
   const uploads: PersonaUpload[] = [];
   for (const seat of activeSeats(snapshot)) {
-    const family = PORTRAIT_FAMILIES.find((name) => name === resolvePortraitFamily(seat.canonicalModelFamily));
-    const persona = family ? resolvePersona(data, seat.seatId, seat.canonicalModelFamily) : null;
+    const persona = resolvePersona(data, seat.seatId, seatVisualFamily(seat));
     if (!persona) continue;
     const record = Object.hasOwn(snapshot.seatPersonas, seat.seatId) ? snapshot.seatPersonas[seat.seatId] : undefined;
     const wanted = toSeatPersona(persona, assignmentFor(data, seat.seatId).strength, preferredUserName);

@@ -11,6 +11,7 @@ import { useI18n } from "../i18n";
 import type { SeatSpeech } from "../stores/agentPresenceStore";
 import { useAgentPresence } from "../stores/agentPresenceStore";
 import { useGuildStore } from "../stores";
+import { seatVisualFamily } from "../ui/lib/assets";
 import { assignmentFor, effectiveStrength, lineFor, resolvePersona } from "./personaModel";
 import type { PersonaData } from "./personaModel";
 import { usePersonaStore } from "./personaStore";
@@ -41,7 +42,7 @@ export function mergeAgentSpeech(hints: Hints, speech: Readonly<Record<SeatId, S
   for (const seat of snapshot.seats) {
     const line = Object.hasOwn(speech, seat.seatId) ? speech[seat.seatId] : undefined;
     if (!line || seat.autonomyMode === "silent") continue;
-    const persona = resolvePersona(data, seat.seatId, seat.canonicalModelFamily);
+    const persona = resolvePersona(data, seat.seatId, seatVisualFamily(seat));
     merged ??= { ...hints };
     merged[seat.seatId] = { text: line.text, speech: { accent: persona?.accent ?? null } };
   }
@@ -64,7 +65,7 @@ export function mergeVoiceHints(
     if (!line || Object.hasOwn(hints, seat.seatId)) continue;
     const runtime = snapshot.runtimes.find((r) => r.seatId === seat.seatId);
     if (runtime?.derivedAnimation === "running_turn" && runtime.activeOperation?.summary) continue;
-    const persona = resolvePersona(data, seat.seatId, seat.canonicalModelFamily);
+    const persona = resolvePersona(data, seat.seatId, seatVisualFamily(seat));
     const strength = effectiveStrength(assignmentFor(data, seat.seatId).strength, seat.autonomyMode);
     const text = persona ? lineFor(persona, strength, line.kind, locale, preferredUserName) : null;
     if (!persona || !text) continue;

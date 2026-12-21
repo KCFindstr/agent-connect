@@ -17,7 +17,7 @@ import { LaunchRejectionNote } from "../harness";
 import { PersonaSection } from "../persona";
 import { SeatLiveStatus } from "../shared/SeatLiveStatus";
 import { RuntimeDiagnostics } from "./RuntimeDiagnostics";
-import { SeatAppearancePicker, createAppearancePickGuard } from "./SeatAppearancePicker";
+import { SeatAppearanceAvatar, createAppearancePickGuard } from "./SeatAppearancePicker";
 import { SeatBriefingButton } from "./SeatBriefingModal";
 import { SeatModeControls } from "./SeatModeControls";
 import { TIER_TONE } from "./tierMeta";
@@ -75,14 +75,30 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
   return (
     <section aria-label={t("inspector.tab.profile")} className="flex flex-col gap-2.5 rounded-2xl bg-vellum/60 p-3">
       <div className="flex items-start gap-3">
-        <CharacterPortraitFrame
-          family={seatVisualFamily(seat)}
-          name={child ? child.nickname : seat.displayName}
-          seatRole={child ? "worker" : seat.seatRole}
-          roleMonogram={child ? null : seat.roleMonogram}
-          animationState={animation}
-          size={child ? "sm" : "md"}
-        />
+        {canRename ? (
+          <SeatAppearanceAvatar
+            seat={seat}
+            busy={appearanceBusy}
+            onPick={(family) => void appearanceGuard(() => setSeatAvatarFamily(seat.seatId, family))}
+            portrait={{
+              family: seatVisualFamily(seat),
+              name: seat.displayName,
+              seatRole: seat.seatRole,
+              roleMonogram: seat.roleMonogram,
+              animationState: animation,
+              size: "md",
+            }}
+          />
+        ) : (
+          <CharacterPortraitFrame
+            family={seatVisualFamily(seat)}
+            name={child ? child.nickname : seat.displayName}
+            seatRole={child ? "worker" : seat.seatRole}
+            roleMonogram={child ? null : seat.roleMonogram}
+            animationState={animation}
+            size={child ? "sm" : "md"}
+          />
+        )}
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           {renaming && canRename ? (
             <form
@@ -193,7 +209,6 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
           )}
         </div>
       </div>
-      {canRename ? <SeatAppearancePicker seat={seat} disabled={appearanceBusy} onPick={(family) => void appearanceGuard(() => setSeatAvatarFamily(seat.seatId, family))} /> : null}
     </section>
   );
 }

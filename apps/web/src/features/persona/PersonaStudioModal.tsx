@@ -18,7 +18,7 @@ import {
   withResolvedUserTitle,
 } from "../../persona";
 import { useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, cx, pushToast, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, cx, pushToast, resolvePortraitFamily, seatVisualFamily } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { PersonaEditor } from "./PersonaEditor";
 
@@ -64,17 +64,17 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   const [importText, setImportText] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const personas = personasForFamily(current.family, customs);
+  // The seat's current look decides which built-in presets to offer; user-added personas are shared by every character.
+  const seatFamily = resolvePortraitFamily(seatVisualFamily(seat)) ?? current.family;
+  const familyPersonas = personasForFamily(seatFamily, customs);
+  // Keep a manually chosen preset of another character visible while the seat still wears it.
+  const personas = familyPersonas.some((p) => p.id === current.id) ? familyPersonas : [current, ...familyPersonas];
   const selected = personas.find((p) => p.id === selectedId) ?? current;
   const resolvedSelected = withResolvedUserTitle(selected, preferredUserName);
   const selectedConflict: CustomPersonaConflictInfo | undefined = Object.hasOwn(conflicts, selected.id)
     ? conflicts[selected.id]
     : undefined;
-  const orphanedFamilyConflicts = Object.values(conflicts).filter(
-    (entry) =>
-      !personas.some((p) => p.id === entry.personaId) &&
-      entry.localDraft?.family === current.family,
-  );
+  const orphanedFamilyConflicts = Object.values(conflicts).filter((entry) => !personas.some((p) => p.id === entry.personaId));
 
   const currentRevisionFor = (personaId: string): number | null => {
     if (Object.hasOwn(serverRevisions, personaId)) return serverRevisions[personaId]!;
@@ -184,7 +184,6 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     }
     const parsed = typeof raw === "object" && raw !== null ? parseCustomPersona({ ...raw, id: newCustomId() }) : null;
     if (!parsed) setImportError(t("persona.studio.importError"));
-    else if (parsed.family !== current.family) setImportError(t("persona.studio.importFamily"));
     else store(parsed, { scopeKey: activeScopeKey, baseRevision: 0 });
   };
 
@@ -488,7 +487,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                         scopeKey: activeScopeKey,
                         baseRevision: currentRevisionFor(selected.id),
                       });
-                      choose(selected.id === current.id ? DEFAULT_PERSONA_ID[current.family] : current.id);
+                      choose(selected.id === current.id ? DEFAULT_PERSONA_ID[seatFamily] : current.id);
                     }}
                   >
                     {t("persona.studio.delete")}
