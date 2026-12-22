@@ -33,7 +33,8 @@ export interface FilePathCandidate {
 
 export type RichLinkTarget =
   | { kind: "agent"; seatId: string }
-  | { kind: "file"; relPath: string; startLine?: number; endLine?: number }
+  /** `inferred`: written as a plain relative link, so it only counts once the workspace confirms the file. */
+  | { kind: "file"; relPath: string; startLine?: number; endLine?: number; inferred?: true }
   | { kind: "artifact"; artifactId: string }
   | { kind: "external"; url: string };
 
@@ -70,7 +71,8 @@ export type MarkdownAstBlock =
   | { kind: "list"; ordered: boolean; start?: number; items: MarkdownListItem[] }
   | { kind: "table"; headers: MarkdownInlineNode[][]; alignments: TableAlignment[]; rows: MarkdownInlineNode[][][] }
   | { kind: "hr" }
-  | { kind: "standalone_artifact"; artifactId: string; label: string };
+  /** Lines of nothing but artifact links, shown as file cards or media. */
+  | { kind: "standalone_artifacts"; refs: StandaloneArtifactRef[] };
 
 export interface ParsedMarkdownDocument {
   blocks: MarkdownAstBlock[];
@@ -246,6 +248,33 @@ function safeDecodeSegment(value: string): string | null {
   }
 }
 
+/** `#L10` or `#L10-L20` on a file link. */
+function linesFromFragment(fragment: string | undefined): { startLine?: number; endLine?: number } {
+  const lines = fragment?.match(/^L([1-9]\d{0,6})(?:-L?([1-9]\d{0,6}))?$/i);
+  const startLine = parsePositiveLine(lines?.[1]);
+  const endLine = parsePositiveLine(lines?.[2]);
+  return {
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(startLine !== undefined && endLine !== undefined && endLine >= startLine ? { endLine } : {}),
+  };
+}
+
+/** Path part of a relative reference, without its query and fragment and with `%20` style escapes decoded. */
+function relativeReferencePath(href: string): string {
+  const path = href.split(/[?#]/, 1)[0] ?? "";
+  return safeDecodeSegment(path) ?? path;
+}
+
+/** `[report](reports/build.html)`: a relative link names a workspace file, resolved like a relative image. */
+function relativeFileLink(href: string, baseDir: string | undefined): Extract<RichLinkTarget, { kind: "file" }> | null {
+  const path = relativeReferencePath(href);
+  const suffix = LINE_SUFFIX_RE.exec(path);
+  const relPath = resolveWorkspaceRelativePath(suffix?.[1] ?? path, baseDir, { allowSpaces: true });
+  if (!relPath) return null;
+  const lines = suffix ? linesFromFragment(`L${suffix[2]}${suffix[3] ? `-L${suffix[3]}` : ""}`) : linesFromFragment(href.split("#", 2)[1]);
+  return { kind: "file", relPath, ...lines, inferred: true };
+}
+
 function localFileLink(href: string): FilePathCandidate | undefined {
   const uri = href.slice(0, 8).toLowerCase() === "file:///";
   if (hasControlChars(href) || (!uri && !href.startsWith("/") && !DRIVE_PATH_RE.test(href))) return undefined;
@@ -255,15 +284,12 @@ function localFileLink(href: string): FilePathCandidate | undefined {
   const path = /^\/[A-Za-z]:[/\\]/.test(decoded) ? decoded.slice(1) : decoded;
   const candidate = parseFileCandidate(path);
   if (!candidate || !normalizeAbsoluteLocalPath(candidate.relPath)) return undefined;
-  const lines = fragment?.match(/^L([1-9]\d{0,6})(?:-L?([1-9]\d{0,6}))?$/i);
-  if (!lines) return candidate;
-  const startLine = parsePositiveLine(lines[1]);
-  const endLine = parsePositiveLine(lines[2]);
-  return { relPath: candidate.relPath, startLine, endLine: endLine && startLine && endLine >= startLine ? endLine : undefined };
+  const lines = linesFromFragment(fragment);
+  return lines.startLine === undefined ? candidate : { relPath: candidate.relPath, ...lines };
 }
 
 /** Classifies a markdown link `href` into an allowlisted `RichLinkTarget`, or `null` if unsafe. */
-export function classifyLinkTarget(rawHref: string): RichLinkTarget | null {
+export function classifyLinkTarget(rawHref: string, options?: MarkdownParseOptions): RichLinkTarget | null {
   let href = rawHref.trim();
   if (href.startsWith("<") && href.endsWith(">") && href.length >= 2) {
     href = href.slice(1, -1).trim();
@@ -349,7 +375,7 @@ export function classifyLinkTarget(rawHref: string): RichLinkTarget | null {
     return { kind: "external", url: href };
   }
 
-  return null;
+  return relativeFileLink(href, options?.baseDir);
 }
 
 export interface MarkdownParseOptions {
@@ -389,7 +415,7 @@ export function classifyImageSource(
   // Reject any other scheme (javascript:, data:, vbscript:, mailto:, blob:, etc.).
   if (SCHEME_PREFIX_RE.test(src)) return null;
 
-  const relPath = resolveWorkspaceRelativePath(src, options?.baseDir);
+  const relPath = resolveWorkspaceRelativePath(relativeReferencePath(src), options?.baseDir, { allowSpaces: true });
   if (!relPath) return null;
   return { kind: "workspace", relPath };
 }
@@ -831,7 +857,7 @@ export function parseMarkdownInline(
     if (ch === "[") {
       const match = scanLinkOrImage(input, i, limits);
       if (match) {
-        const target = classifyLinkTarget(match.dest);
+        const target = classifyLinkTarget(match.dest, options);
         if (target) {
           const children = parseMarkdownInline(match.label, depth + 1, options);
           nodes.push({ kind: "link", target, children });
@@ -1265,19 +1291,61 @@ function parseCheckboxItem(raw: string): { checked: boolean | null; text: string
   return { checked: null, text: raw };
 }
 
-function extractStandaloneArtifact(nodes: readonly MarkdownInlineNode[]): { artifactId: string; label: string } | null {
-  const meaningful = nodes.filter((node) => !(node.kind === "text" && node.text.trim() === ""));
-  if (meaningful.length !== 1) return null;
-  const only = meaningful[0];
-  if (!only) return null;
-  if (only.kind === "link" && only.target.kind === "artifact") {
-    const label = collectPlainText(only.children).trim() || only.target.artifactId;
-    return { artifactId: only.target.artifactId, label };
+export interface StandaloneArtifactRef {
+  artifactId: string;
+  /** The link's own text, or `""` when the reference has none. */
+  label: string;
+}
+
+/** The artifacts a line consists of (nothing but artifact links and space between them), or `null`. */
+export function standaloneArtifactRefs(nodes: readonly MarkdownInlineNode[]): StandaloneArtifactRef[] | null {
+  const refs: StandaloneArtifactRef[] = [];
+  for (const node of nodes) {
+    if (node.kind === "text" && node.text.trim() === "") continue;
+    if (node.kind === "link" && node.target.kind === "artifact") {
+      refs.push({ artifactId: node.target.artifactId, label: collectPlainText(node.children).trim() });
+    } else if (node.kind === "artifact_ref") {
+      refs.push({ artifactId: node.artifactId, label: "" });
+    } else {
+      return null;
+    }
   }
-  if (only.kind === "artifact_ref") {
-    return { artifactId: only.artifactId, label: only.artifactId };
+  return refs.length > 0 ? refs : null;
+}
+
+/**
+ * A paragraph's blocks: lines of nothing but artifacts stand on their own, the text around them stays
+ * paragraphs. Works on parsed nodes, so a line break inside emphasis or code never splits it.
+ */
+function paragraphBlocks(children: MarkdownInlineNode[]): MarkdownAstBlock[] {
+  const lines: MarkdownInlineNode[][] = [[]];
+  for (const node of children) {
+    if (node.kind !== "text") {
+      lines[lines.length - 1]!.push(node);
+      continue;
+    }
+    node.text.split("\n").forEach((text, index) => {
+      if (index > 0) lines.push([]);
+      if (text !== "") lines[lines.length - 1]!.push({ kind: "text", text });
+    });
   }
-  return null;
+  const refsByLine = lines.map(standaloneArtifactRefs);
+  if (refsByLine.every((refs) => refs === null)) return [{ kind: "paragraph", children }];
+
+  const blocks: MarkdownAstBlock[] = [];
+  lines.forEach((line, index) => {
+    const refs = refsByLine[index];
+    const previous = blocks[blocks.length - 1];
+    if (refs) {
+      if (previous?.kind === "standalone_artifacts") previous.refs.push(...refs);
+      else blocks.push({ kind: "standalone_artifacts", refs });
+    } else if (previous?.kind === "paragraph") {
+      previous.children.push({ kind: "text", text: "\n" }, ...line);
+    } else if (line.some((node) => node.kind !== "text" || node.text.trim() !== "")) {
+      blocks.push({ kind: "paragraph", children: line });
+    }
+  });
+  return blocks;
 }
 
 function collectPlainText(nodes: readonly MarkdownInlineNode[]): string {
@@ -1599,7 +1667,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       continue;
     }
 
-    // 7. Paragraph (or standalone_artifact when solely a single artifact link/ref). A leaf
+    // 7. Paragraph (or standalone_artifacts for lines of solely artifact links/refs). A leaf
     // directive line stands alone, so the text around it never merges into its status pill.
     const paraLines: string[] = [line];
     const standaloneDirective = isLeafDirectiveLine(line);
@@ -1609,17 +1677,11 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
       index += 1;
     }
     const children = parseMarkdownInline(paraLines.join("\n"), 0, ctx.inlineOptions);
-    const standalone = extractStandaloneArtifact(children);
-    if (standalone) {
-      blocks.push({
-        kind: "standalone_artifact",
-        artifactId: standalone.artifactId,
-        label: standalone.label,
-      });
-    } else {
-      blocks.push({ kind: "paragraph", children });
-    }
-    ctx.totalBlocks += 1;
+    const parts = paragraphBlocks(children);
+    const room = MAX_MARKDOWN_AST_BLOCKS - ctx.totalBlocks;
+    if (parts.length > room) ctx.truncated = true;
+    blocks.push(...parts.slice(0, room));
+    ctx.totalBlocks += Math.min(parts.length, room);
 
     // Guaranteed forward progress guard
     if (index <= start) {
@@ -1719,7 +1781,7 @@ function collectBlockFileCandidates(blocks: readonly MarkdownAstBlock[], seen: S
         break;
       case "code":
       case "hr":
-      case "standalone_artifact":
+      case "standalone_artifacts":
         break;
     }
   }

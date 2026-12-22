@@ -11,6 +11,7 @@ import type { ProjectId, SeatId } from "@acr/shared-types";
 import { isAllowedExternalUrl, openExternalUrl } from "../../services/externalLinks";
 import { findSeat, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
+import { findArtifact } from "../shared/findArtifact";
 import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath, type RichLinkTarget } from "../shared/markdownParser";
 import type { WorkspacePathKind } from "../shared/workspacePathCache";
 import { workspacePathCache } from "../shared/workspacePathCache";
@@ -74,29 +75,6 @@ async function isFolderTarget(
 function fileBasename(relPath: string): string {
   const idx = relPath.lastIndexOf("/");
   return idx >= 0 ? relPath.slice(idx + 1) : relPath;
-}
-
-function lookupArtifactTitle(projectId: ProjectId | undefined, artifactId: string): string | undefined {
-  const boards = useGuildStore.getState().whiteboardsByProject;
-  if (projectId) {
-    const found = boards[projectId]?.artifacts.find((item) => item.artifactId === artifactId);
-    if (found?.title) return found.title;
-  }
-  for (const board of Object.values(boards)) {
-    const found = board.artifacts.find((item) => item.artifactId === artifactId);
-    if (found?.title) return found.title;
-  }
-  return undefined;
-}
-
-function lookupArtifactProject(artifactId: string): ProjectId | undefined {
-  const boards = useGuildStore.getState().whiteboardsByProject;
-  for (const [projectId, board] of Object.entries(boards)) {
-    if (board.artifacts.some((item) => item.artifactId === artifactId)) {
-      return projectId;
-    }
-  }
-  return undefined;
 }
 
 /**
@@ -178,8 +156,9 @@ export async function openRichTarget(
       const artifactId = target.artifactId.trim();
       if (!artifactId) return false;
       const context = resolveWorkbenchContext();
-      const projectId = options.projectId ?? lookupArtifactProject(artifactId) ?? context.projectId ?? undefined;
-      const title = options.title?.trim() || lookupArtifactTitle(projectId, artifactId) || artifactId;
+      const artifact = findArtifact(useGuildStore.getState().whiteboardsByProject, options.projectId, artifactId);
+      const projectId = options.projectId ?? artifact?.projectId ?? context.projectId ?? undefined;
+      const title = options.title?.trim() || artifact?.title || artifactId;
       ui.openWorkbenchTab(
         {
           kind: "artifact",

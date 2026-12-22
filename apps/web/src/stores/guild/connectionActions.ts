@@ -550,6 +550,7 @@ export function createConnectionActions(
         pendingSubmitByThread,
         ...(epochChanged || (scopeChanged && !sameTransientReconnect)
           ? {
+              contentGen: activeSessionGen,
               whiteboardsByProject: {},
               ledgers: null,
               settings: null,
@@ -658,6 +659,7 @@ export function createConnectionActions(
           setDesktopBreakpointMode(nextCaps.desktopAuthority);
           set({
             sessionGen: nextGen,
+            contentGen: nextGen,
             capabilities: nextCaps,
             ...credentialBoundaryReset(),
           });
@@ -672,7 +674,8 @@ export function createConnectionActions(
         setDesktopBreakpointMode(nextCaps.desktopAuthority);
         // Transient same-credential disconnect (e.g. proxy idle timeout or brief network blip):
         // fail-closed on confirmed epoch & remote approval policy while keeping rendered snapshot,
-        // whiteboards, drafts, and hydration state mounted so the UI never flashes/resets (#6).
+        // whiteboards, drafts, open previews (`contentGen`), and hydration state mounted so the UI never
+        // flashes/resets (#6, #30).
         if (event.transientDisconnect && !event.credentialChanged && get().snapshot !== null) {
           useBtwStore.getState().interruptActive();
           set((state) => ({
@@ -690,6 +693,7 @@ export function createConnectionActions(
         }
         set((state) => ({
           sessionGen: nextGen,
+          contentGen: nextGen,
           capabilities: nextCaps,
           ...(wasActive && !hasActiveRun ? { hydration: "loading" as const } : {}),
           // Reconcile surviving `"sending"` prompts on same-credential reset so none stay stuck (R10 P2 #4).
@@ -946,6 +950,7 @@ export function createConnectionActions(
           useChatUnreadStore.getState().reset();
           set({
             sessionGen: nextGen,
+            contentGen: nextGen,
             hydration: "idle",
             connectionState: event.state,
             ...credentialBoundaryReset(),
@@ -1382,7 +1387,7 @@ export function createConnectionActions(
             clearPreservedActivity();
             useActivityStore.getState().reset();
             useChatUnreadStore.getState().reset();
-            set({ sessionGen: nextGen, hydration: "idle", connectionState: "unauthorized", ...credentialBoundaryReset() });
+            set({ sessionGen: nextGen, contentGen: nextGen, hydration: "idle", connectionState: "unauthorized", ...credentialBoundaryReset() });
             wakeHydrationWaiters();
             return;
           }
@@ -1465,6 +1470,7 @@ export function createConnectionActions(
       setDesktopBreakpointMode(initialCaps.desktopAuthority);
       set({
         sessionGen: originSessionGen,
+        contentGen: originSessionGen,
         transportMode: client.mode,
         capabilities: initialCaps,
         connectionState: client.mode === "companion" ? "reconnecting" : "connected",
@@ -1529,6 +1535,7 @@ export function createConnectionActions(
       useChatUnreadStore.getState().reset();
       set({
         sessionGen: originSessionGen,
+        contentGen: originSessionGen,
         hydration: "loading",
         connectionState: client.mode === "companion" ? "reconnecting" : "connected",
         ...scopedCacheReset(),

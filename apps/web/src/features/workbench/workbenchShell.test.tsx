@@ -41,7 +41,7 @@ export function runWorkbenchShellTests(): { passed: number } {
     for (const label of ["Conversation", "Profile", "Subagents", "Changes", "Reward"]) {
       assert(markup.includes(`aria-label="${label}"`), `seat header includes ${label}`);
     }
-    assert(markup.includes('aria-label="Changes" title="Changes" aria-current="page"'), "Changes is highlighted on the changes pane");
+    assert(markup.includes('aria-label="Changes" title="Changes" aria-selected="true"'), "Changes is highlighted on the changes pane");
     passed += 1;
   }
 

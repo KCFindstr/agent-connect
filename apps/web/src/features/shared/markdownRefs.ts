@@ -24,7 +24,7 @@ export interface MarkdownRefs {
   mentions: MarkdownMentionRef[];
   agentSeatIds: string[];
   artifactIds: string[];
-  /** The document contains a `standalone_artifact` block or an artifact ref / link. */
+  /** The document contains a `standalone_artifacts` block or an artifact ref / link. */
   hasArtifacts: boolean;
 }
 
@@ -139,8 +139,8 @@ function collectBlocks(blocks: readonly MarkdownAstBlock[], out: RefCollector): 
         for (const cell of block.headers) collectInline(cell, out);
         for (const row of block.rows) for (const cell of row) collectInline(cell, out);
         break;
-      case "standalone_artifact":
-        out.artifacts.add(block.artifactId);
+      case "standalone_artifacts":
+        for (const ref of block.refs) out.artifacts.add(ref.artifactId);
         out.hasArtifacts = true;
         break;
       case "code":

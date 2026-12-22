@@ -42,6 +42,8 @@ export interface GuildModalProps {
   /** Optional pinned slot below the header and above the scrollable body (e.g. steady tab bars). */
   subHeader?: ReactNode;
   footer?: ReactNode;
+  /** Small controls in the title row, before the close button. */
+  actions?: ReactNode;
   children?: ReactNode;
   size?: GuildModalSize;
   /** Hold a steady viewport-bounded height across tab switches (`h-[min(780px,86dvh)]`). */
@@ -69,6 +71,7 @@ export function GuildModal({
   header,
   subHeader,
   footer,
+  actions,
   children,
   size = "md",
   fixedHeight = false,
@@ -193,7 +196,16 @@ export function GuildModal({
                 emblem={emblem}
                 tone={tone}
                 titleId={titleId}
-                actions={closeButton}
+                actions={
+                  actions ? (
+                    <span className="inline-flex items-center gap-2">
+                      {actions}
+                      {closeButton}
+                    </span>
+                  ) : (
+                    closeButton
+                  )
+                }
               />
             </div>
           ) : closeButton ? (

@@ -3,7 +3,7 @@
  * O(n) AST, bounded input) feeds React nodes only: there is no HTML injection anywhere. Rich nodes
  * become interactive where the workbench can open them: agent / file / artifact chips, verified
  * workspace paths in inline `code`, highlighted code fences with copy, sandboxed inline HTML embeds,
- * GFM tables, task lists, and workspace / artifact images. Every text leaf renders through
+ * GFM tables, task lists, and embedded workspace files / artifacts (`FileEmbed`). Every text leaf renders through
  * `BidiSafeText`, so bidi controls show as visible markers instead of silently reordering text.
  *
  * `MarkdownLite` is memoized on its text and rich context, so typing in a composer never re-renders
@@ -13,7 +13,7 @@
 import type { ProjectId, SeatId } from "@acr/shared-types";
 import { Square, SquareCheckBig } from "lucide-react";
 import type { CSSProperties, MouseEvent, ReactElement, ReactNode } from "react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -22,13 +22,20 @@ import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { cx } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
-import { ArtifactCard } from "./ArtifactCard";
 import { BidiSafeText } from "./bidiSafe";
+import { FileEmbed } from "./FileEmbed";
 import { CodeBlock } from "./HighlightedCode";
 import { InlineHtmlArtifact } from "./InlineHtmlArtifact";
-import { InlineWorkspaceImage } from "./InlineWorkspaceImage";
-import type { MarkdownAstBlock, MarkdownInlineNode, ParsedMarkdownDocument, RichLinkTarget, TableAlignment } from "./markdownParser";
-import { MAX_MARKDOWN_CHARS, directiveDisplay, extractFileCandidates, normalizeAbsoluteLocalPath, parseMarkdown, parseMarkdownInline } from "./markdownParser";
+import type { MarkdownAstBlock, MarkdownInlineNode, ParsedMarkdownDocument, RichLinkTarget, StandaloneArtifactRef, TableAlignment } from "./markdownParser";
+import {
+  MAX_MARKDOWN_CHARS,
+  directiveDisplay,
+  extractFileCandidates,
+  normalizeAbsoluteLocalPath,
+  parseMarkdown,
+  parseMarkdownInline,
+  standaloneArtifactRefs,
+} from "./markdownParser";
 import type { MarkdownRefs, ResolvedMarkdownRefs } from "./markdownRefs";
 import {
   EMPTY_RESOLVED_REFS,
@@ -55,7 +62,7 @@ export interface MarkdownRichContext {
   sourceRelPath?: string;
   /** Keep inline HTML fences strictly offline even on trusted projects (standalone file previews). */
   strictOffline?: boolean;
-  /** Do not resolve relative workspace images against the active project root (e.g. outside-workspace absolute Markdown files). */
+  /** Do not resolve relative workspace links and embeds against the active project root (e.g. outside-workspace absolute Markdown files). */
   disableWorkspaceRelativeImages?: boolean;
 }
 
@@ -67,7 +74,8 @@ const EMPTY_PATHS: ReadonlySet<string> = new Set<string>();
 /** Projects whose whiteboard a message asked to load, with the time of the last request. */
 const boardRequests = new Map<string, number>();
 const BOARD_RETRY_MS = 30_000;
-let lastPathCacheSessionGen: number | null = null;
+let lastPathCacheContentGen: number | null = null;
+let lastPathCheckSession: number | null = null;
 
 interface RenderEnv {
   t: TranslateFn;
@@ -77,6 +85,8 @@ interface RenderEnv {
   strictOffline?: boolean;
   disableWorkspaceRelativeImages?: boolean;
   interactive: boolean;
+  /** Rendering the text of a link, whose click belongs to that link. */
+  nested?: boolean;
   canOpenLocalFiles: boolean;
   verifiedPaths: ReadonlySet<string>;
   resolved: ResolvedMarkdownRefs;
@@ -92,33 +102,39 @@ function useVerifiedPaths(
   interactive: boolean,
 ): ReadonlySet<string> {
   const canRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
+  const contentGen = useGuildStore((state) => state.contentGen);
   const sessionGen = useGuildStore((state) => state.sessionGen);
+  const connected = useGuildStore((state) => state.confirmedEpoch !== null);
   const candidates = useMemo(() => extractFileCandidates(blocks).filter((path) => !normalizeAbsoluteLocalPath(path)), [blocks]);
   // A streaming message re-parses per chunk: key on content so unchanged candidates never re-query.
   const scope =
     interactive && canRead && projectId && candidates.length > 0
-      ? `${sessionGen}\u0001${projectId}\u0001${seatId ?? ""}\u0001${candidates.join("\u0000")}`
+      ? `${contentGen}\u0001${projectId}\u0001${seatId ?? ""}\u0001${candidates.join("\u0000")}`
       : "";
   const candidatesRef = useRef(candidates);
   candidatesRef.current = candidates;
   const cached = useMemo(() => {
     if (!scope || !projectId) return EMPTY_PATHS;
-    if (lastPathCacheSessionGen !== null && lastPathCacheSessionGen !== sessionGen) {
+    if (lastPathCacheContentGen !== null && lastPathCacheContentGen !== contentGen) {
       workspacePathCache.clear();
     }
-    lastPathCacheSessionGen = sessionGen;
+    lastPathCacheContentGen = contentGen;
     const hits = new Set<string>();
     for (const path of candidatesRef.current) if (workspacePathCache.getCached(projectId, path, seatId) === true) hits.add(path);
     return hits.size > 0 ? hits : EMPTY_PATHS;
-  }, [scope, projectId, seatId, sessionGen]);
+  }, [scope, projectId, seatId, contentGen]);
   const [verified, setVerified] = useState<{ scope: string; paths: ReadonlySet<string> }>({ scope: "", paths: EMPTY_PATHS });
 
   useEffect(() => {
-    if (!scope || !projectId) return undefined;
-    if (lastPathCacheSessionGen !== null && lastPathCacheSessionGen !== sessionGen) {
+    // A check that a dropped connection cut short runs again on the next one; known paths stay links meanwhile.
+    if (!scope || !projectId || !connected) return undefined;
+    if (lastPathCacheContentGen !== null && lastPathCacheContentGen !== contentGen) {
       workspacePathCache.clear();
     }
-    lastPathCacheSessionGen = sessionGen;
+    lastPathCacheContentGen = contentGen;
+    // Checks still open on the previous connection fail with it, so this one asks for itself.
+    if (lastPathCheckSession !== sessionGen) workspacePathCache.retirePending();
+    lastPathCheckSession = sessionGen;
     let alive = true;
     let client: DaemonClient;
     try {
@@ -132,7 +148,7 @@ function useVerifiedPaths(
     return () => {
       alive = false;
     };
-  }, [scope, projectId, seatId, sessionGen]);
+  }, [scope, projectId, seatId, contentGen, sessionGen, connected]);
 
   return verified.scope === scope && scope ? verified.paths : cached;
 }
@@ -236,7 +252,7 @@ function fileLabelSuffix(startLine?: number, endLine?: number): string {
 }
 
 function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: RenderEnv, key: string): ReactNode {
-  const label = renderInlines(node.children, { ...env, interactive: false }, key);
+  const label = renderInlines(node.children, { ...env, interactive: false, nested: true }, key);
   const text = inlineText(node.children);
   const target = node.target;
   switch (target.kind) {
@@ -255,6 +271,10 @@ function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: Re
       );
     }
     case "file": {
+      // A plain relative link may just as well be a page of some website: only a file that is there becomes a chip.
+      if (target.inferred && (env.disableWorkspaceRelativeImages || !env.interactive || !env.verifiedPaths.has(target.relPath))) {
+        return <Fragment key={key}>{label}</Fragment>;
+      }
       const path = `${target.relPath}${fileLabelSuffix(target.startLine, target.endLine)}`;
       if (normalizeAbsoluteLocalPath(target.relPath) && !env.canOpenLocalFiles) {
         return <BidiSafeText key={key} text={text || path} />;
@@ -359,29 +379,7 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
         out.push(renderLink(node, env, key));
         break;
       case "image":
-        if (node.source.kind === "workspace" && normalizeAbsoluteLocalPath(node.source.relPath)) {
-          const label = node.alt || pathBasename(node.source.relPath);
-          out.push(renderLink({
-            kind: "link",
-            target: { kind: "file", relPath: node.source.relPath },
-            children: [{ kind: "text", text: label }],
-          }, env, key));
-          break;
-        }
-        if (node.source.kind === "workspace" && env.disableWorkspaceRelativeImages) {
-          out.push(<BidiSafeText key={key} text={node.alt || pathBasename(node.source.relPath)} />);
-          break;
-        }
-        out.push(
-          <InlineWorkspaceImage
-            key={key}
-            alt={node.alt}
-            source={node.source}
-            interactive={env.interactive}
-            {...(env.projectId ? { projectId: env.projectId } : {})}
-            {...(env.seatId ? { seatId: env.seatId } : {})}
-          />,
-        );
+        out.push(renderEmbed(node, env, key));
         break;
       case "agent_mention": {
         const continuation = node.seatId === undefined ? mentionContinuation(nodes[index + 1]) : "";
@@ -447,6 +445,25 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
   return out;
 }
 
+/** `![label](file)`: media in place, any other file as a card; text where this host cannot reach the file. */
+function renderEmbed({ alt, source }: Pick<Extract<MarkdownInlineNode, { kind: "image" }>, "alt" | "source">, env: RenderEnv, key: string): ReactNode {
+  if (source.kind === "workspace") {
+    const reachable = normalizeAbsoluteLocalPath(source.relPath) ? env.canOpenLocalFiles : !env.disableWorkspaceRelativeImages;
+    if (!reachable) return <BidiSafeText key={key} text={alt || pathBasename(source.relPath)} />;
+  }
+  return (
+    <FileEmbed
+      key={key}
+      label={alt}
+      source={source}
+      interactive={env.interactive}
+      {...(env.nested ? { nested: true } : {})}
+      {...(env.projectId ? { projectId: env.projectId } : {})}
+      {...(env.seatId ? { seatId: env.seatId } : {})}
+    />
+  );
+}
+
 // ── Blocks ──────────────────────────────────────────────────────────────────
 
 type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
@@ -469,36 +486,9 @@ function alignStyle(alignment: TableAlignment | undefined): CSSProperties | unde
   return undefined;
 }
 
-/** A standalone `artifact:<id>` line: a compact collapsible card when pinned here, else a chip. */
-function StandaloneArtifact({ artifactId, label, env }: { artifactId: string; label: string; env: RenderEnv }): ReactElement {
-  const projectId = env.projectId;
-  const artifact = useGuildStore((state) => {
-    const lists = projectId ? [state.whiteboardsByProject[projectId]?.artifacts ?? []] : Object.values(state.whiteboardsByProject).map((board) => board.artifacts);
-    for (const list of lists) {
-      const found = list.find((candidate) => candidate.artifactId === artifactId);
-      if (found) return found;
-    }
-    return null;
-  });
-  if (artifact) {
-    return (
-      <ul className="list-none">
-        <ArtifactCard artifact={artifact} showPinnedBy={false} showDetails={false} />
-      </ul>
-    );
-  }
-  const title = label || artifactId;
-  return (
-    <p>
-      <ArtifactChip
-        label={<BidiSafeText text={title} />}
-        interactive={env.interactive}
-        onOpen={openTarget(env, { kind: "artifact", artifactId })}
-        title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
-        menuTarget={artifactMenuTarget(env, artifactId)}
-      />
-    </p>
-  );
+/** Artifacts mentioned on their own: the file card or media an embed of each one shows. */
+function renderArtifactEmbeds(refs: readonly StandaloneArtifactRef[], env: RenderEnv): ReactNode[] {
+  return refs.map((ref, index) => renderEmbed({ alt: ref.label, source: { kind: "artifact", artifactId: ref.artifactId } }, env, `${ref.artifactId}.${index}`));
 }
 
 function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPrefix: string): ReactNode[] {
@@ -542,6 +532,19 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
           </blockquote>
         );
       case "list": {
+        // A list of nothing but artifacts is a set of files: cards side by side, without bullets.
+        const files = block.items.map((item) => (item.checked === null && !item.blocks?.length ? standaloneArtifactRefs(item.children) : null));
+        if (files.every((refs) => refs !== null)) {
+          return (
+            <ul key={key} className="flex min-w-0 flex-wrap gap-1.5">
+              {files.map((refs, itemIndex) => (
+                <li key={itemIndex} className="min-w-0">
+                  {renderArtifactEmbeds(refs, env)}
+                </li>
+              ))}
+            </ul>
+          );
+        }
         const List = block.ordered ? "ol" : "ul";
         return (
           <List
@@ -610,8 +613,12 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
         );
       case "hr":
         return <hr key={key} className="my-0.5 border-0 border-t border-gold/45" />;
-      case "standalone_artifact":
-        return <StandaloneArtifact key={key} artifactId={block.artifactId} label={block.label} env={env} />;
+      case "standalone_artifacts":
+        return (
+          <div key={key} className="flex min-w-0 flex-wrap items-start gap-1.5">
+            {renderArtifactEmbeds(block.refs, env)}
+          </div>
+        );
     }
   });
 }

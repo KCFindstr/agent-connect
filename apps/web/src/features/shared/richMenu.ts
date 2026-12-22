@@ -16,6 +16,7 @@ import { pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { resolveArtifactProvenance } from "./ArtifactCard";
 import { copyToClipboard } from "./clipboard";
+import { findArtifact } from "./findArtifact";
 import { normalizeAbsoluteLocalPath } from "./markdownParser";
 import { mentionArtifactInChat } from "./mentionInChat";
 import { canOpenWithDefaultApp, runWorkspacePathAction } from "./workspacePathActions";
@@ -128,9 +129,7 @@ export function currentRichMenuCapabilities(): RichMenuCapabilities {
 /** The pinned artifact behind an artifact target, from the caller or the loaded whiteboards. */
 export function resolveMenuArtifact(target: Extract<RichMenuTarget, { kind: "artifact" }>): WhiteboardArtifact | undefined {
   if (target.artifact) return target.artifact;
-  const boards = useGuildStore.getState().whiteboardsByProject;
-  const scoped = target.projectId ? boards[target.projectId]?.artifacts : undefined;
-  return (scoped ?? Object.values(boards).flatMap((board) => board.artifacts)).find((item) => item.artifactId === target.artifactId);
+  return findArtifact(useGuildStore.getState().whiteboardsByProject, target.projectId, target.artifactId) ?? undefined;
 }
 
 /** Workspace path of a repository artifact, or `null` for generated / uploaded ones that live only in the blob store. */

@@ -1,6 +1,5 @@
 /** Files that went out with a prompt, shown with a queued prompt or a chat message. */
-import type { AttachmentKind, PromptAttachment } from "@acr/shared-types";
-import { File, FileAudio, FileImage, FileText, FileVideo } from "lucide-react";
+import type { PromptAttachment } from "@acr/shared-types";
 import type { MouseEvent, ReactElement } from "react";
 import { useEffect, useState } from "react";
 
@@ -13,25 +12,10 @@ import {
   isAttachmentPreviewableInApp,
   PromptAttachmentPreviewModal,
 } from "../workbench/PromptAttachmentViewerPane";
+import { FILE_CARD, FileCardBody } from "./FileCard";
 import { formatBytes } from "./format";
 import { openRichContextMenu } from "./RichContextMenu";
 import { canOpenPromptAttachmentExternally } from "./richMenu";
-
-const ICON: Readonly<Record<AttachmentKind, typeof File>> = { image: FileImage, audio: FileAudio, video: FileVideo, pdf: FileText, text: FileText, other: File };
-
-export const FILE_CARD = "flex min-w-0 max-w-[17rem] items-center gap-2 rounded-xl border-[1.5px] bg-parchment-elevated p-1 pe-2";
-
-export function FileThumb({ kind, url }: { kind: AttachmentKind; url: string | null }): ReactElement {
-  const Icon = ICON[kind];
-  const [broken, setBroken] = useState<string | null>(null);
-  return url === null || url === broken ? (
-    <span className="grid size-9 flex-none place-items-center rounded-lg bg-vellum text-ink-soft">
-      <Icon size={18} aria-hidden="true" />
-    </span>
-  ) : (
-    <img src={url} alt="" onError={() => setBroken(url)} className="size-9 flex-none rounded-lg object-cover" />
-  );
-}
 
 /** A picture the daemon holds, as an object URL. */
 function usePicture(attachment: PromptAttachment, enabled: boolean): string | null {
@@ -105,11 +89,12 @@ function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElemen
         onClick={open}
         className={cx(FILE_CARD, "border-gold/50 text-start enabled:cursor-pointer enabled:hover:border-gold-deep focus-visible:outline-2 focus-visible:outline-sky disabled:cursor-default", !attachment.available && "opacity-60")}
       >
-        <FileThumb kind={attachment.kind} url={url} />
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-[12.5px] font-bold text-ink">{attachment.name}</span>
-          <span className="truncate text-[11px] text-ink-muted">{attachment.available ? formatBytes(locale, attachment.sizeBytes) : t("composer.files.gone")}</span>
-        </span>
+        <FileCardBody
+          mime={attachment.mime}
+          name={attachment.name}
+          url={url}
+          detail={attachment.available ? formatBytes(locale, attachment.sizeBytes) : t("composer.files.gone")}
+        />
       </button>
       {modalOpen ? (
         <PromptAttachmentPreviewModal attachment={attachment} open={modalOpen} onClose={() => setModalOpen(false)} />

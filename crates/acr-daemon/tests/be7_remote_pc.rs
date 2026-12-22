@@ -396,7 +396,29 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
     let preview_handle = read_json(preview_create).await;
     let preview_id = preview_handle["previewId"].as_str().unwrap();
 
-    let frame_uri = format!("/api/v1/artifact-frame/_inline/{preview_id}");
+    // The largest accepted page registers even when every byte needs a six-byte JSON escape.
+    let large_create = router
+        .clone()
+        .oneshot(
+            req_for(Method::POST, "/api/v1/inline-html-preview")
+                .header(header::COOKIE, &desktop_cookie)
+                .header(header::ORIGIN, TEST_ORIGIN)
+                .header("x-acr-csrf", &desktop_csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "projectId": created.id,
+                        "html": "\u{b}".repeat(acr_core::html_artifact::MAX_INLINE_HTML_BYTES)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(large_create.status(), StatusCode::OK);
+
+    let frame_uri = format!("/api/v1/artifact-frame/_inline/{preview_id}?readyToken=tok_ready123");
     let frame_resp = router
         .clone()
         .oneshot(
@@ -429,6 +451,10 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
     )
     .unwrap();
     assert!(frame_html.contains("Live Widget"));
+    assert!(
+        frame_html.contains(r#"{type:"acr:artifact-ready",token:"tok_ready123"}"#),
+        "the frame reports that it started: {frame_html}"
+    );
     let meta_start = frame_html
         .find(r#"<meta http-equiv="Content-Security-Policy""#)
         .expect("injected meta CSP tag");

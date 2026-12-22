@@ -1,6 +1,6 @@
 /**
  * Chat-style attachment preview card strip for Whiteboard quests (both display cards and inline edit/create mode).
- * Reuses `FILE_CARD` and `FileThumb` from `SentFiles` so quest attachments look and behave identically to chat files.
+ * Reuses the shared `FileCard` so quest attachments look and behave identically to chat files.
  */
 import type { AttachmentKind, ProjectId, WhiteboardArtifact } from "@acr/shared-types";
 import { Loader2, X } from "lucide-react";
@@ -11,11 +11,10 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { cx } from "../../ui";
-import type { HtmlViewMode } from "../shared/artifactPreview";
-import { ArtifactFullscreenModal, useArtifactContent } from "../shared/artifactPreview";
+import { ArtifactPreviewModal } from "../shared/artifactPreview";
+import { FILE_CARD, FileCardBody } from "../shared/FileCard";
 import { formatBytes } from "../shared/format";
 import { openRichContextMenu } from "../shared/RichContextMenu";
-import { FILE_CARD, FileThumb } from "../shared/SentFiles";
 import { openRichTarget } from "../workbench/openRichTarget";
 import type { QuestAttachmentRef } from "./questAttachments";
 import { inferAttachmentKind } from "./questAttachments";
@@ -57,27 +56,6 @@ function useArtifactThumbnail(
     };
   }, [projectId, artifactId, mimeType, enabled]);
   return url;
-}
-
-function ModalArtifactPreview({
-  artifact,
-  onClose,
-}: {
-  artifact: WhiteboardArtifact;
-  onClose: () => void;
-}): ReactElement {
-  const content = useArtifactContent(artifact, true);
-  const [htmlMode, setHtmlMode] = useState<HtmlViewMode>("rendered");
-  return (
-    <ArtifactFullscreenModal
-      artifact={artifact}
-      content={content}
-      open
-      onClose={onClose}
-      htmlMode={htmlMode}
-      onHtmlModeChange={setHtmlMode}
-    />
-  );
 }
 
 function QuestAttachmentCard({
@@ -145,13 +123,13 @@ function QuestAttachmentCard({
           onClick={handleOpen}
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start outline-none focus-visible:outline-2 focus-visible:outline-sky disabled:cursor-default"
         >
-          <FileThumb kind={kind} url={thumbUrl} />
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate text-[12.5px] font-bold text-ink">{name}</span>
-            <span className="truncate text-[11px] text-ink-muted">
-              {artifact ? formatBytes(locale, artifact.byteSize) : t("whiteboard.pane.artifacts")}
-            </span>
-          </span>
+          <FileCardBody
+            mime={artifact?.mimeType}
+            name={artifact?.sourceRelPath || name}
+            label={name}
+            url={thumbUrl}
+            detail={artifact ? formatBytes(locale, artifact.byteSize) : t("whiteboard.pane.artifacts")}
+          />
         </button>
         {editable && onRemove ? (
           <button
@@ -220,19 +198,21 @@ export function QuestAttachmentsStrip({
         ))}
         {pendingUploads.map((item) => (
           <li key={item.id} className={cx(FILE_CARD, "border-gold/55 opacity-85")}>
-            <FileThumb kind={item.kind} url={item.previewUrl} />
-            <span className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate text-[12.5px] font-bold text-ink">{item.name}</span>
-              <span className="inline-flex items-center gap-1 truncate text-[11px] font-semibold text-sky-deep">
-                <Loader2 size={11} aria-hidden="true" className="animate-spin" />
-                {t("whiteboard.quests.editor.uploading")}
-              </span>
-            </span>
+            <FileCardBody
+              name={item.name}
+              url={item.previewUrl}
+              detail={
+                <span className="inline-flex items-center gap-1 font-semibold text-sky-deep">
+                  <Loader2 size={11} aria-hidden="true" className="animate-spin" />
+                  {t("whiteboard.quests.editor.uploading")}
+                </span>
+              }
+            />
           </li>
         ))}
       </ul>
       {modalArtifact ? (
-        <ModalArtifactPreview artifact={modalArtifact} onClose={() => setModalArtifact(null)} />
+        <ArtifactPreviewModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} />
       ) : null}
     </>
   );

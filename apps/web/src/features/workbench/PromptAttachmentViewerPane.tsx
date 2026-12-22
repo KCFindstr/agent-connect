@@ -1,31 +1,32 @@
 /**
  * In-app preview pane & modal fallback for chat prompt attachments (`SentFiles`).
- * Reuses the exact same `classifyArtifact` + `ArtifactView` + `CodeLinesView` + `MarkdownLite`
+ * Reuses the exact same `toLoadedPreview` + `ArtifactView` + `CodeLinesView` + `MarkdownLite`
  * pipeline as Whiteboard artifacts, with an "Open externally" action for desktop hosts and direct
  * external fallback for unsupported binary formats (such as PDF under Tauri CSP). The pane header
  * keeps Rendered / Source and full screen; copying and the OS default app sit in its `⋯` menu.
  */
 import type { PromptAttachment } from "@acr/shared-types";
-import { ClipboardCopy, ExternalLink, File, FileAudio, FileImage, FileText, FileVideo, Maximize2, ShieldCheck } from "lucide-react";
+import { ClipboardCopy, ExternalLink } from "lucide-react";
 import type { ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import { useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildBadge, GuildButton, GuildModal, pushToast } from "../../ui";
+import { GuildButton, GuildModal, pushToast } from "../../ui";
 import type { ArtifactContent, HtmlViewMode } from "../shared/artifactPreview";
-import { ArtifactView, classifyArtifact } from "../shared/artifactPreview";
+import { ArtifactView, artifactContentSource, disposeLoadedPreview, toLoadedPreview } from "../shared/artifactPreview";
 import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { languageForPath } from "../shared/highlightCode";
 import { MarkdownLite } from "../shared/MarkdownLite";
-import { RichMenuButton } from "../shared/RichContextMenu";
 import { canOpenPromptAttachmentExternally } from "../shared/richMenu";
-import { PreviewModeToggle } from "../shared/RichDocumentPreview";
+import { PreviewModeTabs } from "../shared/PreviewModeTabs";
+import { useSessionStableLoad } from "../shared/useSessionStableLoad";
 import { inferAttachmentKind } from "../whiteboard/questAttachments";
+import { ViewerDetails, ViewerHeader } from "./ViewerChrome";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
 
@@ -51,68 +52,18 @@ function usePromptAttachmentContent(
   mimeHint: string | undefined,
   enabled: boolean,
 ): { content: ArtifactContent; resolvedMime: string | null; byteSize: number | null } {
-  const sessionGen = useGuildStore((state) => state.sessionGen);
-  const key = `${sessionGen}\0${attachmentId ?? ""}\0${name}`;
-  const [state, setState] = useState<{
-    key: string;
-    content: ArtifactContent;
-    resolvedMime: string | null;
-    byteSize: number | null;
-  }>({ key: "", content: { kind: "loading" }, resolvedMime: mimeHint ?? null, byteSize: null });
-
-  useEffect(() => {
-    if (!enabled || !attachmentId) return undefined;
-    let alive = true;
-    let url: string | null = null;
-    setState({ key, content: { kind: "loading" }, resolvedMime: mimeHint ?? null, byteSize: null });
-    getClient()
-      .readPromptAttachment(attachmentId)
-      .then(({ mime, bytes }) => {
-        if (!alive) return;
-        const effectiveMime = mime || mimeHint || "application/octet-stream";
-        const shown = classifyArtifact(effectiveMime, name, bytes);
-        if (shown.kind !== "media") {
-          setState({ key, content: shown, resolvedMime: effectiveMime, byteSize: bytes.byteLength });
-          return;
-        }
-        url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: effectiveMime }));
-        setState({
-          key,
-          content: { kind: shown.media, url },
-          resolvedMime: effectiveMime,
-          byteSize: bytes.byteLength,
-        });
-      })
-      .catch(() => {
-        if (alive) {
-          setState({ key, content: { kind: "unavailable" }, resolvedMime: mimeHint ?? null, byteSize: null });
-        }
-      });
-    return () => {
-      alive = false;
-      if (url !== null) URL.revokeObjectURL(url);
-    };
-  }, [attachmentId, enabled, key, mimeHint, name]);
-
-  if (state.key !== key) {
-    return { content: { kind: "loading" }, resolvedMime: mimeHint ?? null, byteSize: null };
+  const load = useSessionStableLoad(
+    enabled && attachmentId ? `attachment\0${attachmentId}\0${name}\0${mimeHint ?? ""}` : null,
+    async (client) => {
+      const { mime, bytes } = await client.readPromptAttachment(attachmentId ?? "");
+      return toLoadedPreview(mime || mimeHint || "application/octet-stream", name, bytes);
+    },
+    { dispose: disposeLoadedPreview },
+  );
+  if (load.state === "ready") {
+    return { content: load.value.content, resolvedMime: load.value.mime, byteSize: load.value.byteSize };
   }
-  return { content: state.content, resolvedMime: state.resolvedMime, byteSize: state.byteSize };
-}
-
-function AttachmentKindGlyph({ mime, name }: { mime: string | null; name: string }): ReactElement {
-  const kind = inferAttachmentKind(mime, name);
-  const Icon =
-    kind === "image"
-      ? FileImage
-      : kind === "video"
-        ? FileVideo
-        : kind === "audio"
-          ? FileAudio
-          : kind === "text" || kind === "pdf"
-            ? FileText
-            : File;
-  return <Icon size={15} aria-hidden="true" className="flex-none text-ink-soft" />;
+  return { content: { kind: load.state === "failed" ? "unavailable" : "loading" }, resolvedMime: mimeHint ?? null, byteSize: null };
 }
 
 function openExternally(attachmentId: string, name: string): void {
@@ -129,19 +80,20 @@ function AttachmentContentBody({
   mode,
   attachmentId,
   canOpenExternally,
+  onEscape,
 }: {
   content: ArtifactContent;
   title: string;
   mode: HtmlViewMode;
   attachmentId: string;
   canOpenExternally: boolean;
+  /** Escape pressed inside a full-screen HTML frame. */
+  onEscape?: () => void;
 }): ReactElement {
   const { t } = useI18n();
-  if (content.kind === "html" && mode === "source") {
-    return <CodeLinesView code={content.html} lang="html" ariaLabel={title} className="flex-1" />;
-  }
-  if (content.kind === "markdown" && mode === "source") {
-    return <CodeLinesView code={content.text} lang="markdown" ariaLabel={title} className="flex-1" />;
+  const source = artifactContentSource(content);
+  if (source !== null && mode === "source") {
+    return <CodeLinesView code={source.text} lang={source.lang} ariaLabel={title} className="flex-1" />;
   }
   if (content.kind === "markdown") {
     return (
@@ -174,13 +126,13 @@ function AttachmentContentBody({
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col p-2">
-      <ArtifactView content={content} title={title} large htmlMode="rendered" />
+      <ArtifactView content={content} title={title} large htmlMode="rendered" onIframeEscape={onEscape} />
     </div>
   );
 }
 
 export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const attachmentId = tab.attachmentId;
   const title = tab.title;
   const canOpenExternally = useGuildStore(
@@ -201,71 +153,37 @@ export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): Reac
 
   const displayMime = resolvedMime ?? tab.attachmentMime ?? null;
   const displayBytes = byteSize ?? tab.attachmentSizeBytes ?? null;
-  const hasSourceToggle = content.kind === "html" || content.kind === "markdown";
-  const copyableText =
-    content.kind === "html"
-      ? content.html
-      : content.kind === "markdown" || content.kind === "text"
-        ? content.text
-        : null;
-  const allowFullscreen =
-    content.kind === "image" || content.kind === "video" || content.kind === "html";
+  const source = artifactContentSource(content);
+  const copyableText = source?.text ?? (content.kind === "text" ? content.text : null);
+  const allowFullscreen = (content.kind === "image" && mode === "rendered") || content.kind === "video" || content.kind === "html";
 
   const header = (
-    <>
-      <AttachmentKindGlyph mime={displayMime} name={title} />
-      <span title={title} className="pcr-display min-w-[5rem] flex-1 truncate text-[13.5px] text-ink">
-        {title}
-      </span>
-      {hasSourceToggle ? <PreviewModeToggle mode={mode} onChange={setMode} /> : null}
-      {allowFullscreen ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-label={t("whiteboard.artifacts.openFullscreen")}
-          title={t("whiteboard.artifacts.openFullscreen")}
-          onClick={() => setFullscreenOpen(true)}
-        >
-          <Maximize2 />
-        </GuildButton>
-      ) : null}
-      <RichMenuButton
-        target={{ kind: "attachment", attachment: { attachmentId, name: title, available: true }, previewable: false }}
-        extra={
-          copyableText !== null
-            ? [
-                {
-                  id: "copyContents",
-                  label: t("richMenu.copyContents"),
-                  icon: <ClipboardCopy size={13} className="text-oak" />,
-                  onSelect: () => copyToClipboard(copyableText),
-                },
-              ]
-            : undefined
-        }
-      />
-    </>
+    <ViewerHeader
+      mime={displayMime}
+      name={title}
+      title={title}
+      mode={mode}
+      onModeChange={source !== null ? setMode : undefined}
+      onFullscreen={allowFullscreen ? () => setFullscreenOpen(true) : undefined}
+      menuTarget={{ kind: "attachment", attachment: { attachmentId, name: title, available: true }, previewable: false }}
+      menuExtra={
+        copyableText !== null
+          ? [
+              {
+                id: "copyContents",
+                label: t("richMenu.copyContents"),
+                icon: <ClipboardCopy size={13} className="text-oak" />,
+                onSelect: () => copyToClipboard(copyableText),
+              },
+            ]
+          : undefined
+      }
+    />
   );
 
   return (
     <WorkbenchPaneLayout header={header} scroll={false} padded={false}>
-      {displayMime || displayBytes !== null || content.kind === "html" ? (
-        <div className="flex min-w-0 flex-none items-center gap-1.5 border-b border-gold/25 px-3 py-1">
-          {displayMime || displayBytes !== null ? (
-            <GuildBadge size="sm" tone="neutral" variant="outline" title={displayMime ?? undefined} className="min-w-0 shrink font-mono">
-              <span className="min-w-0 truncate">
-                {[displayMime, displayBytes !== null ? formatBytes(locale, displayBytes) : null].filter(Boolean).join(" · ")}
-              </span>
-            </GuildBadge>
-          ) : null}
-          {content.kind === "html" ? (
-            <GuildBadge size="sm" tone="mint" variant="outline" icon={<ShieldCheck size={12} strokeWidth={2.4} />} title={t("whiteboard.artifacts.sandboxedHint")} className="flex-none">
-              {t("whiteboard.artifacts.sandboxed")}
-            </GuildBadge>
-          ) : null}
-        </div>
-      ) : null}
+      <ViewerDetails mime={displayMime} byteSize={displayBytes} sandboxed={content.kind === "html"} />
       {fullscreenOpen && (content.kind === "video" || content.kind === "html") ? null : (
         <AttachmentContentBody
           content={content}
@@ -277,19 +195,22 @@ export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): Reac
       )}
       {fullscreenOpen ? (
         <GuildModal
-          open={fullscreenOpen}
+          open
           onClose={() => setFullscreenOpen(false)}
-          size="xl"
+          size="full"
+          fixedHeight
           title={title}
           subtitle={displayMime ?? undefined}
+          actions={content.kind === "html" ? <PreviewModeTabs mode={mode} onChange={setMode} /> : null}
         >
-          <div className="flex min-h-[55vh] flex-col">
+          <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">
             <AttachmentContentBody
               content={content}
               title={title}
               mode={mode}
               attachmentId={attachmentId}
               canOpenExternally={canOpenExternally}
+              onEscape={() => setFullscreenOpen(false)}
             />
           </div>
         </GuildModal>
@@ -346,14 +267,9 @@ export function PromptAttachmentPreviewModal({
       }
     >
       <div className="flex min-h-[45vh] flex-col">
-        {content.kind === "html" || content.kind === "markdown" ? (
-          <div className="mb-2 flex items-center justify-end gap-1.5">
-            {content.kind === "html" ? (
-              <GuildBadge size="sm" tone="mint" variant="outline" icon={<ShieldCheck size={12} strokeWidth={2.4} />} className="me-auto">
-                {t("whiteboard.artifacts.sandboxed")}
-              </GuildBadge>
-            ) : null}
-            <PreviewModeToggle mode={mode} onChange={setMode} />
+        {artifactContentSource(content) !== null ? (
+          <div className="mb-2 flex justify-end">
+            <PreviewModeTabs mode={mode} onChange={setMode} />
           </div>
         ) : null}
         <AttachmentContentBody

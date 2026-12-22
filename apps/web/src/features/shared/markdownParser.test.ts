@@ -119,16 +119,34 @@ export function runMarkdownParserTests(): { passed: number } {
 
     assert(doc.blocks.length === 3, "3 blocks emitted");
     assert(
-      doc.blocks[0]?.kind === "standalone_artifact" &&
-      doc.blocks[0].artifactId === "art-100" &&
-      doc.blocks[0].label === "Telemetry Report",
+      doc.blocks[0]?.kind === "standalone_artifacts" &&
+      doc.blocks[0].refs.length === 1 &&
+      doc.blocks[0].refs[0]?.artifactId === "art-100" &&
+      doc.blocks[0].refs[0].label === "Telemetry Report",
       "standalone artifact link promoted",
     );
     assert(
-      doc.blocks[1]?.kind === "standalone_artifact" &&
-      doc.blocks[1].artifactId === "art-200",
+      doc.blocks[1]?.kind === "standalone_artifacts" &&
+      doc.blocks[1].refs[0]?.artifactId === "art-200" &&
+      doc.blocks[1].refs[0].label === "",
       "standalone artifact:id promoted",
     );
+    const several = parseMarkdown("[One](acr://artifact/art-1)\n[Two](acr://artifact/art-2) artifact:art-3").blocks;
+    assert(
+      several.length === 1 && several[0]?.kind === "standalone_artifacts" && several[0].refs.map((ref) => ref.artifactId).join() === "art-1,art-2,art-3",
+      "lines of only artifacts are kept together",
+    );
+    const between = parseMarkdown("Here is the report:\n[Report](acr://artifact/art-1)\nLet me know\nwhat you think.").blocks;
+    assert(between.map((block) => block.kind).join() === "paragraph,standalone_artifacts,paragraph", "an artifact line inside a paragraph stands on its own");
+    const after = between[2];
+    assert(
+      after?.kind === "paragraph" && after.children.map((node) => (node.kind === "text" ? node.text : "?")).join("") === "Let me know\nwhat you think.",
+      "the text around it keeps its line breaks",
+    );
+    const many = parseMarkdown(Array.from({ length: 500 }, (_, index) => `line ${index}\n[A](acr://artifact/art-${index})`).join("\n"));
+    assert(many.blocks.length === 800 && many.truncated, "split paragraphs count toward the block limit");
+    const wrapped = parseMarkdown("**see\n[Report](acr://artifact/art-1)\nnow** and [Two](acr://artifact/art-2) here").blocks;
+    assert(wrapped.length === 1 && wrapped[0]?.kind === "paragraph", "a line inside emphasis, or with other text, is not split off");
     assert(doc.blocks[2]?.kind === "paragraph", "mixed paragraph stays paragraph");
     assert(
       doc.blocks[2].children.some((n) => n.kind === "link" && n.target.kind === "artifact" && n.target.artifactId === "art-100"),
@@ -169,8 +187,23 @@ export function runMarkdownParserTests(): { passed: number } {
     assert(bare.filter((node) => node.kind === "link" && node.target.kind === "file").length === 2, "bare file paths link without matching slash commands");
     assert(classifyLinkTarget("vbscript:msgbox(1)") === null, "vbscript rejected");
 
+    // Plain relative links name workspace files, marked as inferred until the workspace confirms them.
+    const same = (href: string, expected: unknown, baseDir?: string): void => {
+      const got = JSON.stringify(classifyLinkTarget(href, baseDir === undefined ? undefined : { baseDir }));
+      assert(got === JSON.stringify(expected), `${href}: ${got}`);
+    };
+    same("reports/full-report.html", { kind: "file", relPath: "reports/full-report.html", inferred: true });
+    same("./my%20notes.md?raw=1#intro", { kind: "file", relPath: "my notes.md", inferred: true });
+    same("src/app.ts#L10-L20", { kind: "file", relPath: "src/app.ts", startLine: 10, endLine: 20, inferred: true });
+    same("src/app.ts:42", { kind: "file", relPath: "src/app.ts", startLine: 42, inferred: true });
+    same("src/app.ts:42-50", { kind: "file", relPath: "src/app.ts", startLine: 42, endLine: 50, inferred: true });
+    same("../sibling.md", { kind: "file", relPath: "sibling.md", inferred: true }, "docs");
+    for (const href of ["../secret.txt", "a/%2e%2e/%2e%2e/secret.txt", "#section", "?q=1", "//host/share.txt", "ftp://host/a.txt", "a%00b.txt"]) same(href, null);
+
     assert(classifyImageSource("acr://artifact/art-1")?.kind === "artifact", "artifact image allowed");
     assert(classifyImageSource("docs/preview.png")?.kind === "workspace", "workspace image allowed");
+    const spaced = classifyImageSource("my%20shots/hud.png", { baseDir: "docs" });
+    assert(spaced?.kind === "workspace" && spaced.relPath === "docs/my shots/hud.png", "escaped image path is decoded and resolved");
     assert(classifyImageSource("https://cdn.example.com/a.png")?.kind === "external", "external https image allowed");
     assert(classifyImageSource("data:image/png;base64,AAA") === null, "data image rejected");
     assert(classifyImageSource("javascript:alert(1)") === null, "javascript image rejected");

@@ -54,6 +54,7 @@ export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar, LEFT_GAUGE_THRESHOLDS } from "
 export type { GaugeThresholds, GuildGaugeBarProps } from "./GuildGaugeBar";
 
 export { GuildModal } from "./GuildModal";
+export { GuildOverflowMenu } from "./GuildOverflowMenu";
 export type { GuildModalProps, GuildModalSize } from "./GuildModal";
 
 export { GuildPanel } from "./GuildPanel";
@@ -64,6 +65,9 @@ export type { GuildPopoverProps, PopoverPlacement } from "./GuildPopover";
 
 export { GuildRibbonHeader } from "./GuildRibbonHeader";
 export type { GuildRibbonHeaderProps } from "./GuildRibbonHeader";
+
+export { GuildIconTabs } from "./GuildIconTabs";
+export type { GuildIconTabItem, GuildIconTabsProps } from "./GuildIconTabs";
 
 export { GuildSelect } from "./GuildSelect";
 export type { GuildSelectOption, GuildSelectProps } from "./GuildSelect";

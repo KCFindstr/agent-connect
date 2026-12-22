@@ -1,7 +1,8 @@
-import type { PromptAttachment, WhiteboardArtifact } from "@acr/shared-types";
+import type { PromptAttachment, WhiteboardArtifact, WhiteboardSnapshot } from "@acr/shared-types";
 
+import { useGuildStore } from "../../stores";
 import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
-import { canOpenPromptAttachmentExternally, richMenuActions, richMenuCapabilitiesFor } from "./richMenu";
+import { canOpenPromptAttachmentExternally, resolveMenuArtifact, richMenuActions, richMenuCapabilitiesFor } from "./richMenu";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`richMenu.test.ts assertion failed: ${msg}`);
@@ -70,6 +71,18 @@ const ATTACHMENT: PromptAttachment = {
 
 export function runRichMenuTests(): { passed: number } {
   let passed = 0;
+
+  // An artifact menu acts on its own project's board, never on another project's artifact with the same id.
+  {
+    const before = useGuildStore.getState().whiteboardsByProject;
+    const board = { projectId: "pod-alpha", artifacts: [artifact(undefined, "report.md")] } as unknown as WhiteboardSnapshot;
+    useGuildStore.setState({ whiteboardsByProject: { "pod-alpha": board } });
+    assert(resolveMenuArtifact({ kind: "artifact", artifactId: "art-1", projectId: "pod-alpha" })?.projectId === "pod-alpha", "own project");
+    assert(resolveMenuArtifact({ kind: "artifact", artifactId: "art-1", projectId: "pod-beta" }) === undefined, "another project's board stays out");
+    assert(resolveMenuArtifact({ kind: "artifact", artifactId: "art-1" })?.projectId === "pod-alpha", "without a project any loaded board counts");
+    useGuildStore.setState({ whiteboardsByProject: before });
+    passed += 1;
+  }
 
   // 1. Workspace files: desktop gets everything; the Remote Companion never reaches the host OS.
   {

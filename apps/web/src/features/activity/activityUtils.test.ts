@@ -603,6 +603,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
 
     // Transient disconnect -> server adds e2 during gap -> reconnect at SAME epoch 7.
     serverEntries = [e2, e1, e0];
+    const shown = { session: useGuildStore.getState().sessionGen, content: useGuildStore.getState().contentGen };
     useGuildStore.getState().applyClientEvent({ kind: "scope_reset", transientDisconnect: true });
     assert(
       useActivityStore.getState().entries.length === 2 && useActivityStore.getState().unreadCount === 1,
@@ -614,6 +615,9 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       useActivityStore.getState().entries.map((e) => e.id).join(",") === "gap-2,gap-1,gap-0",
       "same-epoch reconnect recovers all 3 unique entries",
     );
+    // Open previews key on `contentGen`: a blip on the same daemon must not reload them (#30).
+    assert(useGuildStore.getState().sessionGen > shown.session, "a reconnect is a new session");
+    assert(useGuildStore.getState().contentGen === shown.content, "a same-epoch reconnect keeps loaded content");
     assert(
       useActivityStore.getState().unreadCount === 2,
       `same-epoch reconnect preserves unread=1 and adds missed gap entry -> unreadCount=2 (got ${useActivityStore.getState().unreadCount})`,
@@ -630,6 +634,8 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
         useActivityStore.getState().unreadCount === 0,
       "confirmed epoch rollover 7 -> 8 clears prior epoch entries and resets unreadCount to 0",
     );
+    const restarted = useGuildStore.getState().contentGen;
+    assert(restarted > shown.content, "a restarted daemon drops loaded content");
 
     // Credential change MUST clear Activity immediately.
     useGuildStore.getState().applyClientEvent({ kind: "activity_logged", entry: e1, daemonEpoch: 8 });
@@ -639,6 +645,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       useActivityStore.getState().entries.length === 0 && useActivityStore.getState().unreadCount === 0,
       "credentialChanged scope_reset clears Activity completely",
     );
+    assert(useGuildStore.getState().contentGen > restarted, "another credential drops loaded content");
 
     useActivityStore.getState().reset();
     if (prevClient) installClient(prevClient, useGuildStore.getState().applyClientEvent);

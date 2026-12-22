@@ -6,12 +6,11 @@
 import { workspaceOpenFormats } from "@acr/shared-types";
 import type { ProjectId, SeatId, WorkspacePathMode } from "@acr/shared-types";
 import { ClipboardCopy, FolderOpen, SquareArrowOutUpRight, type LucideIcon } from "lucide-react";
-import type { ReactElement } from "react";
 
-import { translateCurrent, useI18n, type TranslationKey } from "../../i18n";
+import { translateCurrent, type TranslationKey } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
-import { GuildButton, cx, pushToast } from "../../ui";
+import { pushToast } from "../../ui";
 import { showManualCopy, writeClipboardText } from "./clipboard";
 
 export interface WorkspacePathTarget {
@@ -22,10 +21,10 @@ export interface WorkspacePathTarget {
 
 export type WorkspacePathActionId = "copyFullPath" | "openInEditor" | "revealInFolder" | "openInTerminal";
 
-export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon: LucideIcon; labelKey: TranslationKey; menuLabelKey: TranslationKey }[] = [
-  { id: "copyFullPath", icon: ClipboardCopy, labelKey: "artifacts.copyFullPath", menuLabelKey: "workbench.tabMenu.copyFullPath" },
-  { id: "openInEditor", icon: SquareArrowOutUpRight, labelKey: "artifacts.openInEditor", menuLabelKey: "workbench.tabMenu.openInEditor" },
-  { id: "revealInFolder", icon: FolderOpen, labelKey: "artifacts.revealInFolder", menuLabelKey: "workbench.tabMenu.revealInFolder" },
+export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon: LucideIcon; menuLabelKey: TranslationKey }[] = [
+  { id: "copyFullPath", icon: ClipboardCopy, menuLabelKey: "workbench.tabMenu.copyFullPath" },
+  { id: "openInEditor", icon: SquareArrowOutUpRight, menuLabelKey: "workbench.tabMenu.openInEditor" },
+  { id: "revealInFolder", icon: FolderOpen, menuLabelKey: "workbench.tabMenu.revealInFolder" },
 ];
 
 /** True when the shared allowlist lets the OS default app open this file (never executables or runnable scripts). */
@@ -68,32 +67,4 @@ export async function runWorkspacePathAction(action: WorkspacePathActionId, targ
   } catch (error) {
     reportError(error);
   }
-}
-
-export interface WorkspacePathButtonsProps {
-  target: WorkspacePathTarget | null;
-  /** Drop actions a surface already offers in its own way. */
-  omit?: readonly WorkspacePathActionId[];
-  className?: string;
-}
-
-/** Quiet icon buttons for a header or toolbar; renders only copy-path on remote PC when OS-open is unavailable. */
-export function WorkspacePathButtons({ target, omit, className }: WorkspacePathButtonsProps): ReactElement | null {
-  const { t } = useI18n();
-  const canOpenNative = useGuildStore((state) => state.capabilities.workspacePathActions);
-  const canCopyPath = useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
-  if (!canCopyPath || !target) return null;
-  const actions = workspacePathActions(target.relPath).filter(
-    (action) => !omit?.includes(action.id) && (canOpenNative || action.id === "copyFullPath"),
-  );
-  if (actions.length === 0) return null;
-  return (
-    <span className={cx("flex flex-none items-center gap-0.5", className)}>
-      {actions.map(({ id, icon: Icon, labelKey }) => (
-        <GuildButton key={id} size="xs" variant="ghost" iconOnly aria-label={t(labelKey)} title={t(labelKey)} onClick={() => void runWorkspacePathAction(id, target)}>
-          <Icon />
-        </GuildButton>
-      ))}
-    </span>
-  );
 }

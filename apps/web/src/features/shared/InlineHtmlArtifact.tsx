@@ -8,29 +8,34 @@
  * The preview sits flush in the message flow, with tools revealed on hover or keyboard focus.
  */
 import type { InlineHtmlPreviewHandle, ProjectId, RegisterInlineHtmlPreviewRequest, SeatId, WhiteboardArtifact } from "@acr/shared-types";
-import { Check, Code2, Copy, Eye, Maximize2, PanelRightOpen, Pin } from "lucide-react";
-import type { MouseEvent, ReactElement, Ref } from "react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, PanelRightOpen, Pin } from "lucide-react";
+import type { MouseEvent, ReactElement, RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildButton, GuildModal, cx, pushToast } from "../../ui";
+import type { GuildMenuEntry } from "../../ui";
+import { GuildModal, GuildOverflowMenu, cx, pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
 import type { HtmlViewMode, InlineHtmlFrameOptions, InlineHtmlTheme } from "./artifactPreview";
 import {
   ExternalAssetsBar,
   HTML_ARTIFACT_SANDBOX,
-  HtmlModeBar,
   buildSandboxedHtmlSrcDoc,
   createArtifactFrameToken,
   isArtifactEscapeMessage,
   isArtifactHeightMessage,
   sanitizeInlineHtmlTheme,
 } from "./artifactPreview";
-import { HighlightedPre, useCopyFeedback } from "./HighlightedCode";
+import { copyToClipboard } from "./clipboard";
+import { HighlightedPre } from "./HighlightedCode";
+import { PreviewModeTabs } from "./PreviewModeTabs";
+import { fullscreenMenuItem } from "./RichContextMenu";
 import { contentKey, useInView } from "./richMedia";
+import { useFrameRecovery } from "./useFrameRecovery";
+import { isRefusal, useSessionStableLoad } from "./useSessionStableLoad";
 
 /** Snippets pinned this session, verified by exact HTML content so a remounted embed never pins twice. */
 const pinnedSnippets = new Map<string, { code: string; artifact: WhiteboardArtifact }>();
@@ -79,24 +84,28 @@ export interface HtmlFrameProps {
   handle: InlineHtmlPreviewHandle | null;
   escapeToken?: string;
   inline?: InlineHtmlFrameOptions;
-  frameRef?: Ref<HTMLIFrameElement>;
+  frameRef?: RefObject<HTMLIFrameElement | null>;
+  /** Registers the document again when a dropped connection kept the frame from starting. */
+  onRenew: () => void;
 }
 
 /** The sandboxed frame: protocol URL when registered, strict-CSP `srcDoc` otherwise. */
-export function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef }: HtmlFrameProps): ReactElement {
+export function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef, onRenew }: HtmlFrameProps): ReactElement {
   const url = handle?.url ?? "";
   const srcDoc = useMemo(() => (url ? "" : buildSandboxedHtmlSrcDoc(html, escapeToken, inline)), [url, html, escapeToken, inline]);
   const params = inline
     ? new URLSearchParams({ heightToken: inline.heightToken, ...inline.theme }).toString()
     : escapeToken ? `escapeToken=${encodeURIComponent(escapeToken)}` : "";
-  const src = url && params ? `${url}${url.includes("?") ? "&" : "?"}${params}` : url;
+  const ownRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeRef = frameRef ?? ownRef;
+  const { src } = useFrameRecovery(url && params ? `${url}${url.includes("?") ? "&" : "?"}${params}` : url || null, iframeRef, createArtifactFrameToken, onRenew);
   const frameKey = src
     ? `url:${handle?.previewId ?? src}:${handle?.externalAllowed ? "1" : "0"}`
     : `srcdoc:${inline?.heightToken ?? escapeToken ?? ""}`;
   return (
     <iframe
       key={frameKey}
-      ref={frameRef}
+      ref={iframeRef}
       title={title}
       sandbox={HTML_ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
@@ -115,12 +124,13 @@ interface FullscreenProps {
   handle: InlineHtmlPreviewHandle | null;
   /** The protocol registration (when used) has resolved. */
   ready: boolean;
+  onRenew: () => void;
   mode: HtmlViewMode;
   onModeChange: (mode: HtmlViewMode) => void;
   externalBar: ReactElement | null;
 }
 
-function InlineHtmlFullscreen({ open, onClose, title, html, handle, ready, mode, onModeChange, externalBar }: FullscreenProps): ReactElement {
+function InlineHtmlFullscreen({ open, onClose, title, html, handle, ready, onRenew, mode, onModeChange, externalBar }: FullscreenProps): ReactElement {
   const escapeToken = useMemo(() => createArtifactFrameToken(), []);
   const frameHostRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -138,13 +148,12 @@ function InlineHtmlFullscreen({ open, onClose, title, html, handle, ready, mode,
   }, [open, mode, escapeToken]);
 
   return (
-    <GuildModal open={open} onClose={onClose} size="full" fixedHeight title={title}>
+    <GuildModal open={open} onClose={onClose} size="full" fixedHeight title={title} actions={<PreviewModeTabs mode={mode} onChange={onModeChange} />}>
       <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">
-        <HtmlModeBar mode={mode} onChange={onModeChange} />
         {mode === "rendered" ? externalBar : null}
         <div ref={frameHostRef} className="min-h-0 flex-1 overflow-hidden rounded-xl border border-gold/50 bg-white">
           {open && ready && mode === "rendered" ? (
-            <HtmlFrame title={title} html={html} handle={handle} escapeToken={escapeToken} />
+            <HtmlFrame title={title} html={html} handle={handle} escapeToken={escapeToken} onRenew={onRenew} />
           ) : null}
           {mode === "source" ? (
             <div className="rc-code h-full bg-oak-deep">
@@ -203,14 +212,14 @@ export function InlineHtmlArtifact({
 }: InlineHtmlArtifactProps): ReactElement {
   const { t } = useI18n();
   const protocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
-  const sessionGen = useGuildStore((state) => state.sessionGen);
+  const contentGen = useGuildStore((state) => state.contentGen);
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const [disclosed, setDisclosed] = useState(false);
   const [hovered, setHovered] = useState(false);
   const expanded = autoExpand || disclosed;
   const [mode, setMode] = useState<HtmlViewMode>("rendered");
-  const previewScope = `${sessionGen}\0${projectId ?? ""}\0${seatId ?? ""}\0${strictOffline ? "1" : "0"}\0${sourceRelPath ?? ""}\0${contentKey(code)}`;
+  const previewScope = `${contentGen}\0${projectId ?? ""}\0${seatId ?? ""}\0${strictOffline ? "1" : "0"}\0${sourceRelPath ?? ""}\0${contentKey(code)}`;
   const [measured, setMeasured] = useState<{ scope: string; height: number } | null>(null);
   const height = measured?.scope === previewScope ? measured.height : INITIAL_FRAME_HEIGHT;
   const [theme, setTheme] = useState<InlineHtmlTheme | null>(null);
@@ -222,14 +231,6 @@ export function InlineHtmlArtifact({
     allowExternalState !== null &&
     allowExternalState.scope === previewScope &&
     allowExternalState.code === code;
-  const [regState, setRegState] = useState<{
-    scope: string;
-    code: string;
-    allowExternal: boolean;
-    handle: InlineHtmlPreviewHandle | null;
-    failed: boolean;
-    busy: boolean;
-  } | null>(null);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [fullscreenMounted, setFullscreenMounted] = useState(false);
   const pinKey = projectId ? previewScope : null;
@@ -246,7 +247,6 @@ export function InlineHtmlArtifact({
       mountedRef.current = false;
     };
   }, []);
-  const { copied, copy } = useCopyFeedback();
   const docTitle = useMemo(() => extractHtmlTitle(code), [code]);
   const title = docTitle ?? t("richOutput.html.title");
 
@@ -256,60 +256,29 @@ export function InlineHtmlArtifact({
   const needsFrame = inlineFrame || (fullscreenOpen && mode === "rendered");
   const useProtocol = protocol && projectId !== undefined;
 
-  const regMatches =
-    regState !== null &&
-    regState.scope === previewScope &&
-    regState.code === code &&
-    regState.allowExternal === allowExternal;
-  const handle = regMatches ? regState.handle : null;
-  const registerFailed = regMatches ? regState.failed : false;
-  const registering = regMatches ? regState.busy : false;
-
-  // Register once per frame mount; scoped to (sessionGen, projectId, seatId, code, allowExternal).
-  useEffect(() => {
-    if (!needsFrame || !useProtocol || projectId === undefined) {
-      setRegState(null);
-      return undefined;
-    }
-    let alive = true;
-    setRegState({ scope: previewScope, code, allowExternal, handle: null, failed: false, busy: true });
-    let pending: Promise<InlineHtmlPreviewHandle>;
-    try {
-      pending = getClient().registerInlineHtmlPreview(
-        buildInlineHtmlPreviewRequest({
-          projectId,
-          seatId,
-          html: code,
-          allowExternal,
-          strictOffline,
-          sourceRelPath,
-        }),
-      );
-    } catch (error) {
-      pending = Promise.reject(error);
-    }
-    pending.then(
-      (next) => {
-        if (!alive) return;
-        setRegState({ scope: previewScope, code, allowExternal, handle: next, failed: false, busy: false });
-      },
-      () => {
-        if (!alive) return;
-        setRegState({ scope: previewScope, code, allowExternal, handle: null, failed: true, busy: false });
-      },
-    );
-    return () => {
-      alive = false;
-    };
-  }, [needsFrame, useProtocol, sessionGen, projectId, seatId, strictOffline, sourceRelPath, code, allowExternal, previewScope]);
+  // Registered once per frame mount: the daemon drops old registrations, so full screen gets its own. A
+  // brief reconnect keeps the frame that is already running.
+  const [renewals, setRenewals] = useState(0);
+  const renew = useCallback(() => setRenewals((value) => value + 1), []);
+  const registration = useSessionStableLoad<InlineHtmlPreviewHandle>(
+    needsFrame && useProtocol ? `inline-html\0${previewScope}\0${allowExternal ? "1" : "0"}\0${fullscreenOpen ? "full" : "inline"}\0${renewals}` : null,
+    (client) =>
+      projectId === undefined
+        ? Promise.reject(new Error("missing project"))
+        : client.registerInlineHtmlPreview(
+            buildInlineHtmlPreviewRequest({ projectId, seatId, html: code, allowExternal, strictOffline, sourceRelPath }),
+          ),
+    { input: code, keepFailure: isRefusal },
+  );
+  const handle = registration.state === "ready" ? registration.value : null;
 
   // Desktop only: the srcDoc fallback and strict-offline standalone previews never offer the remote opt-in.
   const offerExternal =
     !strictOffline && handle !== null && handle.url !== "" && handle.hasExternalUrls && !handle.externalAllowed;
   const externalBar = offerExternal ? (
-    <ExternalAssetsBar busy={registering} onAllow={() => setAllowExternalState({ scope: previewScope, code })} />
+    <ExternalAssetsBar busy={false} onAllow={() => setAllowExternalState({ scope: previewScope, code })} />
   ) : null;
-  const frameReady = !useProtocol || handle !== null || registerFailed;
+  const frameReady = !useProtocol || registration.state !== "loading";
   const showInlineFrame = inlineFrame && frameReady;
 
   useLayoutEffect(() => {
@@ -427,87 +396,20 @@ export function InlineHtmlArtifact({
         {t("richOutput.html.pinned")}
       </button>
     ) : null;
-  const tools = (
-    <>
-      <div role="group" className="inline-flex flex-none items-center">
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-pressed={mode === "rendered"}
-          aria-label={t("richOutput.html.preview")}
-          title={t("richOutput.html.preview")}
-          className={mode === "rendered" ? "bg-vellum/90 text-gold-deep" : undefined}
-          onClick={() => setMode("rendered")}
-        >
-          <Eye />
-        </GuildButton>
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-pressed={mode === "source"}
-          aria-label={t("richOutput.html.source")}
-          title={t("richOutput.html.source")}
-          className={mode === "source" ? "bg-vellum/90 text-gold-deep" : undefined}
-          onClick={() => setMode("source")}
-        >
-          <Code2 />
-        </GuildButton>
-      </div>
-      {mode === "source" ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-label={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
-          title={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
-          onClick={() => copy(code)}
-        >
-          {copied ? <Check /> : <Copy />}
-        </GuildButton>
-      ) : null}
-      {canPin && !pinned ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          loading={pinBusy}
-          aria-label={t("richOutput.html.pinToArtifacts")}
-          title={t("richOutput.html.pinToArtifacts")}
-          onClick={() => void pin()}
-        >
-          <Pin />
-        </GuildButton>
-      ) : null}
-      {canPin ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          disabled={pinBusy}
-          aria-label={t("richOutput.html.openToSide")}
-          title={t("richOutput.html.openToSide")}
-          onClick={() => void openToSide()}
-        >
-          <PanelRightOpen />
-        </GuildButton>
-      ) : null}
-      <GuildButton
-        size="xs"
-        variant="ghost"
-        iconOnly
-        aria-label={t("richOutput.html.fullscreen")}
-        title={t("richOutput.html.fullscreen")}
-        onClick={openFullscreen}
-      >
-        <Maximize2 />
-      </GuildButton>
-    </>
+  const menu: GuildMenuEntry[] = [fullscreenMenuItem(t, openFullscreen)];
+  if (canPin) {
+    menu.push({ id: "openToSide", label: t("richOutput.html.openToSide"), icon: <PanelRightOpen size={13} className="text-oak" />, disabled: pinBusy, onSelect: () => void openToSide() });
+    if (!pinned) {
+      menu.push({ id: "pin", label: t("richOutput.html.pinToArtifacts"), icon: <Pin size={13} className="text-oak" />, disabled: pinBusy, onSelect: () => void pin() });
+    }
+  }
+  menu.push(
+    { kind: "separator", id: "sep-copy" },
+    { id: "copyContents", label: t("richMenu.copyContents"), icon: <Copy size={13} className="text-oak" />, onSelect: () => copyToClipboard(code) },
   );
-  // Quiet until the embed is hovered or holds keyboard focus; always shown on touch-only coarse devices.
+  // Quiet until the embed is hovered, holds keyboard focus or has its menu open; always shown on touch-only coarse devices.
   const revealOnInteract =
-    "pointer-events-none opacity-0 transition-opacity duration-150 group-hover/html:pointer-events-auto group-hover/html:opacity-100 group-focus-within/html:pointer-events-auto group-focus-within/html:opacity-100 [@media(hover:none)_and_(pointer:coarse)]:pointer-events-auto [@media(hover:none)_and_(pointer:coarse)]:opacity-100";
+    "pointer-events-none opacity-0 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 transition-opacity duration-150 group-hover/html:pointer-events-auto group-hover/html:opacity-100 group-focus-within/html:pointer-events-auto group-focus-within/html:opacity-100 [@media(hover:none)_and_(pointer:coarse)]:pointer-events-auto [@media(hover:none)_and_(pointer:coarse)]:opacity-100";
 
   return (
     <section
@@ -533,13 +435,14 @@ export function InlineHtmlArtifact({
                 hovered && "pointer-events-auto opacity-100",
               )}
             >
-              {tools}
+              <PreviewModeTabs mode={mode} onChange={setMode} />
+              <GuildOverflowMenu label={t("richMenu.more")} items={menu} />
             </div>
           </div>
           <div className="relative bg-transparent">
             {mode === "rendered" ? (
               <div ref={viewRef} className="bg-transparent" style={{ height }}>
-                {inlineOptions ? <HtmlFrame title={title} html={code} handle={handle} inline={inlineOptions} frameRef={iframeRef} /> : null}
+                {inlineOptions ? <HtmlFrame title={title} html={code} handle={handle} inline={inlineOptions} frameRef={iframeRef} onRenew={renew} /> : null}
               </div>
             ) : (
               <div className="rc-code overflow-hidden rounded-md bg-oak-deep">
@@ -566,6 +469,7 @@ export function InlineHtmlArtifact({
           html={code}
           handle={handle}
           ready={frameReady}
+          onRenew={renew}
           mode={mode}
           onModeChange={setMode}
           externalBar={externalBar}

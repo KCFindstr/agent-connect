@@ -63,6 +63,8 @@ export interface WorkspacePathCache {
   ): Promise<Set<string>>;
   /** Evicts cached entries for a project (e.g. after file changes or worktree updates). */
   invalidateProject(projectId: ProjectId): void;
+  /** Stops new checks from joining the ones a dropped connection left open; known results stay. */
+  retirePending(): void;
   /** Clears all cached entries (e.g. on daemon epoch rollover or transport change). */
   clear(): void;
 }
@@ -214,6 +216,19 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
     return promise;
   };
 
+  /** The new generation keeps a late answer out of the cache and away from whoever asked again. */
+  const retirePending = (): void => {
+    globalGeneration += 1;
+    inFlight.clear();
+    inFlightKind.clear();
+    for (const batch of pendingBatches.values()) {
+      for (const callbacks of batch.resolvers.values()) {
+        for (const resolve of callbacks) resolve(false);
+      }
+    }
+    pendingBatches.clear();
+  };
+
   return {
     getCached: (projectId, relPath, seatId) => {
       const normalized = normalizeSafeRelativePath(relPath, { allowSpaces: true });
@@ -321,18 +336,12 @@ export function createWorkspacePathCache(options: WorkspacePathCacheOptions = {}
       projectGenerations.set(projectId, projectGenOf(projectId) + 1);
     },
 
+    retirePending,
+
     clear: () => {
+      retirePending();
       cache.clear();
-      inFlight.clear();
-      inFlightKind.clear();
-      for (const batch of pendingBatches.values()) {
-        for (const callbacks of batch.resolvers.values()) {
-          for (const resolve of callbacks) resolve(false);
-        }
-      }
-      pendingBatches.clear();
       projectGenerations.clear();
-      globalGeneration += 1;
     },
   };
 }

@@ -868,6 +868,14 @@
     height: 0.95em;
     flex: none;
   }
+  /* A link around an embed frames the media or card itself. */
+  .rc-chip:has([data-file-embed]) {
+    border-radius: 12px;
+    padding: 4px;
+  }
+  .rc-chip:has([data-file-embed]) > svg {
+    display: none;
+  }
   :root[data-guild-theme="cyberpunk"] .rc-chip {
     border-radius: 2px;
   }

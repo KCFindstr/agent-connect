@@ -4,9 +4,11 @@
  * images, live mention / artifact resolution, the line-numbered viewer's `data-line` rows, and the
  * small pure helpers behind them.
  */
+import type { WhiteboardSnapshot } from "@acr/shared-types";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { buildMentionDirectory, mentionHandle, resolveMention } from "../../services";
+import type { DaemonClient } from "../../services";
+import { DaemonClientError, buildMentionDirectory, mentionHandle, resolveMention } from "../../services";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
 import { ArtifactView, ExternalAssetsBar } from "./artifactPreview";
 import { CodeLinesView, countCodeLines } from "./HighlightedCode";
@@ -15,7 +17,13 @@ import { MarkdownLite } from "./MarkdownLite";
 import { parseMarkdown } from "./markdownParser";
 import { EMPTY_RESOLVED_REFS, collectMarkdownRefs, markdownRefsSignature, resolveMarkdownRefs } from "./markdownRefs";
 import { base64ToBytes, contentKey, pathExtension } from "./richMedia";
+import { wholeDocumentBytes } from "./documentPreview";
 import { AgentChip } from "./RichChips";
+import { fileIconKind } from "./FileCard";
+import { FileEmbed, inlineMediaKind, loadWorkspaceFile } from "./FileEmbed";
+import { findArtifact } from "./findArtifact";
+import { isArtifactReadyMessage, withReadyToken } from "./useFrameRecovery";
+import { isRefusal, visibleStableLoad } from "./useSessionStableLoad";
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`richOutput test failed: ${message}`);
@@ -79,11 +87,14 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     const fence = "```html-artifact\n<!doctype html><title>Demo Card</title><p>hi</p>\n```";
     const html = renderToStaticMarkup(<MarkdownLite text={[fence, fence, fence].join("\n\n")} />);
     assert(count(html, 'style="height:40px"') === 2, "first two embeds auto-expand with compact placeholders");
-    assert(count(html, 'aria-expanded="false"') === 1, "third embed starts collapsed");
+    assert(count(html, "Render preview: ") === 1, "third embed starts collapsed");
     assert(!html.includes("<iframe"), "iframes mount only once visible");
     assert(html.includes("Render preview: Demo Card"), "disclosure uses the document title");
-    assert(!html.includes("lucide-chevron") && !html.includes("bg-white") && !html.includes("ring-1"), "inline markup has no gutter or preview card");
+    const withoutTabs = html.replace(/<div role="tablist".*?<\/div>/g, "");
+    assert(!html.includes("lucide-chevron") && !html.includes("bg-white") && !withoutTabs.includes("ring-1"), "inline markup has no gutter or preview card");
     assert(count(html, 'role="toolbar"') === 2 && html.includes("group-focus-within/html:opacity-100"), "expanded embed tools reveal on interaction");
+    const toolbar = /role="toolbar".*?<\/div><\/div>/.exec(html)?.[0] ?? "";
+    assert(count(toolbar, 'role="tab"') === 2 && count(toolbar, 'aria-haspopup="menu"') === 1 && count(toolbar, "<button") === 3, "an embed shows only the view tabs and one menu");
 
     const streaming = renderToStaticMarkup(<MarkdownLite text={"```html-artifact\n<!doctype html><title>Streaming</title><p>half"} />);
     assert(!streaming.includes('aria-expanded="true"') && !streaming.includes("<iframe"), "unclosed streaming html-artifact stays a CodeBlock");
@@ -243,8 +254,8 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
       />,
     );
     assert(
-      outsideAbsMd.includes("Chart") && !outsideAbsMd.includes('role="status"'),
-      "disableWorkspaceRelativeImages degrades relative image to plain text instead of mounting InlineWorkspaceImage",
+      outsideAbsMd.includes("Chart") && !outsideAbsMd.includes("data-file-embed"),
+      "disableWorkspaceRelativeImages degrades a relative embed to plain text instead of mounting FileEmbed",
     );
     assert(
       outsideAbsMd.includes("External image") && outsideAbsMd.includes("example.com"),
@@ -257,7 +268,127 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
         richContext={{ projectId: "pod-core", baseDir: "docs" }}
       />,
     );
-    assert(normalWsMd.includes('role="status"'), "workspace-relative Markdown files still mount InlineWorkspaceImage");
+    assert(normalWsMd.includes("data-file-embed"), "workspace-relative Markdown files still mount FileEmbed");
+    passed += 1;
+  }
+
+  // 10. Embeds: any file type gets a card (never a dead note), and artifacts on their own lines use the same one.
+  {
+    const embeds = renderToStaticMarkup(
+      <MarkdownLite text={"![Report](out/report.html)\n![Guide](docs/guide.md)\n![Clip](shots/clip.webm)"} richContext={{ projectId: "pod-core" }} />,
+    );
+    assert(count(embeds, 'data-file-embed="card"') === 3, "html, markdown and video embeds all start as a file card");
+    assert(embeds.includes("lucide-globe") && embeds.includes("lucide-file-text") && embeds.includes("lucide-file-video"), "each card shows its file type");
+    assert(!embeds.includes("<div") || !/<p[^>]*>(?:(?!<\/p>).)*<div/.test(embeds), "embeds stay valid inside a paragraph");
+
+    const artifacts = renderToStaticMarkup(
+      <MarkdownLite text={"[One](acr://artifact/art-1)\n[Two](acr://artifact/art-2)\n\n- [Three](acr://artifact/art-3)\n- [Four](acr://artifact/art-4)\n\nSee [Five](acr://artifact/art-5) for more."} />,
+    );
+    assert(count(artifacts, 'data-file-embed="card"') === 4, "artifact lines and artifact lists become cards");
+    assert(!artifacts.includes("list-disc"), "a list of only artifacts has no bullets");
+    assert(count(artifacts, "rc-chip") === 1 && artifacts.includes("Five"), "an artifact inside a sentence stays a chip");
+
+    const linked = renderToStaticMarkup(<MarkdownLite text={"[![Shot](a.png)](https://example.com/x)"} richContext={{ projectId: "pod-core" }} />);
+    assert(linked.includes("data-file-embed") && !linked.includes("<button"), "an embed inside a link adds no control of its own");
+
+    const nestedRemote = renderToStaticMarkup(<MarkdownLite text={"[![View](https://example.com/a.png)](https://example.com/x)"} />);
+    assert(nestedRemote.includes("View (example.com)") && !nestedRemote.includes("<button"), "remote media inside a link has no button of its own");
+
+    const disguised = renderToStaticMarkup(<FileEmbed label={"cod\u202Egnp.exe"} source={{ kind: "workspace", relPath: "tools/setup.exe" }} projectId="pod-core" interactive />);
+    assert(disguised.includes("[RLO]"), "a label cannot reorder its own text");
+
+    const outside = renderToStaticMarkup(<FileEmbed label="Photo" source={{ kind: "workspace", relPath: "C:/Photos/private.png" }} projectId="pod-core" interactive />);
+    assert(outside.includes('data-file-embed="card"') && outside.includes("C:/Photos/private.png") && !outside.includes("Loading"), "a file outside the workspace waits for a click");
+
+    const carded = renderToStaticMarkup(<FileEmbed label="Report" source={{ kind: "workspace", relPath: "out/report.html" }} projectId="pod-core" interactive />);
+    assert(count(carded, "<button") === 2 && count(carded, 'aria-haspopup="menu"') === 1, "a card opens on click and keeps the rest in one menu");
+    assert(!/<button(?:(?!<\/button>).)*<button/.test(carded), "the menu button never sits inside the card's own button");
+
+    const remote = renderToStaticMarkup(<FileEmbed label="Demo" source={{ kind: "external", url: "https://example.com/demo.mp4" }} interactive />);
+    assert(!remote.includes("<video") && !remote.includes("External image") && remote.includes("Demo (example.com)"), "remote media is a chip, never fetched");
+    passed += 1;
+  }
+
+  // How much of a file an embed reads, by name and by the type its first bytes give away.
+  {
+    const files: Readonly<Record<string, { mime: string; size: number }>> = {
+      "out/chart": { mime: "image/png", size: 40_000 },
+      "out/notes": { mime: "text/plain", size: 40_000 },
+      "shots/hud.png": { mime: "image/png", size: 40_000 },
+      "big.png": { mime: "image/png", size: 17 * 1024 * 1024 },
+      "map.svg": { mime: "image/svg+xml", size: 1024 * 1024 },
+      "out/huge-map": { mime: "image/svg+xml", size: 5 * 1024 * 1024 },
+      "huge.svg": { mime: "image/svg+xml", size: 5 * 1024 * 1024 },
+    };
+    const reads: string[] = [];
+    const client = {
+      readWorkspaceFile: async (_projectId: string, relPath: string, options?: { maxBytes?: number }) => {
+        const { mime, size } = files[relPath]!;
+        const max = options?.maxBytes ?? 0;
+        reads.push(`${relPath}:${max}`);
+        return { relPath, mimeType: mime, byteSize: size, truncated: size > max, binary: true, base64: "AAAA" };
+      },
+    } as unknown as DaemonClient;
+    const load = async (relPath: string): Promise<string | null> => {
+      const loaded = await loadWorkspaceFile(client, { projectId: "pod-core", seatId: undefined, relPath });
+      if (loaded.media) URL.revokeObjectURL(loaded.media.url);
+      return loaded.media?.kind ?? null;
+    };
+    assert((await load("shots/hud.png")) === "image" && reads.join() === `shots/hud.png:${16 * 1024 * 1024}`, "a named image is read once");
+    assert((await load("out/chart")) === "image" && reads.slice(1).join() === `out/chart:512,out/chart:${16 * 1024 * 1024}`, "an image without an extension is recognised, then read");
+    assert((await load("out/notes")) === null && reads.slice(3).join() === "out/notes:512", "any other file only gives its type and size");
+    assert((await load("big.png")) === null, "media over the limit stays a card");
+    assert((await load("map.svg")) === "image" && reads.at(-1) === `map.svg:${wholeDocumentBytes("map.svg")}`, "an SVG is read to the same limit as its viewer");
+    assert((await load("huge.svg")) === null, "an SVG its viewer cannot render whole stays a card");
+    assert((await load("out/huge-map")) === null && reads.at(-1) === "out/huge-map:512", "with or without an extension");
+    passed += 1;
+  }
+
+  // An artifact id resolves on the message's own project, never on another project's board.
+  {
+    const board = (projectId: string, artifactId: string): WhiteboardSnapshot =>
+      ({ projectId, artifacts: [{ projectId, artifactId, title: `${projectId} report` }] }) as unknown as WhiteboardSnapshot;
+    const boards = { "pod-a": board("pod-a", "art-a"), "pod-b": board("pod-b", "art-b") };
+    assert(findArtifact(boards, "pod-a", "art-a")?.projectId === "pod-a", "own project");
+    assert(findArtifact(boards, "pod-a", "art-b") === null, "another project's artifact stays out");
+    assert(findArtifact(boards, "pod-missing", "art-b") === null, "a board that is not loaded shows nothing yet");
+    assert(findArtifact(boards, undefined, "art-b")?.projectId === "pod-b", "without a project any loaded board counts");
+    passed += 1;
+  }
+
+  // 11. Plain relative links stay text until the workspace confirms the file.
+  {
+    const html = renderToStaticMarkup(<MarkdownLite text={"Open [the **report**](out/report.html) now."} richContext={{ projectId: "pod-core" }} />);
+    assert(!html.includes("rc-chip") && html.includes(">report</strong>"), "an unconfirmed relative link reads as its text");
+    passed += 1;
+  }
+
+  // 12. File kinds: media by type or extension, and the icon every card and header shares.
+  {
+    assert(inlineMediaKind("image/svg+xml", "a.svg") === "image" && inlineMediaKind(null, "a.webm") === "video" && inlineMediaKind("audio/mpeg", "a") === "audio", "media shows in place");
+    assert(inlineMediaKind("text/html", "a.html") === null && inlineMediaKind(null, "a.pdf") === null && inlineMediaKind(null, "a.zip") === null, "everything else is a card");
+    const icons = ["a.html", "a.md", "a.rs", "a.txt", "a.pdf", "a.zip", "a.png"].map((name) => fileIconKind(null, name)).join();
+    assert(icons === "html,markdown,code,text,pdf,other,image", `icon kinds (${icons})`);
+    assert(fileIconKind("text/html", "blob") === "html" && fileIconKind("text/markdown", "blob") === "markdown", "MIME type decides without an extension");
+    passed += 1;
+  }
+
+  // 13. Loaded content outlives a reconnect; a failure only counts for the connection it happened on.
+  {
+    const ready = { key: "3\0a", input: "x", session: "3:7", load: { state: "ready", value: 1 } } as const;
+    assert(visibleStableLoad(ready, "3\0a", "x", "4:-").state === "ready", "kept while disconnected");
+    assert(visibleStableLoad(ready, "3\0a", "x", "4:7").state === "ready", "kept after the reconnect");
+    assert(visibleStableLoad(ready, "5\0a", "x", "5:8").state === "loading", "a restarted daemon loads again");
+    assert(visibleStableLoad(ready, "3\0a", "y", "3:7").state === "loading", "a changed document loads again");
+    const failed = { key: "3\0a", input: undefined, session: "3:7", load: { state: "failed", error: null } } as const;
+    assert(visibleStableLoad(failed, "3\0a", undefined, "3:7").state === "failed", "failure shows");
+    assert(visibleStableLoad(failed, "3\0a", undefined, "4:7").state === "loading", "a new connection tries again");
+    assert(visibleStableLoad({ ...failed, kept: true }, "3\0a", undefined, "4:7").state === "failed", "a kept failure leaves its stand-in alone");
+    assert(isRefusal(new DaemonClientError("INVALID_INPUT", "too large")) && !isRefusal(new TypeError("Failed to fetch")), "only a refused request is settled, a dropped one is not");
+    assert(visibleStableLoad(null, "3\0a", undefined, "3:7").state === "loading", "nothing yet");
+    assert(withReadyToken("/f/a", "tok_12345678") === "/f/a?readyToken=tok_12345678" && withReadyToken("/f/a?x=1", "tok_12345678") === "/f/a?x=1&readyToken=tok_12345678", "frame reports with its token");
+    assert(isArtifactReadyMessage({ type: "acr:artifact-ready", token: "tok_12345678" }, "tok_12345678"), "own report");
+    assert(!isArtifactReadyMessage({ type: "acr:artifact-ready", token: "other" }, "tok_12345678") && !isArtifactReadyMessage("acr:artifact-ready", "tok_12345678"), "anything else is not a report");
     passed += 1;
   }
 

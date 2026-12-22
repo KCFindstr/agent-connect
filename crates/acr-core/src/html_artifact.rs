@@ -4,8 +4,15 @@
 
 use crate::ids::validate_single_component_id;
 
-/// Maximum UTF-8 byte length of a single inline HTML preview entry (256 KiB).
-pub const MAX_INLINE_HTML_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 byte length of a single inline HTML preview entry (4 MiB): a self-contained report
+/// with embedded images or a bundled chart library still renders.
+pub const MAX_INLINE_HTML_BYTES: usize = 4 * 1024 * 1024;
+
+/// Longest workspace-relative source path a preview keeps; the byte limits above only count its HTML.
+const MAX_SOURCE_REL_PATH_BYTES: usize = 4096;
+
+/// Total HTML bytes an inline preview store holds before it drops the least recently used entries (32 MiB).
+pub const MAX_INLINE_HTML_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Height reporter script injected into chat-embedded inline HTML previews.
 pub const ARTIFACT_HEIGHT_REPORTER_JS: &str =
@@ -130,6 +137,9 @@ pub fn encode_uri_segment(segment: &str) -> String {
 /// Validates and normalizes a workspace-relative source file path (forward slashes, optional
 /// leading `./`, no empty/`.`/`..`/`:`/NUL segments).
 pub fn normalize_workspace_source_rel_path(source_rel_path: &str) -> Option<String> {
+    if source_rel_path.len() > MAX_SOURCE_REL_PATH_BYTES {
+        return None;
+    }
     let normalized = source_rel_path.replace('\\', "/");
     let raw_parts: Vec<&str> = normalized.split('/').collect();
     if raw_parts.is_empty() {
@@ -306,10 +316,16 @@ fn build_head_injection(
     meta_csp: &str,
     base_href: Option<&str>,
     escape_token: Option<&str>,
+    ready_token: Option<&str>,
     inline: Option<&InlineHtmlFrameOptions>,
 ) -> String {
     let mut injected =
         format!(r#"<meta http-equiv="Content-Security-Policy" content="{meta_csp}">"#);
+    if let Some(token) = ready_token {
+        injected.push_str(&format!(
+            r#"<script>window.parent.postMessage({{type:"acr:artifact-ready",token:"{token}"}},"*");</script>"#
+        ));
+    }
     if let Some(InlineHtmlFrameOptions {
         height_token,
         color,
@@ -341,16 +357,18 @@ fn build_head_injection(
 
 /// Injects defense-in-depth `<meta>` CSP, optional inline typography/height bridge, `<base href>`,
 /// and Escape-key bridge as the first elements inside `<head>` using a comment/quote-aware state
-/// machine (never fooled by `<head>` substrings inside comments, strings, or scripts).
+/// machine (never fooled by `<head>` substrings inside comments, strings, or scripts). With a
+/// `ready_token` the page tells its host that it started, which a frame that failed to load cannot do.
 pub fn prepare_html_artifact_document(
     raw_html: &str,
     meta_csp: &str,
     base_href: Option<&str>,
     escape_token: Option<&str>,
+    ready_token: Option<&str>,
     inline: Option<&InlineHtmlFrameOptions>,
 ) -> String {
     let clean = raw_html.strip_prefix('\u{FEFF}').unwrap_or(raw_html);
-    let injected = build_head_injection(meta_csp, base_href, escape_token, inline);
+    let injected = build_head_injection(meta_csp, base_href, escape_token, ready_token, inline);
 
     let mut pos = skip_ws_and_comments(clean, 0);
     let mut after_doctype: Option<usize> = None;
@@ -419,6 +437,7 @@ mod tests {
             Some("https://host.example/api/v1/artifact-frame/_ws/ws_123/"),
             None,
             None,
+            None,
         );
         let injected_idx = out
             .find("<base href=\"https://host.example/api/v1/artifact-frame/_ws/ws_123/\">")
@@ -426,5 +445,33 @@ mod tests {
         let real_head_end = out.find("<head data-y=\"c>d\">").unwrap() + "<head data-y=\"c>d\">".len();
         let evil_base_idx = out.rfind("<base href=\"https://evil.example/\">").unwrap();
         assert!(injected_idx >= real_head_end && injected_idx < evil_base_idx);
+        assert!(!out.contains("acr:artifact-ready"));
+    }
+
+    #[test]
+    fn ready_token_reports_before_the_page_runs() {
+        let out = prepare_html_artifact_document(
+            "<html><head><script>own()</script></head></html>",
+            "default-src 'none'",
+            None,
+            None,
+            Some("tok_ready123"),
+            None,
+        );
+        let ready = out
+            .find(r#"{type:"acr:artifact-ready",token:"tok_ready123"}"#)
+            .expect("ready report");
+        assert!(ready < out.find("own()").unwrap());
+    }
+
+    #[test]
+    fn source_rel_path_length_is_bounded() {
+        let segment = "a".repeat(99);
+        let long = vec![segment.as_str(); 40].join("/");
+        assert_eq!(
+            normalize_workspace_source_rel_path(&long).as_deref(),
+            Some(long.as_str())
+        );
+        assert!(normalize_workspace_source_rel_path(&format!("{long}/{long}")).is_none());
     }
 }

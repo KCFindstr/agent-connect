@@ -4,7 +4,7 @@
  * the menu at the pointer, clamps it inside the window, and dismisses it on Escape, an outside
  * press, scroll, resize, blur or a modal opening, like the seat and workbench tab menus.
  */
-import { MoreHorizontal } from "lucide-react";
+import { Maximize2 } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -16,7 +16,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { GuildMenuEntry, GuildMenuItem } from "../../ui";
-import { GuildButton, GuildMenu, GuildMenuList, cx } from "../../ui";
+import { GuildMenuList, GuildOverflowMenu, cx } from "../../ui";
 import { normalizeAbsoluteLocalPath } from "./markdownParser";
 import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
 import { RICH_MENU_ACTIONS, currentRichMenuCapabilities, resolveMenuArtifact, richMenuActions, richMenuCapabilitiesFor, runRichMenuAction } from "./richMenu";
@@ -30,6 +30,8 @@ interface RichContextMenuRequest {
   y: number;
   target: RichMenuTarget;
   opener: HTMLElement | null;
+  /** Caller-specific entries before the shared ones (full screen). */
+  lead?: readonly GuildMenuItem[];
   /** Caller-specific entries after the shared ones (for example "Open in Diff Viewer"). */
   extra?: readonly GuildMenuItem[];
 }
@@ -50,8 +52,15 @@ export const useRichContextMenuStore = create<RichContextMenuState>()((set) => (
 
 export interface RichMenuEntryOptions {
   omit?: readonly RichMenuActionId[];
+  /** Pane actions shown first (for example full screen). */
+  lead?: readonly GuildMenuItem[];
   /** Pane-specific entries appended after the shared ones (for example "Copy contents"). */
   extra?: readonly GuildMenuItem[];
+}
+
+/** The one "Open in full screen" entry, shown first wherever a preview can be enlarged. */
+export function fullscreenMenuItem(t: TranslateFn, onSelect: () => void): GuildMenuItem {
+  return { id: "fullscreen", label: t("whiteboard.artifacts.openFullscreen"), icon: <Maximize2 size={13} className="text-oak" />, onSelect };
 }
 
 /** Menu entries for a target, grouped (open / OS / copy / chat) with separators between groups. */
@@ -63,7 +72,8 @@ export function buildRichMenuEntries(
 ): GuildMenuEntry[] {
   const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
   const ids = richMenuActions(target, caps, { ...(artifact ? { artifact } : {}), ...(options.omit ? { omit: options.omit } : {}) });
-  const entries: GuildMenuEntry[] = [];
+  const entries: GuildMenuEntry[] = [...(options.lead ?? [])];
+  if (entries.length > 0 && ids.length > 0) entries.push({ kind: "separator", id: "sep-lead" });
   let lastGroup: number | null = null;
   for (const id of ids) {
     const { icon: Icon, labelKey, group } = RICH_MENU_ACTIONS[id];
@@ -121,12 +131,13 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * the native menu when an inner element already took the event, text is selected, the target is
  * editable, a modal is open, or the target offers nothing on this host.
  */
-export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget, options: Pick<RichMenuEntryOptions, "extra"> = {}): void {
+export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget, options: Pick<RichMenuEntryOptions, "lead" | "extra"> = {}): void {
   if (event.defaultPrevented || hasOpenModal() || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
   const caps = currentRichMenuCapabilities();
   const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
   const extra = options.extra && options.extra.length > 0 ? options.extra : undefined;
-  if (!extra && richMenuActions(target, caps, artifact ? { artifact } : {}).length === 0) return;
+  const lead = options.lead && options.lead.length > 0 ? options.lead : undefined;
+  if (!lead && !extra && richMenuActions(target, caps, artifact ? { artifact } : {}).length === 0) return;
   event.preventDefault();
   const opener = event.currentTarget;
   // The context-menu key and Shift+F10 report (0, 0): anchor under the element instead.
@@ -137,6 +148,7 @@ export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target:
     y: fromKeyboard ? rect.bottom : event.clientY,
     target,
     opener,
+    ...(lead ? { lead } : {}),
     ...(extra ? { extra } : {}),
   });
 }
@@ -200,8 +212,8 @@ function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): 
   }, [request.target, request.id, probedDir]);
 
   const entries = useMemo(
-    () => buildRichMenuEntries(t, effectiveTarget, caps, request.extra ? { extra: request.extra } : {}),
-    [t, effectiveTarget, caps, request.extra],
+    () => buildRichMenuEntries(t, effectiveTarget, caps, { ...(request.lead ? { lead: request.lead } : {}), ...(request.extra ? { extra: request.extra } : {}) }),
+    [t, effectiveTarget, caps, request.lead, request.extra],
   );
   const empty = entries.length === 0;
 
@@ -264,31 +276,11 @@ function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): 
 }
 
 /** The `⋯` button for a preview pane header: the shared actions for its target plus pane extras. */
-export function RichMenuButton({ target, omit, extra }: { target: RichMenuTarget } & RichMenuEntryOptions): ReactElement | null {
+export function RichMenuButton({ target, omit, lead, extra }: { target: RichMenuTarget } & RichMenuEntryOptions): ReactElement | null {
   const { t } = useI18n();
   const caps = useRichMenuCapabilities();
   // Re-read the board so an artifact target picks up its provenance once the whiteboard loads.
   useGuildStore((state) => (target.kind === "artifact" && target.projectId ? state.whiteboardsByProject[target.projectId] : undefined));
-  const anchorRef = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const entries = buildRichMenuEntries(t, target, caps, { ...(omit ? { omit } : {}), ...(extra ? { extra } : {}) });
-  if (entries.length === 0) return null;
-  return (
-    <>
-      <GuildButton
-        ref={anchorRef}
-        size="xs"
-        variant="ghost"
-        iconOnly
-        aria-label={t("richMenu.more")}
-        title={t("richMenu.more")}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <MoreHorizontal />
-      </GuildButton>
-      <GuildMenu open={open} onClose={() => setOpen(false)} anchorRef={anchorRef} align="end" label={t("richMenu.more")} items={entries} restoreFocusOnSelect />
-    </>
-  );
+  const entries = buildRichMenuEntries(t, target, caps, { ...(omit ? { omit } : {}), ...(lead ? { lead } : {}), ...(extra ? { extra } : {}) });
+  return <GuildOverflowMenu label={t("richMenu.more")} items={entries} />;
 }

@@ -1,4 +1,8 @@
-/** Reads something from the daemon for one screen: reloads when the key, the connection or the daemon changes, and drops late answers. */
+/**
+ * Reads something from the daemon for one screen: reloads when the key, the connection or the daemon
+ * changes, and drops late answers. A brief reconnect to the same daemon asks again in the background, so
+ * what is on screen stays there until the new answer arrives.
+ */
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { DaemonClient } from "../../services";
@@ -12,22 +16,33 @@ export interface ClientQuery<T> {
   /** Plain message of the last failure, cleared by the next success. */
   error: string | null;
   reload: () => void;
+  /** Reload asked for by the user; `refreshes` counts the ones that were answered on the connection they were asked on. */
+  refresh: () => void;
+  refreshes: number;
 }
 
 export function useClientQuery<T>(key: string, enabled: boolean, run: (client: DaemonClient) => Promise<T>): ClientQuery<T> {
   const sessionGen = useGuildStore((state) => state.sessionGen);
+  const contentGen = useGuildStore((state) => state.contentGen);
   const epoch = useGuildStore((state) => state.confirmedEpoch);
   const [tick, setTick] = useState(0);
-  const [state, setState] = useState<{ scope: string; data: T | null; error: string | null; settled: boolean }>({ scope: "", data: null, error: null, settled: false });
+  const [asked, setAsked] = useState<{ id: number; scope: string }>({ id: 0, scope: "" });
+  const answeredRef = useRef(0);
+  const [state, setState] = useState<{ scope: string; content: string; data: T | null; error: string | null; refreshes: number }>({ scope: "", content: "", data: null, error: null, refreshes: 0 });
   const runRef = useRef(run);
   useEffect(() => {
     runRef.current = run;
   });
   const scope = `${sessionGen}:${epoch ?? "-"}:${key}`;
+  const content = `${contentGen}:${key}`;
+  const held = state.content === content && state.data !== null;
+  // Disconnected with something to show: the request would only be refused, and the next epoch asks again.
+  const waiting = held && epoch === null;
 
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled || waiting) return undefined;
     let cancelled = false;
+    const manual = asked.scope === scope && asked.id !== answeredRef.current;
     let pending: Promise<T>;
     try {
       pending = runRef.current(getClient());
@@ -36,28 +51,35 @@ export function useClientQuery<T>(key: string, enabled: boolean, run: (client: D
     }
     pending.then(
       (data) => {
-        if (!cancelled) setState({ scope, data, error: null, settled: true });
+        if (cancelled) return;
+        answeredRef.current = asked.id;
+        setState((previous) => ({ scope, content, data, error: null, refreshes: previous.refreshes + (manual ? 1 : 0) }));
       },
       (error: unknown) => {
-        if (!cancelled) setState((previous) => ({ scope, data: previous.scope === scope ? previous.data : null, error: toDaemonClientError(error).message, settled: true }));
+        if (cancelled) return;
+        answeredRef.current = asked.id;
+        setState((previous) => ({ ...previous, scope, content, data: previous.content === content ? previous.data : null, error: toDaemonClientError(error).message }));
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [scope, enabled, tick]);
+  }, [scope, content, enabled, waiting, tick, asked]);
 
   const current = state.scope === scope;
   const reload = useCallback(() => setTick((value) => value + 1), []);
+  const refresh = useCallback(() => setAsked((previous) => ({ id: previous.id + 1, scope })), [scope]);
   useEffect(() => {
     if (!enabled) return undefined;
     return getClient().subscribe((event) => { if (event.kind === "desktop_resynced") reload(); });
   }, [scope, enabled, reload]);
   return {
-    data: enabled && current ? state.data : null,
-    loading: enabled && (!current || !state.settled),
+    data: enabled && held ? state.data : null,
+    loading: enabled && !current && !held,
     error: enabled && current ? state.error : null,
     reload,
+    refresh,
+    refreshes: state.refreshes,
   };
 }
 

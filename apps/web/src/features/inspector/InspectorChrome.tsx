@@ -12,7 +12,7 @@ import { childThreadKey, seatThreadKey, type ChatEntry } from "../../services";
 import { findPod, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
 import { captureScopeOrigin, isScopeOriginActive, reportError, type ScopeOrigin } from "../../stores/guild/support";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildMenu, GuildModal, cx, pushToast, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildIconTabs, GuildMenu, GuildModal, cx, pushToast, seatVisualFamily } from "../../ui";
 import type { GuildMenuEntry } from "../../ui";
 import { SeatModelButton } from "../agents";
 import {
@@ -111,45 +111,16 @@ export function InspectorQuickJumps({
   const subagentCount = runtime?.subagents.length ?? 0;
 
   return (
-    <div role="group" aria-label={t("inspector.tabs")} className="flex flex-none items-center gap-px rounded-lg border border-gold/45 bg-vellum/50 p-0.5">
-      {QUICK_JUMP_TABS.map((tab) => {
-        const { label, icon: Icon } = INSPECTOR_NAVIGATION[tab];
-        const active = activeKind === INSPECTOR_TAB_KIND[tab];
-        const name =
-          tab === "subagents"
-            ? subagentCount > 0
-              ? t("inspector.subagentsActive", { count: subagentCount })
-              : t(label)
-            : t(label);
-        return (
-          <button
-            key={tab}
-            type="button"
-            aria-label={name}
-            title={name}
-            aria-current={active ? "page" : undefined}
-            onClick={() => (onSelectTab ? onSelectTab(tab) : openInspector(seat.seatId, { childId: null, tab }))}
-            className={cx(
-              "relative inline-flex size-6.5 flex-none items-center justify-center rounded-md outline-none transition-colors",
-              "focus-visible:ring-2 focus-visible:ring-sky/50",
-              active
-                ? "bg-parchment-elevated text-gold-deep shadow-xs ring-1 ring-gold/70"
-                : "text-ink-muted hover:bg-parchment-elevated/70 hover:text-ink",
-            )}
-          >
-            <Icon size={14} aria-hidden="true" strokeWidth={active ? 2.4 : 2} />
-            {tab === "subagents" && subagentCount > 0 ? (
-              <span
-                aria-hidden="true"
-                className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-[3px] text-[9px] leading-none font-extrabold ring-1 ring-parchment-elevated"
-              >
-                {subagentCount > 9 ? "9+" : subagentCount}
-              </span>
-            ) : null}
-          </button>
-        );
+    <GuildIconTabs
+      aria-label={t("inspector.tabs")}
+      value={QUICK_JUMP_TABS.find((tab) => activeKind === INSPECTOR_TAB_KIND[tab]) ?? null}
+      onChange={(tab) => (onSelectTab ? onSelectTab(tab) : openInspector(seat.seatId, { childId: null, tab }))}
+      items={QUICK_JUMP_TABS.map((tab) => {
+        const { label, icon } = INSPECTOR_NAVIGATION[tab];
+        const count = tab === "subagents" ? subagentCount : 0;
+        return { id: tab, icon, count, label: count > 0 ? t("inspector.subagentsActive", { count }) : t(label) };
       })}
-    </div>
+    />
   );
 }
 

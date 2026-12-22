@@ -669,7 +669,6 @@ export const zhCNInspector = {
   "artifacts.repo": "{branch} @ {commit}",
   "artifacts.generated": "由 {producer} 生成",
   "artifacts.copySha": "复制 SHA-256",
-  "artifacts.mentionInChat": "在对话中提及",
 
   // ── subagents ─────────────────────────────────────────────
   "subagents.title": "队伍成员",

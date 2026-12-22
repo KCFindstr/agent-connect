@@ -112,7 +112,7 @@ export interface WhiteboardPostResult extends WhiteboardPost {
 
 /** Phase 2 rich output & workspace inspection bounds shared across FE and bridges. */
 export const MAX_CHECK_WORKSPACE_PATHS = 32;
-export const MAX_INLINE_HTML_BYTES = 256 * 1024;
+export const MAX_INLINE_HTML_BYTES = 4 * 1024 * 1024;
 export const MAX_MARKDOWN_CHARS = 64_000;
 export const MAX_HIGHLIGHT_BYTES = 16 * 1024;
 export const MAX_AUTO_EXPANDED_HTML_EMBEDS = 2;

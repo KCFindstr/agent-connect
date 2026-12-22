@@ -16,7 +16,7 @@ use acr_core::html_artifact::{
     build_scoped_base_href, detect_external_urls, is_html_mime, is_valid_ws_scope_token,
     normalize_workspace_source_rel_path, prepare_html_artifact_document,
     sanitize_inline_frame_options, validate_frame_token, validate_workspace_rel_segment,
-    MAX_INLINE_HTML_BYTES,
+    MAX_INLINE_HTML_BYTES, MAX_INLINE_HTML_TOTAL_BYTES,
 };
 use acr_core::ids::{validate_single_component_id, ProjectId, SeatId};
 use acr_core::policy::Principal;
@@ -151,11 +151,15 @@ impl InlineHtmlPreviewStore {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while guard.entries.len() >= MAX_INLINE_HTML_PREVIEWS {
-            if let Some(oldest) = guard.order.pop_front() {
-                guard.entries.remove(&oldest);
-            } else {
+        let mut held_bytes: usize = guard.entries.values().map(|held| held.html.len()).sum();
+        while guard.entries.len() >= MAX_INLINE_HTML_PREVIEWS
+            || held_bytes + entry.html.len() > MAX_INLINE_HTML_TOTAL_BYTES
+        {
+            let Some(oldest) = guard.order.pop_front() else {
                 break;
+            };
+            if let Some(dropped) = guard.entries.remove(&oldest) {
+                held_bytes -= dropped.html.len();
             }
         }
         guard.order.push_back(preview_id.clone());
@@ -310,6 +314,7 @@ fn build_remote_base_href(
 #[derive(Debug, Clone)]
 pub struct InlineFrameQuery {
     pub escape_token: Option<String>,
+    pub ready_token: Option<String>,
     pub height_token: Option<String>,
     pub color: Option<String>,
     pub color_scheme: Option<String>,
@@ -411,6 +416,7 @@ fn render_remote_inline_preview_entry(
     entry: &InlineHtmlPreviewEntry,
     project_trusted: bool,
     escape_token: Option<&str>,
+    ready_token: Option<&str>,
     inline_opts: Option<&acr_core::html_artifact::InlineHtmlFrameOptions>,
 ) -> (String, String) {
     let allow_external = !entry.strict_offline && (project_trusted || entry.allow_external);
@@ -434,6 +440,7 @@ fn render_remote_inline_preview_entry(
         &meta_csp,
         base_href.as_deref(),
         escape_token,
+        ready_token,
         inline_opts,
     );
     (html, http_csp)
@@ -459,6 +466,7 @@ pub async fn serve_remote_artifact_frame(
         .escape_token
         .as_deref()
         .and_then(validate_frame_token);
+    let ready_token = query.ready_token.as_deref().and_then(validate_frame_token);
     let inline_opts = sanitize_inline_frame_options(
         query.height_token.as_deref(),
         query.color.as_deref(),
@@ -491,6 +499,7 @@ pub async fn serve_remote_artifact_frame(
                 &entry,
                 trusted,
                 escape_token.as_deref(),
+                ready_token.as_deref(),
                 inline_opts.as_ref(),
             );
             html_response(html, &http_csp)
@@ -545,6 +554,7 @@ pub async fn serve_remote_artifact_frame(
                 &meta_csp,
                 base_href.as_deref(),
                 escape_token.as_deref(),
+                ready_token.as_deref(),
                 None,
             );
             html_response(html, &http_csp)
@@ -555,6 +565,29 @@ pub async fn serve_remote_artifact_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn total_html_bytes_are_bounded_by_dropping_the_oldest_previews() {
+        let store = InlineHtmlPreviewStore::default();
+        let register = |html: String| {
+            store
+                .register("proj-1".to_owned(), None, html, false, false, None, false)
+                .unwrap()
+                .preview_id
+        };
+        let fits = MAX_INLINE_HTML_TOTAL_BYTES / MAX_INLINE_HTML_BYTES;
+        let ids: Vec<String> = (0..fits)
+            .map(|_| register("a".repeat(MAX_INLINE_HTML_BYTES)))
+            .collect();
+        assert!(store.get_and_touch(&ids[0]).is_some());
+        let newest = register("<p>one more</p>".to_owned());
+        assert!(
+            store.get_and_touch(&ids[1]).is_none(),
+            "the least recently used preview makes room"
+        );
+        assert!(store.get_and_touch(&ids[0]).is_some());
+        assert!(store.get_and_touch(&newest).is_some());
+    }
 
     #[test]
     fn strict_offline_remote_preview_blocks_external_assets_even_on_trusted_project() {
@@ -586,6 +619,7 @@ mod tests {
             "https://companion.example",
             &entry,
             true,
+            None,
             None,
             None,
         );
@@ -626,6 +660,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         );
         assert!(!outside_csp.split_whitespace().any(|tok| tok == "https:"));
         assert!(!outside_html.contains("<base href="));
@@ -650,6 +685,7 @@ mod tests {
             "https://companion.example",
             &chat_entry,
             true,
+            None,
             None,
             None,
         );

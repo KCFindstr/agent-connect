@@ -1,44 +1,28 @@
 /**
  * Unified pinned artifact display card and list, shared across the Seat Inspector and Whiteboard.
- * Provides consistent provenance, metadata details, inline preview, HTML Rendered/Source viewing,
- * and a direct 1-click fullscreen button sharing a single lazy artifact fetch.
+ * The card shows provenance and a preview button; full screen, details and the path actions sit in
+ * its `⋯` menu. The inline preview and the full screen view share one lazy artifact fetch.
  */
 import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
-import {
-  AtSign,
-  ChevronDown,
-  Copy,
-  Eye,
-  EyeOff,
-  FileAudio,
-  FileBox,
-  FileCode2,
-  FileImage,
-  FileText,
-  FileVideo,
-  GitCommitHorizontal,
-  Globe,
-  Maximize2,
-} from "lucide-react";
+import { Eye, EyeOff, GitCommitHorizontal, Info } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { Fragment, useMemo, useReducer } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, cx, seatVisualFamily } from "../../ui";
+import { useGuildStore } from "../../stores";
+import type { GuildMenuItem } from "../../ui";
+import { CharacterPortraitFrame, GuildButton, cx, seatVisualFamily } from "../../ui";
 import type { HtmlViewMode } from "./artifactPreview";
 import {
   ArtifactFullscreenModal,
   ArtifactPreviewBox,
   canOpenArtifactFullscreen,
-  isHtmlArtifactMeta,
   useArtifactContent,
 } from "./artifactPreview";
-import { copyToClipboard } from "./clipboard";
+import { FileKindIcon } from "./FileCard";
 import { formatBytes, useFormatters } from "./format";
-import { mentionArtifactInChat } from "./mentionInChat";
-import { openRichContextMenu } from "./RichContextMenu";
-import { WorkspacePathButtons } from "./workspacePathActions";
+import { RichMenuButton, fullscreenMenuItem, openRichContextMenu } from "./RichContextMenu";
+import type { RichMenuTarget } from "./richMenu";
 
 export interface ArtifactViewState {
   previewOpen: boolean;
@@ -115,33 +99,6 @@ export function sortArtifactsNewestFirst(artifacts: readonly WhiteboardArtifact[
   return [...artifacts].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-const MARKDOWN_EXT = /\.(md|markdown|mdx)$/i;
-const CODE_MIME = /^(text\/(x-|javascript|typescript|css|jsx|yaml|csv)|application\/(json|xml|toml|sql))/i;
-
-/** Kind glyph for an artifact (HTML, image, video, audio, Markdown, code, or other). */
-export function ArtifactKindIcon({ artifact }: { artifact: WhiteboardArtifact }): ReactElement {
-  const mime = artifact.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (isHtmlArtifactMeta(mime, artifact.sourceRelPath)) {
-    return <Globe size={16} aria-hidden="true" className="mt-0.5 flex-none text-sky-deep" />;
-  }
-  if (mime.startsWith("image/")) {
-    return <FileImage size={16} aria-hidden="true" className="mt-0.5 flex-none text-lavender-deep" />;
-  }
-  if (mime.startsWith("video/")) {
-    return <FileVideo size={16} aria-hidden="true" className="mt-0.5 flex-none text-rose-deep" />;
-  }
-  if (mime.startsWith("audio/")) {
-    return <FileAudio size={16} aria-hidden="true" className="mt-0.5 flex-none text-amber-deep" />;
-  }
-  if (mime === "text/markdown" || MARKDOWN_EXT.test(artifact.sourceRelPath)) {
-    return <FileText size={16} aria-hidden="true" className="mt-0.5 flex-none text-oak" />;
-  }
-  if (CODE_MIME.test(mime)) {
-    return <FileCode2 size={16} aria-hidden="true" className="mt-0.5 flex-none text-oak" />;
-  }
-  return <FileBox size={16} aria-hidden="true" className="mt-0.5 flex-none text-oak" />;
-}
-
 function BreakablePath({ path }: { path: string }): ReactElement {
   const segments = path.split("/");
   return (
@@ -196,28 +153,36 @@ export function ArtifactCard({
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
   const storeCanPreview = useGuildStore((state) => state.capabilities.artifactPreview);
-  // Only the campus shell hosts the workbench whose conversations an artifact can be mentioned in.
-  const canMention = useUiStore((state) => state.workbenchHosted);
   const canPreview = canPreviewOverride ?? storeCanPreview;
   const [view, dispatch] = useReducer(artifactViewReducer, defaultPreviewOpen, (open) => ({ ...initialArtifactViewState(), previewOpen: open }));
   const active = canPreview && shouldLoadArtifactContent(view);
   const content = useArtifactContent(artifact, active);
   const { branch, commit, relPath, producer } = resolveArtifactProvenance(artifact);
   const allowFullscreen = canPreview && canOpenArtifactFullscreen(artifact, active ? content : undefined);
-  const isHtml = isHtmlArtifactMeta(artifact.mimeType, relPath);
+  const menuTarget: RichMenuTarget = { kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact };
+  const menuLead: GuildMenuItem[] = [];
+  if (allowFullscreen) {
+    menuLead.push(fullscreenMenuItem(t, () => dispatch({ type: "open_fullscreen" })));
+  }
+  if (showDetails) {
+    menuLead.push({
+      id: "details",
+      label: view.detailsOpen ? t("whiteboard.artifacts.hide") : t("whiteboard.artifacts.details"),
+      icon: <Info size={13} className="text-oak" />,
+      onSelect: () => dispatch({ type: "toggle_details" }),
+    });
+  }
 
   return (
     <li
-      onContextMenu={(event) => openRichContextMenu(event, { kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact })}
+      onContextMenu={(event) => openRichContextMenu(event, menuTarget, { lead: menuLead })}
       className={cx("flex flex-col gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-2.5", className)}
     >
       <header className="flex items-start gap-2">
-        <ArtifactKindIcon artifact={artifact} />
+        <FileKindIcon mime={artifact.mimeType} name={artifact.sourceRelPath} size={16} className="mt-0.5" />
         <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">{artifact.title}</h4>
-        <GuildBadge size="sm" tone="neutral" variant="outline">{formatBytes(locale, artifact.byteSize)}</GuildBadge>
-        <GuildBadge size="sm" tone={isHtml ? "mint" : "sky"} variant="outline" className="font-mono">
-          {artifact.mimeType}
-        </GuildBadge>
+        <span className="mt-0.5 flex-none text-[11px] text-ink-muted" title={artifact.mimeType}>{formatBytes(locale, artifact.byteSize)}</span>
+        <RichMenuButton target={menuTarget} omit={["openPreview"]} lead={menuLead} />
       </header>
       <p className="flex min-w-0 items-start gap-1.5 text-[11.5px] text-ink-soft" title={relPath}>
         <GitCommitHorizontal size={13} aria-hidden="true" className="mt-0.5 flex-none" />
@@ -232,27 +197,23 @@ export function ArtifactCard({
           <BreakablePath path={relPath} />
         </span>
       </p>
-      {showPinnedBy ? (
-        <div className="flex items-center gap-2 text-[12px]">
-          {pinnedBy ? (
-            <>
-              <CharacterPortraitFrame
-                family={seatVisualFamily(pinnedBy)}
-                name={pinnedBy.displayName}
-                seatRole={pinnedBy.seatRole}
-                size={24}
-                showCrown={false}
-                framed={false}
-              />
-              <span className="min-w-0 truncate text-ink-soft">{t("whiteboard.artifacts.pinnedBy", { name: pinnedBy.displayName })}</span>
-            </>
-          ) : (
-            <span className="text-ink-muted">{t("whiteboard.artifacts.pinnedByGuild")}</span>
-          )}
-          <span className="ms-auto flex-none text-[11px] text-ink-muted">{relative(artifact.createdAt)}</span>
-        </div>
-      ) : null}
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-2 text-[12px]">
+        {!showPinnedBy ? null : pinnedBy ? (
+          <>
+            <CharacterPortraitFrame
+              family={seatVisualFamily(pinnedBy)}
+              name={pinnedBy.displayName}
+              seatRole={pinnedBy.seatRole}
+              size={24}
+              showCrown={false}
+              framed={false}
+            />
+            <span className="min-w-0 truncate text-ink-soft">{t("whiteboard.artifacts.pinnedBy", { name: pinnedBy.displayName })}</span>
+          </>
+        ) : (
+          <span className="min-w-0 truncate text-ink-muted">{t("whiteboard.artifacts.pinnedByGuild")}</span>
+        )}
+        <span className="flex-none text-[11px] text-ink-muted">{relative(artifact.createdAt)}</span>
         {canPreview ? (
           <GuildButton
             size="xs"
@@ -260,50 +221,10 @@ export function ArtifactCard({
             leadingIcon={view.previewOpen ? <EyeOff /> : <Eye />}
             aria-expanded={view.previewOpen}
             onClick={() => dispatch({ type: "toggle_preview" })}
+            className="ms-auto flex-none"
           >
             {view.previewOpen ? t("whiteboard.artifacts.hidePreview") : t("whiteboard.artifacts.preview")}
           </GuildButton>
-        ) : null}
-        {allowFullscreen ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            leadingIcon={<Maximize2 />}
-            aria-label={t("whiteboard.artifacts.openFullscreen")}
-            title={t("whiteboard.artifacts.openFullscreen")}
-            onClick={() => dispatch({ type: "open_fullscreen" })}
-          >
-            {t("whiteboard.artifacts.fullscreen")}
-          </GuildButton>
-        ) : null}
-        {showDetails ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            aria-expanded={view.detailsOpen}
-            trailingIcon={<ChevronDown className={cx("transition-transform", view.detailsOpen && "rotate-180")} />}
-            onClick={() => dispatch({ type: "toggle_details" })}
-          >
-            {view.detailsOpen ? t("whiteboard.artifacts.hide") : t("whiteboard.artifacts.details")}
-          </GuildButton>
-        ) : null}
-        <GuildButton size="xs" variant="ghost" leadingIcon={<Copy />} onClick={() => copyToClipboard(relPath)}>
-          {t("whiteboard.artifacts.copyPath")}
-        </GuildButton>
-        <WorkspacePathButtons
-          target={
-            artifact.provenance?.kind !== "generated" && relPath
-              ? { projectId: artifact.projectId, relPath, seatId: artifact.pinnedBySeatId ?? undefined }
-              : null
-          }
-        />
-        {canMention ? (
-          <GuildButton size="xs" variant="ghost" leadingIcon={<AtSign />} onClick={() => mentionArtifactInChat(artifact)}>
-            {t("artifacts.mentionInChat")}
-          </GuildButton>
-        ) : null}
-        {!showPinnedBy ? (
-          <span className="ms-auto text-[11.5px] text-ink-muted">{relative(artifact.createdAt)}</span>
         ) : null}
       </div>
       {canPreview && view.previewOpen ? (

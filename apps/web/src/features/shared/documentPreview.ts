@@ -84,6 +84,24 @@ export type WorkspaceFilePreview =
   | { kind: "tooLarge"; media: "image" | "video" | "audio" }
   | { kind: "binary" };
 
+/**
+ * How much of a file whose text also renders must be read, `undefined` for any other file. HTML and SVG
+ * only render whole, so every place that opens one asks for the same amount and shows the same thing.
+ */
+export function wholeDocumentBytes(path: string, mime = ""): number | undefined {
+  const kind = classifyDocumentPreview(mime, path);
+  return kind === "html" || kind === "svg" ? MAX_INLINE_HTML_BYTES : undefined;
+}
+
+/** Reads a file for its viewer. One whose name does not say it renders is read again once its type does. */
+export async function readFileForPreview(path: string, read: (maxBytes: number | undefined) => Promise<WorkspaceFileView>): Promise<WorkspaceFileView> {
+  const named = wholeDocumentBytes(path);
+  const file = await read(named);
+  if (named !== undefined || !file.truncated) return file;
+  const whole = wholeDocumentBytes(path, file.mimeType);
+  return whole !== undefined && file.byteSize <= whole ? read(whole) : file;
+}
+
 function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }

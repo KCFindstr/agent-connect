@@ -140,6 +140,11 @@ export interface GuildDataState {
   transportMode: TransportMode;
   /** Monotonic session/scope generation bumped on hydrate, rehydrate, unauthorized, or Companion scope reset. */
   sessionGen: number;
+  /**
+   * The `sessionGen` that last dropped loaded content. A brief same-daemon reconnect moves `sessionGen` but not
+   * this, so files, artifacts and live HTML frames already on screen stay as they are instead of reloading.
+   */
+  contentGen: number;
   /** Daemon epoch confirmed by an authoritative snapshot in the current `sessionGen` (`null` until confirmed). */
   confirmedEpoch: number | null;
   /** What the active transport supports: every control gates on this, never on click-time errors. */

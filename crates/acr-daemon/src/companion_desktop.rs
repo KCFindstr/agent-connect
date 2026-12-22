@@ -19,6 +19,7 @@ use acr_core::history::{
     ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery,
     TurnQuery, TurnRow, TurnStats,
 };
+use acr_core::html_artifact::MAX_INLINE_HTML_BYTES;
 use acr_core::ids::{CatalogRevision, DaemonEpoch, ProjectId, SeatId};
 use acr_core::management::{
     CreateSeatPresetDraft, CreateSeatRequest, ForkSeatRequest, ProjectTrustInspection,
@@ -277,7 +278,9 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
         )
         .route(
             "/api/v1/inline-html-preview",
-            post(register_inline_html_preview_handler),
+            post(register_inline_html_preview_handler).layer(axum::extract::DefaultBodyLimit::max(
+                MAX_INLINE_HTML_REQUEST_BYTES,
+            )),
         )
         .route(
             "/api/v1/artifact-frame/{*rest}",
@@ -1470,10 +1473,14 @@ async fn register_inline_html_preview_handler(
         .map_err(map_error_response)
 }
 
+/// Room for the largest preview as a JSON string, where one byte can take six (`\u000b`), plus its other fields.
+const MAX_INLINE_HTML_REQUEST_BYTES: usize = MAX_INLINE_HTML_BYTES * 6 + 64 * 1024;
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ArtifactFrameHttpQuery {
     escape_token: Option<String>,
+    ready_token: Option<String>,
     height_token: Option<String>,
     color: Option<String>,
     color_scheme: Option<String>,
@@ -1501,6 +1508,7 @@ async fn artifact_frame_handler(
     let q = query.map(|Query(q)| q).unwrap_or_default();
     let frame_query = InlineFrameQuery {
         escape_token: q.escape_token,
+        ready_token: q.ready_token,
         height_token: q.height_token,
         color: q.color,
         color_scheme: q.color_scheme,

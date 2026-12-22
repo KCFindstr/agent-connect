@@ -8,29 +8,28 @@
  * Less-used path actions live in the header's `⋯` menu.
  */
 import type { ProjectId, SeatId, WorkspaceFileView } from "@acr/shared-types";
-import { FileCode2, FileWarning, FolderOpen, GitBranch, Maximize2, RotateCw } from "lucide-react";
+import { FileWarning, FolderOpen, RotateCw } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useSeat } from "../../stores";
-import { GuildBadge, GuildButton, GuildModal } from "../../ui";
+import { GuildButton, GuildModal } from "../../ui";
 import { fileReviewKey } from "../review/reviewDraftStore";
 import type { LineCommentTarget } from "../review/useViewerLineComments";
 import { useViewerLineComments } from "../review/useViewerLineComments";
 import { ViewerReviewBar } from "../review/ViewerReviewBar";
-import { HtmlModeBar } from "../shared/artifactPreview";
 import type { PreviewMode, WorkspaceFilePreview } from "../shared/documentPreview";
-import { classifyWorkspaceFile, defaultPreviewMode, filePreviewCanFullscreen, filePreviewHasSourceToggle } from "../shared/documentPreview";
-import { formatBytes } from "../shared/format";
+import { classifyWorkspaceFile, defaultPreviewMode, filePreviewCanFullscreen, filePreviewHasSourceToggle, readFileForPreview } from "../shared/documentPreview";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { normalizeAbsoluteLocalPath, workspaceDocumentDirectory } from "../shared/markdownParser";
-import { RichMenuButton } from "../shared/RichContextMenu";
-import { CommentableMarkdown, PreviewModeToggle, SandboxedHtmlDocument } from "../shared/RichDocumentPreview";
+import { PreviewModeTabs } from "../shared/PreviewModeTabs";
+import { CommentableMarkdown, SandboxedHtmlDocument } from "../shared/RichDocumentPreview";
 import { languageForPath } from "../shared/highlightCode";
 import { pathBasename, useBase64ObjectUrl, useTextObjectUrl } from "../shared/richMedia";
 import { useClientQuery } from "../shared/useClientQuery";
 import { runWorkspacePathAction } from "../shared/workspacePathActions";
+import { ViewerDetails, ViewerHeader } from "./ViewerChrome";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
 
@@ -50,6 +49,12 @@ function CenteredNote({ icon, message, children }: { icon: ReactElement; message
       {children}
     </div>
   );
+}
+
+/** Whether this HTML file may load external HTTPS assets: off until asked for, and only for the text it was asked for. */
+interface ExternalChoice {
+  allowed: boolean;
+  allow: () => void;
 }
 
 interface FileFocus {
@@ -124,15 +129,18 @@ interface FileBodyProps extends FileFocus {
   projectId: ProjectId;
   seatId: SeatId | undefined;
   relPath: string;
+  /** Path inside the workspace; omitted for a file somewhere else on the computer. */
+  workspaceRelPath: string | undefined;
+  external: ExternalChoice | undefined;
+  /** Changes when the user refreshes, which starts the page again. */
+  frameRun: number;
   reviewKey: string;
   target: LineCommentTarget;
 }
 
-function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, seatId, relPath, reviewKey, target, focusLine, focusEndLine, focusNonce }: FileBodyProps): ReactElement {
+function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, seatId, relPath, workspaceRelPath, external, frameRun, reviewKey, target, focusLine, focusEndLine, focusNonce }: FileBodyProps): ReactElement {
   const { t } = useI18n();
   const title = pathBasename(file.relPath);
-  const isAbsoluteLocal = normalizeAbsoluteLocalPath(relPath) !== null;
-  const workspaceRelPath = isAbsoluteLocal ? undefined : file.relPath;
   const baseDir = workspaceDocumentDirectory(workspaceRelPath) ?? undefined;
   const source = (text: string, lang: string): ReactElement => (
     <CommentableFileText
@@ -162,7 +170,7 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
             ...(seatId ? { seatId } : {}),
             ...(baseDir ? { baseDir } : {}),
             ...(workspaceRelPath ? { sourceRelPath: workspaceRelPath } : {}),
-            ...(isAbsoluteLocal ? { disableWorkspaceRelativeImages: true } : {}),
+            ...(workspaceRelPath === undefined ? { disableWorkspaceRelativeImages: true } : {}),
             strictOffline: true,
           }}
         />
@@ -173,11 +181,13 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
         <div className="flex min-h-0 flex-1 flex-col p-2">
           {fullscreenOpen ? null : (
             <SandboxedHtmlDocument
+              key={frameRun}
               html={preview.text}
               title={title}
               projectId={projectId}
               seatId={seatId}
               sourceRelPath={workspaceRelPath}
+              external={external}
             />
           )}
         </div>
@@ -231,7 +241,9 @@ function FileFullscreen({
   mediaUrl,
   projectId,
   seatId,
-  sourceRelPath,
+  workspaceRelPath,
+  external,
+  frameRun,
 }: {
   open: boolean;
   onClose: () => void;
@@ -242,7 +254,9 @@ function FileFullscreen({
   mediaUrl: string | null;
   projectId: ProjectId;
   seatId: SeatId | undefined;
-  sourceRelPath: string | undefined;
+  workspaceRelPath: string | undefined;
+  external: ExternalChoice | undefined;
+  frameRun: number;
 }): ReactElement {
   const title = pathBasename(file.relPath);
   let body: ReactElement | null = null;
@@ -252,11 +266,13 @@ function FileFullscreen({
         <CodeLinesView code={preview.text} lang="html" ariaLabel={file.relPath} className="min-h-0 flex-1 rounded-xl" />
       ) : (
         <SandboxedHtmlDocument
+          key={frameRun}
           html={preview.text}
           title={title}
           projectId={projectId}
           seatId={seatId}
-          sourceRelPath={sourceRelPath}
+          sourceRelPath={workspaceRelPath}
+          external={external}
           onEscape={onClose}
         />
       );
@@ -274,11 +290,16 @@ function FileFullscreen({
     );
   }
   return (
-    <GuildModal open={open} onClose={onClose} size="full" fixedHeight title={title} subtitle={file.relPath}>
-      <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">
-        {preview.kind === "html" ? <HtmlModeBar mode={mode} onChange={onModeChange} /> : null}
-        {body}
-      </div>
+    <GuildModal
+      open={open}
+      onClose={onClose}
+      size="full"
+      fixedHeight
+      title={title}
+      subtitle={file.relPath}
+      actions={preview.kind === "html" ? <PreviewModeTabs mode={mode} onChange={onModeChange} /> : null}
+    >
+      <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">{body}</div>
     </GuildModal>
   );
 }
@@ -286,22 +307,37 @@ function FileFullscreen({
 const MEDIA_KINDS: ReadonlySet<WorkspaceFilePreview["kind"]> = new Set(["image", "video", "audio"]);
 
 export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const canRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const seat = useSeat(tab.seatId ?? null);
   const projectId = tab.projectId;
   const relPath = tab.relPath;
   const seatId = tab.seatId;
+  const contentGen = useGuildStore((state) => state.contentGen);
   const enabled = canRead && projectId !== undefined && relPath !== undefined;
   const query = useClientQuery(`workspace-file\u0001${projectId ?? ""}\u0001${seatId ?? ""}\u0001${relPath ?? ""}`, enabled, (client) =>
     projectId !== undefined && relPath !== undefined
-      ? client.readWorkspaceFile(projectId, relPath, seatId ? { seatId } : undefined)
+      ? readFileForPreview(relPath, (maxBytes) =>
+          client.readWorkspaceFile(projectId, relPath, { ...(seatId ? { seatId } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }),
+        )
       : Promise.reject(new Error("missing file target")),
   );
   const file = query.data;
   const shownPath = relPath ?? tab.title;
   const preview = useMemo(() => (file ? classifyWorkspaceFile(file) : null), [file]);
   const isFolder = preview?.kind === "directory";
+  // Files outside the workspace have no project to vouch for them, so they stay offline and unscoped.
+  const workspaceRelPath = relPath === undefined || normalizeAbsoluteLocalPath(relPath) ? undefined : (file?.relPath ?? relPath);
+  const html = preview?.kind === "html" ? preview.text : null;
+  // The choice covers this exact page on this daemon run: a restart, another file or new content asks again.
+  const externalScope = `${contentGen}\u0001${projectId ?? ""}\u0001${seatId ?? ""}\u0001${workspaceRelPath ?? ""}`;
+  const [externalFor, setExternalFor] = useState<{ scope: string; html: string } | null>(null);
+  const external =
+    html !== null && workspaceRelPath !== undefined
+      ? { allowed: externalFor?.scope === externalScope && externalFor.html === html, allow: () => setExternalFor({ scope: externalScope, html }) }
+      : undefined;
+  // A manual refresh also restarts the page, together with the new read, so it loads only once.
+  const frameRun = query.refreshes;
 
   // A new jump to a line (focusNonce) resets the view to its default, which is the source for a line.
   const modeKey = `${relPath ?? ""}\u0001${tab.focusNonce ?? 0}`;
@@ -328,59 +364,37 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const textual = preview !== null && (preview.kind === "markdown" || preview.kind === "html" || preview.kind === "svg" || preview.kind === "text");
 
   const header = (
-    <>
-      {isFolder ? (
-        <FolderOpen size={15} aria-hidden="true" className="flex-none text-oak" />
-      ) : (
-        <FileCode2 size={15} aria-hidden="true" className="flex-none text-oak" />
-      )}
-      <span title={shownPath} className="min-w-[5rem] flex-1 truncate font-mono text-[12.5px] font-bold text-ink">
-        {shownPath}
-      </span>
-      {tab.focusLine !== undefined && !isFolder ? (
-        <GuildBadge size="sm" tone="sky" className="flex-none">
-          {tab.focusEndLine !== undefined && tab.focusEndLine > tab.focusLine
-            ? t("fileViewer.lineRange", { start: tab.focusLine, end: tab.focusEndLine })
-            : t("workbench.pane.fileLine", { line: tab.focusLine })}
-        </GuildBadge>
-      ) : null}
-      {seat && relPath && !normalizeAbsoluteLocalPath(relPath) ? (
-        <GuildBadge size="sm" tone="lavender" variant="outline" icon={<GitBranch size={11} strokeWidth={2.4} />} className="max-w-[30%] min-w-0 shrink">
-          <span className="min-w-0 truncate">{seat.displayName}</span>
-        </GuildBadge>
-      ) : null}
-      {file && !isFolder ? (
-        <GuildBadge size="sm" tone="neutral" variant="outline" title={file.mimeType} className="max-w-[28%] min-w-0 shrink font-mono">
-          <span className="min-w-0 truncate">
-            {file.mimeType} · {formatBytes(locale, file.byteSize)}
-          </span>
-        </GuildBadge>
-      ) : null}
-      {hasToggle ? <PreviewModeToggle mode={mode} onChange={setMode} /> : null}
-      {canFullscreen ? (
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-label={t("whiteboard.artifacts.openFullscreen")}
-          title={t("whiteboard.artifacts.openFullscreen")}
-          onClick={() => setFullscreenOpen(true)}
-        >
-          <Maximize2 />
-        </GuildButton>
-      ) : null}
-      {enabled ? (
-        <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} onClick={query.reload}>
-          <RotateCw />
-        </GuildButton>
-      ) : null}
-      {relPath !== undefined ? (
-        <RichMenuButton
-          target={{ kind: "file", path: relPath, ...(projectId !== undefined ? { projectId } : {}), ...(seatId ? { seatId } : {}), directory: isFolder }}
-          omit={["openPreview"]}
-        />
-      ) : null}
-    </>
+    <ViewerHeader
+      mime={file?.mimeType}
+      name={shownPath}
+      folder={isFolder}
+      title={pathBasename(shownPath)}
+      tooltip={shownPath}
+      mode={mode}
+      onModeChange={hasToggle ? setMode : undefined}
+      onFullscreen={canFullscreen ? () => setFullscreenOpen(true) : undefined}
+      onRefresh={enabled ? query.refresh : undefined}
+      menuTarget={
+        relPath === undefined
+          ? null
+          : { kind: "file", path: relPath, ...(projectId !== undefined ? { projectId } : {}), ...(seatId ? { seatId } : {}), directory: isFolder }
+      }
+    />
+  );
+  const lines =
+    tab.focusLine === undefined
+      ? null
+      : tab.focusEndLine !== undefined && tab.focusEndLine > tab.focusLine
+        ? `${tab.focusLine}-${tab.focusEndLine}`
+        : String(tab.focusLine);
+  const details = (
+    <ViewerDetails
+      origin={isFolder || lines === null ? shownPath : `${shownPath}:${lines}`}
+      notes={seat && workspaceRelPath !== undefined ? [seat.displayName] : []}
+      mime={file && !isFolder ? file.mimeType : null}
+      byteSize={file && !isFolder ? file.byteSize : null}
+      sandboxed={preview?.kind === "html" && preview.renderable}
+    />
   );
 
   let body: ReactElement;
@@ -394,7 +408,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
             className="flex flex-none flex-wrap items-center gap-2 border-b border-rose/40 bg-rose/10 px-3 py-1 text-[11.5px] font-bold text-rose-deep"
           >
             <span className="min-w-0 flex-1">{t("fileViewer.error")}</span>
-            <GuildButton size="xs" variant="ghost" leadingIcon={<RotateCw />} onClick={query.reload}>
+            <GuildButton size="xs" variant="ghost" leadingIcon={<RotateCw />} onClick={query.refresh}>
               {t("common.retry")}
             </GuildButton>
           </div>
@@ -413,6 +427,9 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
           projectId={projectId}
           seatId={seatId}
           relPath={relPath}
+          workspaceRelPath={workspaceRelPath}
+          external={external}
+          frameRun={frameRun}
           reviewKey={reviewKey}
           target={target}
           focusLine={tab.focusLine}
@@ -431,7 +448,9 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
             mediaUrl={mediaUrl}
             projectId={projectId}
             seatId={seatId}
-            sourceRelPath={normalizeAbsoluteLocalPath(relPath) ? undefined : file.relPath}
+            workspaceRelPath={workspaceRelPath}
+            external={external}
+            frameRun={frameRun}
           />
         ) : null}
       </>
@@ -449,6 +468,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
 
   return (
     <WorkbenchPaneLayout header={header} scroll={false} padded={false}>
+      {details}
       {body}
     </WorkbenchPaneLayout>
   );

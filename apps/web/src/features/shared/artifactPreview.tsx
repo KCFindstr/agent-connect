@@ -5,7 +5,7 @@
  * without `allow-same-origin`, with a Rendered / Source toggle for safe inspection.
  */
 import type { WhiteboardArtifact } from "@acr/shared-types";
-import { Code2, Globe, Maximize2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Globe, Maximize2, ShieldAlert } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -15,7 +15,7 @@ import { buildTauriArtifactFrameUrl } from "../../services/tauriBridge";
 import { detectExternalHtmlUrls, isRecord } from "../../services/wireGuards";
 import { findPod, useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildBadge, GuildButton, GuildModal, cx, pushToast } from "../../ui";
+import { GuildButton, GuildModal, cx, pushToast } from "../../ui";
 import { toArtifactDraftRef } from "../inspector/composer/composerModel";
 import { ImageRegionAnnotator } from "../review/ImageRegionAnnotator";
 import { artifactReviewKey } from "../review/reviewDraftStore";
@@ -25,12 +25,16 @@ import type { PreviewMode } from "./documentPreview";
 import { classifyDocumentPreview, isHtmlDocumentMeta, normalizeMime } from "./documentPreview";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
+import { PreviewModeTabs } from "./PreviewModeTabs";
+import { useFrameRecovery } from "./useFrameRecovery";
+import { useSessionStableLoad } from "./useSessionStableLoad";
 
 export type ArtifactContent =
   | { kind: "loading" }
   | { kind: "html"; html: string }
   | { kind: "markdown" | "text"; text: string }
-  | { kind: "image" | "video" | "audio"; url: string }
+  /** `source` is set for an SVG, which reads as text too. */
+  | { kind: "image" | "video" | "audio"; url: string; source?: string }
   | { kind: "unavailable" };
 
 export type HtmlViewMode = PreviewMode;
@@ -253,92 +257,53 @@ export function classifyArtifact(
   }
 }
 
-/** Lazily loads and decodes an artifact once `enabled` turns true, keeping content warm until the artifact or session changes or unmounts. */
-export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true): ArtifactContent {
-  const sessionGen = useGuildStore((state) => state.sessionGen);
-  const artifactKey = `${sessionGen}\0${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}`;
-  const [stored, setStored] = useState<{ key: string; content: ArtifactContent }>({ key: "", content: { kind: "loading" } });
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const shouldLoad = enabled || loadedKey === artifactKey;
-
-  useEffect(() => {
-    if (!shouldLoad) {
-      setStored({ key: artifactKey, content: { kind: "loading" } });
-      return undefined;
-    }
-    let alive = true;
-    let url: string | null = null;
-    setStored({ key: artifactKey, content: { kind: "loading" } });
-    setLoadedKey(artifactKey);
-    getClient()
-      .readWhiteboardArtifact(artifact.projectId, artifact.artifactId)
-      .then(({ mime, bytes }) => {
-        if (!alive) return;
-        const shown = classifyArtifact(mime, artifact.sourceRelPath, bytes);
-        if (shown.kind !== "media") {
-          setStored({ key: artifactKey, content: shown });
-          return;
-        }
-        url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
-        setStored({ key: artifactKey, content: { kind: shown.media, url } });
-      })
-      .catch(() => {
-        if (alive) setStored({ key: artifactKey, content: { kind: "unavailable" } });
-      });
-    return () => {
-      alive = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [artifact.projectId, artifact.artifactId, artifact.sourceRelPath, artifactKey, shouldLoad]);
-
-  return stored.key === artifactKey ? stored.content : { kind: "loading" };
+export interface LoadedPreview {
+  content: ArtifactContent;
+  mime: string;
+  byteSize: number;
 }
 
-export function HtmlModeBar({
-  mode,
-  onChange,
-  trailing,
-}: {
-  mode: HtmlViewMode;
-  onChange: (mode: HtmlViewMode) => void;
-  trailing?: ReactElement | null;
-}): ReactElement {
-  const { t } = useI18n();
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-gold/45 bg-vellum/70 px-2 py-1">
-      <div role="group" aria-label={t("whiteboard.artifacts.htmlViewMode")} className="inline-flex items-center gap-1">
-        <GuildButton
-          size="xs"
-          variant={mode === "rendered" ? "sky" : "ghost"}
-          leadingIcon={<Globe />}
-          aria-pressed={mode === "rendered"}
-          onClick={() => onChange("rendered")}
-        >
-          {t("whiteboard.artifacts.htmlRendered")}
-        </GuildButton>
-        <GuildButton
-          size="xs"
-          variant={mode === "source" ? "sky" : "ghost"}
-          leadingIcon={<Code2 />}
-          aria-pressed={mode === "source"}
-          onClick={() => onChange("source")}
-        >
-          {t("whiteboard.artifacts.htmlSource")}
-        </GuildButton>
-      </div>
-      <GuildBadge
-        size="sm"
-        tone="mint"
-        variant="outline"
-        icon={<ShieldCheck size={12} strokeWidth={2.4} />}
-        title={t("whiteboard.artifacts.sandboxedHint")}
-        className="ms-auto"
-      >
-        {t("whiteboard.artifacts.sandboxed")}
-      </GuildBadge>
-      {trailing ?? null}
-    </div>
+/** Turns bytes from the transport into something a viewer can show; media get an object URL. */
+export function toLoadedPreview(mime: string, path: string, bytes: Uint8Array): LoadedPreview {
+  const shown = classifyArtifact(mime, path, bytes);
+  const base = { mime, byteSize: bytes.byteLength };
+  if (shown.kind !== "media") return { ...base, content: shown };
+  const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
+  const source = normalizeMime(mime) === "image/svg+xml" ? { source: new TextDecoder().decode(bytes) } : {};
+  return { ...base, content: { kind: shown.media, url, ...source } };
+}
+
+/** The text behind content that also renders, with its highlight language: what the Source view shows. */
+export function artifactContentSource(content: ArtifactContent): { text: string; lang: string } | null {
+  if (content.kind === "html") return { text: content.html, lang: "html" };
+  if (content.kind === "markdown") return { text: content.text, lang: "markdown" };
+  if (content.kind === "image" && content.source !== undefined) return { text: content.source, lang: "xml" };
+  return null;
+}
+
+export function disposeLoadedPreview({ content }: LoadedPreview): void {
+  if ("url" in content) URL.revokeObjectURL(content.url);
+}
+
+const LOADING_CONTENT: ArtifactContent = Object.freeze({ kind: "loading" });
+const UNAVAILABLE_CONTENT: ArtifactContent = Object.freeze({ kind: "unavailable" });
+
+/** Lazily loads and decodes an artifact once `enabled` turns true, keeping it warm until the artifact changes, the daemon restarts or the viewer unmounts. */
+export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true): ArtifactContent {
+  const key = `artifact\0${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}`;
+  const [openedKey, setOpenedKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (enabled) setOpenedKey(key);
+  }, [enabled, key]);
+  const load = useSessionStableLoad(
+    enabled || openedKey === key ? key : null,
+    async (client) => {
+      const { mime, bytes } = await client.readWhiteboardArtifact(artifact.projectId, artifact.artifactId);
+      return toLoadedPreview(mime, artifact.sourceRelPath, bytes);
+    },
+    { dispose: disposeLoadedPreview },
   );
+  return load.state === "ready" ? load.value.content : load.state === "failed" ? UNAVAILABLE_CONTENT : LOADING_CONTENT;
 }
 
 /**
@@ -375,8 +340,8 @@ function updateExternalAssetConsent(key: string, next: ExternalAssetConsentEntry
   notifyExternalAssetConsents();
 }
 
-function consentKeyOf(sessionGen: number, artifact: Pick<WhiteboardArtifact, "projectId" | "artifactId">): string {
-  return `${sessionGen}\0${artifact.projectId}\0${artifact.artifactId}`;
+function consentKeyOf(contentGen: number, artifact: Pick<WhiteboardArtifact, "projectId" | "artifactId">): string {
+  return `${contentGen}\0${artifact.projectId}\0${artifact.artifactId}`;
 }
 
 /** Subtle inline bar offering the 1-click external HTTPS opt-in for untrusted HTML previews. */
@@ -409,9 +374,9 @@ export function useArtifactExternalAssets(
   const { t } = useI18n();
   const projectId = artifact?.projectId ?? null;
   const trusted = useGuildStore((state) => findPod(state.snapshot, projectId)?.trusted === true);
-  const sessionGen = useGuildStore((state) => state.sessionGen);
+  const contentGen = useGuildStore((state) => state.contentGen);
   const hasExternal = useMemo(() => html !== null && detectExternalHtmlUrls(html), [html]);
-  const key = artifact ? consentKeyOf(sessionGen, artifact) : null;
+  const key = artifact ? consentKeyOf(contentGen, artifact) : null;
   const entry = useSyncExternalStore(
     subscribeExternalAssetConsent,
     () => readExternalAssetConsent(key),
@@ -482,10 +447,10 @@ export function ArtifactView({
   const transportMode = useGuildStore((state) => state.transportMode);
   const inlineHtmlProtocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const escapeToken = useMemo(
-    () => (onIframeEscape ? createArtifactFrameToken() : undefined),
-    [onIframeEscape],
-  );
+  // The token is part of the frame's address, so it follows whether there is a handler, never its identity:
+  // callers pass inline functions, and a new token on each render would reload the page.
+  const hasEscape = onIframeEscape !== undefined;
+  const escapeToken = useMemo(() => (hasEscape ? createArtifactFrameToken() : undefined), [hasEscape]);
   const onIframeEscapeRef = useRef(onIframeEscape);
   onIframeEscapeRef.current = onIframeEscape;
 
@@ -509,6 +474,8 @@ export function ArtifactView({
     content.kind === "html" && htmlMode === "rendered" ? content.html : null,
     tauriFrameUrl !== null,
   );
+
+  const frame = useFrameRecovery(tauriFrameUrl, iframeRef, createArtifactFrameToken);
 
   useEffect(() => {
     if (!escapeToken || content.kind !== "html" || htmlMode !== "rendered") return undefined;
@@ -544,12 +511,12 @@ export function ArtifactView({
             )}
           >
             <iframe
-              key={external.frameKey}
+              key={`${external.frameKey}:${frame.attempt}`}
               ref={iframeRef}
               title={title}
               sandbox={HTML_ARTIFACT_SANDBOX}
               referrerPolicy="no-referrer"
-              {...(tauriFrameUrl !== null ? { src: tauriFrameUrl } : { srcDoc: sandboxedSrcDoc })}
+              {...(frame.src !== null ? { src: frame.src } : { srcDoc: sandboxedSrcDoc })}
               className="h-full w-full border-0 bg-white"
             />
           </div>
@@ -629,9 +596,9 @@ export function ArtifactFullscreenModal({
       fixedHeight
       title={artifact.title}
       subtitle={subtitle ?? artifact.sourceRelPath}
+      actions={content.kind === "html" ? <PreviewModeTabs mode={htmlMode} onChange={onHtmlModeChange} /> : null}
     >
       <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">
-        {content.kind === "html" ? <HtmlModeBar mode={htmlMode} onChange={onHtmlModeChange} /> : null}
         <div className="min-h-0 flex-1">
           {!open && (content.kind === "html" || content.kind === "video") ? null : (
             <ArtifactView
@@ -656,6 +623,13 @@ export function ArtifactFullscreenModal({
       </div>
     </GuildModal>
   );
+}
+
+/** One artifact in the fullscreen viewer, loaded on open: the preview where no workbench can host a tab. */
+export function ArtifactPreviewModal({ artifact, onClose }: { artifact: WhiteboardArtifact; onClose: () => void }): ReactElement {
+  const content = useArtifactContent(artifact, true);
+  const [htmlMode, setHtmlMode] = useState<HtmlViewMode>("rendered");
+  return <ArtifactFullscreenModal artifact={artifact} content={content} open onClose={onClose} htmlMode={htmlMode} onHtmlModeChange={setHtmlMode} />;
 }
 
 export interface ArtifactPreviewBoxProps {
@@ -715,7 +689,12 @@ export function ArtifactPreviewBox({
 
   return (
     <div className="relative flex flex-col gap-1.5">
-      {content.kind === "html" ? <HtmlModeBar mode={htmlMode} onChange={setHtmlMode} trailing={expandButton} /> : null}
+      {content.kind === "html" ? (
+        <div className="flex items-center justify-between gap-2">
+          <PreviewModeTabs mode={htmlMode} onChange={setHtmlMode} />
+          {expandButton}
+        </div>
+      ) : null}
       {isFullscreen && (content.kind === "video" || content.kind === "html") ? null : (
         <ArtifactView content={content} title={artifact.title} large={false} htmlMode={htmlMode} artifact={artifact} />
       )}

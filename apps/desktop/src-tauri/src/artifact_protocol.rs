@@ -38,6 +38,7 @@ pub(crate) use acr_core::html_artifact::{
     detect_external_urls, is_html_mime, is_valid_ws_scope_token,
     normalize_workspace_source_rel_path, sanitize_inline_frame_options, validate_frame_token,
     validate_workspace_rel_segment, InlineHtmlFrameOptions, MAX_INLINE_HTML_BYTES,
+    MAX_INLINE_HTML_TOTAL_BYTES,
 };
 use acr_core::ids::{validate_single_component_id, ProjectId, SeatId};
 use acr_core::policy::Principal;
@@ -116,7 +117,7 @@ struct InlineHtmlPreviewInner {
 }
 
 /// Thread-safe bounded in-memory LRU store managing:
-/// - Inline HTML chat previews (max 32 entries, max 256 KiB HTML per entry)
+/// - Inline HTML chat previews (max 32 entries, max 4 MiB HTML per entry, 32 MiB in total)
 /// - Explicit per-artifact external HTTPS opt-in consents (max 128 entries)
 /// - Opaque server-side `_ws` preview scope tokens (max 128 entries)
 #[derive(Debug, Clone, Default)]
@@ -181,11 +182,15 @@ impl InlineHtmlPreviewStore {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while guard.entries.len() >= MAX_INLINE_HTML_PREVIEWS {
-            if let Some(oldest_id) = guard.order.pop_front() {
-                guard.entries.remove(&oldest_id);
-            } else {
+        let mut held_bytes: usize = guard.entries.values().map(|held| held.html.len()).sum();
+        while guard.entries.len() >= MAX_INLINE_HTML_PREVIEWS
+            || held_bytes + entry.html.len() > MAX_INLINE_HTML_TOTAL_BYTES
+        {
+            let Some(oldest) = guard.order.pop_front() else {
                 break;
+            };
+            if let Some(dropped) = guard.entries.remove(&oldest) {
+                held_bytes -= dropped.html.len();
             }
         }
         guard.order.push_back(preview_id.clone());
@@ -615,6 +620,7 @@ pub(crate) fn prepare_html_artifact_document(
         html_artifact_meta_csp(allow_external),
         base_href,
         escape_token,
+        None,
         inline,
     )
 }
@@ -1314,6 +1320,28 @@ mod tests {
         assert!(store.get_and_touch(&ids[0]).is_some());
         assert!(store.get_and_touch(&ids[1]).is_none());
         assert!(store.get_and_touch(&extra.preview_id).is_some());
+
+        // Large documents also count against the total byte budget, oldest first.
+        let big_store = InlineHtmlPreviewStore::default();
+        let fits = MAX_INLINE_HTML_TOTAL_BYTES / MAX_INLINE_HTML_BYTES;
+        let mut big_ids = Vec::new();
+        for _ in 0..=fits {
+            let handle = big_store
+                .register(
+                    "proj-1".to_owned(),
+                    None,
+                    "a".repeat(MAX_INLINE_HTML_BYTES),
+                    false,
+                    false,
+                    None,
+                    false,
+                )
+                .unwrap();
+            big_ids.push(handle.preview_id);
+        }
+        assert_eq!(big_store.len(), fits);
+        assert!(big_store.get_and_touch(&big_ids[0]).is_none());
+        assert!(big_store.get_and_touch(&big_ids[fits]).is_some());
 
         // Per-artifact external HTTPS consent LRU (max 128 entries).
         assert!(!store.is_artifact_external_allowed("proj-1", "art-0"));

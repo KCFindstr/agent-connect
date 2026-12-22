@@ -21,6 +21,7 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   hydration: "idle",
   transportMode: "demo",
   sessionGen: 0,
+  contentGen: 0,
   confirmedEpoch: null,
   capabilities: NO_TRANSPORT_CAPABILITIES,
   connectionState: "reconnecting",

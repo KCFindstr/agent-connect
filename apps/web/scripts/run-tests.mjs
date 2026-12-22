@@ -296,7 +296,7 @@ try {
   console.log(`PASS openRichTarget.test.ts (${openRichTargetRes.passed} groups)`);
 
   const documentPreviewMod = await server.ssrLoadModule("/src/features/shared/documentPreview.test.ts");
-  console.log(`PASS documentPreview.test.ts (${documentPreviewMod.runDocumentPreviewTests().passed} groups)`);
+  console.log(`PASS documentPreview.test.ts (${(await documentPreviewMod.runDocumentPreviewTests()).passed} groups)`);
 
   const richMenuMod = await server.ssrLoadModule("/src/features/shared/richMenu.test.ts");
   console.log(`PASS richMenu.test.ts (${richMenuMod.runRichMenuTests().passed} groups)`);

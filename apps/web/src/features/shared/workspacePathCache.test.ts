@@ -41,6 +41,33 @@ export async function runWorkspacePathCacheTests(): Promise<{ passed: number }> 
     passed += 1;
   }
 
+  // A check left open by a dropped connection is not shared with the next one, and known results stay.
+  {
+    const pending: Array<(paths: string[]) => void> = [];
+    const client: WorkspacePathCheckClient = {
+      capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true },
+      checkWorkspacePaths: () => new Promise((resolve) => pending.push(resolve)),
+    };
+    const cache = createWorkspacePathCache();
+    const known = cache.verifyPaths(client, "pod-1", ["src/known.ts"]);
+    await Promise.resolve();
+    pending[0]?.(["src/known.ts"]);
+    await known;
+    void cache.verifyPaths(client, "pod-1", ["src/main.ts"]);
+    await Promise.resolve();
+    cache.retirePending();
+    const retried = cache.verifyPaths(client, "pod-1", ["src/main.ts"]);
+    await Promise.resolve();
+    assert(pending.length === 3, "the new connection asks for itself");
+    pending[2]?.(["src/main.ts"]);
+    assert((await retried).has("src/main.ts"), "and gets its own answer");
+    pending[1]?.([]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(cache.getCached("pod-1", "src/main.ts") === true, "the old answer arriving last does not replace it");
+    assert(cache.getCached("pod-1", "src/known.ts") === true, "known results survive");
+    passed += 1;
+  }
+
   // 2. Chunking > 32 paths into <= MAX_CHECK_WORKSPACE_PATHS batches.
   {
     const chunkSizes: number[] = [];

@@ -10,6 +10,7 @@ import {
   locateSourceLines,
   previewCanFullscreen,
   previewHasSource,
+  readFileForPreview,
 } from "./documentPreview";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -20,7 +21,7 @@ function view(partial: Partial<WorkspaceFileView> & Pick<WorkspaceFileView, "rel
   return { byteSize: 10, binary: false, truncated: false, ...partial };
 }
 
-export function runDocumentPreviewTests(): { passed: number } {
+export async function runDocumentPreviewTests(): Promise<{ passed: number }> {
   let passed = 0;
 
   // 1. One classifier: MIME decides media, then the path picks SVG, HTML or Markdown.
@@ -75,6 +76,17 @@ export function runDocumentPreviewTests(): { passed: number } {
 
     const big = classifyWorkspaceFile(view({ relPath: "big.html", mimeType: "text/html", text: "a".repeat(MAX_INLINE_HTML_BYTES + 1) }));
     assert(big.kind === "html" && !big.renderable, "html over the inline limit is source only");
+
+    const reads: Array<number | undefined> = [];
+    const readAs = (mimeType: string, byteSize: number) => (maxBytes: number | undefined): Promise<WorkspaceFileView> => {
+      reads.push(maxBytes);
+      return Promise.resolve(view({ relPath: "out/file", mimeType, byteSize, truncated: byteSize > (maxBytes ?? 512 * 1024) }));
+    };
+    const mib = 1024 * 1024;
+    assert(!(await readFileForPreview("logo.svg", readAs("image/svg+xml", mib))).truncated && reads.splice(0).join() === `${MAX_INLINE_HTML_BYTES}`, "a named svg is read whole at once");
+    assert(!(await readFileForPreview("out/logo", readAs("image/svg+xml", mib))).truncated && reads.splice(0).join() === `,${MAX_INLINE_HTML_BYTES}`, "an svg without an extension is read whole once its type is known");
+    assert((await readFileForPreview("out/log", readAs("text/plain", mib))).truncated && reads.splice(0).length === 1, "any other cut file is read once");
+    assert((await readFileForPreview("out/huge", readAs("image/svg+xml", 5 * mib))).truncated && reads.splice(0).length === 1, "an svg over the limit is not read again");
 
     const svg = classifyWorkspaceFile(view({ relPath: "logo.svg", mimeType: "image/svg+xml", text: "<svg/>" }));
     assert(svg.kind === "svg" && svg.renderable && filePreviewHasSourceToggle(svg) && filePreviewCanFullscreen(svg), "svg renders as an image with source");
