@@ -359,6 +359,11 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
       );
       assert(!tauriMarkup.includes("srcDoc=") && !tauriMarkup.includes("srcdoc="), "Tauri ArtifactView omits srcDoc when protocol src is active");
       assert(tauriMarkup.includes('sandbox="allow-scripts"'), "Tauri protocol iframe still enforces strict sandbox=allow-scripts");
+      const early = renderToStaticMarkup(<ArtifactView content={{ kind: "loading" }} title="Demo HTML" large artifact={makeArtifact()} />);
+      assert(early.includes('src="http://acr-artifact.localhost/proj-1%2Fart-html-1"') && !early.includes("invisible"), "an HTML page shows in its frame before its source is read");
+      const earlySource = renderToStaticMarkup(<ArtifactView content={{ kind: "loading" }} title="Demo HTML" large htmlMode="source" artifact={makeArtifact()} />);
+      const earlyText = renderToStaticMarkup(<ArtifactView content={{ kind: "loading" }} title="Notes" large artifact={makeArtifact({ mimeType: "text/markdown", sourceRelPath: "a.md" })} />);
+      assert(!earlySource.includes("<iframe") && !earlyText.includes("<iframe"), "source and other types wait for the content");
     } finally {
       Object.defineProperty(globalThis, "window", {
         configurable: true,

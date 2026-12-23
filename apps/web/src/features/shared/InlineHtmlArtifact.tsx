@@ -98,7 +98,7 @@ export function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef, 
     : escapeToken ? `escapeToken=${encodeURIComponent(escapeToken)}` : "";
   const ownRef = useRef<HTMLIFrameElement | null>(null);
   const iframeRef = frameRef ?? ownRef;
-  const { src } = useFrameRecovery(url && params ? `${url}${url.includes("?") ? "&" : "?"}${params}` : url || null, iframeRef, createArtifactFrameToken, onRenew);
+  const { src, onLoad } = useFrameRecovery(url && params ? `${url}${url.includes("?") ? "&" : "?"}${params}` : url || null, iframeRef, createArtifactFrameToken, onRenew);
   const frameKey = src
     ? `url:${handle?.previewId ?? src}:${handle?.externalAllowed ? "1" : "0"}`
     : `srcdoc:${inline?.heightToken ?? escapeToken ?? ""}`;
@@ -111,6 +111,7 @@ export function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef, 
       referrerPolicy="no-referrer"
       style={inline ? { colorScheme: inline.theme.colorScheme } : undefined}
       {...(src ? { src } : { srcDoc })}
+      onLoad={onLoad}
       className={inline ? "block h-full w-full border-0 bg-transparent" : "h-full w-full border-0 bg-white"}
     />
   );

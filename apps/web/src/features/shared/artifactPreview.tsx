@@ -415,6 +415,20 @@ export function useArtifactExternalAssets(
   return { offer, busy: entry.pending, allow, frameKey: entry.generation };
 }
 
+/** The address that serves an HTML artifact as a page of its own; null where a frame needs the content instead (`srcDoc`). */
+export function useArtifactFrameUrl(artifact: Pick<WhiteboardArtifact, "projectId" | "artifactId"> | undefined, escapeToken?: string): string | null {
+  const remote = useGuildStore((state) => state.transportMode === "companion" && state.capabilities.inlineHtmlProtocol);
+  if (!artifact) return null;
+  const appUrl = buildTauriArtifactFrameUrl(artifact.projectId, artifact.artifactId, escapeToken);
+  if (appUrl !== null || !remote) return appUrl;
+  const base = `/api/v1/artifact-frame/${encodeURIComponent(artifact.projectId)}/${encodeURIComponent(artifact.artifactId)}`;
+  return escapeToken ? `${base}?escapeToken=${encodeURIComponent(escapeToken)}` : base;
+}
+
+export function isHtmlArtifact(artifact: Pick<WhiteboardArtifact, "mimeType" | "sourceRelPath">): boolean {
+  return classifyDocumentPreview(artifact.mimeType, artifact.sourceRelPath) === "html";
+}
+
 /** True when the artifact carries everything an image review needs (title, MIME type, source path). */
 function isWhiteboardArtifact(artifact: Partial<WhiteboardArtifact> | undefined): artifact is WhiteboardArtifact {
   return (
@@ -434,7 +448,9 @@ export function ArtifactView({
   htmlMode = "rendered",
   artifact,
   onIframeEscape,
+  onFrameLoad,
 }: {
+  /** While this still loads, an HTML artifact the daemon serves as a page of its own already shows. */
   content: ArtifactContent;
   title: string;
   large: boolean;
@@ -442,10 +458,10 @@ export function ArtifactView({
   /** The full artifact in the large view enables image region review; a bare id pair only locates HTML frames. */
   artifact?: Pick<WhiteboardArtifact, "projectId" | "artifactId"> & Partial<WhiteboardArtifact>;
   onIframeEscape?: () => void;
+  /** The HTML frame finished loading, or failed to. */
+  onFrameLoad?: () => void;
 }): ReactElement {
   const { t } = useI18n();
-  const transportMode = useGuildStore((state) => state.transportMode);
-  const inlineHtmlProtocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   // The token is part of the frame's address, so it follows whether there is a handler, never its identity:
   // callers pass inline functions, and a new token on each render would reload the page.
@@ -453,17 +469,9 @@ export function ArtifactView({
   const escapeToken = useMemo(() => (hasEscape ? createArtifactFrameToken() : undefined), [hasEscape]);
   const onIframeEscapeRef = useRef(onIframeEscape);
   onIframeEscapeRef.current = onIframeEscape;
-
-  const tauriFrameUrl = useMemo(() => {
-    if (content.kind !== "html" || htmlMode !== "rendered" || !artifact) return null;
-    const tauriUrl = buildTauriArtifactFrameUrl(artifact.projectId, artifact.artifactId, escapeToken);
-    if (tauriUrl !== null) return tauriUrl;
-    if (transportMode === "companion" && inlineHtmlProtocol) {
-      const base = `/api/v1/artifact-frame/${encodeURIComponent(artifact.projectId)}/${encodeURIComponent(artifact.artifactId)}`;
-      return escapeToken ? `${base}?escapeToken=${encodeURIComponent(escapeToken)}` : base;
-    }
-    return null;
-  }, [artifact, content.kind, escapeToken, htmlMode, inlineHtmlProtocol, transportMode]);
+  const showsHtml = content.kind === "html" || (content.kind === "loading" && isWhiteboardArtifact(artifact) && isHtmlArtifact(artifact));
+  const servedUrl = useArtifactFrameUrl(artifact, escapeToken);
+  const tauriFrameUrl = showsHtml && htmlMode === "rendered" ? servedUrl : null;
 
   const sandboxedSrcDoc = useMemo(
     () => (content.kind === "html" && tauriFrameUrl === null ? buildSandboxedHtmlSrcDoc(content.html, escapeToken) : ""),
@@ -476,9 +484,11 @@ export function ArtifactView({
   );
 
   const frame = useFrameRecovery(tauriFrameUrl, iframeRef, createArtifactFrameToken);
+  // Hidden until its page starts, so a slow link shows "Loading" and a refusal never shows as a raw page.
+  const frameWaits = content.kind === "loading" && !frame.started;
 
   useEffect(() => {
-    if (!escapeToken || content.kind !== "html" || htmlMode !== "rendered") return undefined;
+    if (!escapeToken || !showsHtml || htmlMode !== "rendered") return undefined;
     const handleMessage = (event: MessageEvent): void => {
       const frameWindow = iframeRef.current?.contentWindow;
       if (!frameWindow || event.source !== frameWindow) return;
@@ -488,13 +498,15 @@ export function ArtifactView({
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [content.kind, escapeToken, htmlMode]);
+  }, [escapeToken, htmlMode, showsHtml]);
 
   switch (content.kind) {
     case "loading":
-      return <p className="px-3 py-2 text-[12px] text-ink-muted">{t("common.loading")}</p>;
     case "html":
-      if (htmlMode === "source") {
+      if (content.kind === "loading" && frame.src === null) {
+        return <p className="px-3 py-2 text-[12px] text-ink-muted">{t("common.loading")}</p>;
+      }
+      if (content.kind === "html" && htmlMode === "source") {
         return (
           <OakConsole wrap className={large ? "h-full" : undefined} maxHeightClassName={large ? "h-full" : "max-h-72"}>
             {content.html}
@@ -504,10 +516,12 @@ export function ArtifactView({
       return (
         <div className={cx("flex w-full flex-col gap-1.5", large && "h-full")}>
           {external.offer ? <ExternalAssetsBar busy={external.busy} onAllow={external.allow} /> : null}
+          {frameWaits ? <p className="px-3 py-2 text-[12px] text-ink-muted">{t("common.loading")}</p> : null}
           <div
             className={cx(
               "overflow-hidden rounded-xl border border-gold/50 bg-white",
               large ? "min-h-0 w-full flex-1" : "h-72 w-full",
+              frameWaits && "invisible",
             )}
           >
             <iframe
@@ -517,6 +531,10 @@ export function ArtifactView({
               sandbox={HTML_ARTIFACT_SANDBOX}
               referrerPolicy="no-referrer"
               {...(frame.src !== null ? { src: frame.src } : { srcDoc: sandboxedSrcDoc })}
+              onLoad={() => {
+                frame.onLoad();
+                onFrameLoad?.();
+              }}
               className="h-full w-full border-0 bg-white"
             />
           </div>

@@ -23,7 +23,7 @@ import { fileIconKind } from "./FileCard";
 import { FileEmbed, inlineMediaKind, loadWorkspaceFile } from "./FileEmbed";
 import { findArtifact } from "./findArtifact";
 import { isArtifactReadyMessage, withReadyToken } from "./useFrameRecovery";
-import { isRefusal, visibleStableLoad } from "./useSessionStableLoad";
+import { isRefusal, stableLoadSession, visibleStableLoad } from "./useSessionStableLoad";
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`richOutput test failed: ${message}`);
@@ -386,6 +386,10 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert(visibleStableLoad({ ...failed, kept: true }, "3\0a", undefined, "4:7").state === "failed", "a kept failure leaves its stand-in alone");
     assert(isRefusal(new DaemonClientError("INVALID_INPUT", "too large")) && !isRefusal(new TypeError("Failed to fetch")), "only a refused request is settled, a dropped one is not");
     assert(visibleStableLoad(null, "3\0a", undefined, "3:7").state === "loading", "nothing yet");
+    const dropped = { ...failed, session: stableLoadSession(4, null), load: { state: "failed", error: new TypeError("Failed to fetch") } } as const;
+    assert(visibleStableLoad(dropped, "3\0a", undefined, stableLoadSession(4, null)).state === "loading", "lost with the connection: still loading, the reconnect asks again");
+    const refused = { ...dropped, load: { state: "failed", error: new DaemonClientError("NOT_FOUND", "gone") } } as const;
+    assert(visibleStableLoad(refused, "3\0a", undefined, stableLoadSession(4, null)).state === "failed", "a refusal shows while disconnected too");
     assert(withReadyToken("/f/a", "tok_12345678") === "/f/a?readyToken=tok_12345678" && withReadyToken("/f/a?x=1", "tok_12345678") === "/f/a?x=1&readyToken=tok_12345678", "frame reports with its token");
     assert(isArtifactReadyMessage({ type: "acr:artifact-ready", token: "tok_12345678" }, "tok_12345678"), "own report");
     assert(!isArtifactReadyMessage({ type: "acr:artifact-ready", token: "other" }, "tok_12345678") && !isArtifactReadyMessage("acr:artifact-ready", "tok_12345678"), "anything else is not a report");

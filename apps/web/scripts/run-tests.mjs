@@ -73,6 +73,9 @@ try {
   const companionDesktopMod = await server.ssrLoadModule("/src/services/companionDesktop.test.ts");
   console.log(`PASS companionDesktop.test.ts (${companionDesktopMod.runCompanionDesktopTests().passed} groups)`);
 
+  const companionReconnectMod = await server.ssrLoadModule("/src/services/companionReconnect.test.ts");
+  console.log(`PASS companionReconnect.test.ts (${(await companionReconnectMod.runCompanionReconnectTests()).passed} groups)`);
+
   const settingsSyncMod = await server.ssrLoadModule("/src/stores/guild/settingsSync.test.ts");
   console.log(`PASS settingsSync.test.ts (${(await settingsSyncMod.runSettingsSyncTests()).passed} groups)`);
 

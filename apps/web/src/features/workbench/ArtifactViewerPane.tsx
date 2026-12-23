@@ -10,13 +10,22 @@ import type { ReactElement } from "react";
 import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { useGuildStore } from "../../stores";
 import { toArtifactDraftRef } from "../inspector/composer/composerModel";
 import { artifactReviewKey } from "../review/reviewDraftStore";
 import type { LineCommentTarget } from "../review/useViewerLineComments";
 import { useViewerLineComments } from "../review/useViewerLineComments";
 import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import type { HtmlViewMode } from "../shared/artifactPreview";
-import { ArtifactFullscreenModal, ArtifactView, artifactContentSource, canOpenArtifactFullscreen, useArtifactContent } from "../shared/artifactPreview";
+import {
+  ArtifactFullscreenModal,
+  ArtifactView,
+  artifactContentSource,
+  canOpenArtifactFullscreen,
+  isHtmlArtifact,
+  useArtifactContent,
+  useArtifactFrameUrl,
+} from "../shared/artifactPreview";
 import { resolveArtifactProvenance } from "../shared/ArtifactCard";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { languageForPath } from "../shared/highlightCode";
@@ -55,8 +64,13 @@ function CommentableSource({ artifact, code, lang }: { artifact: WhiteboardArtif
 
 export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact }): ReactElement {
   const { t } = useI18n();
-  const content = useArtifactContent(artifact, true);
   const [mode, setMode] = useState<HtmlViewMode>("rendered");
+  // The frame fetches the page itself. Remotely its source waits for that, so the same bytes do not share a
+  // slow link with it.
+  const showsFrameFirst = useArtifactFrameUrl(artifact) !== null && isHtmlArtifact(artifact);
+  const remote = useGuildStore((state) => state.transportMode === "companion");
+  const [frameLoaded, setFrameLoaded] = useState(false);
+  const content = useArtifactContent(artifact, !(showsFrameFirst && remote) || frameLoaded || mode === "source");
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [fullscreenMounted, setFullscreenMounted] = useState(false);
   const { branch, commit, relPath, producer } = resolveArtifactProvenance(artifact);
@@ -74,7 +88,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
       name={relPath}
       title={artifact.title}
       mode={mode}
-      onModeChange={source !== null ? setMode : undefined}
+      onModeChange={source !== null || (showsFrameFirst && content.kind === "loading") ? setMode : undefined}
       onFullscreen={
         allowFullscreen
           ? () => {
@@ -112,7 +126,14 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
     body = (
       <div className="flex min-h-0 flex-1 flex-col p-2">
         {fullscreenOpen && (content.kind === "video" || content.kind === "html") ? null : (
-          <ArtifactView content={content} title={artifact.title} large htmlMode="rendered" artifact={artifact} />
+          <ArtifactView
+            content={content}
+            title={artifact.title}
+            large
+            htmlMode={content.kind === "loading" ? mode : "rendered"}
+            artifact={artifact}
+            onFrameLoad={() => setFrameLoaded(true)}
+          />
         )}
       </div>
     );
@@ -131,7 +152,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
         } · ${relPath}`}
         mime={artifact.mimeType}
         byteSize={artifact.byteSize}
-        sandboxed={content.kind === "html"}
+        sandboxed={content.kind === "html" || (showsFrameFirst && content.kind === "loading")}
       />
       {body}
       <ViewerReviewBar reviewKey={reviewKey} sourceProjectId={artifact.projectId} artifactRef={toArtifactDraftRef(artifact)} />

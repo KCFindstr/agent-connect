@@ -4,8 +4,9 @@
  * Remote sessions drop and resume their socket now and then, which moves `sessionGen` twice without
  * changing anything on the daemon. A viewer that reloaded on each move would tear down a running HTML
  * frame, a playing video or a scroll position, so ready content lives until its key, its input or
- * `contentGen` (a real reset: another daemon run, another credential) changes. Only work that had not
- * finished is asked again once the connection is back.
+ * `contentGen` (a real reset: another daemon run, another credential) changes. A request under way goes on
+ * through a drop as well, since restarting it each time would keep a large file from ever arriving over an
+ * unsteady link; only one that failed with the connection is asked again.
  */
 import type { RejectionCode } from "@acr/shared-types";
 import { useEffect, useRef, useState } from "react";
@@ -48,11 +49,21 @@ interface Slot<T> {
 }
 
 const LOADING: StableLoad<never> = Object.freeze({ state: "loading" });
+const DISCONNECTED = "-";
+
+/** Names one connection; `epoch` is null between a drop and the next snapshot. */
+export function stableLoadSession(sessionGen: number, epoch: number | null): string {
+  return `${sessionGen}:${epoch ?? DISCONNECTED}`;
+}
 
 /** The load to show: ready content survives a reconnect, a failure only counts for the connection it happened on. */
 export function visibleStableLoad<T>(slot: Slot<T> | null, key: string | null, input: string | undefined, session: string): StableLoad<T> {
   if (slot === null || slot.key !== key || slot.input !== input) return LOADING;
-  return slot.load.state === "ready" || slot.kept === true || slot.session === session ? slot.load : LOADING;
+  const { load, kept } = slot;
+  if (load.state === "ready" || kept === true) return load;
+  // Lost with the connection, so the reconnect asks again: still loading, not failed.
+  if (session.endsWith(`:${DISCONNECTED}`) && !isRefusal(load.error)) return LOADING;
+  return slot.session === session ? load : LOADING;
 }
 
 /** `key: null` loads nothing. The key names what is loaded; the session is added here. */
@@ -65,25 +76,29 @@ export function useSessionStableLoad<T>(
   const sessionGen = useGuildStore((state) => state.sessionGen);
   const epoch = useGuildStore((state) => state.confirmedEpoch);
   const scopedKey = key === null ? null : `${contentGen}\0${key}`;
-  const session = `${sessionGen}:${epoch ?? "-"}`;
+  const session = stableLoadSession(sessionGen, epoch);
   const [slot, setSlot] = useState<Slot<T> | null>(null);
+  const [retry, setRetry] = useState(0);
   const heldRef = useRef<SettledLoad<T> | null>(null);
+  const flightRef = useRef<{ alive: boolean } | null>(null);
+  const sessionRef = useRef(session);
   const runRef = useRef(run);
   const disposeRef = useRef(dispose);
   const keepFailureRef = useRef(keepFailure);
   useEffect(() => {
+    sessionRef.current = session;
     runRef.current = run;
     disposeRef.current = dispose;
     keepFailureRef.current = keepFailure;
   });
 
   useEffect(() => {
-    // Between a drop and the next snapshot every request would be refused, so an unfinished load waits.
-    if (scopedKey === null || epoch === null || heldRef.current !== null) return undefined;
-    let alive = true;
+    if (scopedKey === null || heldRef.current !== null || flightRef.current !== null) return;
+    const flight = { alive: true };
+    flightRef.current = flight;
     const settle = (load: SettledLoad<T>, kept: boolean): void => {
       if (kept) heldRef.current = load;
-      setSlot({ key: scopedKey, input, session, load, kept });
+      setSlot({ key: scopedKey, input, session: sessionRef.current, load, kept });
     };
     let pending: Promise<T>;
     try {
@@ -93,25 +108,30 @@ export function useSessionStableLoad<T>(
     }
     pending.then(
       (value) => {
-        if (!alive) {
+        if (!flight.alive) {
           disposeRef.current?.(value);
           return;
         }
+        flightRef.current = null;
         settle({ state: "ready", value }, true);
       },
       (error: unknown) => {
-        if (alive) settle({ state: "failed", error }, keepFailureRef.current?.(error) === true);
+        if (!flight.alive) return;
+        flightRef.current = null;
+        const kept = keepFailureRef.current?.(error) === true;
+        // The connection it was sent on is gone and the next one is already here, so no change is left to wait for.
+        if (!kept && !isRefusal(error) && sessionRef.current !== session) setRetry((count) => count + 1);
+        else settle({ state: "failed", error }, kept);
       },
     );
-    return () => {
-      alive = false;
-    };
-  }, [scopedKey, input, session, epoch]);
+  }, [scopedKey, input, session, retry]);
 
-  // Released only with its key: cleanups run before the next load starts, so that load finds nothing held,
-  // and a key that comes back later never shows the released value.
+  // Dropped only with its key: cleanups run before the next load starts, so that load finds nothing held or
+  // under way, and a key that comes back later never shows the released value.
   useEffect(
     () => () => {
+      if (flightRef.current) flightRef.current.alive = false;
+      flightRef.current = null;
       const held = heldRef.current;
       heldRef.current = null;
       setSlot(null);

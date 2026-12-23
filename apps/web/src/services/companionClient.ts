@@ -171,6 +171,10 @@ function resolvePath(template: string, params: Readonly<Record<string, string>> 
 }
 
 const WS_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
+/** A socket that held this long and then dropped (a proxy's idle limit, a network change) is tried again at once. */
+const WS_STEADY_MS = 10_000;
+const WS_STEADY_RETRY_MS = 250;
+const WS_SESSION_CHECK_MS = 15_000;
 const TRANSPORT = "the Remote Companion";
 const UTF8_ENCODER = new TextEncoder();
 
@@ -294,6 +298,10 @@ export function createCompanionClient(): DaemonClient {
   let acceptedEpochFloor: number | null = null;
   /** Monotonic scope generation bumped on 401/unauthorized, reconnect, dispose, and epoch rollover (P1 #1). */
   let scopeGen = 0;
+  /** Moves with every scope change except a dropped socket, which leaves stored files as they are. */
+  let contentScope = 0;
+  /** The next socket is already planned, or waits for the check that decides it. */
+  let retryPlanned = false;
   let policy: RemoteApprovalPolicy | null = null;
   let quotaHistoryAvailable = false;
   let seatModelAvailable = false;
@@ -374,6 +382,7 @@ export function createCompanionClient(): DaemonClient {
     transientDisconnect = false,
   ): void => {
     scopeGen += 1;
+    if (!transientDisconnect || credentialChanged) contentScope += 1;
     chat.resetLive();
     if (clearEpochFloor) {
       chat.clear();
@@ -463,6 +472,7 @@ export function createCompanionClient(): DaemonClient {
       // Advance client & store scope and retire the older-epoch socket BEFORE publishing the higher-epoch snapshot (P1 #1).
       const hadSocket = socket !== null || reconnectTimer !== null;
       scopeGen += 1;
+      contentScope += 1;
       acceptedEpochFloor = raw.daemonEpoch;
       resetEpochCache();
       clearTimer();
@@ -593,6 +603,7 @@ export function createCompanionClient(): DaemonClient {
   const clearTimer = (): void => {
     if (reconnectTimer !== null) clearTimeout(reconnectTimer);
     reconnectTimer = null;
+    retryPlanned = false;
   };
 
   const clearHeartbeatTimer = (): void => {
@@ -606,6 +617,7 @@ export function createCompanionClient(): DaemonClient {
       if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
       console.warn("[companion] WebSocket heartbeat timed out; reconnecting");
       retireSocket();
+      retryPlanned = true;
       invalidateScope(null, false, false, true);
       needsActivityReconcile = true;
       scheduleReconnect();
@@ -700,12 +712,13 @@ export function createCompanionClient(): DaemonClient {
     }
   };
 
-  const scheduleReconnect = (): void => {
+  const scheduleReconnect = (afterSteadySocket = false): void => {
     if (disposed || unauthorized) return;
     setState(attempt >= WS_BACKOFF_MS.length ? "offline" : "reconnecting");
-    const delay = WS_BACKOFF_MS[Math.min(attempt, WS_BACKOFF_MS.length - 1)] ?? 15000;
+    const delay = afterSteadySocket ? WS_STEADY_RETRY_MS : (WS_BACKOFF_MS[Math.min(attempt, WS_BACKOFF_MS.length - 1)] ?? 15000);
     attempt += 1;
     clearTimer();
+    retryPlanned = true;
     reconnectTimer = setTimeout(connect, delay);
   };
 
@@ -825,6 +838,7 @@ export function createCompanionClient(): DaemonClient {
 
   function connect(): void {
     if (disposed || unauthorized || socket) return;
+    retryPlanned = false;
     const mySocketGen = ++socketGen;
     let ws: WebSocket;
     try {
@@ -835,6 +849,7 @@ export function createCompanionClient(): DaemonClient {
     }
     socket = ws;
     let greeted = false;
+    let greetedAt = 0;
     armHeartbeatWatchdog(ws, mySocketGen);
     ws.onmessage = (message: MessageEvent<unknown>) => {
       if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
@@ -848,6 +863,7 @@ export function createCompanionClient(): DaemonClient {
       handleFrame(rawFrame, () => {
         if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
         greeted = true;
+        greetedAt = Date.now();
         attempt = 0;
         setState("connected");
       });
@@ -857,11 +873,14 @@ export function createCompanionClient(): DaemonClient {
       clearHeartbeatTimer();
       socket = null;
       if (disposed || unauthorized) return;
+      retryPlanned = true;
       // Clear cached scoped policy until the reconnected session confirms a fresh snapshot, while preserving Activity baseline across same-epoch reconnects (P1-1).
       invalidateScope(null, false, false, true);
       needsActivityReconcile = true;
       if (!greeted) {
-        // A handshake that never said hello may be an expired session: let an authenticated GET decide.
+        // A handshake that never said hello may be an expired session: let an authenticated GET decide, but
+        // not for longer than this when the network swallows it.
+        reconnectTimer = setTimeout(scheduleReconnect, WS_SESSION_CHECK_MS);
         refresher
           .fetchNow()
           .then(() => {
@@ -874,7 +893,7 @@ export function createCompanionClient(): DaemonClient {
           });
         return;
       }
-      scheduleReconnect();
+      scheduleReconnect(Date.now() - greetedAt >= WS_STEADY_MS);
     };
   }
 
@@ -918,12 +937,16 @@ export function createCompanionClient(): DaemonClient {
     method: "GET" | "POST", path: string, validate: Guard<T>,
     attachment?: { name: string; bytes: Uint8Array }, attachmentResponse = false,
   ): Promise<T> => {
-    const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
-    const generation = scopeGen;
+    // A stored file cannot change within one daemon run (the response names its run), so reading one goes on
+    // through a dropped socket instead of throwing away a slow download. Writes stay with their scope.
+    const currentScope = (): number => (attachmentResponse ? contentScope : scopeGen);
+    const expectedDaemonEpoch =
+      lastSnapshotEpoch ?? (attachmentResponse ? acceptedEpochFloor : null) ?? (await fetchGuardedSnapshot()).daemonEpoch;
+    const generation = currentScope();
     const { body } = await companionRequest({
       method, path, validate, attachment, attachmentResponse, expectedDaemonEpoch,
     });
-    if (disposed || unauthorized || generation !== scopeGen) {
+    if (disposed || unauthorized || generation !== currentScope()) {
       throw new DaemonClientError("CONFLICT", "Attachment request was superseded by a newer session or epoch");
     }
     return body;
@@ -1762,7 +1785,9 @@ export function createCompanionClient(): DaemonClient {
     subscribe: (listener) => {
       shouldMaintainSocket = true;
       const unsubscribe = emitter.subscribe(listener);
-      connect();
+      // Views subscribe again whenever the session moves, which every refused socket does: connecting here
+      // while a retry is planned would skip the backoff and flood the daemon.
+      if (!retryPlanned) connect();
       return unsubscribe;
     },
     resume: () => {
