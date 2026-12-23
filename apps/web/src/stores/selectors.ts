@@ -7,6 +7,7 @@ import type {
   CampusSnapshot,
   ChildAddressHandle,
   DispatchTarget,
+  GuildSettings,
   HarnessKind,
   PendingRequestPayload,
   ProjectId,
@@ -19,6 +20,11 @@ import type {
 } from "@acr/shared-types";
 
 import type { FourLedgersSnapshot } from "../services";
+
+/** The nickname the user set, or "" without one. */
+export function userNickname(settings: Pick<GuildSettings, "preferredUserName"> | null): string {
+  return settings?.preferredUserName?.trim() ?? "";
+}
 
 export function findSeat(snapshot: CampusSnapshot | null, seatId: SeatId | null): SeatInstance | null {
   if (!snapshot || !seatId) return null;

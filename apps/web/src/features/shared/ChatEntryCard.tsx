@@ -14,7 +14,7 @@ import type {
   ChatTone,
   ChatToolCallEntry,
 } from "../../services";
-import { findSeat, useGuildStore, useUiStore } from "../../stores";
+import { findSeat, useGuildStore, useUiStore, useUserName } from "../../stores";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx, seatVisualFamily, toneClass } from "../../ui";
 import { diffReviewKey } from "../review/reviewDraftStore";
@@ -69,7 +69,7 @@ function MessageView({
 }): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
-  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
+  const userName = useUserName();
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -207,7 +207,7 @@ function MessageView({
         <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", rightAligned && "justify-end")}>
           {rightAligned ? hoverToolbar : null}
           <span>
-            {human ? (preferredUserName || t("chat.guildMaster")) : entry.authorLabel} · {relative(entry.createdAt)}
+            {human ? userName : entry.authorLabel} · {relative(entry.createdAt)}
           </span>
           {!rightAligned ? hoverToolbar : null}
         </div>
@@ -290,7 +290,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
   const [expanded, setExpanded] = useState(false);
   const outgoing = entry.direction === "to";
   const peerSeatId = outgoing ? entry.toSeatId : entry.fromSeatId;
-  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
+  const userName = useUserName();
   const peerSeat = useGuildStore((state) => (peerSeatId !== "human" ? findSeat(state.snapshot, peerSeatId) : null));
   const interactive = useUiStore((state) => state.workbenchHosted);
   const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
@@ -311,7 +311,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
   const templateKey = outgoing ? "chat.exchange.to" : "chat.exchange.from";
   const peerHeader = (() => {
     if (peerSeatId === "human") {
-      return <span>{t(templateKey, { name: preferredUserName || entry.peerLabel })}</span>;
+      return <span>{t(templateKey, { name: userName })}</span>;
     }
     const label = peerSeat?.displayName ?? entry.peerLabel;
     const [prefix = "", suffix = ""] = t(templateKey, { name: PEER_SLOT }).split(PEER_SLOT);

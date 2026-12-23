@@ -359,7 +359,7 @@ pub async fn send_whiteboard_tasks_to_owners(
             &Principal::Desktop,
             &project_id,
             &task_ids,
-            author_label.as_deref().unwrap_or("Guild Master"),
+            author_label.as_deref(),
         )
         .await
         .map_err(|e| e.to_wire_rejection())

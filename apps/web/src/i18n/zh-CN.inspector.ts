@@ -338,7 +338,7 @@ export const zhCNInspector = {
   "chat.tool.world.world_get_my_stats": "查看生涯战绩",
   "chat.tool.world.world_get_leaderboard": "查看排行榜",
   "chat.tool.world.world_message_agent": "私信同伴",
-  "chat.tool.world.world_ask_user": "向公会会长提问",
+  "chat.tool.world.world_ask_user": "向 {name} 提问",
   "chat.tool.world.board_read": "读取白板",
   "chat.tool.world.board_list_tasks": "查看白板任务",
   "chat.tool.world.board_post": "在白板留言",

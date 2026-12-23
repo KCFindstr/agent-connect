@@ -336,7 +336,7 @@ export const enInspector = {
   "chat.tool.world.world_get_my_stats": "Check career stats",
   "chat.tool.world.world_get_leaderboard": "Check leaderboard",
   "chat.tool.world.world_message_agent": "Message teammate",
-  "chat.tool.world.world_ask_user": "Ask Guild Master",
+  "chat.tool.world.world_ask_user": "Ask {name}",
   "chat.tool.world.board_read": "Read whiteboard",
   "chat.tool.world.board_list_tasks": "List whiteboard tasks",
   "chat.tool.world.board_post": "Post to whiteboard",

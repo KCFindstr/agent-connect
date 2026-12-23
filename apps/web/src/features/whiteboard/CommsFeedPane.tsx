@@ -12,7 +12,7 @@ import { useReducedMotion } from "../../hooks";
 import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
-import { useGuildStore, useRuntime, useUiStore } from "../../stores";
+import { useGuildStore, userNickname, useRuntime, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, cx, seatVisualFamily } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
@@ -116,7 +116,7 @@ function PostCard({
 }): ReactElement {
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
-  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
+  const preferredUserName = useGuildStore((state) => userNickname(state.settings));
   const displayAuthor = whiteboardPostAuthorDisplay(post, preferredUserName);
   const undelivered = post.undelivered?.map((id) => seatsById.get(id)?.displayName ?? id) ?? [];
   const native = post.channel === "native_projection";

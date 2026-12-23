@@ -25,6 +25,7 @@ import { useMemo, useState } from "react";
 
 import type { TranslateFn, TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
+import { useUserName } from "../../stores";
 import type { ChatToolCallEntry, ToolCallStatus } from "../../services";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx } from "../../ui";
@@ -127,7 +128,7 @@ interface CommandHeaderMeta {
   chip: string | null;
 }
 
-function buildHeaderMeta(parsed: ParsedToolCommand, t: TranslateFn): CommandHeaderMeta {
+function buildHeaderMeta(parsed: ParsedToolCommand, t: TranslateFn, userName: string): CommandHeaderMeta {
   const iconProps = { size: 13, "aria-hidden": true as const };
   switch (parsed.kind) {
     case "file_read": {
@@ -219,7 +220,7 @@ function buildHeaderMeta(parsed: ParsedToolCommand, t: TranslateFn): CommandHead
         ) : (
           <Plug {...iconProps} className="flex-none text-lavender-deep" />
         ),
-        label: worldKey ? t(worldKey) : `${parsed.server} · ${parsed.tool}`,
+        label: worldKey ? t(worldKey, { name: userName }) : `${parsed.server} · ${parsed.tool}`,
         isMonoLabel: !worldKey,
         summary: mcpPreviewSnippet(parsed.args),
         chip: worldKey ? null : "MCP",
@@ -310,6 +311,7 @@ function RenderedOutputBlock({ output, t }: { output: ParsedToolOutput; t: Trans
 /** `compact` is only for calls nested inside a work group; top-level calls use the standard pill. */
 export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEntry; compact?: boolean }): ReactElement {
   const { t } = useI18n();
+  const userName = useUserName();
   const [showRaw, setShowRaw] = useState(false);
 
   const parsed = useMemo(
@@ -320,7 +322,7 @@ export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEn
     () => resolveDisplayToolOutput(entry.parsedOutput, entry.output),
     [entry.parsedOutput, entry.output],
   );
-  const header = useMemo(() => buildHeaderMeta(parsed, t), [parsed, t]);
+  const header = useMemo(() => buildHeaderMeta(parsed, t, userName), [parsed, t, userName]);
   const fallbackInput = useMemo(() => formatFallbackJson(entry.input), [entry.input]);
   const rawOutputText = useMemo(() => (entry.output ? formatFallbackJson(entry.output) : null), [entry.output]);
 

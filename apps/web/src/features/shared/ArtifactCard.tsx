@@ -9,7 +9,7 @@ import type { ReactElement, ReactNode } from "react";
 import { Fragment, useMemo, useReducer } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore } from "../../stores";
+import { useGuildStore, useUserName } from "../../stores";
 import type { GuildMenuItem } from "../../ui";
 import { CharacterPortraitFrame, GuildButton, cx, seatVisualFamily } from "../../ui";
 import type { HtmlViewMode } from "./artifactPreview";
@@ -128,7 +128,7 @@ function MetaRow({ label, children, mono = true }: { label: string; children: Re
 
 export interface ArtifactCardProps {
   artifact: WhiteboardArtifact;
-  /** Seat that pinned this artifact; pass `null` for Guild Master, or omit with `showPinnedBy={false}`. */
+  /** Seat that pinned this artifact; pass `null` for the user, or omit with `showPinnedBy={false}`. */
   pinnedBy?: SeatInstance | null;
   /** Render the pinned-by seat / timestamp row (default: true). */
   showPinnedBy?: boolean;
@@ -154,6 +154,7 @@ export function ArtifactCard({
   const { relative } = useFormatters();
   const storeCanPreview = useGuildStore((state) => state.capabilities.artifactPreview);
   const canPreview = canPreviewOverride ?? storeCanPreview;
+  const userName = useUserName();
   const [view, dispatch] = useReducer(artifactViewReducer, defaultPreviewOpen, (open) => ({ ...initialArtifactViewState(), previewOpen: open }));
   const active = canPreview && shouldLoadArtifactContent(view);
   const content = useArtifactContent(artifact, active);
@@ -211,7 +212,7 @@ export function ArtifactCard({
             <span className="min-w-0 truncate text-ink-soft">{t("whiteboard.artifacts.pinnedBy", { name: pinnedBy.displayName })}</span>
           </>
         ) : (
-          <span className="min-w-0 truncate text-ink-muted">{t("whiteboard.artifacts.pinnedByGuild")}</span>
+          <span className="min-w-0 truncate text-ink-muted">{t("whiteboard.artifacts.pinnedBy", { name: userName })}</span>
         )}
         <span className="flex-none text-[11px] text-ink-muted">{relative(artifact.createdAt)}</span>
         {canPreview ? (

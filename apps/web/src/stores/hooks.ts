@@ -14,6 +14,7 @@ import type {
 import { useMemo } from "react";
 
 import { useViewport } from "../hooks";
+import { useI18n } from "../i18n";
 import { workbenchRightInsetPx } from "../features/workbench/workbenchChrome";
 import type { ChatEntry, ChatThreadKey, MentionDirectoryEntry } from "../services";
 import { buildMentionDirectory } from "../services";
@@ -29,6 +30,7 @@ import {
   guildCoins,
   liveSeats,
   seatApprovals,
+  userNickname,
 } from "./selectors";
 import {
   INSPECTOR_MAX_WIDTH_PX,
@@ -38,6 +40,12 @@ import {
 } from "./uiStore";
 
 const EMPTY_THREAD: readonly ChatEntry[] = Object.freeze([]);
+
+/** What to call the user: the nickname from Settings, or the default title without one. */
+export function useUserName(): string {
+  const { t } = useI18n();
+  return useGuildStore((state) => userNickname(state.settings)) || t("chat.guildMaster");
+}
 
 export function useSeat(seatId: SeatId | null): SeatInstance | null {
   return useGuildStore((state) => findSeat(state.snapshot, seatId));

@@ -435,6 +435,16 @@ impl SqliteStore {
         Ok(res.rows_affected())
     }
 
+    /// What agents call the user: the nickname from Settings, or the default title without one.
+    pub async fn user_label(&self) -> CoreResult<String> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        user_label_from(&mut conn).await
+    }
+
     pub async fn load_guild_settings(&self) -> CoreResult<GuildSettings> {
         let mut conn = self
             .pool
@@ -553,6 +563,15 @@ fn row_to_device(r: sqlx::sqlite::SqliteRow) -> CoreResult<DeviceGrant> {
         created_at: parse_rfc3339(&created_raw)?,
         last_seen_at: last_raw.as_deref().map(parse_rfc3339).transpose()?,
         revoked_at: revoked_raw.as_deref().map(parse_rfc3339).transpose()?,
+    })
+}
+
+/// What agents call the user: the nickname from Settings, or the default title without one.
+pub(super) async fn user_label_from(conn: &mut sqlx::SqliteConnection) -> CoreResult<String> {
+    let nickname = load_guild_settings_from(conn).await?.preferred_user_name;
+    Ok(match nickname.trim() {
+        "" => "Guild Master".to_owned(),
+        name => name.to_owned(),
     })
 }
 

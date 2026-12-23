@@ -11,7 +11,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { BtwEntry } from "../../stores";
-import { isBtwActive, useBtwStore, useGuildStore, useSeat } from "../../stores";
+import { isBtwActive, useBtwStore, useSeat, useUserName } from "../../stores";
 import { GuildBadge, cx } from "../../ui";
 import { showManualCopy, writeClipboardText } from "../shared/clipboard";
 import type { MarkdownRichContext } from "../shared/MarkdownLite";
@@ -205,7 +205,7 @@ export interface BtwConversationProps {
  */
 export function BtwConversation({ entry, seatName, richContext, compact = false, className }: BtwConversationProps): ReactElement | null {
   const { t } = useI18n();
-  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName?.trim() || "");
+  const userName = useUserName();
   const active = isBtwActive(entry);
   const hasText = entry.text.length > 0;
   const failed = entry.phase === "failed";
@@ -217,7 +217,7 @@ export function BtwConversation({ entry, seatName, richContext, compact = false,
       {entry.question ? (
         <div className="flex max-w-[92%] flex-col items-end gap-1 self-end">
           <div className={cx(BUBBLE_HEADER_CLASS, "justify-end")}>
-            <span className="truncate">{preferredUserName || t("chat.guildMaster")}</span>
+            <span className="truncate">{userName}</span>
           </div>
           <div className="max-w-full rounded-2xl rounded-br-md border-2 border-sky/60 bg-sky/10 px-2.5 py-1.5 shadow-xs">
             <p className={cx("whitespace-pre-wrap break-words text-ink", typeScale ?? "text-[13px] leading-[1.45]")}>{entry.question}</p>

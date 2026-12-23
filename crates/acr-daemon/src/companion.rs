@@ -4023,10 +4023,14 @@ async fn send_tasks_handler(
     require_project_scope_live(&state.daemon, &principal, &project_id)
         .await
         .map_err(map_error_response)?;
-    let author = body.author_label.as_deref().unwrap_or("Guild Master");
     state
         .daemon
-        .send_whiteboard_tasks_to_owners_authorized(&principal, &project_id, &body.task_ids, author)
+        .send_whiteboard_tasks_to_owners_authorized(
+            &principal,
+            &project_id,
+            &body.task_ids,
+            body.author_label.as_deref(),
+        )
         .await
         .map(Json)
         .map_err(map_error_response)

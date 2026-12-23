@@ -7,6 +7,7 @@ import {
   mergeConversationEntries,
   resolveNextConversationCursor,
 } from "./exportConversation";
+import { userNickname } from "../../stores/selectors";
 
 function check(condition: unknown, label: string): asserts condition {
   if (!condition) throw new Error(label);
@@ -126,6 +127,9 @@ export function runExportConversationTests(): number {
   });
 
   check(md.startsWith("# Archivist\n\n*Project: Guildhouse*\n\n"), "includes title and optional subtitle");
+  const named = formatConversationMarkdown({ title: "Archivist", entries, userName: "Knight" });
+  check(named.includes(`### Knight (${time})\n\nPlease check the config.`) && !named.includes("Guild Master"), "calls the user by their nickname");
+  check(userNickname({ preferredUserName: "  Knight " }) === "Knight" && userNickname({ preferredUserName: " " }) === "" && userNickname(null) === "", "nickname from settings");
   check(!md.includes("Internal status line"), "skips status entries");
   check(md.includes(`### Guild Master (${time})\n\nPlease check the config.\n\nAttachments: \`notes.txt\``), "renders human message with attachments");
   check(md.includes("<details><summary>Thinking</summary>\n\nInspecting config values.\n\n</details>"), "renders thinking in details block");

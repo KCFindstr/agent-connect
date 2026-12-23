@@ -18,7 +18,7 @@ import {
 } from "../../services";
 import { pushToast } from "../../ui";
 import { healthFor, useHarnessHealth } from "../harnessHealthStore";
-import { findPod, findSeat } from "../selectors";
+import { findPod, findSeat, userNickname } from "../selectors";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
 import { captureScopeOrigin, isScopeOriginActive, projectSavingKey, reportError, retainWhiteboardDelivery, settle, tryClaimWhiteboardApply, upsertBy } from "./support";
 import type { GuildPodActions } from "./types";
@@ -549,7 +549,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       try {
         const post = await origin.client.postWhiteboardMessage({
           projectId,
-          authorLabel: translateCurrent("chat.guildMaster"),
+          authorLabel: userNickname(get().settings) || translateCurrent("chat.guildMaster"),
           contentMd: trimmed,
           mentionSeatIds: mentions,
         });

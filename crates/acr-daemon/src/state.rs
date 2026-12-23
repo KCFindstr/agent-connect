@@ -3011,8 +3011,13 @@ impl DaemonHandle {
         principal: &Principal,
         project_id: &ProjectId,
         task_ids: &[acr_core::ids::TaskId],
-        author_label: &str,
+        author_label: Option<&str>,
     ) -> CoreResult<acr_core::whiteboard::SendWhiteboardTasksResult> {
+        let author_label = match author_label {
+            Some(label) => label.to_owned(),
+            None => self.store.user_label().await?,
+        };
+        let author_label = author_label.as_str();
         let project = self.store.get_project(project_id).await?;
         if project.collaboration_mode == acr_core::domain::CollaborationMode::NativeTeam {
             return Err(CoreError::rejected(

@@ -1197,7 +1197,10 @@ async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
         .unwrap();
     assert_eq!(t2_gemini.assignee_seen_version, 0);
 
-    // 6. Batch send t1_edited (Claude), t2_gemini (Gemini), and t_unassigned (skipped).
+    // 6. Batch send t1_edited (Claude), t2_gemini (Gemini), and t_unassigned (skipped), under the user's nickname.
+    let mut settings = daemon.store().load_guild_settings().await.unwrap();
+    settings.preferred_user_name = "Knight".into();
+    daemon.store().save_guild_settings(&settings).await.unwrap();
     let send_res = daemon
         .send_whiteboard_tasks_to_owners_authorized(
             &Principal::Desktop,
@@ -1207,7 +1210,7 @@ async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
                 t2_gemini.task_id.clone(),
                 t_unassigned.task_id.clone(),
             ],
-            "Guild Master",
+            None,
         )
         .await
         .unwrap();
@@ -1243,6 +1246,7 @@ async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
         .filter(|item| item.target_seat_id == gemini)
         .collect();
     assert_eq!(claude_inbox.len(), 1);
+    assert_eq!(claude_inbox[0].sender_name, "Knight");
     assert!(claude_inbox[0].text.contains("Audit quota cache thoroughly"));
     assert_eq!(gemini_inbox.len(), 1);
     assert!(gemini_inbox[0].text.contains("Polish quest card"));
@@ -1275,7 +1279,7 @@ async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
             &Principal::Desktop,
             &project_id,
             &[t_claude_retired.task_id.clone(), t_gemini_ok.task_id.clone()],
-            "Guild Master",
+            Some("Guild Master"),
         )
         .await
         .unwrap();

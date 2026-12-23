@@ -418,7 +418,7 @@ export const enCore = {
   // ── unlock ────────────────────────────────────────────────
   "unlock.resuming": "Resuming session…",
   "unlock.newCode": "That pairing link expired or was already used. You can sign in directly with your passphrase, or generate a new link on your computer.",
-  "unlock.title": "Welcome back, Guild Master",
+  "unlock.title": "Welcome back",
   "unlock.subtitle": "Enter your passphrase to unlock Remote Companion",
   "unlock.oneTimeTitle": "Pair Pocket Companion",
   "unlock.oneTimeSubtitle": "This one-time pairing link grants lightweight Pocket Companion access without needing the host passphrase.",

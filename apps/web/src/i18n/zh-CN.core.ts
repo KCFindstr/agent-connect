@@ -420,7 +420,7 @@ export const zhCNCore = {
   // ── unlock ────────────────────────────────────────────────
   "unlock.resuming": "正在恢复会话…",
   "unlock.newCode": "该配对链接已失效或已使用。你可以直接输入口令登录，或在电脑的「远程随行」设置中重新生成链接。",
-  "unlock.title": "欢迎回来，公会会长",
+  "unlock.title": "欢迎回来",
   "unlock.subtitle": "输入访问口令以解锁远程随行",
   "unlock.oneTimeTitle": "配对口袋随行",
   "unlock.oneTimeSubtitle": "此一次性配对链接可直接授予轻量级口袋随行访问权限，无需输入宿主机访问口令，且刷新页面后保持登录。",

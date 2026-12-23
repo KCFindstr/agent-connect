@@ -6,7 +6,7 @@ import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { TranslationKey } from "../../i18n";
-import { useGuildStore } from "../../stores";
+import { useGuildStore, useUserName } from "../../stores";
 import { GuildAssetIcon, GuildButton, REWARD_SNACK_VISUALS, cx, toneClass } from "../../ui";
 import { useFormatters } from "../shared/format";
 
@@ -20,6 +20,7 @@ const MAX_AMOUNT = 1000;
 
 export function RewardTab({ seat }: { seat: SeatInstance }): ReactElement {
   const { t } = useI18n();
+  const userName = useUserName();
   const { relative } = useFormatters();
   const awardReward = useGuildStore((state) => state.awardReward);
   const rewardEvents = useGuildStore((state) => state.ledgers?.rewardEvents);
@@ -64,7 +65,7 @@ export function RewardTab({ seat }: { seat: SeatInstance }): ReactElement {
 
   return (
     <div className="flex flex-col gap-4">
-      <h3 className="pcr-display text-[15px] text-ink">{t("reward.title")}</h3>
+      <h3 className="pcr-display text-[15px] text-ink">{t("reward.title", { name: userName })}</h3>
       <div className="flex flex-wrap gap-1.5">
         {PRESETS.map((preset) => (
           <GuildButton

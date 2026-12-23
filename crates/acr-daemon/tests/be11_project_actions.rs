@@ -292,6 +292,9 @@ async fn project_talk_waits_for_its_coordinator_and_mentioned_wake_but_values_ca
 ) {
     use acr_core::sqlite::inbox::{DeliveryWindow, WakeAdmission};
     let daemon = boot().await;
+    let mut settings = daemon.store().load_guild_settings().await.unwrap();
+    settings.preferred_user_name = "Knight".into();
+    daemon.store().save_guild_settings(&settings).await.unwrap();
     let action = save(
         &daemon,
         vec![
@@ -327,13 +330,13 @@ async fn project_talk_waits_for_its_coordinator_and_mentioned_wake_but_values_ca
         serde_json::to_value(&chat).unwrap()["text"],
         "@GPT @Gemini {{unknown}} $value_1 {{unknown}}"
     );
-    let mentions: Vec<String> =
-        sqlx::query_scalar("SELECT target_seat_id FROM agent_inbox WHERE post_id = ?")
+    let mentions: Vec<(String, String)> =
+        sqlx::query_as("SELECT target_seat_id, sender_name FROM agent_inbox WHERE post_id = ?")
             .bind(operation)
             .fetch_all(daemon.db_pool())
             .await
             .unwrap();
-    assert_eq!(mentions, [GPT]);
+    assert_eq!(mentions, [(GPT.to_owned(), "Knight".to_owned())]);
     let wake = daemon
         .store()
         .enqueue_inbox_wake(

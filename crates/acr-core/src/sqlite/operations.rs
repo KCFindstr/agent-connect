@@ -467,11 +467,12 @@ impl SqliteStore {
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(target))
             });
+            let user_label = super::devices::user_label_from(&mut tx).await?;
             super::inbox::NewInboxMessage {
                 epoch: self.daemon_epoch,
                 project: &target_project_id,
                 sender: None,
-                name: "Guild Master",
+                name: &user_label,
                 text: &prompt_text,
                 post: &op_id,
                 root: &root_causal_id,

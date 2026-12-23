@@ -126,9 +126,12 @@ export interface FormatConversationMarkdownOptions {
   title: string;
   subtitle?: string | null;
   entries: readonly ChatEntry[];
+  /** What the transcript calls the user. */
+  userName?: string;
 }
 
-function messageAuthorLabel(entry: ChatMessageEntry): string {
+function messageAuthorLabel(entry: ChatMessageEntry, userName: string | undefined): string {
+  if (entry.author === "human" && userName) return userName;
   const label = entry.authorLabel.trim();
   if (label !== "") return label;
   if (entry.author === "human") return "Guild Master";
@@ -150,7 +153,7 @@ function longestBacktickRun(text: string): number {
   return max;
 }
 
-function formatEntryMarkdown(entry: ChatEntry): string | null {
+function formatEntryMarkdown(entry: ChatEntry, userName: string | undefined): string | null {
   switch (entry.kind) {
     case "status":
       return null;
@@ -159,7 +162,7 @@ function formatEntryMarkdown(entry: ChatEntry): string | null {
       return `*Check-in · ${label} (${entry.createdAt})*`;
     }
     case "message": {
-      const header = `### ${messageAuthorLabel(entry)} (${entry.createdAt})`;
+      const header = `### ${messageAuthorLabel(entry, userName)} (${entry.createdAt})`;
       const bodyParts: string[] = [];
       if (entry.text.trim() !== "") {
         bodyParts.push(entry.text.trimEnd());
@@ -190,7 +193,9 @@ function formatEntryMarkdown(entry: ChatEntry): string | null {
       return `*${detail}*`;
     }
     case "agent_exchange": {
-      const heading = entry.direction === "to" ? `Message to @${entry.peerLabel}` : `Message from @${entry.peerLabel}`;
+      const outgoing = entry.direction === "to";
+      const peer = (outgoing ? entry.toSeatId : entry.fromSeatId) === "human" && userName ? userName : `@${entry.peerLabel}`;
+      const heading = outgoing ? `Message to ${peer}` : `Message from ${peer}`;
       return `### ${heading} (${entry.createdAt})\n\n${entry.text.trimEnd()}`;
     }
     case "command_result":
@@ -207,7 +212,7 @@ export function formatConversationMarkdown(options: FormatConversationMarkdownOp
     sections.push(`*${subtitle}*`);
   }
   for (const entry of options.entries) {
-    const formatted = formatEntryMarkdown(entry);
+    const formatted = formatEntryMarkdown(entry, options.userName);
     if (formatted !== null) {
       sections.push(formatted);
     }

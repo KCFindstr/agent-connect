@@ -342,7 +342,7 @@ async fn persist_exchange_chat_entries_tx(
         // Recipient's incoming exchange card (`direction = "from"`).
         let target_session = active_seat_harness_session_tx(conn, &item.target_seat_id).await?;
         let sender_label = if item.sender_name.trim().is_empty() {
-            "Guild Master".to_owned()
+            super::devices::user_label_from(conn).await?
         } else {
             item.sender_name.clone()
         };

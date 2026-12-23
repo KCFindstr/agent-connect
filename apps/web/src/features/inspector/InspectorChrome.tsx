@@ -9,7 +9,7 @@ import { useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { childThreadKey, seatThreadKey, type ChatEntry } from "../../services";
-import { findPod, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
+import { findPod, useGuildStore, useUiStore, useUserName, type InspectorTab } from "../../stores";
 import { captureScopeOrigin, isScopeOriginActive, reportError, type ScopeOrigin } from "../../stores/guild/support";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildIconTabs, GuildMenu, GuildModal, cx, pushToast, seatVisualFamily } from "../../ui";
@@ -126,6 +126,7 @@ export function InspectorQuickJumps({
 
 export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeProps): ReactElement {
   const { t } = useI18n();
+  const userName = useUserName();
   const selectChild = useUiStore((state) => state.selectChild);
   const openInspector = useUiStore((state) => state.openInspector);
   const controls = useSeatControls(seat, runtime, child);
@@ -193,7 +194,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
       pushToast({ tone: "info", title: t("chat.menu.emptyExport") });
       return null;
     }
-    return formatConversationMarkdown({ title, subtitle, entries: visible });
+    return formatConversationMarkdown({ title, subtitle, entries: visible, userName });
   };
 
   const handleExportMarkdown = async (): Promise<void> => {

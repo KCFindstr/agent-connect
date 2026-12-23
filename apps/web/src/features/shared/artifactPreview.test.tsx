@@ -271,7 +271,7 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
 
     const noPreviewCard = renderToStaticMarkup(<ArtifactCard artifact={htmlArt} pinnedBy={null} canPreview={false} />);
     assert((noPreviewCard.match(/<button/g) ?? []).length === 1, "without the preview capability only the menu is left");
-    assert(noPreviewCard.includes("Pinned by the Guild Master"), "card renders Guild Master fallback when pinnedBy is null");
+    assert(noPreviewCard.includes("Pinned by Guild Master"), "without a nickname the user goes by the default title");
 
     const audioCard = renderToStaticMarkup(<ArtifactCard artifact={audioArt} pinnedBy={null} canPreview />);
     assert(audioCard.includes("Preview"), "audio card still offers inline Preview");

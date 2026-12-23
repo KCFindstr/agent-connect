@@ -46,7 +46,7 @@ import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { useBtwStore } from "../btwStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
-import { collectPendingApprovals, countPendingApprovals, findSeat } from "../selectors";
+import { collectPendingApprovals, countPendingApprovals, findSeat, userNickname } from "../selectors";
 import type { BuildOverlay } from "./buildOverlay";
 import type { GuildGet, GuildSet, SettingsOverlay } from "./support";
 import {
@@ -1107,7 +1107,7 @@ export function createConnectionActions(
               ),
             });
           }
-          const senderLabel = from?.displayName ?? translateCurrent("chat.guildMaster");
+          const senderLabel = from?.displayName ?? (userNickname(get().settings) || translateCurrent("chat.guildMaster"));
           applyClientEvent({
             kind: "chat_upsert",
             threadKey: seatThreadKey(to.seatId),
