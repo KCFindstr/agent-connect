@@ -10,10 +10,11 @@ import { useMemo } from "react";
 import { useReducedMotion } from "../../hooks";
 import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import type { StatsTab } from "../../stores";
-import { guildCoins, selectLocale, useGuildStore, useUiStore } from "../../stores";
+import { selectLocale, useCoinBalance, useCoinStore, useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildSelect, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
-import { familyName, providerName } from "../stats/ledgerMeta";
+import { careerRows } from "../stats/careerRows";
+import { providerName } from "../stats/ledgerMeta";
 import { formatQuotaPercent, quotaLeft, quotaProvider, windowLabel } from "../stats/quotaMath";
 import { dedupeUsage, usageTotals } from "../stats/usageMath";
 
@@ -46,7 +47,10 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
     [ledgers],
   );
   const fullestContext = useMemo(() => [...(ledgers?.sessionContexts ?? [])].sort((a, b) => b.fillRatio - a.fillRatio)[0] ?? null, [ledgers]);
-  const topCareer = useMemo(() => [...(ledgers?.modelCareers ?? [])].sort((a, b) => b.coinsBalance - a.coinsBalance)[0] ?? null, [ledgers]);
+  const coins = useCoinBalance();
+  const coinState = useCoinStore((state) => state.state);
+  const seats = useGuildStore((state) => state.snapshot?.seats);
+  const topCareer = useMemo(() => careerRows(seats ?? [], coinState)[0] ?? null, [seats, coinState]);
   const seatName = useGuildStore((state) => state.snapshot?.seats.find((seat) => seat.seatId === fullestContext?.seatId)?.displayName ?? null);
   const localeOptions = useMemo(
     () =>
@@ -88,12 +92,12 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
             <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
           )}
         </LedgerCard>
-        <LedgerCard title={t("ledgers.rewards")} tab="careers">
+        <LedgerCard title={t("ledgers.careers")} tab="careers">
           <span className="inline-flex items-center gap-1 text-[18px] font-extrabold text-ink">
             <GuildAssetIcon name="coin" size={18} />
-            <span className="pcr-tabular">{compact(guildCoins(ledgers))}</span>
+            <span className="pcr-tabular">{compact(coins)}</span>
           </span>
-          <span className="truncate text-[11.5px] text-ink-muted">{topCareer ? t("pocket.topFamily", { family: familyName(topCareer.canonicalModelFamily) }) : "-"}</span>
+          <span className="truncate text-[11.5px] text-ink-muted">{topCareer ? t("pocket.topAgent", { name: topCareer.seat.displayName }) : "-"}</span>
         </LedgerCard>
       </div>
       <GuildButton variant="gold" leadingIcon={<Trophy />} block onClick={() => ui().setStatsOpen(true)}>

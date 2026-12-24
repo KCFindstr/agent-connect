@@ -19,7 +19,7 @@ import type { CompanionSeatPersona, CustomPersona, HealthProblem, SeatPersona, S
 import type { ModelChange, OperationKind, PromptOptions } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
-import type { AutoWakeOverride, AutoWakeSettings, WakePromptTemplate } from "./autoWake";
+import type { WakePromptTemplate } from "./autoWake";
 import type { ChatHistoryPage, ChatHistoryRequest, ChatWireEntry } from "./chat";
 import type { CausalChain, ChainQuery, InboxKind, InboxState, StoppedChains, DebouncePolicy } from "./causal";
 import type {
@@ -62,12 +62,18 @@ import type {
 } from "./ids";
 import type {
   AccountQuotaRecord,
-  ModelCareerView,
-  RewardEvent,
   SessionContextMetrics,
-  SnackType,
   LedgerUsageSample,
 } from "./ledgers";
+import type {
+  AgentOuting,
+  CampusPresenceRequest,
+  CoinState,
+  CollectMintResult,
+  GiveTreatRequest,
+  TreatRecord,
+  UndoTreatRequest,
+} from "./coins";
 import type {
   ApprovalDecisionRequest,
   ApprovalFullPayloadView,
@@ -170,7 +176,6 @@ export interface CompanionProjectSummary {
   defaultAutonomyMode?: AutonomyMode | null;
   wakeDebounceSeconds?: number | null;
   maxConcurrentTurns?: number | null;
-  autoWake?: AutoWakeOverride | null;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
   rugBounds?: ProjectRugBounds | null;
@@ -384,6 +389,11 @@ export type DaemonEvent =
   | { kind: "turn_policy_interrupted"; daemonEpoch: DaemonEpoch; seatId: SeatId; connectionId: ConnectionId; reason: "UNTRUSTED_WORKSPACE" | "APPROVAL_MODE_DOWNGRADED" }
   | { kind: "whiteboard_updated"; projectId: ProjectId }
   | { kind: "ledger_updated"; ledger: string }
+  | { kind: "coins_updated"; daemonEpoch: DaemonEpoch; state: CoinState }
+  /** Sent instead of `coins_updated` to devices limited to a project or seat: refetch `GET /api/v1/coins`. */
+  | { kind: "coins_invalidated"; daemonEpoch: DaemonEpoch; revision: number }
+  | { kind: "agent_outing"; daemonEpoch: DaemonEpoch; outing: AgentOuting }
+  | { kind: "treat_given"; daemonEpoch: DaemonEpoch; treat: TreatRecord }
   | { kind: "settings_updated"; daemonEpoch: DaemonEpoch }
   | { kind: "setup_state_updated"; daemonEpoch: DaemonEpoch }
   | { kind: "devices_updated"; daemonEpoch: DaemonEpoch }
@@ -405,7 +415,6 @@ export interface FourLedgersSnapshot {
   accountQuotas: AccountQuotaRecord[];
   usageSamples: LedgerUsageSample[];
   sessionContexts: SessionContextMetrics[];
-  modelCareers: ModelCareerView[];
 }
 
 /** Persisted Guild settings mirroring `acr_core::settings::GuildSettings`. */
@@ -434,8 +443,6 @@ export interface GuildSettings {
   preferredUserName?: string;
   /** Minutes a character stays visually awake after finishing work (0 = right away, null = always). */
   stayAwakeMinutes?: number | null;
-  /** Guild-wide default schedule for agent auto wakes (off by default). */
-  autoWake?: AutoWakeSettings;
   /** Server-managed optimistic concurrency revision incremented on every settings write. */
   revision?: number;
 }
@@ -483,6 +490,8 @@ export interface BuildUndoEntry {
   description: string;
   inverse: BuildEditRequest;
   createdAt: IsoTimestamp;
+  /** Coins this edit took from the total (purchases); an undo of it refunds them. Absent when 0. */
+  coinsSpent?: number;
 }
 
 /** Companion enrollment request mirroring `EnrollDeviceRequest`. */
@@ -528,15 +537,6 @@ export interface UpdateTaskHttpRequest {
 /** Request body for deleting a Whiteboard Quest task via Companion HTTP. */
 export interface DeleteTaskHttpRequest {
   expectedVersion: number;
-}
-
-/** Request body for awarding Guild Coins / Mana Snacks via Companion HTTP. */
-export interface AwardRewardRequest {
-  seatId: SeatId;
-  amount: number;
-  snackType: SnackType;
-  rating: number | null;
-  note: string | null;
 }
 
 /** Read-only Companion WebSocket server-push frames (`/api/v1/ws`, P0-7 camelCase, P1-02). */
@@ -836,15 +836,29 @@ export interface TauriIpcContract {
     };
     result: WhiteboardTask;
   };
-  award_reward: {
-    args: {
-      seatId: SeatId;
-      amount: number;
-      snackType: SnackType;
-      rating: number | null;
-      note: string | null;
-    };
-    result: RewardEvent;
+  get_coin_state: {
+    args: Record<string, never>;
+    result: CoinState;
+  };
+  collect_mint: {
+    args: Record<string, never>;
+    result: CollectMintResult;
+  };
+  give_treat: {
+    args: GiveTreatRequest;
+    result: TreatRecord;
+  };
+  undo_treat: {
+    args: UndoTreatRequest;
+    result: CoinState;
+  };
+  list_treats: {
+    args: { seatId: SeatId; limit?: number | null };
+    result: TreatRecord[];
+  };
+  set_campus_presence: {
+    args: CampusPresenceRequest;
+    result: void;
   };
   get_four_ledgers: {
     args: Record<string, never>;
@@ -852,6 +866,12 @@ export interface TauriIpcContract {
   };
   apply_build_edit: {
     args: { edit: BuildEditRequest };
+    result: BuildUndoEntry;
+  };
+  /** Applies a whole layout in one transaction (one undo entry, one coin charge, all or nothing). */
+  import_campus_layout: {
+    /** `maxCoins` is the total the user confirmed (0 for a free import); a higher settlement is refused with PRICE_CHANGED. */
+    args: { layout: CampusLayoutExport; maxCoins: number };
     result: BuildUndoEntry;
   };
   undo_build_edit: {
@@ -1061,10 +1081,12 @@ export interface CompanionHttpContract {
     request: { taskIds: TaskId[]; authorLabel?: string | null };
     response: SendWhiteboardTasksResult;
   };
-  "POST /api/v1/rewards": {
-    request: AwardRewardRequest;
-    response: RewardEvent;
-  };
+  "GET /api/v1/coins": { response: CoinState };
+  "POST /api/v1/coins/collect": { response: CollectMintResult };
+  "POST /api/v1/coins/treats": { request: GiveTreatRequest; response: TreatRecord };
+  "POST /api/v1/coins/treats/undo": { request: UndoTreatRequest; response: CoinState };
+  "GET /api/v1/seats/:seatId/treats": { response: TreatRecord[] };
+  "POST /api/v1/campus/presence": { request: CampusPresenceRequest; response: void };
   "GET /api/v1/ledgers": {
     response: FourLedgersSnapshot;
   };
@@ -1093,6 +1115,7 @@ export interface CompanionHttpContract {
   "POST /api/v1/projects/:projectId/worktrees/prune": { response: PruneWorktreesResult };
   "POST /api/v1/build/edit": { request: BuildEditRequest; response: BuildUndoEntry };
   "POST /api/v1/build/undo": { response: BuildUndoEntry | null };
+  "POST /api/v1/build/import": { request: { layout: CampusLayoutExport; maxCoins: number }; response: BuildUndoEntry };
   "POST /api/v1/seats": { request: CreateSeatRequest; response: SeatInstance };
   "GET /api/v1/seats/:seatId/runtime": { response: SeatRuntimeSnapshot | null };
   "GET /api/v1/seats/:seatId/briefing": { response: SeatBriefing };

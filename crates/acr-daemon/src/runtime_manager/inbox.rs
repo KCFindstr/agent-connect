@@ -131,7 +131,7 @@ impl RuntimeManager {
         } else {
             match self.store.enqueue_inbox_wake(&seat.seat_id, window).await? {
                 WakeAdmission::Rate(at) => (Rate, Some(at), None),
-                WakeAdmission::Unavailable => (Busy, None, None),
+                WakeAdmission::Unavailable | WakeAdmission::Expired => (Busy, None, None),
                 WakeAdmission::Queued => {
                     self.notify_dispatch();
                     (Busy, None, None)

@@ -33,6 +33,7 @@ import {
   filterActivityEntries,
   formatRelativeTimestamp,
   insertActivityEntry,
+  daemonTreatDetail,
   localizeActivityDetail,
   localizeActivityTitle,
   matchesActivityFilter,
@@ -113,7 +114,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(!ancientPush.isNew, "evicted ancient entry does not count as new");
 
     // Pushing a newer entry evicts the oldest retained entry and reports isNew=true.
-    const brandNew = makeEntry("act-brand-new", "reward_granted", new Date(baseMs + 500_000).toISOString());
+    const brandNew = makeEntry("act-brand-new", "treat_given", new Date(baseMs + 500_000).toISOString());
     const freshPush = insertActivityEntry(merged.entries, brandNew);
     assert(freshPush.isNew, "brand new entry counts as new");
     assert(freshPush.entries.length === ACTIVITY_MAX_ENTRIES, "cap stays at 200 after live push");
@@ -130,7 +131,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     useActivityStore.getState().reset();
     const e1 = makeEntry("store-1", "turn_started", "2026-12-01T10:01:00.000Z");
     const e2 = makeEntry("store-2", "approval_requested", "2026-12-01T10:02:00.000Z");
-    const e3 = makeEntry("store-3", "reward_granted", "2026-12-01T10:03:00.000Z");
+    const e3 = makeEntry("store-3", "treat_given", "2026-12-01T10:03:00.000Z");
 
     useActivityStore.getState().pushEntry(e1);
     useActivityStore.getState().pushEntry(e1); // duplicate
@@ -161,7 +162,8 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(activityFilterGroupOf("subagent_spawned") === "subagents", "subagent_spawned -> subagents");
     assert(activityFilterGroupOf("subagent_finished") === "subagents", "subagent_finished -> subagents");
     assert(activityFilterGroupOf("whiteboard_updated") === "workspace", "whiteboard_updated -> workspace");
-    assert(activityFilterGroupOf("reward_granted") === "workspace", "reward_granted -> workspace");
+    assert(activityFilterGroupOf("treat_given") === "workspace", "treat_given -> workspace");
+    assert(activityFilterGroupOf("arcade_record") === "workspace", "arcade_record -> workspace");
     assert(activityFilterGroupOf("build_edited") === "workspace", "build_edited -> workspace");
 
     const sample: ActivityEntry[] = [
@@ -472,7 +474,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       getChatThreads: () => Promise.resolve({}),
       getSettings: () => Promise.resolve(null),
       getFourLedgers: () => Promise.resolve(null),
-      listRewardEvents: () => Promise.resolve([]),
+      getCoinState: () => Promise.reject(new Error("no coins in this test")),
       listDevices: () => Promise.resolve([]),
       listActivity: () => {
         reconnectListCalls += 1;
@@ -568,7 +570,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       getChatThreads: () => Promise.resolve({}),
       getSettings: () => Promise.resolve(null),
       getFourLedgers: () => Promise.resolve(null),
-      listRewardEvents: () => Promise.resolve([]),
+      getCoinState: () => Promise.reject(new Error("no coins in this test")),
       listDevices: () => Promise.resolve([]),
       listActivity: () => Promise.resolve([...serverEntries]),
     } as unknown as DaemonClient;
@@ -791,14 +793,25 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       `whiteboard tasks sent detail localizes (got ${localizeActivityDetail(wbSent, null, zhT)})`,
     );
 
-    const reward = makeEntry("act-loc-3", "reward_granted", "2026-12-01T12:00:02.000Z", {
-      title: "Reward granted",
-      detail: "Granted reward: mana_parfait (+2)",
+    // The exact strings the daemon writes.
+    const treatDetail = (detail: string) =>
+      localizeActivityDetail(makeEntry("act-loc-3", "treat_given", "2026-12-01T12:00:02.000Z", { title: "Treat given", detail }), null, zhT);
+    const treat = makeEntry("act-loc-3", "treat_given", "2026-12-01T12:00:02.000Z", { title: "Treat given", detail: "Mana Parfait (+1200 coins)" });
+    assert(localizeActivityTitle(treat, zhT) === "已送出犒劳", "treat title localizes");
+    assert(treatDetail("Mana Parfait (+1200 coins)") === "魔力芭菲（+1,200 金币）", `parfait detail localizes (got ${treatDetail("Mana Parfait (+1200 coins)")})`);
+    assert(treatDetail("Honey Scone (+300 coins)") === "蜂蜜司康（+300 金币）", "scone detail localizes");
+    assert(treatDetail("MVP Trophy (+3600 coins)") === "MVP 奖杯（+3,600 金币）", "trophy detail localizes");
+    assert(treatDetail("Headpat") === "摸摸头", "a headpat is just its name");
+    assert(daemonTreatDetail("honey_scone", 300) === "Honey Scone (+300 coins)" && daemonTreatDetail("headpat", 0) === "Headpat", "the demo writes the daemon's strings");
+    assert(treatDetail("Mystery Cake (+5 coins)") === "Mystery Cake (+5 coins)", "unknown treat keeps the daemon text");
+    const record = makeEntry("act-loc-3c", "arcade_record", "2026-12-01T12:00:02.000Z", {
+      title: "Arcade record",
+      detail: "New best score: 6800",
     });
-    assert(localizeActivityTitle(reward, zhT) === "已发放奖励", "reward title localizes");
+    assert(localizeActivityTitle(record, zhT) === "街机新纪录", "arcade record title localizes");
     assert(
-      localizeActivityDetail(reward, null, zhT) === "已发放奖励：魔力芭菲（+2）",
-      `reward detail localizes (got ${localizeActivityDetail(reward, null, zhT)})`,
+      localizeActivityDetail(record, null, zhT) === "新最高分：6,800",
+      `arcade record detail localizes (got ${localizeActivityDetail(record, null, zhT)})`,
     );
 
     const build = makeEntry("act-loc-4", "build_edited", "2026-12-01T12:00:03.000Z", {

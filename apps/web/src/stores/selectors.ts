@@ -119,10 +119,6 @@ export function seatApprovals(snapshot: CampusSnapshot | null, seatId: SeatId, c
   );
 }
 
-export function guildCoins(ledgers: FourLedgersSnapshot | null): number {
-  return (ledgers?.modelCareers ?? []).reduce((sum, career) => sum + career.coinsBalance, 0);
-}
-
 /**
  * True when a context metric belongs to the seat's *current* conversation: when the runtime knows
  * the active or resumable `fence.harnessSessionId`, matching that session ID keeps context fill

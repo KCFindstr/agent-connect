@@ -35,7 +35,7 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
     case "changes":
     case "subagents":
     case "seat_profile":
-    case "seat_reward":
+    case "seat_treats":
       return tab.childId ? `seat:${tab.seatId ?? "unknown"}:${tab.childId}` : `seat:${tab.seatId ?? "unknown"}`;
     case "project_talk":
       return `project_talk:${tab.projectId ?? "unknown"}`;

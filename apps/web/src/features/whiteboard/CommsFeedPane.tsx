@@ -1,10 +1,11 @@
 /**
- * Comms feed: `[Guild]` posts plus the UI-only, read-only `native_projection` mirror, a channel
- * filter, and the human post composer. In `native_team` mode the pane is the read-only Native Board
- * View: the banner explains it and the Guild composer is not offered (P1-10).
+ * Comms feed: `[Guild]` posts, slim Guild notices (treats, headpats, gifts, arcade records), the
+ * UI-only, read-only `native_projection` mirror, a channel filter, and the human post composer. In `native_team` mode the pane is the read-only Native Board
+ * View: the banner explains it, the Guild discussion and composer are not offered (P1-10), and only the
+ * read-only Notices view sits beside the native feed.
  */
-import type { CampusSnapshot, ProjectPod, SeatInstance } from "@acr/shared-types";
-import { ArrowDown, Loader2, LockKeyhole, Radio, Square, SquareCheckBig, SquareDot, SquareX } from "lucide-react";
+import type { CampusSnapshot, ProjectPod, SeatInstance, WhiteboardNotice } from "@acr/shared-types";
+import { ArrowDown, Gamepad2, Gift, Loader2, LockKeyhole, Radio, Square, SquareCheckBig, SquareDot, SquareX } from "lucide-react";
 import type { MouseEvent, ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -13,7 +14,7 @@ import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { useGuildStore, userNickname, useRuntime, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, cx, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, TREAT_VISUALS, cx, seatVisualFamily, toneClass } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { useFormatters } from "../shared/format";
@@ -26,6 +27,8 @@ import { openRichTarget } from "../workbench/openRichTarget";
 import { isLiveTaskListPost, isTaskListPost, parseTaskListPost } from "./taskListPost";
 import type { TaskListPostItem } from "./taskListPost";
 import { WhiteboardComposer } from "./WhiteboardComposer";
+import { mergeFeedPosts, reconcileOlderPosts, unseenPostCount } from "./commsFeedHistory";
+import { commsFilterCounts, guildPostsForFilter, noticeCoins, noticeLine, noticeNote, noticeSegments, noticeTone, readNotice } from "./whiteboardNotices";
 import {
   type WhiteboardChannelFilter,
   useWhiteboardDraftStore,
@@ -213,12 +216,90 @@ function PostCard({
   );
 }
 
+function NoticeIcon({ notice }: { notice: WhiteboardNotice }): ReactElement {
+  if (notice.kind === "peer_gift_received") return <Gift size={15} strokeWidth={2.4} aria-hidden="true" />;
+  if (notice.kind === "arcade_record") return <Gamepad2 size={15} strokeWidth={2.4} aria-hidden="true" />;
+  const treat = notice.kind === "headpat_received" ? "headpat" : (notice.metadata.treatKind ?? "honey_scone");
+  return <GuildAssetIcon name={TREAT_VISUALS[treat].icon} size={18} />;
+}
+
+/** A slim, non-interrupting Guild notice row: kind icon, localized sentence, coins, the user's note. */
+function NoticeCard({
+  post,
+  notice,
+  seatsById,
+}: {
+  post: WhiteboardFeedPost;
+  notice: WhiteboardNotice;
+  seatsById: ReadonlyMap<string, SeatInstance>;
+}): ReactElement {
+  const { t, locale } = useI18n();
+  const { relative } = useFormatters();
+  const senderSeatId = notice.metadata.senderSeatId;
+  const names = {
+    recipient: seatsById.get(notice.recipientSeatId)?.displayName ?? notice.recipientName,
+    sender: (senderSeatId ? seatsById.get(senderSeatId)?.displayName : undefined) ?? notice.metadata.senderName ?? null,
+  };
+  const line = noticeLine(notice, names, t);
+  const segments = noticeSegments(locale, t(line.key), line.params);
+  const coins = noticeCoins(notice);
+  const note = noticeNote(notice);
+  const [noteExpanded, setNoteExpanded] = useState(false);
+  return (
+    <li
+      data-notice-kind={notice.kind}
+      className={cx(
+        "pcr-wb-notice flex items-start gap-2 rounded-xl border border-gold/35 bg-vellum/70 px-2.5 py-1.5",
+        toneClass(noticeTone(notice)),
+      )}
+    >
+      <span className="pcr-wb-notice-icon mt-px flex size-[22px] flex-none items-center justify-center rounded-full">
+        <NoticeIcon notice={notice} />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <p className="text-[12.5px] leading-snug text-ink-soft [overflow-wrap:anywhere]">
+          {segments.map((segment, index) =>
+            segment.emphasis ? (
+              <strong key={index} className="pcr-wb-notice-name font-bold text-ink">
+                <IsolatedLabel text={segment.text} />
+              </strong>
+            ) : (
+              <span key={index}>{segment.text}</span>
+            ),
+          )}
+          {coins > 0 ? (
+            <span className="pcr-wb-notice-coins ms-1.5 inline-flex items-center gap-0.5 align-[-2px] text-[11.5px] font-bold text-amber-deep" title={t("coins.amount", { coins })}>
+              <GuildAssetIcon name="coin" size={12} />+{coins.toLocaleString(locale)}
+            </span>
+          ) : null}
+        </p>
+        {note ? (
+          <button
+            type="button"
+            aria-expanded={noteExpanded}
+            onClick={() => setNoteExpanded((expanded) => !expanded)}
+            title={noteExpanded ? undefined : note}
+            className={cx(
+              "pcr-wb-notice-note block w-full min-w-0 cursor-pointer rounded-sm text-start text-[12px] italic leading-snug text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50",
+              noteExpanded ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate",
+            )}
+          >
+            {t("whiteboard.notice.note", { note })}
+          </button>
+        ) : null}
+      </div>
+      <span className="mt-px flex-none text-[11px] text-ink-muted">{relative(post.createdAt)}</span>
+    </li>
+  );
+}
+
 export interface CommsFeedPaneProps {
   pod: ProjectPod;
   board: WhiteboardSnapshot | undefined;
 }
 
 const SNAPSHOT_POST_CAP = 100;
+const EMPTY_POSTS: readonly WhiteboardFeedPost[] = [];
 const PAGE_SIZE = 40;
 const AWAY_THRESHOLD_PX = 120;
 const TOP_LOAD_THRESHOLD_PX = 80;
@@ -232,16 +313,18 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   const nativeTeam = pod.collaborationMode === "native_team";
   const storedFilter = useWhiteboardDraftStore((state) => state.commsFilterByPod[pod.id]);
   const setStoredFilter = useWhiteboardDraftStore((state) => state.setCommsFilter);
-  const filter: ChannelFilter = nativeTeam ? "native" : (storedFilter ?? "all");
+  // Native Team keeps the Guild discussion closed; only the read-only Notices view joins the native feed.
+  const filter: ChannelFilter = nativeTeam ? (storedFilter === "notices" ? "notices" : "native") : (storedFilter ?? "all");
   const setFilter = useCallback((next: ChannelFilter) => setStoredFilter(pod.id, next), [pod.id, setStoredFilter]);
   // Track older history and exhaustion per channel so an older native post in "All" never skips unpaged guild posts.
-  const [olderGuildPosts, setOlderGuildPosts] = useState<WhiteboardFeedPost[]>([]);
-  const [olderNativePosts, setOlderNativePosts] = useState<WhiteboardFeedPost[]>([]);
+  const [olderGuildPosts, setOlderGuildPosts] = useState<readonly WhiteboardFeedPost[]>([]);
+  const [olderNativePosts, setOlderNativePosts] = useState<readonly WhiteboardFeedPost[]>([]);
   const [exhaustedGuild, setExhaustedGuild] = useState(false);
   const [exhaustedNative, setExhaustedNative] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
-  const [unreadWhileAway, setUnreadWhileAway] = useState(0);
+  /** Newest seq the reader has seen at the bottom; posts above it in view count as unread. */
+  const [seenThroughSeq, setSeenThroughSeq] = useState<number | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
@@ -249,8 +332,20 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   const lastNewestSeqRef = useRef<number | null>(null);
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const seatsById = useMemo(() => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat])), [snapshot?.seats]);
-  const guildPosts = board?.guildPosts ?? [];
-  const nativePosts = board?.nativeProjectionPosts ?? [];
+  const guildPosts = board?.guildPosts ?? EMPTY_POSTS;
+  const nativePosts = board?.nativeProjectionPosts ?? EMPTY_POSTS;
+
+  // Slide loaded older history with the snapshot window during render (before paint), so a row the
+  // window pushed out never leaves a gap, while a retracted post disappears for good.
+  const [windowSeen, setWindowSeen] = useState({ podId: pod.id, guild: guildPosts, native: nativePosts });
+  if (windowSeen.podId !== pod.id || windowSeen.guild !== guildPosts || windowSeen.native !== nativePosts) {
+    if (windowSeen.podId === pod.id) {
+      const { guild: previousGuild, native: previousNative } = windowSeen;
+      setOlderGuildPosts((older) => reconcileOlderPosts(older, previousGuild, guildPosts, SNAPSHOT_POST_CAP));
+      setOlderNativePosts((older) => reconcileOlderPosts(older, previousNative, nativePosts, SNAPSHOT_POST_CAP));
+    }
+    setWindowSeen({ podId: pod.id, guild: guildPosts, native: nativePosts });
+  }
 
   useEffect(() => {
     setOlderGuildPosts([]);
@@ -259,7 +354,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     setExhaustedNative(false);
     setLoadingOlder(false);
     setIsAwayFromBottom(false);
-    setUnreadWhileAway(0);
+    setSeenThroughSeq(null);
     nearBottomRef.current = true;
     initialPinnedRef.current = false;
     lastNewestSeqRef.current = null;
@@ -267,31 +362,22 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
 
   useEffect(() => {
     setIsAwayFromBottom(false);
-    setUnreadWhileAway(0);
+    setSeenThroughSeq(null);
     nearBottomRef.current = true;
     initialPinnedRef.current = false;
     lastNewestSeqRef.current = null;
   }, [filter]);
 
-  const mergedGuildPosts = useMemo(() => {
-    const byId = new Map<string, WhiteboardFeedPost>();
-    for (const post of olderGuildPosts) byId.set(post.postId, post);
-    for (const post of guildPosts) byId.set(post.postId, post);
-    return [...byId.values()].sort((a, b) => a.seq - b.seq);
-  }, [guildPosts, olderGuildPosts]);
-
-  const mergedNativePosts = useMemo(() => {
-    const byId = new Map<string, WhiteboardFeedPost>();
-    for (const post of olderNativePosts) byId.set(post.postId, post);
-    for (const post of nativePosts) byId.set(post.postId, post);
-    return [...byId.values()].sort((a, b) => a.seq - b.seq);
-  }, [nativePosts, olderNativePosts]);
+  const mergedGuildPosts = useMemo(() => mergeFeedPosts(olderGuildPosts, guildPosts), [guildPosts, olderGuildPosts]);
+  const mergedNativePosts = useMemo(() => mergeFeedPosts(olderNativePosts, nativePosts), [nativePosts, olderNativePosts]);
+  // Counts and the Notices pill follow the whole loaded feed, not only the newest snapshot window.
+  const counts = useMemo(() => commsFilterCounts(mergedGuildPosts, mergedNativePosts), [mergedGuildPosts, mergedNativePosts]);
 
   const oldestGuildSeq = mergedGuildPosts[0]?.seq ?? null;
   const oldestNativeSeq = mergedNativePosts[0]?.seq ?? null;
   const hasMoreGuild = !exhaustedGuild && guildPosts.length >= SNAPSHOT_POST_CAP && oldestGuildSeq !== null;
   const hasMoreNative = !exhaustedNative && nativePosts.length >= SNAPSHOT_POST_CAP && oldestNativeSeq !== null;
-  const hasMoreOlder = filter === "guild" ? hasMoreGuild : filter === "native" ? hasMoreNative : hasMoreGuild || hasMoreNative;
+  const hasMoreOlder = filter === "guild" || filter === "notices" ? hasMoreGuild : filter === "native" ? hasMoreNative : hasMoreGuild || hasMoreNative;
 
   // In "All" view, hold back older posts from a non-lagging channel until the lagging channel pages past them so no gap appears.
   const allViewFloor = useMemo(() => {
@@ -302,7 +388,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   }, [hasMoreGuild, hasMoreNative, oldestGuildSeq, oldestNativeSeq]);
 
   const posts = useMemo(() => {
-    if (filter === "guild") return mergedGuildPosts;
+    if (filter === "guild" || filter === "notices") return guildPostsForFilter(mergedGuildPosts, filter);
     if (filter === "native") return mergedNativePosts;
     const combined = [...mergedGuildPosts, ...mergedNativePosts];
     const contiguous = allViewFloor !== null ? combined.filter((post) => post.seq >= allViewFloor) : combined;
@@ -316,6 +402,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
       hasMoreGuild &&
       oldestGuildSeq !== null &&
       (filter === "guild" ||
+        filter === "notices" ||
         (filter === "all" && (!hasMoreNative || oldestNativeSeq === null || oldestGuildSeq >= oldestNativeSeq)));
     const fetchNative =
       hasMoreNative &&
@@ -375,6 +462,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
       if (scroller.clientHeight <= 0 || newestSeqRef.current === null) return false;
       initialPinnedRef.current = true;
       lastNewestSeqRef.current = newestSeqRef.current;
+      setSeenThroughSeq(newestSeqRef.current);
       if (scroller.dataset.scrollRestored === "offset") {
         const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
         const away = distanceFromBottom > AWAY_THRESHOLD_PX;
@@ -385,7 +473,6 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
       pinScrollerBottom(scroller, true);
       nearBottomRef.current = true;
       setIsAwayFromBottom(false);
-      setUnreadWhileAway(0);
       return true;
     },
     [pinScrollerBottom],
@@ -402,14 +489,12 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     const prev = lastNewestSeqRef.current;
     lastNewestSeqRef.current = newestSeq;
     if (prev !== null && newestSeq === prev) return;
+    // While away, unread is derived from the surviving posts above `seenThroughSeq` (a retraction uncounts itself).
     if (nearBottomRef.current && scroller.clientHeight > 0) {
       pinScrollerBottom(scroller, reducedMotion);
-      setUnreadWhileAway(0);
-    } else if (prev !== null && newestSeq > prev) {
-      const added = posts.filter((post) => post.seq > prev).length;
-      if (added > 0) setUnreadWhileAway((count) => count + added);
+      setSeenThroughSeq(newestSeq);
     }
-  }, [newestSeq, posts, reducedMotion, pinScrollerBottom, syncInitialPosition]);
+  }, [newestSeq, reducedMotion, pinScrollerBottom, syncInitialPosition]);
 
   // Keep pinned when hidden narrow-mode Comms becomes visible or async markdown/images grow height.
   useEffect(() => {
@@ -440,7 +525,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     const away = distanceFromBottom > AWAY_THRESHOLD_PX;
     nearBottomRef.current = !away;
     setIsAwayFromBottom(away);
-    if (!away) setUnreadWhileAway(0);
+    if (!away) setSeenThroughSeq(newestSeqRef.current);
     if (scroller.scrollTop <= TOP_LOAD_THRESHOLD_PX && hasMoreOlder && !loadingOlder) {
       void handleLoadOlder();
     }
@@ -450,15 +535,24 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     const scroller = scrollerRef.current;
     nearBottomRef.current = true;
     setIsAwayFromBottom(false);
-    setUnreadWhileAway(0);
+    setSeenThroughSeq(newestSeqRef.current);
     if (scroller) pinScrollerBottom(scroller, reducedMotion);
   }, [pinScrollerBottom, reducedMotion]);
 
-  const filters: FilterPillItem<ChannelFilter>[] = [
-    { id: "all", label: t("whiteboard.filter.all"), count: guildPosts.length + nativePosts.length },
-    { id: "guild", label: `[${t("whiteboard.channel.guild")}]`, count: guildPosts.length, tone: "gold", shape: "hexagon" },
-    { id: "native", label: t("whiteboard.filter.native"), count: nativePosts.length, tone: "lavender", shape: "pentagon" },
-  ];
+  const unreadWhileAway = unseenPostCount(posts, seenThroughSeq);
+  const noticesPill: FilterPillItem<ChannelFilter>[] =
+    counts.notices > 0 || filter === "notices"
+      ? [{ id: "notices", label: t("whiteboard.filter.notices"), count: counts.notices, tone: "rose", shape: "circle" }]
+      : [];
+  const nativePill: FilterPillItem<ChannelFilter> = { id: "native", label: t("whiteboard.filter.native"), count: counts.native, tone: "lavender", shape: "pentagon" };
+  const filters: FilterPillItem<ChannelFilter>[] = nativeTeam
+    ? [nativePill, ...noticesPill]
+    : [
+        { id: "all", label: t("whiteboard.filter.all"), count: counts.all },
+        { id: "guild", label: `[${t("whiteboard.channel.guild")}]`, count: counts.guild, tone: "gold", shape: "hexagon" },
+        ...noticesPill,
+        nativePill,
+      ];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
@@ -495,10 +589,12 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
               </div>
             ) : null}
             {posts.length === 0 ? (
-              <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
+              <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : filter === "notices" ? t("whiteboard.feedEmptyNotices") : t("whiteboard.empty")}</p>
             ) : (
               <ol aria-label={t("whiteboard.pane.comms")} className="flex flex-col gap-2">
                 {posts.map((post) => {
+                  const notice = readNotice(post);
+                  if (notice) return <NoticeCard key={post.postId} post={post} notice={notice} seatsById={seatsById} />;
                   const seatId = whiteboardPostAuthorSeatId(post);
                   return (
                   <PostCard

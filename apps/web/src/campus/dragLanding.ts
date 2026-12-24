@@ -11,11 +11,11 @@
  * When the dev-only `walkOnDrop` switch is enabled, the character keeps their pre-drag position and
  * walks across the 3D room to the drop target so developers can inspect walking and 3D layering.
  */
-import type { ObjectId } from "@acr/shared-types";
+import type { ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 
 import type { SeatPlacement } from "./furnitureGeometry";
 import type { SeatHome } from "./sceneModel";
-import type { CampusDropTarget, GridBounds, GridPoint } from "./types";
+import type { CampusDropTarget, CharacterDragSource, GridBounds, GridPoint } from "./types";
 
 /** Where a released character touches down and whether it lands directly or walks there. */
 export interface DragLanding {
@@ -102,6 +102,12 @@ export function resolveDropTarget(query: DropTargetQuery): CampusDropTarget {
   };
 }
 
+/** The seat a drag carries (campus pick-up or dock card); preview and release must agree on it. */
+export function characterDragSeatId(source: CharacterDragSource | null): SeatId | null {
+  if (!source) return null;
+  return source.kind === "campus" ? source.seatId : source.payload.seatId ?? null;
+}
+
 export function planDragLanding(target: CampusDropTarget, release: GridPoint, ctx: LandingContext): DragLanding {
   const mode: DragLanding["mode"] = ctx.walkOnDrop ? "walk" : "direct";
   if (target.kind === "station" && target.compatible) {
@@ -124,6 +130,23 @@ export function planDragLanding(target: CampusDropTarget, release: GridPoint, ct
   }
   const fallbackPoint = mode === "direct" && ctx.originPoint ? { ...ctx.originPoint } : ctx.freeFloor(release);
   return { point: fallbackPoint, home: null, mode };
+}
+
+/**
+ * The drop target to report once occupancy may have shifted a floor landing to a neighbouring tile:
+ * the tile and project carpet she actually landed on (`projectAt` is the floor-targeting rug test).
+ * Station, cancelled and unshifted drops come back unchanged.
+ */
+export function landedDropTarget(
+  target: CampusDropTarget,
+  landing: DragLanding | null,
+  projectAt: (point: GridPoint) => ProjectId | null,
+): CampusDropTarget {
+  if (target.kind !== "floor" || landing?.home?.kind !== "floor") return target;
+  const gx = Math.floor(landing.point.gx);
+  const gz = Math.floor(landing.point.gz);
+  if (gx === target.gx && gz === target.gz) return target;
+  return { kind: "floor", gx, gz, projectId: projectAt(landing.point) };
 }
 
 /**

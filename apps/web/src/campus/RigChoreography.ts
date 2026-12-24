@@ -161,6 +161,8 @@ export class IdleGestureScheduler {
   started = 0;
   private wait: number;
   private wingWait: number;
+  /** The active gesture was asked for (a look toward something): it plays through work and visits. */
+  private forced = false;
   /** Calibration harness: no gesture starts on its own. */
   private held = false;
   private readonly rng: SeededRandom;
@@ -190,15 +192,17 @@ export class IdleGestureScheduler {
     if (ctx.reduceMotion) {
       this.active = null;
       this.progress = 0;
+      this.forced = false;
       return;
     }
     if (this.active) {
       const duration = GESTURE_DURATION_S[this.active] / (this.active === "nod" || this.active === "wingStretch" ? 1 : this.personality.tempo);
       this.progress += dt / duration;
-      const interrupted = this.active === "nod" ? !ctx.sleeping : !ctx.idle || ctx.sleeping;
+      const interrupted = this.active === "nod" ? !ctx.sleeping : (!ctx.idle && !this.forced) || ctx.sleeping;
       if (this.progress >= 1 || interrupted) {
         this.active = null;
         this.progress = 0;
+        this.forced = false;
         this.wait = this.nextGap(ctx.sleeping ? 0.6 : 1);
       }
       return;
@@ -224,6 +228,13 @@ export class IdleGestureScheduler {
       }
     }
     if (this.wait <= 0) this.start(this.pick(ctx));
+  }
+
+  /** Look toward side `side` (+1 / -1, rig-local) now, even mid-work (a nearby agent's treat). */
+  glanceToward(side: 1 | -1): void {
+    this.start("glance");
+    this.side = side;
+    this.forced = true;
   }
 
   /** Calibration harness only: stop gestures starting on their own, then play `kind` (if given) toward side +1. */

@@ -351,7 +351,7 @@ fn acp_allows_the_verified_tools_in_each_working_approval_mode() {
     );
     assert_eq!(acp(acp_state(), look_with_radius).as_deref(), Some("o1"));
     let double_underscore = acp_frame(
-        "mcp__acr_world__world_get_my_stats",
+        "mcp__acr_world__world_get_self",
         json!({}),
         ONCE,
     );

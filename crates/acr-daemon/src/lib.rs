@@ -9,6 +9,7 @@ pub mod auth;
 mod briefing;
 mod chains;
 mod chat;
+pub mod coins;
 pub mod companion;
 pub mod companion_config;
 mod companion_desktop;
@@ -81,7 +82,7 @@ mod tests {
     fn frozen_mcp_tool_manifest_obeys_flat_lcd_schema() {
         let tools = frozen_world_tool_manifest();
         assert_eq!(tools.len(), acr_core::ids::FROZEN_WORLD_TOOL_NAMES.len());
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 19);
         for t in &tools {
             let name = t.get("name").and_then(serde_json::Value::as_str).unwrap();
             assert!(

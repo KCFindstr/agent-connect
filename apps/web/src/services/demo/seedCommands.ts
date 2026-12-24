@@ -58,10 +58,6 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
         description: t("demo.cmd.guild.handoff.desc"),
         argHint: t("demo.cmd.guild.handoff.hint"),
       }),
-      cmd("guild.reward", "/reward", "guild", "guild_reimplemented", "available", {
-        description: t("demo.cmd.guild.reward.desc"),
-        argHint: t("demo.cmd.guild.reward.hint"),
-      }),
     ],
     claude_code: [
       cmd("claude.compact", "/compact", "claude", "passthrough", "available", {

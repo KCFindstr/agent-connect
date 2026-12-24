@@ -45,6 +45,7 @@ import { useWhiteboardDraftStore } from "../../features/whiteboard/whiteboardDra
 import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { useBtwStore } from "../btwStore";
+import { bindCoinScope, useCoinStore } from "../coinStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat, userNickname } from "../selectors";
 import type { BuildOverlay } from "./buildOverlay";
@@ -55,7 +56,6 @@ import {
   installClient,
   isScopeOriginActive,
   markSendingAsUnknown,
-  mergeRewardEvents,
   reportError,
   resetResourceApplyFences,
   retainWhiteboardDelivery,
@@ -147,7 +147,13 @@ const WORK_ERRAND_DEDUP_MS = 12_000;
 function classifyWorkToolTarget(toolName: string): string | null {
   const name = toolName.trim().toLowerCase().replace(/^mcp__acr_world__/, "");
   if (!name) return null;
-  if (name === "world_message_agent" || name === "world_move_to" || name === "world_speak" || name === "world_emote") {
+  if (
+    name === "world_message_agent" ||
+    name === "world_move_to" ||
+    name === "world_speak" ||
+    name === "world_emote" ||
+    name === "world_read_mailbox"
+  ) {
     return null;
   }
   if (
@@ -211,6 +217,7 @@ export function createConnectionActions(
   buildOverlay: BuildOverlay,
   settingsOverlay: SettingsOverlay,
 ): GuildConnectionActions {
+  bindCoinScope(get);
   /** Highest confirmed `policyRevision` per project for the active `(clientSession, transport, daemonEpoch)` (P1 #1). */
   const highestProjectRevision = new Map<ProjectId, number>();
   const recentRewindEvents = new Map<string, number>();
@@ -241,6 +248,8 @@ export function createConnectionActions(
   /** Tracks whether secondary hydration is still needed for the current `(sessionGen, daemonEpoch)` (P1 #3). */
   let needsSecondaryHydration = false;
   let startedSecondaryKey = "";
+  /** Scope whose `desktop_resynced` arrived before hydration finished: its coin state is re-read once hydration is ready. */
+  let pendingCoinRefreshKey: string | null = null;
   /** In-flight secondary hydration promises keyed by `${sessionGen}:${daemonEpoch}` so `loadAll` / `rehydrate` always await completion (P2 #2). */
   const secondaryPromises = new Map<string, Promise<void>>();
   /** Waiters notified whenever a replacement snapshot/secondary load/unauthorized/client-switch resolves (P1 #1). */
@@ -279,6 +288,7 @@ export function createConnectionActions(
     dismissRemoteLocaleSync();
     useWhiteboardDraftStore.getState().resetAll();
     useBtwStore.getState().resetAll();
+    useCoinStore.getState().reset();
     return {
       snapshot: null,
       confirmedEpoch: null,
@@ -301,14 +311,13 @@ export function createConnectionActions(
     };
   };
 
-  /** Credential-boundary clear: wipes cached prompts, terminal leases, speech bubbles, and local reward tail (R11 P2 #2). */
+  /** Credential-boundary clear: wipes cached prompts, terminal leases, and speech bubbles (R11 P2 #2). */
   const credentialBoundaryReset = () => ({
     ...scopedCacheReset(),
     chatByThread: {},
     chatCursorByThread: {},
     loadingOlderByThread: {},
     activityHints: {},
-    localRewardEvents: [],
   });
 
   const resetScopeFences = (): void => {
@@ -1015,14 +1024,33 @@ export function createConnectionActions(
       case "ledgers": {
         const dispatchGen = event.dispatchGen ?? nextResourceGen();
         if (!tryClaimLedgerApply(dispatchGen)) return;
-        set((state) => ({
-          ledgers: {
-            ...event.ledgers,
-            rewardEvents: mergeRewardEvents(state.ledgers?.rewardEvents ?? [], state.localRewardEvents),
-          },
-        }));
+        set({ ledgers: event.ledgers });
         return;
       }
+      case "desktop_resynced":
+        // Skipped live events can include coin changes: take a fresh coin state.
+        if (get().hydration === "ready") void useCoinStore.getState().refresh().catch(() => undefined);
+        else if (get().confirmedEpoch !== null) {
+          // Hydration may already hold a coin read from before the skipped events: re-read when it finishes.
+          pendingCoinRefreshKey = scopeKeyOf(activeSessionGen, get().confirmedEpoch as number);
+        }
+        return;
+      case "coins_updated":
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        useCoinStore.getState().applyState(event.state, event.daemonEpoch);
+        return;
+      case "coins_invalidated":
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        useCoinStore.getState().invalidate(event.daemonEpoch, event.revision);
+        return;
+      case "agent_outing":
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        useCoinStore.getState().applyOuting(event.outing);
+        return;
+      case "treat_given":
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        useCoinStore.getState().noteTreat(event.treat);
+        return;
       case "settings": {
         set((state) => {
           if (
@@ -1173,14 +1201,15 @@ export function createConnectionActions(
     startedSecondaryKey = key;
     const ledgerDispatchGen = nextResourceGen();
     const chatPromise = reconcileAllChatThreads(client, isCurrent);
-    const [, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
+    const [, settings, ledgers, coinState, companionDevices] = await Promise.all([
       chatPromise,
       settle(client.getSettings(), null),
       settle(client.getFourLedgers(), null),
-      settle(client.listRewardEvents(), []),
+      settle(client.getCoinState(), null),
       settle(client.listDevices(), []),
     ]);
     if (!isCurrent()) return;
+    if (coinState) useCoinStore.getState().applyState(coinState, originEpoch);
     set((state) => {
       const staleSettings =
         settings !== null &&
@@ -1189,13 +1218,7 @@ export function createConnectionActions(
         state.confirmedSettings.revision !== undefined &&
         settings.revision < state.confirmedSettings.revision;
       const shouldApplySettings = settings !== null && !staleSettings;
-      const mergedRewards = mergeRewardEvents(rewardEvents, state.localRewardEvents);
-      const nextLedgers =
-        ledgers && tryClaimLedgerApply(ledgerDispatchGen)
-          ? { ...ledgers, rewardEvents: mergedRewards }
-          : state.ledgers
-            ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, mergedRewards) }
-            : null;
+      const nextLedgers = ledgers && tryClaimLedgerApply(ledgerDispatchGen) ? ledgers : state.ledgers;
       return {
         ...(shouldApplySettings
           ? {
@@ -1290,6 +1313,11 @@ export function createConnectionActions(
           state.connectionState === "unauthorized" ? (client.mode === "companion" ? "reconnecting" : "connected") : state.connectionState,
       };
     });
+    if (pendingCoinRefreshKey !== null) {
+      const pendingKey = pendingCoinRefreshKey;
+      pendingCoinRefreshKey = null;
+      if (pendingKey === key && isCurrent()) void useCoinStore.getState().refresh().catch(() => undefined);
+    }
     const countNewAsUnread = countNewActivityUnreadKey === key;
     if (countNewAsUnread) countNewActivityUnreadKey = null;
     void useActivityStore.getState().reconcile(client, { scopeKey: key, countNewAsUnread });
@@ -1498,17 +1526,10 @@ export function createConnectionActions(
     const seats = get().snapshot?.seats ?? [];
     void Promise.all([
       settleEach(seats.map((seat) => seat.seatId), (seatId) => origin.client.listCommands(seatId)),
-      settle(origin.client.listRewardEvents(), []),
       settle(origin.client.listDevices(), []),
-    ]).then(([commandCatalogsBySeat, rewardEvents, companionDevices]) => {
+    ]).then(([commandCatalogsBySeat, companionDevices]) => {
       if (!isScopeOriginActive(get, origin)) return;
-      set((current) => ({
-        commandCatalogsBySeat,
-        companionDevices,
-        ledgers: current.ledgers
-          ? { ...current.ledgers, rewardEvents: mergeRewardEvents(rewardEvents, current.localRewardEvents) }
-          : null,
-      }));
+      set({ commandCatalogsBySeat, companionDevices });
       void useActivityStore.getState().hydrate(
         origin.client,
         origin.epoch !== null ? { scopeKey: scopeKeyOf(origin.sessionGen, origin.epoch) } : undefined,

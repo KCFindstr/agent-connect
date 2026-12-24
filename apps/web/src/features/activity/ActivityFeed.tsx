@@ -10,6 +10,7 @@ import {
   ClipboardList,
   Clock,
   Crosshair,
+  Gamepad2,
   Gift,
   GitBranch,
   Hammer,
@@ -107,8 +108,10 @@ function renderKindIcon(kind: ActivityWireKind): ReactElement {
       return <Sparkles {...props} />;
     case "whiteboard_updated":
       return <ClipboardList {...props} />;
-    case "reward_granted":
+    case "treat_given":
       return <Gift {...props} />;
+    case "arcade_record":
+      return <Gamepad2 {...props} />;
     case "build_edited":
       return <Hammer {...props} />;
   }

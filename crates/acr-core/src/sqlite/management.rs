@@ -591,9 +591,10 @@ impl SqliteStore {
             validate_identifier(effort, 80, "effort")?;
         }
         let normalized_auto_wake = match &request.auto_wake {
-            Some(override_cfg) => Some(crate::auto_wake::normalize_auto_wake_override(
-                override_cfg.clone(),
-            )?),
+            Some(Some(config)) => Some(Some(crate::auto_wake::normalize_seat_auto_wake(
+                config.clone(),
+            )?)),
+            Some(None) => Some(None),
             None => None,
         };
         let normalized_avatar_family = match &request.avatar_family {
@@ -615,19 +616,64 @@ impl SqliteStore {
         let trust_profile = project_trust_profile(&mut tx, &seat.project_id).await?;
         super::seats::require_mode_trust(trust_profile, seat.approval_mode)?;
         seat.autonomy_mode = request.autonomy_mode.unwrap_or(seat.autonomy_mode);
-        if let Some(auto_wake) = normalized_auto_wake {
+        if let Some(auto_wake) = normalized_auto_wake.clone() {
             seat.auto_wake = auto_wake;
         }
         if let Some(avatar_family) = normalized_avatar_family {
             seat.avatar_family = avatar_family;
         }
-        sqlx::query("UPDATE seat_instances SET display_name = ?, model_slug = ?, effort = ?, approval_mode = ?, autonomy_mode = ?, auto_wake_json = ?, avatar_family = ? WHERE seat_id = ?")
+        sqlx::query("UPDATE seat_instances SET display_name = ?, model_slug = ?, effort = ?, approval_mode = ?, autonomy_mode = ?, avatar_family = ? WHERE seat_id = ?")
             .bind(&seat.display_name).bind(&seat.model_slug).bind(&seat.effort)
             .bind(enum_str(&seat.approval_mode)?).bind(enum_str(&seat.autonomy_mode)?)
-            .bind(crate::auto_wake::encode_auto_wake_override(seat.auto_wake.as_ref())?)
             .bind(&seat.avatar_family)
             .bind(&seat.seat_id)
             .execute(&mut *tx).await.map_err(storage)?;
+        // Only an explicit `autoWake` writes the column, so a config this version cannot read
+        // (for example from a newer app) survives unrelated edits.
+        if normalized_auto_wake.is_some() {
+            let encoded = crate::auto_wake::encode_seat_auto_wake(seat.auto_wake.as_ref())?;
+            let previous_json: Option<String> = sqlx::query_scalar(
+                "SELECT auto_wake_config_json FROM seat_instances WHERE seat_id = ?",
+            )
+            .bind(&seat.seat_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?;
+            if previous_json != encoded {
+                sqlx::query(
+                    "UPDATE seat_instances SET auto_wake_config_json = ? WHERE seat_id = ?",
+                )
+                .bind(&encoded)
+                .bind(&seat.seat_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+                // Any queued wake was rendered from the old config text; it must not run.
+                let now = Utc::now();
+                sqlx::query(
+                    "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+                     WHERE state = 'queued' AND kind = 'scheduled_wake' AND seat_id = ?",
+                )
+                .bind(now.to_rfc3339())
+                .bind(now.timestamp_millis())
+                .bind(&seat.seat_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+                // Any change to the config (schedule, active hours, prompt, on/off) starts from a
+                // clean slate: no due time, skip reason or cron anchor carries over, so a pending
+                // time chosen under the old config never fires under the new one.
+                sqlx::query(
+                    "UPDATE agent_delivery_seats SET next_scheduled_wake_ms = NULL,
+                         last_skip_reason = NULL, last_cron_occurrence_ms = NULL
+                     WHERE seat_id = ?",
+                )
+                .bind(&seat.seat_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            }
+        }
         tx.commit().await.map_err(storage)?;
         Ok(seat)
     }
@@ -1399,6 +1445,46 @@ mod tests {
                 RejectionCode::InvalidInput,
                 "expected InvalidInput for `{bad}`"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_managed_seat_avatar_family_deepseek_is_appearance_only() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let epoch = store.daemon_epoch();
+        let before = store.get_seat("seat-claude-lead").await.unwrap();
+
+        let req: UpdateSeatRequest = serde_json::from_value(serde_json::json!({
+            "expectedDaemonEpoch": epoch,
+            "seatId": "seat-claude-lead",
+            "avatarFamily": " DeepSeek "
+        }))
+        .unwrap();
+        let updated = store.update_managed_seat(&req).await.unwrap();
+        assert_eq!(updated.avatar_family.as_deref(), Some("deepseek"));
+        // The look changes; the runtime identity does not.
+        assert_eq!(updated.harness, before.harness);
+        assert_eq!(updated.driver_id, before.driver_id);
+        assert_eq!(updated.canonical_model_family, before.canonical_model_family);
+        assert_eq!(updated.model_slug, before.model_slug);
+        assert_eq!(
+            store.get_seat("seat-claude-lead").await.unwrap().avatar_family.as_deref(),
+            Some("deepseek")
+        );
+
+        // There is no DeepSeek harness: harness-like spellings stay invalid appearances.
+        for bad in ["dsh", "deepseek-chat", "deep seek"] {
+            let bad_req: UpdateSeatRequest = serde_json::from_value(serde_json::json!({
+                "expectedDaemonEpoch": epoch,
+                "seatId": "seat-claude-lead",
+                "avatarFamily": bad
+            }))
+            .unwrap();
+            let err = store.update_managed_seat(&bad_req).await.unwrap_err();
+            assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput, "expected InvalidInput for `{bad}`");
         }
     }
 }

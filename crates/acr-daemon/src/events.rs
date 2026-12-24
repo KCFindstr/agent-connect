@@ -182,6 +182,24 @@ pub enum DaemonEvent {
     LedgerUpdated {
         ledger: String,
     },
+    CoinsUpdated {
+        daemon_epoch: DaemonEpoch,
+        state: acr_core::coins::CoinState,
+    },
+    /// Sent instead of `CoinsUpdated` to Companion devices limited to a project or agent, which
+    /// refetch their slice of the coin state.
+    CoinsInvalidated {
+        daemon_epoch: DaemonEpoch,
+        revision: u64,
+    },
+    AgentOuting {
+        daemon_epoch: DaemonEpoch,
+        outing: acr_core::coins::AgentOuting,
+    },
+    TreatGiven {
+        daemon_epoch: DaemonEpoch,
+        treat: acr_core::coins::TreatRecord,
+    },
     SettingsUpdated {
         daemon_epoch: DaemonEpoch,
     },

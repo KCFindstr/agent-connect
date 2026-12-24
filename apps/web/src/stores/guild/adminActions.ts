@@ -2,9 +2,10 @@
 import type { GuildSettings } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
+import { useCoinStore } from "../coinStore";
 import { DaemonClientError, nextResourceGen, toDaemonClientError } from "../../services";
 import type { GuildGet, GuildSet, SettingsOverlay } from "./support";
-import { captureScopeOrigin, getClient, isScopeOriginActive, mergeRewardEvents, reportError, tryClaimLedgerApply } from "./support";
+import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, tryClaimLedgerApply } from "./support";
 import type { GuildAdminActions } from "./types";
 
 export function createAdminActions(
@@ -19,18 +20,15 @@ export function createAdminActions(
     refreshLedgers: async () => {
       const origin = captureScopeOrigin(get);
       const dispatchGen = nextResourceGen();
+      // The Careers tab and the total read the coin snapshot, so a manual refresh fetches it too.
+      const coins = useCoinStore.getState().refresh().catch(() => undefined);
       try {
         const ledgers = await origin.client.getFourLedgers();
-        if (!isScopeOriginActive(get, origin) || !tryClaimLedgerApply(dispatchGen)) return;
-        set((state) => ({
-          ledgers: {
-            ...ledgers,
-            rewardEvents: mergeRewardEvents(state.ledgers?.rewardEvents ?? [], state.localRewardEvents),
-          },
-        }));
+        if (isScopeOriginActive(get, origin) && tryClaimLedgerApply(dispatchGen)) set({ ledgers });
       } catch (error) {
         if (isScopeOriginActive(get, origin)) reportError(error);
       }
+      await coins;
     },
 
     updateSettings: (patch) => {

@@ -5,6 +5,7 @@
  * desks and GPT back-3/4 at an SE desk.
  */
 import type { AxialRotation, ProjectPod, SeatInstance, StationKind, TownObject, TownTile, TownWall } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
 import { translate } from "../../i18n";
@@ -91,6 +92,7 @@ export function seedObjects(locale: Locale = "en"): TownObject[] {
     obj("obj-quest-bell", "quest_bell", "quest_bell", 1, 6, POD_CORE, t("demo.obj.questBell"), 0),
     obj("obj-drawing-corner", "drawing_corner", "drawing_corner", 9, 1, POD_ART, t("demo.obj.drawingCorner"), 2),
     obj(OBJ_RESEARCH_NOOK, "research_nook", "research_nook", 9, 4, POD_ART, t("demo.obj.researchNook"), 2),
+    obj("obj-coin-mint", "decor", COIN_MINT_ASSET_ID, 2, 0, null, t("demo.obj.coinMint")),
     obj("obj-plant-hall", "decor", "prop_plant", 0, 0, null, t("demo.obj.plantHall")),
     obj("obj-plant-window", "decor", "prop_plant", 7, 0, null, t("demo.obj.plantWindow")),
     obj("obj-lantern-east", "decor", "prop_lantern", 11, 0, null, t("demo.obj.lanternEast")),
@@ -201,6 +203,13 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       autonomyMode: "living",
       trustProfile: "user_trusted",
       userPaused: false,
+      autoWake: {
+        enabled: true,
+        schedule: { kind: "cron", expression: "0 9 * * 1-5" },
+        prompt: { kind: "builtin", key: "board_triage" },
+        activeHours: null,
+        skipWhenQuiet: true,
+      },
     },
     {
       seatId: SEAT_GPT,
@@ -218,6 +227,13 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       autonomyMode: "living",
       trustProfile: "user_trusted",
       userPaused: false,
+      autoWake: {
+        enabled: false,
+        schedule: { kind: "interval", minutes: 2_880 },
+        prompt: { kind: "builtin", key: "status_note" },
+        activeHours: null,
+        skipWhenQuiet: true,
+      },
     },
     {
       seatId: SEAT_ARCHIVIST,

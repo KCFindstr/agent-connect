@@ -1,6 +1,6 @@
 /**
  * Guild Treasury & Analytics: the four strictly separated ledgers (§5.3, §8.2) in their own tabs
- * (quotas, usage & cost, context fill, careers & rewards are never summed into one number), and the
+ * (quotas, usage & cost, context fill, careers by agent are never summed into one number), and the
  * history of turns and approvals.
  */
 import { RefreshCw } from "lucide-react";
@@ -9,11 +9,11 @@ import { useEffect, useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { StatsTab } from "../../stores";
-import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
+import { useCoinBalance, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
 import { GuildAssetIcon, GuildButton, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
 import { ApprovalsLedgerTab } from "./ApprovalsLedgerTab";
-import { CareerRewardsLedgerTab } from "./CareerRewardsLedgerTab";
+import { CareersLedgerTab } from "./CareersLedgerTab";
 import { ContextFillLedgerTab } from "./ContextFillLedgerTab";
 import { QuotasLedgerTab } from "./QuotasLedgerTab";
 import { TurnsLedgerTab } from "./TurnsLedgerTab";
@@ -29,7 +29,7 @@ export function StatsModal(): ReactElement {
   const hasLedgers = useGuildStore((state) => state.ledgers !== null);
   const turnHistory = useGuildStore((state) => state.capabilities.turnHistory);
   const approvalHistory = useGuildStore((state) => state.capabilities.approvalHistory);
-  const coins = useGuildCoins();
+  const coins = useCoinBalance();
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
@@ -48,7 +48,7 @@ export function StatsModal(): ReactElement {
     ...(turnHistory ? [{ id: "turns" as const, label: t("history.tab.turns") }] : []),
     ...(approvalHistory ? [{ id: "approvals" as const, label: t("history.tab.approvals") }] : []),
     { id: "context", label: t("ledgers.sessionContext") },
-    { id: "careers", label: t("ledgers.rewards") },
+    { id: "careers", label: t("ledgers.careers") },
   ];
   const tab = tabs.some(({ id }) => id === chosenTab) ? chosenTab : "quotas";
 
@@ -99,7 +99,7 @@ export function StatsModal(): ReactElement {
             <ContextFillLedgerTab />
           </GuildTabPanel>
           <GuildTabPanel idBase={idBase} tabId="careers" active={tab === "careers"}>
-            <CareerRewardsLedgerTab />
+            <CareersLedgerTab />
           </GuildTabPanel>
         </>
       ) : (

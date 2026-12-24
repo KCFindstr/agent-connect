@@ -34,10 +34,11 @@ import {
 import type { AssetPackLoader } from "./AssetPackLoader";
 import { BUNDLED_RIGS, getFurnitureManifest } from "./assetPacks";
 import { CharacterLayer } from "./CharacterLayer";
+import { nearestFreeFloorPoint } from "./dragLanding";
 import { DEFAULT_ISO } from "./IsoMath";
 import { LightingRig } from "./LightingRig";
 import { resolveCampusPalette } from "./palette";
-import { indexScene, type SeatHome } from "./sceneModel";
+import { indexScene, resolveRigFamily, type SeatHome } from "./sceneModel";
 import { seedProjects, seedSeats } from "../services/demo/seedCampus";
 import {
   EYE_OVERLAY_RIM_SCALE,
@@ -198,7 +199,15 @@ function testManifestCalibrationAndPersonalities(manifest: RigManifest): void {
   const claude = manifest.characters.claude;
   const gpt = manifest.characters.gpt;
   const grok = manifest.characters.grok;
-  assert(gemini !== undefined && claude !== undefined && gpt !== undefined && grok !== undefined, "all 4 CrossPets must exist");
+  const deepseek = manifest.characters.deepseek;
+  assert(gemini !== undefined && claude !== undefined && gpt !== undefined && grok !== undefined && deepseek !== undefined, "all 5 CrossPets must exist");
+  // DeepSeek's whale tail lies over her hair tips in front (as in her CrossPet art) and, like every tail, behind backTorso.
+  assert(deepseek.front.parts.tail?.deform?.kind === "tail" && deepseek.back.parts.tail?.deform?.kind === "tail", "deepseek whale tail deformers expected");
+  assert(
+    deepseek.front.zOrder.indexOf("backHair") < deepseek.front.zOrder.indexOf("tail") && deepseek.front.zOrder.indexOf("tail") < deepseek.front.zOrder.indexOf("torso"),
+    "deepseek front tail draws over the back hair, behind the body",
+  );
+  assert(deepseek.back.zOrder.indexOf("tail") < deepseek.back.zOrder.indexOf("torso"), "deepseek back tail must draw behind backTorso");
 
   // Phase 0: back-view zOrder tucks tails and the far wing behind backTorso. The near wing grows from the back that faces the viewer.
   assert(
@@ -237,6 +246,30 @@ function testManifestCalibrationAndPersonalities(manifest: RigManifest): void {
   assert(gpt.personality.tailMass > gemini.personality.tailMass, "gpt dragon tailMass should exceed gemini cat tail");
   assert(gpt.personality.wingStretchEveryS > 0, "gpt should schedule occasional wing stretches");
   assert(gpt.personality.postureDeg < 0, "gpt should have poised upright posture");
+}
+
+/** DeepSeek is opt-in: unknown families keep the look they hashed to before she joined, and only a whole-word match picks her. */
+function testRigFamilyFallbackStability(manifest: RigManifest): void {
+  // Snapshot of the hash over the pre-DeepSeek pool (gemini, claude, gpt, grok); a new opt-in rig must never move these.
+  const before: Record<string, string> = {
+    "mistral-large": "claude",
+    "llama-3.3-70b": "grok",
+    "qwen3-coder": "grok",
+    "kimi-k2": "grok",
+    "glm-4.6": "gemini",
+    notdeepseek: "gemini",
+    robot: "grok",
+  };
+  for (const [family, rig] of Object.entries(before)) {
+    const got = resolveRigFamily(family, manifest);
+    assert(got === rig, `unknown family ${family} keeps rig ${rig}, got ${got}`);
+  }
+  for (let i = 0; i < 200; i += 1) {
+    assert(resolveRigFamily(`unknown-model-${i}`, manifest) !== "deepseek", "the hash fallback never hands out DeepSeek");
+  }
+  for (const family of ["deepseek", "deepseek-chat", "openrouter/deepseek/deepseek-v3"]) {
+    assert(resolveRigFamily(family, manifest) === "deepseek", `${family} resolves to the DeepSeek rig`);
+  }
 }
 
 function testSmoothMoodPhaseContinuity(manifest: RigManifest): void {
@@ -466,10 +499,10 @@ function testBlinkAndExpressionStateMachine(manifest: RigManifest): void {
   assert((opacities.sleep ?? 0) > 0.85, `loaded sleep overlay must activate, got ${String(opacities.sleep)}`);
   rigWithOverlay.destroy();
 
-  // 5. Production rigs.json wires all 5 Phase 4 eye expressions + 3 arm variants for gemini/claude/gpt/grok.
+  // 5. Production rigs.json wires all 5 Phase 4 eye expressions + 3 arm variants for gemini/claude/gpt/grok/deepseek.
   const requiredExprs = ["blink", "sleep", "happy", "alert", "focused"] as const;
   const requiredArms = ["backArmNear", "backArmFar", "openArmNear"] as const;
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const ch = manifest.characters[id];
     assert(ch !== undefined, `missing character "${id}" in rigs.json`);
     const loadedFiles = new Set<string>();
@@ -684,7 +717,7 @@ function testEyeOverlayRimIsolation(manifest: RigManifest): void {
   const neon = lighting.sampleCharacterLight({ x: 0.9, y: 0, z: 0.2 }, createNeutralLightSample());
   assert(neon.rimR + neon.rimG + neon.rimB > 0.5, "test light must cast a strong neon rim");
 
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
@@ -857,6 +890,20 @@ const HAND_CENTROID: Readonly<Record<string, Readonly<Record<HandArt, readonly [
     sipArm: [0.719, 0.231],
     holdArm: [0.6, 0.72],
   },
+  deepseek: {
+    armNear: [0.738, 0.690],
+    armFar: [0.732, 0.681],
+    openArmNear: [0.735, 0.691],
+    backArmNear: [0.733, 0.737],
+    backArmFar: [0.726, 0.738],
+    raisedArmNear: [0.333, 0.235],
+    raisedArmFar: [0.678, 0.236],
+    raisedBackArmNear: [0.678, 0.233],
+    raisedBackArmFar: [0.317, 0.233],
+    mouthArm: [0.770, 0.249],
+    sipArm: [0.718, 0.226],
+    holdArm: [0.6, 0.721],
+  },
 };
 
 interface HandProbe {
@@ -892,7 +939,7 @@ function testHandsStayInFront(manifest: RigManifest): void {
   const styles = ["typing", "reading", "sketching", "writing"] as const;
   const visits = ["sip", "lounge", "play", "admire"] as const;
   const seen = new Set<string>();
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const cases: { label: string; frame: Partial<RigFrameInput>; cheer?: boolean; mini?: boolean; emote?: RigEmote }[] = [
@@ -988,7 +1035,7 @@ function testHandsStayInFront(manifest: RigManifest): void {
 
 /** Requested emotes play once, show on her face, and stop when she is picked up. */
 function testRequestedEmotes(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
@@ -1018,7 +1065,7 @@ function testRequestedEmotes(manifest: RigManifest): void {
 
 /** Overhead arms, the hand at the mouth and the held cup (art package ART1). */
 function testOverheadMouthAndCup(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const make = (): RigAnimator => createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
@@ -1176,7 +1223,7 @@ function testSplitRaisedArm(manifest: RigManifest): void {
  * drawing to the next; a yawn keeps the empty hand at the mouth.
  */
 function testSipArmHoldsTheCup(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     testSipArmOf(manifest, id, spec);
@@ -1266,7 +1313,7 @@ function testSipArmOf(manifest: RigManifest, id: string, spec: RigCharacterSpec)
 }
 
 function testOpenPalmRaiseInFront(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const raiseDeg = spec.armVariants.openArmNear?.raiseDeg ?? null;
@@ -1779,8 +1826,165 @@ function testCharacterLayerFallbackReturnIntegration(manifest: RigManifest): voi
   layer.destroy();
 }
 
+/**
+ * Drop-near-furniture through the real CharacterLayer: a drop at P = (0,0) beside a sofa whose free spot
+ * S = (2,1) sits across the sofa's (1,0)+(2,0) footprint (3 steps around it via row 1).
+ */
+function testCharacterLayerDropLoungeIntegration(manifest: RigManifest): void {
+  const layer = new CharacterLayer({
+    loader: makeStubLoader(new Set()) as unknown as AssetPackLoader,
+    rigs: manifest,
+    proj: DEFAULT_ISO,
+    palette: resolveCampusPalette(),
+    shadow: { color: 0x000000, alpha: 0.2 },
+  });
+  const furniture = getFurnitureManifest("fantasy");
+  const baseProj = seedProjects("en")[0]!;
+  const baseSeat = seedSeats("en").find((s) => s.canonicalModelFamily === "claude")!;
+  const seatId = "seat-claude-drop";
+  const indexWith = (derivedAnimation: DerivedAnimationState, autonomyMode: "living" | "work_focused" = "work_focused") =>
+    indexScene(
+      {
+        daemonEpoch: 1,
+        schemaVersion: 1,
+        tiles: [],
+        objects: [],
+        projects: [baseProj],
+        seats: [{ ...baseSeat, seatId, projectId: baseProj.id, seatObjectId: null, autonomyMode }],
+        runtimes: [
+          {
+            seatId,
+            transport: "connected",
+            binding: "bound",
+            fence: { daemonEpoch: 1, connGen: 1, harnessSessionId: null },
+            userPaused: false,
+            activeOperation: null,
+            pendingApprovals: [],
+            writerLease: null,
+            authState: { kind: "ok" },
+            subagents: [],
+            derivedAnimation,
+            updatedAt: "2026-12-01T00:00:00Z",
+          },
+        ],
+        generatedAt: "2026-12-01T00:00:00Z",
+      },
+      furniture,
+    );
+  const homes = new Map<string, SeatHome>([[seatId, { objectId: null, point: { gx: 3.5, gz: 2.5 }, placement: null }]]);
+  const walkable = new Set<string>();
+  const tiles: Array<{ gx: number; gz: number }> = [];
+  const placementOf = (id: string): unknown =>
+    (layer as unknown as { entities: Map<string, { placement: unknown }> }).entities.get(id)?.placement ?? null;
+  for (let gx = 0; gx < 4; gx += 1) {
+    for (let gz = 0; gz < 3; gz += 1) {
+      walkable.add(`${gx},${gz}`);
+      tiles.push({ gx, gz });
+    }
+  }
+  const blocked = new Set<string>(["1,0", "2,0"]);
+  layer.setIdleWorld({
+    walkable,
+    blocked,
+    spots: [{ objectId: "obj-sofa", assetId: "prop_sofa", tile: { gx: 2, gz: 1 }, point: { gx: 2.5, gz: 1.5 }, faceDir: { gx: 0, gz: -1 } }],
+  });
+  const frameCtx = {
+    dt: 1 / 30,
+    reduceMotion: false,
+    project: () => ({ x: 400, y: 300, depth: 0, inFront: true }),
+    viewport: { width: 800, height: 600 },
+  };
+  const dropPoint = { gx: 0.5, gz: 0.5 };
+  const floorLanding = {
+    point: dropPoint,
+    home: { home: { objectId: null, point: dropPoint, placement: null }, kind: "floor" as const },
+    mode: "direct" as const,
+  };
+  const pos = () => layer.getSeatGridPoint(seatId)!;
+  const at = (p: { gx: number; gz: number }): boolean => Math.hypot(pos().gx - p.gx, pos().gz - p.gz) < 0.08;
+  const notThroughSofa = (label: string): void => {
+    const p = pos();
+    assert(!blocked.has(`${Math.floor(p.gx)},${Math.floor(p.gz)}`), `${label}: walked through the sofa at (${p.gx.toFixed(2)}, ${p.gz.toFixed(2)})`);
+  };
+  const ready = indexWith("ready_hot");
+  layer.sync(ready, homes);
+  for (let i = 0; i < 5; i += 1) layer.update(frameCtx);
+
+  // 1. Work arrives while she is still falling onto the drop point: she must never walk to the sofa.
+  layer.beginSeatDrag(seatId, { x: 3.5, y: 0, z: 2.5 });
+  layer.moveDrag({ x: 0.5, y: 1.2, z: 0.5 }, 0);
+  layer.endDrag(floorLanding);
+  layer.update(frameCtx);
+  assert(layer.landingBlockedCells("seat-other").has("2,1"), "drop visit destination is taken for other landings");
+  layer.sync(indexWith("running_turn"), homes);
+  for (let i = 0; i < 240; i += 1) {
+    layer.update(frameCtx);
+    assert(at(dropPoint), `work during the landing keeps her at the drop point (frame ${i})`);
+  }
+
+  // 2. Free again, a fresh drop visits S around the sofa; her vacant drop point and S are taken for others.
+  layer.sync(ready, homes);
+  layer.beginSeatDrag(seatId, { x: 0.5, y: 0, z: 0.5 });
+  layer.moveDrag({ x: 0.5, y: 0, z: 0.5 }, 0);
+  layer.endDrag(floorLanding);
+  for (let i = 0; i < 900 && !at({ gx: 2.5, gz: 1.5 }); i += 1) {
+    layer.update(frameCtx);
+    notThroughSofa("drop visit");
+  }
+  assert(at({ gx: 2.5, gz: 1.5 }), "the drop visit reaches the sofa spot");
+  const takenForOthers = layer.landingBlockedCells("seat-other");
+  assert(takenForOthers.has("2,1") && takenForOthers.has("0,0"), "her spot and her vacant drop point are both taken");
+  const ownCells = layer.landingBlockedCells(seatId);
+  assert(!ownCells.has("2,1") && !ownCells.has("0,0"), "she may land on her own cells");
+  const isFree = (gx: number, gz: number): boolean => walkable.has(`${gx},${gz}`) && !blocked.has(`${gx},${gz}`) && !takenForOthers.has(`${gx},${gz}`);
+  const shifted = nearestFreeFloorPoint(dropPoint, tiles, isFree, { minGx: 0, minGz: 0, maxGx: 4, maxGz: 3 });
+  assert(!(Math.floor(shifted.gx) === 0 && Math.floor(shifted.gz) === 0), "another character dropped on her drop point lands beside it");
+  const onHer = nearestFreeFloorPoint({ gx: 2.5, gz: 1.5 }, tiles, isFree, { minGx: 0, minGz: 0, maxGx: 4, maxGz: 3 });
+  assert(!(Math.floor(onHer.gx) === 2 && Math.floor(onHer.gz) === 1), "another character dropped on her lands beside her");
+
+  // 3. Picked up at the sofa and the drag cancelled: she walks back to P around the sofa, never through it.
+  layer.beginSeatDrag(seatId, { x: 2.5, y: 0, z: 1.5 });
+  layer.moveDrag({ x: 1.5, y: 0, z: 0.5 }, 0);
+  layer.endDrag(null);
+  layer.sync(ready, homes);
+  for (let i = 0; i < 900 && !at(dropPoint); i += 1) {
+    layer.update(frameCtx);
+    notThroughSofa("cancelled re-drag");
+  }
+  assert(at(dropPoint), "a cancelled re-drag walks her back to her drop point");
+
+  // 4. A Living seat at her desk starts a stroll and a work snapshot lands within a step of home: she
+  //    settles back into her station placement (works at the desk) instead of standing beside it.
+  const deskPoint = { gx: 3.5, gz: 2.5 };
+  const deskPlacement = {
+    point: deskPoint,
+    isBack: false,
+    facing: 1 as const,
+    sitOffsetPx: { x: 0, y: 0 },
+    seatedPose: false,
+    crewOrigin: deskPoint,
+    faceDir: { gx: 0, gz: -1 },
+    workStyle: "typing" as const,
+    stationKind: "coding_desk" as const,
+  };
+  const deskHomes = new Map<string, SeatHome>([[seatId, { objectId: null, point: deskPoint, placement: deskPlacement }]]);
+  const livingIndex = (derivedAnimation: DerivedAnimationState) => indexWith(derivedAnimation, "living");
+  layer.clearPendingHome(seatId);
+  layer.sync(livingIndex("ready_hot"), deskHomes);
+  layer.restoreSeatHome(seatId);
+  assert(placementOf(seatId) !== null, "she starts seated at her desk");
+  for (let i = 0; i < 30 * 90 && placementOf(seatId) !== null; i += 1) layer.update(frameCtx);
+  assert(placementOf(seatId) === null, "a stroll starts within 90 s");
+  assert(Math.hypot(pos().gx - deskPoint.gx, pos().gz - deskPoint.gz) <= 0.14, "she is still within a step of the desk");
+  layer.sync(livingIndex("running_turn"), deskHomes);
+  for (let i = 0; i < 100; i += 1) layer.update(frameCtx);
+  assert(placementOf(seatId) !== null, "work restores her station placement");
+  assert(at(deskPoint), "she is back on her desk point");
+  layer.destroy();
+}
+
 function testWorkAndMiniArms(manifest: RigManifest): void {
-  for (const id of ["gemini", "claude", "gpt", "grok"]) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"]) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id} rig`);
     for (const back of [false, true]) {
@@ -1830,7 +2034,7 @@ function testWorkAndMiniArms(manifest: RigManifest): void {
 }
 
 /** Lowest point of the chin in each head cutout (measured from the art, normalized, y-down). */
-const CHIN: Record<string, readonly [number, number]> = { gemini: [0.63, 0.88], claude: [0.64, 0.82], gpt: [0.64, 0.875], grok: [0.64, 0.84] };
+const CHIN: Record<string, readonly [number, number]> = { gemini: [0.63, 0.88], claude: [0.64, 0.82], gpt: [0.64, 0.875], grok: [0.64, 0.84], deepseek: [0.56, 0.845] };
 /** Rig px between the chin and the middle of a working hand: less, and the fist props up the jaw. */
 const CHIN_CLEARANCE_PX = 20;
 
@@ -1840,7 +2044,7 @@ function testWorkingHandsClearTheChin(manifest: RigManifest): void {
   for (const workStyle of ["typing", "reading", "sketching", "writing"] as const) {
     for (const seatedPose of [true, false]) cases.push({ label: `${workStyle} ${seatedPose ? "seated" : "standing"}`, frame: { mood: "running_turn", station: { seatedPose, workStyle } } });
   }
-  for (const id of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const id of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const [chinX, chinY] = CHIN[id]!;
@@ -2158,6 +2362,7 @@ function testGaitMeasuredMotionAndStops(manifest: RigManifest): void {
 export function runRigAnimatorTests(): { passed: number } {
   const manifest = BUNDLED_RIGS;
   testManifestCalibrationAndPersonalities(manifest);
+  testRigFamilyFallbackStability(manifest);
   testSmoothMoodPhaseContinuity(manifest);
   testClaudeBookHandAttachment(manifest);
   testDeformedMeshBoundsAndRaycast(manifest);
@@ -2176,9 +2381,10 @@ export function runRigAnimatorTests(): { passed: number } {
   testFocusWash();
   testRimLightContinuity();
   testCharacterLayerFallbackReturnIntegration(manifest);
+  testCharacterLayerDropLoungeIntegration(manifest);
   testWorkAndMiniArms(manifest);
   testWorkingHandsClearTheChin(manifest);
   testPerfSpatialHashAndOffscreenSkip(manifest);
   testGaitMeasuredMotionAndStops(manifest);
-  return { passed: 23 };
+  return { passed: 25 };
 }

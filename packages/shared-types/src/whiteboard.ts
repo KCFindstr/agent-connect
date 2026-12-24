@@ -6,8 +6,43 @@ import type {
   SeatId,
   TaskId,
 } from "./ids";
+import type { TreatKind } from "./coins";
 
 export type WhiteboardChannel = "guild" | "native_projection";
+
+/** Non-interrupting Guild notice the daemon posts on the Whiteboard for a light, non-work event. */
+export type NoticeKind = "treat_received" | "headpat_received" | "peer_gift_received" | "arcade_record";
+
+export const NOTICE_KINDS: readonly NoticeKind[] = ["treat_received", "headpat_received", "peer_gift_received", "arcade_record"];
+
+export interface WhiteboardNoticeMetadata {
+  /** `treat_received` / `headpat_received`. */
+  treatId?: string;
+  treatKind?: TreatKind;
+  /** Treat coin value (`0` for a headpat). */
+  coins?: number;
+  /** The user's optional note on a treat. */
+  note?: string | null;
+  /** `peer_gift_received`. */
+  senderSeatId?: string;
+  senderName?: string;
+  outingId?: string;
+  /** Gift: the snack bar / cafe object; arcade: the arcade machine object. */
+  objectId?: string;
+  /** `arcade_record`. */
+  score?: number;
+  /** `arcade_record`: `0` when it is the first score on the machine. */
+  previousBest?: number;
+  /** What the notice is about (the treat or outing id); an undone treat's notice is retracted by it. */
+  sourceRef?: string;
+}
+
+export interface WhiteboardNotice {
+  kind: NoticeKind;
+  recipientSeatId: SeatId;
+  recipientName: string;
+  metadata: WhiteboardNoticeMetadata;
+}
 
 export interface WhiteboardPost {
   postId: string;
@@ -23,6 +58,8 @@ export interface WhiteboardPost {
   mentionSeatIds: SeatId[];
   rootCausalId: RootCausalId | null;
   createdAt: IsoTimestamp;
+  /** Set on a Guild notice post; `contentMd` then holds an English fallback line. */
+  notice?: WhiteboardNotice | null;
 }
 
 export interface GuildBoardDeltaPage {

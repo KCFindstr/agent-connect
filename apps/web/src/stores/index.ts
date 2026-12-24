@@ -7,7 +7,6 @@ export type {
   GuildStore,
   HydrationState,
   PaperAirplaneRequest,
-  RewardInput,
 } from "./guildStore";
 
 export {
@@ -123,3 +122,19 @@ export { installBtwTabSync, openBtwWorkbenchTab } from "./btwTabSync";
 
 export * from "./selectors";
 export * from "./hooks";
+
+export {
+  mintPendingAt,
+  mintShowsBubble,
+  mintTrayStage,
+  placementCost,
+  sparesFor,
+  useArcadeBoard,
+  useCoinBalance,
+  useCoinStore,
+  useMintState,
+  useOutings,
+  usePurseCoins,
+} from "./coinStore";
+export type { CoinCollectMoment, TreatMoment } from "./coinStore";
+export { CAMPUS_PRESENCE_RENEW_MS, useCampusPresenceHeartbeat } from "./campusPresence";

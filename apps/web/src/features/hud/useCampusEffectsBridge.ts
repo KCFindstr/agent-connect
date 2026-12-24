@@ -37,12 +37,9 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
     const drain = (): void => {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      const { pendingPaperAirplanes, pendingCelebrations, consumePaperAirplanes, consumeCelebrations } = useGuildStore.getState();
+      const { pendingPaperAirplanes, consumePaperAirplanes } = useGuildStore.getState();
       if (pendingPaperAirplanes.length > 0) {
         for (const plane of consumePaperAirplanes()) canvas.launchPaperAirplane(plane.fromSeatId, plane.toSeatId);
-      }
-      if (pendingCelebrations.length > 0) {
-        for (const seatId of consumeCelebrations()) canvas.triggerCelebration(seatId);
       }
     };
     drain();
@@ -62,7 +59,7 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
     syncAmbientScene(initialUi.guildTheme, initialUi.lightingMood);
 
     const unsubGuild = useGuildStore.subscribe((state, previous) => {
-      if (state.pendingPaperAirplanes !== previous.pendingPaperAirplanes || state.pendingCelebrations !== previous.pendingCelebrations) drain();
+      if (state.pendingPaperAirplanes !== previous.pendingPaperAirplanes) drain();
 
       // Build Mode micro-SFX play when a room edit shows, which is before the daemon answers.
       if (state.buildSfx && state.buildSfx !== previous.buildSfx) playTactileSfx(state.buildSfx.kind);

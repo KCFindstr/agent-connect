@@ -6,7 +6,7 @@
 import type { CampusSnapshot, ProjectId, ProjectPod, ProjectWorkspaceSummary, WhiteboardSnapshot } from "@acr/shared-types";
 import { useMemo } from "react";
 
-import type { GuildLedgers, PodUsageWindow } from "../../services";
+import type { FourLedgersSnapshot, PodUsageWindow } from "../../services";
 import { deriveProjectWorkspace, latestArtifactBranch, podUsageWindow } from "../../services";
 import { useGuildStore } from "../../stores";
 import { integratorLanes } from "../project-talk";
@@ -26,7 +26,7 @@ export interface ProjectMetrics {
 function projectMetrics(
   pod: ProjectPod,
   snapshot: CampusSnapshot,
-  ledgers: GuildLedgers | null,
+  ledgers: FourLedgersSnapshot | null,
   whiteboards: Readonly<Record<ProjectId, WhiteboardSnapshot>>,
   now: number,
 ): ProjectMetrics {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-campus-layout"
+description = "Enables the import_campus_layout command without any pre-configured scope."
+commands.allow = ["import_campus_layout"]
+
+[[permission]]
+identifier = "deny-import-campus-layout"
+description = "Denies the import_campus_layout command without any pre-configured scope."
+commands.deny = ["import_campus_layout"]

@@ -27,7 +27,6 @@ import {
   findRuntime,
   findSeat,
   findSubagent,
-  guildCoins,
   liveSeats,
   seatApprovals,
   userNickname,
@@ -81,10 +80,6 @@ export function useSeatApprovals(seatId: SeatId | null, childId: string | null):
 export function useActiveSeatCounts(projectId?: ProjectId): { active: number; total: number } {
   const snapshot = useGuildStore((state) => state.snapshot);
   return useMemo(() => activeSeatCounts(snapshot, projectId), [snapshot, projectId]);
-}
-
-export function useGuildCoins(): number {
-  return useGuildStore((state) => guildCoins(state.ledgers));
 }
 
 export function useChatThread(threadKey: ChatThreadKey | null): readonly ChatEntry[] {

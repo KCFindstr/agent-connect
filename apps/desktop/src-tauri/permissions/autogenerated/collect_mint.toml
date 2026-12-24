@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-collect-mint"
+description = "Enables the collect_mint command without any pre-configured scope."
+commands.allow = ["collect_mint"]
+
+[[permission]]
+identifier = "deny-collect-mint"
+description = "Denies the collect_mint command without any pre-configured scope."
+commands.deny = ["collect_mint"]

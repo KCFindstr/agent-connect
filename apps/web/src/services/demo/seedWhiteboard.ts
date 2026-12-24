@@ -3,13 +3,16 @@ import type {
   ProjectId,
   SeatId,
   WhiteboardArtifact,
+  WhiteboardNotice,
   WhiteboardChannel,
   WhiteboardPost,
   WhiteboardTask,
   WhiteboardTaskStatus,
 } from "@acr/shared-types";
+import { treatPrice } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
+import { noticeFallbackMd } from "../../features/whiteboard/whiteboardNotices";
 import { translate } from "../../i18n";
 import type { WhiteboardSnapshot } from "../types";
 import {
@@ -51,6 +54,59 @@ function post(
     mentionSeatIds,
     rootCausalId: null,
     createdAt: isoAgo(agoMs),
+  };
+}
+
+/** A Guild notice post as the daemon writes it (guild channel, no author seat, fallback `contentMd`). */
+function noticePost(projectId: ProjectId, seq: number, postId: string, notice: WhiteboardNotice, agoMs: number, locale: Locale): WhiteboardPost {
+  return {
+    ...post(projectId, seq, "guild", null, "Guild", noticeFallbackMd(notice, locale), agoMs),
+    postId,
+    notice,
+  };
+}
+
+/** Seeded notices mirror the demo coin history (`treat-seed-*`) and arcade bests (Claude 6,800). */
+function coreNotices(locale: Locale): Record<"trophy" | "arcade" | "parfait" | "gift" | "headpat", WhiteboardPost> {
+  const treat = (seq: number, treatId: string, seatId: SeatId, name: string, kind: "mvp_trophy" | "mana_parfait" | "headpat", agoMs: number, note: string | null) =>
+    noticePost(
+      POD_CORE,
+      seq,
+      `notice-${treatId}`,
+      {
+        kind: kind === "headpat" ? "headpat_received" : "treat_received",
+        recipientSeatId: seatId,
+        recipientName: name,
+        metadata: { treatId, treatKind: kind, coins: treatPrice(kind), note },
+      },
+      agoMs,
+      locale,
+    );
+  return {
+    trophy: treat(1, "treat-seed-2", SEAT_CLAUDE, "Claude", "mvp_trophy", 5 * HOUR_MS, null),
+    arcade: noticePost(
+      POD_CORE,
+      3,
+      "notice-arcade-seed-1",
+      { kind: "arcade_record", recipientSeatId: SEAT_CLAUDE, recipientName: "Claude", metadata: { score: 6_800, previousBest: 5_250 } },
+      2 * HOUR_MS,
+      locale,
+    ),
+    parfait: treat(5, "treat-seed-3", SEAT_GEMINI, "Gemini", "mana_parfait", 35 * MINUTE_MS, translate(locale, "demo.wb.core.treatNote")),
+    gift: noticePost(
+      POD_CORE,
+      6,
+      "notice-gift-seed-1",
+      {
+        kind: "peer_gift_received",
+        recipientSeatId: SEAT_GPT,
+        recipientName: "GPT",
+        metadata: { senderSeatId: SEAT_CLAUDE, senderName: "Claude", outingId: "outing-seed-1" },
+      },
+      22 * MINUTE_MS,
+      locale,
+    ),
+    headpat: treat(10, "treat-seed-4", SEAT_GPT, "GPT", "headpat", 2 * MINUTE_MS, null),
   };
 }
 
@@ -124,17 +180,24 @@ function artifact(
 
 function coreWhiteboard(locale: Locale): WhiteboardSnapshot {
   const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
+  const notices = coreNotices(locale);
   return {
     projectId: POD_CORE,
     hasPhysicalWhiteboard: true,
+    // One seq per project across both channels: notices interleave with the discussion by time.
     guildPosts: [
-      { ...post(POD_CORE, 1, "guild", null, t("demo.wb.author.guildMaster"), t("demo.wb.core.post1"), 3 * HOUR_MS, [SEAT_GPT]), undelivered: [SEAT_GPT] },
-      post(POD_CORE, 2, "guild", SEAT_CLAUDE, "Claude", t("demo.wb.core.post2"), 40 * MINUTE_MS, [SEAT_GPT]),
-      post(POD_CORE, 3, "guild", SEAT_GEMINI, "Gemini", t("demo.wb.core.post3"), 12 * MINUTE_MS),
+      notices.trophy,
+      { ...post(POD_CORE, 2, "guild", null, t("demo.wb.author.guildMaster"), t("demo.wb.core.post1"), 3 * HOUR_MS, [SEAT_GPT]), undelivered: [SEAT_GPT] },
+      notices.arcade,
+      post(POD_CORE, 4, "guild", SEAT_CLAUDE, "Claude", t("demo.wb.core.post2"), 40 * MINUTE_MS, [SEAT_GPT]),
+      notices.parfait,
+      notices.gift,
+      post(POD_CORE, 7, "guild", SEAT_GEMINI, "Gemini", t("demo.wb.core.post3"), 12 * MINUTE_MS),
+      notices.headpat,
     ],
     nativeProjectionPosts: [
-      post(POD_CORE, 4, "native_projection", SEAT_GPT, t("demo.wb.author.gptPlan"), t("demo.wb.core.native1"), 5 * MINUTE_MS),
-      post(POD_CORE, 5, "native_projection", SEAT_CLAUDE, t("demo.wb.author.claudeTodo"), t("demo.wb.core.native2"), 4 * MINUTE_MS),
+      post(POD_CORE, 8, "native_projection", SEAT_GPT, t("demo.wb.author.gptPlan"), t("demo.wb.core.native1"), 5 * MINUTE_MS),
+      post(POD_CORE, 9, "native_projection", SEAT_CLAUDE, t("demo.wb.author.claudeTodo"), t("demo.wb.core.native2"), 4 * MINUTE_MS),
     ],
     tasks: [
       task(POD_CORE, 1, t("demo.wb.core.task1.title"), "todo", SEAT_CLAUDE, t("demo.wb.core.task1.desc"), false),

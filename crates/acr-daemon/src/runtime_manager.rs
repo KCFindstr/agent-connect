@@ -156,6 +156,9 @@ pub struct RuntimeManager {
     agy_quota_refresh: Arc<std::sync::Mutex<AgyQuotaRefreshState>>,
     /// In-memory fast-path gate avoiding DB work in `sweep_scheduled_wakes` when idle or off.
     scheduled_wake_gate: RwLock<auto_wake::ScheduledWakeGate>,
+    /// Serializes full scheduled-wake passes (sweep, recompute all) so two passes never settle
+    /// the gate from the same generation.
+    scheduled_wake_pass: Mutex<()>,
     /// Active ephemeral read-only `/btw` side questions keyed by `btw_id`.
     active_btws: Arc<Mutex<HashMap<String, btw::ActiveBtw>>>,
     /// Shared live peer read-only access registry consulted by Claude/ACP drivers (Issue #3).
@@ -163,6 +166,9 @@ pub struct RuntimeManager {
     /// Serializes peer snapshot resolution & publication so stale refreshes cannot revert
     /// restrictive `scope_agents_to_projects` updates.
     peer_refresh_lock: Mutex<()>,
+    /// Tells the coin engine when a turn starts (outings yield) or a lead turn completes
+    /// (pocket money, long-turn outings, flush).
+    coin_signals_tx: std::sync::OnceLock<mpsc::UnboundedSender<crate::coins::CoinSignal>>,
 }
 
 #[derive(Default)]
@@ -254,10 +260,98 @@ impl RuntimeManager {
             invalidated_resume_connections: std::sync::Mutex::new(HashMap::new()),
             agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
+            scheduled_wake_pass: Mutex::new(()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
             peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry::default(),
             peer_refresh_lock: Mutex::new(()),
+            coin_signals_tx: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Routes turn starts and completed lead turns to the coin engine. Set once at bootstrap.
+    pub(crate) fn set_coin_signal_listener(
+        &self,
+        tx: mpsc::UnboundedSender<crate::coins::CoinSignal>,
+    ) {
+        let _ = self.coin_signals_tx.set(tx);
+    }
+
+    fn send_coin_signal(&self, signal: crate::coins::CoinSignal) {
+        if let Some(tx) = self.coin_signals_tx.get() {
+            let _ = tx.send(signal);
+        }
+    }
+
+    /// A turn started on `seat_id`: work comes first, so its outing yields at once.
+    pub(super) fn notify_coin_turn_started(&self, seat_id: &str) {
+        self.send_coin_signal(crate::coins::CoinSignal::TurnStarted {
+            seat_id: seat_id.to_owned(),
+        });
+    }
+
+    /// A lead turn genuinely completed; `turn_key` names it so a repeat is ignored.
+    pub(super) fn notify_coin_turn_completed(&self, seat_id: &str, turn_key: &str) {
+        self.send_coin_signal(crate::coins::CoinSignal::TurnCompleted {
+            seat_id: seat_id.to_owned(),
+            turn_key: turn_key.to_owned(),
+        });
+    }
+
+    /// What each seat is doing right now, for minting and outings. Reads memory only. The lead
+    /// and every subagent count on their own: one waiting for its approval stops only itself.
+    pub(crate) async fn coin_activity(&self) -> Vec<crate::coins::SeatActivity> {
+        self.seats
+            .read()
+            .await
+            .values()
+            .map(|snapshot| {
+                let awaiting = |child_id: Option<&str>| {
+                    snapshot.pending_approvals.iter().any(|approval| {
+                        approval.decision_state == acr_core::runtime::ApprovalDecisionState::Pending
+                            && approval.child_id.as_deref() == child_id
+                    })
+                };
+                let running_op = snapshot
+                    .active_operation
+                    .as_ref()
+                    .filter(|op| op.state.is_actively_running());
+                // A turn sent straight to a subagent is that subagent's work, not the lead's.
+                let direct_child = running_op.and_then(|op| match &op.target_thread {
+                    ThreadScope::Child { child_id, .. } => Some(child_id.as_str()),
+                    ThreadScope::Lead => None,
+                });
+                // Pinned wake turns (scheduled check-ins) run without an active operation but
+                // show `RunningTurn` while the wake is live, so they mint too.
+                let turn_active = running_op.is_some()
+                    || snapshot.derived_animation == DerivedAnimationState::RunningTurn;
+                let lead_active = turn_active && direct_child.is_none();
+                let mut running_children: Vec<String> = snapshot
+                    .subagents
+                    .iter()
+                    .filter(|child| {
+                        child.lifecycle_state == acr_core::domain::SubagentLifecycleState::Running
+                    })
+                    .map(|child| child.child_id.clone())
+                    .collect();
+                if let Some(child_id) = direct_child {
+                    if !running_children.iter().any(|id| id == child_id) {
+                        running_children.push(child_id.to_owned());
+                    }
+                }
+                running_children.retain(|child_id| !awaiting(Some(child_id.as_str())));
+                crate::coins::SeatActivity {
+                    seat_id: snapshot.seat_id.clone(),
+                    turn_running: lead_active && !awaiting(None),
+                    busy: turn_active
+                        || matches!(
+                            snapshot.derived_animation,
+                            DerivedAnimationState::RunningTurn
+                                | DerivedAnimationState::AwaitingApproval
+                        ),
+                    running_children,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn with_attachment_store(
@@ -3664,6 +3758,7 @@ impl RuntimeManager {
                                     activity_turn_detail(op.summary.as_deref()),
                                 )
                                 .await;
+                                self.notify_coin_turn_started(&seat.seat_id);
                                 let pending = self
                                     .store
                                     .list_pending_approvals(Some(&seat.seat_id))
@@ -3727,6 +3822,7 @@ impl RuntimeManager {
                                     activity_turn_detail(op.summary.as_deref()),
                                 )
                                 .await;
+                                self.notify_coin_turn_started(&seat.seat_id);
                                 let pending = self
                                     .store
                                     .list_pending_approvals(Some(&seat.seat_id))
@@ -4128,6 +4224,12 @@ impl RuntimeManager {
                 broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
             }
             self.on_seat_turn_finished(&seat.seat_id, Utc::now()).await;
+            if matches!(op.target_thread, ThreadScope::Lead) {
+                self.notify_coin_turn_completed(
+                    &seat.seat_id,
+                    active_turn_id.as_deref().unwrap_or(&op.op_id),
+                );
+            }
             self.park_pinned_session(
                 pinned::PinnedSessionResources {
                     seat,
@@ -4154,20 +4256,27 @@ impl RuntimeManager {
         }
         self.clear_background_tasks(&seat.seat_id).await;
         self.clear_seat_subagents(&seat.seat_id).await;
-        self.teardown_and_finalize(
-            &seat.seat_id,
-            &op.op_id,
-            current_state,
-            target,
-            active_turn_id.as_deref(),
-            terminal_error_detail.as_deref(),
-            &session,
-            &fence,
-            leased_worktree,
-            mcp_config_path.as_deref(),
-            world_skill_dir.as_deref(),
-        )
-        .await;
+        let completed = self
+            .teardown_and_finalize(
+                &seat.seat_id,
+                &op.op_id,
+                current_state,
+                target,
+                active_turn_id.as_deref(),
+                terminal_error_detail.as_deref(),
+                &session,
+                &fence,
+                leased_worktree,
+                mcp_config_path.as_deref(),
+                world_skill_dir.as_deref(),
+            )
+            .await;
+        if completed && matches!(op.target_thread, ThreadScope::Lead) {
+            self.notify_coin_turn_completed(
+                &seat.seat_id,
+                active_turn_id.as_deref().unwrap_or(&op.op_id),
+            );
+        }
         if seat.harness == HarnessKind::ClaudeCode && active_turn_id.is_some() {
             if let Some(session_id) = conversation.as_deref() {
                 let _ = self
@@ -4673,7 +4782,7 @@ impl RuntimeManager {
         leased_worktree: bool,
         mcp_config_path: Option<&std::path::Path>,
         world_skill_dir: Option<&std::path::Path>,
-    ) {
+    ) -> bool {
         // 1. Remove from live_sessions ONLY if the registered entry matches THIS exact connection_id (P0-01).
         {
             let mut guard = self.live_sessions.write().await;
@@ -4752,6 +4861,7 @@ impl RuntimeManager {
             target_state
         };
 
+        let mut completed = false;
         if let Some(target) = effective_target {
             if current_state == OperationState::Dispatching && target == OperationState::Completed {
                 if self
@@ -4779,6 +4889,7 @@ impl RuntimeManager {
                         None,
                     )
                     .await;
+                    self.notify_coin_turn_started(seat_id);
                 }
             }
             if let Err(err) = self
@@ -4802,6 +4913,7 @@ impl RuntimeManager {
             } else if current_state == OperationState::Accepted
                 && (target.is_terminal() || target == OperationState::Indeterminate)
             {
+                completed = target == OperationState::Completed;
                 let clean_error = error_detail
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -4857,6 +4969,7 @@ impl RuntimeManager {
 
         self.finalize_stopped_seat_axes(seat_id, fence.clone())
             .await;
+        completed
     }
 
     async fn provision_seat_mcp_config(
@@ -8473,5 +8586,78 @@ mod prompt_assembly_tests {
             snap.fence.harness_session_id, None,
             "trust revocation arriving mid-natural-teardown must still clear harness_session_id"
         );
+    }
+}
+
+#[cfg(test)]
+mod coin_activity_tests {
+    use super::*;
+
+    fn operation(seat_id: &str, target_thread: ThreadScope) -> OperationRecord {
+        OperationRecord {
+            op_id: "op-direct".into(),
+            seat_id: seat_id.into(),
+            principal_id: "desktop".into(),
+            client_request_id: "req-direct".into(),
+            request_digest: String::new(),
+            root_causal_id: "root-direct".into(),
+            target_thread,
+            kind: OperationKind::SubagentDirectTurn,
+            state: OperationState::Accepted,
+            connection_id: None,
+            conn_gen: None,
+            harness_session_id: None,
+            harness_turn_id: None,
+            daemon_epoch: 1,
+            input_ref: None,
+            summary: None,
+            created_at: Utc::now(),
+            terminal_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_sent_straight_to_a_subagent_mints_once_as_that_subagent() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let runtime = daemon.runtime();
+        let seat_id = "seat-gpt-lead";
+        let seat = daemon.store().get_seat(seat_id).await.unwrap();
+        runtime.reflect_managed_seat(&seat).await;
+        let direct = ThreadScope::Child {
+            child_id: "c1".into(),
+            native_thread_id: Some("thread-c1".into()),
+        };
+        {
+            let mut seats = runtime.seats.write().await;
+            let snapshot = seats.get_mut(seat_id).unwrap();
+            snapshot.active_operation = Some(operation(seat_id, direct));
+            snapshot.derived_animation = DerivedAnimationState::RunningTurn;
+        }
+        let activity = runtime
+            .coin_activity()
+            .await
+            .into_iter()
+            .find(|activity| activity.seat_id == seat_id)
+            .unwrap();
+        assert!(!activity.turn_running, "the lead is not working on a direct turn");
+        assert!(activity.busy);
+        assert_eq!(activity.running_children, ["c1"]);
+
+        // A lead turn on the same seat still mints as the lead.
+        {
+            let mut seats = runtime.seats.write().await;
+            let snapshot = seats.get_mut(seat_id).unwrap();
+            snapshot.active_operation = Some(operation(seat_id, ThreadScope::Lead));
+        }
+        let activity = runtime
+            .coin_activity()
+            .await
+            .into_iter()
+            .find(|activity| activity.seat_id == seat_id)
+            .unwrap();
+        assert!(activity.turn_running, "a lead turn still mints as the lead");
+        assert!(activity.running_children.is_empty());
     }
 }

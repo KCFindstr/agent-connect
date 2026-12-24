@@ -306,9 +306,13 @@ impl DaemonHandle {
                 .apply_live_approval_mode(&seat.seat_id, previous_mode, mode)
                 .await;
         }
-        self.runtime()
-            .recompute_seat_scheduled_wake(&seat.seat_id)
-            .await;
+        // Only auto-wake itself and eligibility inputs move the schedule; a rename or a model
+        // change keeps the due time (and any pending cron retry) as it is.
+        if request.auto_wake.is_some() || request.autonomy_mode.is_some() {
+            self.runtime()
+                .recompute_seat_scheduled_wake(&seat.seat_id)
+                .await;
+        }
         self.runtime().notify_dispatch();
         self.management_updated("seat_updated");
         Ok(seat)

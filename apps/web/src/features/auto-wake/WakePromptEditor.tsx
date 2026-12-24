@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { GuildButton, cx } from "../../ui";
-import { WAKE_PROMPT_PLACEHOLDERS } from "./autoWakeResolve";
+import { WAKE_PROMPT_PLACEHOLDERS } from "./autoWakeModel";
 
 export interface WakePromptEditorProps {
   /** The effective prompt currently displayed (builtin or custom). */

@@ -8,6 +8,7 @@ export * from "./commands";
 export * from "./whiteboard";
 export * from "./causal";
 export * from "./ledgers";
+export * from "./coins";
 export * from "./policy";
 export * from "./ipc";
 

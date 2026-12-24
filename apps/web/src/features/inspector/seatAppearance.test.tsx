@@ -51,9 +51,18 @@ export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
   assert(seatVisualFamily(seatOf({ canonicalModelFamily: "", modelSlug: "" })) === "claude", "nothing at all draws a known character");
   assert(resolvePortraitFamily(seatVisualFamily(geminiLook)) === "gemini", "the override resolves onto the portrait family");
   assert(seatAppearanceOverride(seatOf({ avatarFamily: "Claude" })) === "claude" && seatAppearanceOverride(seatOf({ avatarFamily: "robot" })) === null, "only known families count as an override");
+  const whaleLook = seatOf({ avatarFamily: "deepseek" });
+  assert(resolvePortraitFamily(seatVisualFamily(whaleLook)) === "deepseek" && seatAppearanceOverride(whaleLook) === "deepseek", "DeepSeek is a look any seat can wear");
+  assert(whaleLook.canonicalModelFamily === "gpt" && whaleLook.harness === "codex", "wearing DeepSeek leaves the harness and model family alone");
+  for (const slug of ["deepseek", "DeepSeek", "deepseek-chat", "deepseek_r1", "deepseek.v3", "openrouter/deepseek/deepseek-v3"]) {
+    assert(resolvePortraitFamily(slug) === "deepseek", `${slug} draws DeepSeek`);
+  }
+  for (const slug of ["notdeepseek", "mydeepseekish", "deepseeker", "deep-seek"]) {
+    assert(resolvePortraitFamily(slug) === null, `${slug} is not DeepSeek`);
+  }
   passed += 1;
 
-  // 2. The portrait is the trigger; the popover menu offers Default (harness) plus four portraits, the active one checked.
+  // 2. The portrait is the trigger; the popover menu offers Default (harness) plus five portraits, the active one checked.
   const noop = (): void => undefined;
   const portrait = { family: seatVisualFamily(codex), name: codex.displayName, seatRole: "lead" as const, roleMonogram: "RS", size: "md" as const };
   const trigger = renderToStaticMarkup(<SeatAppearanceAvatar seat={codex} portrait={portrait} onPick={noop} />);
@@ -68,11 +77,11 @@ export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
   const portraitRule = /\.pcr-portrait \{([^}]*)\}/.exec(portraitCss)?.[1] ?? "";
   assert(/\bdisplay: block;/.test(portraitRule) && /width: var\(--pf-size\)/.test(portraitRule), ".pcr-portrait is block-level so a span frame keeps its size");
   const plain = renderToStaticMarkup(<SeatAppearanceMenu seat={codex} onPick={noop} />);
-  assert(plain.includes('role="radiogroup"') && (plain.match(/role="radio"/g) ?? []).length === 5, "five options: Default and the four characters");
+  assert(plain.includes('role="radiogroup"') && (plain.match(/role="radio"/g) ?? []).length === 6, "six options: Default and the five characters");
   assert(plain.includes(">Character appearance<") && !plain.includes("Wearing "), "a short header and no override note without an override");
   assert(plain.includes("Default (Codex)") && plain.includes("Codex default: GPT"), "Default names the harness and its default character");
   assert(/role="radio" aria-checked="true"[^>]*title="Codex default: GPT"[^>]*data-family="default"/.test(plain), "with no override, Default is checked");
-  for (const family of ["gemini", "claude", "gpt", "grok"]) assert(new RegExp(`aria-checked="false"[^>]*data-family="${family}"`).test(plain), `offers ${family}, unchecked`);
+  for (const family of ["gemini", "claude", "gpt", "grok", "deepseek"]) assert(new RegExp(`aria-checked="false"[^>]*data-family="${family}"`).test(plain), `offers ${family}, unchecked`);
   const picked = renderToStaticMarkup(<SeatAppearanceMenu seat={geminiLook} onPick={noop} />);
   assert(/aria-checked="true"[^>]*data-family="gemini"/.test(picked) && /aria-checked="false"[^>]*data-family="default"/.test(picked), "the override is checked and Default is not");
   assert(picked.includes("Wearing Gemini. The Codex model stays the same.") && picked.includes('title="Look like Gemini"'), "an active override is noted");
@@ -102,7 +111,7 @@ export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
 
   // 4. While an update is pending the picker is disabled and a second pick is dropped, never overlapped.
   const pending = renderToStaticMarkup(<SeatAppearanceMenu seat={geminiLook} disabled onPick={noop} />);
-  assert((pending.match(/role="radio"[^>]*disabled=""/g) ?? []).length === 5, "every option is disabled while pending");
+  assert((pending.match(/role="radio"[^>]*disabled=""/g) ?? []).length === 6, "every option is disabled while pending");
   const busyTrigger = renderToStaticMarkup(<SeatAppearanceAvatar seat={geminiLook} busy portrait={portrait} onPick={noop} />);
   assert(busyTrigger.includes('aria-busy="true"') && busyTrigger.includes("animate-spin"), "the badge spins while an update is pending");
   const busyLog: boolean[] = [];
@@ -246,6 +255,12 @@ async function personaFollowsAppearanceTests(): Promise<number> {
     setLocal({ personaId: DEFAULT_PERSONA_ID.gpt, strength: "full" });
     await change("claude");
     assert(local()?.personaId === DEFAULT_PERSONA_ID.claude && local()?.strength === "full" && isPending(), "the GPT default becomes Claude's default and keeps its strength");
+  });
+  // The appearance-only DeepSeek look brings her own default persona.
+  await withGuild(seatOf({}), {}, async (calls) => {
+    setLocal({ personaId: DEFAULT_PERSONA_ID.gpt, strength: "subtle" });
+    assert(await change("deepseek"), "the DeepSeek appearance applies");
+    assert(calls.join() === `${SEAT}:deepseek` && local()?.personaId === DEFAULT_PERSONA_ID.deepseek && local()?.strength === "subtle" && isPending(), "the GPT default becomes DeepSeek's default");
   });
   // A user-added persona and a hand-picked preset stay untouched.
   for (const [label, personaId] of [["user-added", customPersona.id], ["hand-picked", handPicked.id]] as const) {

@@ -26,6 +26,7 @@ import {
 } from "./spritePlanes";
 import type { CampusHitResult, FurnitureItemSpec, FurnitureLayerSpec, FurnitureManifest, GridBounds, GridPoint, Vec3 } from "./types";
 import {
+  alongCameraDepth,
   CUTOUT_ALPHA_TEST,
   disposeObject3D,
   floorMaterial,
@@ -82,6 +83,26 @@ interface PlacedFurniture {
   glows: GlowPoint[];
   highlight: { group: Group; fill: MeshBasicMaterial; edge: MeshBasicMaterial } | null;
   opacity: number;
+  /** Front art layer and its mirror (art-anchored effects such as the Coin Mint's window). */
+  front: FurnitureLayerSpec | null;
+  mirror: 1 | -1;
+}
+
+/** Maps points of a placed piece's front art into the 3D room (art-anchored effects). */
+export interface FurnitureArtFrame {
+  /** Front art file (view-specific anchors). */
+  file: string;
+  /** Drawn size of the front art in iso world px. */
+  widthPx: number;
+  heightPx: number;
+  /**
+   * Scene point of art point `(u, v)` (fractions across and down the art) on a camera-facing plane
+   * `aheadTiles` in front of the piece's front edge, so effects draw over its art but behind walkers
+   * standing in front of it.
+   */
+  point: (u: number, v: number, aheadTiles?: number) => Vec3;
+  /** Camera depth sum of that plane (sort key). */
+  depth: number;
 }
 
 export interface GlowPoint {
@@ -232,6 +253,31 @@ export class FurnitureLayer {
     const cz = (entry.bounds.minGz + entry.bounds.maxGz) / 2;
     const p = project(cx, 0, cz);
     return p.inFront ? { x: Math.round(p.x), y: Math.round(p.y) } : null;
+  }
+
+  /** Front-art frame of a placed piece (`null` when it is not placed or has no front art). */
+  getArtFrame(objectId: ObjectId, defaultAheadTiles = 0.45): FurnitureArtFrame | null {
+    const entry = this.placed.get(objectId);
+    const front = entry?.front ?? null;
+    if (!entry || !front) return null;
+    const { proj, artScale } = this.deps;
+    const anchor = itemAnchorPoint(entry.gx, entry.gz);
+    const base = gridToWorld(anchor.gx, anchor.gz, 0, proj);
+    let frontCell = entry.cells[0] ?? { gx: entry.gx, gz: entry.gz };
+    for (const cell of entry.cells) if (cell.gx + cell.gz > frontCell.gx + frontCell.gz) frontCell = cell;
+    const frontCenter = { gx: frontCell.gx + 0.5, gz: frontCell.gz + 0.5 };
+    const mirror = entry.mirror;
+    const groundAt = (ahead: number): GridPoint => alongCameraDepth(frontCenter, ahead);
+    return {
+      file: front.file,
+      widthPx: front.width * artScale,
+      heightPx: front.height * artScale,
+      point: (u, v, aheadTiles = defaultAheadTiles) => {
+        const p = layerImagePoint(front, u, v, base, mirror, artScale);
+        return planePointAt(groundAt(aheadTiles), p.x, p.y, proj);
+      },
+      depth: frontCenter.gx + frontCenter.gz + defaultAheadTiles * Math.SQRT2,
+    };
   }
 
   /** Placed object (not a Guild Table) whose footprint covers tile `(gx, gz)`. */
@@ -423,6 +469,8 @@ export class FurnitureLayer {
       glows: [],
       highlight: null,
       opacity: 1,
+      front: layout.art.front,
+      mirror: layout.art.mirror,
     };
     entry.glows = this.glowsFor(entry, layout.art.front, layout.art.mirror);
     this.addContactShadows(entry);

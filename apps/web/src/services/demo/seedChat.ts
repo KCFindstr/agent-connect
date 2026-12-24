@@ -29,7 +29,7 @@ import {
 const HUD_DIFF = `--- a/apps/web/src/features/hud/TopLeftGuildCrest.tsx
 +++ b/apps/web/src/features/hud/TopLeftGuildCrest.tsx
 @@ -12,9 +12,12 @@ export function TopLeftGuildCrest(): ReactElement {
-   const coins = useGuildCoins();
+   const coins = useCoinBalance();
 -  return <div className="crest">{coins}</div>;
 +  return (
 +    <div className="pointer-events-auto flex items-center gap-2 rounded-full">

@@ -297,6 +297,16 @@
     transform: scale(-1, -1);
   }
 
+  /* ── Whiteboard Guild notice row (treats, headpats, gifts, arcade records) ── */
+  .pcr-wb-notice {
+    background-image: linear-gradient(90deg, color-mix(in srgb, var(--tone) 10%, transparent), transparent 58%);
+  }
+  .pcr-wb-notice-icon {
+    background: color-mix(in srgb, var(--tone) 16%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 32%, transparent);
+    color: var(--tone-deep);
+  }
+
   /* ── Sunlit ambience ────────────────────────────────────────── */
   .pcr-sunlit {
     background:

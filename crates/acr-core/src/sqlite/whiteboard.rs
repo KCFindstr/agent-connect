@@ -252,6 +252,7 @@ impl SqliteStore {
                 mention_seat_ids: targets,
                 root_causal_id: Some(root),
                 created_at: now,
+                notice: None,
             },
             items,
         )))
@@ -426,6 +427,7 @@ impl SqliteStore {
                 mention_seat_ids: targets,
                 root_causal_id: root_causal_id.cloned(),
                 created_at: now,
+                notice: None,
             },
             pending,
         )))
@@ -548,7 +550,7 @@ impl SqliteStore {
 
         // Clamp caller-supplied cursor to project MAX(seq) so future posts can NEVER be skipped (P1-07).
         let max_project_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq), 0) FROM whiteboard_posts WHERE project_id = ? AND channel = 'guild'",
+            "SELECT COALESCE(MAX(seq), 0) FROM whiteboard_posts WHERE project_id = ? AND channel = 'guild' AND notice_kind IS NULL",
         )
         .bind(project_id)
         .fetch_one(&mut *tx)
@@ -574,10 +576,10 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                     p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                    p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                    p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
              FROM whiteboard_posts p
              LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-             WHERE p.project_id = ? AND p.channel = 'guild' AND p.seq > ?
+             WHERE p.project_id = ? AND p.channel = 'guild' AND p.notice_kind IS NULL AND p.seq > ?
              ORDER BY p.seq ASC
              LIMIT ?",
         )
@@ -725,69 +727,92 @@ impl SqliteStore {
         before_seq: Option<i64>,
         limit: u32,
     ) -> CoreResult<crate::whiteboard::WhiteboardPostsPage> {
+        self.list_whiteboard_posts_page_for(project_id, channel, before_seq, limit, None)
+            .await
+    }
+
+    /// `list_whiteboard_posts_page` for a viewer limited to `notice_seats`: notices about other
+    /// seats are dropped in SQL, before the page is cut. `None` sees every notice.
+    pub async fn list_whiteboard_posts_page_for(
+        &self,
+        project_id: &ProjectId,
+        channel: Option<WhiteboardChannel>,
+        before_seq: Option<i64>,
+        limit: u32,
+        notice_seats: Option<&[SeatId]>,
+    ) -> CoreResult<crate::whiteboard::WhiteboardPostsPage> {
+        let seats_json = notice_seats_json(notice_seats)?;
         let lim = i64::from(limit.clamp(1, 200));
         let fetch_limit = lim + 1;
         let rows = match (channel, before_seq) {
             (Some(ch), Some(before)) => {
-                sqlx::query(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                             p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-                     WHERE p.project_id = ? AND p.channel = ? AND p.seq < ?
+                     WHERE p.project_id = ? AND p.channel = ? AND p.seq < ? {NOTICE_VISIBLE}
                      ORDER BY p.seq DESC LIMIT ?",
-                )
+                )))
                 .bind(project_id)
                 .bind(enum_str(&ch)?)
                 .bind(before)
+                .bind(&seats_json)
+                .bind(&seats_json)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
                 .await
             }
             (Some(ch), None) => {
-                sqlx::query(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                             p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-                     WHERE p.project_id = ? AND p.channel = ?
+                     WHERE p.project_id = ? AND p.channel = ? {NOTICE_VISIBLE}
                      ORDER BY p.seq DESC LIMIT ?",
-                )
+                )))
                 .bind(project_id)
                 .bind(enum_str(&ch)?)
+                .bind(&seats_json)
+                .bind(&seats_json)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
                 .await
             }
             (None, Some(before)) => {
-                sqlx::query(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                             p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-                     WHERE p.project_id = ? AND p.seq < ?
+                     WHERE p.project_id = ? AND p.seq < ? {NOTICE_VISIBLE}
                      ORDER BY p.seq DESC LIMIT ?",
-                )
+                )))
                 .bind(project_id)
                 .bind(before)
+                .bind(&seats_json)
+                .bind(&seats_json)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
                 .await
             }
             (None, None) => {
-                sqlx::query(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                             p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-                     WHERE p.project_id = ?
+                     WHERE p.project_id = ? {NOTICE_VISIBLE}
                      ORDER BY p.seq DESC LIMIT ?",
-                )
+                )))
                 .bind(project_id)
+                .bind(&seats_json)
+                .bind(&seats_json)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
                 .await
@@ -823,31 +848,49 @@ impl SqliteStore {
         channel: Option<WhiteboardChannel>,
         limit: u32,
     ) -> CoreResult<Vec<WhiteboardPost>> {
+        self.list_whiteboard_posts_for_ui_for(project_id, channel, limit, None)
+            .await
+    }
+
+    /// `list_whiteboard_posts_for_ui` for a viewer limited to `notice_seats` (see
+    /// [`Self::list_whiteboard_posts_page_for`]).
+    pub async fn list_whiteboard_posts_for_ui_for(
+        &self,
+        project_id: &ProjectId,
+        channel: Option<WhiteboardChannel>,
+        limit: u32,
+        notice_seats: Option<&[SeatId]>,
+    ) -> CoreResult<Vec<WhiteboardPost>> {
+        let seats_json = notice_seats_json(notice_seats)?;
         let lim = i64::from(limit.clamp(1, 200));
         let rows = if let Some(ch) = channel {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                         p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                        p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                        p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                  FROM whiteboard_posts p
                  LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-                 WHERE p.project_id = ? AND p.channel = ? ORDER BY p.seq DESC LIMIT ?",
-            )
+                 WHERE p.project_id = ? AND p.channel = ? {NOTICE_VISIBLE} ORDER BY p.seq DESC LIMIT ?",
+            )))
             .bind(project_id)
             .bind(enum_str(&ch)?)
+            .bind(&seats_json)
+            .bind(&seats_json)
             .bind(lim)
             .fetch_all(&self.pool)
             .await
         } else {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
                         p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
-                        p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                        p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                  FROM whiteboard_posts p
                  LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
-                 WHERE p.project_id = ? ORDER BY p.seq DESC LIMIT ?",
-            )
+                 WHERE p.project_id = ? {NOTICE_VISIBLE} ORDER BY p.seq DESC LIMIT ?",
+            )))
             .bind(project_id)
+            .bind(&seats_json)
+            .bind(&seats_json)
             .bind(lim)
             .fetch_all(&self.pool)
             .await
@@ -1756,7 +1799,25 @@ fn row_to_whiteboard_post(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardPo
         mention_seat_ids: serde_json::from_str(&mentions_raw)?,
         root_causal_id: r.get("root_causal_id"),
         created_at: parse_rfc3339(&created_raw)?,
+        notice: notice_from_row(&r),
     })
+}
+
+/// Keeps a post unless it is a notice about none of the viewer's seats (recipient, or the sender
+/// of a gift). Binds the seat list (JSON array, or NULL for every seat) twice.
+const NOTICE_VISIBLE: &str = "AND (p.notice_kind IS NULL OR ? IS NULL OR EXISTS (
+    SELECT 1 FROM json_each(?) j WHERE j.value IN (
+        json_extract(p.notice_json, '$.recipientSeatId'),
+        json_extract(p.notice_json, '$.metadata.senderSeatId'))))";
+
+fn notice_seats_json(seats: Option<&[SeatId]>) -> CoreResult<Option<String>> {
+    Ok(seats.map(serde_json::to_string).transpose()?)
+}
+
+/// A notice that does not parse (written by a newer app) shows as a plain post.
+fn notice_from_row(r: &sqlx::sqlite::SqliteRow) -> Option<crate::mailbox::WhiteboardNotice> {
+    let raw: Option<String> = r.try_get("notice_json").ok().flatten();
+    serde_json::from_str(raw.as_deref()?).ok()
 }
 
 fn row_to_task(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardTask> {
@@ -1779,8 +1840,8 @@ fn row_to_task(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardTask> {
 
 /// Allocates a strictly monotonic per-project whiteboard sequence number using
 /// `whiteboard_project_sequences` so deleted posts NEVER cause sequence reuse (P1-07).
-async fn allocate_next_whiteboard_seq_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+pub(super) async fn allocate_next_whiteboard_seq_tx(
+    conn: &mut sqlx::SqliteConnection,
     project_id: &ProjectId,
 ) -> CoreResult<i64> {
     let next_seq: i64 = sqlx::query_scalar(
@@ -1795,7 +1856,7 @@ async fn allocate_next_whiteboard_seq_tx(
     )
     .bind(project_id)
     .bind(project_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     Ok(next_seq)

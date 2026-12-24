@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-give-treat"
+description = "Enables the give_treat command without any pre-configured scope."
+commands.allow = ["give_treat"]
+
+[[permission]]
+identifier = "deny-give-treat"
+description = "Denies the give_treat command without any pre-configured scope."
+commands.deny = ["give_treat"]

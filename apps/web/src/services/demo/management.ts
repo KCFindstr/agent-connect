@@ -4,6 +4,7 @@ import { remoteApprovalModeBlock } from "../approvalModePolicy";
 import { DaemonClientError } from "../errors";
 import { randomId } from "../requestId";
 import { patchPod, patchSeat } from "../snapshotPatch";
+import { noteDemoAutoWakeChange, normalizeDemoAutoWake } from "./autoWake";
 import { assertDemoStationFree, demoProjectSeatMode, demoRoleForNewSeat, freshRuntime, reviewedDemoTrust } from "./podEdits";
 import { syncProjectWorkspaces, type DemoWorld } from "./world";
 
@@ -24,7 +25,7 @@ function nameOf(value: string): string {
 }
 
 /** Character appearances a seat can wear (matches the daemon's `VALID_AVATAR_FAMILIES`). */
-const AVATAR_FAMILIES: readonly string[] = ["gemini", "claude", "gpt", "grok"];
+const AVATAR_FAMILIES: readonly string[] = ["gemini", "claude", "gpt", "grok", "deepseek"];
 
 function avatarFamilyOf(raw: string | null): string | null {
   if (raw === null) return null;
@@ -247,8 +248,9 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
       const updated = { ...seat, displayName: patch.displayName === undefined ? seat.displayName : nameOf(patch.displayName),
         modelSlug: patch.modelId ?? seat.modelSlug, effort: patch.effort === undefined ? seat.effort ?? null : patch.effort,
         approvalMode: patch.approvalMode ?? seat.approvalMode, autonomyMode: patch.autonomyMode ?? seat.autonomyMode,
-        autoWake: patch.autoWake === undefined ? seat.autoWake ?? null : patch.autoWake,
+        autoWake: patch.autoWake === undefined ? seat.autoWake ?? null : normalizeDemoAutoWake(patch.autoWake),
         avatarFamily: patch.avatarFamily === undefined ? seat.avatarFamily ?? null : avatarFamilyOf(patch.avatarFamily) };
+      if (patch.autoWake !== undefined) noteDemoAutoWakeChange(world, seatId);
       world.snapshot = patchSeat(world.snapshot, seatId, updated);
       return updated;
     },

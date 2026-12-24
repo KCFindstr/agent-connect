@@ -8,6 +8,7 @@
  * - Build catalog categories, footprints, and floor brush paths
  */
 import type { CampusSnapshot, TownObject } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 
 import { resolveAssetCandidates } from "../../campus/AssetPackLoader";
 import { BUNDLED_FURNITURE_BY_THEME, getFurnitureManifest } from "../../campus/assetPacks";
@@ -125,6 +126,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
         if (edit.kind === "remove_object") {
           const target = world.snapshot.objects.find((o) => o.id === edit.objectId);
           assert(target?.kind === "decor", `preset ${preset.id} only removes decor`);
+          assert(target.assetId !== "coin_mint", `preset ${preset.id} never removes the Coin Mint`);
         }
       }
       if (plan.edits.length > 0) {
@@ -171,6 +173,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     assert(exported.schemaVersion === 1, "exported schemaVersion is 1");
     assert(exported.tiles.length === snap.tiles.length, "exported all floor tiles");
     assert(exported.decor.length === snap.objects.filter((o) => o.kind === "decor").length, "exported only decor items");
+    assert(exported.decor.filter((item) => item.assetId === COIN_MINT_ASSET_ID).length === 1, "the Coin Mint exports once, as protected infrastructure");
     assert(!serialized.includes("repoPath"), "export never leaks repoPath");
     assert(!serialized.includes("coding_desk"), "export never includes coding_desk");
     assert(!serialized.includes("rug_pod"), "export never includes rug_pod");
@@ -183,7 +186,27 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     const snap = makeDemoSnapshot();
     const exported = exportLayoutSnapshot(snap, "2026-12-01T00:00:00Z");
     const good = validateLayoutImport(exported, snap);
-    assert(good.ok, "round-trip exported layout validates cleanly");
+    assert(good.ok && good.plan.edits.length === 0, "round-trip exported layout (Mint included) validates cleanly with no edits");
+    const localMint = snap.objects.find((o) => o.assetId === COIN_MINT_ASSET_ID);
+    assert(
+      good.layout.decor.filter((o) => o.assetId === COIN_MINT_ASSET_ID).length === 1 &&
+        good.layout.decor.some((o) => o.id === localMint?.id && o.gx === localMint.gx && o.gz === localMint.gz),
+      "the import keeps exactly the room's own Mint",
+    );
+    const fullPlusMint = validateLayoutImport(
+      {
+        schemaVersion: 1,
+        exportedAt: "",
+        tiles: [],
+        decor: [
+          { assetId: COIN_MINT_ASSET_ID, gx: 0, gz: 0, rot: 0 },
+          { assetId: COIN_MINT_ASSET_ID, gx: 1, gz: 0, rot: 0 },
+          ...Array.from({ length: MAX_IMPORT_DECOR }, () => ({ assetId: "prop_plant", gx: 999, gz: 0, rot: 0 })),
+        ],
+      },
+      snap,
+    );
+    assert(!fullPlusMint.ok && fullPlusMint.errorKey !== "build.layout.importTooLarge", "Mint entries never count toward the 256-piece limit");
 
     const badJson = parseLayoutImportText("{ not json", snap);
     assert(!badJson.ok && badJson.errorKey === "build.layout.importInvalid", "malformed JSON rejected");
@@ -573,9 +596,10 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       bigSnap,
     );
     assert(
-      overBatch.ok && overBatch.plan.chunks.length === 2 &&
-        overBatch.plan.chunks[0]?.length === MAX_LAYOUT_BATCH_EDITS && overBatch.plan.chunks[1]?.length === 1,
-      "256 tile edits and one decor placement split into two batches",
+      overBatch.ok && overBatch.plan.edits.length === MAX_LAYOUT_BATCH_EDITS + 1 &&
+        overBatch.layout.tiles.every((tile) => tile.tileKind === "tile_stone") &&
+        overBatch.layout.decor.some((obj) => obj.assetId === "prop_plant" && obj.gx === 0 && obj.gz === 0),
+      "256 tile edits and one decor placement stay one whole-room import (never split into batches)",
     );
 
     // Oversized export fails cleanly at the portable layout tile limit.
@@ -803,7 +827,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       { ...exportLayoutSnapshot(snapWithRetained, "2026-12-01T00:00:00Z"), walls: [{ side: "nw", slot: 0, style: "wall_brick" }] },
       snapWithRetained,
     );
-    assert(wallOnly.ok && wallOnly.plan.edits.length === 1 && wallOnly.plan.requiredEditCount === 1 && wallOnly.plan.chunks[0]?.length === 1, "wall-only import reports wall edit in plan.edits and requiredEditCount");
+    assert(wallOnly.ok && wallOnly.plan.edits.length === 1 && wallOnly.plan.requiredEditCount === 1 && wallOnly.layout.walls?.some((wall) => wall.style === "wall_brick") === true, "wall-only import reports wall edit in plan.edits and requiredEditCount");
 
     // Demo `set_tile` order independence: painting (0,0) does not reorder tiles and fallback seat home stays identical.
     const noPodSnap: CampusSnapshot = {

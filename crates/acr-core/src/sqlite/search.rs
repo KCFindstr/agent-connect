@@ -110,6 +110,10 @@ fn search_sql(kinds: Option<&[SearchKind]>) -> String {
     WHERE 1
       AND (?2 IS NULL OR w.project_id IN (SELECT value FROM json_each(?2)))
       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM visible_seats v WHERE v.project_id = w.project_id))
+      -- A seat-scoped device sees only notices about its own seats (recipient or gift sender).
+      AND (w.notice_kind IS NULL OR ?3 IS NULL OR EXISTS (SELECT 1 FROM visible_seats v
+          WHERE v.seat_id IN (json_extract(w.notice_json, '$.recipientSeatId'),
+                              json_extract(w.notice_json, '$.metadata.senderSeatId'))))
       AND (?4 IS NULL OR w.project_id = ?4)
       AND (?5 IS NULL OR w.author_seat_id = ?5)
       AND (w.created_at_ms, w.post_id) <= (?6, ?7)

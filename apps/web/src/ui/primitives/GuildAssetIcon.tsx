@@ -1,5 +1,5 @@
 import type { LucideIcon } from "lucide-react";
-import { Coins, Cookie, Croissant, Crown, Hammer, ScrollText, Shield } from "lucide-react";
+import { Coins, Cookie, Croissant, Crown, Hammer, HandHeart, ScrollText, Shield, Trophy } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useUiStore } from "../../stores/uiStore";
@@ -12,6 +12,8 @@ const FALLBACK_ICONS: Readonly<Record<AssetIconName, LucideIcon>> = {
   coin: Coins,
   snack: Cookie,
   scone: Croissant,
+  trophy: Trophy,
+  headpat: HandHeart,
   quest: ScrollText,
   shield: Shield,
   crown: Crown,

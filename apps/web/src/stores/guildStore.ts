@@ -32,7 +32,6 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   pendingSubmitByThread: {},
   whiteboardsByProject: {},
   ledgers: null,
-  localRewardEvents: [],
   commandCatalogsBySeat: {},
   settings: null,
   confirmedSettings: null,
@@ -44,7 +43,6 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   activityHints: {},
   mentionTarget: null,
   pendingPaperAirplanes: [],
-  pendingCelebrations: [],
   approvalPayloads: {},
   buildHistory: [],
   redoStack: [],
@@ -76,5 +74,4 @@ export type {
   GuildStore,
   HydrationState,
   PaperAirplaneRequest,
-  RewardInput,
 } from "./guild/types";

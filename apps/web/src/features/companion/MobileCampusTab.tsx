@@ -6,7 +6,7 @@ import { useMemo, useRef } from "react";
 import type { CampusActionCallbacks, CampusCanvasHandle } from "../../campus";
 import { CampusCanvas } from "../../campus/CampusCanvas";
 import { useI18n } from "../../i18n";
-import { useGuildStore, useUiStore } from "../../stores";
+import { useCampusPresenceHeartbeat, useGuildStore, useUiStore } from "../../stores";
 import { GuildButton } from "../../ui";
 import { ringQuestBell } from "../actions";
 import { useCampusSceneState } from "../shared/useCampusScene";
@@ -23,6 +23,7 @@ export function MobileCampusTab(): ReactElement {
   const devWalkOnDrop = useUiStore((state) => state.devWalkOnDrop);
   const mentionTarget = useGuildStore((state) => state.mentionTarget);
   const sceneState = useCampusSceneState(null, null);
+  useCampusPresenceHeartbeat();
   const callbacks = useMemo<CampusActionCallbacks>(
     () => ({
       onSelectSeat: (seatId) => {

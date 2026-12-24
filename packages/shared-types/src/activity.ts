@@ -12,7 +12,8 @@ export type ActivityKind =
   | "subagent_spawned"
   | "subagent_finished"
   | "whiteboard_updated"
-  | "reward_granted"
+  | "treat_given"
+  | "arcade_record"
   | "build_edited";
 
 export interface ActivityEntry {

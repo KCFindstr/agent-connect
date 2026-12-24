@@ -4,9 +4,13 @@
  * Never exports or touches projects, repo paths, seats, stations, whiteboards, quest bells,
  * Project Carpets, or free-text decor metadata. Validation fails closed on malformed, oversized,
  * unknown-key, non-decor, overlapping, or out-of-bounds payloads, and skips imported decor
- * colliding with protected stations, carpets, Guild Tables, or seats.
+ * colliding with protected stations, carpets, Guild Tables, or seats. The Coin Mint is protected
+ * infrastructure: it exports, a file carrying one imports (the room keeps its own Mint), and it never
+ * counts toward the decor limit. A valid import becomes one whole-room `CampusLayoutExport` that the
+ * daemon applies atomically (`import_campus_layout`).
  */
-import type { AxialRotation, CampusSnapshot, TownWall, WallSide } from "@acr/shared-types";
+import type { AxialRotation, CampusLayoutExport, CampusSnapshot, TownObject, TownTile, TownWall, WallSide } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 
 import { cellKey } from "../../campus/IsoMath";
 import { isWallSlot, isWallStyle, wallKey, type WallStyle } from "../../campus/wallStyles";
@@ -15,8 +19,8 @@ import type { TranslationKey } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
 import { downloadText } from "../shared/download";
 import type { AllowedDecorAssetId, AllowedFloorTileKind } from "./buildCatalog";
-import { DECOR_ASSET_IDS, FLOOR_TILE_KINDS, isAllowedFloorTileKind } from "./buildCatalog";
-import { MAX_LAYOUT_BATCH_EDITS, MAX_LAYOUT_TILES } from "./layoutLimits";
+import { DECOR_ASSET_IDS, FLOOR_TILE_KINDS, isAllowedFloorTileKind, isProtectedDecorAsset } from "./buildCatalog";
+import { MAX_LAYOUT_TILES } from "./layoutLimits";
 import type { LayoutDiffPlan, PlannedDecorPlacement } from "./roomPresets";
 import { buildSafeLayoutDiff, collectProtectedStationCells, decorFootprintCells } from "./roomPresets";
 
@@ -35,7 +39,7 @@ export interface ExportedLayoutTile {
 }
 
 export interface ExportedLayoutDecor {
-  assetId: AllowedDecorAssetId;
+  assetId: AllowedDecorAssetId | typeof COIN_MINT_ASSET_ID;
   gx: number;
   gz: number;
   rot: AxialRotation;
@@ -62,7 +66,10 @@ export type LayoutExportResult =
 export type LayoutImportValidationResult =
   | {
       ok: true;
-      plan: LayoutDiffPlan & { chunks: BuildEditRequest[][] };
+      /** The diff against the room it was validated on (cost, collisions and the shown edit). */
+      plan: LayoutDiffPlan;
+      /** The whole room after the import, as `import_campus_layout` takes it. */
+      layout: CampusLayoutExport;
       tileCount: number;
       decorCount: number;
     }
@@ -137,19 +144,29 @@ export function tryExportLayoutSnapshot(
   }
 
   const decor: ExportedLayoutDecor[] = [];
+  let pieces = 0;
   for (const obj of snapshot.objects) {
-    if (obj.kind !== "decor" || !isAllowedDecorAssetId(obj.assetId)) continue;
+    if (obj.kind !== "decor") continue;
+    const { assetId } = obj;
+    const allowed = isAllowedDecorAssetId(assetId);
+    if (!allowed && !isProtectedDecorAsset(assetId)) continue;
     if (!isLayoutCoordinate(obj.gx) || !isLayoutCoordinate(obj.gz)) {
       return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: "Room has decor outside [-512, 512]" };
     }
-    if (decor.length >= MAX_IMPORT_DECOR) {
+    if (!allowed) {
+      // The Mint travels with the file but never counts toward the decor limit.
+      decor.push({ assetId: COIN_MINT_ASSET_ID, gx: obj.gx, gz: obj.gz, rot: obj.rot });
+      continue;
+    }
+    if (pieces >= MAX_IMPORT_DECOR) {
       return {
         ok: false,
         errorKey: "build.layout.importTooLarge",
         detail: `Room has more than ${MAX_IMPORT_DECOR} decor pieces (export limit ${MAX_IMPORT_DECOR})`,
       };
     }
-    decor.push({ assetId: obj.assetId, gx: obj.gx, gz: obj.gz, rot: obj.rot });
+    pieces += 1;
+    decor.push({ assetId, gx: obj.gx, gz: obj.gz, rot: obj.rot });
   }
 
   const tiles: ExportedLayoutTile[] = snapshot.tiles
@@ -171,7 +188,12 @@ export function tryExportLayoutSnapshot(
   };
 }
 
-/** Validate a portable layout and plan ordered atomic batches for the destination. */
+/** Whether a raw decor entry is the Coin Mint (kept by the room, never counted toward the limit). */
+function isMintEntry(entry: unknown): boolean {
+  return isRecord(entry) && entry.assetId === COIN_MINT_ASSET_ID;
+}
+
+/** Validate a portable layout and plan it against the destination as one whole-room import. */
 export function validateLayoutImport(
   raw: unknown,
   snapshot: CampusSnapshot,
@@ -200,11 +222,12 @@ export function validateLayoutImport(
   if (!Array.isArray(raw.tiles) || !Array.isArray(raw.decor)) {
     return { ok: false, errorKey: "build.layout.importInvalid", detail: "tiles and decor must both be arrays" };
   }
-  if (raw.tiles.length > MAX_LAYOUT_TILES || raw.decor.length > MAX_IMPORT_DECOR) {
+  const pieceCount = raw.decor.filter((entry) => !isMintEntry(entry)).length;
+  if (raw.tiles.length > MAX_LAYOUT_TILES || pieceCount > MAX_IMPORT_DECOR) {
     return {
       ok: false,
       errorKey: "build.layout.importTooLarge",
-      detail: `Layout exceeds limit (${raw.tiles.length}/${MAX_LAYOUT_TILES} tiles, ${raw.decor.length}/${MAX_IMPORT_DECOR} decor)`,
+      detail: `Layout exceeds limit (${raw.tiles.length}/${MAX_LAYOUT_TILES} tiles, ${pieceCount}/${MAX_IMPORT_DECOR} decor)`,
     };
   }
 
@@ -286,6 +309,8 @@ export function validateLayoutImport(
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} contains unknown key "${badKey}"` };
     }
     const { assetId, gx, gz, rot } = entry;
+    // The room keeps its own Mint where it stands; a Mint in the file is accepted and left out.
+    if (typeof assetId === "string" && isProtectedDecorAsset(assetId)) continue;
     if (typeof assetId !== "string" || !isAllowedDecorAssetId(assetId)) {
       return { ok: false, errorKey: "build.layout.importInvalidDecor", detail: `Decor #${i} has disallowed assetId` };
     }
@@ -319,15 +344,43 @@ export function validateLayoutImport(
   // A full room layout without `walls` means every wall uses its default; a decor-only import keeps them.
   const wallTarget = desiredWalls.walls ?? (replaceFootprint ? [] : null);
   const edits = wallTarget ? [...plan.edits, ...wallDiffEdits(snapshot.walls ?? [], wallTarget)] : plan.edits;
-  const chunks: BuildEditRequest[][] = [];
-  for (let start = 0; start < edits.length; start += MAX_LAYOUT_BATCH_EDITS) {
-    chunks.push(edits.slice(start, start + MAX_LAYOUT_BATCH_EDITS));
-  }
   return {
     ok: true,
-    plan: { ...plan, edits, requiredEditCount: edits.length, chunks },
+    plan: { ...plan, edits, requiredEditCount: edits.length },
+    layout: layoutAfterEdits(snapshot, edits),
     tileCount: desiredTiles.size,
     decorCount: desiredDecor.length,
+  };
+}
+
+/**
+ * The whole room `edits` would leave, in `import_campus_layout` form: floor, back walls, and every unbound
+ * decor object (kept ones unchanged, the Mint included, so the daemon's id-matched diff keeps them).
+ */
+export function layoutAfterEdits(
+  snapshot: CampusSnapshot,
+  edits: readonly BuildEditRequest[],
+  exportedAt: string = new Date().toISOString(),
+): CampusLayoutExport {
+  const tiles = new Map<string, TownTile>(snapshot.tiles.map((tile) => [cellKey(tile.gx, tile.gz), tile]));
+  const walls = new Map<string, TownWall>((snapshot.walls ?? []).map((wall) => [wallKey(wall.side, wall.slot), wall]));
+  const removed = new Set<string>();
+  const placed: TownObject[] = [];
+  for (const edit of edits) {
+    if (edit.kind === "set_tile") tiles.set(cellKey(edit.tile.gx, edit.tile.gz), edit.tile);
+    else if (edit.kind === "remove_tile") tiles.delete(cellKey(edit.gx, edit.gz));
+    else if (edit.kind === "set_wall") walls.set(wallKey(edit.wall.side, edit.wall.slot), edit.wall);
+    else if (edit.kind === "remove_wall") walls.delete(wallKey(edit.side, edit.slot));
+    else if (edit.kind === "remove_object") removed.add(edit.objectId);
+    else if (edit.kind === "place_object") placed.push(edit.object);
+  }
+  const kept = snapshot.objects.filter((obj) => obj.kind === "decor" && obj.projectId === null && !removed.has(obj.id));
+  return {
+    schemaVersion: LAYOUT_SCHEMA_VERSION,
+    exportedAt,
+    tiles: [...tiles.values()].sort((a, b) => a.gz - b.gz || a.gx - b.gx),
+    decor: [...kept, ...placed],
+    walls: [...walls.values()].sort((a, b) => a.side.localeCompare(b.side) || a.slot - b.slot),
   };
 }
 

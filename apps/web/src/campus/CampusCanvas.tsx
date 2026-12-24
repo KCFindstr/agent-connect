@@ -3,8 +3,9 @@
  * imperative calls, exposes `CampusCanvasHandle`, and hosts the DOM overlay.
  * No Three.js object ever enters React state.
  */
-import type { SeatId } from "@acr/shared-types";
+import type { ObjectId, SeatId } from "@acr/shared-types";
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -18,9 +19,13 @@ import { registerDesktopCampusLayoutProvider } from "../features/build-mode/camp
 import { useReducedMotion } from "../hooks";
 import { useI18n } from "../i18n";
 import { useChatUnreadStore } from "../stores/chatUnreadStore";
+import { useCoinStore } from "../stores/coinStore";
 import { useUiStore } from "../stores/uiStore";
-import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, useLatestRef, type GraphicsQuality } from "../ui";
+import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, pushToast, useLatestRef, type GraphicsQuality } from "../ui";
+import { ArcadeViewModal } from "./arcade/ArcadeViewModal";
 import type { CampusEngine } from "./CampusEngine";
+import { CoinCollectFx, type CoinCollectMoment } from "./coins/CoinCollectFx";
+import { TREAT_MOMENT_MAX_AGE_MS } from "./coins/treatChoreography";
 import { DomOverlayBridge, type DomOverlayActions } from "./DomOverlayBridge";
 import { DEFAULT_HOVER_TIP_DELAY_MS } from "./hoverTiming";
 import type {
@@ -44,7 +49,6 @@ export interface CampusCanvasHandle {
   zoomBy: (steps: number) => void;
   resetCamera: () => void;
   launchPaperAirplane: (fromSeatId: SeatId, toSeatId: SeatId) => PaperAirplaneFlight | null;
-  triggerCelebration: (seatId: SeatId) => void;
   restoreSeatHome: (seatId: SeatId) => void;
   saveBookmark: (id: string, label?: string | null) => CameraBookmark | null;
   goToBookmark: (id: string) => boolean;
@@ -114,6 +118,29 @@ export function CampusCanvas({
   const [status, setStatus] = useState<RendererStatus>("booting");
   const characterDropEnabled = Boolean(callbacks?.onCharacterDrop);
   const callbacksRef = useLatestRef(callbacks);
+  const [arcadeViewId, setArcadeViewId] = useState<ObjectId | null>(null);
+  const [collectMoment, setCollectMoment] = useState<CoinCollectMoment | null>(null);
+  const engineRef = useLatestRef(engine);
+  const buildModeRef = useLatestRef(buildMode.enabled);
+  const seats = sceneState.snapshot?.seats;
+  const seatsRef = useLatestRef(seats);
+  const nameOf = useCallback(
+    (seatId: string): string | null => seatsRef.current?.find((seat) => seat.seatId === seatId)?.displayName ?? null,
+    [seatsRef],
+  );
+  /** Collect the Mint tray; the flight and note follow the store's `lastCollect`. */
+  const collectMint = useCallback(() => {
+    if (buildModeRef.current) return;
+    engineRef.current?.setMintBubbleHover(false);
+    useCoinStore
+      .getState()
+      .collect()
+      .catch((error: unknown) => {
+        console.warn("[campus] collecting the Coin Mint failed", error);
+        pushToast({ tone: "danger", title: t("campus.coins.collectFailed"), replaceKey: "coin-collect", durationMs: 3200 });
+      });
+  }, [buildModeRef, engineRef, t]);
+  const collectRef = useLatestRef(collectMint);
   const initialRef = useLatestRef({
     guildTheme,
     lightingMood,
@@ -148,8 +175,10 @@ export function CampusCanvas({
       onBuildCancel: () => callbacksRef.current?.onBuildCancel?.(),
       onHoverChange: (hit) => callbacksRef.current?.onHoverChange?.(hit),
       onCameraChange: (view) => callbacksRef.current?.onCameraChange?.(view),
+      onCollectMint: () => collectRef.current(),
+      onOpenArcade: (objectId) => setArcadeViewId(objectId),
     }),
-    [callbacksRef],
+    [callbacksRef, collectRef],
   );
 
   // Mount / unmount (StrictMode-safe: per-mount `disposed` guards all async status writes & mount rejections).
@@ -216,6 +245,37 @@ export function CampusCanvas({
   useEffect(() => engine?.setWalkOnDrop(walkOnDrop), [engine, walkOnDrop]);
   useEffect(() => engine?.setCharacterDropEnabled(characterDropEnabled), [engine, characterDropEnabled]);
 
+  // Guild coin economy: the Mint, outings and treats (store → engine, no React render per frame).
+  useEffect(() => {
+    if (!engine) return undefined;
+    let lastTreatAt = useCoinStore.getState().lastTreat?.at ?? 0;
+    let lastCollectAt = useCoinStore.getState().lastCollect?.at ?? 0;
+    let momentId = 0;
+    const push = (): void => {
+      const store = useCoinStore.getState();
+      engine.setCoinState(store.state?.mint ?? null, store.state?.outings ?? [], store.clockSkewMs, store.cancelledOutingIds);
+    };
+    push();
+    const unsubscribe = useCoinStore.subscribe((store, previous) => {
+      if (store.state !== previous.state || store.clockSkewMs !== previous.clockSkewMs) push();
+      const treat = store.lastTreat;
+      if (treat && treat.at !== lastTreatAt) {
+        lastTreatAt = treat.at;
+        if (Date.now() - treat.at < TREAT_MOMENT_MAX_AGE_MS) engine.playTreat(treat.treat);
+      }
+      const collect = store.lastCollect;
+      if (collect && collect.at !== lastCollectAt) {
+        lastCollectAt = collect.at;
+        const from = engine.mintClientPoint();
+        if (from) {
+          momentId += 1;
+          setCollectMoment({ id: momentId, from, collected: collect.collected, shares: collect.shares });
+        }
+      }
+    });
+    return unsubscribe;
+  }, [engine]);
+
   useImperativeHandle(
     ref,
     (): CampusCanvasHandle => ({
@@ -224,7 +284,6 @@ export function CampusCanvas({
       zoomBy: (steps) => engine?.zoomBy(steps),
       resetCamera: () => engine?.resetCamera(),
       launchPaperAirplane: (from, to) => engine?.launchPaperAirplane(from, to) ?? null,
-      triggerCelebration: (seatId) => engine?.triggerCelebration(seatId),
       restoreSeatHome: (seatId) => engine?.restoreSeatHome(seatId),
       saveBookmark: (id, label) => engine?.saveBookmark(id, label ?? null) ?? null,
       goToBookmark: (id) => engine?.goToBookmark(id) ?? false,
@@ -292,8 +351,15 @@ export function CampusCanvas({
         callbacksRef.current?.onBuildRemove?.(objectId);
       },
       onHoverBuildActions: (hovered) => engine?.setBuildActionsHover(hovered),
+      onCollectMint: () => collectMint(),
+      onHoverMintBubble: (hovered) => engine?.setMintBubbleHover(hovered),
+      onOpenArcade: (objectId) => {
+        engine?.clearHoverState();
+        setArcadeViewId(objectId);
+      },
+      onArcadeScreenRef: (objectId, handle) => engine?.registerArcadeScreen(objectId, handle),
     }),
-    [callbacksRef, engine],
+    [callbacksRef, engine, collectMint],
   );
 
   return (
@@ -306,8 +372,19 @@ export function CampusCanvas({
         tabIndex={status === "ready" ? 0 : -1}
         className="absolute inset-0 outline-none focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-sky"
       />
-      {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} buildMode={buildMode.enabled} {...overlayActions} /> : null}
+      {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} buildMode={buildMode.enabled} rightInsetPx={rightInsetPx} {...overlayActions} /> : null}
       {status !== "ready" ? <CampusStatusVeil status={status} /> : null}
+      {collectMoment ? (
+        <CoinCollectFx key={collectMoment.id} moment={collectMoment} reduceMotion={effectiveReduceMotion} nameOf={nameOf} />
+      ) : null}
+      <ArcadeViewModal
+        objectId={arcadeViewId}
+        onClose={() => setArcadeViewId(null)}
+        guildTheme={guildTheme}
+        graphicsQuality={graphicsQuality}
+        reduceMotion={effectiveReduceMotion}
+        nameOf={nameOf}
+      />
     </div>
   );
 }

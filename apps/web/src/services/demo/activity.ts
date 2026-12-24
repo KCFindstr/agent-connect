@@ -128,18 +128,12 @@ const SEED_SPECS: readonly SeedSpec[] = [
   },
   {
     id: "seed-act-7",
-    kind: "reward_granted",
+    kind: "treat_given",
     agoMinutes: 35,
     projectId: POD_CORE,
     seatId: SEAT_GEMINI,
-    en: {
-      title: "Awarded 25 Guild Coins to Gemini",
-      detail: "Matcha Biscuit for crisp multi-theme contrast",
-    },
-    zhCN: {
-      title: "向 Gemini 发放了 25 枚公会金币",
-      detail: "抹茶饼干：表彰多主题高对比度打磨",
-    },
+    en: { title: "Treat given", detail: "Mana Parfait (+1200 coins)" },
+    zhCN: { title: "Treat given", detail: "Mana Parfait (+1200 coins)" },
   },
   {
     id: "seed-act-8",

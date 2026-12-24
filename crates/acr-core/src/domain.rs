@@ -295,8 +295,6 @@ pub struct ProjectPod {
     pub wake_debounce_seconds: Option<u32>,
     #[serde(default)]
     pub max_concurrent_turns: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_wake: Option<crate::auto_wake::AutoWakeOverride>,
     pub accent_color: String,
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
@@ -455,12 +453,6 @@ pub struct UpdateProjectRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub max_concurrent_turns: Option<Option<u32>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub auto_wake: Option<Option<crate::auto_wake::AutoWakeOverride>>,
     /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,
@@ -501,7 +493,8 @@ pub struct AgentPreset {
 }
 
 /// Valid character appearance families matching `assets/pack-fantasy/rigs.json` & `PORTRAIT_FAMILIES`.
-pub const VALID_AVATAR_FAMILIES: &[&str] = &["gemini", "claude", "gpt", "grok"];
+/// Appearance only: `deepseek` is a look any seat may wear, never a harness or quota family.
+pub const VALID_AVATAR_FAMILIES: &[&str] = &["gemini", "claude", "gpt", "grok", "deepseek"];
 
 /// Validates and normalizes an explicit per-seat avatar appearance override.
 pub fn normalize_avatar_family(raw: &str) -> crate::error::CoreResult<String> {
@@ -535,7 +528,7 @@ pub struct SeatInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_id: Option<String>,
     pub canonical_model_family: String,
-    /// Optional per-seat character appearance override (`gemini` | `claude` | `gpt` | `grok`).
+    /// Optional per-seat character appearance override (`gemini` | `claude` | `gpt` | `grok` | `deepseek`).
     /// When `None`, the UI defaults to `canonical_model_family`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_family: Option<String>,
@@ -552,8 +545,13 @@ pub struct SeatInstance {
     pub user_paused: bool,
     #[serde(default)]
     pub user_asleep: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_wake: Option<crate::auto_wake::AutoWakeOverride>,
+    /// Per-agent auto-wake config; `None` = never configured (Off).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::auto_wake::deserialize_lenient_seat_auto_wake"
+    )]
+    pub auto_wake: Option<crate::auto_wake::SeatAutoWake>,
 }
 
 /// Whether a live subagent is actively working or resting idle waiting for follow-up work.

@@ -6,7 +6,7 @@ import { findPod, findSeat, liveSeats, seatsInPod, useGuildStore, useUiStore } f
 import type { OpenWorkbenchTabInput, OpenWorkbenchTabOptions } from "./workbenchReducer";
 import { activeWorkbenchTab } from "./workbenchSelectors";
 
-export type WorkbenchView = "chat" | "project_talk" | "whiteboard" | "artifacts" | "changes" | "activity" | "roster" | "profile" | "subagents" | "seat_changes" | "reward";
+export type WorkbenchView = "chat" | "project_talk" | "whiteboard" | "artifacts" | "changes" | "activity" | "roster" | "profile" | "subagents" | "seat_changes" | "treats";
 
 export const WORKBENCH_VIEWS: readonly WorkbenchView[] = ["chat", "project_talk", "whiteboard", "artifacts", "changes", "activity", "roster"];
 
@@ -59,8 +59,8 @@ export function openWorkbenchView(view: WorkbenchView, options: OpenWorkbenchTab
       return seat ? openInWorkbench({ kind: "seat_profile", seatId: seat.seatId, title: seat.displayName }, options) : false;
     case "subagents":
       return seat ? openInWorkbench({ kind: "subagents", seatId: seat.seatId, title: seat.displayName }, options) : false;
-    case "reward":
-      return seat ? openInWorkbench({ kind: "seat_reward", seatId: seat.seatId, title: seat.displayName }, options) : false;
+    case "treats":
+      return seat ? openInWorkbench({ kind: "seat_treats", seatId: seat.seatId, title: seat.displayName }, options) : false;
     case "project_talk":
       return pod ? openInWorkbench({ kind: "project_talk", projectId: pod.id, title: pod.name }, options) : false;
     case "whiteboard":

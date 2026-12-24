@@ -25,7 +25,7 @@ import { workbenchRightInsetPx } from "./features/workbench/workbenchChrome";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { usePersonaSync } from "./persona";
 import { INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, useGuildStore, useUiStore } from "./stores";
-import { GuildToastStack, PanelErrorBoundary, RewardBurstOverlay } from "./ui";
+import { GuildToastStack, PanelErrorBoundary } from "./ui";
 import { clampRightDrawerWidth } from "./ui/lib/drawerBounds";
 
 const SHOW_DESIGN_PREVIEW =
@@ -183,7 +183,6 @@ export function App(): ReactElement {
         <GuildApp />
       )}
       <GuildToastStack />
-      <RewardBurstOverlay />
     </AppErrorBoundary>
   );
 }

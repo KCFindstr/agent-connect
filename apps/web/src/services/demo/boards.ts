@@ -1,13 +1,22 @@
-/** Sandbox Whiteboard quests/posts and Guild Master rewards (Ledger 4). */
-import type { ModelCareerView, RewardEvent, SeatId, SendWhiteboardTasksResult, WhiteboardPost, WhiteboardPostResult, WhiteboardTask } from "@acr/shared-types";
+/** Sandbox Whiteboard quests and posts. */
+import type {
+  SeatId,
+  SeatInstance,
+  SendWhiteboardTasksResult,
+  TreatRecord,
+  WhiteboardNotice,
+  WhiteboardPost,
+  WhiteboardPostResult,
+  WhiteboardTask,
+} from "@acr/shared-types";
 
-import { translateCurrent } from "../../i18n";
+import { noticeFallbackMd } from "../../features/whiteboard/whiteboardNotices";
+import { DEFAULT_LOCALE, isLocale, translateCurrent } from "../../i18n";
 import { agentMessage } from "../chatFactory";
 import { DaemonClientError } from "../errors";
 import { randomId } from "../requestId";
 import { seatThreadKey } from "../threadKeys";
 import type {
-  AwardRewardArgs,
   CreateWhiteboardTaskArgs,
   DeleteWhiteboardTaskArgs,
   PostWhiteboardMessageArgs,
@@ -35,15 +44,87 @@ function worldPeers(ctx: SandboxContext, projectId: string, seatId: SeatId): Sea
   return ctx.world.snapshot.seats.filter((seat) => seat.projectId === projectId && seat.seatId !== seatId).map((seat) => seat.seatId);
 }
 
-function nextSeq(board: WhiteboardSnapshot): number {
-  return Math.max(0, ...board.guildPosts.map((post) => post.seq), ...board.nativeProjectionPosts.map((post) => post.seq)) + 1;
+/**
+ * The project's next Whiteboard seq across both channels. Monotonic like the daemon's: the counter
+ * starts from the highest seeded seq and never goes back, so a retracted post's seq is not reused.
+ */
+function nextSeq(ctx: SandboxContext, board: WhiteboardSnapshot): number {
+  const surviving = Math.max(0, ...board.guildPosts.map((post) => post.seq), ...board.nativeProjectionPosts.map((post) => post.seq));
+  const seq = Math.max(surviving, ctx.world.whiteboardSeqs.get(board.projectId) ?? 0) + 1;
+  ctx.world.whiteboardSeqs.set(board.projectId, seq);
+  return seq;
+}
+
+/** Deterministic id of a treat's notice post, so undoing the treat can retract it. */
+export function demoTreatNoticePostId(treatId: string): string {
+  return `notice-${treatId}`;
+}
+
+/**
+ * Adds a Guild notice post to a project's Whiteboard, as the daemon does: guild channel, no author
+ * seat, a `contentMd` fallback in the sandbox locale (note quoted). No-op (`null`) when the project has no board.
+ */
+export function postDemoNotice(
+  ctx: SandboxContext,
+  projectId: string,
+  postId: string,
+  notice: WhiteboardNotice,
+  createdAt: string = nowIso(),
+): WhiteboardPost | null {
+  const board = ctx.world.whiteboards[projectId];
+  if (!board) return null;
+  const post: WhiteboardPost = {
+    postId,
+    seq: nextSeq(ctx, board),
+    projectId,
+    channel: "guild",
+    sourceInstanceId: null,
+    nativeObjectId: null,
+    authorSeatId: null,
+    authorLabel: "Guild",
+    contentMd: noticeFallbackMd(notice, isLocale(ctx.world.settings.locale) ? ctx.world.settings.locale : DEFAULT_LOCALE),
+    mentionSeatIds: [],
+    rootCausalId: null,
+    createdAt,
+    notice,
+  };
+  emitBoard(ctx, { ...board, guildPosts: [...board.guildPosts.filter((candidate) => candidate.postId !== postId), post] });
+  return post;
+}
+
+/** The treat (or headpat) notice for `treat`, on the recipient's project Whiteboard. */
+export function postDemoTreatNotice(ctx: SandboxContext, treat: TreatRecord, recipient: SeatInstance): WhiteboardPost | null {
+  if (!recipient.projectId) return null;
+  return postDemoNotice(
+    ctx,
+    recipient.projectId,
+    demoTreatNoticePostId(treat.treatId),
+    {
+      kind: treat.treat === "headpat" ? "headpat_received" : "treat_received",
+      recipientSeatId: recipient.seatId,
+      recipientName: recipient.displayName,
+      metadata: { treatId: treat.treatId, treatKind: treat.treat, coins: treat.coins, note: treat.note },
+    },
+    treat.createdAt,
+  );
+}
+
+/** Removes a notice post from whichever board holds it; `false` when none did (nothing is emitted). */
+export function retractDemoNotice(ctx: SandboxContext, postId: string): boolean {
+  let removed = false;
+  for (const board of Object.values(ctx.world.whiteboards)) {
+    if (!board.guildPosts.some((post) => post.postId === postId)) continue;
+    emitBoard(ctx, { ...board, guildPosts: board.guildPosts.filter((post) => post.postId !== postId) });
+    removed = true;
+  }
+  return removed;
 }
 
 export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMessageArgs): WhiteboardPostResult {
   const board = demoWhiteboard(ctx, args.projectId);
   const post: WhiteboardPost = {
     postId: randomId("post"),
-    seq: nextSeq(board),
+    seq: nextSeq(ctx, board),
     projectId: args.projectId,
     channel: "guild",
     sourceInstanceId: null,
@@ -70,7 +151,7 @@ export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMess
       const reply: WhiteboardPost = {
         ...post,
         postId: randomId("post"),
-        seq: nextSeq(current),
+        seq: nextSeq(ctx, current),
         authorSeatId: seatId,
         authorLabel: seat.displayName,
         contentMd: translateCurrent("demo.reply.whiteboardAck", { seq: post.seq }),
@@ -272,55 +353,4 @@ export function sendDemoTasksToOwners(ctx: SandboxContext, args: SendWhiteboardT
     });
   }
   return { sentTaskCount, sentSeatIds, skippedUnassigned, undeliveredSeatIds: [] };
-}
-
-function updateCareer(careers: ModelCareerView[], event: RewardEvent): ModelCareerView[] {
-  const existing = careers.find((career) => career.canonicalModelFamily === event.canonicalModelFamily);
-  const base: ModelCareerView = existing ?? {
-    canonicalModelFamily: event.canonicalModelFamily,
-    coinsBalance: 0,
-    totalRewardsCount: 0,
-    averageRating: null,
-    lastRewardedAt: null,
-  };
-  const count = base.totalRewardsCount + 1;
-  const averageRating =
-    event.rating === null
-      ? base.averageRating
-      : Number((((base.averageRating ?? event.rating) * base.totalRewardsCount + event.rating) / count).toFixed(2));
-  const next: ModelCareerView = {
-    ...base,
-    coinsBalance: base.coinsBalance + event.amount,
-    totalRewardsCount: count,
-    averageRating,
-    lastRewardedAt: event.createdAt,
-  };
-  return existing ? careers.map((career) => (career === existing ? next : career)) : [...careers, next];
-}
-
-export function awardDemoReward(ctx: SandboxContext, args: AwardRewardArgs): RewardEvent {
-  if (!Number.isFinite(args.amount) || args.amount <= 0) throw new DaemonClientError("INVALID_INPUT", "Rewards must be positive");
-  const seat = requireSeat(ctx, args.seatId);
-  const event: RewardEvent = {
-    rewardId: randomId("rw"),
-    harness: seat.harness,
-    modelSlug: seat.modelSlug,
-    canonicalModelFamily: seat.canonicalModelFamily,
-    seatId: seat.seatId,
-    amount: Math.round(args.amount),
-    snackType: args.snackType,
-    rating: args.rating,
-    note: args.note,
-    createdAt: nowIso(),
-  };
-  ctx.world.rewardEvents = [event, ...ctx.world.rewardEvents];
-  ctx.world.ledgers.modelCareers = updateCareer(ctx.world.ledgers.modelCareers, event);
-  ctx.emitter.emit({ kind: "ledgers", ledgers: cloneOut(ctx.world.ledgers) });
-  // Anti-gaming: work-focused seats never learn about rewards, so they can't optimize for them.
-  if (seat.autonomyMode === "living") {
-    ctx.scheduler.after(900, () =>
-      ctx.scheduler.upsertChat(seatThreadKey(seat.seatId), agentMessage(seat.seatId, seat.displayName, translateCurrent("demo.reply.rewardThanks"))),
-    );
-  }
-  return event;
 }

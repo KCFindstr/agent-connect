@@ -1,7 +1,6 @@
 /** What new agents and projects start with, and how quickly agents answer each other. */
-import { DEFAULT_AUTO_WAKE_SETTINGS } from "@acr/shared-types";
 import type { ApprovalMode, AutonomyMode, CollaborationMode } from "@acr/shared-types";
-import { Clock, Cpu, UserPlus, Waves } from "lucide-react";
+import { Cpu, UserPlus, Waves } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
@@ -11,7 +10,6 @@ import { useGuildStore, useHarnessHealth } from "../../stores";
 import { GuildSelect, GuildSlider, GuildTextField, GuildToggle, useLatestRef } from "../../ui";
 import { AUTONOMY_CHOICES } from "../agents/agentDraft";
 import { ModelDefaultsFields } from "../agents/ModelDefaultsFields";
-import { GuildAutoWakeFields } from "../auto-wake";
 import { approvalChoices, approvalEffectText, smartApprovalOf } from "../shared/approvalModes";
 import { ChainList } from "../chains";
 import { COLLABORATION_MODES } from "../shared/podIdentityPalette";
@@ -129,13 +127,6 @@ export function TeamworkTab(): ReactElement {
           description={t("settings.swarm.scope.description")}
         />
         <ChainList projectId={null} />
-      </SettingsSection>
-      <SettingsSection title={t("autoWake.section.title")} description={t("autoWake.section.guildDescription")} icon={<Clock size={16} />}>
-        <GuildAutoWakeFields
-          value={settings?.autoWake ?? DEFAULT_AUTO_WAKE_SETTINGS}
-          disabled={disabled}
-          onChange={(autoWake) => void updateSettings({ autoWake })}
-        />
       </SettingsSection>
     </div>
   );

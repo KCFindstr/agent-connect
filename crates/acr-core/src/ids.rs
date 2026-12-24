@@ -22,8 +22,7 @@ pub const FROZEN_WORLD_TOOL_NAMES: &[&str] = &[
     "world_recent_events",
     "world_message_agent",
     "world_ask_user",
-    "world_get_my_stats",
-    "world_get_leaderboard",
+    "world_read_mailbox",
     "board_read",
     "board_list_tasks",
     "board_post",
@@ -50,8 +49,6 @@ pub const PREAPPROVED_WORLD_TOOL_NAMES: &[&str] = &[
     "world_emote",
     "world_move_to",
     "world_recent_events",
-    "world_get_my_stats",
-    "world_get_leaderboard",
     "board_read",
     "board_list_tasks",
     "board_post",
@@ -63,6 +60,7 @@ pub const PREAPPROVED_WORLD_TOOL_NAMES: &[&str] = &[
     "board_read_artifact",
     "world_message_agent",
     "world_ask_user",
+    "world_read_mailbox",
 ];
 
 /// Returns whether `tool_name` is one of the [`PREAPPROVED_WORLD_TOOL_NAMES`].
@@ -83,7 +81,7 @@ pub enum WorldToolArgKind {
 pub fn world_tool_arg_spec(tool_name: &str) -> &'static [(&'static str, WorldToolArgKind)] {
     use WorldToolArgKind::{Bool, Integer, String, StringArray};
     match tool_name {
-        "world_get_self" | "world_get_my_stats" | "world_get_leaderboard" => &[],
+        "world_get_self" => &[],
         "world_look" => &[("scope", String), ("radius", Integer)],
         "world_list_agents" => &[("scope", String)],
         "world_speak" => &[("text", String), ("emotion", String)],
@@ -96,6 +94,13 @@ pub fn world_tool_arg_spec(tool_name: &str) -> &'static [(&'static str, WorldToo
             ("options", StringArray),
             ("multi_select", Bool),
             ("allow_freeform", Bool),
+        ],
+        "world_read_mailbox" => &[
+            ("unread_only", Bool),
+            ("kind", String),
+            ("limit", Integer),
+            ("cursor", String),
+            ("mark_read", Bool),
         ],
         "board_read" => &[("cursor", Integer), ("limit", Integer)],
         "board_list_tasks" => &[("status", String), ("include_archived", Bool)],

@@ -48,6 +48,7 @@ import {
 } from "three";
 
 import { Affine2D } from "./Affine";
+import type { ArcadePlayCue } from "./arcade/arcadeMatch";
 import type { AssetPackLoader } from "./AssetPackLoader";
 import { CELEBRATION_DURATION_S, MENTION_HOP_DURATION_S } from "./constants";
 import type { WorkStyle } from "./furnitureGeometry";
@@ -471,6 +472,8 @@ export class RigAnimator {
     running_turn: 0,
     awaiting_approval: 0,
   };
+  /** Arcade body language while playing (`setPlayCue`). */
+  private readonly playCue: ArcadePlayCue = { lean: 0, bounce: 0, flinch: 0, slump: 0 };
   /** Remaining celebration time including the anticipation crouch. */
   private celebrateT = 0;
   private prevCheerP = 0;
@@ -698,6 +701,20 @@ export class RigAnimator {
     }
     this.emotes.play(emote);
     if (emote === "sparkle") this.sparkleTime = 0;
+  }
+
+  /** Arcade body language at the machine (lean, streak bounce, flinch, slump); `null` clears it. */
+  setPlayCue(cue: Readonly<ArcadePlayCue> | null): void {
+    const c = this.playCue;
+    c.lean = cue?.lean ?? 0;
+    c.bounce = cue?.bounce ?? 0;
+    c.flinch = cue?.flinch ?? 0;
+    c.slump = cue?.slump ?? 0;
+  }
+
+  /** Look over toward rig-local side `side` (a nearby agent's treat). */
+  glanceToward(side: 1 | -1): void {
+    this.gestures.glanceToward(side);
   }
 
   /** Light head bob while a spoken line is on screen. */
@@ -1444,8 +1461,13 @@ export class RigAnimator {
     const breathAmp = (1 + 0.2 * readyW + 0.25 * sleepW + 0.15 * loungeW) * motion;
     const idleBreath = Math.sin(TAU * this.breathPhase);
     const pyWalk = evalCurve(s, pyCurve) * Hpx * walkW;
-    const pelvisY = pyWalk + idleBreath * 1.3 * breathAmp * still + 2.5 * sleepW - 1.5 * stretchE + 3 * crouchW;
-    const pelvisX = 2.8 * side * shiftE;
+    // Arcade play: lean with the stick, flinch back on a lost heart, slump after a loss.
+    const cue = this.playCue;
+    const cueLean = cue.lean * playW * motion;
+    const cueFlinch = cue.flinch * playW * motion;
+    const cueSlump = cue.slump * playW;
+    const pelvisY = pyWalk + idleBreath * 1.3 * breathAmp * still + 2.5 * sleepW - 1.5 * stretchE + 3 * crouchW + 2 * cueSlump + 1.5 * cueFlinch;
+    const pelvisX = 2.8 * side * shiftE + 2.5 * cueLean;
     const bodySy =
       1 + (evalCurve(s, squashCurve) - 1) * walkW + 0.011 * breathAmp * idleBreath * still + 0.026 * stretchE + 0.014 * yawnE - 0.03 * crouchW;
     const bodySx = 1 / Math.sqrt(bodySy);
@@ -1465,7 +1487,10 @@ export class RigAnimator {
       2 * DEG * alertW * still -
       5 * DEG * loungeW +
       2 * DEG * admireW +
-      5 * DEG * crouchW;
+      5 * DEG * crouchW +
+      4 * DEG * cueLean -
+      7 * DEG * cueFlinch +
+      9 * DEG * cueSlump;
 
     const nearLeg = evalLeg(t, spec.legLen, pyWalk, walkW, legCurveDeg);
     const farLeg = evalLeg(t + 0.5, spec.legLen, pyWalk, walkW, legCurveDeg);
@@ -1631,6 +1656,8 @@ export class RigAnimator {
         this.prevAlertPhase = phase;
       }
       hopPx += this.turn.hop * 3 * P.bounce;
+      // Bounce on a streak at the arcade.
+      if (cue.bounce > 0 && playW > 0.05) hopPx += Math.abs(Math.sin(ic * 7.5)) * 5 * cue.bounce * playW * P.bounce;
     }
     this.prevCheerP = cheerRemain > 0 ? cheerP : 0;
     this.liftPx = hopPx;

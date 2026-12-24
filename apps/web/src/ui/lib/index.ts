@@ -28,8 +28,8 @@ export type { ShapeKind } from "./shapes";
 export { APPROVAL_MODE_VISUALS, COLLABORATION_MODE_VISUALS } from "./modeMeta";
 export type { ModeVisual } from "./modeMeta";
 
-export { REWARD_SNACK_VISUALS } from "./rewardMeta";
-export type { RewardSnackVisual } from "./rewardMeta";
+export { TREAT_VISUALS, treatShortfall } from "./treatMeta";
+export type { TreatVisual } from "./treatMeta";
 
 export {
   DEFAULT_GRAPHICS_QUALITY,

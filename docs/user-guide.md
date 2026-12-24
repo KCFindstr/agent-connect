@@ -82,7 +82,7 @@ Personas adjust tone and phrasing (name, self-reference, user title, voice guida
 
 | Mode | Behavior |
 | :--- | :--- |
-| **Living** | Moves between stations, shows speech bubbles and emotes, reads room events, and checks Guild career stats. |
+| **Living** | Moves between stations, shows speech bubbles and emotes, reads room events, and spends pocket money on coffee, snacks for teammates and arcade matches. |
 | **Work-Focused** | Keeps focus on coding tasks with minimal room chatter and subtle persona tone. |
 | **Silent** | Suppresses ambient room actions and speech bubbles completely. |
 
@@ -120,7 +120,7 @@ You can set a project-wide default approval mode in **Project Showcase**. Intera
 ### Multi-Tab Workbench & Activity Rail
 
 - **Docked or Full-Screen:** Click any companion (`Ctrl/Cmd+B`) to open the **Guild Workbench** beside the 3D Guildhouse, drag its left edge to resize, or expand full-screen via the right-hand **Activity Rail** (up to **4 resizable split columns**; right-click tabs to **Duplicate Tab**, **Split Right**, or drag across columns). Switching tabs preserves each tab's scroll position, and closing a tab returns to the most recently visited tab (MRU).
-- **Single-Row Seat Header:** Switch between **Conversation**, **Profile**, **Subagents**, **Changes & Artifacts**, and **Reward** without disturbing split layout (configure the default character click tab in **Settings -> Appearance & Audio**).
+- **Single-Row Seat Header:** Switch between **Conversation**, **Profile**, **Subagents**, **Changes & Artifacts**, and **Treats** without disturbing split layout (configure the default character click tab in **Settings -> Appearance & Audio**).
 - **Activity Rail:** Persistent 44px strip for 1-click access to Chat, Project Talk, Guild Whiteboard, Files & Artifacts, Changes, Activity, Split, Expand/Dock, and Close.
 
 ### Composer, Live Task Lists & Rich Output
@@ -151,10 +151,11 @@ Both inline `html-artifact` chat embeds and artifacts pinned to the **Guild Whit
   - In browser / Remote Companion contexts, HTML renders inside a strict sandboxed `srcDoc` iframe (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, defense-in-depth `<meta>` CSP, no `allow-same-origin` / `allow-top-navigation` / `allow-popups` / `allow-forms`).
 - **Quick Actions:** Inline chat embeds offer hover controls to open in an **Artifact Viewer** tab or pin to the Whiteboard; artifact cards offer **Preview**, **Full screen**, **@ Mention in chat**, and **Open in viewer tab**.
 
-### Subagents & Rewards
+### Subagents & Treats
 
 - **Subagents Tab:** Monitor spawned child agents with tier badges (`Direct thread`, `Steer via lead`, or `Approve & cancel only`), view the lead's initial prompt and live background progress in each child's chat thread, and approve child tool requests directly. Reusable subagents stay visible in idle/sleeping standby (`Zzz`) with smooth entrance/exit animations until explicitly dismissed or reset.
-- **Reward Tab:** Grant treats or headpats for milestones and track each model family's Guild career stats and Guild Coins.
+- **Treats Tab:** Send a Headpat (free), Honey Scone (300), Mana Parfait (1,200) or MVP Trophy (3,600) with an optional note; the coins go to the agent's purse, and a short Undo follows. The **Careers** page (trophy case or Stats) counts treats, coins minted and arcade bests per agent.
+- **Guild Coins:** Every second of agent work (and of each running subagent) mints 1 coin into the **Coin Mint**. A gold bubble appears from 300 coins; click it or the Mint to collect. Agents also get 200 coins of pocket money for their first finished turn every 5 hours.
 
 ---
 
@@ -167,7 +168,8 @@ Press **`Ctrl/Cmd+Shift+B`** or click the **Build** orb to customize your Guildh
 - **Catalog:** Browse **Stations** (Coding Desks, Browser Bays, Drawing Corners, Research Nooks, Guild Whiteboards, Quest Bells), **Lounge & Decor** (sofas, coffee/snack bars, arcade cabinets, dividers, plants, lanterns, and more), **Project Carpets**, and **Floor Tiles** (Wood, Stone, Accent).
 - **Place, Move & Rotate:** Click placed furniture to pick it up; press **`R`** to rotate/flip across all 4 axial orientations (`SE`, `SW`, `NW`, `NE`).
 - **Room Size, Presets & JSON Layouts:** Expand or shrink the floor up to `4,096` tiles (occupied edges are protected), apply built-in **Room Presets**, or **Export / Import JSON** layouts (preserving all projects, seats, and stations).
-- **Creative Mode & Undo/Redo:** Enable **Creative Mode** to unlock coin-gated decor immediately, park unused stations in **Project Storage**, and reverse any edit with `Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` (`Ctrl/Cmd+Shift+Z`).
+- **Prices & Spares:** Desks, whiteboards, quest bells, carpets, plants, floors, walls and room size are free; other pieces cost coins per copy. A removed piece stays yours as a spare and is free to place again, undoing a purchase refunds it, and presets use your spares first, then show one total. The Coin Mint can be moved but not removed.
+- **Creative Mode & Undo/Redo:** Enable **Creative Mode** to place every piece for free (marked "Creative"), park unused stations in **Project Storage**, and reverse any edit with `Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` (`Ctrl/Cmd+Shift+Z`).
 
 ---
 

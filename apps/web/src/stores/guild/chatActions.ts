@@ -296,11 +296,5 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       if (queue.length > 0) set({ pendingPaperAirplanes: [] });
       return queue;
     },
-
-    consumeCelebrations: () => {
-      const queue = get().pendingCelebrations;
-      if (queue.length > 0) set({ pendingCelebrations: [] });
-      return queue;
-    },
   };
 }

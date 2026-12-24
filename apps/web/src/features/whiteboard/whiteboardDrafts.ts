@@ -7,7 +7,8 @@ import { create } from "zustand";
 import { ALL_TASK_STATUSES } from "./whiteboardMeta";
 
 export type WhiteboardPaneTab = "comms" | "quests" | "artifacts";
-export type WhiteboardChannelFilter = "all" | "guild" | "native";
+/** Comms feed view: `notices` is the guild channel's notice posts, which `guild` leaves out. */
+export type WhiteboardChannelFilter = "all" | "guild" | "notices" | "native";
 export type QuestStatusFilterItem = "all" | WhiteboardTaskStatus;
 /** Selected quest statuses (empty array means "all" active non-archived quests). */
 export type QuestStatusSelection = readonly WhiteboardTaskStatus[];

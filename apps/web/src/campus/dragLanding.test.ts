@@ -6,7 +6,7 @@
  * - Dev-only toggle (`walkOnDrop === true`): drops emit `mode === "walk"` so the character keeps
  *   their pre-drag position and walks across the 3D room to the drop target.
  */
-import { nearestFreeFloorPoint, planDragLanding, resolveDropTarget, type LandingContext } from "./dragLanding";
+import { characterDragSeatId, landedDropTarget, nearestFreeFloorPoint, planDragLanding, resolveDropTarget, type LandingContext } from "./dragLanding";
 import type { SeatPlacement } from "./furnitureGeometry";
 import type { GridPoint } from "./types";
 
@@ -172,6 +172,30 @@ export function runDragLandingTests(): { passed: number } {
     "non-held drag resolves station under pointer ray",
   );
   passed += 1;
+
+  // Preview and release exclude the same seat's own cells: a dock card carries its seat like a campus pick-up.
+  {
+    const card = { seatId: "seat-dock", presetId: null, family: "claude", displayName: "Dock" };
+    assert(characterDragSeatId({ kind: "campus", seatId: "seat-campus" }) === "seat-campus", "campus drag carries its seat");
+    assert(characterDragSeatId({ kind: "dock", payload: card }) === "seat-dock", "dock drag carries the payload seat");
+    assert(characterDragSeatId({ kind: "dock", payload: { ...card, seatId: null } }) === null, "a new-seat dock card carries none");
+    assert(characterDragSeatId(null) === null, "no drag, no seat");
+    passed += 1;
+  }
+
+  // The reported drop is where she landed: a floor drop shifted off an occupied tile reports that tile's carpet.
+  {
+    const projectAt = (point: GridPoint): string | null => (point.gx < 3 ? "proj-b" : null);
+    const floorOn = (point: GridPoint) => ({ point, home: { home: { point, placement: null, objectId: null }, kind: "floor" as const }, mode: "direct" as const });
+    const released = { kind: "floor" as const, gx: 2, gz: 1, projectId: "proj-b" };
+    const shifted = landedDropTarget(released, floorOn({ gx: 3.5, gz: 1.5 }), projectAt);
+    assert(shifted.kind === "floor" && shifted.gx === 3 && shifted.gz === 1 && shifted.projectId === null, "a shift off carpet B reports the bare floor it landed on");
+    assert(landedDropTarget(released, floorOn({ gx: 2.4, gz: 1.6 }), projectAt) === released, "an unshifted drop is reported as released");
+    const station = { kind: "station" as const, objectId: "desk-free", compatible: true };
+    assert(landedDropTarget(station, floorOn({ gx: 3.5, gz: 1.5 }), projectAt) === station, "station drops are unchanged");
+    assert(landedDropTarget(released, null, projectAt) === released, "no landing, no change");
+    passed += 1;
+  }
 
   return { passed };
 }

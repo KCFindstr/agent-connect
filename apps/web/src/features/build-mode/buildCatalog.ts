@@ -5,6 +5,7 @@
  * (or Creative Mode).
  */
 import type { StationKind } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 
 import type { BuildDraftMode } from "../../campus/types";
 import { WALL_STYLES } from "../../campus/wallStyles";
@@ -26,8 +27,6 @@ export interface BuildCatalogItem {
   /** Pack-relative path (e.g. `furniture/desk_front.webp` or `tiles/tile_wood.webp`), resolved per active theme. */
   packPath: string;
   labelKey: TranslationKey;
-  /** Guild Coins required before the item unlocks (0 = always available). */
-  unlockCoins: number;
 }
 
 export const BUILD_CATALOG_CATEGORIES: readonly { id: BuildCatalogCategory; labelKey: TranslationKey }[] = [
@@ -45,7 +44,7 @@ function entry(
   category: BuildItemCategory,
   packPath: string,
   labelKey: TranslationKey,
-  options: { unlockCoins?: number; mode?: BuildDraftMode; footprint?: { w: number; h: number } } = {},
+  options: { mode?: BuildDraftMode; footprint?: { w: number; h: number } } = {},
 ): BuildCatalogItem {
   return {
     assetId,
@@ -55,7 +54,6 @@ function entry(
     footprint: options.footprint ?? { w: 1, h: 1 },
     packPath,
     labelKey,
-    unlockCoins: options.unlockCoins ?? 0,
   };
 }
 
@@ -93,28 +91,28 @@ export const BUILD_CATALOG: readonly BuildCatalogItem[] = [
   entry("rug_pod", "rug_pod", "carpets", tile("rug_pod"), "campus.station.rug_pod", { footprint: { w: 2, h: 2 } }),
   // Stations
   entry("coding_desk", "coding_desk", "stations", furniture("desk_front"), "campus.station.coding_desk", { footprint: { w: 2, h: 1 } }),
-  entry("browser_bay", "browser_bay", "stations", furniture("browser_bay"), "campus.station.browser_bay", { unlockCoins: 200, footprint: { w: 2, h: 1 } }),
-  entry("drawing_corner", "drawing_corner", "stations", furniture("drawing_corner"), "campus.station.drawing_corner", { unlockCoins: 400 }),
-  entry("research_nook", "research_nook", "stations", furniture("research_nook"), "campus.station.research_nook", { unlockCoins: 300, footprint: { w: 2, h: 1 } }),
+  entry("browser_bay", "browser_bay", "stations", furniture("browser_bay"), "campus.station.browser_bay", { footprint: { w: 2, h: 1 } }),
+  entry("drawing_corner", "drawing_corner", "stations", furniture("drawing_corner"), "campus.station.drawing_corner"),
+  entry("research_nook", "research_nook", "stations", furniture("research_nook"), "campus.station.research_nook", { footprint: { w: 2, h: 1 } }),
   entry("whiteboard", "guild_whiteboard", "stations", furniture("whiteboard"), "campus.station.guild_whiteboard"),
-  entry("quest_bell", "quest_bell", "stations", furniture("quest_bell"), "campus.station.quest_bell", { unlockCoins: 150 }),
+  entry("quest_bell", "quest_bell", "stations", furniture("quest_bell"), "campus.station.quest_bell"),
   // Functional decor that opens app panels (see `campus/functionalFurniture.ts`)
-  entry("prop_server_rack", "decor", "stations", furniture("prop_server_rack_se"), "build.item.prop_server_rack", { unlockCoins: 160 }),
-  entry("prop_portal_arch", "decor", "stations", furniture("prop_portal_arch_se"), "build.item.prop_portal_arch", { unlockCoins: 240 }),
+  entry("prop_server_rack", "decor", "stations", furniture("prop_server_rack_se"), "build.item.prop_server_rack"),
+  entry("prop_portal_arch", "decor", "stations", furniture("prop_portal_arch_se"), "build.item.prop_portal_arch"),
   // Lounge & Decor (Wave 2 showcase items lead the decor group)
-  entry("prop_sofa", "decor", "lounge", furniture("prop_sofa_se"), "build.item.prop_sofa", { unlockCoins: 150, footprint: { w: 1, h: 2 } }),
-  entry("prop_coffee_bar", "decor", "lounge", furniture("prop_coffee_bar_se"), "build.item.prop_coffee_bar", { unlockCoins: 200, footprint: { w: 1, h: 2 } }),
-  entry("prop_arcade", "decor", "lounge", furniture("prop_arcade_se"), "build.item.prop_arcade", { unlockCoins: 250 }),
-  entry("prop_cat_tree", "decor", "lounge", furniture("prop_cat_tree"), "build.item.prop_cat_tree", { unlockCoins: 120 }),
-  entry("prop_trophy_case", "decor", "lounge", furniture("prop_trophy_case_se"), "build.item.prop_trophy_case", { unlockCoins: 180 }),
-  entry("prop_divider", "decor", "lounge", furniture("prop_divider_se"), "build.item.prop_divider", { unlockCoins: 80, footprint: { w: 1, h: 2 } }),
-  entry("prop_aquarium", "decor", "lounge", furniture("prop_aquarium"), "build.item.prop_aquarium", { unlockCoins: 220 }),
-  entry("prop_vinyl_deck", "decor", "lounge", furniture("prop_vinyl_deck_se"), "build.item.prop_vinyl_deck", { unlockCoins: 190 }),
-  entry("prop_snack_bar", "decor", "lounge", furniture("prop_snack_bar_se"), "build.item.prop_snack_bar", { unlockCoins: 160 }),
-  entry("prop_bulletin_kiosk", "decor", "lounge", furniture("prop_bulletin_kiosk_se"), "build.item.prop_bulletin_kiosk", { unlockCoins: 140 }),
-  entry("prop_cafe", "decor", "lounge", furniture("prop_cafe"), "build.item.prop_cafe", { unlockCoins: 100 }),
+  entry("prop_sofa", "decor", "lounge", furniture("prop_sofa_se"), "build.item.prop_sofa", { footprint: { w: 1, h: 2 } }),
+  entry("prop_coffee_bar", "decor", "lounge", furniture("prop_coffee_bar_se"), "build.item.prop_coffee_bar", { footprint: { w: 1, h: 2 } }),
+  entry("prop_arcade", "decor", "lounge", furniture("prop_arcade_se"), "build.item.prop_arcade"),
+  entry("prop_cat_tree", "decor", "lounge", furniture("prop_cat_tree"), "build.item.prop_cat_tree"),
+  entry("prop_trophy_case", "decor", "lounge", furniture("prop_trophy_case_se"), "build.item.prop_trophy_case"),
+  entry("prop_divider", "decor", "lounge", furniture("prop_divider_se"), "build.item.prop_divider", { footprint: { w: 1, h: 2 } }),
+  entry("prop_aquarium", "decor", "lounge", furniture("prop_aquarium"), "build.item.prop_aquarium"),
+  entry("prop_vinyl_deck", "decor", "lounge", furniture("prop_vinyl_deck_se"), "build.item.prop_vinyl_deck"),
+  entry("prop_snack_bar", "decor", "lounge", furniture("prop_snack_bar_se"), "build.item.prop_snack_bar"),
+  entry("prop_bulletin_kiosk", "decor", "lounge", furniture("prop_bulletin_kiosk_se"), "build.item.prop_bulletin_kiosk"),
+  entry("prop_cafe", "decor", "lounge", furniture("prop_cafe"), "build.item.prop_cafe"),
   entry("prop_plant", "decor", "lounge", furniture("prop_plant"), "build.item.prop_plant"),
-  entry("prop_lantern", "decor", "lounge", furniture("prop_lantern"), "build.item.prop_lantern", { unlockCoins: 250 }),
+  entry("prop_lantern", "decor", "lounge", furniture("prop_lantern"), "build.item.prop_lantern"),
   // Floor tile paint brushes
   entry("tile_wood", "decor", "floors", tile("tile_wood"), "build.item.tile_wood", { mode: "tile" }),
   entry("tile_stone", "decor", "floors", tile("tile_stone"), "build.item.tile_stone", { mode: "tile" }),
@@ -150,6 +148,14 @@ export const DECOR_ASSET_IDS = [
   "prop_portal_arch",
 ] as const;
 export type AllowedDecorAssetId = (typeof DECOR_ASSET_IDS)[number];
+
+/**
+ * Decor that is room infrastructure rather than a catalog piece: the Coin Mint. It moves and rotates but is
+ * never removed, layouts and presets keep it, and it never counts toward the layout decor limit.
+ */
+export function isProtectedDecorAsset(assetId: string): boolean {
+  return assetId === COIN_MINT_ASSET_ID;
+}
 
 export function catalogItemFor(assetId: string): BuildCatalogItem | null {
   return BUILD_CATALOG.find((candidate) => candidate.assetId === assetId) ?? null;

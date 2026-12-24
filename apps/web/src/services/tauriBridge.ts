@@ -751,9 +751,13 @@ export function createTauriClient(): DaemonClient {
     deleteWhiteboardTask: (args) => tauriInvoke("delete_whiteboard_task", args),
     sendWhiteboardTasksToOwners: (args) => invokeFenced("send_whiteboard_tasks_to_owners", args),
     transitionWhiteboardTask: (args) => tauriInvoke("transition_whiteboard_task", args),
-    awardReward: (args) => tauriInvoke("award_reward", args),
     getFourLedgers: () => tauriInvoke("get_four_ledgers", NO_ARGS),
-    listRewardEvents: () => Promise.resolve([]),
+    getCoinState: () => tauriInvoke("get_coin_state", NO_ARGS),
+    collectMint: () => tauriInvoke("collect_mint", NO_ARGS),
+    giveTreat: (request) => tauriInvoke("give_treat", { seatId: request.seatId, treat: request.treat, note: request.note ?? null }),
+    undoTreat: (request) => tauriInvoke("undo_treat", request),
+    listTreats: (seatId, limit) => tauriInvoke("list_treats", { seatId, limit: limit ?? null }),
+    setCampusPresence: (visible) => tauriInvoke("set_campus_presence", { visible }),
     pickPromptFiles: async (target) => {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("pick_prompt_files", { expectedDaemonEpoch, target }, expectedDaemonEpoch);
@@ -857,6 +861,7 @@ export function createTauriClient(): DaemonClient {
         ...(options?.projectId !== undefined ? { projectId: options.projectId } : {}),
       }),
     applyBuildEdit: (edit) => tauriInvoke("apply_build_edit", { edit }),
+    importCampusLayout: (layout, maxCoins) => tauriInvoke("import_campus_layout", { layout, maxCoins }),
     undoBuildEdit: () => tauriInvoke("undo_build_edit", NO_ARGS),
     createProjectPod: async (draft, clientRequestId) => {
       assertValidProjectName(draft.name);

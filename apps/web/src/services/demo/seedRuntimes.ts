@@ -87,6 +87,8 @@ export function seedTestRunner(locale: Locale = "en"): SubagentSummary {
     statusLabel: translate(locale, "demo.subagent.testRunner.status"),
     activeTool: "shell",
     pendingApprovalCount: 1,
+    // Working, but held on its own approval (the shell command awaiting an answer).
+    lifecycleState: "running",
   };
 }
 
@@ -105,6 +107,7 @@ export function seedExploreScout(locale: Locale = "en"): SubagentSummary {
     statusLabel: translate(locale, "demo.subagent.exploreScout.status"),
     activeTool: "Grep",
     pendingApprovalCount: 0,
+    lifecycleState: "running",
   };
 }
 

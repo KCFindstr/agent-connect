@@ -90,9 +90,6 @@ pub struct GuildSettings {
     /// `None` = always awake unless manually put to sleep).
     #[serde(default = "default_stay_awake_minutes")]
     pub stay_awake_minutes: Option<u32>,
-    /// Guild-wide default schedule for agent auto wakes (off by default).
-    #[serde(default)]
-    pub auto_wake: crate::auto_wake::AutoWakeSettings,
     /// Monotonically incremented optimistic concurrency revision so stale clients cannot overwrite
     /// newer settings saved elsewhere.
     #[serde(default)]
@@ -119,7 +116,6 @@ impl Default for GuildSettings {
             default_models: Default::default(),
             preferred_user_name: String::new(),
             stay_awake_minutes: Some(DEFAULT_STAY_AWAKE_MINUTES),
-            auto_wake: crate::auto_wake::AutoWakeSettings::default(),
             revision: 0,
         }
     }
@@ -202,6 +198,9 @@ pub struct BuildUndoEntry {
     pub description: String,
     pub inverse: BuildEditRequest,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Coins this edit took from the total (purchases); an undo of it refunds them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coins_spent: Option<i64>,
 }
 
 pub const CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION: u32 = 1;
@@ -478,10 +477,20 @@ impl CampusLayoutExport {
         if self.schema_version != CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION {
             return Err(invalid("unsupported campus layout schema version"));
         }
-        if self.tiles.len() > MAX_LAYOUT_TILES || self.decor.len() > MAX_LAYOUT_DECOR {
+        // The Coin Mint is infrastructure: it never counts toward the decor cap, and a layout
+        // holds at most one.
+        let mints = self
+            .decor
+            .iter()
+            .filter(|obj| obj.asset_id == crate::coins::COIN_MINT_ASSET_ID)
+            .count();
+        if self.tiles.len() > MAX_LAYOUT_TILES || self.decor.len() - mints > MAX_LAYOUT_DECOR {
             return Err(invalid(
                 "layout must contain at most 4096 tiles and 256 decor objects",
             ));
+        }
+        if mints > 1 {
+            return Err(invalid("layout must contain at most one Coin Mint"));
         }
         let in_bounds = |gx, gz| {
             let bounds = LAYOUT_COORD_MIN..=LAYOUT_COORD_MAX;
@@ -594,7 +603,6 @@ impl StarterCampusSeed {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
-            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: false,
@@ -677,36 +685,6 @@ impl StarterCampusSeed {
                 metadata: meta("Guild Whiteboard"),
             },
             TownObject {
-                id: "obj-browser-bay-1".to_string(),
-                kind: StationKind::BrowserBay,
-                asset_id: "browser_bay".to_string(),
-                gx: 6,
-                gz: 2,
-                rot: 0,
-                project_id: Some(starter_project_id.clone()),
-                metadata: meta("Browser / CUA Bay"),
-            },
-            TownObject {
-                id: "obj-drawing-corner-1".to_string(),
-                kind: StationKind::DrawingCorner,
-                asset_id: "drawing_corner".to_string(),
-                gx: 7,
-                gz: 4,
-                rot: 0,
-                project_id: None,
-                metadata: meta("Drawing Corner"),
-            },
-            TownObject {
-                id: "obj-research-nook-1".to_string(),
-                kind: StationKind::ResearchNook,
-                asset_id: "research_nook".to_string(),
-                gx: 1,
-                gz: 6,
-                rot: 0,
-                project_id: None,
-                metadata: meta("Research Nook"),
-            },
-            TownObject {
                 id: "obj-quest-bell-1".to_string(),
                 kind: StationKind::QuestBell,
                 asset_id: "quest_bell".to_string(),
@@ -717,14 +695,14 @@ impl StarterCampusSeed {
                 metadata: meta("Guild Quest Bell"),
             },
             TownObject {
-                id: "obj-cafe-1".to_string(),
+                id: crate::coins::COIN_MINT_OBJECT_ID.to_string(),
                 kind: StationKind::Decor,
-                asset_id: "prop_cafe".to_string(),
-                gx: 7,
-                gz: 7,
+                asset_id: crate::coins::COIN_MINT_ASSET_ID.to_string(),
+                gx: 4,
+                gz: 0,
                 rot: 0,
                 project_id: None,
-                metadata: meta("Guild Café Table"),
+                metadata: meta("Coin Mint"),
             },
             TownObject {
                 id: "obj-plant-1".to_string(),
@@ -735,16 +713,6 @@ impl StarterCampusSeed {
                 rot: 0,
                 project_id: None,
                 metadata: meta("Sunlit Fern"),
-            },
-            TownObject {
-                id: "obj-lantern-1".to_string(),
-                kind: StationKind::Decor,
-                asset_id: "prop_lantern".to_string(),
-                gx: 8,
-                gz: 2,
-                rot: 0,
-                project_id: None,
-                metadata: meta("Warm Guild Lantern"),
             },
         ];
 

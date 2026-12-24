@@ -6,6 +6,7 @@ import { isWakeDebounceSeconds } from "./projectPatch";
  * so the whole Guildhouse is playable in the browser. Nothing leaves the page.
  */
 import {
+  COIN_MINT_ASSET_ID,
   MAX_ARTIFACT_MENTIONS,
   MAX_ATTRIBUTED_BLOCKS,
   MAX_ATTRIBUTED_BLOCK_BYTES,
@@ -18,6 +19,8 @@ import type {
   ArtifactMention,
   AttributedContextBlock,
   BuildEditRequest,
+  BuildUndoEntry,
+  CampusLayoutExport,
   DerivedAnimationState,
   HarnessHealth,
   OperationAdmissionAck,
@@ -39,6 +42,7 @@ import type {
 
 import { APP_INFO } from "../app/appInfo";
 import { readDemoArtifact } from "./demo/demoArtifactContent";
+import { daemonTreatDetail } from "../features/activity/activityUtils";
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
 import { projectCoordinator } from "../stores/selectors";
@@ -46,9 +50,33 @@ import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
 import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
-import { awardDemoReward, createDemoTask, deleteDemoTask, demoWhiteboard, postDemoWhiteboard, sendDemoTasksToOwners, transitionDemoTask, updateDemoTask } from "./demo/boards";
+import {
+  createDemoTask,
+  deleteDemoTask,
+  demoTreatNoticePostId,
+  demoWhiteboard,
+  postDemoTreatNotice,
+  postDemoWhiteboard,
+  retractDemoNotice,
+  sendDemoTasksToOwners,
+  transitionDemoTask,
+  updateDemoTask,
+} from "./demo/boards";
 import { applyDemoBuildEdit } from "./demo/buildEdits";
-import { POD_CORE, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
+import { layoutImportDiff } from "../features/build-mode/layoutDiff";
+import { projectBuildEdit } from "./buildProjection";
+import type { DemoPurchase } from "./demo/coins";
+import {
+  accrueDemoMint,
+  collectDemoMint,
+  demoCoinState,
+  demoMintRates,
+  giveDemoTreat,
+  refundDemoPurchase,
+  settleDemoFurniture,
+  undoDemoTreat,
+} from "./demo/coins";
+import { DEMO_EPOCH, POD_CORE, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
 import { demoChatHistoryAround, searchDemoHistory } from "./demo/search";
 import { createDemoAttachments, demoAttachmentSupport } from "./demo/attachments";
@@ -71,6 +99,8 @@ import type { DaemonClient, TransportCapabilities } from "./types";
 import { detectExternalHtmlUrls, isArtifactMentionList } from "./wireGuards";
 
 const LATENCY_MS = typeof window === "undefined" ? 0 : 120;
+/** Demo stand-in for the daemon's periodic Mint flush. */
+const COIN_FLUSH_MS = 15_000;
 const PAIRING_TTL_SECS = 300;
 const MIN_PASSPHRASE_LENGTH = 6;
 
@@ -612,10 +642,15 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     steeredOperations.get(operationId)?.forEach((id) => actions.settleOperation(id, completed));
     steeredOperations.delete(operationId);
   };
-  const scheduler = new DemoScheduler(world, emitter, () => queueMicrotask(reconcileQueue),
+  const scheduler = new DemoScheduler(world, emitter, () => {
+    // Credit the old minting rates up to this change before the new ones take over.
+    accrueDemoMint(world.coins, world.snapshot);
+    queueMicrotask(reconcileQueue);
+  },
     (operationId) => settleOperation(operationId, true));
   const ctx: SandboxContext = { world, scheduler, emitter };
   let ambientTimer: ReturnType<typeof setInterval> | null = null;
+  let coinTimer: ReturnType<typeof setInterval> | null = null;
   let ambientTick = 0;
   let settingsChangedAgain = false;
   let demoBtwSeq = 0;
@@ -651,9 +686,89 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     emitSeedHints(state.locale);
   });
 
+  /** Pushes the coin snapshot to the UI and returns it (the daemon fires `coins_updated` on every change). */
+  const emitCoins = () => {
+    const state = demoCoinState(world.coins, world.snapshot);
+    emitter.emit({ kind: "coins_updated", daemonEpoch: DEMO_EPOCH, state: cloneOut(state) });
+    return state;
+  };
+  let lastMintRate = -1;
+  let lastCoinFlushMs = 0;
+  /**
+   * Like the daemon's 1 s ticker: accrue every tick (and whenever the room's work changes, see the
+   * scheduler hook), but only re-send when the minting rate changes, and on a periodic flush.
+   */
+  const tickCoins = (): void => {
+    const now = Date.now();
+    accrueDemoMint(world.coins, world.snapshot, now);
+    const rate = [...demoMintRates(world.snapshot).values()].reduce((sum, value) => sum + value, 0);
+    if (rate === lastMintRate && now - lastCoinFlushMs < COIN_FLUSH_MS) return;
+    lastMintRate = rate;
+    lastCoinFlushMs = now;
+    emitCoins();
+  };
+
   const logActivity = (input: RecordDemoActivityInput): void => {
     const { next } = recordDemoActivity(world.activity, emitter, input, world.settings.activityRetention);
     world.activity = next;
+  };
+
+  /**
+   * Applies a room change and settles its furniture together, all or nothing: when the coins fall short
+   * (or the Mint would go) the room is put back and the tray keeps its split.
+   */
+  const commitSettledBuild = (apply: () => BuildUndoEntry, maxCoins?: number): BuildUndoEntry => {
+    const before = world.snapshot;
+    const applied = apply();
+    let purchase: DemoPurchase;
+    try {
+      const settled = settleDemoFurniture(world.coins, before, world.snapshot, world.settings.creativeUnlockAll, Date.now(), maxCoins);
+      world.snapshot = settled.snapshot;
+      purchase = settled.purchase;
+    } catch (error) {
+      world.snapshot = before;
+      world.undoOrphanedSnapshots.delete(applied.undoId);
+      throw error;
+    }
+    const undo = purchase.coins > 0 ? { ...applied, coinsSpent: purchase.coins } : applied;
+    if (purchase.assets.length > 0) world.coins.purchases.set(undo.undoId, purchase);
+    world.undoStack.push(undo);
+    scheduler.emitSnapshot();
+    emitCoins();
+    return undo;
+  };
+
+  /** One transaction for a whole layout, like `import_campus_layout`: one undo entry, nothing applied on a refusal. */
+  const importDemoLayout = (layout: CampusLayoutExport): BuildUndoEntry => {
+    if (layout.schemaVersion !== 1) throw new DaemonClientError("INVALID_INPUT", "unsupported campus layout schema version");
+    if (layout.decor.filter((object) => object.assetId !== COIN_MINT_ASSET_ID).length > 256) {
+      throw new DaemonClientError("INVALID_INPUT", "layout must contain at most 256 decor objects");
+    }
+    let next = world.snapshot;
+    const inverses: BuildEditRequest[] = [];
+    for (const edit of layoutImportDiff(world.snapshot, layout)) {
+      const step = projectBuildEdit(next, edit);
+      next = step.snapshot;
+      inverses.unshift(step.undo.inverse);
+    }
+    world.snapshot = next;
+    return {
+      undoId: randomId("undo"),
+      description: "Import campus layout",
+      inverse: { kind: "batch", label: "Undo campus layout import", edits: inverses },
+      createdAt: new Date().toISOString(),
+    };
+  };
+
+  const logBuildEdit = (projectId: ProjectId | null, description: string): void => {
+    const isZh = useLocaleStore.getState().locale === "zh-CN";
+    logActivity({
+      kind: "build_edited",
+      projectId,
+      seatId: null,
+      title: isZh ? "调整了公会小屋布置" : "Updated Guildhouse layout",
+      detail: description || null,
+    });
   };
 
   const resolveOperationSeat = (request: OperationAdmissionRequest): SeatId | null => {
@@ -937,6 +1052,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     scheduler.after(60, () => {
       emitSeedHints(useLocaleStore.getState().locale);
     });
+    coinTimer ??= setInterval(tickCoins, 1_000);
     ambientTimer ??= setInterval(() => {
       ambientTick += 1;
       const locale = useLocaleStore.getState().locale;
@@ -1902,25 +2018,32 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         });
         return task;
       }),
-    awardReward: (args) =>
-      respond(() => {
-        const reward = awardDemoReward(ctx, args);
-        const seat = world.snapshot.seats.find((candidate) => candidate.seatId === reward.seatId);
-        const seatName = seat?.displayName ?? reward.seatId;
-        const isZh = useLocaleStore.getState().locale === "zh-CN";
-        logActivity({
-          kind: "reward_granted",
-          projectId: seat?.projectId ?? null,
-          seatId: reward.seatId,
-          title: isZh
-            ? `向 ${seatName} 发放了 ${reward.amount} 枚公会金币`
-            : `Awarded ${reward.amount} Guild Coins to ${seatName}`,
-          detail: reward.note?.trim() || reward.snackType,
-        });
-        return reward;
-      }),
     getFourLedgers: () => respond(() => world.ledgers),
-    listRewardEvents: () => respond(() => world.rewardEvents),
+    getCoinState: () => respond(() => demoCoinState(world.coins, world.snapshot)),
+    collectMint: () =>
+      respond(() => {
+        const result = collectDemoMint(world.coins, world.snapshot);
+        emitCoins();
+        return result;
+      }),
+    giveTreat: (request) =>
+      respond(() => {
+        const seat = requireSeat(ctx, request.seatId);
+        const treat = giveDemoTreat(world.coins, world.snapshot, request);
+        emitter.emit({ kind: "treat_given", daemonEpoch: DEMO_EPOCH, treat: cloneOut(treat) });
+        emitCoins();
+        logActivity({ kind: "treat_given", projectId: seat.projectId, seatId: seat.seatId, title: "Treat given", detail: daemonTreatDetail(treat.treat, treat.coins) });
+        postDemoTreatNotice(ctx, treat, seat);
+        return treat;
+      }),
+    undoTreat: ({ treatId }) =>
+      respond(() => {
+        undoDemoTreat(world.coins, treatId);
+        retractDemoNotice(ctx, demoTreatNoticePostId(treatId));
+        return emitCoins();
+      }),
+    listTreats: (seatId, limit) => respond(() => world.coins.treats.filter((treat) => treat.seatId === seatId).slice(0, limit ?? 50)),
+    setCampusPresence: () => respond(() => undefined),
     queryUsage: (query) => respond(() => history.queryUsage(query)),
     listTurns: (query) => respond(() => history.listTurns(query)),
     turnStats: (query) => respond(() => history.turnStats(query)),
@@ -1942,20 +2065,17 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     getSeatBriefing: (seatId) => respond(() => history.getSeatBriefing(seatId)),
     readTurnTranscript: (query) => respond(() => history.readTurnTranscript(query)),
     listActivity: (options) => respond(() => queryDemoActivity(world.activity, options)),
-    applyBuildEdit: (edit) =>
+    applyBuildEdit: (request) =>
       respond(() => {
-        const projectId = buildEditProjectId(edit);
-        const undo = applyDemoBuildEdit(world, edit);
-        world.undoStack.push(undo);
-        scheduler.emitSnapshot();
-        const isZh = useLocaleStore.getState().locale === "zh-CN";
-        logActivity({
-          kind: "build_edited",
-          projectId,
-          seatId: null,
-          title: isZh ? "调整了公会小屋布置" : "Updated Guildhouse layout",
-          detail: undo.description || null,
-        });
+        const projectId = buildEditProjectId(request);
+        const undo = commitSettledBuild(() => applyDemoBuildEdit(world, request));
+        logBuildEdit(projectId, undo.description);
+        return undo;
+      }),
+    importCampusLayout: (layout, maxCoins) =>
+      respond(() => {
+        const undo = commitSettledBuild(() => importDemoLayout(layout), maxCoins);
+        logBuildEdit(null, undo.description);
         return undo;
       }),
     undoBuildEdit: (expectedUndoId) =>
@@ -1965,10 +2085,20 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         if (last) {
           const projectId = buildEditProjectId(last.inverse);
           const priorOrphaned = world.undoOrphanedSnapshots.get(last.undoId);
-          applyDemoBuildEdit(world, last.inverse, priorOrphaned);
+          const inverse = last.inverse;
+          if (inverse.kind === "batch" && (inverse.edits.length === 0 || inverse.edits.length > 256)) {
+            // A whole-layout import undoes in one step, however many edits it took.
+            world.snapshot = inverse.edits.reduce((room, edit) => projectBuildEdit(room, edit).snapshot, world.snapshot);
+          } else {
+            applyDemoBuildEdit(world, inverse, priorOrphaned);
+          }
           world.undoStack.pop();
           world.undoOrphanedSnapshots.delete(last.undoId);
+          const purchase = world.coins.purchases.get(last.undoId);
+          if (purchase) refundDemoPurchase(world.coins, purchase);
+          world.coins.purchases.delete(last.undoId);
           scheduler.emitSnapshot();
+          emitCoins();
           const isZh = useLocaleStore.getState().locale === "zh-CN";
           logActivity({
             kind: "build_edited",
@@ -2175,6 +2305,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       unsubscribeLocale();
       if (ambientTimer !== null) clearInterval(ambientTimer);
       ambientTimer = null;
+      if (coinTimer !== null) clearInterval(coinTimer);
+      coinTimer = null;
       actions.dispose();
       scheduler.dispose();
       emitter.clear();

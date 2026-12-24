@@ -1,4 +1,5 @@
-import type { SeatInstance } from "@acr/shared-types";
+import type { SeatInstance, TreatKind } from "@acr/shared-types";
+import { TREAT_KINDS } from "@acr/shared-types";
 import { OctagonX } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -6,10 +7,12 @@ import { createPortal } from "react-dom";
 
 import { isImeComposing, useFocusScopeStore, useRegisterFocusScope } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { useRuntime, useSeat, useUiStore, type UiState } from "../../stores";
+import { useCoinBalance, useCoinStore, useRuntime, useSeat, useUiStore, type UiState } from "../../stores";
+import { reportError } from "../../stores/guild/support";
 import { INSPECTOR_TABS } from "../../stores/uiStore";
-import { cx } from "../../ui";
+import { GuildAssetIcon, TREAT_VISUALS, cx, pushToast, treatShortfall } from "../../ui";
 import { INSPECTOR_NAVIGATION } from "./inspectorNavigation";
+import { useSendTreat } from "./TreatTab";
 import { useSeatControls } from "./useSeatControls";
 
 const MARGIN_PX = 8;
@@ -34,6 +37,8 @@ function SeatContextMenuBody({ request, seat }: { request: SeatContextRequest; s
   const close = useUiStore((state) => state.closeSeatContextMenu);
   const openInspector = useUiStore((state) => state.openInspector);
   const currentTab = useUiStore((state) => (state.selectedSeatId === seat.seatId ? state.inspectorTab : null));
+  const balance = useCoinBalance();
+  const { busy, send } = useSendTreat(seat);
   const menuRef = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
   const modalOpen = useFocusScopeStore((state) => state.stack.some((entry) => entry.scope === "modal"));
@@ -85,6 +90,21 @@ function SeatContextMenuBody({ request, seat }: { request: SeatContextRequest; s
       window.removeEventListener("blur", close);
     };
   }, [request, close]);
+
+  // One click sends; the toast carries the short Undo.
+  const sendTreat = async (treat: TreatKind): Promise<void> => {
+    close();
+    const record = await send(treat);
+    if (!record) return;
+    const text = t("treat.sent", { treat: t(TREAT_VISUALS[treat].labelKey), name: seat.displayName });
+    pushToast({
+      tone: "success",
+      title: text,
+      replaceKey: `treat:${record.treatId}`,
+      actionLabel: t("treat.undo"),
+      onClick: () => void useCoinStore.getState().undoTreat(record.treatId).catch((error: unknown) => reportError(error, seat.displayName)),
+    });
+  };
 
   const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (event.key === "Tab") {
@@ -138,6 +158,28 @@ function SeatContextMenuBody({ request, seat }: { request: SeatContextRequest; s
           </button>
         );
       })}
+      <div role="separator" className="pcr-menu-separator" />
+      <div role="group" aria-label={t("treat.give")} className="flex items-center justify-between gap-1 px-1.5 py-0.5">
+        {TREAT_KINDS.map((treat) => {
+          const short = treatShortfall(treat, balance);
+          const name = t(TREAT_VISUALS[treat].labelKey);
+          const hint = short > 0 ? `${name}: ${t("treat.short", { coins: short })}` : name;
+          return (
+            <button
+              key={treat}
+              type="button"
+              role="menuitem"
+              aria-label={hint}
+              title={hint}
+              disabled={short > 0 || busy !== null}
+              className="pcr-menu-item grid flex-1 place-items-center px-1 py-1 disabled:opacity-45"
+              onClick={() => void sendTreat(treat)}
+            >
+              <GuildAssetIcon name={TREAT_VISUALS[treat].icon} size={20} />
+            </button>
+          );
+        })}
+      </div>
       <div role="separator" className="pcr-menu-separator" />
       <button
         type="button"

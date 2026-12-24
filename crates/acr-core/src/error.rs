@@ -33,6 +33,9 @@ pub enum RejectionCode {
     RevisionConflict,
     InvalidPersona,
     SeatNotFound,
+    InsufficientCoins,
+    /// A layout import would charge more than the total the user confirmed.
+    PriceChanged,
     InvalidStateTransition,
     InvalidInput,
     IdempotencyConflict,

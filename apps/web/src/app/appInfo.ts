@@ -34,6 +34,11 @@ export const APP_INFO = Object.freeze({
       license: "CC BY-NC-SA 4.0",
       url: "https://github.com/lokicorvus/crosspet",
     }),
+    deepSeekSheet: Object.freeze({
+      name: "codex-deepseek-pet",
+      author: "YunYueSama",
+      url: "https://github.com/YunYueSama/codex-deepseek-pet",
+    }),
   }),
 });
 

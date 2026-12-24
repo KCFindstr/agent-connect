@@ -52,6 +52,8 @@ const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {
   REVISION_CONFLICT: true,
   INVALID_PERSONA: true,
   SEAT_NOT_FOUND: true,
+  INSUFFICIENT_COINS: true,
+  PRICE_CHANGED: true,
 };
 
 export function isRejectionCode(value: unknown): value is RejectionCode {

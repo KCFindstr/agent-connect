@@ -20,6 +20,7 @@ import type {
 
 import type { FourLedgersSnapshot } from "../services";
 import type { SeatCampusAction } from "./agentActions";
+import type { MintCardSeat } from "./coins/mintCard";
 import type { FurnitureActionId } from "./functionalFurniture";
 import type { RugResizeEdge, RugResizeHandleId } from "./rugResize";
 
@@ -898,9 +899,42 @@ export interface BuildActionsOverlayItem extends OverlayItemBase {
   sendsToStorage: boolean;
   /** True when targeting a Project Carpet (`rug_pod`): omits Rotate/Flip actions (drag edges to resize). */
   isCarpet?: boolean;
+  /** False for protected infrastructure (the Coin Mint): it moves and turns, but has no remove action. */
+  canRemove: boolean;
+}
+
+/** Gold coin bubble above the Coin Mint once 300 coins wait (click to collect). */
+export interface CoinBubbleOverlayItem extends OverlayItemBase {
+  kind: "coin_bubble";
+  objectId: ObjectId;
+}
+
+/** Card under the hovered Coin Mint (or its bubble): coins waiting and who minted them. */
+export interface MintTipOverlayItem extends OverlayItemBase {
+  kind: "mint_tip";
+  objectId: ObjectId;
+  /** The room's seats, so the card can name and draw whoever the coins belong to. */
+  seats: MintCardSeat[];
+}
+
+/** Small floating screen above an arcade machine with a match (or a short cancelled note). */
+export interface ArcadeScreenOverlayItem extends OverlayItemBase {
+  kind: "arcade_screen";
+  objectId: ObjectId;
+  cancelled: boolean;
+}
+
+/** Tip under a hovered arcade machine: its best score, and that a click shows the best five. */
+export interface ArcadeTipOverlayItem extends OverlayItemBase {
+  kind: "arcade_tip";
+  objectId: ObjectId;
 }
 
 export type ProjectedOverlayItem =
+  | CoinBubbleOverlayItem
+  | MintTipOverlayItem
+  | ArcadeScreenOverlayItem
+  | ArcadeTipOverlayItem
   | NameplateOverlayItem
   | BubbleOverlayItem
   | ApprovalSealOverlayItem
@@ -960,6 +994,10 @@ export interface CampusActionCallbacks {
   onHoverChange?: (hit: CampusHitResult | null) => void;
   onCameraChange?: (view: CameraViewState) => void;
   onRendererStatusChange?: (status: RendererStatus) => void;
+  /** The Coin Mint was clicked outside Build Mode (collect its tray). */
+  onCollectMint?: (objectId: ObjectId) => void;
+  /** An arcade machine was clicked outside Build Mode (open its larger view or best scores). */
+  onOpenArcade?: (objectId: ObjectId) => void;
 }
 
 export type CampusEngineCommand =

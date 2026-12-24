@@ -1,0 +1,51 @@
+{
+  "welcomeGift": 3600,
+  "mintCoinsPerSecond": 1,
+  "mintIdleCutoffSecs": 600,
+  "mintFlushSecs": 60,
+  "bubbleThreshold": 300,
+  "mintAssetId": "coin_mint",
+  "mintFootprint": { "w": 2, "h": 1 },
+  "pocketMoney": { "coins": 200, "intervalSecs": 18000, "perMintLevel": 30 },
+  "treatUndoSecs": 60,
+  "treats": {
+    "headpat": 0,
+    "honey_scone": 300,
+    "mana_parfait": 1200,
+    "mvp_trophy": 3600
+  },
+  "outings": {
+    "coffee": 50,
+    "gift": 60,
+    "arcade": 50,
+    "longTurnSecs": 600,
+    "idleCooldownSecs": 1800,
+    "presenceLeaseSecs": 75,
+    "walkAllowanceSecs": 6,
+    "coffeeSecs": 25,
+    "maxSpectators": 2
+  },
+  "arcade": {
+    "matchSecs": 45,
+    "boardSize": 5
+  },
+  "furniturePrices": {
+    "prop_lantern": 900,
+    "prop_divider": 1200,
+    "prop_cafe": 1800,
+    "prop_cat_tree": 2700,
+    "prop_sofa": 3600,
+    "prop_bulletin_kiosk": 3600,
+    "prop_snack_bar": 4500,
+    "browser_bay": 4500,
+    "research_nook": 4500,
+    "prop_vinyl_deck": 5400,
+    "prop_trophy_case": 5400,
+    "drawing_corner": 5400,
+    "prop_coffee_bar": 7200,
+    "prop_server_rack": 7200,
+    "prop_aquarium": 9000,
+    "prop_arcade": 10800,
+    "prop_portal_arch": 21600
+  }
+}

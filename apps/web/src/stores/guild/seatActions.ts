@@ -1,4 +1,4 @@
-/** Approvals & questions, per-seat modes, pause / sleep / interrupt, and Guild Master rewards. */
+/** Approvals & questions, per-seat modes, pause / sleep / interrupt, and seat relocation. */
 import type {
   ApprovalDecisionRequest,
   ApprovalId,
@@ -29,7 +29,7 @@ import { assignmentFor } from "../../persona/personaModel";
 import { usePersonaStore } from "../../persona/personaStore";
 import { DEFAULT_PERSONA_ID } from "../../persona/presets";
 import type { PersonaStrength } from "../../persona/types";
-import { fireRewardBurst, pushToast } from "../../ui";
+import { pushToast } from "../../ui";
 import type { PortraitFamily } from "../../ui/lib/assets";
 import { resolvePortraitFamily, seatVisualFamily } from "../../ui/lib/assets";
 import { selectConfirmedRemotePolicy, selectConfirmedRequireStepUp } from "../companionConfigStore";
@@ -44,7 +44,7 @@ import {
   viewMatchesApproval,
 } from "../selectors";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
-import { captureScopeOrigin, getClient, isScopeOriginActive, mergeThreads, mergeRewardEvents, reportError, upsertThreadEntry } from "./support";
+import { captureScopeOrigin, getClient, isScopeOriginActive, mergeThreads, reportError, upsertThreadEntry } from "./support";
 import type { ApprovalDecisionInput, GuildSeatActions } from "./types";
 import { playSound } from "../soundChoices";
 
@@ -402,42 +402,6 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
     },
 
-    awardReward: async (seatId, input) => {
-      const seat = findSeat(get().snapshot, seatId);
-      const origin = captureScopeOrigin(get);
-      const originCredGen = getCompanionCredGen();
-      try {
-        const event = await origin.client.awardReward({ seatId, ...input });
-        const currentEpoch = get().confirmedEpoch;
-        const sameCredentialSameEpoch =
-          getClient() === origin.client &&
-          get().connectionState !== "unauthorized" &&
-          (origin.client.mode !== "companion" || getCompanionCredGen() === originCredGen) &&
-          (currentEpoch === null || currentEpoch === origin.epoch);
-        if (!sameCredentialSameEpoch) return null;
-        const exactScope = isScopeOriginActive(get, origin);
-        set((state) => {
-          const localRewardEvents = mergeRewardEvents(state.localRewardEvents, [event]);
-          return {
-            localRewardEvents,
-            ledgers: state.ledgers
-              ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, localRewardEvents) }
-              : state.ledgers,
-            ...(exactScope ? { pendingCelebrations: [...state.pendingCelebrations, seatId] } : {}),
-          };
-        });
-        // Keep seat burst / chime / refresh gated to the exact originating scope (R12 P2 #1).
-        if (!exactScope) return event;
-        fireRewardBurst({ snackType: event.snackType, amount: event.amount, recipientName: seat?.displayName ?? null });
-        playSound("reward");
-        if (origin.client.mode !== "demo") void get().refreshLedgers();
-        return event;
-      } catch (error) {
-        if (isScopeOriginActive(get, origin)) reportError(error);
-        return null;
-      }
-    },
-
     relocateSeat: async (request) => {
       if (!capable("seatRelocation", translateCurrent("dragGuard.operation"))) return false;
       const pod = findPod(get().snapshot, request.targetProjectId);
@@ -516,6 +480,10 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       } finally {
         usePersonaStore.getState().holdAvatar(seatId, false);
       }
+    },
+    setSeatAutoWake: async (seatId, autoWake) => {
+      if (!capable("seatLifecycle", translateCurrent("autoWake.title"))) return false;
+      return optimisticSeat(seatId, { autoWake }, (client) => client.updateSeat(seatId, { autoWake }));
     },
     retireSeat: async (seatId) => (await manageSeats((client) => client.retireSeat(seatId))) !== null,
     listRetiredSeats: async (projectId) =>

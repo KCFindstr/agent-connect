@@ -1714,6 +1714,42 @@ impl Fixture {
 
     /// A second project: its carpet at (20, 20) with a bay on it, a shared sofa standing on that
     /// carpet, and one active seat copied from GPT's.
+    /// Adds the shared research nook and cafe table that the starter campus no longer places.
+    async fn shared_furniture(&self) {
+        for (id, kind, asset, gx, gz, metadata) in [
+            (
+                "obj-research-nook-1",
+                "research_nook",
+                "research_nook",
+                1,
+                6,
+                r#"{"label":"Research Nook"}"#,
+            ),
+            (
+                "obj-cafe-1",
+                "decor",
+                "prop_cafe",
+                7,
+                7,
+                r#"{"label":"Guild Caf\u00e9 Table"}"#,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+                 VALUES (?, ?, ?, ?, ?, 0, NULL, ?)",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(asset)
+            .bind(gx)
+            .bind(gz)
+            .bind(metadata)
+            .execute(self.daemon.db_pool())
+            .await
+            .unwrap();
+        }
+    }
+
     async fn other_pod(&self) {
         let pool = self.daemon.db_pool();
         sqlx::query(
@@ -1815,6 +1851,7 @@ fn agent<'a>(outcome: &'a McpToolOutcome, seat: &str) -> &'a serde_json::Value {
 #[tokio::test]
 async fn other_agents_read_what_was_said_emoted_and_walked() {
     let fixture = boot().await;
+    fixture.shared_furniture().await;
     let said = json!({ "text": "Coffee?", "emotion": "happy" });
     assert!(!fixture.tool("world_speak", said).await.denied);
     assert!(
@@ -1962,6 +1999,7 @@ async fn campus_scope_follows_the_guild_setting() {
 #[tokio::test]
 async fn agents_walk_to_shared_furniture_but_never_onto_another_carpet() {
     let fixture = boot().await;
+    fixture.shared_furniture().await;
     fixture.other_pod().await;
     let look = fixture.tool("world_look", json!({})).await;
     let shared = look.structured_content["sharedFurniture"]

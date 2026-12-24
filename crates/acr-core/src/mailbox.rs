@@ -1,0 +1,449 @@
+//! Agent mailbox: non-essential notices (treats, headpats, peer gifts, arcade records) that land
+//! in the recipient's mailbox and as a notice on the project Whiteboard (GitHub issue #32).
+//!
+//! Notices never wake, steer or queue a turn. Agents read them with `world_read_mailbox`, and
+//! every `acr_world` tool reply carries a short reminder while unread notices remain.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::coins::TreatKind;
+use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::ids::{ProjectId, SeatId};
+use crate::prompt_templates::normalize_locale;
+
+/// Oldest items beyond this many per seat are pruned on insert.
+pub const MAILBOX_RETENTION_PER_SEAT: i64 = 500;
+pub const MAILBOX_DEFAULT_LIMIT: u32 = 20;
+pub const MAILBOX_MAX_LIMIT: u32 = 50;
+const CURSOR_PREFIX: &str = "mbx1_";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxKind {
+    TreatReceived,
+    HeadpatReceived,
+    PeerGiftReceived,
+    ArcadeRecord,
+}
+
+impl MailboxKind {
+    pub const ALL: [MailboxKind; 4] = [
+        MailboxKind::TreatReceived,
+        MailboxKind::HeadpatReceived,
+        MailboxKind::PeerGiftReceived,
+        MailboxKind::ArcadeRecord,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TreatReceived => "treat_received",
+            Self::HeadpatReceived => "headpat_received",
+            Self::PeerGiftReceived => "peer_gift_received",
+            Self::ArcadeRecord => "arcade_record",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == raw)
+    }
+
+    /// The notice a user treat makes: headpats have their own kind.
+    pub fn for_treat(treat: TreatKind) -> Self {
+        if treat == TreatKind::Headpat {
+            Self::HeadpatReceived
+        } else {
+            Self::TreatReceived
+        }
+    }
+}
+
+/// A notice to deliver. Names and the project are resolved from the recipient's seat when it is
+/// written, so a notice for a seat that is gone is dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewNotice {
+    pub recipient_seat_id: SeatId,
+    pub kind: MailboxKind,
+    /// What the notice is about (the treat id for treats), so an undo can retract it.
+    pub source_ref: Option<String>,
+    /// Kind-specific camelCase facts: `treatId`, `treatKind`, `coins`, `note`, `senderSeatId`,
+    /// `outingId`, `objectId`, `score`, `previousBest`.
+    pub metadata: Map<String, Value>,
+}
+
+impl NewNotice {
+    pub fn treat(
+        seat_id: &str,
+        treat_id: &str,
+        treat: TreatKind,
+        coins: i64,
+        note: Option<&str>,
+    ) -> Self {
+        let mut metadata = Map::new();
+        metadata.insert("treatId".into(), treat_id.into());
+        metadata.insert("treatKind".into(), treat.as_str().into());
+        metadata.insert("coins".into(), coins.into());
+        metadata.insert("note".into(), note.map_or(Value::Null, Value::from));
+        Self {
+            recipient_seat_id: seat_id.to_owned(),
+            kind: MailboxKind::for_treat(treat),
+            source_ref: Some(treat_id.to_owned()),
+            metadata,
+        }
+    }
+
+    pub fn peer_gift(recipient: &str, sender: &str, outing_id: &str, object_id: &str) -> Self {
+        let mut metadata = Map::new();
+        metadata.insert("senderSeatId".into(), sender.into());
+        metadata.insert("outingId".into(), outing_id.into());
+        metadata.insert("objectId".into(), object_id.into());
+        Self {
+            recipient_seat_id: recipient.to_owned(),
+            kind: MailboxKind::PeerGiftReceived,
+            source_ref: Some(outing_id.to_owned()),
+            metadata,
+        }
+    }
+
+    pub fn arcade_record(
+        seat_id: &str,
+        outing_id: &str,
+        object_id: &str,
+        score: i64,
+        previous_best: i64,
+    ) -> Self {
+        let mut metadata = Map::new();
+        metadata.insert("outingId".into(), outing_id.into());
+        metadata.insert("objectId".into(), object_id.into());
+        metadata.insert("score".into(), score.into());
+        metadata.insert("previousBest".into(), previous_best.into());
+        Self {
+            recipient_seat_id: seat_id.to_owned(),
+            kind: MailboxKind::ArcadeRecord,
+            source_ref: Some(outing_id.to_owned()),
+            metadata,
+        }
+    }
+}
+
+/// The notice part of a Whiteboard post (`whiteboard_posts.notice_json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhiteboardNotice {
+    pub kind: MailboxKind,
+    pub recipient_seat_id: SeatId,
+    pub recipient_name: String,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+/// One mailbox item as `world_read_mailbox` returns it (snake_case, like the tool's arguments).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxItem {
+    pub id: String,
+    pub kind: MailboxKind,
+    pub title: String,
+    pub body: String,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    /// When it was read, after this call's `mark_read` step.
+    pub read_at: Option<DateTime<Utc>>,
+    /// Whether it was unread before this call.
+    pub unread: bool,
+    pub project_id: Option<ProjectId>,
+    pub whiteboard_post_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxQuery {
+    pub unread_only: bool,
+    pub kind: Option<MailboxKind>,
+    pub limit: u32,
+    /// Only items older than this `seq` (decoded from the opaque cursor).
+    pub before_seq: Option<i64>,
+    pub mark_read: bool,
+}
+
+impl Default for MailboxQuery {
+    fn default() -> Self {
+        Self {
+            unread_only: true,
+            kind: None,
+            limit: MAILBOX_DEFAULT_LIMIT,
+            before_seq: None,
+            mark_read: true,
+        }
+    }
+}
+
+/// One newest-first page of the mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxPage {
+    pub items: Vec<MailboxItem>,
+    /// Unread items left in the whole mailbox after this call.
+    pub unread_count: i64,
+    /// Items matching `unread_only` and `kind` across all pages, counted before `mark_read`
+    /// and ignoring the cursor.
+    pub total_matching: i64,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// What writing one notice produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeDelivery {
+    pub item: MailboxItem,
+    pub post: Option<crate::whiteboard::WhiteboardPost>,
+}
+
+/// What an undo removed: the projects whose Whiteboards changed and the seats whose mailboxes did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoticeRetraction {
+    pub project_ids: Vec<ProjectId>,
+    pub seat_ids: Vec<SeatId>,
+    pub post_ids: Vec<String>,
+    pub item_ids: Vec<String>,
+}
+
+pub fn encode_cursor(seq: i64) -> String {
+    format!("{CURSOR_PREFIX}{seq}")
+}
+
+/// Decodes a cursor from [`encode_cursor`], rejecting anything else.
+pub fn decode_cursor(raw: &str) -> CoreResult<i64> {
+    raw.strip_prefix(CURSOR_PREFIX)
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<i64>().ok())
+        .filter(|seq| (1..=crate::ids::MAX_SAFE_JS_INT).contains(seq))
+        .ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "invalid mailbox cursor: pass next_cursor from an earlier world_read_mailbox reply",
+            )
+        })
+}
+
+/// Mailbox and Whiteboard text for a notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeText {
+    /// Mailbox title, addressed to the recipient.
+    pub title: String,
+    /// Mailbox body.
+    pub body: String,
+    /// Whiteboard fallback text for search and for apps that predate notices.
+    pub content_md: String,
+}
+
+/// Names a notice mentions.
+pub struct NoticeNames<'a> {
+    pub user: &'a str,
+    pub recipient: &'a str,
+    pub sender: Option<&'a str>,
+}
+
+fn treat_label(treat: Option<&str>, zh: bool) -> &'static str {
+    match (treat, zh) {
+        (Some("mana_parfait"), false) => "Mana Parfait",
+        (Some("mvp_trophy"), false) => "MVP Trophy",
+        (Some("headpat"), false) => "Headpat",
+        (_, false) => "Honey Scone",
+        (Some("mana_parfait"), true) => "魔力芭菲",
+        (Some("mvp_trophy"), true) => "MVP 奖杯",
+        (Some("headpat"), true) => "摸摸头",
+        (_, true) => "蜂蜜司康",
+    }
+}
+
+/// Renders a notice in the Guild's language.
+pub fn render_notice_text(
+    locale: &str,
+    kind: MailboxKind,
+    names: &NoticeNames<'_>,
+    metadata: &Map<String, Value>,
+) -> NoticeText {
+    let zh = normalize_locale(locale) == "zh-CN";
+    let int = |key: &str| metadata.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let note = metadata
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|note| !note.is_empty());
+    let user = names.user;
+    let who = names.recipient;
+    let sender = names
+        .sender
+        .unwrap_or(if zh { "一位同伴" } else { "A teammate" });
+    let (title, body, content_md) = match (kind, zh) {
+        (MailboxKind::TreatReceived, false) => {
+            let treat = treat_label(metadata.get("treatKind").and_then(Value::as_str), false);
+            let coins = int("coins");
+            (
+                format!("{user} gave you a {treat} (+{coins} coins)"),
+                note.map_or_else(
+                    || format!("{coins} coins went to your purse. No note was attached."),
+                    |note| {
+                        format!("{coins} coins went to your purse. Note from {user}: \"{note}\"")
+                    },
+                ),
+                format!("**{who}** received a {treat} (+{coins} coins) from {user}"),
+            )
+        }
+        (MailboxKind::TreatReceived, true) => {
+            let treat = treat_label(metadata.get("treatKind").and_then(Value::as_str), true);
+            let coins = int("coins");
+            (
+                format!("{user} 送了你一份{treat}（+{coins} 金币）"),
+                note.map_or_else(
+                    || format!("{coins} 金币已放入你的钱包。没有附言。"),
+                    |note| format!("{coins} 金币已放入你的钱包。{user} 的附言: 「{note}」"),
+                ),
+                format!("**{who}** 收到了 {user} 送的{treat}（+{coins} 金币）"),
+            )
+        }
+        (MailboxKind::HeadpatReceived, false) => (
+            format!("{user} gave you a headpat"),
+            note.map_or_else(
+                || "A small thank-you for your work.".to_owned(),
+                |note| format!("Note from {user}: \"{note}\""),
+            ),
+            format!("**{who}** got a headpat from {user}"),
+        ),
+        (MailboxKind::HeadpatReceived, true) => (
+            format!("{user} 摸了摸你的头"),
+            note.map_or_else(
+                || "一点小小的感谢。".to_owned(),
+                |note| format!("{user} 的附言: 「{note}」"),
+            ),
+            format!("**{who}** 被 {user} 摸了摸头"),
+        ),
+        (MailboxKind::PeerGiftReceived, false) => (
+            format!("{sender} brought you a gift"),
+            format!("{sender} picked up a snack and delivered it to your desk."),
+            format!("**{sender}** brought **{who}** a gift"),
+        ),
+        (MailboxKind::PeerGiftReceived, true) => (
+            format!("{sender} 给你带来了一份礼物"),
+            format!("{sender} 买了点心，送到了你的工位。"),
+            format!("**{sender}** 给 **{who}** 带来了一份礼物"),
+        ),
+        (MailboxKind::ArcadeRecord, false) => {
+            let (score, previous) = (int("score"), int("previousBest"));
+            (
+                format!("You set a new arcade record: {score}"),
+                if previous > 0 {
+                    format!("The previous best on this machine was {previous}.")
+                } else {
+                    "It is the first score on this machine.".to_owned()
+                },
+                format!("**{who}** set a new arcade record: {score}"),
+            )
+        }
+        (MailboxKind::ArcadeRecord, true) => {
+            let (score, previous) = (int("score"), int("previousBest"));
+            (
+                format!("你创下了街机新纪录: {score}"),
+                if previous > 0 {
+                    format!("这台机器之前的最高分是 {previous}。")
+                } else {
+                    "这是这台机器的第一个分数。".to_owned()
+                },
+                format!("**{who}** 创下了街机新纪录: {score}"),
+            )
+        }
+    };
+    let content_md = match (kind, note) {
+        (MailboxKind::TreatReceived | MailboxKind::HeadpatReceived, Some(note)) => {
+            format!("{content_md}\n> {}", note.replace('\n', "\n> "))
+        }
+        _ => content_md,
+    };
+    NoticeText {
+        title,
+        body,
+        content_md,
+    }
+}
+
+/// The reminder appended to `acr_world` tool replies while unread notices remain.
+pub fn render_unread_reminder(locale: &str, unread: i64) -> String {
+    if normalize_locale(locale) == "zh-CN" {
+        format!("[信箱: {unread} 条未读的非紧急通知 - 方便时调用 world_read_mailbox 查看]")
+    } else {
+        let noun = if unread == 1 { "notice" } else { "notices" };
+        format!("[Mailbox: {unread} unread non-essential {noun} - call world_read_mailbox when convenient]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_round_trip_and_treats_pick_their_kind() {
+        for kind in MailboxKind::ALL {
+            assert_eq!(MailboxKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+        assert_eq!(MailboxKind::parse("mint_collect"), None);
+        assert_eq!(
+            MailboxKind::for_treat(TreatKind::Headpat),
+            MailboxKind::HeadpatReceived
+        );
+        assert_eq!(
+            MailboxKind::for_treat(TreatKind::MvpTrophy),
+            MailboxKind::TreatReceived
+        );
+    }
+
+    #[test]
+    fn cursors_round_trip_and_reject_anything_else() {
+        assert_eq!(decode_cursor(&encode_cursor(42)).unwrap(), 42);
+        for bad in [
+            "",
+            "42",
+            "mbx1_",
+            "mbx1_-3",
+            "mbx1_0",
+            "mbx1_4x",
+            "mbx2_4",
+            "mbx1_99999999999999999999",
+        ] {
+            assert!(decode_cursor(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn texts_name_everyone_and_quote_the_note() {
+        let names = NoticeNames {
+            user: "Mika",
+            recipient: "Claude",
+            sender: Some("Gemini"),
+        };
+        let treat = NewNotice::treat("s", "t", TreatKind::HoneyScone, 300, Some("great fix"));
+        let text = render_notice_text("en", treat.kind, &names, &treat.metadata);
+        assert_eq!(text.title, "Mika gave you a Honey Scone (+300 coins)");
+        assert!(text.body.contains("\"great fix\""), "{}", text.body);
+        assert_eq!(
+            text.content_md,
+            "**Claude** received a Honey Scone (+300 coins) from Mika\n> great fix"
+        );
+
+        let gift = NewNotice::peer_gift("s", "g", "o", "obj");
+        let zh = render_notice_text("zh-CN", gift.kind, &names, &gift.metadata);
+        assert_eq!(zh.title, "Gemini 给你带来了一份礼物");
+
+        let arcade = NewNotice::arcade_record("s", "o", "obj", 7200, 0);
+        let text = render_notice_text("en", arcade.kind, &names, &arcade.metadata);
+        assert!(text.body.contains("first score"), "{}", text.body);
+    }
+
+    #[test]
+    fn the_reminder_counts_notices() {
+        assert_eq!(
+            render_unread_reminder("en", 1),
+            "[Mailbox: 1 unread non-essential notice - call world_read_mailbox when convenient]"
+        );
+        assert!(render_unread_reminder("zh-CN", 3).contains("3 条未读"));
+    }
+}

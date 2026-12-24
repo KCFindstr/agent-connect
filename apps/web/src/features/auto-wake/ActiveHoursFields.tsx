@@ -4,7 +4,7 @@ import type { ReactElement } from "react";
 import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { cx } from "../../ui";
-import { formatMinuteOfDay, parseMinuteOfDay } from "./autoWakeResolve";
+import { formatMinuteOfDay, parseMinuteOfDay } from "./autoWakeModel";
 
 const WEEKDAY_KEYS: readonly { day: number; key: TranslationKey }[] = [
   { day: 1, key: "autoWake.weekday.1" },

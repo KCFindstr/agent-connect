@@ -3,7 +3,7 @@
  * ring-buffer capping (200 entries), unread tracking, filter-group matching, tone mapping,
  * relative timestamp formatting, and localized message lookup.
  */
-import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod } from "@acr/shared-types";
+import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod, TreatKind } from "@acr/shared-types";
 
 import { translate, type Locale, type TranslateFn, type TranslationKey, type TranslationParams } from "../../i18n";
 import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
@@ -35,7 +35,8 @@ const KIND_TO_FILTER_GROUP: Readonly<Record<ActivityWireKind, Exclude<ActivityFi
   subagent_spawned: "subagents",
   subagent_finished: "subagents",
   whiteboard_updated: "workspace",
-  reward_granted: "workspace",
+  treat_given: "workspace",
+  arcade_record: "workspace",
   build_edited: "workspace",
   seat_notice: "workspace",
 };
@@ -52,7 +53,8 @@ const KIND_TO_TONE: Readonly<Record<ActivityWireKind, ToneName>> = {
   subagent_spawned: "lavender",
   subagent_finished: "lavender",
   whiteboard_updated: "sky",
-  reward_granted: "gold",
+  treat_given: "gold",
+  arcade_record: "lavender",
   build_edited: "wood",
   seat_notice: "gold",
 };
@@ -281,7 +283,8 @@ const CANONICAL_ACTIVITY_TITLES: Readonly<Record<string, TranslationKey>> = {
   "whiteboard task updated": "activity.event.whiteboardTaskUpdated",
   "whiteboard task deleted": "activity.event.whiteboardTaskDeleted",
   "whiteboard tasks sent to owners": "activity.event.whiteboardTasksSentToOwners",
-  "reward granted": "activity.event.rewardGranted",
+  "treat given": "activity.event.treatGiven",
+  "arcade record": "activity.event.arcadeRecord",
   "build edit applied": "activity.event.buildEditApplied",
   "applied campus layout edit": "activity.event.buildEditApplied",
   "build edit undone": "activity.event.buildEditUndone",
@@ -346,12 +349,29 @@ const TASK_STATUS_KEYS: Readonly<Record<string, TranslationKey>> = {
   archived: "whiteboard.task.archived",
 };
 
-const SNACK_KEYS: Readonly<Record<string, TranslationKey>> = {
-  guild_coin: "reward.snack.guild_coin",
-  mana_parfait: "reward.snack.mana_parfait",
-  honey_scone: "reward.snack.honey_scone",
-  mvp_crown: "reward.snack.mvp_crown",
+const TREAT_KEYS: Readonly<Record<TreatKind, TranslationKey>> = {
+  headpat: "treat.kind.headpat",
+  honey_scone: "treat.kind.honey_scone",
+  mana_parfait: "treat.kind.mana_parfait",
+  mvp_trophy: "treat.kind.mvp_trophy",
 };
+
+/** The English treat names the daemon writes into `treat_given` details. */
+export const DAEMON_TREAT_LABELS: Readonly<Record<TreatKind, string>> = {
+  headpat: "Headpat",
+  honey_scone: "Honey Scone",
+  mana_parfait: "Mana Parfait",
+  mvp_trophy: "MVP Trophy",
+};
+
+const TREAT_BY_LABEL: ReadonlyMap<string, TreatKind> = new Map(
+  (Object.entries(DAEMON_TREAT_LABELS) as Array<[TreatKind, string]>).map(([treat, label]) => [label.toLowerCase(), treat]),
+);
+
+/** The daemon's `treat_given` detail: `Honey Scone (+300 coins)`, or just `Headpat` for a free headpat. */
+export function daemonTreatDetail(treat: TreatKind, coins: number): string {
+  return coins > 0 ? `${DAEMON_TREAT_LABELS[treat]} (+${coins} coins)` : DAEMON_TREAT_LABELS[treat];
+}
 
 const STATION_KEYS: Readonly<Record<string, TranslationKey>> = {
   coding_desk: "campus.station.coding_desk",
@@ -367,7 +387,9 @@ const STATION_KEYS: Readonly<Record<string, TranslationKey>> = {
 const WB_STATUS_PAREN_RE = /^Updated whiteboard task \(([a-z_]+)\)$/i;
 const WB_STATUS_COLON_RE = /^Updated whiteboard task status:\s*([a-z_]+)$/i;
 const WB_SENT_RE = /^Sent (\d+) task\(s\) to (\d+) owner\(s\)$/i;
-const REWARD_DETAIL_RE = /^Granted reward:\s*([a-z_]+)\s*\(\+(\d+)\)$/i;
+/** The daemon writes `<Treat> (+<coins> coins)` (or the bare treat name) and `New best score: <score>`. */
+const TREAT_DETAIL_RE = /^(.+?)(?:\s*\(\+(\d+) coins\))?$/i;
+const ARCADE_RECORD_DETAIL_RE = /^New best score:\s*(\d+)$/i;
 const BUILD_BATCH_APPLIED_RE = /^Applied batch layout update \((\d+) edits\)$/i;
 const BUILD_BATCH_REVERTED_RE = /^Reverted batch layout update \((\d+) edits\)$/i;
 const BUILD_PLACED_RE = /^Placed ([a-z_]+) object$/i;
@@ -434,16 +456,17 @@ export function localizeActivityDetail(
       });
     }
   }
-  if (entry.kind === "reward_granted") {
-    const rewardMatch = REWARD_DETAIL_RE.exec(raw);
-    if (rewardMatch) {
-      const snackCode = rewardMatch[1]!.toLowerCase();
-      const snackKey = SNACK_KEYS[snackCode];
-      return t("activity.detail.rewardGranted", {
-        snack: snackKey ? t(snackKey) : snackCode,
-        amount: Number(rewardMatch[2]),
-      });
+  if (entry.kind === "treat_given") {
+    const treatMatch = TREAT_DETAIL_RE.exec(raw);
+    const treat = treatMatch ? TREAT_BY_LABEL.get(treatMatch[1]!.trim().toLowerCase()) : undefined;
+    if (treatMatch && treat) {
+      const coins = treatMatch[2] === undefined ? 0 : Number(treatMatch[2]);
+      return coins > 0 ? t("activity.detail.treatGiven", { treat: t(TREAT_KEYS[treat]), coins }) : t(TREAT_KEYS[treat]);
     }
+  }
+  if (entry.kind === "arcade_record") {
+    const recordMatch = ARCADE_RECORD_DETAIL_RE.exec(raw);
+    if (recordMatch) return t("activity.detail.arcadeRecord", { score: Number(recordMatch[1]) });
   }
   if (entry.kind === "build_edited") {
     const batchApplied = BUILD_BATCH_APPLIED_RE.exec(raw);

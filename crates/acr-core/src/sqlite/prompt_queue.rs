@@ -580,6 +580,7 @@ fn decode(raw: &str) -> CoreResult<PersistedDispatchIntent> {
                 expected_turn_id: None,
                 mentions: Vec::new(),
                 wake_prompt_key: None,
+                auto_wake_config: None,
             })
         })
         .map_err(CoreError::from)

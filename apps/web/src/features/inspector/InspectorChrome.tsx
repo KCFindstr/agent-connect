@@ -92,7 +92,7 @@ export function InspectorChromeTitle({
   );
 }
 
-const QUICK_JUMP_TABS = ["chat", "profile", "subagents", "artifacts", "reward"] as const;
+const QUICK_JUMP_TABS = ["chat", "profile", "subagents", "artifacts", "treats"] as const;
 
 /** Icon-only section shortcuts (segmented) so the seat header always fits on one row. */
 export function InspectorQuickJumps({

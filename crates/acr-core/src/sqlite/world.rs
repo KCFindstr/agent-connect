@@ -27,7 +27,13 @@ use crate::store::{
 };
 
 use super::causal::start_of_utc_day_ms;
+use super::coins::{
+    priced_creative_flags_tx, refund_furniture_tx, settle_furniture_tx, FurniturePurchase,
+    PricedCopies, SPEND,
+};
+use super::devices::{load_guild_settings_from, verify_coin_spender_tx};
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
+use crate::coins::COIN_MINT_ASSET_ID;
 
 const MAX_BUILD_BATCH_EDITS: usize = 256;
 const MAX_BUILD_BATCH_LABEL_CHARS: usize = 120;
@@ -95,7 +101,7 @@ fn build_edit_contains_wall(edit: &BuildEditRequest) -> bool {
 fn stored_payload_contains_wall(payload: &StoredBuildUndoPayload) -> bool {
     match payload {
         StoredBuildUndoPayload::WithSnapshot { inverse, .. } => build_edit_contains_wall(inverse),
-        StoredBuildUndoPayload::LayoutImport { layout_inverse } => {
+        StoredBuildUndoPayload::LayoutImport { layout_inverse, .. } => {
             build_edit_contains_wall(layout_inverse)
         }
     }
@@ -392,9 +398,6 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
             .transpose()?,
         wake_debounce_seconds: row.get("wake_debounce_seconds"),
         max_concurrent_turns: row.get("max_concurrent_turns"),
-        auto_wake: crate::auto_wake::decode_auto_wake_override(
-            row.get::<Option<&str>, _>("auto_wake_json"),
-        )?,
         accent_color: row.get("accent_color"),
         shape_glyph: row.get("shape_glyph"),
         collaboration_mode: parse_enum(&mode_str)?,
@@ -968,7 +971,7 @@ pub(super) async fn get_project_tx(
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns, auto_wake_json
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -982,7 +985,7 @@ pub(super) async fn get_project_tx(
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns, auto_wake_json
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -1144,18 +1147,53 @@ fn layout_diff(before: CampusLayoutExport, after: &CampusLayoutExport) -> Vec<Bu
             edits.push(BuildEditRequest::SetWall { wall: wall.clone() });
         }
     }
+    // The Coin Mint is never removed or duplicated: a layout can only move it. A file Mint under
+    // another id (another guildhouse, or a file without ids) moves the local one there.
+    let is_mint = |obj: &TownObject| obj.asset_id == COIN_MINT_ASSET_ID;
+    let local_mint = before.decor.iter().find(|obj| is_mint(obj));
+    let file_mint = after.decor.iter().find(|obj| is_mint(obj));
+    if let (Some(local), Some(file)) = (local_mint, file_mint) {
+        if !new_decor.get(local.id.as_str()).copied().is_some_and(is_mint)
+            && (local.gx, local.gz, local.rot) != (file.gx, file.gz, file.rot)
+        {
+            edits.push(BuildEditRequest::MoveObject {
+                object_id: local.id.clone(),
+                gx: file.gx,
+                gz: file.gz,
+                rot: file.rot,
+                project_id: None,
+                clear_project_id: false,
+                rug_size: None,
+            });
+        }
+    }
     for obj in &before.decor {
-        if new_decor.get(obj.id.as_str()).copied() != Some(obj) {
+        if !is_mint(obj) && new_decor.get(obj.id.as_str()).copied() != Some(obj) {
             edits.push(BuildEditRequest::RemoveObject {
                 object_id: obj.id.clone(),
             });
         }
     }
     for obj in &after.decor {
-        if old_decor.get(obj.id.as_str()).copied() != Some(obj) {
-            edits.push(BuildEditRequest::PlaceObject {
+        match old_decor.get(obj.id.as_str()).copied() {
+            Some(old) if old == obj => {}
+            Some(old) if is_mint(old) => {
+                if is_mint(obj) && (old.gx, old.gz, old.rot) != (obj.gx, obj.gz, obj.rot) {
+                    edits.push(BuildEditRequest::MoveObject {
+                        object_id: obj.id.clone(),
+                        gx: obj.gx,
+                        gz: obj.gz,
+                        rot: obj.rot,
+                        project_id: None,
+                        clear_project_id: false,
+                        rug_size: None,
+                    });
+                }
+            }
+            _ if is_mint(obj) => {}
+            _ => edits.push(BuildEditRequest::PlaceObject {
                 object: obj.clone(),
-            });
+            }),
         }
     }
     edits
@@ -1400,11 +1438,33 @@ enum StoredBuildUndoPayload {
         prior_whiteboard_object_ids: Vec<(ProjectId, Option<ObjectId>)>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prior_rug_dimensions: Vec<(ObjectId, Map<String, Value>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        purchases: Vec<FurniturePurchase>,
     },
     // Imports can exceed the client batch cap or be a no-op.
     LayoutImport {
         layout_inverse: BuildEditRequest,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        purchases: Vec<FurniturePurchase>,
     },
+}
+
+impl StoredBuildUndoPayload {
+    fn purchases(&self) -> &[FurniturePurchase] {
+        match self {
+            Self::WithSnapshot { purchases, .. } | Self::LayoutImport { purchases, .. } => {
+                purchases
+            }
+        }
+    }
+}
+
+/// Creative Mode and the priced copies placed before a forward build edit.
+async fn furniture_before_edit_tx(
+    conn: &mut SqliteConnection,
+) -> CoreResult<(PricedCopies, bool)> {
+    let creative_mode = load_guild_settings_from(conn).await?.creative_unlock_all;
+    Ok((priced_creative_flags_tx(conn).await?, creative_mode))
 }
 
 async fn capture_prior_orphaned_at_tx(
@@ -1533,7 +1593,6 @@ impl SqliteStore {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
-            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: false,
@@ -1613,8 +1672,8 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let created_at = project.created_at.to_rfc3339();
     let created_at_ms = project.created_at.timestamp_millis();
     sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns, auto_wake_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
@@ -1638,7 +1697,6 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
         .bind(project.default_autonomy_mode.as_ref().map(enum_str).transpose()?)
         .bind(project.wake_debounce_seconds)
         .bind(project.max_concurrent_turns)
-        .bind(crate::auto_wake::encode_auto_wake_override(project.auto_wake.as_ref())?)
         .execute(conn)
         .await
         .map_err(storage_error)?;
@@ -1669,8 +1727,7 @@ impl SqliteStore {
             || req.custom_instructions_md.is_some()
             || req.worktree_base_branch.is_some()
             || req.worktree_branch_prefix.is_some()
-            || req.auto_cleanup_worktrees_on_retire.is_some()
-            || req.auto_wake.is_some();
+            || req.auto_cleanup_worktrees_on_retire.is_some();
         if !principal.has_desktop_authority() && has_desktop_fields {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
@@ -1821,12 +1878,6 @@ impl SqliteStore {
         let next_max_concurrent_turns = req
             .max_concurrent_turns
             .unwrap_or(existing.max_concurrent_turns);
-        let next_auto_wake = match &req.auto_wake {
-            Some(override_cfg) => {
-                crate::auto_wake::normalize_auto_wake_override(override_cfg.clone())?
-            }
-            None => existing.auto_wake.clone(),
-        };
         if next_wake_debounce_seconds.is_some_and(|seconds| seconds > 300) {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
@@ -1856,8 +1907,7 @@ impl SqliteStore {
             || next_auto_cleanup_worktrees_on_retire != existing.auto_cleanup_worktrees_on_retire
             || next_default_autonomy_mode != existing.default_autonomy_mode
             || next_wake_debounce_seconds != existing.wake_debounce_seconds
-            || next_max_concurrent_turns != existing.max_concurrent_turns
-            || next_auto_wake != existing.auto_wake;
+            || next_max_concurrent_turns != existing.max_concurrent_turns;
 
         // Safe repoPath rebind: reject while any seat has an open session, live operation, or held
         // worktree lease; otherwise clear trust hash & drop stale idle worktree bindings (#6).
@@ -1993,7 +2043,6 @@ impl SqliteStore {
                  default_autonomy_mode = ?,
                  wake_debounce_seconds = ?,
                  max_concurrent_turns = ?,
-                 auto_wake_json = ?,
                  policy_revision = policy_revision + 1
              WHERE id = ?",
         )
@@ -2020,9 +2069,6 @@ impl SqliteStore {
         )
         .bind(next_wake_debounce_seconds)
         .bind(next_max_concurrent_turns)
-        .bind(crate::auto_wake::encode_auto_wake_override(
-            next_auto_wake.as_ref(),
-        )?)
         .bind(&req.project_id)
         .execute(&mut *tx)
         .await
@@ -2157,9 +2203,24 @@ impl SqliteStore {
         Ok(layout)
     }
 
+    /// Imports with no coin limit, for callers without a price confirmation.
     pub async fn import_campus_layout(
         &self,
         export: &CampusLayoutExport,
+    ) -> CoreResult<BuildUndoEntry> {
+        self.import_campus_layout_authorized(&Principal::Desktop, export, u64::MAX)
+            .await
+    }
+
+    /// Applies a whole layout as one edit with one undo entry. Priced pieces follow purchase
+    /// rules (spares first, Creative Mode free, auto-collect) as one all-or-nothing charge, and
+    /// `principal` may spend coins is rechecked inside the same transaction. A charge above
+    /// `max_coins`, the total the user confirmed, is refused with `PRICE_CHANGED`.
+    pub async fn import_campus_layout_authorized(
+        &self,
+        principal: &Principal,
+        export: &CampusLayoutExport,
+        max_coins: u64,
     ) -> CoreResult<BuildUndoEntry> {
         export.validate()?;
         let mut tx = self
@@ -2167,6 +2228,7 @@ impl SqliteStore {
             .begin()
             .await
             .map_err(|err| CoreError::Storage(err.to_string()))?;
+        verify_coin_spender_tx(&mut tx, principal, SPEND).await?;
         let ids =
             serde_json::to_string(&export.decor.iter().map(|obj| &obj.id).collect::<Vec<_>>())?;
         let collision: Option<String> = sqlx::query_scalar(
@@ -2186,8 +2248,14 @@ impl SqliteStore {
 
         let edits = layout_diff(export_layout_tx(&mut tx).await?, export);
         let now = Utc::now();
+        let (furniture_before, creative_mode) = furniture_before_edit_tx(&mut tx).await?;
         let (inverses, snapshot) =
             Self::apply_build_edits_tx(&mut tx, edits, now, false, None).await?;
+        // The kept Coin Mint comes on top of the file, so the result must still export.
+        ensure_layout_within_export_budget(&read_layout_snapshot_tx(&mut tx).await?)?;
+        let purchases =
+            settle_furniture_tx(&mut tx, &furniture_before, creative_mode, max_coins, now)
+                .await?;
         let inverse = BuildEditRequest::Batch {
             label: "Undo campus layout import".into(),
             edits: inverses,
@@ -2202,10 +2270,12 @@ impl SqliteStore {
                     prior_seat_object_ids: snapshot.prior_seat_object_ids,
                     prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
                     prior_rug_dimensions: snapshot.prior_rug_dimensions,
+                    purchases,
                 }
             }
             _ => StoredBuildUndoPayload::LayoutImport {
                 layout_inverse: inverse.clone(),
+                purchases,
             },
         };
         let entry = Self::persist_build_undo_tx(
@@ -2226,25 +2296,42 @@ impl SqliteStore {
     /// transaction (§7.1, P1-18). Removing a Coding Desk or Project Carpet NEVER deletes its
     /// Project; if zero anchors remain, the project is safely orphaned onto Project Storage.
     pub async fn apply_build_edit(&self, edit: BuildEditRequest) -> CoreResult<BuildUndoEntry> {
+        self.apply_build_edit_authorized(&Principal::Desktop, edit)
+            .await
+    }
+
+    /// `apply_build_edit` for `principal`; an edit may buy furniture, so the grant is rechecked
+    /// inside the edit transaction.
+    pub async fn apply_build_edit_authorized(
+        &self,
+        principal: &Principal,
+        edit: BuildEditRequest,
+    ) -> CoreResult<BuildUndoEntry> {
         let may_grow_layout = build_edit_can_grow_layout(&edit);
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        verify_coin_spender_tx(&mut tx, principal, SPEND).await?;
         let now = Utc::now();
+        let (furniture_before, creative_mode) = furniture_before_edit_tx(&mut tx).await?;
         let (description, inverse, snapshot) =
             Self::apply_build_edit_tx(&mut *tx, edit, now, false, None).await?;
         if may_grow_layout {
             let layout_snapshot = read_layout_snapshot_tx(&mut tx).await?;
             ensure_layout_within_export_budget(&layout_snapshot)?;
         }
+        let purchases =
+            settle_furniture_tx(&mut tx, &furniture_before, creative_mode, u64::MAX, now)
+                .await?;
         let stored_payload = StoredBuildUndoPayload::WithSnapshot {
             inverse: inverse.clone(),
             prior_orphaned_at: snapshot.prior_orphaned_at,
             prior_seat_object_ids: snapshot.prior_seat_object_ids,
             prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
             prior_rug_dimensions: snapshot.prior_rug_dimensions,
+            purchases,
         };
         let entry =
             Self::persist_build_undo_tx(&mut tx, description, inverse, stored_payload, now).await?;
@@ -2297,6 +2384,7 @@ impl SqliteStore {
                 prior_seat_object_ids: snapshot.prior_seat_object_ids,
                 prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
                 prior_rug_dimensions: snapshot.prior_rug_dimensions,
+                purchases: Vec::new(),
             };
             Self::persist_build_undo_tx(&mut tx, "Shelve Project Pod".into(), inverse, stored, now)
                 .await?;
@@ -2314,6 +2402,11 @@ impl SqliteStore {
         now: chrono::DateTime<Utc>,
     ) -> CoreResult<BuildUndoEntry> {
         let is_wall_log = stored_payload_contains_wall(&stored_payload);
+        let coins_spent: i64 = stored_payload
+            .purchases()
+            .iter()
+            .map(|purchase| purchase.coins)
+            .sum();
         let max_existing_ms: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(ts) FROM (
                  SELECT MAX(created_at_ms) AS ts FROM build_undo_log
@@ -2389,6 +2482,7 @@ impl SqliteStore {
             description,
             inverse,
             created_at: now,
+            coins_spent: (coins_spent > 0).then_some(coins_spent),
         })
     }
 
@@ -2397,11 +2491,22 @@ impl SqliteStore {
     /// project, and consumes its log row inside ONE SQLite transaction so undo survives restarts
     /// and never drifts (P1-18, #5).
     pub async fn undo_last_build_edit(&self) -> CoreResult<Option<BuildUndoEntry>> {
+        self.undo_last_build_edit_authorized(&Principal::Desktop)
+            .await
+    }
+
+    /// `undo_last_build_edit` for `principal`. An undo moves coins (refunds) like the edit it
+    /// reverses, so the same spender grant is rechecked inside the transaction.
+    pub async fn undo_last_build_edit_authorized(
+        &self,
+        principal: &Principal,
+    ) -> CoreResult<Option<BuildUndoEntry>> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        verify_coin_spender_tx(&mut tx, principal, SPEND).await?;
         let base_row = sqlx::query(
             "SELECT id, description, inverse_request_json, created_at, created_at_ms
              FROM build_undo_log ORDER BY id DESC LIMIT 1",
@@ -2476,6 +2581,7 @@ impl SqliteStore {
                 })
                 .collect();
         let mut policy_bump_projects = std::collections::BTreeSet::<ProjectId>::new();
+        let purchases = stored.purchases().to_vec();
         let (inverse, snapshot) = match stored {
             StoredBuildUndoPayload::WithSnapshot {
                 inverse,
@@ -2483,6 +2589,7 @@ impl SqliteStore {
                 prior_seat_object_ids,
                 prior_whiteboard_object_ids,
                 prior_rug_dimensions,
+                ..
             } => {
                 Self::apply_build_edit_tx(
                     &mut tx,
@@ -2502,7 +2609,7 @@ impl SqliteStore {
                     },
                 )
             }
-            StoredBuildUndoPayload::LayoutImport { layout_inverse } => {
+            StoredBuildUndoPayload::LayoutImport { layout_inverse, .. } => {
                 let BuildEditRequest::Batch { edits, .. } = &layout_inverse else {
                     return Err(CoreError::Storage(
                         "layout undo payload must be a batch".into(),
@@ -2519,6 +2626,7 @@ impl SqliteStore {
                 (layout_inverse, BuildUndoSnapshot::default())
             }
         };
+        refund_furniture_tx(&mut tx, &purchases, now).await?;
         let created_at = chrono::DateTime::parse_from_rfc3339(&created_raw)
             .map(|dt| dt.to_utc())
             .unwrap_or_else(|_| Utc::now());
@@ -2657,6 +2765,7 @@ impl SqliteStore {
             description,
             inverse,
             created_at,
+            coins_spent: None,
         }))
     }
 
@@ -2781,14 +2890,22 @@ impl SqliteStore {
             }
             BuildEditRequest::PlaceObject { object } => {
                 validate_axial_rot(object.rot)?;
+                if object.asset_id == COIN_MINT_ASSET_ID && !is_undo_replay {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "the guildhouse has one Coin Mint; move it instead",
+                    ));
+                }
                 if !is_undo_replay {
                     validate_layout_coord(object.gx, object.gz)?;
                     if object.kind == StationKind::Decor && object.project_id.is_none() {
                         validate_single_component_id("decor.id", &object.id)?;
                         validate_single_component_id("decor.assetId", &object.asset_id)?;
                         let decor_count: i64 = sqlx::query_scalar(
-                            "SELECT COUNT(*) FROM town_objects WHERE kind = 'decor' AND project_id IS NULL",
+                            "SELECT COUNT(*) FROM town_objects
+                             WHERE kind = 'decor' AND project_id IS NULL AND asset_id != ?",
                         )
+                        .bind(COIN_MINT_ASSET_ID)
                         .fetch_one(&mut *tx)
                         .await
                         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -2909,6 +3026,12 @@ impl SqliteStore {
                 .ok_or_else(|| CoreError::NotFound(format!("town_object `{object_id}`")))?;
                 let kind_str: String = prev.get("kind");
                 let asset_id: String = prev.get("asset_id");
+                if asset_id == COIN_MINT_ASSET_ID && project_id.is_some() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "the Coin Mint belongs to the whole guildhouse",
+                    ));
+                }
                 let prev_gx: i32 = prev.get("gx");
                 let prev_gz: i32 = prev.get("gz");
                 let prev_rot_u8 = decode_row_rot(&prev, &object_id)?;
@@ -2980,8 +3103,10 @@ impl SqliteStore {
                     validate_single_component_id("decor.id", &object_id)?;
                     validate_single_component_id("decor.assetId", &asset_id)?;
                     let decor_count: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM town_objects WHERE kind = 'decor' AND project_id IS NULL",
+                        "SELECT COUNT(*) FROM town_objects
+                         WHERE kind = 'decor' AND project_id IS NULL AND asset_id != ?",
                     )
+                    .bind(COIN_MINT_ASSET_ID)
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -3138,6 +3263,13 @@ impl SqliteStore {
 
                 let kind_str: String = row.get("kind");
                 let kind: StationKind = parse_enum(&kind_str)?;
+                let removed_asset_id: String = row.get("asset_id");
+                if removed_asset_id == COIN_MINT_ASSET_ID {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "the Coin Mint cannot be removed",
+                    ));
+                }
                 let project_id: Option<String> = row.get("project_id");
                 let rot = decode_row_rot(&row, &object_id)?;
                 let meta_raw: String = row.get("metadata_json");
@@ -3884,6 +4016,7 @@ async fn dual_undo_logs_prune_contiguously_in_replay_order_and_resist_clock_roll
         prior_seat_object_ids: Vec::new(),
         prior_whiteboard_object_ids: Vec::new(),
         prior_rug_dimensions: Vec::new(),
+        purchases: Vec::new(),
     })
     .unwrap();
     let now_rfc = Utc::now().to_rfc3339();

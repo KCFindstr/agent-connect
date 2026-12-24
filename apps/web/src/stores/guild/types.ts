@@ -6,6 +6,7 @@ import type {
   ApprovalMode,
   ApprovalRecord,
   AutonomyMode,
+  CampusLayoutExport,
   CampusSnapshot,
   CollaborationMode,
   CommandCatalog,
@@ -28,7 +29,7 @@ import type {
   ProjectTrustInspection,
   RemoteApprovalPolicy,
   RestoreSeatRequest,
-  RewardEvent,
+  SeatAutoWake,
   SeatDraft,
   SeatId,
   SeatInstance,
@@ -39,7 +40,6 @@ import type {
   SetupState,
   WhiteboardChannel,
   WhiteboardPostsPage,
-  SnackType,
   UpdateProjectRequest,
   UpdateSeatPatch,
   WallSide,
@@ -63,7 +63,7 @@ import type {
   ConnectionState,
   ConnectOptions,
   DaemonClientEvent,
-  GuildLedgers,
+  FourLedgersSnapshot,
   GuildSettings,
   ProjectPodDraft,
   SeatRelocationRequest,
@@ -117,13 +117,6 @@ export interface ApprovalDecisionInput {
 /** `null` when the decision was rejected or failed (state is refreshed from the daemon). */
 export type ApprovalDecisionResult = ApprovalDeliveryOutcome | null;
 
-export interface RewardInput {
-  amount: number;
-  snackType: SnackType;
-  rating: number | null;
-  note: string | null;
-}
-
 export type BuildHistoryEntry = BuildHistoryStep[];
 
 /** The Build Mode sound a room edit makes when it shows. */
@@ -160,10 +153,8 @@ export interface GuildDataState {
   /** Threads whose submitted prompt was admitted as `"started"` and has not yet streamed output or settled. */
   pendingSubmitByThread: Readonly<Record<string, PendingSubmitRecord>>;
   whiteboardsByProject: Record<ProjectId, WhiteboardSnapshot>;
-  /** Four strictly separated ledgers + the Ledger-4a reward tail. */
-  ledgers: GuildLedgers | null;
-  /** Credential-scoped local confirmed reward-event tail preserved across same-credential reconnects (R11 P2 #2). */
-  localRewardEvents: RewardEvent[];
+  /** Strictly separated ledgers: quotas, usage, context fill. */
+  ledgers: FourLedgersSnapshot | null;
   commandCatalogsBySeat: Record<SeatId, CommandCatalog>;
   settings: GuildSettings | null;
   /** Last daemon-confirmed settings snapshot: every queued settings write builds from this (P1 #4). */
@@ -180,7 +171,6 @@ export interface GuildDataState {
   activityHints: Record<SeatId, SeatActivityHint>;
   mentionTarget: MentionSpotlightTarget | null;
   pendingPaperAirplanes: PaperAirplaneRequest[];
-  pendingCelebrations: SeatId[];
   /** Authorized full payload views (Companion P1-12 gate) keyed by approval id. */
   approvalPayloads: Record<ApprovalId, ApprovalFullPayloadView>;
   buildHistory: BuildHistoryEntry[];
@@ -222,7 +212,6 @@ export interface GuildChatActions {
   loadOlderChatHistory: (threadKey: string) => Promise<void>;
   setMentionTarget: (seatId: SeatId | null, origin?: MentionOrigin | null) => void;
   consumePaperAirplanes: () => PaperAirplaneRequest[];
-  consumeCelebrations: () => SeatId[];
 }
 
 export interface GuildSeatActions {
@@ -233,7 +222,6 @@ export interface GuildSeatActions {
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
   stopSeatBackgroundTasks: (seatId: SeatId) => Promise<void>;
   interruptSeat: (seatId: SeatId, child?: SubagentSummary | null) => Promise<void>;
-  awardReward: (seatId: SeatId, input: RewardInput) => Promise<RewardEvent | null>;
   /** Two-Layer Drag Guard outcome: re-seat in-pod, summary-fork move, or summon a new seat. */
   relocateSeat: (request: SeatRelocationRequest) => Promise<boolean>;
   /** Pass the same `clientRequestId` on a retry so the daemon never creates the agent twice. */
@@ -243,6 +231,8 @@ export interface GuildSeatActions {
   updateSeat: (seatId: SeatId, patch: UpdateSeatPatch) => Promise<SeatInstance | null>;
   /** Character appearance override (`null` = the harness default); shows at once, reverts if the daemon refuses. */
   setSeatAvatarFamily: (seatId: SeatId, family: string | null) => Promise<boolean>;
+  /** The agent's own auto-wake config (`null` clears it); shows at once, reverts if the daemon refuses. */
+  setSeatAutoWake: (seatId: SeatId, autoWake: SeatAutoWake | null) => Promise<boolean>;
   /** Stops the agent and frees its desk; its chat history stays. */
   retireSeat: (seatId: SeatId) => Promise<boolean>;
   /** Retired agents of a project; `null` when the transport cannot bring agents back or the list could not be read. */
@@ -318,6 +308,22 @@ export interface PlannedBuildChunksOutcome extends BuildChunksOutcome {
   totalChunks: number;
 }
 
+/** A whole-layout import: the daemon applies all of it in one transaction, or none of it. */
+export interface LayoutImportOutcome {
+  committed: boolean;
+  stopped: BuildChunksOutcome["stopped"];
+  /** The daemon refused with `PRICE_CHANGED`: the settlement rose above the confirmed total, nothing applied. */
+  priceChanged?: boolean;
+}
+
+export interface RedoBuildOutcome {
+  /**
+   * Set when the daemon refused a redone layout import with `PRICE_CHANGED`: the saved layout's edits worked out again
+   * against the refreshed `room` (what the daemon will charge for), and the redo `group` a confirmation applies to.
+   */
+  priceChanged?: { edits: readonly BuildEditRequest[]; room: CampusSnapshot; group: readonly BuildEditRequest[] };
+}
+
 export interface RoomExpansionOutcome extends BuildChunksOutcome {
   committedTiles: number;
 }
@@ -335,6 +341,15 @@ export interface GuildBuildActions {
   applyPlannedBuildChunks: (
     planForSnapshot: (snapshot: CampusSnapshot) => { label: string; chunks: readonly BuildEditRequest[][] } | null,
   ) => Promise<PlannedBuildChunksOutcome>;
+  /**
+   * Plan a layout against the live snapshot inside the build FIFO and send it as one `importCampusLayout`
+   * (one undo entry, one coin charge, nothing applied on a refusal). `maxCoins` is the total the user
+   * confirmed (0 when free); the daemon refuses a higher settlement. `edits` is the planned diff, for the
+   * history and redo; returning null plans nothing.
+   */
+  importLayout: (
+    planForSnapshot: (snapshot: CampusSnapshot) => { label: string; edits: readonly BuildEditRequest[]; layout: CampusLayoutExport; maxCoins: number } | null,
+  ) => Promise<LayoutImportOutcome>;
   expandRoom: (label: string, chunks: readonly BuildEditRequest[][]) => Promise<RoomExpansionOutcome>;
   /**
    * Found a Project Pod and lay its first anchor (Project Carpet or coding desk) at `preview` (undo
@@ -355,7 +370,13 @@ export interface GuildBuildActions {
   orphanDesk: (objectId: ObjectId) => Promise<void>;
   restoreProjectFromStorage: (projectId: ProjectId, deskObjectId: ObjectId) => Promise<void>;
   undoBuild: () => Promise<void>;
-  redoBuild: () => Promise<void>;
+  /**
+   * Redo the last undone group. `confirmed` re-confirms an imported layout at `maxCoins` (0 when free), only while
+   * `group` is still the one on top of the redo stack; otherwise nothing is redone. Without it the total confirmed at
+   * the first import is sent. A `PRICE_CHANGED` refusal reloads the pricing inputs and reports the layout's edits
+   * against the refreshed room so the caller can ask again.
+   */
+  redoBuild: (options?: { confirmed?: { maxCoins: number; group: readonly BuildEditRequest[] } }) => Promise<RedoBuildOutcome>;
 }
 
 export interface GuildAdminActions {

@@ -221,6 +221,13 @@ export function AboutTab(): ReactElement {
               actionLabel={t("about.credits.github")}
               onOpen={() => openLink(APP_INFO.credits.crossPet.url)}
             />
+            <CreditItem
+              title={`${APP_INFO.credits.deepSeekSheet.name} (${APP_INFO.credits.deepSeekSheet.author})`}
+              badge={t("about.credits.deepSeekSheetBadge")}
+              description={t("about.credits.deepSeekSheetDesc")}
+              actionLabel={t("about.credits.github")}
+              onOpen={() => openLink(APP_INFO.credits.deepSeekSheet.url)}
+            />
           </ul>
           <p className="border-t border-dashed border-gold/40 pt-2 text-[11.5px] leading-snug text-ink-muted">
             {t("about.credits.disclaimer")}

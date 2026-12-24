@@ -25,6 +25,8 @@ pub enum WakeAdmission {
     Queued,
     Rate(i64),
     Unavailable,
+    /// A scheduled cron retry whose deadline passed before it could queue.
+    Expired,
 }
 
 /// Shared eligibility predicate for both inbox-triggered wakes (`enqueue_inbox_wake`) and
@@ -55,6 +57,81 @@ pub struct ScheduledWakeRecord {
     pub last_turn_end_ms: Option<i64>,
     pub project_created_at_ms: i64,
     pub busy: bool,
+    /// Last logical cron occurrence the scheduler consumed.
+    pub last_cron_occurrence_ms: Option<i64>,
+    /// The seat's stored config text, exactly as read. Scheduler writes are tied to it.
+    pub auto_wake_config_json: Option<String>,
+    /// Eligibility inputs, read in the same query as the config and due time.
+    pub lifecycle_state: String,
+    pub autonomy_mode: String,
+    pub user_paused: bool,
+    pub user_asleep: bool,
+    pub project_agent_wakes: bool,
+    pub project_orphaned: bool,
+    pub project_repo_path: Option<String>,
+    pub project_repo_trust_hash: Option<String>,
+}
+
+impl ScheduledWakeRecord {
+    /// Whether the seat may schedule wakes, apart from its config: active, not Silent, not
+    /// paused or asleep, and its project has agent wakes on, is not in storage and is trusted.
+    pub fn may_wake(&self) -> bool {
+        self.lifecycle_state == "active"
+            && self.autonomy_mode != "silent"
+            && !self.user_paused
+            && !self.user_asleep
+            && self.project_agent_wakes
+            && !self.project_orphaned
+            && !self.project_untrusted()
+    }
+
+    /// A project folder without a review hash. Decided here from this snapshot; the SQL recheck in
+    /// [`SqliteStore::clear_ineligible_schedule`] only accepts it while the project's repo path
+    /// and trust hash are unchanged.
+    pub fn project_untrusted(&self) -> bool {
+        self.project_repo_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+            && !self
+                .project_repo_trust_hash
+                .as_deref()
+                .is_some_and(crate::management::is_workspace_review_hash)
+    }
+}
+
+/// One scheduler decision's write: the seat's new due time (and the cron occurrence it consumed),
+/// applied only while the seat still has the config text and due time the decision was based on.
+/// A config replaced or a schedule recomputed in between makes the write a no-op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleAdvance {
+    pub expected_config_json: Option<String>,
+    pub expected_next_ms: Option<i64>,
+    pub next_ms: Option<i64>,
+    pub cron_occurrence_ms: Option<i64>,
+    /// For a cron retry: the last instant it may still queue. Enqueue checks it against its own
+    /// `now`.
+    pub retry_deadline_ms: Option<i64>,
+}
+
+impl ScheduleAdvance {
+    /// Advances from what `record` read to `next_ms`.
+    pub fn from_record(
+        record: &ScheduledWakeRecord,
+        next_ms: Option<i64>,
+        cron_occurrence_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            expected_config_json: record.auto_wake_config_json.clone(),
+            expected_next_ms: record.next_scheduled_wake_ms,
+            next_ms,
+            cron_occurrence_ms,
+            retry_deadline_ms: None,
+        }
+    }
+}
+
+fn auto_wake_enabled(raw: Option<&str>) -> bool {
+    crate::auto_wake::decode_seat_auto_wake(raw).is_some_and(|config| config.enabled)
 }
 
 fn storage(error: sqlx::Error) -> CoreError {
@@ -652,17 +729,16 @@ impl SqliteStore {
         prompt: String,
         prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
         summary: String,
-        now: DateTime<Utc>,
-        next_after_wake_ms: i64,
+        now: impl FnOnce() -> DateTime<Utc>,
+        advance: &ScheduleAdvance,
     ) -> CoreResult<WakeAdmission> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let now_ms = now.timestamp_millis();
         let Some(row) = sqlx::query(concat!(
-            "SELECT s.project_id, p.agent_turns_per_minute, s.model_slug, s.effort
+            "SELECT s.project_id, p.agent_turns_per_minute, s.model_slug, s.effort, s.auto_wake_config_json
              FROM seat_instances s
              JOIN projects p ON p.id = s.project_id
              WHERE s.seat_id = ? AND ",
@@ -676,6 +752,34 @@ impl SqliteStore {
         else {
             return Ok(WakeAdmission::Unavailable);
         };
+        // A wake rendered from a config that has since been turned off or replaced, or from a
+        // due time that has since been recomputed, never queues.
+        let config_json: Option<String> = row.get("auto_wake_config_json");
+        if config_json != advance.expected_config_json || !auto_wake_enabled(config_json.as_deref())
+        {
+            return Ok(WakeAdmission::Unavailable);
+        }
+        let current_next: Option<i64> = sqlx::query_scalar(
+            "SELECT next_scheduled_wake_ms FROM agent_delivery_seats WHERE seat_id = ?",
+        )
+        .bind(seat)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        .flatten();
+        if current_next != advance.expected_next_ms {
+            return Ok(WakeAdmission::Unavailable);
+        }
+        // Read the clock only now, with the write lock held and right before the deadline and
+        // rate checks, so waiting for the lock never makes an expired cron retry look current.
+        let now = now();
+        let now_ms = now.timestamp_millis();
+        if advance
+            .retry_deadline_ms
+            .is_some_and(|deadline| now_ms > deadline)
+        {
+            return Ok(WakeAdmission::Expired);
+        }
         let project: String = row.get("project_id");
         if let Some(rate) = row.get::<Option<i64>, _>("agent_turns_per_minute") {
             let (_, _, next) = check_rate(&mut tx, &project, rate, now_ms).await?;
@@ -708,6 +812,7 @@ impl SqliteStore {
             expected_turn_id: None,
             mentions: Vec::new(),
             wake_prompt_key: prompt_key,
+            auto_wake_config: config_json,
         };
         let input_ref = serde_json::to_string(&intent)?;
         let op_id = Uuid::new_v4().to_string();
@@ -732,15 +837,18 @@ impl SqliteStore {
         .map_err(storage)?;
 
         sqlx::query(
-            "INSERT INTO agent_delivery_seats (seat_id, last_wake_ms, next_scheduled_wake_ms)
-             VALUES (?, ?, ?)
+            "INSERT INTO agent_delivery_seats (seat_id, last_wake_ms, next_scheduled_wake_ms, last_cron_occurrence_ms)
+             VALUES (?, ?, ?, ?)
              ON CONFLICT (seat_id) DO UPDATE SET
                last_wake_ms = excluded.last_wake_ms,
-               next_scheduled_wake_ms = excluded.next_scheduled_wake_ms",
+               next_scheduled_wake_ms = excluded.next_scheduled_wake_ms,
+               last_skip_reason = NULL,
+               last_cron_occurrence_ms = COALESCE(excluded.last_cron_occurrence_ms, agent_delivery_seats.last_cron_occurrence_ms)",
         )
         .bind(seat)
         .bind(now_ms)
-        .bind(next_after_wake_ms)
+        .bind(advance.next_ms)
+        .bind(advance.cron_occurrence_ms)
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
@@ -763,8 +871,8 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let Some((project, rate)) = sqlx::query_as::<_, (String, Option<i64>)>(
-            "SELECT p.id, p.agent_turns_per_minute
+        let row: Option<(String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT p.id, p.agent_turns_per_minute, s.auto_wake_config_json, o.input_ref
              FROM operations o
              JOIN causal_roots c ON c.root_id = o.root_causal_id
              JOIN seat_instances s ON s.seat_id = o.seat_id
@@ -782,10 +890,24 @@ impl SqliteStore {
         .bind(self.daemon_epoch)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(storage)?
-        else {
+        .map_err(storage)?;
+        let Some((project, rate, auto_wake, input_ref)) = row else {
             return Ok(None);
         };
+        // Revalidate at claim time: a wake whose seat config was turned off or replaced since it
+        // was queued never runs, so its prompt is not sent and no rate credit or inbox item is spent.
+        let queued_config = input_ref
+            .as_deref()
+            .and_then(|raw| {
+                serde_json::from_str::<super::operations::PersistedDispatchIntent>(raw).ok()
+            })
+            .and_then(|intent| intent.auto_wake_config);
+        if queued_config.is_none()
+            || queued_config != auto_wake
+            || !auto_wake_enabled(auto_wake.as_deref())
+        {
+            return Ok(None);
+        }
         if let Some(rate) = rate {
             let (credit, saved_ms, next) =
                 check_rate(&mut tx, &project, rate, now.timestamp_millis()).await?;
@@ -808,29 +930,27 @@ impl SqliteStore {
         Ok(Some(items))
     }
 
-    /// Fast check to skip full sweep queries when no guild, project, or seat configures auto wake.
-    pub async fn has_any_auto_wake_configured(
-        &self,
-        guild: &crate::auto_wake::AutoWakeSettings,
-    ) -> CoreResult<bool> {
-        if guild.interval_minutes.is_some() {
-            return Ok(true);
-        }
-        let has_override: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE auto_wake_json IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM seat_instances WHERE auto_wake_json IS NOT NULL)",
+    /// Fast check to skip full sweep queries when no seat has auto-wake turned on.
+    pub async fn has_any_auto_wake_configured(&self) -> CoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM seat_instances
+                 WHERE CASE WHEN json_valid(auto_wake_config_json)
+                            THEN COALESCE(json_extract(auto_wake_config_json, '$.enabled'), 1) != 0
+                            ELSE 0 END)",
         )
         .fetch_one(&self.pool)
         .await
-        .map_err(storage)?;
-        Ok(has_override)
+        .map_err(storage)
     }
 
     pub async fn list_scheduled_wake_records(&self) -> CoreResult<Vec<ScheduledWakeRecord>> {
         let rows = sqlx::query(
             "SELECT s.seat_id, s.project_id,
                     d.next_scheduled_wake_ms, d.last_scheduled_wake_ms, d.last_turn_tree_token,
-                    d.last_skip_reason,
+                    d.last_skip_reason, d.last_cron_occurrence_ms, s.auto_wake_config_json,
+                    s.lifecycle_state, s.autonomy_mode, s.user_paused, s.user_asleep,
+                    p.agent_wakes, p.orphaned_at IS NOT NULL AS project_orphaned,
+                    p.repo_path, p.repo_trust_hash,
                     (SELECT MAX(o.terminal_at_ms) FROM operations o
                      WHERE o.seat_id = s.seat_id AND o.terminal_at_ms IS NOT NULL
                        AND (o.state = 'completed' OR o.started_at_ms IS NOT NULL OR o.harness_turn_id IS NOT NULL)) AS last_turn_end_ms,
@@ -858,6 +978,16 @@ impl SqliteStore {
                 last_turn_end_ms: row.get("last_turn_end_ms"),
                 project_created_at_ms: row.get("project_created_at_ms"),
                 busy: row.get::<i64, _>("busy") != 0,
+                last_cron_occurrence_ms: row.get("last_cron_occurrence_ms"),
+                auto_wake_config_json: row.get("auto_wake_config_json"),
+                lifecycle_state: row.get("lifecycle_state"),
+                autonomy_mode: row.get("autonomy_mode"),
+                user_paused: row.get::<i64, _>("user_paused") != 0,
+                user_asleep: row.get::<i64, _>("user_asleep") != 0,
+                project_agent_wakes: row.get::<i64, _>("agent_wakes") != 0,
+                project_orphaned: row.get::<i64, _>("project_orphaned") != 0,
+                project_repo_path: row.get("repo_path"),
+                project_repo_trust_hash: row.get("repo_trust_hash"),
             })
             .collect())
     }
@@ -869,7 +999,10 @@ impl SqliteStore {
         let row = sqlx::query(
             "SELECT s.seat_id, s.project_id,
                     d.next_scheduled_wake_ms, d.last_scheduled_wake_ms, d.last_turn_tree_token,
-                    d.last_skip_reason,
+                    d.last_skip_reason, d.last_cron_occurrence_ms, s.auto_wake_config_json,
+                    s.lifecycle_state, s.autonomy_mode, s.user_paused, s.user_asleep,
+                    p.agent_wakes, p.orphaned_at IS NOT NULL AS project_orphaned,
+                    p.repo_path, p.repo_trust_hash,
                     (SELECT MAX(o.terminal_at_ms) FROM operations o
                      WHERE o.seat_id = s.seat_id AND o.terminal_at_ms IS NOT NULL
                        AND (o.state = 'completed' OR o.started_at_ms IS NOT NULL OR o.harness_turn_id IS NOT NULL)) AS last_turn_end_ms,
@@ -896,6 +1029,16 @@ impl SqliteStore {
             last_turn_end_ms: row.get("last_turn_end_ms"),
             project_created_at_ms: row.get("project_created_at_ms"),
             busy: row.get::<i64, _>("busy") != 0,
+            last_cron_occurrence_ms: row.get("last_cron_occurrence_ms"),
+            auto_wake_config_json: row.get("auto_wake_config_json"),
+            lifecycle_state: row.get("lifecycle_state"),
+            autonomy_mode: row.get("autonomy_mode"),
+            user_paused: row.get::<i64, _>("user_paused") != 0,
+            user_asleep: row.get::<i64, _>("user_asleep") != 0,
+            project_agent_wakes: row.get::<i64, _>("agent_wakes") != 0,
+            project_orphaned: row.get::<i64, _>("project_orphaned") != 0,
+            project_repo_path: row.get("repo_path"),
+            project_repo_trust_hash: row.get("repo_trust_hash"),
         }))
     }
 
@@ -954,6 +1097,102 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Applies a scheduler decision (see [`ScheduleAdvance`]) in one statement: the new due time,
+    /// the consumed cron occurrence, and for skips the skip time and reason. Returns `false`, with
+    /// nothing written, when the seat's config text or due time no longer match what the decision
+    /// read.
+    pub async fn apply_schedule_advance(
+        &self,
+        seat_id: &str,
+        advance: &ScheduleAdvance,
+        skipped_at_ms: Option<i64>,
+        skip_reason: Option<Option<&str>>,
+    ) -> CoreResult<bool> {
+        // `None` keeps the stored skip reason, `Some(None)` clears it, `Some(Some(r))` sets it.
+        let (write_reason, reason) = (skip_reason.is_some(), skip_reason.flatten());
+        let result = sqlx::query(
+            "INSERT INTO agent_delivery_seats
+                 (seat_id, next_scheduled_wake_ms, last_cron_occurrence_ms, last_scheduled_wake_ms, last_skip_reason)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (SELECT 1 FROM seat_instances s
+                           WHERE s.seat_id = ?1 AND s.auto_wake_config_json IS ?6)
+               AND (SELECT d.next_scheduled_wake_ms FROM agent_delivery_seats d WHERE d.seat_id = ?1) IS ?7
+             ON CONFLICT (seat_id) DO UPDATE SET
+               next_scheduled_wake_ms = excluded.next_scheduled_wake_ms,
+               last_cron_occurrence_ms = COALESCE(excluded.last_cron_occurrence_ms, agent_delivery_seats.last_cron_occurrence_ms),
+               last_scheduled_wake_ms = COALESCE(excluded.last_scheduled_wake_ms, agent_delivery_seats.last_scheduled_wake_ms),
+               last_skip_reason = CASE WHEN ?8 THEN excluded.last_skip_reason
+                                       ELSE agent_delivery_seats.last_skip_reason END",
+        )
+        .bind(seat_id)
+        .bind(advance.next_ms)
+        .bind(advance.cron_occurrence_ms)
+        .bind(skipped_at_ms)
+        .bind(reason)
+        .bind(advance.expected_config_json.as_deref())
+        .bind(advance.expected_next_ms)
+        .bind(write_reason)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Clears a due time because the seat may not wake. Like [`Self::apply_schedule_advance`] it
+    /// requires the config text and due time the decision read; it also rechecks in SQL that the
+    /// seat still may not wake, so a stale snapshot cannot clear a schedule that has since become
+    /// eligible. `config_off` is bound by the config text. `untrusted_with` carries the project's
+    /// repo path and trust hash the caller judged untrusted; it only counts while the project
+    /// still has exactly those values.
+    pub async fn clear_ineligible_schedule(
+        &self,
+        seat_id: &str,
+        expected_config_json: Option<&str>,
+        expected_next_ms: Option<i64>,
+        config_off: bool,
+        untrusted_with: Option<(Option<&str>, Option<&str>)>,
+    ) -> CoreResult<bool> {
+        let (repo_path, repo_trust_hash) = untrusted_with.unwrap_or_default();
+        let result = sqlx::query(
+            "UPDATE agent_delivery_seats SET next_scheduled_wake_ms = NULL, last_skip_reason = NULL
+             WHERE seat_id = ?1 AND next_scheduled_wake_ms IS ?2
+               AND EXISTS (SELECT 1 FROM seat_instances s JOIN projects p ON p.id = s.project_id
+                           WHERE s.seat_id = ?1 AND s.auto_wake_config_json IS ?3
+                             AND (?4 OR (?5 AND p.repo_path IS ?6 AND p.repo_trust_hash IS ?7)
+                                  OR NOT (s.lifecycle_state = 'active'
+                                  AND s.autonomy_mode != 'silent' AND s.user_paused = 0
+                                  AND s.user_asleep = 0 AND p.agent_wakes = 1
+                                  AND p.orphaned_at IS NULL)))",
+        )
+        .bind(seat_id)
+        .bind(expected_next_ms)
+        .bind(expected_config_json)
+        .bind(config_off)
+        .bind(untrusted_with.is_some())
+        .bind(repo_path)
+        .bind(repo_trust_hash)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Clears the skip reason unless it marks a pending retry (`rate`, `cli_not_ready`,
+    /// `cli_limit`, see [`crate::auto_wake::AUTO_WAKE_RETRY_SKIP_REASONS`]), in one statement so a
+    /// retry recorded concurrently is never wiped.
+    pub async fn clear_non_retry_skip_reason(&self, seat_id: &str) -> CoreResult<()> {
+        sqlx::query(
+            "UPDATE agent_delivery_seats SET last_skip_reason = NULL
+             WHERE seat_id = ? AND last_skip_reason IS NOT NULL
+               AND last_skip_reason NOT IN ('rate', 'cli_not_ready', 'cli_limit')",
+        )
+        .bind(seat_id)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
     pub async fn note_seat_scheduled_wake_started(
         &self,
         seat_id: &str,
@@ -1006,7 +1245,7 @@ impl SqliteStore {
                 EXISTS (
                     SELECT 1 FROM whiteboard_posts wp
                     LEFT JOIN causal_roots c ON c.root_id = wp.root_causal_id
-                    WHERE wp.project_id = ?1 AND wp.created_at_ms > ?3
+                    WHERE wp.project_id = ?1 AND wp.created_at_ms > ?3 AND wp.notice_kind IS NULL
                       AND (wp.author_seat_id IS NULL OR wp.author_seat_id != ?2)
                       AND (c.root_id IS NULL OR c.starter_kind != 'system')
                 )

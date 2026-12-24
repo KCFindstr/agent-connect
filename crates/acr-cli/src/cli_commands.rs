@@ -40,7 +40,7 @@ pub enum BoardAction {
 
 #[derive(Debug, Subcommand)]
 pub enum StatsAction {
-    /// Show derived model career coin balances and quota status.
+    /// Show the Guild coin balance and quota status.
     Summary,
 }
 

@@ -45,7 +45,6 @@ function makeSnapshot(runtimePatch: Partial<SeatRuntimeSnapshot>): CampusSnapsho
         defaultAutonomyMode: null,
         wakeDebounceSeconds: null,
         maxConcurrentTurns: null,
-        autoWake: null,
         coordinatorSeatId: null,
         policyRevision: 1,
         whiteboardObjectId: null,

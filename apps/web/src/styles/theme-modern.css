@@ -126,6 +126,7 @@
     --color-family-claude: #e0682e;
     --color-family-gpt: #2352cf;
     --color-family-grok: #b48723;
+    --color-family-deepseek: #2a78c2;
 
     --color-dusk: #161b27;
 
@@ -325,6 +326,7 @@
     --color-family-claude: #ffa36e;
     --color-family-gpt: #8fb3ff;
     --color-family-grok: #eab308;
+    --color-family-deepseek: #6cb8f5;
 
     --color-dusk: #0c0e13;
 
@@ -1511,32 +1513,6 @@
     background: var(--tone);
   }
 
-  :root[data-guild-theme="modern"] .pcr-burst-glow {
-    background: radial-gradient(
-      circle,
-      rgb(255 255 255 / 0.9) 0%,
-      color-mix(in srgb, var(--tone-container) 70%, transparent) 42%,
-      transparent 70%
-    );
-  }
-  :root[data-guild-theme="modern"] .pcr-burst-icon {
-    filter: drop-shadow(0 8px 16px rgb(var(--m3-shadow-rgb) / 0.22));
-  }
-  :root[data-guild-theme="modern"] .pcr-burst-label {
-    color: var(--pcr-on-backdrop);
-    text-shadow: 0 1px 12px var(--m3-surface);
-  }
-  :root[data-guild-theme="modern"] .pcr-burst-recipient {
-    border: 0;
-    border-radius: 999px;
-    background: var(--m3-secondary-container);
-    color: var(--m3-on-secondary-container);
-    box-shadow: var(--m3-elev-1);
-  }
-  :root[data-guild-theme="modern"] .pcr-sparkle {
-    background: radial-gradient(circle, #ffffff 0 22%, var(--color-sky-hi) 52%, var(--color-amber-hi) 85%);
-  }
-
   /* =========================================================================
    * 12. Build Mode: floating bottom-sheet dock, tonal tiles, Layouts menu surface
    * ========================================================================= */
@@ -2085,6 +2061,24 @@
     border-radius: 14px;
     border-color: color-mix(in srgb, var(--color-lavender) 52%, var(--m3-outline-variant));
     background-color: color-mix(in srgb, var(--m3-lavender-container) 34%, var(--m3-card));
+  }
+  :root[data-guild-theme="modern"] .pcr-wb-notice {
+    border-color: var(--m3-outline-variant);
+    border-radius: 12px;
+    background-color: var(--m3-sheet);
+    background-image: linear-gradient(90deg, color-mix(in srgb, var(--tone-container, var(--tone)) 62%, transparent), transparent 62%);
+  }
+  :root[data-guild-theme="modern"] .pcr-wb-notice-icon {
+    background: var(--tone-container, color-mix(in srgb, var(--tone) 18%, var(--m3-card)));
+    box-shadow: none;
+    color: var(--tone-ink, var(--tone));
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-wb-notice {
+    background-color: var(--m3-card);
+    background-image: linear-gradient(90deg, color-mix(in srgb, var(--tone) 12%, transparent), transparent 62%);
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-wb-notice-icon {
+    background: color-mix(in srgb, var(--tone) 20%, var(--m3-card));
   }
   :root[data-guild-theme="modern"] .pcr-modal div.border-2.border-lavender\/60 {
     border-width: 1px;

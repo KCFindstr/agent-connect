@@ -90,11 +90,6 @@ export type { GuildToggleProps } from "./GuildToggle";
 export { GuildTooltip } from "./GuildTooltip";
 export type { GuildTooltipProps, TooltipSide } from "./GuildTooltip";
 
-export { RewardBurstOverlay } from "./RewardBurstOverlay";
-
-export { fireRewardBurst, useRewardBurstStore } from "./rewardBurstStore";
-export type { RewardBurst, RewardBurstInput } from "./rewardBurstStore";
-
 export { ShapeGlyph } from "./ShapeGlyph";
 export type { ShapeGlyphProps } from "./ShapeGlyph";
 

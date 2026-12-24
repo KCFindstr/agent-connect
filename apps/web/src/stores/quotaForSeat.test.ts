@@ -145,8 +145,6 @@ export function runQuotaForSeatTests(): { passed: number } {
   const ctxLedgers = {
     accountQuotas: [],
     usageSamples: [],
-    modelCareers: [],
-    rewardEvents: [],
     sessionContexts: [
       ctxMetric("gem", "sess-1", 4, 1, 145_000, "2026-12-14T09:00:00.000Z"),
       ctxMetric("gem", "sess-1::child::c1", 5, 2, 99_000, "2026-12-14T09:05:00.000Z"),

@@ -4,11 +4,13 @@ pub mod activity;
 pub mod approvals;
 pub mod causal;
 pub mod chat;
+pub mod coins;
 pub mod devices;
 pub mod diagnostics;
 mod history;
 pub mod inbox;
 pub mod ledgers;
+pub mod mailbox;
 mod management;
 pub mod operations;
 pub mod personas;
@@ -577,6 +579,28 @@ const MIGRATIONS: &[MigrationStep] = &[
         sql: "INSERT OR IGNORE INTO agent_presets (id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id, system_prompt_override)
               VALUES ('preset-grok', 'Grok (ACP)', 'grok', 'grok', '', 'manual', 'living', 'grok', NULL);",
         min_app_version: "0.1.2",
+    },
+    // Breaking: drops the reward tables and adds a rule to `seat_instances`.
+    MigrationStep {
+        version: 6,
+        name: "0006_coin_economy",
+        sql: include_str!("../../migrations/0006_coin_economy.sql"),
+        min_app_version: "0.1.3",
+    },
+    // Additive: a nullable seat column. It clears the old auto-wake sources, so an older app reads
+    // auto-wake as Off.
+    MigrationStep {
+        version: 7,
+        name: "0007_per_agent_auto_wake",
+        sql: include_str!("../../migrations/0007_per_agent_auto_wake.sql"),
+        min_app_version: "0.1.3",
+    },
+    // Additive: the agent mailbox table and two nullable notice columns on `whiteboard_posts`.
+    MigrationStep {
+        version: 8,
+        name: "0008_agent_mailbox",
+        sql: include_str!("../../migrations/0008_agent_mailbox.sql"),
+        min_app_version: "0.1.3",
     },
 ];
 
@@ -1875,6 +1899,10 @@ async fn open_disk_pool(
 }
 
 #[cfg(test)]
+mod coins_tests;
+#[cfg(test)]
+mod mailbox_tests;
+#[cfg(test)]
 mod compat_tests;
 #[cfg(test)]
 mod history_tests;
@@ -1963,6 +1991,33 @@ mod tests {
                  DROP TRIGGER IF EXISTS trg_whiteboard_artifacts_immutable;
                  ALTER TABLE whiteboard_artifacts ADD COLUMN blob_path TEXT NOT NULL DEFAULT '';
                  ALTER TABLE seat_instances DROP COLUMN avatar_family;
+                 ALTER TABLE seat_instances DROP COLUMN auto_wake_config_json;
+                 ALTER TABLE agent_delivery_seats DROP COLUMN last_cron_occurrence_ms;
+                 DROP TABLE agent_mailbox_items;
+                 DROP INDEX idx_whiteboard_posts_notice;
+                 DROP INDEX idx_whiteboard_posts_notice_source;
+                 ALTER TABLE whiteboard_posts DROP COLUMN notice_json;
+                 ALTER TABLE whiteboard_posts DROP COLUMN notice_kind;
+                 DROP TRIGGER trg_seat_instances_return_purse;
+                 DROP TABLE coin_accounts;
+                 DROP TABLE coin_entries;
+                 DROP TABLE coin_mint_tray;
+                 DROP TABLE furniture_ownership;
+                 DROP TABLE treats;
+                 DROP TABLE arcade_scores;
+                 CREATE TABLE reward_events (
+                     reward_id TEXT PRIMARY KEY NOT NULL,
+                     harness TEXT NOT NULL,
+                     model_slug TEXT NOT NULL,
+                     canonical_model_family TEXT NOT NULL,
+                     seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
+                     amount INTEGER NOT NULL,
+                     snack_type TEXT NOT NULL,
+                     rating INTEGER,
+                     note TEXT,
+                     created_at TEXT NOT NULL,
+                     created_at_ms INTEGER NOT NULL
+                 );
                  DELETE FROM daemon_meta WHERE key = 'acp_executable';
                  UPDATE daemon_meta SET value = '1' WHERE key = 'schema_version';",
             )

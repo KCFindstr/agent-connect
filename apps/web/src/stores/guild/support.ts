@@ -1,5 +1,5 @@
 /** Store plumbing: the active client handle, error reporting, and pure state helpers. */
-import type { GuildSettings, ProjectId, RewardEvent } from "@acr/shared-types";
+import type { GuildSettings, ProjectId } from "@acr/shared-types";
 import type { StoreApi } from "zustand";
 
 import type { WhiteboardSnapshot } from "../../services/types";
@@ -209,23 +209,6 @@ export function upsertBy<T>(items: readonly T[], item: T, key: (value: T) => str
   const id = key(item);
   const index = items.findIndex((existing) => key(existing) === id);
   return index >= 0 ? items.map((existing, i) => (i === index ? item : existing)) : [...items, item];
-}
-
-/** Merge fetched and credential-scoped local reward events by `rewardId`, newest first without duplicates (R11 P2 #2). */
-export function mergeRewardEvents(
-  fetched: readonly RewardEvent[],
-  local: readonly RewardEvent[],
-): RewardEvent[] {
-  if (local.length === 0) return [...fetched];
-  if (fetched.length === 0) return [...local];
-  const seen = new Set<string>();
-  const merged: RewardEvent[] = [];
-  for (const event of [...local, ...fetched]) {
-    if (seen.has(event.rewardId)) continue;
-    seen.add(event.rewardId);
-    merged.push(event);
-  }
-  return merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 /** Post replies report delivery failures. Keep them on the post across board refreshes. */

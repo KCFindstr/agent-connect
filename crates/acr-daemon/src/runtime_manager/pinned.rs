@@ -1,6 +1,7 @@
 use super::*;
 use acr_core::domain::{ChildAddressHandle, SubagentInteractionTier};
 use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary};
+use std::collections::VecDeque;
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_BACKGROUND_TASKS_PER_SEAT: usize = 32;
@@ -8,6 +9,50 @@ const MAX_SUBAGENTS_PER_SEAT: usize = 32;
 /// Brief grace period after the last background task or subagent finishes so any final autonomous
 /// wake message flushes cleanly before reaping the idle CLI process.
 const PINNED_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Settled wake ids kept per pinned session; late output arrives within moments.
+const MAX_SETTLED_WAKES: usize = 32;
+
+/// The turn a chat event of an autonomous wake belongs to.
+fn wake_event_turn_id(event: &DriverEvent) -> Option<&str> {
+    match event {
+        DriverEvent::AssistantDelta { turn_id, .. }
+        | DriverEvent::AssistantSnapshot { turn_id, .. }
+        | DriverEvent::Thinking { turn_id, .. }
+        | DriverEvent::TurnActivity { turn_id, .. }
+        | DriverEvent::TaskSummary { turn_id, .. }
+        | DriverEvent::ChildPrompt { turn_id, .. }
+        | DriverEvent::ToolStarted { turn_id, .. }
+        | DriverEvent::ToolCompleted { turn_id, .. }
+        | DriverEvent::DiffUpdated { turn_id, .. }
+        | DriverEvent::FileEdited { turn_id, .. }
+        | DriverEvent::PlanUpdated { turn_id, .. } => Some(turn_id.as_str()),
+        _ => None,
+    }
+}
+
+/// The most next-wake events held back while an earlier wake is still open.
+const MAX_DEFERRED_WAKE_EVENTS: usize = 4096;
+
+/// What a pinned session remembers about its autonomous wakes between driver events.
+#[derive(Default)]
+struct WakeLedger {
+    /// Wakes that already ended, so their late buffered output never revives them.
+    settled: VecDeque<String>,
+    /// Output of a later wake that won the race against the open wake's terminal event (it rides
+    /// another lane): held in arrival order and replayed once the open wake settles.
+    deferred: Vec<FencedDriverEvent>,
+}
+
+fn remember_settled_wake(settled: &mut VecDeque<String>, wake_id: String) {
+    if settled.contains(&wake_id) {
+        return;
+    }
+    if settled.len() >= MAX_SETTLED_WAKES {
+        settled.pop_front();
+    }
+    settled.push_back(wake_id);
+}
 
 pub(super) fn pending_approval_count_for_child(pending: &[ApprovalRecord], child_id: &str) -> u32 {
     pending
@@ -672,6 +717,7 @@ impl RuntimeManager {
         .await;
 
         let mut wake_chat: Option<(String, ChatCapture)> = None;
+        let mut wakes = WakeLedger::default();
         let mut child_chat: Option<ChatCapture> = None;
         let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(120));
         chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -729,13 +775,13 @@ impl RuntimeManager {
                                         _ = wait_for_channel_fault(&mut res.channels.fault) => break,
                                         delta = res.channels.deltas.recv(), if deltas_open => {
                                             match delta {
-                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await,
+                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, ev).await,
                                                 None => deltas_open = false,
                                             }
                                         }
                                         snap = res.channels.snapshots.recv(), if snapshots_open => {
                                             match snap {
-                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await,
+                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, ev).await,
                                                 None => snapshots_open = false,
                                             }
                                         }
@@ -832,18 +878,18 @@ impl RuntimeManager {
                                                     }
                                                 }
                                                 DriverEvent::TurnTerminal { turn_id, outcome } => {
-                                                    if let Some((wake_id, mut chat)) = wake_chat.take() {
-                                                        chat.settle_turn(&envelope.thread_scope, envelope.origin, &turn_id, &outcome);
-                                                        chat.finish(
-                                                            match outcome {
-                                                                TurnOutcome::Completed => acr_core::sqlite::chat::ChatTurnStatus::Completed,
-                                                                TurnOutcome::Interrupted | TurnOutcome::Cancelled => acr_core::sqlite::chat::ChatTurnStatus::Interrupted,
-                                                                TurnOutcome::Failed { .. } => acr_core::sqlite::chat::ChatTurnStatus::Failed,
-                                                            },
-                                                            Some(&wake_id),
-                                                        ).await;
-                                                    }
-                                                    *live_turn_id.write().await = None;
+                                                    self.settle_pinned_wake(
+                                                        &mut res,
+                                                        &mut wake_chat,
+                                                        &mut child_chat,
+                                                        &mut wakes,
+                                                        &live_turn_id,
+                                                        &envelope.thread_scope,
+                                                        envelope.origin,
+                                                        &turn_id,
+                                                        &outcome,
+                                                    )
+                                                    .await;
                                                     handoff_ok = true;
                                                     break;
                                                 }
@@ -883,6 +929,7 @@ impl RuntimeManager {
                                                             &mut wake_chat,
                                                             &mut child_chat,
                                                             &live_turn_id,
+                                                            &mut wakes,
                                                             rebuilt,
                                                         )
                                                         .await;
@@ -928,7 +975,7 @@ impl RuntimeManager {
                 delta = res.channels.deltas.recv(), if deltas_open => {
                     match delta {
                         Some(ev) => {
-                            self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await;
+                            self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, ev).await;
                         }
                         None => deltas_open = false,
                     }
@@ -936,7 +983,7 @@ impl RuntimeManager {
                 snap = res.channels.snapshots.recv(), if snapshots_open => {
                     match snap {
                         Some(ev) => {
-                            self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, ev).await;
+                            self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, ev).await;
                         }
                         None => snapshots_open = false,
                     }
@@ -1080,30 +1127,18 @@ impl RuntimeManager {
                             }
                         }
                         DriverEvent::TurnTerminal { turn_id, outcome } => {
-                            if let Some((wake_id, mut chat)) = wake_chat.take() {
-                                chat.settle_turn(
-                                    &envelope.thread_scope,
-                                    envelope.origin,
-                                    &turn_id,
-                                    &outcome,
-                                );
-                                chat.finish(
-                                    match outcome {
-                                        TurnOutcome::Completed => {
-                                            acr_core::sqlite::chat::ChatTurnStatus::Completed
-                                        }
-                                        TurnOutcome::Interrupted | TurnOutcome::Cancelled => {
-                                            acr_core::sqlite::chat::ChatTurnStatus::Interrupted
-                                        }
-                                        TurnOutcome::Failed { .. } => {
-                                            acr_core::sqlite::chat::ChatTurnStatus::Failed
-                                        }
-                                    },
-                                    Some(&wake_id),
-                                )
-                                .await;
-                            }
-                            *live_turn_id.write().await = None;
+                            self.settle_pinned_wake(
+                                &mut res,
+                                &mut wake_chat,
+                                &mut child_chat,
+                                &mut wakes,
+                                &live_turn_id,
+                                &envelope.thread_scope,
+                                envelope.origin,
+                                &turn_id,
+                                &outcome,
+                            )
+                            .await;
                             self.on_seat_turn_finished(&seat_id, Utc::now()).await;
                             self.update_seat_axes_with_fence(
                                 &seat_id,
@@ -1186,6 +1221,7 @@ impl RuntimeManager {
                                     &mut wake_chat,
                                     &mut child_chat,
                                     &live_turn_id,
+                                    &mut wakes,
                                     rebuilt,
                                 )
                                 .await;
@@ -1235,12 +1271,119 @@ impl RuntimeManager {
         }
     }
 
+    /// A pinned wake turn ended, normally or during a takeover: drains the display backlog the
+    /// driver queued before its terminal event into the live capture (so the final text lands in
+    /// the same entries), settles and saves the chat, clears the live turn, remembers the wake as
+    /// settled and reports a completed lead turn once (the coin engine dedups by turn key).
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_pinned_wake(
+        &self,
+        res: &mut PinnedSessionResources,
+        wake_chat: &mut Option<(String, ChatCapture)>,
+        child_chat: &mut Option<ChatCapture>,
+        wakes: &mut WakeLedger,
+        live_turn_id: &Arc<RwLock<Option<String>>>,
+        thread_scope: &ThreadScope,
+        origin: EventOrigin,
+        turn_id: &str,
+        outcome: &TurnOutcome,
+    ) {
+        // Output already queued for a later wake (an overlapping next check-in) waits until this
+        // one is settled, then opens that wake in order.
+        let mut backlog = Vec::new();
+        let mut next_wakes = Vec::new();
+        for lane in [&mut res.channels.deltas, &mut res.channels.snapshots] {
+            for _ in 0..lane.len() {
+                let Ok(event) = lane.try_recv() else { break };
+                let other_wake = event.origin == EventOrigin::AutonomousWake
+                    && wake_event_turn_id(&event.event).is_some_and(|id| id != turn_id);
+                if other_wake {
+                    next_wakes.push(event);
+                } else {
+                    backlog.push(event);
+                }
+            }
+        }
+        for event in backlog {
+            self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, event)
+                .await;
+        }
+        let seat_id = res.seat.seat_id.clone();
+        // A wake that opened before this one's terminal (this one showed nothing) stays open.
+        let other_wake_open = origin == EventOrigin::AutonomousWake
+            && wake_chat.as_ref().is_some_and(|(id, _)| id != turn_id);
+        if other_wake_open {
+            remember_settled_wake(&mut wakes.settled, turn_id.to_owned());
+            if *outcome == TurnOutcome::Completed && matches!(thread_scope, ThreadScope::Lead) {
+                self.notify_coin_turn_completed(&seat_id, turn_id);
+            }
+            // Queued output of the open wake goes on into it; a later wake's waits (deferred) for it.
+            for event in next_wakes {
+                self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, event)
+                    .await;
+            }
+            return;
+        }
+        if let Some((wake_id, mut chat)) = wake_chat.take() {
+            chat.settle_turn(thread_scope, origin, turn_id, outcome);
+            chat.finish(
+                match outcome {
+                    TurnOutcome::Completed => acr_core::sqlite::chat::ChatTurnStatus::Completed,
+                    TurnOutcome::Interrupted | TurnOutcome::Cancelled => {
+                        acr_core::sqlite::chat::ChatTurnStatus::Interrupted
+                    }
+                    TurnOutcome::Failed { .. } => acr_core::sqlite::chat::ChatTurnStatus::Failed,
+                },
+                Some(&wake_id),
+            )
+            .await;
+            remember_settled_wake(&mut wakes.settled, wake_id);
+        }
+        remember_settled_wake(&mut wakes.settled, turn_id.to_owned());
+        *live_turn_id.write().await = None;
+        if *outcome == TurnOutcome::Completed && matches!(thread_scope, ThreadScope::Lead) {
+            self.notify_coin_turn_completed(&seat_id, turn_id);
+        }
+        // Next-wake output held back while this wake was open came first, then what was queued.
+        let mut replay = std::mem::take(&mut wakes.deferred);
+        replay.extend(next_wakes);
+        for event in replay {
+            self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, event)
+                .await;
+        }
+    }
+
+    /// A chat capture for one autonomous wake turn of this pinned session.
+    async fn new_wake_capture(
+        &self,
+        res: &PinnedSessionResources,
+        envelope: &FencedDriverEvent,
+    ) -> ChatCapture {
+        let mut wake_fence = res.fence.clone();
+        if wake_fence.harness_session_id.is_none() {
+            wake_fence.harness_session_id = envelope.fence.harness_session_id.clone();
+        }
+        let mut chat = ChatCapture::new_wake(
+            self.store.clone(),
+            self.events_tx.clone(),
+            wake_fence,
+            &res.seat,
+            format!("wake-{}", Uuid::new_v4().simple()),
+            &res.cwd,
+        );
+        self.seed_child_names_from_seat(&res.seat.seat_id, &mut chat)
+            .await;
+        chat
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn ingest_pinned_chat(
         &self,
         res: &PinnedSessionResources,
         wake_chat: &mut Option<(String, ChatCapture)>,
         child_chat: &mut Option<ChatCapture>,
         live_turn_id: &Arc<RwLock<Option<String>>>,
+        wakes: &mut WakeLedger,
         envelope: FencedDriverEvent,
     ) {
         let is_chat_event = matches!(
@@ -1288,36 +1431,30 @@ impl RuntimeManager {
         if envelope.origin != EventOrigin::AutonomousWake {
             return;
         }
-        let turn_id = match &envelope.event {
-            DriverEvent::AssistantDelta { turn_id, .. }
-            | DriverEvent::AssistantSnapshot { turn_id, .. }
-            | DriverEvent::Thinking { turn_id, .. }
-            | DriverEvent::TurnActivity { turn_id, .. }
-            | DriverEvent::TaskSummary { turn_id, .. }
-            | DriverEvent::ChildPrompt { turn_id, .. }
-            | DriverEvent::ToolStarted { turn_id, .. }
-            | DriverEvent::ToolCompleted { turn_id, .. }
-            | DriverEvent::DiffUpdated { turn_id, .. }
-            | DriverEvent::FileEdited { turn_id, .. }
-            | DriverEvent::PlanUpdated { turn_id, .. } => turn_id.clone(),
-            _ => return,
+        let Some(turn_id) = wake_event_turn_id(&envelope.event).map(str::to_owned) else {
+            return;
         };
+        // The backlog queued before a wake's terminal event is drained into its capture when it
+        // settles, so anything for a settled wake now was emitted after the end: drop it, like a
+        // live turn does. It never reopens the wake (no duplicate entry, no `RunningTurn`, no
+        // minting).
+        if wakes.settled.contains(&turn_id) {
+            return;
+        }
+        // A later wake's output can win the race against the open wake's terminal event: it waits
+        // for that wake to settle instead of landing in (or replacing) its capture.
+        if wake_chat.as_ref().is_some_and(|(open, _)| *open != turn_id) {
+            if wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
+                wakes.deferred.push(envelope);
+            } else {
+                tracing::warn!(seat_id = %res.seat.seat_id, %turn_id, "dropping next-wake output held too long");
+            }
+            return;
+        }
         if wake_chat.is_none() {
             *live_turn_id.write().await = Some(turn_id.clone());
-            let mut wake_fence = res.fence.clone();
-            if wake_fence.harness_session_id.is_none() {
-                wake_fence.harness_session_id = envelope.fence.harness_session_id.clone();
-            }
-            let mut chat = ChatCapture::new_wake(
-                self.store.clone(),
-                self.events_tx.clone(),
-                wake_fence,
-                &res.seat,
-                format!("wake-{}", Uuid::new_v4().simple()),
-                &res.cwd,
-            );
-            self.seed_child_names_from_seat(&res.seat.seat_id, &mut chat)
-                .await;
+            self.notify_coin_turn_started(&res.seat.seat_id);
+            let chat = self.new_wake_capture(res, &envelope).await;
             *wake_chat = Some((turn_id.clone(), chat));
             // Briefly show the character actively working while the autonomous wake runs.
             let mut map = self.seats.write().await;
@@ -1335,5 +1472,318 @@ impl RuntimeManager {
         if let Some((wake_id, chat)) = wake_chat.as_mut() {
             chat.ingest(envelope, Some(wake_id.as_str()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acr_drivers::{AgentDriver, DriverLaunchRequest, FakeDriver};
+
+    async fn animation(runtime: &RuntimeManager, seat_id: &str) -> DerivedAnimationState {
+        runtime.get_snapshot(seat_id).await.unwrap().derived_animation
+    }
+
+    #[tokio::test]
+    async fn late_output_for_a_settled_wake_does_not_reopen_it() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        let runtime = daemon.runtime();
+        runtime.reflect_managed_seat(&seat).await;
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let driver = FakeDriver::new(seat.harness);
+        let plan = driver
+            .prepare_launch(DriverLaunchRequest {
+                connection_id: "conn-late-wake".into(),
+                seat_id: seat.seat_id.clone(),
+                harness: seat.harness,
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 1,
+                canonical_cwd: cwd.clone(),
+                model_slug: seat.model_slug.clone(),
+                effort: None,
+                approval_mode: seat.approval_mode,
+                autonomy_mode: seat.autonomy_mode,
+                collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+                trust_profile: seat.trust_profile,
+                mcp_config_path: None,
+                world_skill_dir: None,
+                port_base: 0,
+                env_allowlist: std::collections::BTreeMap::new(),
+                resume_binding: None,
+            })
+            .await
+            .unwrap();
+        let (session, channels) = driver.spawn_session(plan).await.unwrap();
+        let fence = SessionFence {
+            connection_id: "conn-late-wake".into(),
+            seat_id: seat.seat_id.clone(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: Some("fake-late-sid".into()),
+        };
+        let mut res = PinnedSessionResources {
+            seat: seat.clone(),
+            session: Arc::from(session),
+            fence: fence.clone(),
+            channels,
+            cwd,
+            trust_profile: seat.trust_profile,
+            leased_worktree: false,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            briefing: acr_core::briefing::SeatBriefingSnapshot {
+                persona_section: None,
+                world_prompt: None,
+                tools: Vec::new(),
+                working_folder: None,
+                launch: acr_core::briefing::DriverLaunchDetails::default(),
+                approval_mode: seat.approval_mode,
+                autonomy_mode: seat.autonomy_mode,
+                autonomy_settings: std::collections::BTreeMap::new(),
+                requested_model: None,
+                effort: None,
+                actual_model: None,
+                actual_effort: None,
+                native_session_id: None,
+                project_instruction_files: Vec::new(),
+                trust_profile: seat.trust_profile,
+                blocked_code: None,
+                asks_questions: acr_core::domain::AsksQuestions::Native,
+            },
+            isolate_project_config: false,
+            pre_spawn_marker: "fake-marker".into(),
+            active_worktree: None,
+            conversation: Some("fake-late-sid".into()),
+            locale: "en".into(),
+            policy_revision: 1,
+        };
+        let delta_text = |turn_id: &str, text: &str| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event: DriverEvent::AssistantDelta {
+                turn_id: turn_id.into(),
+                child_id: None,
+                item_id: None,
+                text_delta: text.into(),
+            },
+        };
+        let delta = |turn_id: &str| delta_text(turn_id, "checking in");
+        let live_turn_id = Arc::new(RwLock::new(None));
+        let (mut wake_chat, mut child_chat) = (None, None);
+        let mut wakes = WakeLedger::default();
+
+        runtime
+            .ingest_pinned_chat(
+                &res,
+                &mut wake_chat,
+                &mut child_chat,
+                &live_turn_id,
+                &mut wakes,
+                delta("wake-1"),
+            )
+            .await;
+        assert!(wake_chat.is_some());
+        assert_eq!(animation(&runtime, &seat.seat_id).await, DerivedAnimationState::RunningTurn);
+
+        // The next check-in's first delta wins the race against this wake's terminal event: it
+        // waits instead of landing in (or replacing) the open capture.
+        runtime
+            .ingest_pinned_chat(
+                &res,
+                &mut wake_chat,
+                &mut child_chat,
+                &live_turn_id,
+                &mut wakes,
+                delta_text("wake-2", "back "),
+            )
+            .await;
+        assert_eq!(wake_chat.as_ref().map(|(id, _)| id.as_str()), Some("wake-1"));
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("wake-1"));
+        assert_eq!(wakes.deferred.len(), 1);
+
+        // The driver queued the final delta before its terminal event, followed by more of the
+        // overlapping next check-in: settling drains the former into this entry and replays the
+        // held and queued next-wake output, in order, into the next wake.
+        let (backlog_tx, backlog_rx) = tokio::sync::mpsc::channel(4);
+        res.channels.deltas = backlog_rx;
+        backlog_tx.send(delta_text("wake-1", ", all clear")).await.unwrap();
+        backlog_tx.send(delta_text("wake-2", "again")).await.unwrap();
+        runtime
+            .settle_pinned_wake(
+                &mut res,
+                &mut wake_chat,
+                &mut child_chat,
+                &mut wakes,
+                &live_turn_id,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-1",
+                &TurnOutcome::Completed,
+            )
+            .await;
+        assert_eq!(wake_chat.as_ref().map(|(id, _)| id.as_str()), Some("wake-2"));
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("wake-2"));
+        assert!(wakes.deferred.is_empty());
+        assert_eq!(animation(&runtime, &seat.seat_id).await, DerivedAnimationState::RunningTurn);
+
+        // Output for the settled wake emitted after its end is dropped, and leaves the open
+        // next wake alone.
+        runtime
+            .ingest_pinned_chat(
+                &res,
+                &mut wake_chat,
+                &mut child_chat,
+                &live_turn_id,
+                &mut wakes,
+                delta("wake-1"),
+            )
+            .await;
+        assert_eq!(wake_chat.as_ref().map(|(id, _)| id.as_str()), Some("wake-2"));
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("wake-2"));
+        let store = daemon.store();
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let entries_for = |turn: &str| -> Vec<_> {
+            page.threads
+                .iter()
+                .flat_map(|thread| thread.entries.iter())
+                .filter(|entry| entry.turn_id == turn)
+                .cloned()
+                .collect()
+        };
+        let wake_entries = entries_for("wake-1");
+        assert_eq!(wake_entries.len(), 1, "one entry for the wake: {wake_entries:?}");
+        assert!(matches!(
+            &wake_entries[0].content,
+            acr_core::sqlite::chat::ChatContent::Assistant { text, .. } if text == "checking in, all clear"
+        ));
+        assert_eq!(
+            wake_entries[0].turn_status,
+            acr_core::sqlite::chat::ChatTurnStatus::Completed
+        );
+
+        // The next check-in settles on its own with only its own text.
+        runtime
+            .settle_pinned_wake(
+                &mut res,
+                &mut wake_chat,
+                &mut child_chat,
+                &mut wakes,
+                &live_turn_id,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-2",
+                &TurnOutcome::Completed,
+            )
+            .await;
+        assert!(wake_chat.is_none());
+        assert!(live_turn_id.read().await.is_none());
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let next_entries: Vec<_> = page
+            .threads
+            .iter()
+            .flat_map(|thread| thread.entries.iter())
+            .filter(|entry| entry.turn_id == "wake-2")
+            .collect();
+        assert_eq!(next_entries.len(), 1, "one entry for the next wake: {next_entries:?}");
+        assert!(matches!(
+            &next_entries[0].content,
+            acr_core::sqlite::chat::ChatContent::Assistant { text, .. } if text == "back again"
+        ));
+        assert_eq!(
+            next_entries[0].turn_status,
+            acr_core::sqlite::chat::ChatTurnStatus::Completed
+        );
+
+        // An outputless check-in (wake-3) ends after the next one (wake-4) already opened: the
+        // open wake keeps its queued output and stays open.
+        runtime
+            .ingest_pinned_chat(
+                &res,
+                &mut wake_chat,
+                &mut child_chat,
+                &live_turn_id,
+                &mut wakes,
+                delta_text("wake-4", "fourth"),
+            )
+            .await;
+        let (backlog_tx, backlog_rx) = tokio::sync::mpsc::channel(4);
+        res.channels.deltas = backlog_rx;
+        backlog_tx.send(delta_text("wake-4", " wake")).await.unwrap();
+        runtime
+            .settle_pinned_wake(
+                &mut res,
+                &mut wake_chat,
+                &mut child_chat,
+                &mut wakes,
+                &live_turn_id,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-3",
+                &TurnOutcome::Completed,
+            )
+            .await;
+        assert_eq!(wake_chat.as_ref().map(|(id, _)| id.as_str()), Some("wake-4"));
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("wake-4"));
+        runtime
+            .settle_pinned_wake(
+                &mut res,
+                &mut wake_chat,
+                &mut child_chat,
+                &mut wakes,
+                &live_turn_id,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-4",
+                &TurnOutcome::Completed,
+            )
+            .await;
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let entries: Vec<_> = page.threads.iter().flat_map(|thread| thread.entries.iter()).collect();
+        assert!(entries.iter().all(|entry| entry.turn_id != "wake-3"), "an outputless wake adds no entry");
+        let fourth: Vec<_> = entries.iter().filter(|entry| entry.turn_id == "wake-4").collect();
+        assert_eq!(fourth.len(), 1, "one entry for wake-4: {fourth:?}");
+        assert!(matches!(
+            &fourth[0].content,
+            acr_core::sqlite::chat::ChatContent::Assistant { text, .. } if text == "fourth wake"
+        ));
+        runtime.teardown_pinned_resources(res).await;
     }
 }

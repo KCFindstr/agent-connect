@@ -58,20 +58,36 @@ impl SqliteStore {
         .await
         .map_err(storage)?
         .rows_affected();
-        let usage = if settings.usage_retention_days != 0 {
+        let (usage, coins) = if settings.usage_retention_days != 0 {
             let threshold = now
                 .timestamp_millis()
                 .saturating_sub(i64::from(settings.usage_retention_days) * MS_PER_DAY);
-            sqlx::query(
+            let usage = sqlx::query(
                 "DELETE FROM usage_samples WHERE id IN (
                     SELECT id FROM usage_samples WHERE harness_turn_id != '__watermark__' AND observed_at_ms < ?
                     ORDER BY observed_at_ms, id LIMIT ?
                 )",
             )
             .bind(threshold).bind(RETENTION_BATCH)
-            .execute(&self.pool).await.map_err(storage)?.rows_affected()
+            .execute(&self.pool).await.map_err(storage)?.rows_affected();
+            // Balances live in `coin_accounts`, so old entries go without changing any balance.
+            let coins = sqlx::query(
+                "DELETE FROM coin_entries WHERE entry_id IN (
+                    SELECT entry_id FROM coin_entries WHERE created_at < ?
+                    ORDER BY created_at, entry_id LIMIT ?
+                )",
+            )
+            .bind(super::coins::stamp(
+                DateTime::from_timestamp_millis(threshold).unwrap_or(now),
+            ))
+            .bind(RETENTION_BATCH)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?
+            .rows_affected();
+            (usage, coins)
         } else {
-            0
+            (0, 0)
         };
         let quota = sqlx::query(
             "DELETE FROM quota_history WHERE history_id IN (
@@ -88,7 +104,7 @@ impl SqliteStore {
         .await
         .map_err(storage)?
         .rows_affected();
-        Ok([activity, usage, quota].contains(&(RETENTION_BATCH as u64)))
+        Ok([activity, usage, coins, quota].contains(&(RETENTION_BATCH as u64)))
     }
 
     pub async fn growing_tables(&self) -> CoreResult<Vec<GrowingTable>> {
@@ -106,6 +122,7 @@ impl SqliteStore {
             ("build_undo_log", "created_at"),
             ("causal_roots", "created_at"),
             ("chat_entries", "created_at"),
+            ("coin_entries", "created_at"),
             ("daemon_runs", "recorded_at"),
             ("device_grants", "created_at"),
             ("harness_sessions", "created_at"),
@@ -116,7 +133,6 @@ impl SqliteStore {
             ("project_founding_requests", "NULL"),
             ("project_wake_buckets", "NULL"),
             ("quota_history", "observed_at"),
-            ("reward_events", "created_at"),
             ("seat_creation_requests", "NULL"),
             ("tool_calls", "started_at"),
             ("town_wall_undo_log", "created_at"),

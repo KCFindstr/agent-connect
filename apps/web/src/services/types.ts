@@ -1,12 +1,13 @@
 import type { BuiltinWakePrompt, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
 export type { ParsedToolCommand, ParsedToolOutput, ToolField } from "@acr/shared-types";
-export type { AutoWakeActiveHours, AutoWakeAudience, AutoWakeLayer, AutoWakeOverride, AutoWakePrompt, AutoWakeSettings, BuiltinWakePrompt, ResolvedAutoWake, WakePromptTemplate } from "@acr/shared-types";
+export type { AutoWakeActiveHours, AutoWakePrompt, AutoWakeSchedule, BuiltinWakePrompt, SeatAutoWake, WakePromptTemplate } from "@acr/shared-types";
 import type { DiffFileContents, DiffFileContentsQuery, FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, StoppedChains } from "@acr/shared-types";
 import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, SeatBriefing, TranscriptQuery, TurnQuery, TurnRow, TurnStats, TurnTranscript, UsageQuery, UsageRow } from "@acr/shared-types";
 import type { ApprovalModeOutcome, CreateSeatPresetDraft, ForkSeatRequest, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RestoreSeatRequest, RunProjectAction, SaveProjectAction } from "@acr/shared-types";
 import type { SeatRelocationRequest } from "@acr/shared-types";
+import type { CampusLayoutExport, CoinState, CollectMintResult, GiveTreatRequest, TreatRecord, UndoTreatRequest } from "@acr/shared-types";
 export type { BtwCancelResult, BtwPhase, BtwStartResult };
 export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-types";
 /**
@@ -75,7 +76,6 @@ import type {
   ProjectPodDraft,
   RegisterInlineHtmlPreviewRequest,
   RemoteApprovalPolicy,
-  RewardEvent,
   SeatId,
   SeatInstance,
   SeatPersona,
@@ -249,11 +249,6 @@ export interface TransportCapabilities {
 /** `delivered`: the decision reached the harness (204). `persisted_pending`: durably stored, delivery pending (202). */
 export type ApprovalDeliveryOutcome = "delivered" | "persisted_pending";
 
-/** The four strictly separated ledgers plus the Ledger-4a reward event tail seen this session. */
-export interface GuildLedgers extends FourLedgersSnapshot {
-  rewardEvents: RewardEvent[];
-}
-
 export type TauriCommandName = keyof TauriIpcContract;
 export type TauriArgs<K extends TauriCommandName> = TauriIpcContract[K]["args"];
 export type TauriResult<K extends TauriCommandName> = TauriIpcContract[K]["result"];
@@ -265,7 +260,6 @@ export type UpdateWhiteboardTaskArgs = TauriArgs<"update_whiteboard_task">["requ
 export type DeleteWhiteboardTaskArgs = TauriArgs<"delete_whiteboard_task">;
 export type SendWhiteboardTasksArgs = TauriArgs<"send_whiteboard_tasks_to_owners">;
 export type TransitionWhiteboardTaskArgs = TauriArgs<"transition_whiteboard_task">;
-export type AwardRewardArgs = TauriArgs<"award_reward">;
 
 // ── Client-side Build Mode & seat relocation requests (no daemon DTO exists yet) ──
 
@@ -421,6 +415,7 @@ export type DaemonClientEvent =
   | Extract<DaemonEvent, { kind: "seat_task_list_updated" }>
   | Extract<DaemonEvent, { kind: "btw_updated" }>
   | Extract<DaemonEvent, { kind: "seat_background_tasks_updated" }>
+  | Extract<DaemonEvent, { kind: "coins_updated" | "coins_invalidated" | "agent_outing" | "treat_given" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
   /** Transport reconnected or lagged: reconcile cached chat history against authoritative daemon pages. */
@@ -585,10 +580,19 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   deleteWhiteboardTask(args: DeleteWhiteboardTaskArgs): Promise<void>;
   sendWhiteboardTasksToOwners(args: SendWhiteboardTasksArgs): Promise<SendWhiteboardTasksResult>;
   transitionWhiteboardTask(args: TransitionWhiteboardTaskArgs): Promise<WhiteboardTask>;
-  awardReward(args: AwardRewardArgs): Promise<RewardEvent>;
   getFourLedgers(): Promise<FourLedgersSnapshot>;
-  /** Ledger 4a append-only tail (no daemon endpoint yet; real transports resolve empty). */
-  listRewardEvents(): Promise<RewardEvent[]>;
+  /** Guild coin economy snapshot: total, Mint tray, furniture ownership, purses, careers, arcade, outings. */
+  getCoinState(): Promise<CoinState>;
+  /** Collects the Mint tray into the total. */
+  collectMint(): Promise<CollectMintResult>;
+  /** Moves the treat's coins from the total to the agent's purse (a headpat is free). */
+  giveTreat(request: GiveTreatRequest): Promise<TreatRecord>;
+  /** Undoes a treat inside its 60 s window while the purse still holds the coins. */
+  undoTreat(request: UndoTreatRequest): Promise<CoinState>;
+  /** Treats one agent received, newest first. */
+  listTreats(seatId: SeatId, limit?: number): Promise<TreatRecord[]>;
+  /** Renews (or drops) this client's campus presence lease, which gates agent outings. */
+  setCampusPresence(visible: boolean): Promise<void>;
   /** Recent Guildhouse activity timeline entries (newest first). */
   listActivity(options?: ListActivityOptions): Promise<ActivityWireEntry[]>;
   queryUsage(query: UsageQuery): Promise<HistoryPage<UsageRow>>;
@@ -605,6 +609,12 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getSeatBriefing(seatId: SeatId): Promise<SeatBriefing>;
   getDiagnostics(): Promise<AppDiagnostics>;
   applyBuildEdit(edit: BuildEditRequest): Promise<BuildUndoEntry>;
+  /**
+   * Applies a whole layout in one transaction: one undo entry and one coin charge (spares first, Creative
+   * free, tray auto-collect), or `INSUFFICIENT_COINS` with nothing applied. `maxCoins` is the total the user
+   * confirmed (0 for a free import): a higher settlement is refused with `PRICE_CHANGED`, nothing applied.
+   */
+  importCampusLayout(layout: CampusLayoutExport, maxCoins: number): Promise<BuildUndoEntry>;
   undoBuildEdit(expectedUndoId?: BuildUndoEntry["undoId"]): Promise<BuildUndoEntry | null>;
   /** Found a Project Pod (sandbox only until the daemon exposes pod creation). */
   createProjectPod(draft: ProjectPodDraft, clientRequestId?: string): Promise<ProjectPod>;

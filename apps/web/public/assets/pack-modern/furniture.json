@@ -6253,6 +6253,300 @@
           "sitFacing": null
         }
       }
+    },
+    "coin_mint": {
+      "id": "coin_mint",
+      "name": "Capsule Coin Mint",
+      "category": "prop",
+      "footprint": {
+        "w": 2,
+        "h": 1
+      },
+      "footprintsByRotation": {
+        "0": {
+          "w": 2,
+          "h": 1
+        },
+        "1": {
+          "w": 1,
+          "h": 2
+        },
+        "2": {
+          "w": 2,
+          "h": 1
+        },
+        "3": {
+          "w": 1,
+          "h": 2
+        }
+      },
+      "layers": {
+        "back": null,
+        "seat": null,
+        "front": {
+          "file": "furniture/coin_mint_se.webp",
+          "width": 488,
+          "height": 469,
+          "verticalStrips": [
+            {
+              "stripIndex": 0,
+              "x": 0,
+              "y": 0,
+              "width": 244,
+              "height": 469,
+              "tileAnchor": {
+                "dx": 0,
+                "dz": 0
+              },
+              "depthBias": 0.0
+            },
+            {
+              "stripIndex": 1,
+              "x": 244,
+              "y": 0,
+              "width": 244,
+              "height": 469,
+              "tileAnchor": {
+                "dx": 1,
+                "dz": 0
+              },
+              "depthBias": 0.5
+            }
+          ],
+          "pivot": {
+            "px": 0.5,
+            "py": 0.73134
+          },
+          "offset": {
+            "dx": -32.0,
+            "dy": 16.0
+          },
+          "depthOffset": 0.0
+        }
+      },
+      "shadow": {
+        "rx": 62,
+        "ry": 28,
+        "offsetY": 6
+      },
+      "rotations": {
+        "0": {
+          "dir": "SW",
+          "flipX": true,
+          "footprint": {
+            "w": 2,
+            "h": 1
+          },
+          "frontLayer": {
+            "file": "furniture/coin_mint_se.webp",
+            "width": 488,
+            "height": 469,
+            "verticalStrips": [
+              {
+                "stripIndex": 0,
+                "x": 0,
+                "y": 0,
+                "width": 244,
+                "height": 469,
+                "tileAnchor": {
+                  "dx": 0,
+                  "dz": 0
+                },
+                "depthBias": 0.0
+              },
+              {
+                "stripIndex": 1,
+                "x": 244,
+                "y": 0,
+                "width": 244,
+                "height": 469,
+                "tileAnchor": {
+                  "dx": 1,
+                  "dz": 0
+                },
+                "depthBias": 0.5
+              }
+            ],
+            "pivot": {
+              "px": 0.5,
+              "py": 0.73134
+            },
+            "offset": {
+              "dx": -32.0,
+              "dy": 16.0
+            },
+            "depthOffset": 0.0
+          },
+          "backLayer": null,
+          "chairDrawOrder": null,
+          "seatAnchorGrid": null,
+          "seatAnchorPx": null,
+          "sitOffsetPx": null,
+          "sitFacing": null
+        },
+        "1": {
+          "dir": "NW",
+          "flipX": false,
+          "footprint": {
+            "w": 1,
+            "h": 2
+          },
+          "frontLayer": {
+            "file": "furniture/coin_mint_nw.webp",
+            "width": 490,
+            "height": 468,
+            "verticalStrips": [
+              {
+                "stripIndex": 0,
+                "x": 0,
+                "y": 0,
+                "width": 245,
+                "height": 468,
+                "tileAnchor": {
+                  "dx": 0,
+                  "dz": 1
+                },
+                "depthBias": 0.5
+              },
+              {
+                "stripIndex": 1,
+                "x": 245,
+                "y": 0,
+                "width": 245,
+                "height": 468,
+                "tileAnchor": {
+                  "dx": 0,
+                  "dz": 0
+                },
+                "depthBias": 0.0
+              }
+            ],
+            "pivot": {
+              "px": 0.5,
+              "py": 0.73077
+            },
+            "offset": {
+              "dx": -32.0,
+              "dy": 16.0
+            },
+            "depthOffset": 0.0
+          },
+          "backLayer": null,
+          "chairDrawOrder": null,
+          "seatAnchorGrid": null,
+          "seatAnchorPx": null,
+          "sitOffsetPx": null,
+          "sitFacing": null
+        },
+        "2": {
+          "dir": "NE",
+          "flipX": true,
+          "footprint": {
+            "w": 2,
+            "h": 1
+          },
+          "frontLayer": {
+            "file": "furniture/coin_mint_nw.webp",
+            "width": 490,
+            "height": 468,
+            "verticalStrips": [
+              {
+                "stripIndex": 0,
+                "x": 0,
+                "y": 0,
+                "width": 245,
+                "height": 468,
+                "tileAnchor": {
+                  "dx": 0,
+                  "dz": 0
+                },
+                "depthBias": 0.0
+              },
+              {
+                "stripIndex": 1,
+                "x": 245,
+                "y": 0,
+                "width": 245,
+                "height": 468,
+                "tileAnchor": {
+                  "dx": 1,
+                  "dz": 0
+                },
+                "depthBias": 0.5
+              }
+            ],
+            "pivot": {
+              "px": 0.5,
+              "py": 0.73077
+            },
+            "offset": {
+              "dx": 32.0,
+              "dy": -16.0
+            },
+            "depthOffset": 0.0
+          },
+          "backLayer": null,
+          "chairDrawOrder": null,
+          "seatAnchorGrid": null,
+          "seatAnchorPx": null,
+          "sitOffsetPx": null,
+          "sitFacing": null
+        },
+        "3": {
+          "dir": "SE",
+          "flipX": false,
+          "footprint": {
+            "w": 1,
+            "h": 2
+          },
+          "frontLayer": {
+            "file": "furniture/coin_mint_se.webp",
+            "width": 488,
+            "height": 469,
+            "verticalStrips": [
+              {
+                "stripIndex": 0,
+                "x": 0,
+                "y": 0,
+                "width": 244,
+                "height": 469,
+                "tileAnchor": {
+                  "dx": 0,
+                  "dz": 0
+                },
+                "depthBias": 0.0
+              },
+              {
+                "stripIndex": 1,
+                "x": 244,
+                "y": 0,
+                "width": 244,
+                "height": 469,
+                "tileAnchor": {
+                  "dx": 0,
+                  "dz": 1
+                },
+                "depthBias": 0.5
+              }
+            ],
+            "pivot": {
+              "px": 0.5,
+              "py": 0.73134
+            },
+            "offset": {
+              "dx": 32.0,
+              "dy": -16.0
+            },
+            "depthOffset": 0.0
+          },
+          "backLayer": null,
+          "chairDrawOrder": null,
+          "seatAnchorGrid": null,
+          "seatAnchorPx": null,
+          "sitOffsetPx": null,
+          "sitFacing": null
+        }
+      }
     }
   }
 }

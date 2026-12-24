@@ -22,6 +22,7 @@ use acr_core::domain::{
 use acr_core::error::CoreResult;
 use acr_core::ids::SeatId;
 use acr_core::inbox::InboxKind;
+use acr_core::mailbox::{decode_cursor, MailboxKind, MailboxQuery, MAILBOX_MAX_LIMIT};
 use acr_core::policy::Principal;
 use acr_core::redaction::strip_bidi_overrides;
 use acr_core::sqlite::SqliteStore;
@@ -225,16 +226,6 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             }, "required": ["question"], "additionalProperties": false }),
         ),
         tool_def(
-            "world_get_my_stats",
-            "Read this model family's Guild career stats (available in Living mode only).",
-            json!({ "type": "object", "properties": {} }),
-        ),
-        tool_def(
-            "world_get_leaderboard",
-            "Read the Guild model career leaderboard (available in Living mode only).",
-            json!({ "type": "object", "properties": {} }),
-        ),
-        tool_def(
             "board_read",
             "Read bounded [Guild]-channel deltas from this Pod's physical Whiteboard since your last cursor.",
             json!({
@@ -349,6 +340,21 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                 "required": ["artifact_id"]
             }),
         ),
+        tool_def(
+            "world_read_mailbox",
+            "Read your mailbox of non-essential notices (treats and headpats from the user, gifts from teammates, your arcade records). They never interrupt your work: read them when convenient. Newest first. unread_only defaults to true, limit to 20 (max 50); pass next_cursor as cursor for the next page. mark_read (default true) marks only the returned items read; pass false to peek. Returns items with metadata, unread_count (left after this call), total_matching, has_more and next_cursor.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "unread_only": { "type": "boolean" },
+                    "kind": { "type": "string", "enum": ["treat_received", "headpat_received", "peer_gift_received", "arcade_record"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "cursor": { "type": "string" },
+                    "mark_read": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -414,6 +420,59 @@ fn parse_world_question(
         default_answers: Vec::new(),
         rules: None,
     })
+}
+
+/// Parses `world_read_mailbox` arguments strictly. `null` counts as absent; any other value of
+/// the wrong type, a blank string, a bad cursor or kind, or an unknown key is refused.
+fn parse_mailbox_query(args: &Map<String, Value>) -> Result<MailboxQuery, McpToolOutcome> {
+    let invalid = |hint: &str| McpToolOutcome::denied("invalid_arguments", hint);
+    let mut query = MailboxQuery::default();
+    for (key, value) in args {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "unread_only" | "mark_read" => {
+                let Some(flag) = value.as_bool() else {
+                    return Err(invalid(&format!("{key}_must_be_true_or_false")));
+                };
+                if key == "unread_only" {
+                    query.unread_only = flag;
+                } else {
+                    query.mark_read = flag;
+                }
+            }
+            "kind" => {
+                let kind = value.as_str().map(str::trim).and_then(MailboxKind::parse);
+                let Some(kind) = kind else {
+                    return Err(McpToolOutcome::denied(
+                        "invalid_kind",
+                        "use_treat_received_headpat_received_peer_gift_received_or_arcade_record",
+                    ));
+                };
+                query.kind = Some(kind);
+            }
+            "limit" => {
+                let Some(limit) = json_integral_i64(value) else {
+                    return Err(invalid("limit_must_be_an_integer"));
+                };
+                query.limit = limit.clamp(1, i64::from(MAILBOX_MAX_LIMIT)) as u32;
+            }
+            "cursor" => {
+                let seq = value.as_str().map(|raw| decode_cursor(raw.trim()));
+                let Some(Ok(seq)) = seq else {
+                    return Err(McpToolOutcome::denied(
+                        "invalid_cursor",
+                        "omit_cursor_or_pass_next_cursor_from_an_earlier_reply",
+                    ));
+                };
+                query.before_seq = Some(seq);
+            }
+            "toolAction" | "toolSummary" if value.is_string() => {}
+            _ => return Err(invalid(&format!("unknown_or_invalid_argument_{key}"))),
+        }
+    }
+    Ok(query)
 }
 
 fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
@@ -511,7 +570,77 @@ impl WorldToolHandler {
         ))
     }
 
+    /// Runs one `acr_world` tool. While the seat has unread mailbox notices, the reply ends with
+    /// a short reminder (text) and `mailbox_unread` (structured), counted after the tool ran.
     pub async fn handle_call(
+        &self,
+        seat_id: &SeatId,
+        connection_id: &str,
+        tool_name: &str,
+        args: &Map<String, Value>,
+    ) -> CoreResult<McpToolOutcome> {
+        let mut outcome = match self
+            .handle_call_inner(seat_id, connection_id, tool_name, args)
+            .await
+        {
+            Ok(outcome) => outcome,
+            // The seat is known by now, so the failure becomes the same denial the IPC layer
+            // sends for it, and can carry the reminder.
+            Err(error) => {
+                tracing::warn!(%error, tool_name, "acr_world tool failed");
+                McpToolOutcome::denied("internal_policy_error", "retry_or_inspect_guild_logs")
+            }
+        };
+        if outcome.reason.as_deref() != Some("unknown_seat") {
+            self.attach_mailbox_reminder(seat_id, &mut outcome).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Adds the unread reminder. A JSON-object reply stays valid JSON (`mailbox_unread` and
+    /// `mailbox_reminder` join the object in text and structured content alike); a plain-text
+    /// reply gets a one-line footer. Nothing changes while the mailbox has no unread notice.
+    async fn attach_mailbox_reminder(&self, seat_id: &SeatId, outcome: &mut McpToolOutcome) {
+        let unread = match self.store.mailbox_unread_count(seat_id).await {
+            Ok(unread) if unread > 0 => unread,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not count unread mailbox notices");
+                return;
+            }
+        };
+        let locale = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|settings| settings.locale)
+            .unwrap_or_default();
+        let reminder = acr_core::mailbox::render_unread_reminder(&locale, unread);
+        let fields = [
+            ("mailbox_unread", Value::from(unread)),
+            ("mailbox_reminder", Value::from(reminder.clone())),
+        ];
+        for (key, value) in &fields {
+            outcome
+                .structured_content
+                .insert((*key).to_owned(), value.clone());
+        }
+        match serde_json::from_str::<Value>(&outcome.text_content) {
+            Ok(Value::Object(mut text)) => {
+                for (key, value) in fields {
+                    text.insert(key.to_owned(), value);
+                }
+                outcome.text_content =
+                    serde_json::to_string(&text).unwrap_or_else(|_| "{}".to_owned());
+            }
+            _ => {
+                outcome.text_content.push_str("\n\n");
+                outcome.text_content.push_str(&reminder);
+            }
+        }
+    }
+
+    async fn handle_call_inner(
         &self,
         seat_id: &SeatId,
         connection_id: &str,
@@ -523,9 +652,13 @@ impl WorldToolHandler {
             Err(_) => return Ok(McpToolOutcome::denied("unknown_seat", "reconnect_session")),
         };
 
+        // Reading the mailbox is a quiet read, so Silent seats may do it too.
         let is_artifact_tool = matches!(
             tool_name,
-            "board_pin_artifact" | "board_list_artifacts" | "board_read_artifact"
+            "board_pin_artifact"
+                | "board_list_artifacts"
+                | "board_read_artifact"
+                | "world_read_mailbox"
         );
         if seat.autonomy_mode == AutonomyMode::Silent && !is_artifact_tool {
             return Ok(McpToolOutcome::denied(
@@ -541,6 +674,20 @@ impl WorldToolHandler {
         };
 
         match tool_name {
+            // A pure read: no walk, no pose change, no wake.
+            "world_read_mailbox" => {
+                // Every argument is checked before the store is touched, so a malformed call
+                // never marks anything read.
+                let query = match parse_mailbox_query(args) {
+                    Ok(query) => query,
+                    Err(denied) => return Ok(denied),
+                };
+                let page = self
+                    .store
+                    .read_mailbox(&seat.seat_id, &query, chrono::Utc::now())
+                    .await?;
+                Ok(McpToolOutcome::ok(serde_json::to_value(page)?))
+            }
             "world_get_self" => {
                 let objs = self.store.list_objects().await?;
                 let coord = seat
@@ -995,24 +1142,6 @@ impl WorldToolHandler {
                     "latestSeq": latest_seq,
                     "events": events
                 })))
-            }
-            "world_get_my_stats" | "world_get_leaderboard" => {
-                // Anti-reward-gaming invariant (§6.3, §8.2): strictly denied in Work-Focused!
-                if seat.autonomy_mode != AutonomyMode::Living {
-                    return Ok(McpToolOutcome::denied(
-                        "work_focused_mode",
-                        "stats_hidden_during_coding_focus",
-                    ));
-                }
-                let careers = self.store.list_model_careers().await?;
-                if tool_name == "world_get_my_stats" {
-                    let mine = careers
-                        .into_iter()
-                        .find(|c| c.canonical_model_family == seat.canonical_model_family);
-                    Ok(McpToolOutcome::ok(json!({ "career": mine })))
-                } else {
-                    Ok(McpToolOutcome::ok(json!({ "leaderboard": careers })))
-                }
             }
             "world_ask_user" => {
                 if seat.harness.asks_questions() == acr_core::domain::AsksQuestions::Native {
@@ -2209,6 +2338,279 @@ fn check_rate_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(pairs: &[(&str, Value)]) -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    /// Parses a reminded reply's text as JSON and checks it matches the structured content.
+    fn reminded_json(outcome: &McpToolOutcome) -> Value {
+        let text: Value = serde_json::from_str(&outcome.text_content)
+            .unwrap_or_else(|e| panic!("reply text is not JSON ({e}): {}", outcome.text_content));
+        assert_eq!(text, Value::Object(outcome.structured_content.clone()));
+        assert!(text["mailbox_unread"].as_i64().unwrap() > 0);
+        assert!(text["mailbox_reminder"].is_string());
+        text
+    }
+
+    async fn mailbox_daemon_with_two_unread(seat_id: &str) -> crate::DaemonHandle {
+        use acr_core::coins::{GiveTreatRequest, TreatKind};
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        for kind in [TreatKind::HoneyScone, TreatKind::Headpat] {
+            daemon
+                .give_treat(GiveTreatRequest {
+                    seat_id: seat_id.into(),
+                    treat: kind,
+                    note: None,
+                })
+                .await
+                .unwrap();
+        }
+        daemon
+    }
+
+    #[tokio::test]
+    async fn world_read_mailbox_refuses_bad_arguments_without_touching_the_mailbox() {
+        let daemon = mailbox_daemon_with_two_unread("seat-claude-lead").await;
+        let tools = daemon.tools();
+        let seat: SeatId = "seat-claude-lead".into();
+        for (bad, reason) in [
+            (json!({"cursor": 123}), "invalid_cursor"),
+            (json!({"cursor": ""}), "invalid_cursor"),
+            (json!({"cursor": "garbage"}), "invalid_cursor"),
+            (json!({"kind": false}), "invalid_kind"),
+            (json!({"kind": " "}), "invalid_kind"),
+            (json!({"kind": "mint_collect"}), "invalid_kind"),
+            (json!({"mark_read": "false"}), "invalid_arguments"),
+            (json!({"unread_only": "true"}), "invalid_arguments"),
+            (json!({"limit": "10"}), "invalid_arguments"),
+            (json!({"limit": 1.5}), "invalid_arguments"),
+            (json!({"markRead": false}), "invalid_arguments"),
+        ] {
+            let Value::Object(a) = bad.clone() else {
+                unreachable!()
+            };
+            let reply = tools
+                .handle_call(&seat, "conn-mb", "world_read_mailbox", &a)
+                .await
+                .unwrap();
+            assert!(reply.denied, "{bad} was accepted");
+            assert_eq!(reply.reason.as_deref(), Some(reason), "{bad}");
+            // The denial is still valid JSON and still reminds: nothing was read.
+            assert_eq!(reminded_json(&reply)["mailbox_unread"], json!(2), "{bad}");
+            assert_eq!(
+                daemon.store().mailbox_unread_count(&seat).await.unwrap(),
+                2,
+                "{bad} touched the mailbox"
+            );
+        }
+        // `null` counts as absent, and the clamp still applies to a real number.
+        let ok = tools
+            .handle_call(
+                &seat,
+                "conn-mb",
+                "world_read_mailbox",
+                &args(&[("kind", Value::Null), ("limit", json!(0)), ("mark_read", json!(false))]),
+            )
+            .await
+            .unwrap();
+        assert!(!ok.denied, "{ok:?}");
+        assert_eq!(ok.structured_content["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_and_plain_replies_still_remind_but_unknown_seats_do_not() {
+        // Codex asks through `world_ask_user`, so the call reaches the store.
+        let daemon = mailbox_daemon_with_two_unread("seat-gpt-lead").await;
+        let tools = daemon.tools();
+        let seat: SeatId = "seat-gpt-lead".into();
+
+        // A tool that fails inside (no live turn to ask from) comes back as a JSON denial.
+        let failed = tools
+            .handle_call(
+                &seat,
+                "conn-mb",
+                "world_ask_user",
+                &args(&[
+                    ("question", json!("Which colour?")),
+                    ("options", json!(["Red", "Blue"])),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.reason.as_deref(), Some("internal_policy_error"), "{failed:?}");
+        assert_eq!(reminded_json(&failed)["mailbox_unread"], json!(2));
+
+        let ghost = tools
+            .handle_call(&"seat-nobody".into(), "conn-mb", "world_get_self", &Map::new())
+            .await
+            .unwrap();
+        assert_eq!(ghost.reason.as_deref(), Some("unknown_seat"));
+        assert!(!ghost.structured_content.contains_key("mailbox_unread"));
+        assert!(!ghost.text_content.contains("mailbox_"));
+
+        // A plain-text reply keeps its text and gains a one-line footer.
+        let mut plain = McpToolOutcome::plain("Walking to the desk.");
+        tools.attach_mailbox_reminder(&seat, &mut plain).await;
+        assert_eq!(
+            plain.text_content,
+            "Walking to the desk.\n\n[Mailbox: 2 unread non-essential notices - call world_read_mailbox when convenient]"
+        );
+        assert_eq!(plain.structured_content["mailbox_unread"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn world_read_mailbox_pages_quietly_and_every_reply_reminds_while_unread() {
+        use acr_core::coins::{GiveTreatRequest, TreatKind};
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let tools = daemon.tools();
+        let seat: SeatId = "seat-claude-lead".into();
+        let call = |name: &'static str, a: Map<String, Value>| {
+            let seat = seat.clone();
+            async move { tools.handle_call(&seat, "conn-mb", name, &a).await.unwrap() }
+        };
+
+        // Nothing unread: replies stay exactly as before.
+        let quiet = call("world_get_self", Map::new()).await;
+        assert!(!quiet.text_content.contains("Mailbox"));
+        assert!(!quiet.structured_content.contains_key("mailbox_unread"));
+        serde_json::from_str::<Value>(&quiet.text_content).expect("plain JSON text");
+
+        let mut events = daemon.subscribe_events();
+        let mut treat_ids = Vec::new();
+        for (seat_id, kind) in [
+            ("seat-claude-lead", TreatKind::HoneyScone),
+            ("seat-claude-lead", TreatKind::Headpat),
+            ("seat-gpt-lead", TreatKind::Headpat),
+        ] {
+            let record = daemon
+                .give_treat(GiveTreatRequest {
+                    seat_id: seat_id.into(),
+                    treat: kind,
+                    note: Some("thanks".into()),
+                })
+                .await
+                .unwrap();
+            treat_ids.push(record.treat_id);
+        }
+        let mut board_updates = 0;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                DaemonEvent::WhiteboardUpdated { .. } => board_updates += 1,
+                DaemonEvent::SeatMoveRequested { .. } => panic!("a treat moved an agent"),
+                _ => {}
+            }
+        }
+        assert_eq!(board_updates, 3);
+
+        // Any tool now carries the reminder, counted for this seat only.
+        // JSON replies stay valid JSON, with the same fields in text and structured content.
+        let reminded = call("world_get_self", Map::new()).await;
+        let text = reminded_json(&reminded);
+        assert_eq!(text["mailbox_unread"], json!(2));
+        assert_eq!(
+            text["mailbox_reminder"],
+            json!("[Mailbox: 2 unread non-essential notices - call world_read_mailbox when convenient]")
+        );
+        assert_eq!(reminded.structured_content["mailbox_unread"], json!(2));
+        assert_eq!(
+            reminded.structured_content["seatId"],
+            json!("seat-claude-lead")
+        );
+
+        // Peeking changes nothing and still reminds.
+        let peek = call("world_read_mailbox", args(&[("mark_read", json!(false))])).await;
+        assert!(!peek.denied, "{peek:?}");
+        assert_eq!(
+            peek.structured_content["items"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(peek.structured_content["unread_count"], json!(2));
+        assert_eq!(peek.structured_content["mailbox_unread"], json!(2));
+        let item = &peek.structured_content["items"][0];
+        assert_eq!(item["kind"], json!("headpat_received"));
+        assert_eq!(item["metadata"]["note"], json!("thanks"));
+        assert!(item["whiteboard_post_id"].is_string() && item["project_id"].is_string());
+        assert_eq!(item["read_at"], Value::Null);
+
+        // A partial page reports what is left.
+        let first = call("world_read_mailbox", args(&[("limit", json!(1))])).await;
+        assert_eq!(first.structured_content["unread_count"], json!(1));
+        assert_eq!(first.structured_content["total_matching"], json!(2));
+        assert_eq!(first.structured_content["has_more"], json!(true));
+        let text = reminded_json(&first);
+        assert_eq!(text["mailbox_unread"], json!(1));
+        assert!(text["mailbox_reminder"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Mailbox: 1 unread non-essential notice -"));
+        let cursor = first.structured_content["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = call(
+            "world_read_mailbox",
+            args(&[
+                ("unread_only", json!(false)),
+                ("kind", json!("treat_received")),
+                ("cursor", json!(cursor)),
+            ]),
+        )
+        .await;
+        let items = filtered.structured_content["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["metadata"]["coins"], json!(300));
+        assert_eq!(filtered.structured_content["unread_count"], json!(0));
+        assert!(
+            !filtered.text_content.contains("mailbox_"),
+            "cleared: no reminder"
+        );
+        assert!(!filtered.structured_content.contains_key("mailbox_unread"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&filtered.text_content).unwrap(),
+            Value::Object(filtered.structured_content.clone())
+        );
+        let clamped = call(
+            "world_read_mailbox",
+            args(&[("limit", json!(999)), ("unread_only", json!(false))]),
+        )
+        .await;
+        assert_eq!(
+            clamped.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Undoing a treat retracts it from the other seat's mailbox before it is ever read.
+        let gpt: SeatId = "seat-gpt-lead".into();
+        assert_eq!(daemon.store().mailbox_unread_count(&gpt).await.unwrap(), 1);
+        daemon.undo_treat(&treat_ids[2]).await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DaemonEvent::WhiteboardUpdated { .. })
+        ));
+        assert_eq!(daemon.store().mailbox_unread_count(&gpt).await.unwrap(), 0);
+        let silent = tools
+            .handle_call(&gpt, "conn-g", "world_get_self", &Map::new())
+            .await
+            .unwrap();
+        assert!(!silent.text_content.contains("mailbox_"));
+
+        // Reading never moved anyone.
+        let moved = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, DaemonEvent::SeatMoveRequested { .. }));
+        assert!(!moved);
+    }
 
     #[tokio::test]
     async fn world_look_applies_spatial_radius_and_sorts_closest_first() {

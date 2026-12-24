@@ -39,21 +39,24 @@ export function packAssetUrl(relativePath: string, theme?: GuildTheme): string {
   return `${ASSETS_BASE}/${path}${version ? `?v=${version}` : ""}`;
 }
 
-export type AssetIconName = "coin" | "snack" | "scone" | "quest" | "shield" | "crown" | "build";
+export type AssetIconName = "coin" | "snack" | "scone" | "trophy" | "headpat" | "quest" | "shield" | "crown" | "build";
 
 export const ASSET_ICONS: Readonly<Record<AssetIconName, string>> = {
   coin: "icons/icon_coin.webp",
   snack: "icons/icon_snack.webp",
   scone: "icons/icon_scone.webp",
+  trophy: "icons/icon_trophy.webp",
+  headpat: "icons/icon_headpat.webp",
   quest: "icons/icon_quest.webp",
   shield: "icons/icon_shield.webp",
   crown: "icons/icon_crown.webp",
   build: "icons/icon_build.webp",
 };
 
-export type PortraitFamily = "gemini" | "claude" | "gpt" | "grok";
+/** Character looks. `deepseek` is appearance only: no harness, quota or driver ever maps to it. */
+export type PortraitFamily = "gemini" | "claude" | "gpt" | "grok" | "deepseek";
 
-export const PORTRAIT_FAMILIES: readonly PortraitFamily[] = ["gemini", "claude", "gpt", "grok"];
+export const PORTRAIT_FAMILIES: readonly PortraitFamily[] = ["gemini", "claude", "gpt", "grok", "deepseek"];
 
 export function iconSrc(name: AssetIconName, theme?: GuildTheme): string {
   return packAssetUrl(ASSET_ICONS[name], theme);
@@ -68,6 +71,8 @@ const FAMILY_MATCHERS: ReadonlyArray<readonly [PortraitFamily, RegExp]> = [
   ["gemini", /gemini|google/i],
   ["gpt", /gpt|openai|codex|\bo[134]\b/i],
   ["grok", /grok|xai/i],
+  // Whole word only: a non-alphanumeric character or the string edge on both sides, so `notdeepseek` stays unmatched.
+  ["deepseek", /(?<![a-z0-9])deepseek(?![a-z0-9])/i],
 ];
 
 /** Map a `canonicalModelFamily` / model slug onto an art-pack portrait family. */

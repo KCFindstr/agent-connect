@@ -10,7 +10,7 @@ use acr_core::error::CoreRejection;
 use acr_core::history::*;
 use acr_core::ids::{CatalogRevision, ProjectId, SeatId, TaskId};
 use acr_core::ledgers::AccountQuotaRecord;
-use acr_core::ledgers::{RewardEvent, SnackType};
+use acr_core::coins::{CoinState, CollectMintResult, TreatKind, TreatRecord};
 use acr_core::policy::ApprovalFullPayloadView;
 use acr_core::policy::{
     ApprovalDecisionRequest, OperationAdmissionAck, OperationAdmissionRequest, Principal,
@@ -20,7 +20,7 @@ use acr_core::project_actions::{
 };
 use acr_core::review::*;
 use acr_core::runtime::{SeatRuntimeSnapshot, ThreadScope};
-use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
+use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, GuildSettings};
 use acr_core::store::CampusSnapshot;
 use acr_core::whiteboard::{
     UpdateWhiteboardTaskRequest, WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus,
@@ -398,18 +398,72 @@ pub async fn transition_whiteboard_task(
 }
 
 #[tauri::command]
-pub async fn award_reward(
-    daemon: State<'_, DaemonHandle>,
-    seat_id: SeatId,
-    amount: i64,
-    snack_type: SnackType,
-    rating: Option<u8>,
-    note: Option<String>,
-) -> Result<RewardEvent, CoreRejection> {
+pub async fn get_coin_state(daemon: State<'_, DaemonHandle>) -> Result<CoinState, CoreRejection> {
     daemon
-        .award_reward(&seat_id, amount, snack_type, rating, note)
+        .get_coin_state()
         .await
         .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn collect_mint(
+    daemon: State<'_, DaemonHandle>,
+) -> Result<CollectMintResult, CoreRejection> {
+    daemon
+        .collect_mint()
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn give_treat(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    treat: TreatKind,
+    note: Option<String>,
+) -> Result<TreatRecord, CoreRejection> {
+    daemon
+        .give_treat(acr_core::coins::GiveTreatRequest {
+            seat_id,
+            treat,
+            note,
+        })
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn undo_treat(
+    daemon: State<'_, DaemonHandle>,
+    treat_id: String,
+) -> Result<CoinState, CoreRejection> {
+    daemon
+        .undo_treat(&treat_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_treats(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    limit: Option<u32>,
+) -> Result<Vec<TreatRecord>, CoreRejection> {
+    daemon
+        .list_treats(&seat_id, limit)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+/// Each window renews its own presence lease while a guildhouse view is visible.
+#[tauri::command]
+pub async fn set_campus_presence(
+    daemon: State<'_, DaemonHandle>,
+    window: tauri::Window,
+    visible: bool,
+) -> Result<(), CoreRejection> {
+    daemon.set_campus_presence(&format!("desktop:{}", window.label()), visible);
+    Ok(())
 }
 
 #[tauri::command]
@@ -429,6 +483,20 @@ pub async fn apply_build_edit(
 ) -> Result<BuildUndoEntry, CoreRejection> {
     daemon
         .apply_build_edit(edit)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+/// Applies a whole layout in one transaction: one undo entry, one all-or-nothing coin charge,
+/// refused with `PRICE_CHANGED` when it would cost more than the confirmed `max_coins`.
+#[tauri::command]
+pub async fn import_campus_layout(
+    daemon: State<'_, DaemonHandle>,
+    layout: CampusLayoutExport,
+    max_coins: u64,
+) -> Result<BuildUndoEntry, CoreRejection> {
+    daemon
+        .import_campus_layout(&layout, max_coins)
         .await
         .map_err(|e| e.to_wire_rejection())
 }

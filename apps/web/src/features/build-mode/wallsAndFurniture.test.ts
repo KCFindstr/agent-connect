@@ -67,9 +67,9 @@ export function runWallsAndFurnitureTests(): { passed: number } {
   const plain = tryExportLayoutSnapshot({ ...base, walls: [] }, "2026-12-18T00:00:00Z");
   assert(plain.ok && plain.layout.walls === undefined, "default walls stay out of the file");
   const roundTrip = parseLayoutImportText(JSON.stringify(exported.layout), base);
-  assert(roundTrip.ok && !roundTrip.plan.chunks.flat().some((e) => e.kind === "set_wall" || e.kind === "remove_wall"), "same walls import as no wall edits");
+  assert(roundTrip.ok && !roundTrip.plan.edits.some((e) => e.kind === "set_wall" || e.kind === "remove_wall"), "same walls import as no wall edits");
   const reset = parseLayoutImportText(JSON.stringify(plain.layout), base);
-  assert(reset.ok && reset.plan.chunks.flat().filter((e) => e.kind === "remove_wall").length === base.walls?.length, "a wall-less layout resets walls");
+  assert(reset.ok && reset.plan.edits.filter((e) => e.kind === "remove_wall").length === base.walls?.length, "a wall-less layout resets walls");
   const badWall = parseLayoutImportText(JSON.stringify({ ...plain.layout, walls: [{ side: "nw", slot: 999, style: "wall_brick" }] }), base);
   assert(!badWall.ok, "out-of-range wall slots are rejected");
   passed += 1;

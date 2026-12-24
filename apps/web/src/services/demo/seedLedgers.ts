@@ -1,5 +1,5 @@
-/** The four strictly separated ledgers + Ledger-4a reward history + Companion devices & grants. */
-import type { DeviceGrant, HarnessKind, RewardEvent, SeatId, SnackType, LedgerUsageSample } from "@acr/shared-types";
+/** The strictly separated ledgers (quotas, usage, context fill) + Companion devices & grants. */
+import type { DeviceGrant, HarnessKind, SeatId, LedgerUsageSample } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
 import { translate } from "../../i18n";
@@ -80,24 +80,7 @@ export function seedLedgers(): FourLedgersSnapshot {
       { seatId: SEAT_CLAUDE, harnessSessionId: `sess-${SEAT_CLAUDE}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 171_000, contextWindowLimit: 200_000, fillRatio: 0.855, updatedAt: isoAgo(MINUTE_MS) },
       { seatId: SEAT_GPT, harnessSessionId: `sess-${SEAT_GPT}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 96_000, contextWindowLimit: 272_000, fillRatio: 0.353, updatedAt: isoAgo(2 * MINUTE_MS) },
     ],
-    modelCareers: [
-      { canonicalModelFamily: "claude", coinsBalance: 1_240, totalRewardsCount: 31, averageRating: 4.7, lastRewardedAt: isoAgo(5 * HOUR_MS) },
-      { canonicalModelFamily: "gpt", coinsBalance: 980, totalRewardsCount: 24, averageRating: 4.5, lastRewardedAt: isoAgo(DAY_MS) },
-      { canonicalModelFamily: "gemini", coinsBalance: 1_105, totalRewardsCount: 28, averageRating: 4.8, lastRewardedAt: isoAgo(2 * HOUR_MS) },
-    ],
   };
-}
-
-function reward(id: string, seatId: SeatId, family: string, harness: HarnessKind, modelSlug: string, amount: number, snackType: SnackType, rating: number, note: string, agoMs: number): RewardEvent {
-  return { rewardId: id, harness, modelSlug, canonicalModelFamily: family, seatId, amount, snackType, rating, note, createdAt: isoAgo(agoMs) };
-}
-
-export function seedRewardEvents(locale: Locale = "en"): RewardEvent[] {
-  return [
-    reward("rw-3", SEAT_GEMINI, "gemini", "acp", "gemini-3-pro", 50, "mana_parfait", 5, translate(locale, "demo.reward.note3"), 2 * HOUR_MS),
-    reward("rw-2", SEAT_CLAUDE, "claude", "claude_code", "claude-opus-5-5", 100, "mvp_crown", 5, translate(locale, "demo.reward.note2"), 5 * HOUR_MS),
-    reward("rw-1", SEAT_GPT, "gpt", "codex", "gpt-5.5-codex", 10, "honey_scone", 4, translate(locale, "demo.reward.note1"), DAY_MS),
-  ];
 }
 
 export function seedDevices(locale: Locale = "en"): DeviceGrant[] {

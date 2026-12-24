@@ -9,8 +9,8 @@ import { useEffect, useId, useState } from "react";
 
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { useGuildStore, usePod, useUiStore } from "../../stores";
-import { ApprovalModeChip, CharacterPortraitFrame, GuildBadge, GuildButton, PodShapeGlyph, seatVisualFamily } from "../../ui";
+import { useGuildStore, usePod, usePurseCoins, useUiStore } from "../../stores";
+import { ApprovalModeChip, CharacterPortraitFrame, GuildAssetIcon, GuildBadge, GuildButton, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import { SeatModelButton, useSeatModelLabel } from "../agents";
 import { isValidAgentName } from "../agents/agentDraft";
 import { LaunchRejectionNote } from "../harness";
@@ -29,7 +29,8 @@ export interface ProfileTabProps {
 }
 
 function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const purse = usePurseCoins(seat.seatId);
   const ime = useImeGuard();
   const selectChild = useUiStore((state) => state.selectChild);
   const updateSeat = useGuildStore((state) => state.updateSeat);
@@ -179,6 +180,11 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
             )}
             <GuildBadge size="sm" tone={seat.seatRole === "lead" ? "gold" : "sky"}>{t(`seat.role.${seat.seatRole}`)}</GuildBadge>
             {child ? null : <ApprovalModeChip mode={seat.approvalMode} size="sm" />}
+            {child ? null : (
+              <GuildBadge size="sm" tone="gold" variant="outline" icon={<GuildAssetIcon name="coin" size={12} />} title={t("treat.purse")} aria-label={`${t("treat.purse")}: ${purse}`} className="pcr-tabular">
+                {purse.toLocaleString(locale)}
+              </GuildBadge>
+            )}
           </div>
           {child ? (
             <>

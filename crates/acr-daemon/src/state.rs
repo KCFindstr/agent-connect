@@ -23,9 +23,8 @@ use acr_core::domain::{
 };
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::{CatalogRevision, DaemonEpoch, ProjectId, SeatId};
-use acr_core::ledgers::{
-    AccountQuotaRecord, ModelCareerView, RewardEvent, SessionContextMetrics, SnackType, UsageSample,
-};
+use acr_core::coins::{CoinState, CollectMintResult, GiveTreatRequest, TreatRecord};
+use acr_core::ledgers::{AccountQuotaRecord, SessionContextMetrics, UsageSample};
 use acr_core::policy::{
     ApprovalDecisionRequest, ApprovalFullPayloadView, OperationAdmissionAck,
     OperationAdmissionRequest, Principal,
@@ -50,6 +49,7 @@ use uuid::Uuid;
 
 use crate::activity::record_and_broadcast_activity;
 use crate::auth::DefaultCompanionAuthService;
+use crate::coins::CoinEngine;
 use crate::companion::DeviceWsRegistry;
 use crate::config::{DaemonConfig, DaemonConfigSummary, SecretVaultKind};
 use crate::events::DaemonEvent;
@@ -114,14 +114,13 @@ pub struct RegisteredPreviewOrigin {
     pub title: String,
 }
 
-/// Aggregated response for the 4 strictly separated ledgers.
+/// Aggregated response for the strictly separated measurement ledgers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FourLedgersSnapshot {
     pub account_quotas: Vec<AccountQuotaRecord>,
     pub usage_samples: Vec<UsageSample>,
     pub session_contexts: Vec<SessionContextMetrics>,
-    pub model_careers: Vec<ModelCareerView>,
 }
 
 /// Complete Project Pod Whiteboard modal snapshot (Guild + UI-only native feeds + Tasks + Artifacts).
@@ -196,6 +195,7 @@ pub struct DaemonHandle {
     store: SqliteStore,
     pub(crate) attachment_store: Arc<crate::prompt_attachments::AttachmentStore>,
     runtime: Arc<RuntimeManager>,
+    coins: Arc<CoinEngine>,
     scheduler: Arc<UnifiedScheduler>,
     worktrees: Arc<WorktreeManager>,
     tools: Arc<WorldToolHandler>,
@@ -345,6 +345,7 @@ impl DaemonHandle {
         if config.seed_starter_campus {
             store.seed_starter_campus_if_empty().await?;
         }
+        store.ensure_coin_mint().await?;
 
         let (events_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = broadcast::channel(8);
@@ -378,6 +379,7 @@ impl DaemonHandle {
             runtime.register_builtin_drivers().await?;
         }
         runtime.hydrate_from_store().await?;
+        let coins = CoinEngine::new(store.clone(), Arc::clone(&runtime), events_tx.clone());
 
         let tools = Arc::new(
             WorldToolHandler::new(store.clone(), config.blobs_dir.clone(), events_tx.clone())
@@ -470,6 +472,7 @@ impl DaemonHandle {
             store,
             attachment_store,
             runtime,
+            coins,
             scheduler: Arc::new(UnifiedScheduler::new()),
             worktrees,
             tools,
@@ -505,6 +508,7 @@ impl DaemonHandle {
             .start_dispatch_worker(self.shutdown_tx.subscribe());
         let mut tasks = self.background_tasks.lock().await;
         tasks.push(handle);
+        tasks.push(self.coins.spawn(self.shutdown_tx.subscribe()));
         #[cfg(windows)]
         tasks.push(crate::keep_awake::start(
             self.store.clone(),
@@ -1951,6 +1955,16 @@ impl DaemonHandle {
         &self,
         project_id: &ProjectId,
     ) -> CoreResult<WhiteboardSnapshot> {
+        self.get_whiteboard_snapshot_for(project_id, None).await
+    }
+
+    /// `get_whiteboard_snapshot` for a viewer limited to `notice_seats` (a seat-scoped Companion
+    /// device): notices about other seats are left out. `None` sees every notice.
+    pub async fn get_whiteboard_snapshot_for(
+        &self,
+        project_id: &ProjectId,
+        notice_seats: Option<&[SeatId]>,
+    ) -> CoreResult<WhiteboardSnapshot> {
         // Verify project exists rather than returning an empty snapshot for missing IDs (P2-03).
         let _ = self.store.get_project(project_id).await?;
         let has_wb = self
@@ -1959,7 +1973,12 @@ impl DaemonHandle {
             .await?;
         let guild_posts = self
             .store
-            .list_whiteboard_posts_for_ui(project_id, Some(WhiteboardChannel::Guild), 100)
+            .list_whiteboard_posts_for_ui_for(
+                project_id,
+                Some(WhiteboardChannel::Guild),
+                100,
+                notice_seats,
+            )
             .await?;
         let native_posts = self
             .store
@@ -1988,9 +2007,29 @@ impl DaemonHandle {
         before_seq: Option<i64>,
         limit: Option<u32>,
     ) -> CoreResult<acr_core::whiteboard::WhiteboardPostsPage> {
+        self.get_whiteboard_posts_page_for(project_id, channel, before_seq, limit, None)
+            .await
+    }
+
+    /// `get_whiteboard_posts_page` for a viewer limited to `notice_seats`, filtered before the
+    /// page is cut.
+    pub async fn get_whiteboard_posts_page_for(
+        &self,
+        project_id: &ProjectId,
+        channel: Option<WhiteboardChannel>,
+        before_seq: Option<i64>,
+        limit: Option<u32>,
+        notice_seats: Option<&[SeatId]>,
+    ) -> CoreResult<acr_core::whiteboard::WhiteboardPostsPage> {
         let _ = self.store.get_project(project_id).await?;
         self.store
-            .list_whiteboard_posts_page(project_id, channel, before_seq, limit.unwrap_or(50))
+            .list_whiteboard_posts_page_for(
+                project_id,
+                channel,
+                before_seq,
+                limit.unwrap_or(50),
+                notice_seats,
+            )
             .await
     }
 
@@ -3222,83 +3261,102 @@ impl DaemonHandle {
         Ok(task)
     }
 
-    /// Awards Guild Coins / Mana Snacks to a seat's model family (append-only `reward_events`, §8.2).
-    pub async fn award_reward(
-        &self,
-        seat_id: &SeatId,
-        amount: i64,
-        snack_type: SnackType,
-        rating: Option<u8>,
-        note: Option<String>,
-    ) -> CoreResult<RewardEvent> {
-        self.award_reward_authorized(
-            &Principal::Desktop,
-            seat_id,
-            amount,
-            snack_type,
-            rating,
-            note,
-        )
-        .await
-    }
-
-    /// Transactionally authorized reward event checking remote grant/scope inside the write tx (P0-07).
-    pub async fn award_reward_authorized(
-        &self,
-        principal: &Principal,
-        seat_id: &SeatId,
-        amount: i64,
-        snack_type: SnackType,
-        rating: Option<u8>,
-        note: Option<String>,
-    ) -> CoreResult<RewardEvent> {
-        let seat = self.store.get_seat(seat_id).await?;
-        let event = RewardEvent {
-            reward_id: Uuid::new_v4().to_string(),
-            harness: seat.harness,
-            model_slug: seat.model_slug,
-            canonical_model_family: seat.canonical_model_family,
-            seat_id: seat.seat_id,
-            amount,
-            snack_type,
-            rating,
-            note,
-            created_at: Utc::now(),
-        };
-        self.store
-            .append_reward_event_authorized(principal, &event)
-            .await?;
-        let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
-            ledger: "rewards".to_string(),
-        });
-        let snack_label = enum_label(&event.snack_type);
-        record_and_broadcast_activity(
-            &self.store,
-            &self.events_tx,
-            ActivityKind::RewardGranted,
-            Some(&seat.project_id),
-            Some(&event.seat_id),
-            "Reward granted",
-            Some(format!("Granted reward: {snack_label} (+{})", event.amount)),
-        )
-        .await;
-        Ok(event)
-    }
-
     pub async fn get_four_ledgers(&self) -> CoreResult<FourLedgersSnapshot> {
         Ok(FourLedgersSnapshot {
             account_quotas: self.store.list_account_quotas().await?,
             usage_samples: self.store.list_usage_samples(200).await?,
             session_contexts: self.store.list_session_contexts().await?,
-            model_careers: self.store.list_model_careers().await?,
         })
     }
 
+    pub fn coins(&self) -> &Arc<CoinEngine> {
+        &self.coins
+    }
+
+    pub async fn get_coin_state(&self) -> CoreResult<CoinState> {
+        self.coins.state().await
+    }
+
+    pub async fn collect_mint(&self) -> CoreResult<CollectMintResult> {
+        self.collect_mint_authorized(&Principal::Desktop).await
+    }
+
+    /// Spending as `principal`: its grant is rechecked inside the coin write.
+    pub async fn collect_mint_authorized(
+        &self,
+        principal: &Principal,
+    ) -> CoreResult<CollectMintResult> {
+        self.coins.collect(principal).await
+    }
+
+    pub async fn give_treat(&self, request: GiveTreatRequest) -> CoreResult<TreatRecord> {
+        self.give_treat_authorized(&Principal::Desktop, request)
+            .await
+    }
+
+    pub async fn give_treat_authorized(
+        &self,
+        principal: &Principal,
+        request: GiveTreatRequest,
+    ) -> CoreResult<TreatRecord> {
+        self.coins.give_treat(principal, request).await
+    }
+
+    pub async fn undo_treat(&self, treat_id: &str) -> CoreResult<CoinState> {
+        self.undo_treat_authorized(&Principal::Desktop, treat_id)
+            .await
+    }
+
+    pub async fn undo_treat_authorized(
+        &self,
+        principal: &Principal,
+        treat_id: &str,
+    ) -> CoreResult<CoinState> {
+        self.coins.undo_treat(principal, treat_id).await
+    }
+
+    pub async fn list_treats(&self, seat_id: &str, limit: Option<u32>) -> CoreResult<Vec<TreatRecord>> {
+        self.coins.list_treats(seat_id, limit).await
+    }
+
+    /// `client` names one guildhouse view (a desktop window or a Companion device).
+    pub fn set_campus_presence(&self, client: &str, visible: bool) {
+        self.coins.set_presence(client, visible);
+    }
+
+    /// Build edits may buy or refund furniture: save live minting first so a purchase can
+    /// collect it, and put the Mint back if it went missing.
+    async fn before_build_edit(&self) -> CoreResult<()> {
+        self.coins.flush().await
+    }
+
+    async fn after_build_edit(&self) {
+        if let Err(error) = self.store.ensure_coin_mint().await {
+            tracing::warn!(%error, "could not place the Coin Mint");
+        }
+        self.coins.mark_dirty();
+    }
+
     pub async fn apply_build_edit(&self, edit: BuildEditRequest) -> CoreResult<BuildUndoEntry> {
+        self.apply_build_edit_authorized(&Principal::Desktop, edit)
+            .await
+    }
+
+    /// A build edit may buy furniture, so `principal`'s grant is rechecked inside the edit.
+    pub async fn apply_build_edit_authorized(
+        &self,
+        principal: &Principal,
+        edit: BuildEditRequest,
+    ) -> CoreResult<BuildUndoEntry> {
         let _guard = self.undo_stack.lock().await;
         let activity_summary = summarize_build_edit_safe(&edit);
+        self.before_build_edit().await?;
         // Edit + durable `build_undo_log` insert commit atomically in ONE SQLite tx (P1-18).
-        let entry = self.store.apply_build_edit(edit).await?;
+        let entry = self
+            .store
+            .apply_build_edit_authorized(principal, edit)
+            .await?;
+        self.after_build_edit().await;
         self.runtime.recompute_all_scheduled_wakes(false).await;
         self.runtime.notify_dispatch();
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
@@ -3319,9 +3377,20 @@ impl DaemonHandle {
     }
 
     pub async fn undo_last_build_edit(&self) -> CoreResult<Option<BuildUndoEntry>> {
+        self.undo_last_build_edit_authorized(&Principal::Desktop)
+            .await
+    }
+
+    /// Undoes the latest build edit for `principal`, whose spender grant is rechecked inside the
+    /// undo transaction.
+    pub async fn undo_last_build_edit_authorized(
+        &self,
+        principal: &Principal,
+    ) -> CoreResult<Option<BuildUndoEntry>> {
         let _guard = self.undo_stack.lock().await;
         // Inverse edit + `build_undo_log` consumption commit atomically in ONE SQLite tx (P1-18).
-        let entry = self.store.undo_last_build_edit().await?;
+        let entry = self.store.undo_last_build_edit_authorized(principal).await?;
+        self.after_build_edit().await;
         if let Some(ref entry) = entry {
             self.runtime.recompute_all_scheduled_wakes(false).await;
             self.runtime.notify_dispatch();
@@ -3347,9 +3416,28 @@ impl DaemonHandle {
     pub async fn import_campus_layout(
         &self,
         layout: &CampusLayoutExport,
+        max_coins: u64,
+    ) -> CoreResult<BuildUndoEntry> {
+        self.import_campus_layout_authorized(&Principal::Desktop, layout, max_coins)
+            .await
+    }
+
+    /// One transaction, one undo entry and one all-or-nothing coin charge; `principal`'s grant
+    /// is rechecked inside it, and a charge above `max_coins` (the confirmed total) is refused
+    /// with `PRICE_CHANGED`.
+    pub async fn import_campus_layout_authorized(
+        &self,
+        principal: &Principal,
+        layout: &CampusLayoutExport,
+        max_coins: u64,
     ) -> CoreResult<BuildUndoEntry> {
         let _guard = self.undo_stack.lock().await;
-        let entry = self.store.import_campus_layout(layout).await?;
+        self.before_build_edit().await?;
+        let entry = self
+            .store
+            .import_campus_layout_authorized(principal, layout, max_coins)
+            .await?;
+        self.after_build_edit().await;
         self.runtime.recompute_all_scheduled_wakes(false).await;
         self.runtime.notify_dispatch();
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
@@ -3404,9 +3492,6 @@ impl DaemonHandle {
         self.runtime
             .apply_stay_awake_setting(saved.stay_awake_minutes)
             .await;
-        if saved.auto_wake != previous.auto_wake {
-            self.runtime.recompute_all_scheduled_wakes(false).await;
-        }
         if saved.scope_agents_to_projects != previous.scope_agents_to_projects {
             self.runtime
                 .apply_peer_scope_setting(saved.scope_agents_to_projects)

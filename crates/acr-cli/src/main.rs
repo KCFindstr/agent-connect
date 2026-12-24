@@ -48,7 +48,7 @@ enum TopCommand {
         #[command(subcommand)]
         action: cli_commands::BoardAction,
     },
-    /// Display model career & ledger summaries (user/hooks CLI).
+    /// Display the Guild coin balance & ledger summaries (user/hooks CLI).
     Stats {
         #[command(subcommand)]
         action: cli_commands::StatsAction,

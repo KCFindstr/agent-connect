@@ -22,7 +22,6 @@ import {
   Focus,
   Gamepad2,
   LayoutGrid,
-  LockKeyhole,
   Maximize2,
   Minimize2,
   Package,
@@ -36,15 +35,20 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ChangeEvent, ReactElement } from "react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CampusSnapshot } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 
+import { useMintPendingNow } from "../../campus/coins/coinSelectors";
 import { furnitureActionFor } from "../../campus/functionalFurniture";
 import { rotateBuildDraft } from "../../campus/furnitureGeometry";
+import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { isLastProjectAnchor } from "../../services";
-import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
+import { useCoinBalance, useCoinStore, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
 import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, packIdForTheme, pushToast, useImageFallback } from "../../ui";
+import { useFormatters } from "../shared/format";
 import type { BuildCatalogCategory, BuildCatalogItem } from "./buildCatalog";
 import {
   BUILD_CATALOG_CATEGORIES,
@@ -62,13 +66,19 @@ import {
 import { getDesktopCampusLayoutContext, isDesktopCampusReady } from "./campusReadiness";
 import { facingLabelKey, facingNameKey } from "./projectFounding";
 import type { RoomPresetId } from "./roomPresets";
-import { ROOM_PRESETS, collectProtectedStationCells, planRoomPreset } from "./roomPresets";
+import { ROOM_PRESETS, collectProtectedStationCells, layoutPlanCost, planRoomPreset } from "./roomPresets";
+import type { CatalogPrice } from "./buildPricing";
+import { catalogPrice } from "./buildPricing";
 import type { ExpandDirection, ExpandStep } from "./roomExpand";
 import { EXPAND_STEPS, computeRoomSummary, planRoomExpansion, planRoomShrink } from "./roomExpand";
+import { NO_FURNITURE, confirmedCreative, layoutAffordability, redoWithPriceConfirm } from "./layoutAffordability";
 import { useBuildHotkeys } from "./useBuildHotkeys";
 
 /** Gap between the dock's top edge and the floating Layouts popover. */
 const LAYOUTS_MENU_GAP_PX = 12;
+
+/** Why an import was refused before anything was sent. */
+type ImportRefusal = { key: "invalid"; errorKey: TranslationKey } | { key: "short"; cost: number; short: number } | { key: "repriced"; cost: number };
 
 /** Per-preset glyph + jewel tone so each Room Preset reads at a glance in every theme. */
 const PRESET_ICON: Readonly<Record<RoomPresetId, { icon: LucideIcon; toneClass: string }>> = {
@@ -104,11 +114,44 @@ function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: Guil
   );
 }
 
+/** What one more copy costs: "Free", "1 spare", or the price (rose with the shortfall when it can't be paid). */
+function PriceTag({ price }: { price: CatalogPrice }): ReactElement {
+  const { t } = useI18n();
+  const { compact } = useFormatters();
+  const short = price.kind === "price" && price.short > 0;
+  return (
+    <span
+      className={cx(
+        "pointer-events-none absolute -bottom-1.5 left-1/2 inline-flex -translate-x-1/2 items-center gap-0.5 whitespace-nowrap rounded-full border border-parchment-elevated px-1 text-[9.5px] leading-[14px] font-extrabold",
+        short ? "bg-rose text-white" : price.kind === "price" ? "bg-gold text-ink" : "bg-mint/85 text-ink",
+      )}
+    >
+      {price.kind === "price" ? (
+        <>
+          <GuildAssetIcon name="coin" size={10} />
+          <span className="pcr-tabular">{compact(price.coins)}</span>
+        </>
+      ) : price.kind === "spares" ? (
+        price.count === 1 ? t("build.price.spareOne") : t("build.price.spares", { count: price.count })
+      ) : (
+        t("build.price.free")
+      )}
+    </span>
+  );
+}
+
+function priceText(t: ReturnType<typeof useI18n>["t"], price: CatalogPrice): string {
+  if (price.kind === "free") return t("build.price.free");
+  if (price.kind === "spares") return price.count === 1 ? t("build.price.spareOne") : t("build.price.spares", { count: price.count });
+  return t("coins.amount", { coins: price.coins });
+}
+
 function CatalogButton({
   item,
   theme,
   selected,
   locked,
+  price,
   disabled = false,
   onPick,
 }: {
@@ -116,6 +159,7 @@ function CatalogButton({
   theme: GuildTheme;
   selected: boolean;
   locked: boolean;
+  price: CatalogPrice;
   disabled?: boolean;
   onPick: () => void;
 }): ReactElement {
@@ -123,15 +167,16 @@ function CatalogButton({
   const name = t(catalogLabelKey(item, packIdForTheme(theme)));
   const action = furnitureActionFor(item.assetId);
   const label = action ? `${name} · ${t(`campus.furnitureAction.${action}`)}` : name;
-  const lockedHint = t("build.lockedHint", { coins: item.unlockCoins });
-  const isDisabled = locked || disabled;
+  const short = price.kind === "price" ? price.short : 0;
+  const hint = short > 0 ? t("build.price.short", { coins: short }) : priceText(t, price);
+  const isDisabled = locked || short > 0 || disabled;
 
   return (
-    <GuildTooltip content={locked ? lockedHint : label} side="top">
+    <GuildTooltip content={`${label} · ${hint}`} side="top">
       <button
         type="button"
         aria-pressed={selected}
-        aria-label={locked ? `${label}: ${lockedHint}` : label}
+        aria-label={`${label}: ${hint}`}
         disabled={isDisabled}
         onClick={onPick}
         className={cx(
@@ -140,12 +185,7 @@ function CatalogButton({
         )}
       >
         <CatalogThumbnail key={`${item.assetId}:${theme}`} item={item} theme={theme} />
-        {locked ? (
-          <span className="absolute -top-1.5 -right-1.5 inline-flex items-center gap-0.5 rounded-full border-2 border-parchment-elevated bg-oak px-1 py-0.5 text-[10px] font-extrabold text-white">
-            <LockKeyhole size={10} strokeWidth={3} aria-hidden="true" />
-            {item.unlockCoins}
-          </span>
-        ) : null}
+        <PriceTag price={price} />
       </button>
     </GuildTooltip>
   );
@@ -157,11 +197,18 @@ export interface BuildModeDockProps {
 }
 
 export function BuildModeDock({ campusReady = true }: BuildModeDockProps): ReactElement {
-  const { t } = useI18n();
-  const coins = useGuildCoins();
+  const { t, locale } = useI18n();
+  const { compact } = useFormatters();
+  const coins = useCoinBalance();
+  const furnitureOwnership = useCoinStore((state) => state.state?.furniture ?? NO_FURNITURE);
+  const mintPending = useMintPendingNow();
   const guildTheme = useUiStore((state) => state.guildTheme);
   const draft = useUiStore((state) => state.buildDraft);
-  const creative = useUiStore((state) => state.creativeModeUnlocked);
+  const uiCreative = useUiStore((state) => state.creativeModeUnlocked);
+  // The toggle shows the choice at once; the daemon prices by its own setting, so it wins once known.
+  const creative = useGuildStore((state) => state.settings?.creativeUnlockAll) ?? uiCreative;
+  // Prices and affordability follow only the setting the daemon confirmed.
+  const pricingCreative = useGuildStore(confirmedCreative);
   const snapshot = useGuildStore((state) => state.snapshot);
   const canUndo = useGuildStore((state) => state.buildHistory.length > 0);
   const canRedo = useGuildStore((state) => state.redoStack.length > 0);
@@ -292,6 +339,18 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   }, [expandOpen]);
 
   const roomSummary = computeRoomSummary(snapshot?.tiles ?? []);
+  // A purchase auto-collects the Mint tray when that covers the shortfall (ticks with the shared 1 s clock).
+  const available = coins + mintPending;
+  const presetCosts = useMemo(() => {
+    if (!layoutsOpen || !snapshot) return null;
+    const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
+    return new Map(
+      ROOM_PRESETS.map((preset) => {
+        const plan = planRoomPreset(preset.id, snapshot, preset.id, undefined, manualFloorPoints, furnitureManifest);
+        return [preset.id, layoutPlanCost(plan.edits, snapshot.objects, furnitureOwnership, pricingCreative)] as const;
+      }),
+    );
+  }, [layoutsOpen, snapshot, furnitureOwnership, pricingCreative]);
 
   const shrinkRoom = async (direction: ExpandDirection): Promise<void> => {
     if (!canMutate || !guild().snapshot || busyLayout) return;
@@ -395,7 +454,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
 
   const redo = (): void => {
     if (!canMutate || !canRedo) return;
-    void guild().redoBuild();
+    void redoWithPriceConfirm();
   };
 
   const remove = (): void => {
@@ -428,11 +487,15 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
     restoreLayoutsTriggerFocus();
     try {
       const planned: { value: ReturnType<typeof planRoomPreset> | null } = { value: null };
+      let short = 0;
       const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
         const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
         const nextPlan = planRoomPreset(presetId, liveSnapshot, title, undefined, manualFloorPoints, furnitureManifest);
         planned.value = nextPlan;
         if (nextPlan.exceedsBatchLimit) return null;
+        // Refuse a plan the total plus the tray can't pay before anything is sent.
+        short = layoutAffordability(nextPlan.edits, liveSnapshot).short;
+        if (short > 0) return null;
         if (nextPlan.edits.length === 0) return { label: nextPlan.label, chunks: [] };
         return { label: nextPlan.label, chunks: [nextPlan.edits] };
       });
@@ -440,6 +503,10 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       if (!plan) return;
       if (plan.exceedsBatchLimit) {
         pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.layout.importTooLarge") });
+        return;
+      }
+      if (short > 0) {
+        pushToast({ tone: "warning", title: title, message: t("build.price.short", { coins: short }) });
         return;
       }
       if (plan.edits.length === 0) {
@@ -495,6 +562,86 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
     importInputRef.current?.click();
   };
 
+  /** One click on the total confirms it; the daemon charges at most that, all or nothing. */
+  const askImportConfirm = (cost: number, planOn: (room: CampusSnapshot) => ReturnType<typeof parseLayoutImportText>): void => {
+    pushToast({
+      tone: "info",
+      title: t("build.layout.importCost", { coins: cost }),
+      message: t("build.layout.importCostHint"),
+      actionLabel: t("build.layout.importPay"),
+      replaceKey: "layout-import-cost",
+      durationMs: 15_000,
+      onClick: () => void commitImport(planOn, cost),
+    });
+  };
+
+  /**
+   * Sends the import as one atomic `importCampusLayout`, re-planned and re-priced against the live room first.
+   * `confirmedMax` is the total the user confirmed (0 when free): a dearer room asks again instead of charging.
+   */
+  const commitImport = async (
+    planOn: (room: CampusSnapshot) => ReturnType<typeof parseLayoutImportText>,
+    confirmedMax: number,
+  ): Promise<void> => {
+    if (!mountedRef.current || !campusReadyRef.current || !ui().buildModeEnabled || !guild().capabilities.buildEdit) return;
+    setBusyLayout(true);
+    try {
+      let refusal: ImportRefusal | null = null as ImportRefusal | null;
+      let skippedDecorCount = 0;
+      const result = await guild().importLayout((liveSnapshot) => {
+        const validated = planOn(liveSnapshot);
+        if (!validated.ok) {
+          refusal = { key: "invalid", errorKey: validated.errorKey };
+          return null;
+        }
+        const { cost, short } = layoutAffordability(validated.plan.edits, liveSnapshot);
+        if (short > 0) {
+          refusal = { key: "short", cost, short };
+          return null;
+        }
+        if (cost > confirmedMax) {
+          refusal = { key: "repriced", cost };
+          return null;
+        }
+        skippedDecorCount = validated.plan.skippedDecorCount;
+        return { label: validated.plan.label, edits: validated.plan.edits, layout: validated.layout, maxCoins: confirmedMax };
+      });
+      if (!mountedRef.current || result.stopped === "scope_changed") return;
+      if (refusal !== null && refusal.key === "repriced") {
+        askImportConfirm(refusal.cost, planOn);
+        return;
+      }
+      if (result.priceChanged) {
+        // The daemon's total rose above what was confirmed and nothing was charged: show the new total and ask again.
+        const room = guild().snapshot;
+        const replanned = room ? planOn(room) : null;
+        const next = replanned?.ok && room ? layoutAffordability(replanned.plan.edits, room) : null;
+        if (next && next.short === 0 && next.cost > confirmedMax) askImportConfirm(next.cost, planOn);
+        else pushToast({ tone: "warning", title: t("build.layout.importFailed"), message: t("errors.code.PRICE_CHANGED") });
+        return;
+      }
+      if (refusal !== null) {
+        pushToast({
+          tone: refusal.key === "short" ? "warning" : "danger",
+          title: t("build.layout.importFailed"),
+          message: refusal.key === "short" ? t("build.layout.importShort", { coins: refusal.cost, short: refusal.short }) : t(refusal.errorKey),
+        });
+        return;
+      }
+      if (!result.committed) return;
+      ui().setBuildDraft(null);
+      if (skippedDecorCount > 0) {
+        pushToast({
+          tone: "warning",
+          title: t("build.layout.imported"),
+          message: t("build.layout.skippedCollision", { count: skippedDecorCount }),
+        });
+      }
+    } finally {
+      if (mountedRef.current) setBusyLayout(false);
+    }
+  };
+
   const handleImportFile = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
     const input = event.target;
     const file = input.files?.[0];
@@ -515,55 +662,35 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         return;
       }
       const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
-      let validationErrorKey: Parameters<typeof t>[0] | null = null;
-      let skippedDecorCount = 0;
-      const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
-        const validated = parseLayoutImportText(
-          text,
-          liveSnapshot,
-          t("build.layout.importBatchLabel"),
-          undefined,
-          manualFloorPoints,
-          furnitureManifest,
+      const shown = guild().snapshot;
+      if (!shown) return;
+      const label = t("build.layout.importBatchLabel");
+      const planOn = (room: CampusSnapshot) =>
+        parseLayoutImportText(text, room, label, undefined, manualFloorPoints, furnitureManifest);
+      // Pre-check on the room shown now: the file validates and its complete cost shows before anything is sent.
+      const preview = planOn(shown);
+      if (!preview.ok) {
+        pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t(preview.errorKey) });
+        return;
+      }
+      if (preview.plan.edits.length === 0) {
+        pushToast(
+          preview.plan.skippedDecorCount > 0
+            ? { tone: "warning", title: t("build.layout.imported"), message: t("build.layout.skippedCollision", { count: preview.plan.skippedDecorCount }) }
+            : { tone: "info", title: t("build.layout.noChanges") },
         );
-        if (!validated.ok) {
-          validationErrorKey = validated.errorKey;
-          return null;
-        }
-        skippedDecorCount = validated.plan.skippedDecorCount;
-        return { label: validated.plan.label, chunks: validated.plan.chunks };
-      });
-      if (!mountedRef.current || result.stopped === "scope_changed") return;
-      if (validationErrorKey !== null) {
-        pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t(validationErrorKey) });
         return;
       }
-      if (result.totalChunks === 0 && result.stopped === null) {
-        if (skippedDecorCount > 0) {
-          pushToast({
-            tone: "warning",
-            title: t("build.layout.imported"),
-            message: t("build.layout.skippedCollision", { count: skippedDecorCount }),
-          });
-        }
+      const { cost, short } = layoutAffordability(preview.plan.edits, shown);
+      if (short > 0) {
+        pushToast({ tone: "warning", title: t("build.layout.importFailed"), message: t("build.layout.importShort", { coins: cost, short }) });
         return;
       }
-      if (result.stopped) {
-        pushToast({
-          tone: "warning",
-          title: t("build.layout.importFailed"),
-          message: t("build.layout.importPartial", { committed: result.committedChunks, total: result.totalChunks }),
-        });
-      } else {
-        ui().setBuildDraft(null);
-        if (skippedDecorCount > 0) {
-          pushToast({
-            tone: "warning",
-            title: t("build.layout.imported"),
-            message: t("build.layout.skippedCollision", { count: skippedDecorCount }),
-          });
-        }
+      if (cost > 0) {
+        askImportConfirm(cost, planOn);
+        return;
       }
+      await commitImport(planOn, 0);
     } catch {
       if (mountedRef.current) {
         pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.layout.importInvalid") });
@@ -626,7 +753,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         </span>
         <span className="ms-auto inline-flex items-center gap-1 text-[12px] font-extrabold text-ink-soft">
           <GuildAssetIcon name="coin" size={16} />
-          <span className="pcr-tabular">{coins}</span>
+          <span className="pcr-tabular">{coins.toLocaleString(locale)}</span>
         </span>
       </div>
       {draft ? (
@@ -649,7 +776,8 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
             item={item}
             theme={guildTheme}
             selected={draft?.assetId === item.assetId && !draft.movingObjectId && (draft.mode ?? "object") === item.mode}
-            locked={!editable || (!creative && coins < item.unlockCoins)}
+            locked={!editable}
+            price={catalogPrice(item.assetId, furnitureOwnership, pricingCreative, available)}
             disabled={!campusReady}
             onPick={() => pick(item)}
           />
@@ -679,10 +807,15 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         <GuildButton size="xs" variant="ghost" iconOnly aria-label={`${t("build.redo")} (Ctrl+Y)`} aria-keyshortcuts="Control+Y" disabled={!canRedo || !canMutate} onClick={redo}>
           <Redo2 />
         </GuildButton>
-        {moving ? (
+        {moving && moving.assetId !== COIN_MINT_ASSET_ID ? (
           <GuildButton size="xs" variant="rose" leadingIcon={sendsToStorage ? <Archive /> : <Trash2 />} disabled={!canMutate} onClick={remove}>
             {sendsToStorage ? t("build.sendToStorage") : t("build.remove")}
           </GuildButton>
+        ) : null}
+        {moving?.metadata.creative === true ? (
+          <GuildBadge size="sm" tone="lavender" icon={<Sparkles size={11} />}>
+            {t("build.creativeCopy")}
+          </GuildBadge>
         ) : null}
         {/* Deliberately NOT `relative`: the popover anchors to the dock body so it floats above the whole dock. */}
         <div ref={layoutsWrapRef}>
@@ -726,11 +859,13 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
                   const title = t(preset.titleKey);
                   const meta = PRESET_ICON[preset.id];
                   const PresetIcon = meta.icon;
+                  const cost = presetCosts?.get(preset.id) ?? 0;
+                  const short = Math.max(0, cost - available);
                   return (
                     <button
                       key={preset.id}
                       type="button"
-                      disabled={!canMutate || busyLayout}
+                      disabled={!canMutate || busyLayout || short > 0}
                       onClick={() => void applyPreset(preset.id, title)}
                       className="pcr-layouts-item group"
                     >
@@ -740,6 +875,10 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
                       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <span className="pcr-display text-[12.5px] leading-tight text-ink">{title}</span>
                         <span className="text-[11px] leading-snug text-ink-muted">{t(preset.subtitleKey)}</span>
+                      </span>
+                      <span className={cx("inline-flex flex-none items-center gap-0.5 text-[11px] font-extrabold", short > 0 ? "text-rose" : "text-ink-soft")}>
+                        {cost > 0 ? <GuildAssetIcon name="coin" size={12} /> : null}
+                        {short > 0 ? t("build.price.short", { coins: short }) : cost > 0 ? compact(cost) : t("build.price.free")}
                       </span>
                       <ChevronRight size={15} strokeWidth={2.4} aria-hidden="true" className="pcr-layouts-item-chevron" />
                     </button>
@@ -877,7 +1016,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
           ) : null}
         </div>
         <span className="mx-0.5 h-5 w-px bg-gold/50" aria-hidden="true" />
-        <GuildTooltip content={t("build.creativeHint")} side="top">
+        <GuildTooltip content={t("build.creativeFreeHint")} side="top">
           <span>
             <GuildToggle size="sm" tone="lavender" checked={creative} disabled={!canMutate} onChange={setCreative} label={<span className="inline-flex items-center gap-1"><Sparkles size={13} aria-hidden="true" />{t("build.creative")}</span>} />
           </span>

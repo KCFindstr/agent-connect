@@ -17,7 +17,7 @@ import { ArtifactsTab } from "../inspector/ArtifactsTab";
 import { InspectorChromeTitle, InspectorQuickActions, InspectorQuickJumps } from "../inspector/InspectorChrome";
 import { ProfileTab } from "../inspector/ProfileTab";
 import { QuestChatTab, QuestComposer } from "../inspector/QuestChatTab";
-import { RewardTab } from "../inspector/RewardTab";
+import { TreatTab } from "../inspector/TreatTab";
 import { SubagentsTab } from "../inspector/SubagentsTab";
 import { RosterPane } from "../palette/RosterPane";
 import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
@@ -99,10 +99,10 @@ function SeatScopedPane({ groupId, tab }: { groupId: string; tab: WorkbenchTab }
           <ArtifactsTab seat={seat} />
         </WorkbenchPaneLayout>
       );
-    case "seat_reward":
+    case "seat_treats":
       return (
         <WorkbenchPaneLayout header={header}>
-          <RewardTab seat={seat} />
+          <TreatTab seat={seat} />
         </WorkbenchPaneLayout>
       );
     default:
@@ -220,7 +220,7 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
     case "seat_profile":
     case "subagents":
     case "changes":
-    case "seat_reward":
+    case "seat_treats":
       return <SeatScopedPane groupId={groupId} tab={tab} />;
     case "project_talk":
       return tab.projectId ? <ProjectTalkPane projectId={tab.projectId} /> : <Unavailable />;

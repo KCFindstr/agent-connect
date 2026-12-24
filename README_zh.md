@@ -64,7 +64,7 @@
 ![多分栏公会工作台：实时任务进度、伙伴双向消息与带行号差异批注](./docs/images/zh-workbench-review.png)
 
 ### Scene 03：委托达成！摸头犒劳，亲手布置秘密基地
-委托顺利验收，别忘了去 **奖励** 页给辛苦赶工的伙伴喂点心、摸摸头，攒下属于你们的公会金币与生涯勋章！闲暇时随时按 `Ctrl/Cmd+Shift+B` 开启 **建造模式**，从编程书桌、绘画角、研究角、任务铃、咖啡茶点吧台、软沙发、猫爬架到绿植与项目地毯，在最多 4,096 格地板上随心摆放、按 `R` 四向旋转，套用精选房型或导入导出 JSON 图纸分享你的专属公会秘密基地。
+代理工作时会铸造公会金币：从 **金币铸造机** 收取金币，用来购买家具，或在 **犒劳** 页给辛苦赶工的伙伴送点心、摸摸头；代理也会用自己的零花钱去喝咖啡、玩街机！闲暇时随时按 `Ctrl/Cmd+Shift+B` 开启 **建造模式**，从编程书桌、绘画角、研究角、任务铃、咖啡茶点吧台、软沙发、猫爬架到绿植与项目地毯，在最多 4,096 格地板上随心摆放、按 `R` 四向旋转，套用精选房型或导入导出 JSON 图纸分享你的专属公会秘密基地。
 
 ![建造模式：自由挑选家具与地毯，打造专属 3D 编程秘密基地](./docs/images/zh-build-mode.png)
 
@@ -139,5 +139,5 @@ pnpm dev
 - **初代会长（作者）**：[@KCFindstr](https://github.com/KCFindstr)（[公会驻地（仓库）](https://github.com/KCFindstr/agent-connect) | [投递委托单（Issue）](https://github.com/KCFindstr/agent-connect/issues)）
 - **源代码契约**：[MIT License](./LICENSE)
 - **内置美术包契约**：`CC BY-NC-SA 4.0`（完整素材溯源卷宗与使用边界见 [`NOTICE.md`](./NOTICE.md)）
-- GPT 白龙形象出自 [ZipZipPipe](https://space.bilibili.com/4168597)。Claude 和 Gemini 参考了社区流行的拟人设定。伙伴立绘与头像根据 `lokicorvus` 的 [CrossPet](https://github.com/lokicorvus/crosspet) 素材改编，遵循 [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md)。
+- GPT 白龙与 DeepSeek 鲸鱼女仆形象出自 [ZipZipPipe](https://space.bilibili.com/4168597)，DeepSeek 六视图参考来自 `xiaoweigen` 的 [deepseek-dafeiyu-assets](https://github.com/xiaoweigen/deepseek-dafeiyu-assets)（CC BY-NC-SA 4.0），其改编自 `YunYueSama` 的 [codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet) Q 版设定图（大肥鱼项目署名许可 1.0，全文见 [NOTICE.md](NOTICE.md#yunyuesama-attribution-license-10)）。我们的 DeepSeek 素材是在两者基础上修改的演绎作品。Claude 和 Gemini 参考了社区流行的拟人设定。伙伴立绘与头像根据 `lokicorvus` 的 [CrossPet](https://github.com/lokicorvus/crosspet) 素材改编，遵循 [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md)。
 - **声明**：本公会为非官方开源同好作品，与 Anthropic、OpenAI 或 Google 无官方隶属关系。

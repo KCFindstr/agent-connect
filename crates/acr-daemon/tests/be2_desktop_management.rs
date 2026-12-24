@@ -386,6 +386,14 @@ async fn prompt(daemon: &DaemonHandle, id: &str) -> String {
 async fn live_approvals_block_relocation_and_retire_reaps_before_releasing_station() {
     let daemon = boot().await;
     let epoch = daemon.daemon_epoch();
+    // A shared nook to sit at, which the starter campus no longer places.
+    sqlx::query(
+        "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+         VALUES ('obj-research-nook-1', 'research_nook', 'research_nook', 1, 6, 0, NULL, '{}')",
+    )
+    .execute(daemon.db_pool())
+    .await
+    .unwrap();
     daemon
         .runtime()
         .register_driver(Arc::new(

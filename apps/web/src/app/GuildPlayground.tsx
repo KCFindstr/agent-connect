@@ -18,7 +18,7 @@ import { isWorkbenchOccluding, isWorkbenchVisible, workbenchRightInsetPx } from 
 import { activeWorkbenchSeatId } from "../features/workbench/workbenchSelectors";
 import { getActiveFocusScope, isEditableElement, isImeComposing, useFocusScopeStore, useViewport } from "../hooks";
 import { translateCurrent } from "../i18n";
-import { useCanvasRightInset, useGuildStore, useUiStore } from "../stores";
+import { useCampusPresenceHeartbeat, useCanvasRightInset, useGuildStore, useUiStore } from "../stores";
 import { PanelErrorBoundary, pushToast } from "../ui";
 import { useCampusCallbacks } from "./useCampusCallbacks";
 
@@ -72,6 +72,8 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const selectedChildId = useUiStore((state) => state.selectedChildId);
   const workbenchSeatId = useUiStore((state) => (isWorkbenchVisible(state) ? activeWorkbenchSeatId(state.workbench) : null));
   const workbenchOccludesCampus = useUiStore((state) => isWorkbenchOccluding(state));
+  // Outings only run while someone can see the room.
+  useCampusPresenceHeartbeat(!workbenchOccludesCampus);
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotionOverride = useUiStore((state) => state.reduceMotionOverride);

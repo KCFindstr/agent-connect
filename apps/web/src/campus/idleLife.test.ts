@@ -2,7 +2,9 @@
  * Unit tests for Cozy Idle Life Strolls (`idleLife.ts`):
  * - Strict eligibility: only `"living"` + idle (`ready_hot`, no active turn, no pending approval,
  *   unpaused, active, `!reduceMotion`, `!hasManualFloorOverride`, `!isDragging`).
- * - Manual floor drag override protection: manually parked companions never wander off.
+ * - Manual floor drag override protection: manually parked companions never wander off, except the
+ *   lounge visit a drop beside a lounge prop cues (and Living lingering around that drop point).
+ * - Distance-weighted stroll picks that still cycle between props.
  * - Zero furniture footprint overlap & zero seat-tile collision across multiple companions.
  * - Instant preemption on turn start, approval arrival, autonomy change, reduceMotion, or drag start.
  * - Relaxed stroll pace (`0.65x`), cozy pause at decor, and clean return to desk home.
@@ -21,6 +23,8 @@ import type { GridPoint } from "./types";
 import { getFurnitureManifest } from "./assetPacks";
 import { buildOccupancy, seatPlacementFor } from "./furnitureGeometry";
 import {
+  DROP_LOUNGE_DWELL_S,
+  DROP_LOUNGE_RADIUS_TILES,
   ERRAND_PAUSE_S,
   ERRAND_REQUEST_TTL_S,
   IDLE_MAX_PAUSE_S,
@@ -28,15 +32,18 @@ import {
   IDLE_MIN_PAUSE_S,
   IDLE_MIN_WAIT_S,
   IDLE_REPLAN_COOLDOWN_S,
-  IDLE_STROLL_NEARBY_RADIUS_TILES,
   IDLE_STROLL_SPEED_MULTIPLIER,
   IdleLifePlanner,
   collectIdleDecorSpots,
   computeIdleReachabilityMap,
   findIdleGridPath,
+  idleStrollWeight,
+  isSeatDropLoungeEligible,
   isSeatIdleEligible,
+  pickWeightedStrollSpot,
   stepIdleWaypointsFrame,
   type IdleDecorSpot,
+  type IdleSeatDirective,
   type IdleSeatInput,
   type IdleWorldContext,
 } from "./idleLife";
@@ -1424,11 +1431,10 @@ export function runIdleLifeTests(): { passed: number } {
     passed += 1;
   }
 
-  // 15. Calm ~1 min cadence, single-stop strolls (no 2-stop chaining), 20-tile proximity cap + fallback, and congestion cooldown.
+  // 15. Calm ~1 min cadence, single-stop strolls (no 2-stop chaining), distance weighting over the whole room, and congestion cooldown.
   {
     assert(IDLE_MIN_WAIT_S === 45 && IDLE_MAX_WAIT_S === 75, "idle wait window must be 45-75s");
     assert(IDLE_MIN_PAUSE_S === 10 && IDLE_MAX_PAUSE_S === 18, "idle pause window must be 10-18s");
-    assert(IDLE_STROLL_NEARBY_RADIUS_TILES === 20, "idle proximity radius must be 20 tiles");
     assert(IDLE_REPLAN_COOLDOWN_S >= 0.3, "congestion replan cooldown must be set");
 
     // (a) Single-stop strolls: even with multiple decor items, every seat returns home directly after 1 stop.
@@ -1467,7 +1473,8 @@ export function runIdleLifeTests(): { passed: number } {
       assert(returnedHome, `${seatId} must return home directly after 1 stop`);
     }
 
-    // (b) Proximity cap: prefer decor within 20 tiles of home; fall back to far decor only when none nearby.
+    // (b) No hard radius: a plant 7 tiles away wins most first picks, plants 37+ tiles away keep a real chance,
+    //     and once she has visited the near plant the next stroll goes to a far one.
     const hugeWalkable = new Set<string>();
     for (let gx = 0; gx < 45; gx += 1) {
       for (let gz = 0; gz < 10; gz += 1) {
@@ -1483,20 +1490,45 @@ export function runIdleLifeTests(): { passed: number } {
         { objectId: "far-plant-2", assetId: "prop_plant", tile: { gx: 41, gz: 5 }, point: { gx: 41.5, gz: 5.5 }, faceDir: { gx: -1, gz: 0 } },
       ],
     };
-    for (let s = 0; s < 8; s += 1) {
+    const firstPicks = new Map<string, number>();
+    const seats = 40;
+    for (let s = 0; s < seats; s += 1) {
       const seatId = `seat-prox-${s}`;
       const p = new IdleLifePlanner();
       const seat = baseSeat({ seatId, pos: { gx: 2.5, gz: 5.5 }, homePoint: { gx: 2.5, gz: 5.5 } });
-      let pickedId: string | null = null;
       for (let t = 0; t <= IDLE_MAX_WAIT_S + 2; t += 1) {
         const d = p.update(1, [seat], nearAndFarWorld, { reduceMotion: false }).get(seatId);
         if (d?.kind === "stroll") {
-          pickedId = d.objectId;
+          firstPicks.set(d.objectId, (firstPicks.get(d.objectId) ?? 0) + 1);
           break;
         }
       }
-      assert(pickedId === "near-plant", `${seatId} must pick nearby decor within 20 tiles (got ${pickedId})`);
     }
+    const nearPicks = firstPicks.get("near-plant") ?? 0;
+    const farPicks = (firstPicks.get("far-plant-1") ?? 0) + (firstPicks.get("far-plant-2") ?? 0);
+    assert(nearPicks + farPicks === seats, "every seat starts a stroll");
+    assert(nearPicks > seats / 2, `the 7-tile plant wins most first picks (${nearPicks}/${seats})`);
+    assert(farPicks > 0, `plants beyond 20 tiles are still picked sometimes (${farPicks}/${seats})`);
+
+    // Planner level, 1 near + 1 far (37 tiles): consecutive strolls alternate, so the far plant is visited.
+    const pairWorld: IdleWorldContext = { ...nearAndFarWorld, spots: nearAndFarWorld.spots.slice(0, 2) };
+    const pairPlanner = new IdleLifePlanner();
+    const pairHome: GridPoint = { gx: 2.5, gz: 5.5 };
+    let pairPos = pairHome;
+    const pairVisits: string[] = [];
+    let pairLast = "none";
+    for (let t = 0; t < 800 && pairVisits.length < 4; t += 1) {
+      const d = pairPlanner.update(1, [baseSeat({ seatId: "seat-pair", pos: pairPos, homePoint: pairHome })], pairWorld, { reduceMotion: false }).get("seat-pair");
+      if (d?.kind === "stroll") {
+        if (pairLast !== "stroll") pairVisits.push(d.objectId);
+        pairPos = d.point;
+      } else if (d?.kind === "return_home") {
+        pairPos = pairHome;
+      }
+      pairLast = d?.kind ?? "none";
+    }
+    assert(pairVisits.length === 4 && pairVisits.includes("far-plant-1"), `the far plant gets visited (${pairVisits.join(", ")})`);
+    for (let i = 1; i < pairVisits.length; i += 1) assert(pairVisits[i] !== pairVisits[i - 1], `near and far alternate (${pairVisits.join(", ")})`);
     const farOnlyWorld: IdleWorldContext = {
       walkable: hugeWalkable,
       blocked: new Set<string>([cellKey(40, 5)]),
@@ -1514,7 +1546,7 @@ export function runIdleLifeTests(): { passed: number } {
         break;
       }
     }
-    assert(farPicked === "far-only", "must fall back to far reachable decor when none exist within 20 tiles");
+    assert(farPicked === "far-only", "a lone far prop is still visited");
 
     passed += 1;
   }
@@ -1612,6 +1644,413 @@ export function runIdleLifeTests(): { passed: number } {
     const walkDist = Math.hypot(s0Commit.target.gx - slot0.gx, s0Commit.target.gz - slot0.gz);
     assert(walkDist > 1.0, `subagent walks full distance independently instead of frame-by-frame sliding (got ${walkDist})`);
 
+    passed += 1;
+  }
+
+  // 17. Distance-weighted strolls: props beside her win most picks, props across the room keep a small chance.
+  {
+    assert(idleStrollWeight(0) === 1 && Number.isFinite(idleStrollWeight(0)), "weight is finite and 1 at distance 0");
+    assert(Math.abs(idleStrollWeight(3) - 0.5) < 1e-9, "a prop 3 tiles away weighs half");
+    assert(idleStrollWeight(1) > idleStrollWeight(4) && idleStrollWeight(4) > idleStrollWeight(12), "weight falls with distance");
+    assert(idleStrollWeight(500) > 0, "a prop across a huge room keeps a non-zero weight");
+
+    const spotAt = (objectId: string, gx: number, gz: number): IdleDecorSpot => ({
+      objectId,
+      assetId: "prop_plant",
+      tile: { gx, gz },
+      point: { gx: gx + 0.5, gz: gz + 0.5 },
+      faceDir: { gx: 1, gz: 0 },
+    });
+    // The far prop has six standing spots: weights are per prop, so that cannot buy it extra picks.
+    const spots = [
+      spotAt("obj-near", 3, 2),
+      spotAt("obj-mid", 2, 6),
+      ...[0, 1, 2, 3, 4, 5].map((i) => spotAt("obj-far", 14, i)),
+    ];
+    const counts = new Map<string, number>();
+    const samples = 3000;
+    for (let step = 0; step < samples; step += 1) {
+      const chosen = pickWeightedStrollSpot("seat-weighted", step, null, { gx: 2, gz: 2 }, spots);
+      assert(chosen !== null, "a pick always lands somewhere");
+      counts.set(chosen.objectId, (counts.get(chosen.objectId) ?? 0) + 1);
+      if (chosen.objectId === "obj-far") assert(chosen.tile.gz === 2, "she stands at the far prop's spot nearest her");
+    }
+    const near = counts.get("obj-near") ?? 0;
+    const mid = counts.get("obj-mid") ?? 0;
+    const far = counts.get("obj-far") ?? 0;
+    assert(near > samples * 0.55, `1-tile prop wins most picks (${near}/${samples})`);
+    assert(near > mid * 2 && mid > far * 2, `picks fall with distance (near ${near}, mid ${mid}, far ${far})`);
+    assert(far > 0 && far < samples * 0.12, `12-tile prop stays reachable but rare (${far}/${samples})`);
+    passed += 1;
+  }
+
+  // 18. The prop she just visited is skipped while another exists, so she cycles between props.
+  {
+    const spots: IdleDecorSpot[] = [
+      { objectId: "obj-a", assetId: "prop_plant", tile: { gx: 3, gz: 2 }, point: { gx: 3.5, gz: 2.5 }, faceDir: { gx: 1, gz: 0 } },
+      { objectId: "obj-b", assetId: "prop_plant", tile: { gx: 2, gz: 8 }, point: { gx: 2.5, gz: 8.5 }, faceDir: { gx: 1, gz: 0 } },
+    ];
+    for (let step = 0; step < 400; step += 1) {
+      assert(pickWeightedStrollSpot("seat-cycle", step, "obj-a", { gx: 2, gz: 2 }, spots)?.objectId === "obj-b", "last prop is skipped");
+    }
+    assert(pickWeightedStrollSpot("seat-cycle", 0, "obj-a", { gx: 2, gz: 2 }, [spots[0]!])?.objectId === "obj-a", "a lone prop is still visited");
+
+    // Planner level: consecutive strolls never repeat a prop although one sits much closer.
+    const cycleWorld = makeWorld([
+      { id: "plant-near", kind: "decor", assetId: "prop_plant", gx: 3, gz: 2, rot: 0, projectId: null, metadata: {} },
+      { id: "plant-far", kind: "decor", assetId: "prop_plant", gx: 8, gz: 6, rot: 0, projectId: null, metadata: {} },
+    ]);
+    const planner = new IdleLifePlanner();
+    const home: GridPoint = { gx: 1.5, gz: 2.5 };
+    let pos = home;
+    const visited: string[] = [];
+    let lastKind = "none";
+    for (let t = 0; t < 1200 && visited.length < 6; t += 1) {
+      const d = planner.update(1, [baseSeat({ seatId: "seat-cycler", pos, homePoint: home })], cycleWorld, { reduceMotion: false }).get("seat-cycler");
+      if (d?.kind === "stroll") {
+        if (lastKind !== "stroll") visited.push(d.objectId);
+        pos = d.point;
+      } else if (d?.kind === "return_home") {
+        pos = home;
+      }
+      lastKind = d?.kind ?? "none";
+    }
+    assert(visited.length === 6, `six strolls happen (${visited.join(", ")})`);
+    for (let i = 1; i < visited.length; i += 1) assert(visited[i] !== visited[i - 1], `strolls alternate props (${visited.join(", ")})`);
+    passed += 1;
+  }
+
+  // Drop-near-furniture world: an arcade at (6,3) with four standing spots, a plant far off at (10,6).
+  const loungeSpot = (objectId: string, assetId: string, gx: number, gz: number, cx: number, cz: number): IdleDecorSpot => {
+    const len = Math.hypot(cx - (gx + 0.5), cz - (gz + 0.5)) || 1;
+    return { objectId, assetId, tile: { gx, gz }, point: { gx: gx + 0.5, gz: gz + 0.5 }, faceDir: { gx: (cx - gx - 0.5) / len, gz: (cz - gz - 0.5) / len } };
+  };
+  const dropWalkable = new Set<string>();
+  for (let gx = 0; gx < 12; gx += 1) for (let gz = 0; gz < 8; gz += 1) dropWalkable.add(cellKey(gx, gz));
+  const dropWorld: IdleWorldContext = {
+    walkable: dropWalkable,
+    blocked: new Set([cellKey(6, 3), cellKey(10, 6)]),
+    spots: [
+      loungeSpot("obj-arcade", "prop_arcade", 5, 3, 6.5, 3.5),
+      loungeSpot("obj-arcade", "prop_arcade", 7, 3, 6.5, 3.5),
+      loungeSpot("obj-arcade", "prop_arcade", 6, 2, 6.5, 3.5),
+      loungeSpot("obj-arcade", "prop_arcade", 6, 4, 6.5, 3.5),
+      loungeSpot("obj-plant", "prop_plant", 9, 6, 10.5, 6.5),
+      loungeSpot("obj-plant", "prop_plant", 10, 5, 10.5, 6.5),
+      loungeSpot("obj-plant", "prop_plant", 11, 6, 10.5, 6.5),
+      loungeSpot("obj-plant", "prop_plant", 10, 7, 10.5, 6.5),
+    ],
+  };
+  const dropPoint: GridPoint = { gx: 4.5, gz: 3.5 };
+  const droppedSeat = (overrides: Partial<IdleSeatInput> = {}): IdleSeatInput =>
+    baseSeat({ seatId: "seat-drop", autonomyMode: "work_focused", hasManualFloorOverride: true, pos: dropPoint, homePoint: dropPoint, ...overrides });
+
+  // 19. A drop beside a lounge prop walks her to its nearest free spot at once, then back to the drop point.
+  {
+    assert(DROP_LOUNGE_RADIUS_TILES >= 2.5 && DROP_LOUNGE_RADIUS_TILES <= 3, "drop radius is about 3 tiles");
+    assert(isSeatDropLoungeEligible(droppedSeat(), false), "a free work_focused seat parked on the floor may lounge");
+
+    const planner = new IdleLifePlanner();
+    planner.requestDropVisit("seat-drop");
+    const first = planner.update(0.016, [droppedSeat()], dropWorld, { reduceMotion: false }).get("seat-drop");
+    assert(first?.kind === "stroll" && first.objectId === "obj-arcade" && first.tileKey === cellKey(5, 3), "drop cues the arcade's nearest spot at once");
+    assert(first.waypoints[first.waypoints.length - 1]?.gx === 5.5 && first.faceDir.gx > 0.9, "she walks the one tile and faces the arcade");
+
+    // She lounges for the drop dwell, then walks back to where she was dropped (never her desk).
+    let returnDirective: IdleSeatDirective | undefined;
+    for (let t = 0; t <= DROP_LOUNGE_DWELL_S + 2; t += 1) {
+      returnDirective = planner.update(1, [droppedSeat({ pos: first.point })], dropWorld, { reduceMotion: false }).get("seat-drop");
+      if (returnDirective?.kind !== "stroll") break;
+      assert(t < DROP_LOUNGE_DWELL_S, "the visit lasts the drop dwell");
+    }
+    assert(returnDirective?.kind === "return_home", "after the dwell she heads back");
+    const last = returnDirective.waypoints[returnDirective.waypoints.length - 1];
+    assert(last?.gx === dropPoint.gx && last.gz === dropPoint.gz, "she returns to the drop point");
+    // Back at the drop point a work_focused seat stays put.
+    for (let t = 0; t < 200; t += 1) {
+      assert(planner.update(1, [droppedSeat()], dropWorld, { reduceMotion: false }).get("seat-drop")?.kind === "none", "work_focused seat stays at the drop point afterwards");
+    }
+
+    // Occupancy: the nearest spot is taken, so she takes the next nearest free one within the radius.
+    const occupant = baseSeat({ seatId: "seat-occupant", autonomyMode: "silent", pos: { gx: 5.5, gz: 3.5 }, homePoint: { gx: 5.5, gz: 3.5 } });
+    const busyPlanner = new IdleLifePlanner();
+    busyPlanner.requestDropVisit("seat-drop");
+    const second = busyPlanner.update(0.016, [occupant, droppedSeat()], dropWorld, { reduceMotion: false }).get("seat-drop");
+    assert(second?.kind === "stroll" && second.objectId === "obj-arcade", "she still visits the arcade");
+    assert(second.tileKey !== cellKey(5, 3), "she never claims the occupied spot");
+    assert(Math.hypot(second.point.gx - dropPoint.gx, second.point.gz - dropPoint.gz) <= DROP_LOUNGE_RADIUS_TILES, "the fallback spot is within the radius");
+    for (const wp of second.waypoints) assert(!(Math.floor(wp.gx) === 5 && Math.floor(wp.gz) === 3), "she walks around the occupant");
+
+    // Two seats dropped side by side never take the same spot.
+    const pairPlanner = new IdleLifePlanner();
+    pairPlanner.requestDropVisit("seat-drop");
+    pairPlanner.requestDropVisit("seat-drop-2");
+    const pair = pairPlanner.update(0.016, [droppedSeat(), droppedSeat({ seatId: "seat-drop-2", pos: { gx: 4.5, gz: 2.5 }, homePoint: { gx: 4.5, gz: 2.5 } })], dropWorld, { reduceMotion: false });
+    const a = pair.get("seat-drop");
+    const b = pair.get("seat-drop-2");
+    assert(a?.kind === "stroll" && b?.kind === "stroll" && a.tileKey !== b.tileKey, "two dropped seats take different spots");
+
+    // A Living seat lingers: later visits stay among the props around her drop point (never the far plant).
+    const livingPlanner = new IdleLifePlanner();
+    livingPlanner.requestDropVisit("seat-drop");
+    let pos = dropPoint;
+    let strolls = 0;
+    let lastKind = "none";
+    for (let t = 0; t < 600; t += 1) {
+      const d = livingPlanner.update(1, [droppedSeat({ autonomyMode: "living", pos })], dropWorld, { reduceMotion: false }).get("seat-drop");
+      if (d?.kind === "stroll") {
+        assert(d.objectId === "obj-arcade", "lingering visits stay beside the drop point");
+        if (lastKind !== "stroll") strolls += 1;
+        pos = d.point;
+      } else if (d?.kind === "return_home") {
+        pos = dropPoint;
+      }
+      lastKind = d?.kind ?? "none";
+    }
+    assert(strolls >= 3, `a Living seat keeps lounging near the drop (${strolls} visits)`);
+    passed += 1;
+  }
+
+  // 20. No drop visit while busy, paused, retired, awaiting approval, held, on an outing, or suspended;
+  //     a work turn or approval sends her back to the drop point at once.
+  {
+    const blockers: Array<[string, Partial<IdleSeatInput>, { reduceMotion: boolean; pausedForBuild?: boolean; wanderingEnabled?: boolean }]> = [
+      ["busy", { derivedAnimation: "running_turn", hasActiveTurn: true }, { reduceMotion: false }],
+      ["paused", { userPaused: true }, { reduceMotion: false }],
+      ["retired", { lifecycleState: "retired" }, { reduceMotion: false }],
+      ["approval", { derivedAnimation: "awaiting_approval", hasPendingApproval: true }, { reduceMotion: false }],
+      ["dragging", { isDragging: true }, { reduceMotion: false }],
+      ["outing", { onOuting: true }, { reduceMotion: false }],
+      ["reduce motion", {}, { reduceMotion: true }],
+      ["build mode", {}, { reduceMotion: false, pausedForBuild: true }],
+      ["wandering off", {}, { reduceMotion: false, wanderingEnabled: false }],
+    ];
+    for (const [label, overrides, options] of blockers) {
+      const planner = new IdleLifePlanner();
+      planner.requestDropVisit("seat-drop");
+      assert(planner.update(0.016, [droppedSeat(overrides)], dropWorld, options).get("seat-drop")?.kind === "none", `${label}: no drop visit`);
+      // The request never waits: freed up later, she still stays where she was dropped.
+      for (let t = 0; t < 120; t += 1) {
+        assert(planner.update(1, [droppedSeat({ autonomyMode: "living" })], dropWorld, { reduceMotion: false }).get("seat-drop")?.kind === "none", `${label}: request is not deferred`);
+      }
+    }
+
+    for (const [label, overrides] of [
+      ["work turn", { derivedAnimation: "running_turn", hasActiveTurn: true }],
+      ["approval", { derivedAnimation: "awaiting_approval", hasPendingApproval: true }],
+      ["outing", { onOuting: true }],
+    ] as Array<[string, Partial<IdleSeatInput>]>) {
+      const planner = new IdleLifePlanner();
+      planner.requestDropVisit("seat-drop");
+      const start = planner.update(0.016, [droppedSeat({ pos: { gx: 6.5, gz: 1.5 }, homePoint: { gx: 6.5, gz: 0.5 } })], dropWorld, { reduceMotion: false }).get("seat-drop");
+      assert(start?.kind === "stroll" && start.tileKey === cellKey(6, 2), `${label}: visit started`);
+      const midway = { gx: 6.5, gz: 1.6 };
+      const pre = planner.update(0.016, [droppedSeat({ ...overrides, pos: midway, homePoint: { gx: 6.5, gz: 0.5 } })], dropWorld, { reduceMotion: false }).get("seat-drop");
+      assert(pre?.kind === "preempt_home" && !pre.snap, `${label}: preempts at once`);
+      const end = pre.waypoints[pre.waypoints.length - 1];
+      assert(end?.gx === 6.5 && end.gz === 0.5, `${label}: heads back to the drop point, not the desk`);
+      assert(!planner.isActive("seat-drop") && planner.isReturningHome("seat-drop"), `${label}: lounge visit cleared`);
+      const atDrop = droppedSeat({ ...overrides, pos: { gx: 6.5, gz: 0.5 }, homePoint: { gx: 6.5, gz: 0.5 } });
+      const settled = planner.update(0.016, [atDrop], dropWorld, { reduceMotion: false }).get("seat-drop");
+      assert(
+        settled?.kind === "preempt_home" && !settled.snap && settled.waypoints.length === 1 && settled.waypoints[0]?.gx === 6.5 && settled.waypoints[0]?.gz === 0.5,
+        `${label}: settles the last step onto the drop point`,
+      );
+      assert(!planner.isReturningHome("seat-drop"), `${label}: no longer returning`);
+      assert(planner.update(0.016, [atDrop], dropWorld, { reduceMotion: false }).get("seat-drop")?.kind === "none", `${label}: then rests`);
+    }
+    passed += 1;
+  }
+
+  // 21. Station drops and drops far from any lounge prop behave as before.
+  {
+    // A station drop never sets a floor override: a stray request is ignored and the seated seat stays put.
+    const stationPlanner = new IdleLifePlanner();
+    stationPlanner.requestDropVisit("seat-drop");
+    const seated = droppedSeat({ hasManualFloorOverride: false, hasStationChair: true });
+    for (let t = 0; t < 120; t += 1) {
+      assert(stationPlanner.update(1, [seated], dropWorld, { reduceMotion: false }).get("seat-drop")?.kind === "none", "station-seated work_focused seat stays seated");
+    }
+    // Far open floor (no lounge spot within the radius): she stays exactly where she was dropped, even Living.
+    const farPoint: GridPoint = { gx: 1.5, gz: 6.5 };
+    const farPlanner = new IdleLifePlanner();
+    farPlanner.requestDropVisit("seat-drop");
+    for (let t = 0; t < 200; t += 1) {
+      const d = farPlanner.update(1, [droppedSeat({ autonomyMode: "living", pos: farPoint, homePoint: farPoint })], dropWorld, { reduceMotion: false }).get("seat-drop");
+      assert(d?.kind === "none", "far floor drop stays parked");
+    }
+    passed += 1;
+  }
+
+  // 22. Dropping her again replaces the earlier drop's visit.
+  {
+    const planner = new IdleLifePlanner();
+    planner.requestDropVisit("seat-drop");
+    const first = planner.update(0.016, [droppedSeat()], dropWorld, { reduceMotion: false }).get("seat-drop");
+    assert(first?.kind === "stroll" && first.objectId === "obj-arcade", "first drop visits the arcade");
+    // Picked up mid-walk (`beginSeatDrag` cancels), then dropped beside the plant (`setPendingHome` cancels and requests).
+    planner.cancelSeat("seat-drop");
+    assert(planner.update(0.016, [droppedSeat({ isDragging: true, pos: { gx: 4.9, gz: 3.5 } })], dropWorld, { reduceMotion: false }).get("seat-drop")?.kind === "none", "held seat is left alone");
+    planner.cancelSeat("seat-drop");
+    planner.requestDropVisit("seat-drop");
+    const plantDrop: GridPoint = { gx: 8.5, gz: 6.5 };
+    const second = planner.update(0.016, [droppedSeat({ pos: plantDrop, homePoint: plantDrop })], dropWorld, { reduceMotion: false }).get("seat-drop");
+    assert(second?.kind === "stroll" && second.objectId === "obj-plant" && second.tileKey === cellKey(9, 6), "second drop visits the plant instead");
+    // The old arcade spot is free again for another seat.
+    planner.requestDropVisit("seat-other");
+    const freed = planner
+      .update(0.016, [droppedSeat({ pos: plantDrop, homePoint: plantDrop }), droppedSeat({ seatId: "seat-other" })], dropWorld, { reduceMotion: false })
+      .get("seat-other");
+    assert(freed?.kind === "stroll" && freed.tileKey === cellKey(5, 3), "the first drop's spot is no longer held");
+    // Dropped again on far open floor: no visit, and the plant cue is gone.
+    planner.cancelSeat("seat-drop");
+    planner.requestDropVisit("seat-drop");
+    const farPoint: GridPoint = { gx: 1.5, gz: 6.5 };
+    assert(planner.update(0.016, [droppedSeat({ pos: farPoint, homePoint: farPoint })], dropWorld, { reduceMotion: false }).get("seat-drop")?.kind === "none", "far re-drop cancels the plant visit");
+    assert(!planner.isActive("seat-drop"), "no visit remains active");
+    passed += 1;
+  }
+
+  // 23. Review regressions: a vacant floor home stays reserved, and drop walks never exceed three steps.
+  {
+    const grid = new Set<string>();
+    for (let gx = 0; gx < 12; gx += 1) for (let gz = 0; gz < 8; gz += 1) grid.add(cellKey(gx, gz));
+
+    // (a) Living A is parked on P = (3,3) beside a sofa; she drifts to the arcade and P stands empty.
+    //     B, dropped next to P, must not take P (nor the arcade spot A is lounging at).
+    const sofaWorld: IdleWorldContext = {
+      walkable: grid,
+      blocked: new Set([cellKey(2, 3), cellKey(6, 3)]),
+      spots: [
+        loungeSpot("obj-sofa", "prop_sofa", 3, 3, 2.5, 3.5),
+        loungeSpot("obj-sofa", "prop_sofa", 2, 2, 2.5, 3.5),
+        loungeSpot("obj-sofa", "prop_sofa", 2, 4, 2.5, 3.5),
+        loungeSpot("obj-arcade", "prop_arcade", 5, 3, 6.5, 3.5),
+      ],
+    };
+    const p: GridPoint = { gx: 3.5, gz: 3.5 };
+    const seatA = (pos: GridPoint): IdleSeatInput => droppedSeat({ seatId: "seat-a", autonomyMode: "living", pos, homePoint: p });
+    const planner = new IdleLifePlanner();
+    planner.requestDropVisit("seat-a");
+    let posA = p;
+    let atArcade = false;
+    let lastKind = "none";
+    for (let t = 0; t < 300 && !atArcade; t += 1) {
+      const d = planner.update(1, [seatA(posA)], sofaWorld, { reduceMotion: false }).get("seat-a");
+      if (d?.kind === "stroll") {
+        posA = d.point;
+        atArcade = d.objectId === "obj-arcade";
+      } else if (d?.kind === "return_home") {
+        if (lastKind === "stroll") {
+          const end = d.waypoints[d.waypoints.length - 1];
+          assert(end?.gx === p.gx && end.gz === p.gz, "A walks back to her drop point");
+        }
+        posA = p;
+      }
+      lastKind = d?.kind ?? "none";
+    }
+    assert(atArcade, "A drifts from her drop point to the arcade");
+    planner.requestDropVisit("seat-b");
+    const q: GridPoint = { gx: 4.5, gz: 3.5 };
+    const both = planner.update(0.016, [seatA(posA), droppedSeat({ seatId: "seat-b", pos: q, homePoint: q })], sofaWorld, { reduceMotion: false });
+    const dB = both.get("seat-b");
+    assert(dB?.kind === "stroll" && dB.objectId === "obj-sofa", "B still lounges at the sofa");
+    assert(dB.tileKey !== cellKey(3, 3) && dB.tileKey !== cellKey(5, 3), `B never claims A's vacant drop point or A's spot (took ${dB.tileKey})`);
+    for (const wp of dB.waypoints) assert(!(Math.floor(wp.gx) === 3 && Math.floor(wp.gz) === 3), "B walks around A's drop point");
+    assert(planner.reservedCells("seat-b").has(cellKey(5, 3)), "A's lounge spot is reported as reserved for landings");
+
+    // (b) A spot 2 tiles away behind a counter (6 steps around) is skipped; the 3-step arcade spot wins.
+    const counterWorld: IdleWorldContext = {
+      walkable: grid,
+      blocked: new Set([cellKey(3, 2), cellKey(4, 2), cellKey(5, 2), cellKey(4, 0), cellKey(7, 4)]),
+      spots: [
+        loungeSpot("obj-plant", "prop_plant", 4, 1, 4.5, 0.5),
+        loungeSpot("obj-arcade", "prop_arcade", 6, 4, 7.5, 4.5),
+      ],
+    };
+    const anchor: GridPoint = { gx: 4.5, gz: 3.5 };
+    const behindPlanner = new IdleLifePlanner();
+    behindPlanner.requestDropVisit("seat-drop");
+    const pick = behindPlanner.update(0.016, [droppedSeat({ pos: anchor, homePoint: anchor })], counterWorld, { reduceMotion: false }).get("seat-drop");
+    assert(pick?.kind === "stroll" && pick.tileKey === cellKey(6, 4), `the 6-step plant spot is skipped for the 3-step arcade (got ${pick?.kind === "stroll" ? pick.tileKey : pick?.kind})`);
+    assert(pick.waypoints.length <= DROP_LOUNGE_RADIUS_TILES, "the walk is at most three steps");
+    const plantOnly: IdleWorldContext = { ...counterWorld, spots: counterWorld.spots.slice(0, 1) };
+    const nonePlanner = new IdleLifePlanner();
+    nonePlanner.requestDropVisit("seat-drop");
+    assert(nonePlanner.update(0.016, [droppedSeat({ pos: anchor, homePoint: anchor })], plantOnly, { reduceMotion: false }).get("seat-drop")?.kind === "none", "no visit when only a long walk remains");
+
+    // (c) Mid-walk, two seats block the short way: the replan would be 7 steps, so she gives the visit up.
+    const blockers = [
+      baseSeat({ seatId: "seat-block-1", autonomyMode: "silent", pos: { gx: 5.5, gz: 3.5 }, homePoint: { gx: 5.5, gz: 3.5 } }),
+      baseSeat({ seatId: "seat-block-2", autonomyMode: "silent", pos: { gx: 4.5, gz: 4.5 }, homePoint: { gx: 4.5, gz: 4.5 } }),
+    ];
+    const replan = behindPlanner.update(0.016, [droppedSeat({ pos: anchor, homePoint: anchor }), ...blockers], counterWorld, { reduceMotion: false }).get("seat-drop");
+    assert(replan?.kind === "return_home", `a long replan ends the drop visit (got ${replan?.kind})`);
+    passed += 1;
+  }
+
+  // 24. A drop visit never takes the cell another seat is walking home to (an ordinary, unpreempted return).
+  {
+    const grid = new Set<string>();
+    for (let gx = 0; gx < 8; gx += 1) for (let gz = 0; gz < 4; gz += 1) grid.add(cellKey(gx, gz));
+    const world: IdleWorldContext = {
+      walkable: grid,
+      blocked: new Set([cellKey(0, 0), cellKey(5, 0)]),
+      spots: [
+        loungeSpot("obj-plant", "prop_plant", 1, 0, 0.5, 0.5),
+        loungeSpot("obj-plant", "prop_plant", 0, 1, 0.5, 0.5),
+        loungeSpot("obj-arcade", "prop_arcade", 4, 0, 5.5, 0.5),
+      ],
+    };
+    // R lives on H = (1,0), itself a standing spot beside the plant.
+    const h: GridPoint = { gx: 1.5, gz: 0.5 };
+    const planner = new IdleLifePlanner();
+    let posR = h;
+    let returning = false;
+    for (let t = 0; t < 200 && !returning; t += 1) {
+      const d = planner.update(1, [baseSeat({ seatId: "seat-r", pos: posR, homePoint: h })], world, { reduceMotion: false }).get("seat-r");
+      if (d?.kind === "stroll") posR = d.point;
+      returning = d?.kind === "return_home";
+    }
+    assert(returning && planner.isReturningHome("seat-r") && planner.reservedCells(null).has(cellKey(1, 0)), "R is on an ordinary walk home to H");
+    // D is dropped one tile from H: H is the nearest spot, but it is R's.
+    const dPoint: GridPoint = { gx: 2.5, gz: 1.5 };
+    planner.requestDropVisit("seat-d");
+    const both = planner.update(0.016, [baseSeat({ seatId: "seat-r", pos: posR, homePoint: h }), droppedSeat({ seatId: "seat-d", pos: dPoint, homePoint: dPoint })], world, { reduceMotion: false });
+    const dD = both.get("seat-d");
+    assert(!(dD?.kind === "stroll" && dD.tileKey === cellKey(1, 0)), "D never claims R's return destination");
+    const dR = both.get("seat-r");
+    const endR = dR?.kind === "return_home" ? dR.waypoints[dR.waypoints.length - 1] : undefined;
+    assert(endR?.gx === h.gx && endR.gz === h.gz, "R's own reservation never blocks her walk home");
+
+    // Same tick: D is dropped on the very tick R finishes lounging and plans her walk home (R planned first).
+    const lounging = (p: IdleLifePlanner, ticks: number): GridPoint => {
+      let at = h;
+      for (let t = 0; t < ticks; t += 1) {
+        const d = p.update(1, [baseSeat({ seatId: "seat-r", pos: at, homePoint: h })], world, { reduceMotion: false }).get("seat-r");
+        if (d?.kind === "stroll") at = d.point;
+      }
+      return at;
+    };
+    const probe = new IdleLifePlanner();
+    let ticksToReturn = 0;
+    let probePos = h;
+    for (let t = 0; t < 200; t += 1) {
+      const d = probe.update(1, [baseSeat({ seatId: "seat-r", pos: probePos, homePoint: h })], world, { reduceMotion: false }).get("seat-r");
+      if (d?.kind === "stroll") probePos = d.point;
+      if (d?.kind === "return_home") {
+        ticksToReturn = t;
+        break;
+      }
+    }
+    assert(ticksToReturn > 0, "R's lounge ends at a known tick");
+    const sameTick = new IdleLifePlanner();
+    const rPos = lounging(sameTick, ticksToReturn);
+    sameTick.requestDropVisit("seat-d");
+    const tick = sameTick.update(1, [baseSeat({ seatId: "seat-r", pos: rPos, homePoint: h }), droppedSeat({ seatId: "seat-d", pos: dPoint, homePoint: dPoint })], world, { reduceMotion: false });
+    assert(tick.get("seat-r")?.kind === "return_home", "R heads home on this tick");
+    const sameD = tick.get("seat-d");
+    assert(!(sameD?.kind === "stroll" && sameD.tileKey === cellKey(1, 0)), "D never claims the return destination R planned this tick");
     passed += 1;
   }
 

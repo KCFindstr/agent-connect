@@ -519,7 +519,7 @@ async fn migration_v4_to_v5_adds_the_grok_preset_and_locks_out_0_1_1() {
     assert_eq!(before, None);
     pool.close().await;
 
-    db.upgrade(MIGRATIONS, APP_VERSION).await.unwrap();
+    db.upgrade(&MIGRATIONS[..5], APP_VERSION).await.unwrap();
     let pool = db.raw().await;
     let after: Option<String> = sqlx::query_scalar(grok)
         .fetch_optional(&pool)
@@ -542,4 +542,284 @@ async fn migration_v4_to_v5_adds_the_grok_preset_and_locks_out_0_1_1() {
     }
     std::fs::copy(&backups[0], db.path()).unwrap();
     db.upgrade(&MIGRATIONS[..4], "0.1.1").await.unwrap();
+}
+
+#[tokio::test]
+async fn migration_v6_to_v7_moves_auto_wake_onto_each_agent_and_clears_the_old_sources() {
+    use crate::auto_wake::{
+        AutoWakeActiveHours, AutoWakePrompt, AutoWakeSchedule, BuiltinWakePrompt, SeatAutoWake,
+    };
+
+    let db = TestDb::new();
+    std::fs::write(db.path(), b"").unwrap();
+    db.upgrade(&MIGRATIONS[..6], APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    sqlx::raw_sql(
+        r#"INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
+         VALUES ('guild_settings', '{"locale":"en","revision":3,"autoWake":{"intervalMinutes":60,"prompt":{"kind":"builtin","key":"status_note"},"audience":"living","activeHours":{"startMinute":540,"endMinute":1080,"weekdays":[1,2,3,4,5]},"skipWhenQuiet":true}}', '2026-01-01T00:00:00Z', 1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+         INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, created_at, created_at_ms, auto_wake_json) VALUES
+             ('p-guild', 'Guild', '#fff', '*', 'guild_swarm', '2026-01-01T00:00:00Z', 1767225600000, NULL),
+             ('p-fast', 'Fast', '#fff', '*', 'guild_swarm', '2026-01-01T00:00:00Z', 1767225600000, '{"intervalMinutes":30,"skipWhenQuiet":false}');
+         INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, user_paused, auto_wake_json) VALUES
+             ('seat-guild', 'p-guild', 'preset-claude', 'A', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0, NULL),
+             ('seat-custom', 'p-guild', 'preset-gpt', 'B', 'codex', 'gpt', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0, '{"prompt":{"kind":"custom","text":"Check CI"}}'),
+             ('seat-focused', 'p-guild', 'preset-gemini', 'C', 'acp', 'gemini', '', 'lead', 'active', 'manual', 'work_focused', 'untrusted', 0, NULL),
+             ('seat-focused-on', 'p-guild', 'preset-grok', 'D', 'grok', 'grok', '', 'lead', 'active', 'manual', 'work_focused', 'untrusted', 0, '{"audience":"living_and_work_focused","activeHours":null}'),
+             ('seat-fast', 'p-fast', 'preset-claude', 'E', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0, NULL),
+             ('seat-off', 'p-fast', 'preset-gpt', 'F', 'codex', 'gpt', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0, '{"intervalMinutes":null}'),
+             ('seat-too-long', 'p-fast', 'preset-grok', 'G', 'grok', 'grok', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0, '{"intervalMinutes":600000}');"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    let weekdays = AutoWakeActiveHours {
+        start_minute: 540,
+        end_minute: 1080,
+        weekdays: vec![1, 2, 3, 4, 5],
+    };
+    let guild_default = SeatAutoWake {
+        enabled: true,
+        schedule: AutoWakeSchedule::Interval { minutes: 60 },
+        prompt: AutoWakePrompt::Builtin {
+            key: BuiltinWakePrompt::StatusNote,
+        },
+        active_hours: Some(weekdays.clone()),
+        skip_when_quiet: true,
+    };
+    let expected = [
+        ("seat-guild", Some(guild_default.clone())),
+        (
+            "seat-custom",
+            Some(SeatAutoWake {
+                prompt: AutoWakePrompt::Custom {
+                    text: "Check CI".into(),
+                },
+                ..guild_default.clone()
+            }),
+        ),
+        // Work-focused under the Living audience did not wake: config kept, but Off.
+        (
+            "seat-focused",
+            Some(SeatAutoWake {
+                enabled: false,
+                ..guild_default.clone()
+            }),
+        ),
+        // A present JSON null (Any time) wins over the guild window.
+        (
+            "seat-focused-on",
+            Some(SeatAutoWake {
+                active_hours: None,
+                ..guild_default.clone()
+            }),
+        ),
+        (
+            "seat-fast",
+            Some(SeatAutoWake {
+                schedule: AutoWakeSchedule::Interval { minutes: 30 },
+                skip_when_quiet: false,
+                ..guild_default.clone()
+            }),
+        ),
+        // An explicit seat Off wins over the project interval.
+        ("seat-off", None),
+        // An interval outside 5..=525600 minutes is not carried over.
+        ("seat-too-long", None),
+    ];
+    for (seat_id, want) in expected {
+        assert_eq!(
+            store.get_seat(seat_id).await.unwrap().auto_wake,
+            want,
+            "{seat_id}"
+        );
+    }
+    let legacy: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM projects WHERE auto_wake_json IS NOT NULL),
+                (SELECT COUNT(*) FROM seat_instances WHERE auto_wake_json IS NOT NULL)",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(legacy, (0, 0));
+    let too_long: Option<String> = sqlx::query_scalar(
+        "SELECT auto_wake_config_json FROM seat_instances WHERE seat_id = 'seat-too-long'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(too_long, None);
+    let raw_settings = stored(store.pool(), "guild_settings").await.unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&raw_settings).unwrap();
+    assert!(settings.get("autoWake").is_none(), "{raw_settings}");
+    assert_eq!(settings["revision"], 3);
+    assert_eq!(store.load_guild_settings().await.unwrap().revision, 3);
+    assert!(store.has_any_auto_wake_configured().await.unwrap());
+    store.close().await;
+}
+
+#[tokio::test]
+async fn seat_auto_wake_configs_round_trip_through_seat_updates() {
+    use crate::auto_wake::{AutoWakeActiveHours, AutoWakeSchedule, SeatAutoWake};
+
+    let db = TestDb::new();
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    store.seed_starter_campus_if_empty().await.unwrap();
+    assert!(!store.has_any_auto_wake_configured().await.unwrap());
+    let update = |auto_wake| crate::management::UpdateSeatRequest {
+        expected_daemon_epoch: store.daemon_epoch(),
+        seat_id: "seat-claude-lead".into(),
+        display_name: None,
+        model_id: None,
+        effort: None,
+        approval_mode: None,
+        autonomy_mode: None,
+        auto_wake,
+        avatar_family: None,
+    };
+    let cron = SeatAutoWake {
+        schedule: AutoWakeSchedule::Cron {
+            expression: " 0  9 * *  mon-fri ".into(),
+        },
+        active_hours: Some(AutoWakeActiveHours {
+            start_minute: 480,
+            end_minute: 1200,
+            weekdays: vec![5, 4, 3, 2, 1, 1],
+        }),
+        ..SeatAutoWake::default()
+    };
+    let saved = store
+        .update_managed_seat(&update(Some(Some(cron))))
+        .await
+        .unwrap()
+        .auto_wake
+        .unwrap();
+    assert_eq!(
+        saved.schedule,
+        AutoWakeSchedule::Cron {
+            expression: "0 9 * * mon-fri".into()
+        }
+    );
+    assert_eq!(
+        saved.active_hours.as_ref().unwrap().weekdays,
+        vec![1, 2, 3, 4, 5]
+    );
+    let disabled = SeatAutoWake {
+        enabled: false,
+        schedule: AutoWakeSchedule::Interval { minutes: 525_600 },
+        ..SeatAutoWake::default()
+    };
+    store
+        .update_managed_seat(&update(Some(Some(disabled.clone()))))
+        .await
+        .unwrap();
+    // Disabled configs still validate.
+    for bad in [
+        AutoWakeSchedule::Interval { minutes: 4 },
+        AutoWakeSchedule::Cron {
+            expression: "0 0 30 2 *".into(),
+        },
+    ] {
+        let error = store
+            .update_managed_seat(&update(Some(Some(SeatAutoWake {
+                enabled: false,
+                schedule: bad,
+                ..SeatAutoWake::default()
+            }))))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_wire_rejection().code, RejectionCode::InvalidInput);
+    }
+    // An absent key leaves the config alone.
+    store.update_managed_seat(&update(None)).await.unwrap();
+    store.close().await;
+
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    assert_eq!(
+        store.get_seat("seat-claude-lead").await.unwrap().auto_wake,
+        Some(disabled)
+    );
+    // Only enabled configs count for the sweep fast path.
+    assert!(!store.has_any_auto_wake_configured().await.unwrap());
+    let cleared = store
+        .update_managed_seat(&crate::management::UpdateSeatRequest {
+            expected_daemon_epoch: store.daemon_epoch(),
+            seat_id: "seat-claude-lead".into(),
+            display_name: None,
+            model_id: None,
+            effort: None,
+            approval_mode: None,
+            autonomy_mode: None,
+            auto_wake: Some(None),
+            avatar_family: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared.auto_wake, None);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn migration_v7_to_v8_adds_the_mailbox_and_keeps_existing_posts_plain() {
+    let db = TestDb::new();
+    std::fs::write(db.path(), b"").unwrap();
+    db.upgrade(&MIGRATIONS[..7], APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    sqlx::raw_sql(
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, created_at, created_at_ms)
+             VALUES ('p-1', 'One', '#fff', '*', 'guild_swarm', '2026-01-01T00:00:00Z', 1767225600000);
+         INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_label, content_md, created_at, created_at_ms)
+             VALUES ('post-old', 1, 'p-1', 'guild', 'Guild Master', 'hello', '2026-01-01T00:00:00Z', 1767225600000);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    db.upgrade(&MIGRATIONS[..8], APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    assert_eq!(
+        stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.1.3"),
+        "additive: the minimum stays"
+    );
+    let (kind, notice): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT notice_kind, notice_json FROM whiteboard_posts WHERE post_id = 'post-old'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((kind, notice), (None, None));
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'agent_mailbox_items' ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for wanted in [
+        "idx_agent_mailbox_seat_kind_seq",
+        "idx_agent_mailbox_seat_read_seq",
+        "idx_agent_mailbox_source_ref",
+        "idx_agent_mailbox_seat_seq",
+        "idx_agent_mailbox_post",
+    ] {
+        assert!(indexes.iter().any(|name| name == wanted), "{wanted}: {indexes:?}");
+    }
+    let bad = sqlx::query("UPDATE whiteboard_posts SET notice_json = '[1]' WHERE post_id = 'post-old'")
+        .execute(&pool)
+        .await;
+    assert!(bad.is_err(), "notice_json holds an object");
+    pool.close().await;
+
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    let posts = store
+        .list_whiteboard_posts_for_ui(&"p-1".to_owned(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].notice, None);
+    store.close().await;
 }

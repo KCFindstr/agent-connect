@@ -25,6 +25,8 @@ const MAX_EVICTED_BACKLOG: usize = 65_536;
 const MAX_ITEMS: usize = 512;
 const MAX_EARLY_EVENTS: usize = 8192;
 const MAX_EARLY_BYTES: usize = 16 * 1024 * 1024;
+/// Entry ids of lead-to-subagent prompts shown on a subagent's thread.
+pub(crate) const CHILD_PROMPT_ID_PREFIX: &str = "child-prompt-";
 
 #[derive(Debug, PartialEq, Eq)]
 enum EntryKey {
@@ -620,7 +622,9 @@ impl ChatCapture {
                     (EntryKey::ChildPrompt(Some(item_id)), ThreadScope::Child { child_id, .. }) => {
                         deterministic_child_prompt_id(&self.fence.seat_id, child_id, item_id)
                     }
-                    (EntryKey::ChildPrompt(_), _) => format!("child-prompt-{}", Uuid::new_v4()),
+                    (EntryKey::ChildPrompt(_), _) => {
+                        format!("{CHILD_PROMPT_ID_PREFIX}{}", Uuid::new_v4())
+                    }
                     _ => Uuid::new_v4().to_string(),
                 };
                 let initial_status = if matches!(key, EntryKey::ChildPrompt(_)) {
@@ -866,7 +870,7 @@ impl ChatCapture {
             }
         };
 
-        // 1. Best case: already flushed to SQLite and inactive — drop straight from RAM.
+        // 1. Best case: already flushed to SQLite and inactive: drop straight from RAM.
         let clean_idx = self
             .entries
             .iter()
@@ -1375,7 +1379,7 @@ fn deterministic_child_prompt_id(seat_id: &str, child_id: &str, item_id: &str) -
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    format!("child-prompt-{hex}")
+    format!("{CHILD_PROMPT_ID_PREFIX}{hex}")
 }
 
 fn valid_id(id: &str) -> bool {

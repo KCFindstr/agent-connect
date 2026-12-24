@@ -48,7 +48,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::artifact_preview::{InlineFrameQuery, InlineHtmlPreviewHandle};
-use crate::companion::{history_headers, map_error_response, require_scope, CompanionState};
+use crate::companion::{
+    history_headers, map_error_response, require_scope, CompanionState, ImportCampusLayoutBody,
+};
 use crate::diagnostics::AppDiagnostics;
 use crate::file_mentions::{ProjectFiles, SearchProjectFiles};
 use crate::path_completion::{HostPathCompletionResponse, PathCompleteMode};
@@ -140,6 +142,7 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
         )
         .route("/api/v1/build/edit", post(apply_build_edit_handler))
         .route("/api/v1/build/undo", post(undo_build_edit_handler))
+        .route("/api/v1/build/import", post(import_campus_layout_handler))
         // Seats, lifecycle, persona, presets, briefing & runtime
         .route("/api/v1/seats", post(create_seat_handler))
         .route(
@@ -586,10 +589,26 @@ async fn apply_build_edit_handler(
     headers: HeaderMap,
     Json(body): Json<BuildEditRequest>,
 ) -> Result<Json<BuildUndoEntry>, DesktopHttpErr> {
-    let _principal = authenticate_desktop_write(&state, &headers).await?;
+    let principal = authenticate_desktop_write(&state, &headers).await?;
     state
         .daemon
-        .apply_build_edit(body)
+        .apply_build_edit_authorized(&principal, body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+/// Same gate as a build edit; an import can also charge coins, which the unrestricted
+/// `companion:desktop` grant (no project or agent limits) allows and the store rechecks.
+async fn import_campus_layout_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<ImportCampusLayoutBody>,
+) -> Result<Json<BuildUndoEntry>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .import_campus_layout_authorized(&principal, &body.layout, body.max_coins)
         .await
         .map(Json)
         .map_err(map_error_response)
@@ -599,10 +618,10 @@ async fn undo_build_edit_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
 ) -> Result<Json<Option<BuildUndoEntry>>, DesktopHttpErr> {
-    let _principal = authenticate_desktop_write(&state, &headers).await?;
+    let principal = authenticate_desktop_write(&state, &headers).await?;
     state
         .daemon
-        .undo_last_build_edit()
+        .undo_last_build_edit_authorized(&principal)
         .await
         .map(Json)
         .map_err(map_error_response)

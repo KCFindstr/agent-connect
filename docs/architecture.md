@@ -35,7 +35,7 @@ Canonical contract inventories live directly in code rather than hand-copied lis
 |  Pure-Rust Core Daemon (crates/acr-daemon + crates/acr-core)          |
 |  - Single-writer SQLite WAL (`guild.sqlite` + sibling `.lock`)        |
 |  - 5-axis runtime state machine, durable operation admission          |
-|  - Unified scheduler, opt-in Git worktrees, 4 measurement ledgers     |
+|  - Unified scheduler, opt-in Git worktrees, ledgers, coins            |
 |  - Private local IPC (Named Pipe / UDS) + optional `axum` Companion   |
 +-------------------+-----------------------------------+---------------+
                     |                                   |
@@ -77,11 +77,11 @@ All durable state lives in `<data-dir>/guild.sqlite`, initialized from `crates/a
 - **Schema Compatibility:** `daemon_meta` stores `schema_version` and `min_app_version`, the oldest app version that can still open the database. Startup refuses the database only when `min_app_version` is newer than the app. A newer but compatible database runs no migrations and keeps both numbers. Numbered upgrade steps each write a `guild.sqlite.bak-v<version>-<UTC time>` backup first (rules in `docs/dev-guide.md`).
 - **Monotonic `daemon_epoch`:** Increments on every daemon boot. Live events, approvals, and mutating requests carry `daemonEpoch` so stale UI callbacks or delayed pushes from prior sessions are rejected cleanly.
 - **Durable Operation Admission (`admit_operation`):** Every prompt or operation mutation computes a SHA-256 `request_digest` and checks `(principal_id, client_request_id)` in a single SQLite transaction, deduplicating retries with matching digests and rejecting mismatched digests with `IDEMPOTENCY_CONFLICT`.
-- **Four Separated Ledgers:**
+- **Three Separated Measurement Ledgers:**
   1. `account_quotas` & `quota_history`: Provider-reported rate-limit windows (5-hour / 7-day / custom buckets).
   2. `usage_samples`: Per-turn token and reported-USD deltas (deduplicated by `(seat_id, harness_turn_id, child_key, source_frame_id)` alongside `__watermark__` cumulative baselines).
   3. `session_context_metrics`: Active context-window utilization fenced by `(daemon_epoch, conn_gen)`.
-  4. `reward_events`: Immutable-in-place (`BEFORE UPDATE` abort trigger; explicit `DELETE` / purge allowed) backing model career stats.
+- **Guild Coins (`crates/acr-daemon/src/coins.rs`, `crates/acr-core/src/sqlite/coins.rs`):** The daemon's `CoinEngine` mints 1 coin per second of running turn, plus 1 per running subagent (approval waits, queued prompts, idle seats, PC sleep and 10 minutes without output earn nothing), into the Coin Mint tray (`coin_mint_tray`). It saves counts at turn end and at most once a minute. Collected coins join the guild balance in `coin_accounts`, and every balance change writes a `coin_entries` row. Priced furniture is bought per copy inside the Build Mode transaction (`furniture_ownership`; undo refunds it). Agents get pocket money at turn end and spend it on idle outings (coffee, snacks, gifts, arcade; best scores in `arcade_scores`), and the Guild Master gives treats (`treats`). The numbers live in `packages/shared-types/src/coinEconomy.json`, which Rust reads with `include_str!`.
 
 ### Five Orthogonal Runtime Axes
 
@@ -169,14 +169,16 @@ Local CLI tools (`acr`) and the uniform stdio MCP shim (`acr mcp serve`) connect
 - **macOS / Linux:** Unix Domain Socket (`0700` parent dir, `0600` socket) with kernel peer credentials (`SO_PEERCRED` / `LOCAL_PEERPID`).
 - **Principal Isolation:** Connections authenticate as either `SeatMcp` (`acr mcp serve` with single-use bootstrap nonce) or `LocalUser` (`acr doctor`, `layout`, `companion`, `world`, `board`, `stats`).
 
-### Frozen 20-Tool Manifest (`crates/acr-daemon/src/mcp_tools.rs`)
+### Frozen 19-Tool Manifest (`crates/acr-daemon/src/mcp_tools.rs`)
 
 Flat JSON schemas (zero `$ref`, `anyOf`, or `oneOf`) with tool names strictly under 64 characters (`mcp__acr_world__<name>`):
 
 - **Room Presence & Awareness (zero-approval when server-verified):**
   - `world_get_self`, `world_look`, `world_list_agents`, `world_recent_events`, `world_speak`, `world_emote`, `world_move_to`
-- **Interaction & Career Stats (policy-checked at call time):**
-  - `world_message_agent` (`notify`, `ask`, `handoff`, `answer`), `world_ask_user` (non-secret interactive question fallback), `world_get_my_stats`, `world_get_leaderboard`
+- **Interaction (policy-checked at call time):**
+  - `world_message_agent` (`notify`, `ask`, `handoff`, `answer`), `world_ask_user` (non-secret interactive question fallback)
+- **Mailbox (read-only, never moves the avatar):**
+  - `world_read_mailbox`: non-essential notices (treats, headpats, peer gifts, arcade records) that never wake the agent. Every `acr_world` reply ends with a one-line unread reminder (`mailbox_unread` in structured content) while unread notices remain.
 - **Project Guild Whiteboard (policy-checked at call time):**
   - `board_read`, `board_list_tasks`, `board_post`, `board_create_task`, `board_claim_task`, `board_update_task`, `board_pin_artifact`, `board_list_artifacts`, `board_read_artifact`
 

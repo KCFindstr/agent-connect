@@ -19,19 +19,34 @@
  * orthographic camera maps both pixel-identically, so HUD consumers such as the minimap and every DOM
  * overlay stay exact.
  */
-import type { GridCoord, ObjectId, ProjectId, SeatId, TownObject, TownTile } from "@acr/shared-types";
+import type { AgentOuting, GridCoord, MintState, ObjectId, ProjectId, SeatId, TownObject, TownTile, TreatRecord } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 import { NoToneMapping, SRGBColorSpace, Scene, WebGLRenderer } from "three";
 
 import { isCanvasHotkeyAllowed } from "../hooks";
 import { translateCurrent } from "../i18n";
 import { isLastProjectAnchor } from "../services";
-import { DEFAULT_GUILD_THEME, DEFAULT_GRAPHICS_QUALITY, pushToast, type GraphicsQuality } from "../ui";
+import { DEFAULT_GUILD_THEME, DEFAULT_GRAPHICS_QUALITY, pushToast, seatVisualFamily, type GraphicsQuality } from "../ui";
+import { ArcadeScreenController, type ArcadeScreenHandle } from "./arcade/ArcadeScreenController";
+import { arcadeGameForTheme, FrameLagMonitor } from "./arcade/arcadeBudget";
+import { arcadeRuntimeNow } from "./arcade/arcadeLoader";
 import { AssetPackLoader, isLoaderDestroyedError, type LoadedAssetPack } from "./AssetPackLoader";
+import { CoinCampusFx } from "./coins/CoinCampusFx";
+import { mintVisualAt, msUntilMintStep } from "./coins/mintModel";
+import { OutingDirector } from "./coins/OutingDirector";
+import { treatPerformance } from "./coins/treatChoreography";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
 import { CameraController, type ScreenPoint } from "./CameraController";
 import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
-import { nearestFreeFloorPoint, planDragLanding, resolveDropTarget, type DragLanding } from "./dragLanding";
+import {
+  characterDragSeatId,
+  landedDropTarget,
+  nearestFreeFloorPoint,
+  planDragLanding,
+  resolveDropTarget,
+  type DragLanding,
+} from "./dragLanding";
 import { advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer } from "./FurnitureLayer";
 import { furnitureActionFor } from "./functionalFurniture";
@@ -353,6 +368,8 @@ export class CampusEngine {
   private dragSource: CharacterDragSource | null = null;
   /** Last pointer position of an active character drag (re-aims the hold when camera or snapshot changes). */
   private dragScreen: Vec2 | null = null;
+  /** Floor drop preview under the held character (refreshed when other characters move). */
+  private floorPreview: { target: CampusDropTarget; release: GridPoint; point: GridPoint } | null = null;
   private walkOnDrop: boolean;
   private characterDropEnabled: boolean;
   private lastFrameMs: number | null = null;
@@ -411,6 +428,26 @@ export class CampusEngine {
   private projectTagMeasuredFor: { projectId: ProjectId; width: number } | null = null;
   /** Last canvas-local pointer position while directly over the hovered Project Carpet (corridor origin). */
   private lastRugHoverScreen: Vec2 | null = null;
+  /** Guild coin economy: Mint state, outings and the effects that draw them. */
+  private coinMint: MintState | null = null;
+  private coinOutings: readonly AgentOuting[] = [];
+  private coinClockSkewMs = 0;
+  private coinFx: CoinCampusFx | null = null;
+  private mintObjectId: ObjectId | null = null;
+  private mintSignature = "";
+  private mintCheckTimer = 0;
+  private mintBubbleHovered = false;
+  private readonly outingDirector = new OutingDirector();
+  private readonly arcadeScreens = new ArcadeScreenController(() => {
+    this.refreshOverlayItems();
+    this.markRenderDirty();
+  });
+  private readonly frameLag = new FrameLagMonitor();
+  /** Outings that arrived before the characters existed are replayed once they do. */
+  private coinOutingsApplied = false;
+  /** One timer for the next coin moment a still room would miss (tray step or bubble, an arcade note ending). */
+  private coinWakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private coinWakeAtMs: number | null = null;
 
   constructor(options: CampusEngineOptions = {}) {
     this.callbacks = options.callbacks ?? {};
@@ -640,6 +677,8 @@ export class CampusEngine {
     if (this.buildActionsTimer !== null) clearTimeout(this.buildActionsTimer);
     if (this.buildActionsSwitchTimer !== null) clearTimeout(this.buildActionsSwitchTimer);
     if (this.blockedTurnTimer !== null) clearTimeout(this.blockedTurnTimer);
+    if (this.coinWakeTimer !== null) clearTimeout(this.coinWakeTimer);
+    this.coinWakeTimer = null;
     this.cancelExternalDrag();
     this.input?.destroy();
     this.input = null;
@@ -651,6 +690,10 @@ export class CampusEngine {
     this.destroyLayers();
     this.disposeRenderer();
     this.layers = null;
+    this.coinFx?.destroy();
+    this.coinFx = null;
+    this.arcadeScreens.destroy();
+    this.outingDirector.clear();
     this.loader.destroy();
     this.minimapListeners.clear();
     this.overlayFrame.clear();
@@ -715,6 +758,12 @@ export class CampusEngine {
   setReduceMotion(reduce: boolean): void {
     this.reduceMotion = reduce;
     this.applyReduceMotion();
+    if (!reduce && this.coinWakeTimer !== null) clearTimeout(this.coinWakeTimer);
+    if (!reduce) {
+      this.coinWakeTimer = null;
+      this.coinWakeAtMs = null;
+    }
+    this.scheduleCoinWake();
     this.markRenderDirty(true);
   }
 
@@ -940,6 +989,131 @@ export class CampusEngine {
   triggerCelebration(seatId: SeatId): void {
     this.markRenderDirty(true);
     this.layers?.characters.triggerCelebration(seatId);
+  }
+
+  // ── guild coin economy ────────────────────────────────────────────────────
+
+  /** Mirror of the coin store: the Mint, the outings in progress, and the daemon clock skew. */
+  setCoinState(
+    mint: MintState | null,
+    outings: readonly AgentOuting[],
+    clockSkewMs: number,
+    cancelledOutingIds: readonly string[],
+  ): void {
+    this.coinMint = mint;
+    this.coinClockSkewMs = clockSkewMs;
+    const outingsChanged = outings !== this.coinOutings;
+    this.coinOutings = outings;
+    const nowMs = Date.now();
+    if (outingsChanged) {
+      if (this.layers) {
+        this.coinOutingsApplied = true;
+        this.outingDirector.setOutings(outings, nowMs, clockSkewMs, this.layers.characters, this.reduceMotion);
+      }
+      if (this.arcadeScreens.setOutings(outings, nowMs, cancelledOutingIds)) this.refreshOverlayItems();
+    }
+    this.syncMintState(true);
+    this.markRenderDirty();
+  }
+
+  /**
+   * Under Reduce Motion the room renders only on demand, so the once-a-second Mint check never runs. Schedule one
+   * overlay refresh at the next tray step (the 300-coin bubble included, from `pending` and `ratePerSec`) or when a
+   * cancelled arcade note ends, instead of waking the render loop every second.
+   */
+  private scheduleCoinWake(): void {
+    if (!this.reduceMotion || this.status !== "ready") return;
+    const nowMs = Date.now();
+    const mintMs = msUntilMintStep(this.coinMint, nowMs, this.coinClockSkewMs);
+    const noteAt = this.arcadeScreens.nextNoteExpiryMs();
+    const candidates = [mintMs === null ? null : nowMs + mintMs, noteAt].filter((at): at is number => at !== null);
+    const wakeAt = candidates.length > 0 ? Math.min(...candidates) : null;
+    if (wakeAt === this.coinWakeAtMs) return;
+    if (this.coinWakeTimer !== null) clearTimeout(this.coinWakeTimer);
+    this.coinWakeTimer = null;
+    this.coinWakeAtMs = wakeAt;
+    if (wakeAt === null) return;
+    this.coinWakeTimer = setTimeout(() => {
+      this.coinWakeTimer = null;
+      this.coinWakeAtMs = null;
+      if (this.status !== "ready") return;
+      this.arcadeScreens.pruneExpiredNotes(Date.now());
+      this.syncMintState(false);
+    }, Math.max(16, wakeAt - nowMs + 20));
+  }
+
+  /** Play a treat on its agent (hearts, a snack break, sparkles with onlookers, or the room cheering). */
+  playTreat(treat: TreatRecord): void {
+    const characters = this.layers?.characters;
+    if (!characters) return;
+    const show = treatPerformance(treat.treat);
+    this.markRenderDirty(true);
+    characters.playEmote(treat.seatId, show.emote);
+    if (show.particles) {
+      const head = characters.getSeatAnchor(treat.seatId)?.headTop;
+      if (head) this.coinFx?.emitTreatParticles(head, show.particles, this.reduceMotion);
+    }
+    if (show.lookOverRadius > 0) {
+      for (const seatId of characters.seatsNear(treat.seatId, show.lookOverRadius)) characters.glanceAt(seatId, treat.seatId);
+    }
+    if (show.roomCheers) {
+      for (const seatId of characters.visibleLeadSeats()) if (seatId !== treat.seatId) characters.triggerCelebration(seatId);
+    }
+  }
+
+  /** The DOM overlay mounted (or dropped) an arcade screen's canvas. */
+  registerArcadeScreen(objectId: ObjectId, handle: ArcadeScreenHandle | null): void {
+    this.arcadeScreens.register(objectId, handle);
+    this.markRenderDirty();
+  }
+
+  /** Pointer over the Mint's coin bubble: show the Mint tip as well. */
+  setMintBubbleHover(hovered: boolean): void {
+    if (hovered === this.mintBubbleHovered) return;
+    this.mintBubbleHovered = hovered;
+    this.refreshOverlayItems();
+    // The card's anchor is written on the next rendered frame, which Reduce Motion may not schedule.
+    this.markRenderDirty();
+  }
+
+  /** Viewport (client) point of the Mint's tray, where collected coins fly from. */
+  mintClientPoint(): { x: number; y: number } | null {
+    const layers = this.layers;
+    const canvas = this.renderer?.domElement;
+    if (!layers || !canvas || !this.mintObjectId) return null;
+    const rect = canvas.getBoundingClientRect();
+    const tray = this.coinFx?.trayPoint ?? null;
+    if (tray) {
+      const p = this.camera.project(tray.x, tray.y, tray.z);
+      if (p.inFront) return { x: rect.left + p.x, y: rect.top + p.y };
+    }
+    const top = layers.furniture.getObjectScreenTop(this.mintObjectId, (x, y, z) => this.camera.project(x, y, z));
+    return top ? { x: rect.left + top.x, y: rect.top + top.y + 40 } : null;
+  }
+
+  /** Re-place the Mint effects after the room or the pack changed. */
+  private syncMintFx(): void {
+    const layers = this.layers;
+    if (!layers || !this.pack) return;
+    const mint = this.index.objects.find((obj) => obj.assetId === COIN_MINT_ASSET_ID) ?? null;
+    this.mintObjectId = mint?.id ?? null;
+    if (!this.coinFx) return;
+    this.coinFx.setProjection(this.proj);
+    this.coinFx.setMintFrame(mint ? layers.furniture.getArtFrame(mint.id) : null, this.pack.furniture.packId);
+    this.syncMintState(true);
+  }
+
+  /** Tray stage, glow and bubble from the extrapolated Mint state (checked about once a second). */
+  private syncMintState(force: boolean): void {
+    const visual = mintVisualAt(this.coinMint, Date.now(), this.coinClockSkewMs);
+    this.coinFx?.setMintState(visual.ratePerSec, visual.stage);
+    const signature = `${visual.ratePerSec}|${visual.stage}|${visual.bubble}`;
+    this.scheduleCoinWake();
+    if (!force && signature === this.mintSignature) return;
+    const bubbleChanged = this.mintSignature.split("|")[2] !== String(visual.bubble);
+    this.mintSignature = signature;
+    if (bubbleChanged) this.refreshOverlayItems();
+    this.markRenderDirty();
   }
 
   /** Perform what an agent asked for: an emote, a walk, or the face and head bob of a spoken line. */
@@ -1293,8 +1467,8 @@ export class CampusEngine {
     this.layers?.characters.endDrag(null, this.reduceMotion);
     this.endCharacterDrag();
     if (inside && source?.kind === "dock") {
-      if (seatId) this.applyDropHome(seatId, target, release);
-      this.finishDrop(source, target);
+      const landing = seatId ? this.applyDropHome(seatId, target, release) : this.landingFor(target, release, null);
+      this.finishDrop(source, this.landedTarget(target, landing));
     }
   }
 
@@ -1382,6 +1556,8 @@ export class CampusEngine {
     passes.walls.add(tileMap.wallRoot);
     passes.decals.add(furnitureLayer.decalRoot, characters.groundRoot, fx.groundRoot);
     passes.world.add(furnitureLayer.root, characters.root, fx.root, lighting.root, ghost.groundRoot, ghost.root);
+    this.coinFx ??= new CoinCampusFx(this.loader.utilityTexture("sparkle"), this.loader.utilityTexture("glow"));
+    passes.world.add(this.coinFx.root);
     return { passes, tileMap, furniture: furnitureLayer, characters, ghost, fx, lighting };
   }
 
@@ -1472,6 +1648,7 @@ export class CampusEngine {
     if (this.tileBrushStroke.size > 0) tileMap.setPreviewTiles(this.tileBrushStroke);
     furnitureLayer.setFocusObjects(this.interactiveObjectIds());
     furnitureLayer.setObjects(this.index.objects);
+    this.syncMintFx();
     tileMap.setPods(this.podLayouts, (id) => furnitureLayer.getObjectCenter(id));
     furnitureLayer.setSelectedObject(this.scene.selection.objectId);
     furnitureLayer.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
@@ -1529,6 +1706,11 @@ export class CampusEngine {
       errandSpots: collectErrandSpots(this.index.objects, furniture, this.index.walkable, blockedKeys),
     });
     layers.characters.sync(this.index, homes, this.walkOnDrop);
+    this.syncMintFx();
+    if (!this.coinOutingsApplied) {
+      this.coinOutingsApplied = true;
+      this.outingDirector.setOutings(this.coinOutings, Date.now(), this.coinClockSkewMs, layers.characters, this.reduceMotion);
+    }
     // P2-2: If the snapshot removed the seat currently being dragged, cancel the full gesture cleanly.
     if (this.dragSource?.kind === "campus" && (!this.index.seatsById.has(this.dragSource.seatId) || !layers.characters.isDragging)) {
       this.input?.cancel();
@@ -1540,10 +1722,7 @@ export class CampusEngine {
     layers.characters.setSelection(this.scene.selection.seatId, this.scene.selection.subagent);
     layers.furniture.setSelectedObject(this.scene.selection.objectId);
     if (this.dragSource !== null || this.dragCompat !== null) {
-      const draggedSeatId =
-        this.dragSource?.kind === "campus"
-          ? this.dragSource.seatId
-          : this.dragSource?.payload.seatId ?? null;
+      const draggedSeatId = characterDragSeatId(this.dragSource);
       const draggedSeat = draggedSeatId ? this.index.seatsById.get(draggedSeatId) ?? null : null;
       this.dragCompat = this.computeCompatibility(draggedSeat);
       layers.furniture.setDragCompatibility(this.dragCompat);
@@ -1575,7 +1754,20 @@ export class CampusEngine {
     if (bellTag) items.push(bellTag);
     const tipObject = this.hoveredTipObjectId ? this.index.objectsById.get(this.hoveredTipObjectId) : undefined;
     const tipAction = furnitureActionFor(tipObject?.assetId);
-    if (tipObject && tipAction) items.push({ key: `furniture-tip:${tipObject.id}`, kind: "furniture_tip", objectId: tipObject.id, action: tipAction });
+    const mintId = this.mintObjectId;
+    if (tipObject?.assetId === "prop_arcade") items.push({ key: `arcade-tip:${tipObject.id}`, kind: "arcade_tip", objectId: tipObject.id });
+    else if (tipObject && tipAction) items.push({ key: `furniture-tip:${tipObject.id}`, kind: "furniture_tip", objectId: tipObject.id, action: tipAction });
+    if (mintId && !this.build.enabled) {
+      if (mintVisualAt(this.coinMint, Date.now(), this.coinClockSkewMs).bubble) items.push({ key: `coin-bubble:${mintId}`, kind: "coin_bubble", objectId: mintId });
+      if (this.mintBubbleHovered || tipObject?.id === mintId) {
+        const seats = this.index.seats.map((seat) => ({ seatId: seat.seatId, displayName: seat.displayName, family: seatVisualFamily(seat) }));
+        items.push({ key: `mint-tip:${mintId}`, kind: "mint_tip", objectId: mintId, seats });
+      }
+    }
+    for (const screen of this.arcadeScreens.items()) {
+      if (!this.index.objectsById.has(screen.objectId)) continue;
+      items.push({ key: `arcade-screen:${screen.objectId}`, kind: "arcade_screen", objectId: screen.objectId, cancelled: screen.cancelled });
+    }
     const actionsFor =
       this.build.enabled && !this.activeDraft() && !this.rugResizeDrag
         ? this.index.objectsById.get(this.buildActionsObjectId ?? "")
@@ -1586,6 +1778,7 @@ export class CampusEngine {
         kind: "build_actions",
         objectId: actionsFor.id,
         sendsToStorage: isLastProjectAnchor(this.index.objects, actionsFor),
+        canRemove: actionsFor.assetId !== COIN_MINT_ASSET_ID,
         ...(actionsFor.kind === "rug_pod" ? { isCarpet: true } : {}),
       });
     }
@@ -2074,11 +2267,14 @@ export class CampusEngine {
           return { x: g.gx, y: SCREEN_TETHER_HEIGHT, z: g.gz };
         },
       });
+      this.coinFx?.update(dt, this.reduceMotion);
       if (layers.characters.movedLastFrame) charactersMoved = true;
       for (const arrivedSeatId of layers.characters.takeArrivedErrands()) {
+        this.outingDirector.onArrived(arrivedSeatId, layers.characters);
         this.callbacks.onSeatErrandArrived?.(arrivedSeatId);
       }
     }
+    this.refreshFloorPreview(layers);
     if (visibleBounds) {
       this.applyViewportCulling(layers, visibleBounds);
     } else if (charactersMoved) {
@@ -2099,6 +2295,7 @@ export class CampusEngine {
     this.tickPodHover();
     this.tickSeatHover();
     this.pushOverlayFrame();
+    this.tickCoins(elapsed, last === null ? null : timeMs - last, targetFps);
     this.renderPasses(renderer, layers.passes);
 
     this.cameraNotifyTimer += elapsed;
@@ -2116,6 +2313,41 @@ export class CampusEngine {
       for (const listener of this.minimapListeners) listener();
     }
   };
+
+  /** Coin economy per frame: Mint stage and bubble (about once a second), outings, arcade screens. */
+  private tickCoins(elapsedS: number, frameMs: number | null, targetFps: number): void {
+    const layers = this.layers;
+    if (!layers) return;
+    if (frameMs !== null) this.frameLag.sample(frameMs, targetFps);
+    this.mintCheckTimer += elapsedS;
+    if (this.mintCheckTimer >= 1) {
+      this.mintCheckTimer = 0;
+      if (this.coinMint) this.syncMintState(false);
+    }
+    const nowMs = Date.now();
+    const runtime = arcadeRuntimeNow();
+    this.outingDirector.update(nowMs, this.coinClockSkewMs, layers.characters, runtime, this.reduceMotion);
+    if (!this.arcadeScreens.hasScreens) return;
+    const cx = this.camera.viewportWidth / 2;
+    const cy = this.camera.viewportHeight / 2;
+    this.arcadeScreens.tick({
+      nowMs,
+      clockSkewMs: this.coinClockSkewMs,
+      game: arcadeGameForTheme(this.guildTheme),
+      quality: this.graphicsQuality,
+      zoom: this.camera.viewState.zoom,
+      reduceMotion: this.reduceMotion,
+      lagging: this.frameLag.isLagging,
+      hidden: this.documentHidden || this.occluded || this.readHudObstacles().hasModalScrim,
+      anchorOf: (objectId) => {
+        const anchor = this.overlayFrame.get(`arcade-screen:${objectId}`);
+        if (!anchor?.visible) return { visible: false, centerDistSq: Infinity };
+        const dx = anchor.x - cx;
+        const dy = anchor.y - cy;
+        return { visible: true, centerDistSq: dx * dx + dy * dy };
+      },
+    });
+  }
 
   private applyViewportCulling(layers: EngineLayers, visibleBounds = this.camera.visibleGridBounds(3.5)): void {
     if (layers.tileMap.cullToBounds(visibleBounds)) this.staticPassesDirty = true;
@@ -2253,10 +2485,25 @@ export class CampusEngine {
         this.writeAnchor(item.key, visible ? x : HIDDEN_ANCHOR.x, visible ? y : HIDDEN_ANCHOR.y, visible, 0);
         continue;
       }
-      if (item.kind === "bell_tag" || item.kind === "furniture_tip") {
+      if (item.kind === "coin_bubble" || item.kind === "arcade_screen") {
+        const top = layers.furniture.getObjectScreenTop(item.objectId, (x, y, z) => this.camera.project(x, y, z));
+        const x = top ? top.x : 0;
+        const y = top ? top.y - 4 : 0;
+        const visible = top !== null && isPointInViewport({ x, y }, viewport, 48);
+        this.writeAnchor(item.key, visible ? x : HIDDEN_ANCHOR.x, visible ? y : HIDDEN_ANCHOR.y, visible, 0);
+        continue;
+      }
+      if (item.kind === "bell_tag" || item.kind === "furniture_tip" || item.kind === "mint_tip" || item.kind === "arcade_tip") {
         // Under the bell's base, like a character's nameplate.
         const center = layers.furniture.getObjectCenter(item.objectId);
-        place(item.key, center ? { x: center.gx, y: 0, z: center.gz } : null, 0, 12);
+        const world = center ? { x: center.gx, y: 0, z: center.gz } : null;
+        // The Mint card hides behind a docked drawer like a hovered nameplate (it clamps to the rest).
+        const anchor = item.kind === "mint_tip" && world ? toScreen(world) : null;
+        if (anchor && this.rightInsetPx > 0 && anchor.x > viewportWidth - this.rightInsetPx) {
+          this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+          continue;
+        }
+        place(item.key, world, 0, 12);
         continue;
       }
       if (item.kind === "subagent_badge") {
@@ -2617,7 +2864,11 @@ export class CampusEngine {
     }
     const hoveredObject = !this.build.enabled && !this.isHoverBlocked() && hit?.kind === "object" ? this.index.objectsById.get(hit.objectId) : undefined;
     this.setHoveredBell(hoveredObject?.kind === "quest_bell" ? hoveredObject.id : null);
-    this.setHoveredTip(hoveredObject?.kind === "decor" && furnitureActionFor(hoveredObject.assetId) ? hoveredObject.id : null);
+    const tipAsset = hoveredObject?.assetId;
+    const hasTip =
+      hoveredObject !== undefined &&
+      ((hoveredObject.kind === "decor" && furnitureActionFor(tipAsset) !== null) || tipAsset === COIN_MINT_ASSET_ID || tipAsset === "prop_arcade");
+    this.setHoveredTip(hasTip && hoveredObject ? hoveredObject.id : null);
     this.syncBuildActionsHover(sx, sy, hit);
     this.syncBuildRugHighlightFromHover(hit);
     this.callbacks.onHoverChange?.(hit);
@@ -2829,11 +3080,21 @@ export class CampusEngine {
         this.clearHoverState();
         cb.onSelectSubagent?.(hit.parentSeatId, hit.childId);
         return;
-      case "object":
+      case "object": {
         this.clearHoverState();
+        const assetId = this.index.objectsById.get(hit.objectId)?.assetId;
+        if (assetId === COIN_MINT_ASSET_ID) {
+          cb.onCollectMint?.(hit.objectId);
+          return;
+        }
+        if (assetId === "prop_arcade") {
+          cb.onOpenArcade?.(hit.objectId);
+          return;
+        }
         cb.onSelectObject?.(hit.objectId);
         cb.onInspectStation?.(hit.objectId);
         return;
+      }
       case "pod_rug":
         this.clearHoverState();
         cb.onOpenProjectTalk?.(hit.projectId);
@@ -2969,7 +3230,7 @@ export class CampusEngine {
     }
     const source = this.dragSource;
     const layers = this.layers;
-    const draggedSeatId = source?.kind === "campus" ? source.seatId : source?.payload.seatId ?? null;
+    const draggedSeatId = characterDragSeatId(source);
     const dropCancelled = effectiveCancel || !this.characterDropEnabled;
     if (!dropCancelled) {
       // Re-aim from actual release coordinates + live camera so stale cached frames never commit.
@@ -2981,11 +3242,12 @@ export class CampusEngine {
     const target: CampusDropTarget = dropCancelled ? { kind: "none" } : this.dropTargetAt(sx, sy, freshCompat);
     const held = layers?.characters.dragPoint ?? null;
     const release: GridPoint = held ? { gx: held.x, gz: held.z } : this.camera.screenToGround(sx, sy);
-    layers?.characters.endDrag(this.landingFor(target, release), this.reduceMotion);
+    const landing = this.landingFor(target, release, draggedSeatId);
+    layers?.characters.endDrag(landing, this.reduceMotion);
     this.dragScreen = null;
     this.endCharacterDrag();
     this.markRenderDirty(true);
-    if (!dropCancelled && source) this.finishDrop(source, target);
+    if (!dropCancelled && source) this.finishDrop(source, this.landedTarget(target, landing));
   }
 
   private attachHotkeys(): () => void {
@@ -3033,6 +3295,7 @@ export class CampusEngine {
 
   private endCharacterDrag(): void {
     this.dragSource = null;
+    this.floorPreview = null;
     this.dragCompat = null;
     this.layers?.furniture.setDragCompatibility(null);
     this.markRenderDirty(true);
@@ -3101,18 +3364,42 @@ export class CampusEngine {
       const seat = layers.furniture.getSeatAnchor(target.objectId);
       marker = { point: seat?.point ?? shadow, tone: "seat" };
     } else if (target.kind === "floor") {
-      marker = { point: shadow, tone: "floor" };
+      // Beside another character the ring moves to the free tile she will actually land on.
+      marker = { point: this.landingFor(target, shadow, characterDragSeatId(this.dragSource)).point, tone: "floor" };
     } else {
       marker = { point: shadow, tone: "invalid" };
     }
+    this.floorPreview = target.kind === "floor" ? { target, release: shadow, point: marker.point } : null;
     layers.characters.setDropMarker(marker);
   }
 
-  /** Where a released campus character touches down and whether it lands directly or walks there. */
-  private landingFor(target: CampusDropTarget, release: GridPoint): DragLanding {
+  /**
+   * While a held character hovers open floor, the ring follows the landing tile as others walk in or
+   * out, appear, vanish or release a reservation (release recomputes the same way). No raycasts; a no-op
+   * unless a character is held over open floor.
+   */
+  private refreshFloorPreview(layers: EngineLayers): void {
+    const preview = this.floorPreview;
+    if (!preview || !layers.characters.isDragging) return;
+    const point = this.landingFor(preview.target, preview.release, characterDragSeatId(this.dragSource)).point;
+    if (point.gx === preview.point.gx && point.gz === preview.point.gz) return;
+    preview.point = point;
+    layers.characters.setDropMarker({ point, tone: "floor" });
+  }
+
+  /**
+   * Where a released campus character touches down and whether it lands directly or walks there. Open
+   * floor counts as taken where another character stands, is walking to, or is parked (`seatId` is the
+   * one being dropped), so a drop beside someone lands on the nearest free tile instead.
+   */
+  private landingFor(target: CampusDropTarget, release: GridPoint, seatId: SeatId | null): DragLanding {
     const pack = this.pack;
     const blocked = pack ? this.furnitureOccupancy(pack.furniture, null) : new Map<string, ObjectId>();
-    const isFree = (gx: number, gz: number): boolean => this.index.walkable.has(cellKey(gx, gz)) && !blocked.has(cellKey(gx, gz));
+    const taken = this.layers?.characters.landingBlockedCells(seatId) ?? new Set<string>();
+    const isFree = (gx: number, gz: number): boolean => {
+      const key = cellKey(gx, gz);
+      return this.index.walkable.has(key) && !blocked.has(key) && !taken.has(key);
+    };
     return planDragLanding(target, release, {
       seatOf: (objectId) => this.layers?.furniture.getSeatAnchor(objectId) ?? null,
       freeFloor: (point) => nearestFreeFloorPoint(point, this.index.tiles, isFree, this.index.bounds),
@@ -3122,16 +3409,23 @@ export class CampusEngine {
   }
 
   /** Dock / HTML5 drops use the exact same unified landing planner as campus pointer drags. */
-  private applyDropHome(seatId: SeatId, target: CampusDropTarget, release: GridPoint): void {
+  private applyDropHome(seatId: SeatId, target: CampusDropTarget, release: GridPoint): DragLanding | null {
     const layers = this.layers;
-    if (!layers || !this.characterDropEnabled) return;
-    const landing = this.landingFor(target, release);
-    if (!landing.home) return;
+    if (!layers || !this.characterDropEnabled) return null;
+    const landing = this.landingFor(target, release, seatId);
+    if (!landing.home) return landing;
     if (landing.mode === "walk") {
       layers.characters.setPendingHome(seatId, landing.home.home, landing.home.kind, "walk");
     } else {
       layers.characters.placeSeatDirect(seatId, landing.home.home, landing.home.kind);
     }
+    return landing;
+  }
+
+  /** The floor tile and project carpet she actually landed on (see `landedDropTarget`). */
+  private landedTarget(target: CampusDropTarget, landing: DragLanding | null): CampusDropTarget {
+    const tileMap = this.layers?.tileMap;
+    return landedDropTarget(target, landing, (point) => tileMap?.hitTestPodRug(point) ?? null);
   }
 
   private finishDrop(source: CharacterDragSource, target: CampusDropTarget): void {
@@ -3736,6 +4030,8 @@ export class CampusEngine {
     if (!layers || this.activeDraft()) return;
     layers.ghost.show(preview, item, null);
     if (this.blockedTurnTimer !== null) clearTimeout(this.blockedTurnTimer);
+    if (this.coinWakeTimer !== null) clearTimeout(this.coinWakeTimer);
+    this.coinWakeTimer = null;
     this.blockedTurnTimer = setTimeout(() => this.endBlockedTurn(), BLOCKED_TURN_FLASH_MS);
   }
 

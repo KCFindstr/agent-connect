@@ -13,13 +13,16 @@ use acr_core::domain::{CollaborationMode, ProjectPod, UpdateProjectRequest};
 use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
 use acr_core::history::*;
 use acr_core::ids::{DeviceId, ProjectId, SeatId, TaskId};
-use acr_core::ledgers::{RewardEvent, SnackType};
+use acr_core::coins::{
+    AgentOuting, CampusPresenceRequest, CoinState, CollectMintResult, GiveTreatRequest,
+    TreatRecord, UndoTreatRequest,
+};
 use acr_core::policy::{
     ApprovalDecisionRequest, ApprovalFullPayloadView, CompanionTransportMode, DeviceGrant,
     OperationAdmissionAck, OperationAdmissionRequest, Principal, SetSeatApprovalModeRequest,
 };
 use acr_core::runtime::ThreadScope;
-use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
+use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, GuildSettings};
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot, CompanionProjectSummary};
 use acr_core::whiteboard::{
     UpdateWhiteboardTaskRequest, WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus,
@@ -431,15 +434,12 @@ impl CompanionUpdateProjectBody {
     }
 }
 
-/// Request body for awarding Guild Coins / Mana Snacks.
-#[derive(Debug, Clone, Deserialize)]
+/// Query for `GET /api/v1/seats/{seat_id}/treats`.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AwardRewardRequest {
-    pub seat_id: SeatId,
-    pub amount: i64,
-    pub snack_type: SnackType,
-    pub rating: Option<u8>,
-    pub note: Option<String>,
+pub struct ListTreatsQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// Read-only server-push WebSocket frame pushed to Companion clients (P0-7: camelCase fields!).
@@ -794,6 +794,30 @@ async fn event_permitted_for_scope_live_with_access(
         | DaemonEvent::CampusUpdated { .. }
         | DaemonEvent::LedgerUpdated { .. }
         | DaemonEvent::DaemonDraining => true,
+        // The full coin state names every seat; scoped devices get `CoinsInvalidated` instead
+        // and read their slice over HTTP.
+        DaemonEvent::CoinsUpdated { .. } => proj_allow.is_none() && seat_allow.is_none(),
+        DaemonEvent::CoinsInvalidated { .. } => true,
+        DaemonEvent::AgentOuting { outing, .. } => {
+            seat_allow.is_none_or(|allowed| allowed.contains(&outing.seat_id))
+                && match proj_allow {
+                    None => true,
+                    Some(allowed) => store
+                        .get_seat(&outing.seat_id)
+                        .await
+                        .is_ok_and(|seat| allowed.contains(&seat.project_id)),
+                }
+        }
+        DaemonEvent::TreatGiven { treat, .. } => {
+            seat_allow.is_none_or(|allowed| allowed.contains(&treat.seat_id))
+                && match proj_allow {
+                    None => true,
+                    Some(allowed) => store
+                        .get_seat(&treat.seat_id)
+                        .await
+                        .is_ok_and(|seat| allowed.contains(&seat.project_id)),
+                }
+        }
         DaemonEvent::SettingsUpdated { .. } => proj_allow.is_none() && seat_allow.is_none(),
         DaemonEvent::SetupStateUpdated { .. } | DaemonEvent::CustomPersonasUpdated { .. } => {
             desktop_access && proj_allow.is_none() && seat_allow.is_none()
@@ -2057,7 +2081,12 @@ pub fn build_companion_router(
             "/api/v1/whiteboard/tasks/{task_id}/delete",
             post(delete_task_handler),
         )
-        .route("/api/v1/rewards", post(award_reward_handler))
+        .route("/api/v1/coins", get(get_coin_state_handler))
+        .route("/api/v1/coins/collect", post(collect_mint_handler))
+        .route("/api/v1/coins/treats", post(give_treat_handler))
+        .route("/api/v1/coins/treats/undo", post(undo_treat_handler))
+        .route("/api/v1/seats/{seat_id}/treats", get(list_treats_handler))
+        .route("/api/v1/campus/presence", post(set_campus_presence_handler))
         .route("/api/v1/ledgers", get(get_ledgers_handler))
         .route("/api/v1/usage/query", get(get_usage_query_handler))
         .route("/api/v1/quota/history", get(get_quota_history_handler))
@@ -2335,7 +2364,13 @@ pub fn build_dev_http_router_with_token(
         )
         .route("/api/v1/build/edit", post(dev_apply_build_edit_handler))
         .route("/api/v1/build/undo", post(dev_undo_build_edit_handler))
-        .route("/api/v1/rewards", post(dev_award_reward_handler))
+        .route("/api/v1/build/import", post(dev_import_campus_layout_handler))
+        .route("/api/v1/coins", get(dev_get_coin_state_handler))
+        .route("/api/v1/coins/collect", post(dev_collect_mint_handler))
+        .route("/api/v1/coins/treats", post(dev_give_treat_handler))
+        .route("/api/v1/coins/treats/undo", post(dev_undo_treat_handler))
+        .route("/api/v1/seats/{seat_id}/treats", get(dev_list_treats_handler))
+        .route("/api/v1/campus/presence", post(dev_set_campus_presence_handler))
         .route("/api/v1/ledgers", get(dev_get_ledgers_handler))
         .route("/api/v1/settings", get(dev_get_settings_handler))
         .route("/api/v1/wake-prompts", get(dev_list_wake_prompts_handler))
@@ -2890,6 +2925,15 @@ async fn list_project_action_runs_handler(
         .await
         .map_err(map_error_response)?;
     Ok((history_headers(state.daemon.daemon_epoch()), Json(runs)))
+}
+
+/// `POST /api/v1/build/import`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ImportCampusLayoutBody {
+    pub(crate) layout: CampusLayoutExport,
+    /// The total the user confirmed (0 for a free import); a higher charge is refused.
+    pub(crate) max_coins: u64,
 }
 
 #[derive(Deserialize)]
@@ -3885,9 +3929,11 @@ async fn get_whiteboard_handler(
     require_project_scope_live(&state.daemon, &principal, &project_id)
         .await
         .map_err(map_error_response)?;
+    // A seat-scoped device sees only notices about its own seats, like treat history.
+    let (_, notice_seats) = crate::state::extract_resource_scopes(&principal);
     state
         .daemon
-        .get_whiteboard_snapshot(&project_id)
+        .get_whiteboard_snapshot_for(&project_id, notice_seats.as_deref())
         .await
         .map(Json)
         .map_err(map_error_response)
@@ -3919,9 +3965,16 @@ async fn get_whiteboard_posts_page_handler(
     require_project_scope_live(&state.daemon, &principal, &project_id)
         .await
         .map_err(map_error_response)?;
+    let (_, notice_seats) = crate::state::extract_resource_scopes(&principal);
     state
         .daemon
-        .get_whiteboard_posts_page(&project_id, query.channel, query.before_seq, query.limit)
+        .get_whiteboard_posts_page_for(
+            &project_id,
+            query.channel,
+            query.before_seq,
+            query.limit,
+            notice_seats.as_deref(),
+        )
         .await
         .map(Json)
         .map_err(map_error_response)
@@ -4094,35 +4147,211 @@ async fn delete_task_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn award_reward_handler(
-    State(state): State<CompanionState>,
-    headers: HeaderMap,
-    Json(body): Json<AwardRewardRequest>,
-) -> Result<(StatusCode, Json<RewardEvent>), (StatusCode, Json<CoreRejection>)> {
+/// Spending coins needs `companion:write` from a device with no `project:` or `seat:` scopes.
+/// A mutation that answers with the coin state (`reads_state`) also needs `companion:read`. The
+/// store rechecks the same rules inside the coin write.
+async fn authenticate_spender(
+    state: &CompanionState,
+    headers: &HeaderMap,
+    reads_state: bool,
+) -> Result<Principal, (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
-        .authenticate_device(&headers)
+        .authenticate_device(headers)
         .await
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    if reads_state {
+        require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    }
+    if crate::state::extract_resource_scopes(&principal) != (None, None) {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "spending coins needs a device without project or agent limits",
+        )));
+    }
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    Ok(principal)
+}
+
+async fn authenticate_reader(
+    state: &CompanionState,
+    headers: &HeaderMap,
+) -> Result<Principal, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    Ok(principal)
+}
+
+async fn get_coin_state_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<CoinState>, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_reader(&state, &headers).await?;
+    let mut coins = state
+        .daemon
+        .get_coin_state()
+        .await
+        .map_err(map_error_response)?;
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(&principal);
+    if proj_allow.is_some() || seat_allow.is_some() {
+        let visible = visible_coin_seats(
+            state.daemon.store(),
+            proj_allow.as_deref(),
+            seat_allow.as_deref(),
+        )
+        .await
+        .map_err(map_error_response)?;
+        scope_coin_state(&mut coins, &visible);
+    }
+    Ok(Json(coins))
+}
+
+/// Seats a device limited by `proj_allow` / `seat_allow` may see in coin data.
+async fn visible_coin_seats(
+    store: &acr_core::sqlite::SqliteStore,
+    proj_allow: Option<&[String]>,
+    seat_allow: Option<&[String]>,
+) -> CoreResult<std::collections::HashSet<SeatId>> {
+    Ok(store
+        .list_seats()
+        .await?
+        .into_iter()
+        .filter(|seat| {
+            proj_allow.is_none_or(|allowed| allowed.contains(&seat.project_id))
+                && seat_allow.is_none_or(|allowed| allowed.contains(&seat.seat_id))
+        })
+        .map(|seat| seat.seat_id)
+        .collect())
+}
+
+/// Keeps only the seats of `outing` a scoped device may see. `false` when the player is hidden.
+fn scope_outing(outing: &mut AgentOuting, visible: &std::collections::HashSet<SeatId>) -> bool {
+    if !visible.contains(&outing.seat_id) {
+        return false;
+    }
+    outing.spectators.retain(|seat| visible.contains(seat));
+    if outing
+        .target_seat_id
+        .as_ref()
+        .is_some_and(|seat| !visible.contains(seat))
+    {
+        outing.target_seat_id = None;
+    }
+    true
+}
+
+/// Keeps only the per-agent parts of `coins` that a scoped device may see. The guild balance,
+/// the tray total and furniture stay, as they belong to the whole guildhouse.
+fn scope_coin_state(coins: &mut CoinState, visible: &std::collections::HashSet<SeatId>) {
+    coins.mint.shares.retain(|share| visible.contains(&share.seat_id));
+    coins.mint.rates.retain(|rate| visible.contains(&rate.seat_id));
+    coins.purses.retain(|purse| visible.contains(&purse.seat_id));
+    coins.careers.retain(|career| visible.contains(&career.seat_id));
+    for board in &mut coins.arcade_boards {
+        board.best.retain(|score| visible.contains(&score.seat_id));
+    }
+    coins.outings.retain_mut(|outing| scope_outing(outing, visible));
+}
+
+async fn collect_mint_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<CollectMintResult>, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_spender(&state, &headers, true).await?;
+    state
+        .daemon
+        .collect_mint_authorized(&principal)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn give_treat_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<GiveTreatRequest>,
+) -> Result<Json<TreatRecord>, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_spender(&state, &headers, false).await?;
+    state
+        .daemon
+        .give_treat_authorized(&principal, body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn undo_treat_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<UndoTreatRequest>,
+) -> Result<Json<CoinState>, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_spender(&state, &headers, true).await?;
+    state
+        .daemon
+        .undo_treat_authorized(&principal, &body.treat_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn list_treats_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<SeatId>,
+    Query(query): Query<ListTreatsQuery>,
+) -> Result<Json<Vec<TreatRecord>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_reader(&state, &headers).await?;
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(&principal);
+    let visible = seat_allow
+        .as_ref()
+        .is_none_or(|allowed| allowed.contains(&seat_id))
+        && match &proj_allow {
+            None => true,
+            Some(allowed) => state
+                .daemon
+                .store()
+                .get_seat(&seat_id)
+                .await
+                .is_ok_and(|seat| allowed.contains(&seat.project_id)),
+        };
+    if !visible {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "this device cannot see that agent",
+        )));
+    }
+    state
+        .daemon
+        .list_treats(&seat_id, query.limit)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn set_campus_presence_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<CampusPresenceRequest>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_reader(&state, &headers).await?;
     state
         .auth
         .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
         .await
         .map_err(map_error_response)?;
-    let reward = state
+    state
         .daemon
-        .award_reward_authorized(
-            &principal,
-            &body.seat_id,
-            body.amount,
-            body.snack_type,
-            body.rating,
-            body.note,
-        )
-        .await
-        .map_err(map_error_response)?;
-    Ok((StatusCode::CREATED, Json(reward)))
+        .set_campus_presence(&principal.canonical_id(), body.visible);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_ledgers_handler(
@@ -4168,9 +4397,8 @@ async fn get_ledgers_handler(
         ledgers
             .session_contexts
             .retain(|c| allowed_seats.contains(&c.seat_id));
-        // Hide global account quotas & campus-wide model careers from resource-restricted grants (P0-07).
+        // Hide global account quotas from resource-restricted grants (P0-07).
         ledgers.account_quotas.clear();
-        ledgers.model_careers.clear();
     }
     Ok(Json(ledgers))
 }
@@ -4551,7 +4779,38 @@ async fn handle_readonly_ws(
                                 continue;
                             }
                         }
-                        if !event_permitted_for_scope_live_with_access(
+                        let scoped = proj_allow.is_some() || seat_allow.is_some();
+                        if let (true, DaemonEvent::CoinsUpdated { daemon_epoch, state }) =
+                            (scoped, &event)
+                        {
+                            event = DaemonEvent::CoinsInvalidated {
+                                daemon_epoch: *daemon_epoch,
+                                revision: state.revision,
+                            };
+                        }
+                        // An outing that cannot be filtered now becomes a refetch signal.
+                        let mut refetch = false;
+                        if let (true, DaemonEvent::AgentOuting { outing, .. }) =
+                            (scoped, &mut event)
+                        {
+                            match visible_coin_seats(
+                                &store,
+                                proj_allow.as_deref(),
+                                seat_allow.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(visible) => {
+                                    if !scope_outing(outing, &visible) {
+                                        continue;
+                                    }
+                                }
+                                Err(_) => refetch = true,
+                            }
+                        }
+                        if refetch {
+                            serde_json::to_string(&CompanionWsEvent::SnapshotRefresh).ok()
+                        } else if !event_permitted_for_scope_live_with_access(
                             &store,
                             &event,
                             proj_allow.as_deref(),
@@ -4561,13 +4820,14 @@ async fn handle_readonly_ws(
                         .await
                         {
                             continue;
-                        }
-                        if revoke_rx.is_some() && !desktop_access {
-                            if let DaemonEvent::ChatUpsert { entries, .. } = &mut event {
-                                for entry in entries { redact_companion_chat(entry); }
+                        } else {
+                            if revoke_rx.is_some() && !desktop_access {
+                                if let DaemonEvent::ChatUpsert { entries, .. } = &mut event {
+                                    for entry in entries { redact_companion_chat(entry); }
+                                }
                             }
+                            serde_json::to_string(&CompanionWsEvent::DaemonEvent { event }).ok()
                         }
-                        serde_json::to_string(&CompanionWsEvent::DaemonEvent { event }).ok()
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         serde_json::to_string(&CompanionWsEvent::SnapshotRefresh).ok()
@@ -4854,6 +5114,22 @@ async fn dev_undo_build_edit_handler(
         .map_err(map_error_response)
 }
 
+async fn dev_import_campus_layout_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<ImportCampusLayoutBody>,
+) -> Result<Json<BuildUndoEntry>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .import_campus_layout(&body.layout, body.max_coins)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
 async fn dev_apply_build_edit_handler(
     State(state): State<DevHttpState>,
     headers: HeaderMap,
@@ -4870,26 +5146,87 @@ async fn dev_apply_build_edit_handler(
         .map_err(map_error_response)
 }
 
-async fn dev_award_reward_handler(
+async fn dev_get_coin_state_handler(
     State(state): State<DevHttpState>,
     headers: HeaderMap,
-    Json(body): Json<AwardRewardRequest>,
-) -> Result<(StatusCode, Json<RewardEvent>), (StatusCode, Json<CoreRejection>)> {
+) -> Result<Json<CoinState>, (StatusCode, Json<CoreRejection>)> {
     state
-        .verify_mutation(&headers)
+        .verify_authenticated_read(&headers, None)
         .map_err(map_error_response)?;
     state
         .daemon
-        .award_reward(
-            &body.seat_id,
-            body.amount,
-            body.snack_type,
-            body.rating,
-            body.note,
-        )
+        .get_coin_state()
         .await
-        .map(|r| (StatusCode::CREATED, Json(r)))
+        .map(Json)
         .map_err(map_error_response)
+}
+
+async fn dev_collect_mint_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<CollectMintResult>, (StatusCode, Json<CoreRejection>)> {
+    state.verify_mutation(&headers).map_err(map_error_response)?;
+    state
+        .daemon
+        .collect_mint()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_give_treat_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<GiveTreatRequest>,
+) -> Result<Json<TreatRecord>, (StatusCode, Json<CoreRejection>)> {
+    state.verify_mutation(&headers).map_err(map_error_response)?;
+    state
+        .daemon
+        .give_treat(body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_undo_treat_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<UndoTreatRequest>,
+) -> Result<Json<CoinState>, (StatusCode, Json<CoreRejection>)> {
+    state.verify_mutation(&headers).map_err(map_error_response)?;
+    state
+        .daemon
+        .undo_treat(&body.treat_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_list_treats_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<SeatId>,
+    Query(query): Query<ListTreatsQuery>,
+) -> Result<Json<Vec<TreatRecord>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .list_treats(&seat_id, query.limit)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_set_campus_presence_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<CampusPresenceRequest>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    state.verify_mutation(&headers).map_err(map_error_response)?;
+    state.daemon.set_campus_presence("dev-http", body.visible);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn dev_get_ledgers_handler(
@@ -6080,4 +6417,201 @@ async fn remove_attachment_handler(
         .await
         .map_err(map_error_response)?;
     Ok((history_headers(epoch), StatusCode::NO_CONTENT))
+}
+
+#[cfg(test)]
+mod coin_ws_tests {
+    use super::*;
+    use acr_core::coins::{MintRate, MintShare, MintState, OutingKind, OutingPhase};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    /// A seat-limited device sees neither the waiting share nor the live rate of a hidden agent.
+    #[test]
+    fn scoped_coin_state_drops_hidden_mint_rates() {
+        let mut coins = CoinState {
+            revision: 1,
+            balance: 0,
+            mint: MintState {
+                pending: 30,
+                rate_per_sec: 3,
+                minting_agents: 2,
+                as_of_ms: 0,
+                shares: vec![
+                    MintShare {
+                        seat_id: "seen".into(),
+                        coins: 10,
+                    },
+                    MintShare {
+                        seat_id: "hidden".into(),
+                        coins: 20,
+                    },
+                ],
+                rates: vec![
+                    MintRate {
+                        seat_id: "hidden".into(),
+                        per_sec: 2,
+                    },
+                    MintRate {
+                        seat_id: "seen".into(),
+                        per_sec: 1,
+                    },
+                ],
+                object_id: None,
+                level: 1,
+            },
+            furniture: Vec::new(),
+            purses: Vec::new(),
+            careers: Vec::new(),
+            arcade_boards: Vec::new(),
+            outings: Vec::new(),
+        };
+        let visible = std::collections::HashSet::from([SeatId::from("seen")]);
+        scope_coin_state(&mut coins, &visible);
+        assert_eq!(
+            coins.mint.rates,
+            vec![MintRate {
+                seat_id: "seen".into(),
+                per_sec: 1
+            }]
+        );
+        assert_eq!(
+            coins.mint.shares,
+            vec![MintShare {
+                seat_id: "seen".into(),
+                coins: 10
+            }]
+        );
+        assert_eq!(
+            (coins.mint.pending, coins.mint.rate_per_sec),
+            (30, 3),
+            "the tray totals stay"
+        );
+    }
+
+    async fn read_text_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> serde_json::Value {
+        assert_eq!(reader.read_u8().await.unwrap(), 0x81, "expected a text frame");
+        let size = match reader.read_u8().await.unwrap() {
+            size @ 0..=125 => usize::from(size),
+            126 => usize::from(reader.read_u16().await.unwrap()),
+            _ => panic!("unexpected frame size"),
+        };
+        let mut payload = vec![0; size];
+        reader.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    fn outing(seat_id: &str, target: &str, spectators: &[&str]) -> AgentOuting {
+        AgentOuting {
+            outing_id: format!("outing-{seat_id}"),
+            seat_id: seat_id.into(),
+            kind: OutingKind::Gift,
+            object_id: "obj-cafe".into(),
+            target_seat_id: Some(target.into()),
+            cost: 60,
+            phase: OutingPhase::Started,
+            started_at: chrono::Utc::now(),
+            ends_at_ms: 0,
+            arcade_match: None,
+            spectators: spectators.iter().map(|seat| (*seat).into()).collect(),
+            new_best: false,
+        }
+    }
+
+    /// A seat-limited device only ever sees its own agent in live coin events: outings of
+    /// hidden agents are dropped, hidden spectators and gift targets are removed, and the full
+    /// coin state arrives as `coins_invalidated`.
+    #[tokio::test]
+    async fn scoped_websocket_coin_events_name_only_visible_agents() {
+        let origin = "https://coins-ws.example.test";
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        config.companion.transport_mode = CompanionTransportMode::LanHttps;
+        config.companion.allowed_origin = Some(origin.into());
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let scopes = ["companion:read".to_owned(), "seat:seat-claude-lead".to_owned()];
+        daemon
+            .store()
+            .enroll_device(&"coin-ws".into(), "Coin WS", &scopes)
+            .await
+            .unwrap();
+        let session = daemon
+            .companion_auth()
+            .issue_session_for_device("coin-ws")
+            .unwrap();
+        let router = build_companion_router(
+            daemon.clone(),
+            daemon.companion_auth().clone(),
+            daemon.ws_registry().clone(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut client =
+                tokio::io::BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+            let upgrade = format!(
+                "GET /api/v1/ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\n\
+                 Cookie: acr_session={}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                session.session_cookie_value
+            );
+            client.get_mut().write_all(upgrade.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HTTP/1.1 101 "), "{line}");
+            loop {
+                line.clear();
+                client.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert_eq!(read_text_frame(&mut client).await["kind"], "hello");
+
+            let epoch = daemon.daemon_epoch();
+            let mut state = daemon.get_coin_state().await.unwrap();
+            state.revision = 4242;
+            for event in [
+                DaemonEvent::AgentOuting {
+                    daemon_epoch: epoch,
+                    outing: outing("seat-gpt-lead", "seat-claude-lead", &[]),
+                },
+                DaemonEvent::AgentOuting {
+                    daemon_epoch: epoch,
+                    outing: outing("seat-claude-lead", "seat-gpt-lead", &["seat-gemini-lead"]),
+                },
+                DaemonEvent::CoinsUpdated {
+                    daemon_epoch: epoch,
+                    state,
+                },
+            ] {
+                daemon.events_tx.send(event).unwrap();
+            }
+            let (mut outings, mut invalidated) = (Vec::new(), None);
+            while invalidated.is_none() {
+                let frame = read_text_frame(&mut client).await;
+                let event = &frame["event"];
+                assert_ne!(event["kind"], "coins_updated");
+                match event["kind"].as_str() {
+                    Some("agent_outing") => outings.push(event["outing"].clone()),
+                    Some("coins_invalidated") if event["revision"] == 4242 => {
+                        invalidated = Some(event.clone());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(outings.len(), 1, "{outings:?}");
+            assert_eq!(outings[0]["seatId"], "seat-claude-lead");
+            assert_eq!(outings[0]["spectators"], serde_json::json!([]));
+            assert_eq!(outings[0]["targetSeatId"], serde_json::Value::Null);
+            assert_eq!(invalidated.unwrap()["daemonEpoch"], epoch);
+        })
+        .await
+        .unwrap();
+        server.abort();
+        daemon.graceful_shutdown().await.unwrap();
+    }
 }

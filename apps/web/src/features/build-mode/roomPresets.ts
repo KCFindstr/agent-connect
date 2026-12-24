@@ -4,8 +4,10 @@
  * whiteboards, quest bells, Project Carpets, Guild Tables, or seated/standing agents. Matches and
  * retains unchanged existing decor first (0 churn on round-trip), runs a single occupied-cell pass
  * for new additions using the active `FurnitureManifest`, and never silently truncates oversized batches.
+ * The Coin Mint is decor that is never removed: it is protected like a station.
  */
-import type { AxialRotation, CampusSnapshot, GridCoord, ProjectId, TownObject } from "@acr/shared-types";
+import type { AxialRotation, CampusSnapshot, FurnitureOwnership, GridCoord, ProjectId, TownObject } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID, furniturePrice } from "@acr/shared-types";
 
 import { getFurnitureManifest } from "../../campus/assetPacks";
 import { placementCells, resolveItemSpec, rugBounds, seatPlacementFor } from "../../campus/furnitureGeometry";
@@ -120,7 +122,7 @@ export function collectProtectedStationCells(
   const blocked = new Set<string>();
 
   for (const obj of snapshot.objects) {
-    if (obj.kind === "decor") continue;
+    if (obj.kind === "decor" && obj.assetId !== COIN_MINT_ASSET_ID) continue;
     if (obj.kind === "rug_pod") {
       for (const cell of cellsOfBounds(rugBounds(obj))) blocked.add(cellKey(cell.gx, cell.gz));
       continue;
@@ -210,7 +212,7 @@ export function buildSafeLayoutDiff(
   const existingDecorBySig = new Map<string, TownObject[]>();
   const allExistingDecor: TownObject[] = [];
   for (const obj of snapshot.objects) {
-    if (obj.kind !== "decor") continue;
+    if (obj.kind !== "decor" || obj.assetId === COIN_MINT_ASSET_ID) continue;
     allExistingDecor.push(obj);
     const sig = decorSignature(obj.assetId, obj.gx, obj.gz, obj.rot);
     const bucket = existingDecorBySig.get(sig);
@@ -413,4 +415,41 @@ export function planRoomPreset(
   }
   const desiredDecor = presetDecorItems(presetId, bounds);
   return buildSafeLayoutDiff(snapshot, label, desiredTiles, desiredDecor, makeId, extraSeatPoints, furniture);
+}
+
+/**
+ * Coins a planned layout batch costs, as the daemon charges it: copies the batch removes become spares,
+ * spares are used first, and the rest is one total. Creative Mode places everything free.
+ */
+export function layoutPlanCost(
+  edits: readonly BuildEditRequest[],
+  objects: readonly TownObject[],
+  furniture: readonly FurnitureOwnership[],
+  creative: boolean,
+): number {
+  if (creative) return 0;
+  const spares = new Map(furniture.map((entry) => [entry.assetId, entry.spares]));
+  const byId = new Map(objects.map((object) => [object.id, object]));
+  let total = 0;
+  const visit = (edit: BuildEditRequest): void => {
+    if (edit.kind === "batch") {
+      edit.edits.forEach(visit);
+      return;
+    }
+    if (edit.kind === "remove_object") {
+      const removed = byId.get(edit.objectId);
+      if (removed && furniturePrice(removed.assetId) > 0 && removed.metadata.creative !== true) {
+        spares.set(removed.assetId, (spares.get(removed.assetId) ?? 0) + 1);
+      }
+      return;
+    }
+    if (edit.kind !== "place_object") return;
+    const price = furniturePrice(edit.object.assetId);
+    if (price <= 0) return;
+    const left = spares.get(edit.object.assetId) ?? 0;
+    if (left > 0) spares.set(edit.object.assetId, left - 1);
+    else total += price;
+  };
+  edits.forEach(visit);
+  return total;
 }

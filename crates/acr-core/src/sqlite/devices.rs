@@ -36,6 +36,41 @@ pub(crate) async fn verify_remote_grant_and_scope_tx(
         .map(|_| ())
 }
 
+/// Spending coins, checked inside the write transaction: a remote device needs a live grant
+/// holding every scope in `actions` and no `project:` or `seat:` limits. Desktop always passes.
+pub(crate) async fn verify_coin_spender_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    principal: &Principal,
+    actions: &[&str],
+) -> CoreResult<()> {
+    let Some((first, rest)) = actions.split_first() else {
+        return Ok(());
+    };
+    if !matches!(principal, Principal::RemoteDevice { .. }) {
+        return Ok(());
+    }
+    let scopes = verified_remote_scopes_tx(tx, principal, first, None, None).await?;
+    if let Some(missing) = rest
+        .iter()
+        .find(|action| !scopes_permit_action(&scopes, action))
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!("Companion device grant missing required scope `{missing}`"),
+        ));
+    }
+    if scopes
+        .iter()
+        .any(|scope| scope.starts_with("project:") || scope.starts_with("seat:"))
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "spending coins needs a device without project or agent limits",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn verified_remote_scopes_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     principal: &Principal,
@@ -487,7 +522,6 @@ impl SqliteStore {
             ));
         }
         super::management::validate_model_defaults(&settings.default_models)?;
-        crate::auto_wake::validate_auto_wake_settings(&settings.auto_wake)?;
         let cleaned_name: String =
             crate::redaction::strip_bidi_overrides(&settings.preferred_user_name)
                 .chars()
@@ -528,9 +562,6 @@ impl SqliteStore {
         }
         let mut normalized = settings.clone();
         normalized.preferred_user_name = cleaned_name;
-        if let Some(window) = normalized.auto_wake.active_hours.take() {
-            normalized.auto_wake.active_hours = Some(window.normalized());
-        }
         normalized.revision = existing.revision.saturating_add(1);
         let now = Utc::now();
         let raw = serde_json::to_string(&normalized)?;

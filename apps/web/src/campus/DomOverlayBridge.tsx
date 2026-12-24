@@ -11,10 +11,15 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, 
 
 import { cx } from "../ui";
 import type { OverlayChannel, OverlayFrame } from "./OverlayChannel";
+import type { ArcadeScreenHandle } from "./arcade/ArcadeScreenController";
 import { OverlayApprovalSeal } from "./overlay/OverlayApprovalSeal";
+import { OverlayArcadeScreen } from "./overlay/OverlayArcadeScreen";
+import { OverlayArcadeTip } from "./overlay/OverlayArcadeTip";
 import { OverlayBellTag } from "./overlay/OverlayBellTag";
 import { OverlayFurnitureTip } from "./overlay/OverlayFurnitureTip";
 import { OverlayBuildActions } from "./overlay/OverlayBuildActions";
+import { OverlayCoinBubble } from "./overlay/OverlayCoinBubble";
+import { OverlayMintTip } from "./overlay/OverlayMintTip";
 import { OverlayEdgeArrow } from "./overlay/OverlayEdgeArrow";
 import { OverlayNameplate } from "./overlay/OverlayNameplate";
 import { OverlayProjectTag } from "./overlay/OverlayProjectTag";
@@ -50,6 +55,14 @@ export interface DomOverlayActions {
   onBuildMove: (objectId: ObjectId, clientX?: number, clientY?: number) => void;
   onBuildRemove: (objectId: ObjectId) => void;
   onHoverBuildActions: (hovered: boolean) => void;
+  /** The Coin Mint's gold bubble was clicked (collect the tray). */
+  onCollectMint: (objectId: ObjectId) => void;
+  /** Pointer entered (`true`) or left the Coin Mint's bubble (shows the Mint tip). */
+  onHoverMintBubble: (hovered: boolean) => void;
+  /** An arcade screen was clicked (open the larger view). */
+  onOpenArcade: (objectId: ObjectId) => void;
+  /** An arcade screen's canvas mounted (`handle`) or unmounted (`null`). */
+  onArcadeScreenRef: (objectId: ObjectId, handle: ArcadeScreenHandle | null) => void;
 }
 
 export interface DomOverlayBridgeProps extends DomOverlayActions {
@@ -58,11 +71,21 @@ export interface DomOverlayBridgeProps extends DomOverlayActions {
   disabled?: boolean;
   /** True while Build Mode is active: non-build overlays pass pointer events through to furniture underneath. */
   buildMode?: boolean;
+  /** Width of a docked drawer over the campus's right edge (`data-right-inset` on the root, for self-clamping cards). */
+  rightInsetPx?: number;
   className?: string;
 }
 
-/** Stacking: nameplates < badges < bubbles < hovered project dossier & seals < edge arrows. */
+/**
+ * Stacking: nameplates < arcade screens < badges < bubbles < the Mint's coin bubble < hovered project
+ * dossier & approval seals (a red seal always draws in front of the gold coin bubble) < the Mint's
+ * hover card (only while hovered, so it is never hidden under a seal) < edge arrows.
+ */
 const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
+  coin_bubble: "z-[35]",
+  mint_tip: "z-[45]",
+  arcade_screen: "z-[15]",
+  arcade_tip: "z-10",
   project_tag: "z-40",
   bell_tag: "z-10",
   furniture_tip: "z-10",
@@ -112,6 +135,14 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       return <OverlayBellTag item={item} />;
     case "furniture_tip":
       return <OverlayFurnitureTip item={item} />;
+    case "coin_bubble":
+      return <OverlayCoinBubble item={item} onCollect={actions.onCollectMint} onHoverChange={actions.onHoverMintBubble} />;
+    case "mint_tip":
+      return <OverlayMintTip item={item} />;
+    case "arcade_screen":
+      return <OverlayArcadeScreen item={item} onOpen={actions.onOpenArcade} onScreenRef={actions.onArcadeScreenRef} />;
+    case "arcade_tip":
+      return <OverlayArcadeTip item={item} />;
     case "build_actions":
       return (
         <OverlayBuildActions
@@ -125,7 +156,7 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
   }
 }
 
-export function DomOverlayBridge({ channel, disabled = false, buildMode = false, className, ...actions }: DomOverlayBridgeProps): ReactElement {
+export function DomOverlayBridge({ channel, disabled = false, buildMode = false, rightInsetPx = 0, className, ...actions }: DomOverlayBridgeProps): ReactElement {
   const items = useSyncExternalStore(channel.subscribe, channel.getItems, channel.getItems);
   const rootRef = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLDivElement>());
@@ -245,6 +276,7 @@ export function DomOverlayBridge({ channel, disabled = false, buildMode = false,
     <div
       ref={rootRef}
       aria-hidden={disabled || undefined}
+      data-right-inset={Math.max(0, Math.round(rightInsetPx))}
       className={cx("pointer-events-none absolute inset-0 overflow-hidden", className)}
     >
       {items.map((item) => (

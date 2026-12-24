@@ -4,10 +4,11 @@ import { accumulateBrushStrokeCells } from "../../campus/CampusEngine";
 import { cellKey } from "../../campus/IsoMath";
 import { createDemoWorld } from "../../services/demo/world";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
+import { DaemonClientError } from "../../services";
 import type { DaemonClient } from "../../services/types";
 import { installClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
-import { MAX_LAYOUT_TILES, parseLayoutImportText, tryExportLayoutSnapshot } from "./layoutTransfer";
+import { MAX_LAYOUT_TILES, layoutAfterEdits, parseLayoutImportText, tryExportLayoutSnapshot } from "./layoutTransfer";
 import { planRoomExpansion, planRoomShrink } from "./roomExpand";
 import { planRoomPreset } from "./roomPresets";
 
@@ -76,6 +77,34 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
 
   const initialState = useGuildStore.getState();
   const client = createDemoSandboxClient();
+  // The demo import is one transaction: a layout the total plus the tray can't pay applies nothing at all.
+  {
+    const before = await client.getCampusSnapshot();
+    const coinsBefore = await client.getCoinState();
+    const spot = before.tiles[0]!;
+    const piece = (id: string, assetId: string) => ({ id, kind: "decor" as const, assetId, gx: spot.gx, gz: spot.gz, rot: 0 as const, projectId: null, metadata: {} });
+    const pricey = layoutAfterEdits(before, [{ kind: "place_object", object: piece("arch-1", "prop_portal_arch") }]);
+    let refused = "";
+    await client.importCampusLayout(pricey, 1_000_000).catch((error: unknown) => { refused = error instanceof Error && "code" in error ? String(error.code) : "other"; });
+    const after = await client.getCampusSnapshot();
+    const coinsAfter = await client.getCoinState();
+    assert(refused === "INSUFFICIENT_COINS", `an unaffordable import is refused (got ${refused})`);
+    assert(!after.objects.some((obj) => obj.id === "arch-1") && after.tiles.length === before.tiles.length, "nothing of a refused import applies");
+    assert(coinsAfter.balance === coinsBefore.balance && coinsAfter.mint.pending >= coinsBefore.mint.pending, "a refused import keeps the total and the tray");
+    const cheap = layoutAfterEdits(before, [{ kind: "place_object", object: piece("lantern-1", "prop_lantern") }]);
+    // The confirmed maximum is binding: a settlement above it is refused with PRICE_CHANGED and applies nothing.
+    let repriced = "";
+    await client.importCampusLayout(cheap, 899).catch((error: unknown) => { repriced = error instanceof Error && "code" in error ? String(error.code) : "other"; });
+    const afterRepriced = await client.getCoinState();
+    assert(repriced === "PRICE_CHANGED", `an import above the confirmed maximum is refused (got ${repriced})`);
+    assert(!(await client.getCampusSnapshot()).objects.some((obj) => obj.id === "lantern-1") && afterRepriced.balance === coinsBefore.balance, "a repriced import changes nothing");
+    const undo = await client.importCampusLayout(cheap, 900);
+    assert(undo.coinsSpent === 900 && (await client.getCoinState()).balance === coinsBefore.balance - 900, "an affordable import charges once");
+    await client.undoBuildEdit();
+    assert((await client.getCoinState()).balance === coinsBefore.balance, "one undo refunds the whole import");
+  }
+  // Queue ordering is under test here, not pricing: Creative Mode keeps the preset free.
+  await client.updateSettings({ ...(await client.getSettings()), creativeUnlockAll: true });
   const tileCount = world.snapshot.tiles.length;
   const chunks: BuildEditRequest[][] = [
     [{ kind: "set_tile", tile: tileAt(-1, -1) }],
@@ -83,6 +112,7 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
     [{ kind: "set_tile", tile: tileAt(-4, -1) }],
   ];
   let attempts = 0;
+  let imports = 0;
   let interrupt: "scope" | "failure" | null = null;
   let afterFirstChunk: (() => Promise<void> | void) | null = null;
   const wrapped: DaemonClient = {
@@ -97,6 +127,10 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
         useGuildStore.setState({ confirmedEpoch: world.snapshot.daemonEpoch + 1, buildHistory: [], redoStack: [] });
       }
       return undo;
+    },
+    importCampusLayout: (layout, maxCoins) => {
+      imports += 1;
+      return client.importCampusLayout(layout, maxCoins);
     },
   };
   installClient(wrapped, () => undefined);
@@ -158,7 +192,8 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
       ...destination,
       tiles: Array.from({ length: MAX_LAYOUT_TILES }, (_, i) => tileAt(i % 64 - 2, Math.floor(i / 64), i % 2 === 0 ? "tile_accent" : "tile_stone")),
       objects: [
-        ...destination.objects.filter(({ kind }) => kind !== "decor"),
+        // The room's own Coin Mint stays: it travels with the file but the import never replaces it.
+        ...destination.objects.filter(({ kind, assetId }) => kind !== "decor" || assetId === "coin_mint"),
         { id: "incoming-plant", kind: "decor" as const, assetId: "prop_plant", gx: 61, gz: 63, rot: 0 as const, projectId: null, metadata: {} },
       ],
     };
@@ -172,9 +207,8 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
     assert(!offFloorImport.ok && offFloorImport.errorKey === "build.layout.importOutOfBounds", "Decor on obsolete destination floor is rejected against the resulting footprint");
     const plan = parseLayoutImportText(JSON.stringify(sourceExport.layout), destination);
     assert(plan.ok && plan.tileCount === MAX_LAYOUT_TILES, "A 4096-tile layout imports into the smaller room");
-    assert(plan.plan.appliedTileCount > 256 && plan.plan.chunks.length > 1 &&
-      plan.plan.chunks.every((chunk) => chunk.length <= 256), "Tile changes are split into bounded atomic batches");
-    const edits = plan.plan.chunks.flat();
+    assert(plan.plan.appliedTileCount > 256 && plan.layout.tiles.length === MAX_LAYOUT_TILES, "More than 256 tile changes stay one whole-room import");
+    const edits = plan.plan.edits;
     const removeDecor = edits.findIndex((edit) => edit.kind === "remove_object" && edit.objectId === "obsolete-plant");
     const removeTile = edits.findIndex((edit) => edit.kind === "remove_tile" && edit.gx === -1 && edit.gz === -1);
     const addTile = edits.findIndex((edit) => edit.kind === "set_tile" && edit.tile.gx === 61 && edit.tile.gz === 63);
@@ -186,8 +220,9 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
       if (edit.kind === "set_tile") footprint.add(`${edit.tile.gx},${edit.tile.gz}`);
       assert(footprint.size > 0 && footprint.size <= MAX_LAYOUT_TILES, "Every intermediate footprint stays within the daemon floor limit");
     }
-    const applied = await useGuildStore.getState().applyBuildChunks(plan.plan.label, plan.plan.chunks);
-    assert(applied.stopped === null && applied.committedChunks === plan.plan.chunks.length, "Every import batch commits through the store");
+    const importsBefore = imports;
+    const applied = await useGuildStore.getState().importLayout(() => ({ label: plan.plan.label, edits: plan.plan.edits, layout: plan.layout, maxCoins: 0 }));
+    assert(applied.stopped === null && applied.committed && imports === importsBefore + 1, "The import commits through the store as one atomic call");
     const importedSnapshot = useGuildStore.getState().snapshot;
     assert(importedSnapshot, "The store refreshes the imported snapshot");
     const importedExport = tryExportLayoutSnapshot(importedSnapshot, sourceExport.layout.exportedAt);
@@ -231,14 +266,70 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
     const baselineExport = tryExportLayoutSnapshot(baselineSnap, "2026-12-02T00:00:00.000Z");
     assert(baselineExport.ok, "Baseline layout exports cleanly");
     const addExtra = useGuildStore.getState().applyBuildBatch("Add transient tile", [{ kind: "set_tile", tile: tileAt(-6, -1) }]);
-    const queuedImport = useGuildStore.getState().applyPlannedBuildChunks((liveSnapshot) => {
+    const queuedImport = useGuildStore.getState().importLayout((liveSnapshot) => {
       const parsed = parseLayoutImportText(JSON.stringify(baselineExport.layout), liveSnapshot);
       if (!parsed.ok) return null;
-      return { label: parsed.plan.label, chunks: parsed.plan.chunks };
+      return { label: parsed.plan.label, edits: parsed.plan.edits, layout: parsed.layout, maxCoins: 0 };
     });
     const [addedExtra, plannedOutcome] = await Promise.all([addExtra, queuedImport]);
-    assert(addedExtra && plannedOutcome.stopped === null && plannedOutcome.committedChunks === plannedOutcome.totalChunks, "Queued planned import runs after earlier tile edit");
+    assert(addedExtra && plannedOutcome.stopped === null && plannedOutcome.committed, "Queued planned import runs after earlier tile edit");
     assert(!hasTile(-6, -1), "Queued planned import sees and removes the tile added by the preceding queued edit");
+
+    // Redoing an imported layout after the price moved reconfirms instead of failing silently, and reloads what the price depends on.
+    {
+      let refusals = 1;
+      let settingsReads = 0;
+      let coinReads = 0;
+      const repricing: DaemonClient = {
+        ...wrapped,
+        subscribe: () => () => undefined,
+        getSettings: () => { settingsReads += 1; return client.getSettings(); },
+        getCoinState: () => { coinReads += 1; return client.getCoinState(); },
+        importCampusLayout: (layout, maxCoins) => {
+          if (refusals > 0) { refusals -= 1; return Promise.reject(new DaemonClientError("PRICE_CHANGED", "The price rose")); }
+          return client.importCampusLayout(layout, maxCoins);
+        },
+      };
+      installClient(repricing, () => undefined);
+      useGuildStore.setState({ buildHistory: [], redoStack: [] });
+      const live = useGuildStore.getState().snapshot;
+      assert(live, "A room is shown before the redo import");
+      const extraTile: BuildEditRequest[] = [{ kind: "set_tile", tile: tileAt(-7, -1) }];
+      refusals = 0;
+      const first = await useGuildStore.getState().importLayout(() => ({ label: "Redo import", edits: extraTile, layout: layoutAfterEdits(live, extraTile), maxCoins: 0 }));
+      assert(first.committed, "The layout import commits before it is undone");
+      await useGuildStore.getState().undoBuild();
+      assert(useGuildStore.getState().redoStack.length === 1 && !hasTile(-7, -1), "The undone import waits on the redo stack");
+      // Another device changes the room while the import waits to be redone: the daemon settles the saved layout
+      // against that room, so the new total is worked out from it, not from the first import's edits.
+      const external = await client.applyBuildEdit({ kind: "set_tile", tile: tileAt(-8, -1) });
+      refusals = 1;
+      settingsReads = 0;
+      coinReads = 0;
+      const refused = await useGuildStore.getState().redoBuild();
+      const repriced = refused.priceChanged;
+      assert(repriced, "A PRICE_CHANGED redo asks for the new total instead of failing silently");
+      assert(
+        repriced.edits.some((edit) => edit.kind === "remove_tile" && edit.gx === -8 && edit.gz === -1) &&
+          repriced.edits.some((edit) => edit.kind === "set_tile" && edit.tile.gx === -7) &&
+          repriced.room.tiles.some((tile) => tile.gx === -8 && tile.gz === -1),
+        "The redo is priced as the saved layout against the refreshed room",
+      );
+      assert(settingsReads >= 1 && coinReads >= 1, "Recovery reloads the settings and the coin state, not only the room");
+      assert(useGuildStore.getState().redoStack.length === 1 && !hasTile(-7, -1), "A refused redo applies nothing and stays redoable");
+      // Another undo before the confirmation is clicked puts a different group on top: the confirmation leaves it alone.
+      useGuildStore.setState((state) => ({ redoStack: [...state.redoStack, [{ kind: "set_tile", tile: tileAt(-9, -1) }]] }));
+      const elsewhere = await useGuildStore.getState().redoBuild({ confirmed: { maxCoins: 0, group: repriced.group } });
+      assert(
+        elsewhere.priceChanged === undefined && !hasTile(-9, -1) && !hasTile(-7, -1) && useGuildStore.getState().redoStack.length === 2,
+        "A confirmation for one redo group never redoes another",
+      );
+      useGuildStore.setState((state) => ({ redoStack: state.redoStack.slice(0, -1) }));
+      const confirmed = await useGuildStore.getState().redoBuild({ confirmed: { maxCoins: 0, group: repriced.group } });
+      assert(confirmed.priceChanged === undefined && hasTile(-7, -1) && useGuildStore.getState().redoStack.length === 0, "Redo after confirming the new total goes through");
+      await useGuildStore.getState().undoBuild();
+      await client.undoBuildEdit(external.undoId);
+    }
 
     // End-to-end engine brush gate + queued expansion/preset behind delayed in-flight undo.
     const undoGate: { release: (() => void) | null } = { release: null };

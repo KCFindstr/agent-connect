@@ -44,7 +44,7 @@ export const DRAG_THRESHOLD_PX = 6;
 export const LEAD_WALK_SPEED_TILES = 2.3;
 export const SUBAGENT_WALK_SPEED_TILES = 2.8;
 
-/** Reward celebration length. */
+/** Cheer length: treats (MVP Trophy), arcade clears and agent-requested cheers. */
 export const CELEBRATION_DURATION_S = 2.5;
 /** `@mention` attentive hop length. */
 export const MENTION_HOP_DURATION_S = 0.5;

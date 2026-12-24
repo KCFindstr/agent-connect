@@ -742,8 +742,8 @@ def run_pose_sheet_checks(pack_dir: Path, rigs: Dict[str, Any], pose_metrics: Di
 
 
 def render_pose_calibration_sheet(pack_dir: Path, rigs: Dict[str, Any], out_path: Path, max_bytes: int = 550_000) -> List[Tuple[bool, str]]:
-    """Render the Phase 0-4 sheet: 3 characters x 7 poses, the 26-patch expression strip and numeric gates."""
-    chars = ["gemini", "claude", "gpt"]
+    """Render the Phase 0-4 sheet: every rig character x 7 poses, the expression strip and numeric gates."""
+    chars = list(rigs["characters"])
     cell_w, cell_h = 252, 292
     header_h = 62
     left_w = 96

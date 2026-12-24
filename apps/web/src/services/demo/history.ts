@@ -272,6 +272,7 @@ export function createDemoHistory(world: DemoWorld) {
               { name: "world_message_agent", description: "向另一位代理发送同侪消息（提问、回复、交接或通知）。", needsApproval: seat.approvalMode === "manual" },
               { name: "world_speak", description: "在公会小屋中该角色上方展示简短气泡文案。", needsApproval: false },
               { name: "board_read", description: "读取当前项目共享白板上的近期动态与任务。", needsApproval: false },
+              { name: "world_read_mailbox", description: "查看信箱里的非紧急通知（点心、摸摸头、同伴礼物、街机纪录），方便时再读，不会打断工作。", needsApproval: false },
             ]
           : [
               { name: "world_get_self", description: "Return this agent's identity, Project Pod, coordinates, and autonomy mode.", needsApproval: false },
@@ -280,6 +281,7 @@ export function createDemoHistory(world: DemoWorld) {
               { name: "world_message_agent", description: "Send a peer message (ask, answer, handoff, notify) to another agent.", needsApproval: seat.approvalMode === "manual" },
               { name: "world_speak", description: "Display a concise speech bubble above this character on the Guild Campus.", needsApproval: false },
               { name: "board_read", description: "Read recent posts and tasks on this project's shared Whiteboard.", needsApproval: false },
+              { name: "world_read_mailbox", description: "Read your mailbox of non-essential notices (treats, headpats, gifts, arcade records) when convenient. They never interrupt your work.", needsApproval: false },
             ],
       workingFolder: pod?.repoPath ?? null, executableDisplayPath: executable,
       arguments: seat.harness === "codex" ? ["app-server"] : seat.harness === "claude_code"

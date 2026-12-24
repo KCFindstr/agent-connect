@@ -1,6 +1,6 @@
 /**
  * Profile tab character appearance: the big portrait is the trigger, and a popover offers the harness default plus
- * the four characters, one click each. Lets a Codex seat that talks to a Gemini API look like Gemini, while the
+ * the five characters, one click each. Lets a Codex seat that talks to a Gemini API look like Gemini, while the
  * model family itself stays untouched.
  */
 import type { SeatInstance } from "@acr/shared-types";
@@ -64,7 +64,7 @@ function moveFocus(event: KeyboardEvent<HTMLDivElement>): void {
   options[next]?.focus();
 }
 
-/** Popover content: a short header, then Default (harness) and the four characters with the active one checked. */
+/** Popover content: a short header, then Default (harness) and the five characters with the active one checked. */
 export function SeatAppearanceMenu({ seat, disabled = false, onPick, activeRef }: SeatAppearanceMenuProps): ReactElement {
   const { t } = useI18n();
   const override = seatAppearanceOverride(seat);

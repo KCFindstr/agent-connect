@@ -14,14 +14,24 @@
 | Component / Inspiration | Upstream Source | License / Status | Notes |
 | :--- | :--- | :--- | :--- |
 | GPT white dragon concept | [ZipZipPipe @ Bilibili](https://space.bilibili.com/4168597) | Community design credited by CrossPet | Rights in the underlying design remain with its creator. |
+| DeepSeek whale maid concept (大肥鱼 / 鲸鱼娘) | [ZipZipPipe @ Bilibili](https://space.bilibili.com/4168597); prototype 「溟月」 by 上善无形 | Community design credited by CrossPet (溟月: CC BY-NC-SA 4.0) | Rights in the underlying design remain with its creators. Appearance only: no DeepSeek harness ships. |
+| DeepSeek 大肥鱼 six-view reference | [deepseek-dafeiyu-assets](https://github.com/xiaoweigen/deepseek-dafeiyu-assets) by `xiaoweigen` | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) for xiaoweigen's adaptation | We used its six-view turnaround (hair gradient, ear-fins, back view, whale tail) as a reference for the DeepSeek rig. xiaoweigen adapted it from YunYueSama's chibi character sheet (next row). See [DeepSeek license layers](#deepseek-license-layers). |
+| DeepSeek chibi character sheet | [codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet) by `YunYueSama`, Copyright (c) 2026 YunYueSama | 大肥鱼项目署名许可 1.0 (Dafeiyu Project Attribution License 1.0), [full text](#yunyuesama-attribution-license-10) | It reached us through xiaoweigen's six-view adaptation. This license covers only YunYueSama's own contributions. |
 | Claude and Gemini concepts | [Community sources identified by CrossPet](https://github.com/lokicorvus/crosspet#致谢与授权) | Community designs | CrossPet identifies no single original designer for these two concepts. |
-| CrossPet character references | [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` | [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md) | We adapted the references into portraits and layered character rigs for Gemini, Claude, GPT, and Grok. The same license covers our adaptations. CrossPet limits its grant to rights it holds. |
+| CrossPet character references | [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` | [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md) | We adapted the references into portraits and layered character rigs for Gemini, Claude, GPT, Grok, and DeepSeek. The same license covers our adaptations. CrossPet limits its grant to rights it holds. |
+
+### DeepSeek License Layers
+
+- **Our files are modified derivatives.** The DeepSeek rig parts and portrait (`assets/pack-fantasy/characters/deepseek/`, `assets/pack-fantasy/portraits/portrait_deepseek.webp`) were redrawn by `gpt-6.3-astra` from the references above, then fitted, cleaned and converted to WebP. No upstream image ships unmodified.
+- **xiaoweigen's adaptation (`CC BY-NC-SA 4.0`).** Our derivatives keep this license: credit, no commercial use, share alike.
+- **YunYueSama's Attribution License 1.0.** It applies only to the material YunYueSama owns or may license. For that material, credit the author `YunYueSama` and the repository https://github.com/YunYueSama/codex-deepseek-pet, keep the copyright notice and the [full license text](#yunyuesama-attribution-license-10), and state that the work was modified. It grants no rights in the underlying 上善无形 and ZipZipPipe designs, which stay under their own terms, so the stricter `CC BY-NC-SA 4.0` terms still govern our DeepSeek art.
+- **No endorsement.** Neither the upstream creators nor DeepSeek endorse this project.
 
 ---
 
-## Per-Asset Provenance Manifest (`assets/pack-fantasy/` - 202 WebPs)
+## Per-Asset Provenance Manifest (`assets/pack-fantasy/` - 235 WebPs)
 
-> All 202 visual assets shipped in `assets/pack-fantasy/` (116 character rig parts, 67 furniture sprites, 8 tiles, 4 portraits, and 7 UI icons, mirrored into `apps/web/public/assets/pack-fantasy/` for Vite serving) are tracked with dimensions and 16-character SHA-256 digest prefixes in `assets/pack-fantasy/manifest.json`. The primary per-asset provenance table is recorded below.
+> All 235 visual assets shipped in `assets/pack-fantasy/` (144 character rig parts, 69 furniture sprites, 8 tiles, 5 portraits, and 9 UI icons, mirrored into `apps/web/public/assets/pack-fantasy/` for Vite serving) are tracked with dimensions and 16-character SHA-256 digest prefixes in `assets/pack-fantasy/manifest.json`. The primary per-asset provenance table is recorded below.
 
 | Asset Path | Category | Dimensions | Generator / Author | Reference Inputs | SHA-256 (16-hex) | License | Clearance Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -51,6 +61,34 @@
 | `assets/pack-fantasy/characters/claude/raisedArmNear.webp` | Character Rig (claude) | 181x277 | `gpt-6.2-sol` built-in image_gen, keyed, cut into parts and resized | CrossPet claude reference by lokicorvus | `f78cf26758ca96b6` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/characters/claude/raisedBackArmFar.webp` | Character Rig (claude) | 182x265 | `gpt-6.2-sol` built-in image_gen, keyed, cut into parts and resized | CrossPet claude reference by lokicorvus | `d0529a8a75249724` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/characters/claude/raisedBackArmNear.webp` | Character Rig (claude) | 187x265 | `gpt-6.2-sol` built-in image_gen, keyed, cut into parts and resized | CrossPet claude reference by lokicorvus | `1504166b43fc1b82` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/armFar.webp` | Character Rig (deepseek) | 227x180 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `d663eca255cbfaa1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/armNear.webp` | Character Rig (deepseek) | 227x175 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `0c7112e4f6b38c20` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/backArmFar.webp` | Character Rig (deepseek) | 205x177 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `2044596ddc64f7b1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/backArmNear.webp` | Character Rig (deepseek) | 205x177 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `433e9f3282d0af43` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/backHair.webp` | Character Rig (deepseek) | 383x273 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `bea5a71117478ffc` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/backHead.webp` | Character Rig (deepseek) | 310x346 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `f9c31a4eee61107e` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/backLeg.webp` | Character Rig (deepseek) | 119x289 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `18b66aa83b1c7c22` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/backTorso.webp` | Character Rig (deepseek) | 244x225 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `818cef0672ee8201` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/cup.webp` | Character Rig (deepseek) | 104x89 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `c1d1fa0622f818e1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/drag.webp` | Character Rig (deepseek) | 321x496 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `495ecb6d8212d603` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/eye_alert.webp` | Character Rig (deepseek) | 182x128 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `37cf1ca29f1fd0da` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/eye_blink.webp` | Character Rig (deepseek) | 182x128 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `99200c9ba35d5d73` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/eye_focused.webp` | Character Rig (deepseek) | 182x128 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `248fcb8027a33162` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/eye_happy.webp` | Character Rig (deepseek) | 182x128 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `d12f774951c0303e` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/eye_sleep.webp` | Character Rig (deepseek) | 182x128 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `0372c1d6604a3a75` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/head.webp` | Character Rig (deepseek) | 321x310 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `f89132822c72606c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/holdArm.webp` | Character Rig (deepseek) | 248x234 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `12d1949fdc54f196` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/legFar.webp` | Character Rig (deepseek) | 145x290 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `a1dc19d9ac909098` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/legNear.webp` | Character Rig (deepseek) | 146x289 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `45883c87db68e019` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/mouthArm.webp` | Character Rig (deepseek) | 250x225 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `838f19f1e8502111` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/openArmNear.webp` | Character Rig (deepseek) | 235x175 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `7f4f1652c613f3e5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/raisedArmFar.webp` | Character Rig (deepseek) | 192x275 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `49cb89311e7a40c2` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/raisedArmNear.webp` | Character Rig (deepseek) | 182x277 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `8cfe390cbc00cfab` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/raisedBackArmFar.webp` | Character Rig (deepseek) | 183x265 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `aea01268c915e4a1` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/raisedBackArmNear.webp` | Character Rig (deepseek) | 188x265 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `7486084175d7c3be` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/sipArm.webp` | Character Rig (deepseek) | 355x196 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `5809b7a96f9e1e38` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/tail.webp` | Character Rig (deepseek) | 400x297 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `ec7341d3e6f8f445` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/characters/deepseek/torso.webp` | Character Rig (deepseek) | 286x267 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `fb011bf4262b929d` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/characters/gemini/armFar.webp` | Character Rig (gemini) | 214x236 | `gpt-6.2-sol` built-in image_gen, keyed, cut into parts and resized | CrossPet gemini reference by lokicorvus | `8bfd10d3e1a27e57` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/characters/gemini/backArmFar.webp` | Character Rig (gemini) | 212x246 | `gpt-6.2-sol` built-in image_gen, keyed, cut into parts and resized | CrossPet gemini reference by lokicorvus | `2ae8cf36431f8690` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/characters/gemini/backArmNear.webp` | Character Rig (gemini) | 211x246 | `gpt-6.2-sol` built-in image_gen, keyed, cut into parts and resized | CrossPet gemini reference by lokicorvus | `19c898b1932286b0` | `CC BY-NC-SA 4.0` | Pending public-release audit |
@@ -204,6 +242,7 @@
 | `assets/pack-fantasy/furniture/whiteboard_nw.webp` | Furniture Station (4-Dir 2:1 Iso) | 324x492 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + Guildhouse style ref | `31b9b38ed78dd020` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/furniture/whiteboard_se.webp` | Furniture Station (4-Dir 2:1 Iso) | 329x502 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + Guildhouse style ref | `4f357ef153e043bf` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/portraits/portrait_claude.webp` | Character Portrait | 512x512 | Cropped and resized from the CrossPet original, no other change | CrossPet `claude__idle-2` by lokicorvus | `6fed6a5bbe238c67` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-fantasy/portraits/portrait_deepseek.webp` | Character Portrait | 512x512 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet deepseek reference by lokicorvus, `deepseek-dafeiyu-assets` turnaround by xiaoweigen | `75a8efeba49e8cec` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/portraits/portrait_gemini.webp` | Character Portrait | 512x512 | Cropped and resized from the CrossPet original, no other change | CrossPet `gemini__idle` by lokicorvus | `f021bf2e4d9e58fa` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/portraits/portrait_gpt.webp` | Character Portrait | 512x512 | Cropped and resized from the CrossPet original, no other change | CrossPet `gpt__idle-2` by lokicorvus | `ec45440ca8e5ec17` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-fantasy/portraits/portrait_grok.webp` | Character Portrait | 512x512 | `gpt-6.3-astra` built-in image_gen, fitted and converted to WebP | CrossPet grok reference by lokicorvus | `d92570f72ab6a60d` | `CC BY-NC-SA 4.0` | Pending public-release audit |
@@ -354,3 +393,48 @@ The new four-view illustrations use built-in image generation with isometric rot
 - [ ] Confirm any additional permissions needed for underlying community designs.
 - [x] Verify every generated/imported asset file (170 in `pack-fantasy`, 80 in `pack-modern`, 70 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.
+
+---
+
+## Third-Party License Texts
+
+### YunYueSama Attribution License 1.0
+
+Reproduced verbatim from [codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet), as preserved by [deepseek-dafeiyu-assets](https://github.com/xiaoweigen/deepseek-dafeiyu-assets). It covers only YunYueSama's own contributions (see [DeepSeek license layers](#deepseek-license-layers)).
+
+```text
+大肥鱼项目署名许可 1.0（自定义许可，非标准 MIT）
+
+Copyright (c) 2026 YunYueSama
+作者：YunYueSama
+仓库：https://github.com/YunYueSama/codex-deepseek-pet
+
+1. 适用范围
+
+本许可适用于本仓库中由项目作者拥有或有权授予许可的所有材料，包括源代码、文档、角色设定、图片、设计图、动画与其他资源（以下称“材料”）。第三方材料及另有许可声明的部分不在本授权范围内，详见 ASSET_LICENSE.md。
+
+2. 授予的权利
+
+在遵守以下条件的前提下，任何人均可免费使用、复制、修改、合并、展示、发布、分发、再许可及出售材料或其衍生作品，包括用于商业目的，无需另行向项目作者申请许可。修改后的作品无需公开源代码。
+
+3. 必须保留的署名
+
+使用、展示、发布或分发材料或其衍生作品时，必须清楚标明以下两项：
+
+作者：YunYueSama
+仓库：https://github.com/YunYueSama/codex-deepseek-pet
+
+署名可以放在作品的 README、关于页面、致谢、随附说明或图片/视频发布说明等使用者或接收者容易找到的位置；无需在角色画面上添加水印。私人使用时，保留随附的署名与许可文件即可。署名不得仅写“来源网络”或只列作者而省略仓库地址。
+
+分发材料或其实质性部分时，须同时保留本版权声明及完整许可文本。修改后的作品须说明经过修改，不得将修改内容冒称为原作者作品。再许可不得取消原材料的上述署名和许可保留义务；不得暗示原作者或 DeepSeek 官方认可或代言衍生作品。
+
+4. 第三方权利与旧版本
+
+本许可不授予第三方参考作品、字体、依赖、商标或其他第三方内容的额外权利。此类内容仍遵守各自的授权；对衍生素材的授权仅及于作者有权授权的贡献，不替代底层参考作品可能需要的许可。使用 AI 生成或处理素材不扩大授权范围。
+
+此前已按 MIT 或其他许可发布的版本，其已授予的权利不因本许可变更而撤销；请以取得的相应版本所附许可为准。
+
+5. 免责声明
+
+材料按“现状”提供，不作任何明示或默示保证，包括适销性、特定用途适用性或不侵权的保证。在适用法律允许的范围内，作者或版权持有人不对因使用材料或与材料有关的行为所产生的任何索赔、损害或其他责任负责。
+```

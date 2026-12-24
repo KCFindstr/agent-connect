@@ -66,7 +66,7 @@ import {
 import { useActivityStore } from "./activityStore";
 import { useChatUnreadStore, visibleDesktopChatThreadKeys } from "./chatUnreadStore";
 
-export const INSPECTOR_TABS = ["chat", "profile", "subagents", "artifacts", "reward"] as const;
+export const INSPECTOR_TABS = ["chat", "profile", "subagents", "artifacts", "treats"] as const;
 export type InspectorTab = (typeof INSPECTOR_TABS)[number];
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "turns" | "approvals" | "context" | "careers";
@@ -412,7 +412,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
   const oldPath = boundedOptStr(record.oldPath, 512);
   const duplicateOf = boundedOptStr(record.duplicateOf, 160);
   if (
-    (kind === "seat_chat" || kind === "seat_profile" || kind === "seat_reward" || kind === "changes" || kind === "subagents") &&
+    (kind === "seat_chat" || kind === "seat_profile" || kind === "seat_treats" || kind === "changes" || kind === "subagents") &&
     !seatId
   ) {
     return null;
@@ -667,7 +667,7 @@ export const INSPECTOR_TAB_KIND = {
   profile: "seat_profile",
   subagents: "subagents",
   artifacts: "changes",
-  reward: "seat_reward",
+  treats: "seat_treats",
 } as const satisfies Readonly<Record<InspectorTab, WorkbenchTabKind>>;
 
 const persisted = loadPersistedUi();

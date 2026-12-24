@@ -19,10 +19,10 @@ export function runUiStoreTests(): { passed: number } {
   for (const raw of [null, "{}", "invalid JSON", "null", "[]"]) {
     assertEqual(parsePersistedUi(raw).defaultCharacterClickTab, "chat");
   }
-  for (const value of [null, 42, true, ["profile"], { tab: "reward" }, "changes", "Profile", " profile ", "__proto__"]) {
+  for (const value of [null, 42, true, ["profile"], { tab: "treats" }, "changes", "Profile", " profile ", "__proto__"]) {
     assertEqual(parsePersistedUi(JSON.stringify({ defaultCharacterClickTab: value })).defaultCharacterClickTab, "chat");
   }
-  for (const tab of ["chat", "profile", "subagents", "artifacts", "reward"]) {
+  for (const tab of ["chat", "profile", "subagents", "artifacts", "treats"]) {
     assertEqual(parsePersistedUi(JSON.stringify({ defaultCharacterClickTab: tab })).defaultCharacterClickTab, tab);
   }
 
@@ -48,16 +48,16 @@ export function runUiStoreTests(): { passed: number } {
 
   try {
     const { openInspector, setDefaultCharacterClickTab } = useUiStore.getState();
-    setDefaultCharacterClickTab("reward");
-    assertEqual(useUiStore.getState().defaultCharacterClickTab, "reward");
-    assertEqual(JSON.parse(saved.get(UI_STORAGE_KEY) ?? "{}").defaultCharacterClickTab, "reward");
-    assertEqual(loadPersistedUi().defaultCharacterClickTab, "reward");
+    setDefaultCharacterClickTab("treats");
+    assertEqual(useUiStore.getState().defaultCharacterClickTab, "treats");
+    assertEqual(JSON.parse(saved.get(UI_STORAGE_KEY) ?? "{}").defaultCharacterClickTab, "treats");
+    assertEqual(loadPersistedUi().defaultCharacterClickTab, "treats");
 
     useUiStore.setState({ workbenchHosted: false, inspectorOpen: false });
     openInspector("seat-a", { tab: "profile" });
     assertEqual(useUiStore.getState().inspectorTab, "profile");
     openInspector("seat-b");
-    assertEqual(useUiStore.getState().inspectorTab, "reward");
+    assertEqual(useUiStore.getState().inspectorTab, "treats");
     openInspector("seat-b", { tab: "chat", childId: "child-a", approvalId: "approval-a" });
     assertEqual(useUiStore.getState().inspectorTab, "chat");
     assertEqual(useUiStore.getState().focusedApprovalId, "approval-a");
@@ -65,7 +65,7 @@ export function runUiStoreTests(): { passed: number } {
     useUiStore.setState({ workbenchHosted: true, workbench: createInitialWorkbenchState() });
     openInspector("seat-a");
     assertEqual(useUiStore.getState().workbench.mode, "docked");
-    assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.kind, "seat_reward");
+    assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.kind, "seat_treats");
     assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.preview, true);
     useUiStore.getState().setWorkbenchMode("fullscreen");
     openInspector("seat-a", { tab: "artifacts", childId: null });

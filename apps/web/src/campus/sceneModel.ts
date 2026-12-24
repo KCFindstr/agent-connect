@@ -127,9 +127,13 @@ function hashString(value: string): number {
   return h >>> 0;
 }
 
+/** Looks a seat wears only when asked (override or matching model); never handed out by hash. */
+const OPT_IN_RIGS: ReadonlySet<string> = new Set(["deepseek"]);
+
 /** Map a `canonicalModelFamily` onto a rig in `rigs.json` (deterministic for unknown families). */
 export function resolveRigFamily(modelFamily: string, rigs: RigManifest): string {
-  const keys = Object.keys(rigs.characters);
+  // Opt-in looks stay out of the hash pool, so adding one never reshuffles existing unknown-family seats.
+  const keys = Object.keys(rigs.characters).filter((key) => !OPT_IN_RIGS.has(key));
   const portrait = resolvePortraitFamily(modelFamily);
   if (portrait && rigs.characters[portrait]) return portrait;
   return keys[hashString(modelFamily) % Math.max(1, keys.length)] ?? "gemini";

@@ -73,6 +73,17 @@ function testPresets(): void {
     for (const kind of PERSONA_LINE_KINDS) check(p.lines[kind], PERSONA_LIMITS.line, kind);
     assert(/^#[0-9a-f]{6}$/.test(p.accent), `${p.id} accent`);
   }
+  // DeepSeek voices still fit once the longest preferred name replaces every {user}, so nothing is cut off.
+  const longestName = "x".repeat(PERSONA_LIMITS.address);
+  const whales = PERSONA_PRESETS.filter((p) => p.family === "deepseek");
+  assert(whales.length === 3, "DeepSeek has three presets to measure");
+  for (const p of whales) {
+    for (const lang of ["en", "zh"] as const) {
+      const filled = p.voice[lang].replaceAll("{user}", longestName);
+      assert(filled.length <= PERSONA_LIMITS.voice, `${p.id} ${lang} voice fits with a ${longestName.length}-char name (${filled.length})`);
+      assert(withResolvedUserTitle(p, longestName).voice[lang] === filled, `${p.id} ${lang} voice is never truncated`);
+    }
+  }
 }
 
 function customFrom(source: Persona, id: string): Persona {
@@ -114,7 +125,7 @@ function testResolutionAndStrength(): void {
   const data = { customs: [custom], seats: { a: { personaId: custom.id, strength: "full" as const } } };
   assert(resolvePersona(data, "a", "gpt-x")?.id === custom.id, "assigned custom persona");
   assert(resolvePersona(data, "a", "claude-x")?.id === custom.id, "a user-added persona is shared by every character");
-  for (const family of ["gemini", "claude", "gpt", "grok"] as const) {
+  for (const family of ["gemini", "claude", "gpt", "grok", "deepseek"] as const) {
     const offered = personasForFamily(family, [custom]);
     assert(offered.some((p) => p.id === custom.id), `${family} offers user-added personas`);
     assert(offered.filter((p) => p.builtIn).every((p) => p.family === family), `${family} offers only its own presets`);

@@ -66,32 +66,3 @@ export interface SessionContextMetrics {
   fillRatio: number;
   updatedAt: IsoTimestamp;
 }
-
-export type SnackType =
-  | "guild_coin"
-  | "mana_parfait"
-  | "honey_scone"
-  | "mvp_crown";
-
-/** Ledger 4a: Immutable append-only reward event. */
-export interface RewardEvent {
-  rewardId: string;
-  harness: HarnessKind;
-  modelSlug: string;
-  canonicalModelFamily: string;
-  seatId: SeatId;
-  amount: number;
-  snackType: SnackType;
-  rating: number | null;
-  note: string | null;
-  createdAt: IsoTimestamp;
-}
-
-/** Ledger 4b: Derived aggregate model-family career view. */
-export interface ModelCareerView {
-  canonicalModelFamily: string;
-  coinsBalance: number;
-  totalRewardsCount: number;
-  averageRating: number | null;
-  lastRewardedAt: IsoTimestamp | null;
-}

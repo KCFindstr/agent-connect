@@ -1,15 +1,14 @@
-//! Four Strictly Separated Measurement Ledgers (§5.3, §8.2, P1-11):
+//! Strictly Separated Measurement Ledgers (§5.3, P1-11):
 //! 1. Provider Account Quotas (`account_quotas`)
 //! 2. Deduplicated Usage & Cost (`usage_samples`)
 //! 3. Live Session Context Window Fill (`session_context_metrics`)
-//! 4. Append-Only Model Career Rewards (`reward_events` + derived `model_career_view`)
 
 use sqlx::Row;
 
 use crate::error::{CoreError, CoreResult};
 use crate::ledgers::{
-    AccountQuotaRecord, ModelCareerView, RewardEvent, SessionContextMetrics, UsageAccountingMode,
-    UsageSample, CODEX_GROSS_WATERMARK_SUFFIX, CODEX_NET_WATERMARK_SUFFIX,
+    AccountQuotaRecord, SessionContextMetrics, UsageAccountingMode, UsageSample,
+    CODEX_GROSS_WATERMARK_SUFFIX, CODEX_NET_WATERMARK_SUFFIX,
 };
 
 use crate::runtime::{SessionFence, ThreadScope};
@@ -730,79 +729,6 @@ impl SqliteStore {
                 context_window_limit: r.get("context_window_limit"),
                 fill_ratio: r.get("fill_ratio"),
                 updated_at: parse_rfc3339(&upd_raw)?,
-            });
-        }
-        Ok(out)
-    }
-
-    /// Ledger 4a: Appends a reward event (`reward_events` trigger blocks in-place UPDATE while allowing explicit DELETE).
-    pub async fn append_reward_event(&self, reward: &RewardEvent) -> CoreResult<()> {
-        self.append_reward_event_authorized(&crate::policy::Principal::Desktop, reward)
-            .await
-    }
-
-    /// Ledger 4a (authorized): Verifies remote grant/scope INSIDE the reward write transaction (P0-07).
-    pub async fn append_reward_event_authorized(
-        &self,
-        principal: &crate::policy::Principal,
-        reward: &RewardEvent,
-    ) -> CoreResult<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        super::devices::verify_remote_grant_and_scope_tx(
-            &mut tx,
-            principal,
-            "companion:write",
-            None,
-            Some(&reward.seat_id),
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO reward_events (reward_id, harness, model_slug, canonical_model_family, seat_id, amount, snack_type, rating, note, created_at, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&reward.reward_id)
-        .bind(enum_str(&reward.harness)?)
-        .bind(&reward.model_slug)
-        .bind(&reward.canonical_model_family)
-        .bind(&reward.seat_id)
-        .bind(reward.amount)
-        .bind(enum_str(&reward.snack_type)?)
-        .bind(reward.rating.map(i64::from))
-        .bind(&reward.note)
-        .bind(reward.created_at.to_rfc3339())
-        .bind(reward.created_at.timestamp_millis())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Ledger 4b: Derived aggregate view (`coins_balance` is strictly `SUM(amount)`).
-    pub async fn list_model_careers(&self) -> CoreResult<Vec<ModelCareerView>> {
-        let rows = sqlx::query(
-            "SELECT canonical_model_family, coins_balance, total_rewards_count, average_rating, last_rewarded_at
-             FROM model_career_view ORDER BY coins_balance DESC, canonical_model_family ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let last_raw: Option<String> = r.get("last_rewarded_at");
-            out.push(ModelCareerView {
-                canonical_model_family: r.get("canonical_model_family"),
-                coins_balance: r.get("coins_balance"),
-                total_rewards_count: r.get("total_rewards_count"),
-                average_rating: r.get("average_rating"),
-                last_rewarded_at: last_raw.as_deref().map(parse_rfc3339).transpose()?,
             });
         }
         Ok(out)

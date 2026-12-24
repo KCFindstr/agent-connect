@@ -91,7 +91,10 @@ export type RejectionCode =
   | "CONFLICT"
   | "REVISION_CONFLICT"
   | "INVALID_PERSONA"
-  | "SEAT_NOT_FOUND";
+  | "SEAT_NOT_FOUND"
+  | "INSUFFICIENT_COINS"
+  /** A purchase would cost more than the total the user confirmed; ask again. */
+  | "PRICE_CHANGED";
 
 /** Safe wire-serialized rejection payload shared across Tauri IPC and Companion HTTP (P2-2). */
 export interface CoreRejection {

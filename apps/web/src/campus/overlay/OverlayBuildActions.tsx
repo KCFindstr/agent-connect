@@ -75,9 +75,11 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
         >
           <Move />
         </GuildButton>
-        <GuildButton size="xs" variant="ghost" iconOnly aria-label={removeLabel} title={removeLabel} onClick={() => onRemove(item.objectId)} className="text-rose-deep">
-          {item.sendsToStorage ? <Archive /> : <Trash2 />}
-        </GuildButton>
+        {item.canRemove ? (
+          <GuildButton size="xs" variant="ghost" iconOnly aria-label={removeLabel} title={removeLabel} onClick={() => onRemove(item.objectId)} className="text-rose-deep">
+            {item.sendsToStorage ? <Archive /> : <Trash2 />}
+          </GuildButton>
+        ) : null}
       </div>
     </div>
   );

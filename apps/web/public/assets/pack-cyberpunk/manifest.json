@@ -8,11 +8,11 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 74,
-    "totalBytes": 3965652,
+    "totalWebpCount": 76,
+    "totalBytes": 4063236,
     "countsByCategory": {
       "tiles": 8,
-      "furniture": 65,
+      "furniture": 67,
       "icons": 1
     }
   },
@@ -179,6 +179,22 @@
         "height": 336,
         "bytes": 69970,
         "sha256": "81889b1dfcc2ab92"
+      },
+      {
+        "id": "coin_mint_nw",
+        "file": "furniture/coin_mint_nw.webp",
+        "width": 488,
+        "height": 440,
+        "bytes": 41302,
+        "sha256": "f41efe4ad9cc32f1"
+      },
+      {
+        "id": "coin_mint_se",
+        "file": "furniture/coin_mint_se.webp",
+        "width": 490,
+        "height": 447,
+        "bytes": 56282,
+        "sha256": "008c5cd97d1d7793"
       },
       {
         "id": "desk_front",

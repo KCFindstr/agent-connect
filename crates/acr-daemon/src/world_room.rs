@@ -465,8 +465,9 @@ mod tests {
         assert!(limits.take("a", RoomAction::Speak, much_later).is_err());
     }
 
-    /// The starter campus plus another project: its carpet at (20, 20), a bay on it, a shared sofa
-    /// standing on that carpet, a shared sofa on open floor, and one of its seats.
+    /// The starter campus with a bay, a nook and a cafe table added, plus another project: its
+    /// carpet at (20, 20), a bay on it, a shared sofa standing on that carpet, a shared sofa on
+    /// open floor, and one of its seats.
     fn campus() -> (SeatInstance, Vec<SeatInstance>, Vec<TownObject>) {
         let seed = acr_core::settings::StarterCampusSeed::build();
         let me = seed
@@ -499,6 +500,24 @@ mod tests {
                     metadata,
                 });
             };
+        let starter_project = me.project_id.as_str();
+        place(
+            "obj-browser-bay-1",
+            StationKind::BrowserBay,
+            "browser_bay",
+            6,
+            2,
+            Some(starter_project),
+        );
+        place(
+            "obj-research-nook-1",
+            StationKind::ResearchNook,
+            "research_nook",
+            1,
+            6,
+            None,
+        );
+        place("obj-cafe-1", StationKind::Decor, "prop_cafe", 7, 7, None);
         place(
             "obj-rug-other",
             StationKind::RugPod,

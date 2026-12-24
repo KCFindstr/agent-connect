@@ -237,7 +237,18 @@ impl LocalIpcRouter {
                     format!("invalid layout: {err}"),
                 )
             })?;
-        let entry = self.daemon.import_campus_layout(&layout).await?;
+        // The CLI has no price confirmation, so the local user is not limited unless it names a
+        // maximum.
+        let max_coins = match args.get("maxCoins") {
+            None | Some(Value::Null) => u64::MAX,
+            Some(value) => value.as_u64().ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "maxCoins must be a whole number of coins",
+                )
+            })?,
+        };
+        let entry = self.daemon.import_campus_layout(&layout, max_coins).await?;
         Ok(json!({ "undoId": entry.undo_id, "description": entry.description }))
     }
 
@@ -278,10 +289,10 @@ impl LocalIpcRouter {
                     })
             }
             "stats.summary" => {
-                let careers = self.daemon.store().list_model_careers().await;
+                let coins = self.daemon.store().load_coin_ledgers().await;
                 let quotas = self.daemon.store().list_account_quotas().await;
-                match (careers, quotas) {
-                    (Ok(c), Ok(q)) => Ok(json!({ "modelCareers": c, "accountQuotas": q })),
+                match (coins, quotas) {
+                    (Ok(c), Ok(q)) => Ok(json!({ "coinBalance": c.balance, "accountQuotas": q })),
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             }

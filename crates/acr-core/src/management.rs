@@ -124,7 +124,7 @@ pub struct UpdateSeatRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
-    pub auto_wake: Option<Option<crate::auto_wake::AutoWakeOverride>>,
+    pub auto_wake: Option<Option<crate::auto_wake::SeatAutoWake>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

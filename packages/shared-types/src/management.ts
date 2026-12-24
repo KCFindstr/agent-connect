@@ -1,4 +1,4 @@
-import type { AutoWakeOverride } from "./autoWake";
+import type { SeatAutoWake } from "./autoWake";
 import type { ApprovalMode, AutonomyMode, HarnessKind, SeatRole } from "./domain";
 import type { DaemonEpoch, ObjectId, ProjectId, SeatId } from "./ids";
 
@@ -63,7 +63,8 @@ export interface UpdateSeatPatch {
   effort?: string | null;
   approvalMode?: ApprovalMode;
   autonomyMode?: AutonomyMode;
-  autoWake?: AutoWakeOverride | null;
+  /** Absent = unchanged, `null` = clear the config. */
+  autoWake?: SeatAutoWake | null;
   avatarFamily?: string | null;
 }
 

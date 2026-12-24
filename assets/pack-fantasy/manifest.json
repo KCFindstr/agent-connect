@@ -9,14 +9,14 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 202,
-    "totalBytes": 9748140,
+    "totalWebpCount": 235,
+    "totalBytes": 10772552,
     "countsByCategory": {
-      "characters": 116,
+      "characters": 144,
       "tiles": 8,
-      "furniture": 67,
-      "portraits": 4,
-      "icons": 7
+      "furniture": 69,
+      "portraits": 5,
+      "icons": 9
     }
   },
   "assets": {
@@ -244,6 +244,230 @@
         "height": 267,
         "bytes": 82570,
         "sha256": "5fb95afb2705b91d"
+      },
+      {
+        "id": "deepseek_armFar",
+        "file": "characters/deepseek/armFar.webp",
+        "width": 227,
+        "height": 180,
+        "bytes": 9058,
+        "sha256": "d663eca255cbfaa1"
+      },
+      {
+        "id": "deepseek_armNear",
+        "file": "characters/deepseek/armNear.webp",
+        "width": 227,
+        "height": 175,
+        "bytes": 8698,
+        "sha256": "0c7112e4f6b38c20"
+      },
+      {
+        "id": "deepseek_backArmFar",
+        "file": "characters/deepseek/backArmFar.webp",
+        "width": 205,
+        "height": 177,
+        "bytes": 7974,
+        "sha256": "2044596ddc64f7b1"
+      },
+      {
+        "id": "deepseek_backArmNear",
+        "file": "characters/deepseek/backArmNear.webp",
+        "width": 205,
+        "height": 177,
+        "bytes": 8126,
+        "sha256": "433e9f3282d0af43"
+      },
+      {
+        "id": "deepseek_backHair",
+        "file": "characters/deepseek/backHair.webp",
+        "width": 383,
+        "height": 273,
+        "bytes": 24640,
+        "sha256": "bea5a71117478ffc"
+      },
+      {
+        "id": "deepseek_backHead",
+        "file": "characters/deepseek/backHead.webp",
+        "width": 310,
+        "height": 346,
+        "bytes": 27360,
+        "sha256": "f9c31a4eee61107e"
+      },
+      {
+        "id": "deepseek_backLeg",
+        "file": "characters/deepseek/backLeg.webp",
+        "width": 119,
+        "height": 289,
+        "bytes": 7852,
+        "sha256": "18b66aa83b1c7c22"
+      },
+      {
+        "id": "deepseek_backTorso",
+        "file": "characters/deepseek/backTorso.webp",
+        "width": 244,
+        "height": 225,
+        "bytes": 13838,
+        "sha256": "818cef0672ee8201"
+      },
+      {
+        "id": "deepseek_cup",
+        "file": "characters/deepseek/cup.webp",
+        "width": 104,
+        "height": 89,
+        "bytes": 4450,
+        "sha256": "c1d1fa0622f818e1"
+      },
+      {
+        "id": "deepseek_drag",
+        "file": "characters/deepseek/drag.webp",
+        "width": 321,
+        "height": 496,
+        "bytes": 45210,
+        "sha256": "495ecb6d8212d603"
+      },
+      {
+        "id": "deepseek_eye_alert",
+        "file": "characters/deepseek/eye_alert.webp",
+        "width": 182,
+        "height": 128,
+        "bytes": 8686,
+        "sha256": "37cf1ca29f1fd0da"
+      },
+      {
+        "id": "deepseek_eye_blink",
+        "file": "characters/deepseek/eye_blink.webp",
+        "width": 182,
+        "height": 128,
+        "bytes": 8042,
+        "sha256": "99200c9ba35d5d73"
+      },
+      {
+        "id": "deepseek_eye_focused",
+        "file": "characters/deepseek/eye_focused.webp",
+        "width": 182,
+        "height": 128,
+        "bytes": 8690,
+        "sha256": "248fcb8027a33162"
+      },
+      {
+        "id": "deepseek_eye_happy",
+        "file": "characters/deepseek/eye_happy.webp",
+        "width": 182,
+        "height": 128,
+        "bytes": 8338,
+        "sha256": "d12f774951c0303e"
+      },
+      {
+        "id": "deepseek_eye_sleep",
+        "file": "characters/deepseek/eye_sleep.webp",
+        "width": 182,
+        "height": 128,
+        "bytes": 7908,
+        "sha256": "0372c1d6604a3a75"
+      },
+      {
+        "id": "deepseek_head",
+        "file": "characters/deepseek/head.webp",
+        "width": 321,
+        "height": 310,
+        "bytes": 24488,
+        "sha256": "f89132822c72606c"
+      },
+      {
+        "id": "deepseek_holdArm",
+        "file": "characters/deepseek/holdArm.webp",
+        "width": 248,
+        "height": 234,
+        "bytes": 11392,
+        "sha256": "12d1949fdc54f196"
+      },
+      {
+        "id": "deepseek_legFar",
+        "file": "characters/deepseek/legFar.webp",
+        "width": 145,
+        "height": 290,
+        "bytes": 8750,
+        "sha256": "a1dc19d9ac909098"
+      },
+      {
+        "id": "deepseek_legNear",
+        "file": "characters/deepseek/legNear.webp",
+        "width": 146,
+        "height": 289,
+        "bytes": 8772,
+        "sha256": "45883c87db68e019"
+      },
+      {
+        "id": "deepseek_mouthArm",
+        "file": "characters/deepseek/mouthArm.webp",
+        "width": 250,
+        "height": 225,
+        "bytes": 10004,
+        "sha256": "838f19f1e8502111"
+      },
+      {
+        "id": "deepseek_openArmNear",
+        "file": "characters/deepseek/openArmNear.webp",
+        "width": 235,
+        "height": 175,
+        "bytes": 9332,
+        "sha256": "7f4f1652c613f3e5"
+      },
+      {
+        "id": "deepseek_raisedArmFar",
+        "file": "characters/deepseek/raisedArmFar.webp",
+        "width": 192,
+        "height": 275,
+        "bytes": 9228,
+        "sha256": "49cb89311e7a40c2"
+      },
+      {
+        "id": "deepseek_raisedArmNear",
+        "file": "characters/deepseek/raisedArmNear.webp",
+        "width": 182,
+        "height": 277,
+        "bytes": 9240,
+        "sha256": "8cfe390cbc00cfab"
+      },
+      {
+        "id": "deepseek_raisedBackArmFar",
+        "file": "characters/deepseek/raisedBackArmFar.webp",
+        "width": 183,
+        "height": 265,
+        "bytes": 8670,
+        "sha256": "aea01268c915e4a1"
+      },
+      {
+        "id": "deepseek_raisedBackArmNear",
+        "file": "characters/deepseek/raisedBackArmNear.webp",
+        "width": 188,
+        "height": 265,
+        "bytes": 9074,
+        "sha256": "7486084175d7c3be"
+      },
+      {
+        "id": "deepseek_sipArm",
+        "file": "characters/deepseek/sipArm.webp",
+        "width": 355,
+        "height": 196,
+        "bytes": 11748,
+        "sha256": "5809b7a96f9e1e38"
+      },
+      {
+        "id": "deepseek_tail",
+        "file": "characters/deepseek/tail.webp",
+        "width": 400,
+        "height": 297,
+        "bytes": 11544,
+        "sha256": "ec7341d3e6f8f445"
+      },
+      {
+        "id": "deepseek_torso",
+        "file": "characters/deepseek/torso.webp",
+        "width": 286,
+        "height": 267,
+        "bytes": 18848,
+        "sha256": "fb011bf4262b929d"
       },
       {
         "id": "gemini_armFar",
@@ -1114,6 +1338,22 @@
         "sha256": "f2044e99b07a558d"
       },
       {
+        "id": "coin_mint_nw",
+        "file": "furniture/coin_mint_nw.webp",
+        "width": 488,
+        "height": 459,
+        "bytes": 66492,
+        "sha256": "c50bba9069780831"
+      },
+      {
+        "id": "coin_mint_se",
+        "file": "furniture/coin_mint_se.webp",
+        "width": 488,
+        "height": 459,
+        "bytes": 74050,
+        "sha256": "0e046ae77f33f995"
+      },
+      {
         "id": "desk_front",
         "file": "furniture/desk_front.webp",
         "width": 476,
@@ -1564,6 +1804,14 @@
         "sha256": "6fed6a5bbe238c67"
       },
       {
+        "id": "portrait_deepseek",
+        "file": "portraits/portrait_deepseek.webp",
+        "width": 512,
+        "height": 512,
+        "bytes": 61652,
+        "sha256": "75a8efeba49e8cec"
+      },
+      {
         "id": "portrait_gemini",
         "file": "portraits/portrait_gemini.webp",
         "width": 512,
@@ -1614,6 +1862,14 @@
         "sha256": "bea68b8ae49d8616"
       },
       {
+        "id": "icon_headpat",
+        "file": "icons/icon_headpat.webp",
+        "width": 256,
+        "height": 256,
+        "bytes": 20406,
+        "sha256": "e7b37fd644730dbf"
+      },
+      {
         "id": "icon_quest",
         "file": "icons/icon_quest.webp",
         "width": 256,
@@ -1644,6 +1900,14 @@
         "height": 256,
         "bytes": 20924,
         "sha256": "26a684daf6df0e31"
+      },
+      {
+        "id": "icon_trophy",
+        "file": "icons/icon_trophy.webp",
+        "width": 256,
+        "height": 256,
+        "bytes": 22332,
+        "sha256": "4b09832f1dfad9f1"
       }
     ]
   }

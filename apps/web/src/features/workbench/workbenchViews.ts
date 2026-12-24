@@ -1,5 +1,5 @@
 /** Presentation metadata for the Guild Workbench view openers (Activity Rail buttons and the `+` menu). */
-import { Activity, Award, ClipboardList, FileCode2, GitCompareArrows, MessageSquare, MessagesSquare, User, Users } from "lucide-react";
+import { Activity, ClipboardList, FileCode2, Gift, GitCompareArrows, MessageSquare, MessagesSquare, User, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
@@ -30,7 +30,7 @@ export const WORKBENCH_EXTRA_TAB_VIEWS: readonly WorkbenchViewMeta[] = [
   { view: "profile", labelKey: "inspector.tab.profile", icon: User, kinds: ["seat_profile"] },
   { view: "subagents", labelKey: "inspector.tab.subagents", icon: Users, kinds: ["subagents"] },
   { view: "seat_changes", labelKey: "inspector.tab.changes", icon: GitCompareArrows, kinds: ["changes"] },
-  { view: "reward", labelKey: "inspector.tab.reward", icon: Award, kinds: ["seat_reward"] },
+  { view: "treats", labelKey: "inspector.tab.treats", icon: Gift, kinds: ["seat_treats"] },
 ];
 
 export interface RailControlState {
@@ -53,7 +53,7 @@ export function railControlState(input: { mode: WorkbenchMode; groupCount: numbe
 
 /** Whether a view opener has a live target to open right now (shared by the Activity Rail and the `+` menu). */
 export function isWorkbenchViewAvailable(view: WorkbenchView, availability: { hasSeat: boolean; hasPod: boolean }): boolean {
-  if (view === "chat" || view === "seat_changes" || view === "profile" || view === "subagents" || view === "reward") return availability.hasSeat;
+  if (view === "chat" || view === "seat_changes" || view === "profile" || view === "subagents" || view === "treats") return availability.hasSeat;
   if (view === "activity" || view === "roster") return true;
   return availability.hasPod;
 }

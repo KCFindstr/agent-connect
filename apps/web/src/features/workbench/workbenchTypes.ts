@@ -40,7 +40,7 @@ export const WORKBENCH_TAB_KINDS = [
   "project_changes",
   "subagents",
   "seat_profile",
-  "seat_reward",
+  "seat_treats",
   "activity",
   "roster",
   "btw",

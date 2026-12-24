@@ -36,6 +36,7 @@ import {
   IdleLifePlanner,
   findIdleGridPath,
   findNearestSafeWalkableCell,
+  isSeatDropLoungeEligible,
   isSeatIdleEligible,
   stepIdleWaypointsFrame,
   tileOfPoint,
@@ -46,7 +47,8 @@ import {
 import { cellKey, gridDeltaToScreen, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { RigAnimator } from "./RigAnimator";
-import { visitKindForAsset, type RigEmote } from "./RigChoreography";
+import { visitKindForAsset, type RigEmote, type RigVisitKind } from "./RigChoreography";
+import type { ArcadePlayCue } from "./arcade/arcadeMatch";
 import { resolveRigFamily, seatAnimationState, type SceneIndex, type SeatHome } from "./sceneModel";
 import { clamp, expSmooth, shouldFreezeSprings } from "./SpringPhysics";
 import {
@@ -461,6 +463,10 @@ export class CharacterLayer {
   private idleWorld: IdleWorldContext = { walkable: new Set(), blocked: new Set(), spots: [] };
   private idlePausedForBuild = false;
   private matricesDirty = true;
+  /** Seats on a daemon outing (no idle stroll of their own), their visit pose and arcade body language. */
+  private outingSeats: ReadonlySet<SeatId> = new Set();
+  private readonly visitOverrides = new Map<SeatId, RigVisitKind>();
+  private readonly playCues = new Map<SeatId, ArcadePlayCue>();
 
   constructor(private readonly deps: CharacterLayerDeps) {
     this.root.name = "campus:characters";
@@ -544,37 +550,42 @@ export class CharacterLayer {
       }
       const runtime = index.runtimesBySeat.get(seat.seatId);
       const hasManualFloorOverride = this.pending.get(seat.seatId)?.kind === "floor";
-      const idleEligible = isSeatIdleEligible(
-        {
-          seatId: seat.seatId,
-          autonomyMode: seat.autonomyMode,
-          lifecycleState: seat.lifecycleState,
-          userPaused: seat.userAsleep === true || seat.userPaused === true,
-          derivedAnimation: mood,
-          hasActiveTurn:
-            runtime?.activeOperation != null &&
-            (runtime.activeOperation.state === "dispatching" ||
-              runtime.activeOperation.state === "accepted" ||
-              runtime.activeOperation.state === "cancelling"),
-          hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
-          hasManualFloorOverride,
-          isDragging: lead.dragging,
-          pos: lead.pos,
-          homePoint: home.point,
-        },
-        this.idlePausedForBuild,
-        this.idlePlanner.isOnErrand(seat.seatId),
-      );
+      const idleInput: IdleSeatInput = {
+        seatId: seat.seatId,
+        autonomyMode: seat.autonomyMode,
+        lifecycleState: seat.lifecycleState,
+        userPaused: seat.userAsleep === true || seat.userPaused === true,
+        derivedAnimation: mood,
+        hasActiveTurn:
+          runtime?.activeOperation != null &&
+          (runtime.activeOperation.state === "dispatching" ||
+            runtime.activeOperation.state === "accepted" ||
+            runtime.activeOperation.state === "cancelling"),
+        hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
+        hasManualFloorOverride,
+        isDragging: lead.dragging,
+        onOuting: this.outingSeats.has(seat.seatId),
+        pos: lead.pos,
+        homePoint: home.point,
+      };
+      // A floor-parked seat out on a drop visit uses the drop gate (see `isSeatDropLoungeEligible`).
+      const idleEligible = hasManualFloorOverride
+        ? isSeatDropLoungeEligible(idleInput, this.idlePausedForBuild)
+        : isSeatIdleEligible(idleInput, this.idlePausedForBuild, this.idlePlanner.isOnErrand(seat.seatId));
       if (!idleEligible && this.idlePlanner.isActive(seat.seatId)) {
         lead.speed = LEAD_WALK_SPEED_TILES;
         lead.idleFaceDir = null;
         lead.idleVisitAssetId = null;
-        if (lead.dragging || hasManualFloorOverride) {
+        if (lead.dragging) {
           this.idlePlanner.cancelSeat(seat.seatId);
           lead.waypoints = [];
         } else {
-          // Keep Build Mode & work/approval-preempted returns under LIVE per-tick validation inside IdleLifePlanner.
+          // Keep Build Mode & work/approval-preempted returns under LIVE per-tick validation inside IdleLifePlanner
+          // (a floor-parked seat walks back to her drop point). Drop the outbound walk now: if she has not left
+          // home yet the planner settles her with no new route, and stale waypoints would carry her on.
           this.idlePlanner.preemptSeatToReturn(seat.seatId);
+          lead.waypoints = [];
+          lead.target = { ...lead.pos };
         }
       } else if (
         !this.idlePlanner.isActive(seat.seatId) &&
@@ -593,7 +604,8 @@ export class CharacterLayer {
           homeSafe,
           lead.pos,
           curSafe,
-          this.idleWorld.walkable.size > 0 && !hasManualFloorOverride ? home.point : undefined,
+          // Floor-parked seats too: away from the drop point, the planner walks her back around furniture.
+          this.idleWorld.walkable.size > 0 ? home.point : undefined,
         );
         if (decision.action === "home") {
           lead.target = home.point;
@@ -680,7 +692,9 @@ export class CharacterLayer {
 
   /** Locally keep a dropped character at `home` until the snapshot acknowledges the move. */
   setPendingHome(seatId: SeatId, home: SeatHome, kind: "station" | "floor", mode: "direct" | "walk" = "direct"): void {
+    // Replaces any earlier drop's lounge visit; a floor drop beside a lounge prop cues a fresh one.
     this.idlePlanner.cancelSeat(seatId);
+    if (kind === "floor") this.idlePlanner.requestDropVisit(seatId);
     this.pending.set(seatId, {
       home,
       kind,
@@ -794,6 +808,68 @@ export class CharacterLayer {
 
   talkFor(seatId: SeatId, seconds: number): void {
     this.entities.get(seatId)?.rig.talkFor(seconds);
+  }
+
+  /** Seats the daemon sent on an outing: their idle strolls hold until it ends. */
+  setOutingSeats(seats: ReadonlySet<SeatId>): void {
+    this.outingSeats = seats;
+  }
+
+  /** What a seat does on arrival at an outing (a spectator watches the arcade instead of playing). */
+  setVisitOverride(seatId: SeatId, visit: RigVisitKind | null): void {
+    if (visit) this.visitOverrides.set(seatId, visit);
+    else this.visitOverrides.delete(seatId);
+  }
+
+  /** Arcade body language for the player (copied each frame; `null` clears). */
+  setPlayCue(seatId: SeatId, cue: Readonly<ArcadePlayCue> | null): void {
+    if (!cue) {
+      this.playCues.delete(seatId);
+      this.entities.get(seatId)?.rig.setPlayCue(null);
+      return;
+    }
+    const current = this.playCues.get(seatId);
+    if (current) Object.assign(current, cue);
+    else this.playCues.set(seatId, { ...cue });
+  }
+
+  /** Turn a seat's head toward another seat for a moment (a nearby agent's treat). */
+  glanceAt(seatId: SeatId, targetSeatId: SeatId): void {
+    const entity = this.entities.get(seatId);
+    const target = this.entities.get(targetSeatId);
+    if (!entity || !target) return;
+    const dx = gridDeltaToScreen(target.pos.gx - entity.pos.gx, target.pos.gz - entity.pos.gz, this.deps.proj).x;
+    if (Math.abs(dx) < 1e-3) return;
+    const side = (dx > 0 ? 1 : -1) * entity.rig.facingSign;
+    entity.rig.glanceToward(side > 0 ? 1 : -1);
+  }
+
+  /** True while the seat is back at its home and not walking anywhere. */
+  isSettledAtHome(seatId: SeatId): boolean {
+    const entity = this.entities.get(seatId);
+    const home = this.homes.get(seatId);
+    if (!entity || !home || entity.dragging || entity.waypoints.length > 0) return false;
+    if (this.idlePlanner.isActive(seatId) || this.idlePlanner.isReturningHome(seatId) || this.idlePlanner.isWalkingToErrand(seatId)) return false;
+    return Math.hypot(entity.pos.gx - home.point.gx, entity.pos.gz - home.point.gz) <= 0.2;
+  }
+
+  /** Lead seats within `radius` tiles of `seatId` (treat reactions). */
+  seatsNear(seatId: SeatId, radius: number): SeatId[] {
+    const origin = this.entities.get(seatId);
+    if (!origin) return [];
+    const near: SeatId[] = [];
+    for (const entity of this.entities.values()) {
+      if (entity.kind !== "lead" || entity.seatId === seatId) continue;
+      if (Math.hypot(entity.pos.gx - origin.pos.gx, entity.pos.gz - origin.pos.gz) <= radius) near.push(entity.seatId);
+    }
+    return near;
+  }
+
+  /** Every lead seat currently on screen (the room cheers). */
+  visibleLeadSeats(): SeatId[] {
+    const seats: SeatId[] = [];
+    for (const entity of this.entities.values()) if (entity.kind === "lead" && !entity.offscreen) seats.push(entity.seatId);
+    return seats;
   }
 
   /** Walk beside one of `objectIds`, beside another seat, or home, then come back. */
@@ -916,7 +992,11 @@ export class CharacterLayer {
     entity.feet = { x: entity.air ? release.gx : point.gx, y: entity.air?.height ?? 0, z: entity.air ? release.gz : point.gz };
     if (!entity.air && !reduceMotion) entity.rig.triggerLand(0.4);
     if (landing?.home) this.setPendingHome(entity.seatId, landing.home.home, landing.home.kind, "direct");
-    else entity.target = { ...point };
+    else {
+      entity.target = { ...point };
+      // A cancelled re-drag of a floor-parked seat: the planner routes her back to her drop point.
+      if (this.pending.get(entity.seatId)?.kind === "floor") this.idlePlanner.markSeatNeedsReturn(entity.seatId);
+    }
     this.anyMoved = true;
     this.pendingMoved = true;
     this.matricesDirty = true;
@@ -1267,6 +1347,16 @@ export class CharacterLayer {
     return occupied;
   }
 
+  /**
+   * Floor cells a drop of `seatId` must not land on: where other characters stand, their parked drop
+   * points, and the cells they are walking to right now.
+   */
+  landingBlockedCells(seatId: SeatId | null): Set<string> {
+    const cells = this.otherLeadOccupiedTiles(seatId ?? "");
+    for (const key of this.idlePlanner.reservedCells(seatId)) cells.add(key);
+    return cells;
+  }
+
   /** Unified destination safety check: walkable, unoccupied by another seat, and furniture-exempt ONLY for seated station chairs. */
   private isHomeSafeToSnap(seatId: SeatId, home: SeatHome): boolean {
     const homeKey = cellKey(Math.floor(home.point.gx), Math.floor(home.point.gz));
@@ -1330,13 +1420,19 @@ export class CharacterLayer {
     this.matricesDirty = true;
   }
 
+  /** Where idle life returns a seat to: her drop point while parked on the floor, else her snapshot home. */
+  private idleHomeOf(seatId: SeatId): SeatHome | undefined {
+    const pending = this.pending.get(seatId);
+    return pending?.kind === "floor" ? pending.home : this.homes.get(seatId);
+  }
+
   private tickIdleLife(dt: number, reduceMotion: boolean, wanderingEnabled: boolean): void {
     const index = this.sceneIndex;
     if (!index) return;
     const inputs: IdleSeatInput[] = [];
     for (const seat of index.seats) {
       const entity = this.entities.get(seat.seatId);
-      const home = this.homes.get(seat.seatId);
+      const home = this.idleHomeOf(seat.seatId);
       if (!entity || !home) continue;
       const runtime = index.runtimesBySeat.get(seat.seatId);
       inputs.push({
@@ -1354,6 +1450,7 @@ export class CharacterLayer {
         hasManualFloorOverride: this.pending.get(seat.seatId)?.kind === "floor",
         isDragging: entity.dragging,
         hasStationChair: hasStationChairForHome(home),
+        onOuting: this.outingSeats.has(seat.seatId),
         pos: entity.pos,
         homePoint: home.point,
       });
@@ -1365,7 +1462,7 @@ export class CharacterLayer {
     });
     for (const [seatId, directive] of directives) {
       const entity = this.entities.get(seatId);
-      const home = this.homes.get(seatId);
+      const home = this.idleHomeOf(seatId);
       if (!entity || !home) continue;
       switch (directive.kind) {
         case "stroll": {
@@ -1622,8 +1719,9 @@ export class CharacterLayer {
             : null;
       const visit =
         arrived && !atStation && errandWorkStyle === null && entity.kind === "lead" && entity.idleVisitAssetId !== null && entity.idleVisitAssetId !== "peer_visit"
-          ? visitKindForAsset(entity.idleVisitAssetId)
+          ? (this.visitOverrides.get(entity.seatId) ?? visitKindForAsset(entity.idleVisitAssetId))
           : null;
+      if (entity.kind === "lead") rig.setPlayCue(visit === "play" ? (this.playCues.get(entity.seatId) ?? null) : null);
       const rigMood: DerivedAnimationState =
         errandWorkStyle !== null && this.idlePlanner.isOnErrand(entity.seatId)
           ? "running_turn"

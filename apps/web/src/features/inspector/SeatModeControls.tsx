@@ -16,7 +16,7 @@ import { useI18n } from "../../i18n";
 import { remoteApprovalModeBlock } from "../../services";
 import { healthFor, useGuildStore, useHarnessHealth } from "../../stores";
 import { APPROVAL_MODE_VISUALS, GuildButton, GuildSelect, ShapeGlyph, cx, toneClass } from "../../ui";
-import { SeatAutoWakeRow } from "../auto-wake";
+import { SeatAutoWakeCard } from "../auto-wake";
 import { ApprovalModeChips } from "../shared/ApprovalModeChips";
 import { SMART_MODE, approvalChoices, approvalEffectText, smartApprovalOf, smartBlockText } from "../shared/approvalModes";
 import { modeNeedsTrust } from "../shared/projectTrust";
@@ -217,7 +217,7 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
         disabled={!lifecycle}
         onChange={(mode) => void setSeatAutonomyMode(seat.seatId, mode)}
       />
-      <SeatAutoWakeRow seat={seat} runtime={runtime} disabled={!lifecycle} />
+      <SeatAutoWakeCard seat={seat} runtime={runtime} disabled={!lifecycle} />
       <div role="group" aria-label={t("inspector.controls")} className="flex flex-wrap gap-1.5">
         <GuildButton
           size="xs"

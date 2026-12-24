@@ -14,6 +14,10 @@
  *   strictly to the seat's own walkable chair cell (stopping at the nearest safe walkable cell if
  *   home is void or occupied by another seat).
  * - An errand (a place the agent asked to walk to) uses the same routing, and may run during a turn.
+ * - Stroll destinations are distance weighted (`idleStrollWeight`): props beside her win most picks,
+ *   props across the room keep a small chance.
+ * - A drop on open floor beside a lounge prop (`requestDropVisit`) walks her to the nearest free spot
+ *   and lounges there; she then returns to the drop point, never the desk.
  */
 import type {
   AutonomyMode,
@@ -36,8 +40,24 @@ export const IDLE_MIN_PAUSE_S = 10;
 export const IDLE_MAX_PAUSE_S = 18;
 /** Per-seat cooldown (s) after a congestion hold so blocked seats don't run 2 BFS passes every 60Hz frame. */
 export const IDLE_REPLAN_COOLDOWN_S = 0.35;
-/** Preferred radius (tiles from home anchor) for idle stroll destinations before falling back campus-wide. */
-export const IDLE_STROLL_NEARBY_RADIUS_TILES = 20;
+/**
+ * Idle strolls favour nearby props: each prop's weight is `1 / (1 + (d / HALF) ^ EXPONENT)`, with `d`
+ * the tiles from where she stands to the prop's nearest standing spot. A prop `HALF` tiles away weighs
+ * half as much as one right beside her (1 tile: 0.90, 3: 0.50, 6: 0.20, 10: 0.08).
+ */
+export const IDLE_STROLL_HALF_WEIGHT_TILES = 3;
+export const IDLE_STROLL_FALLOFF_EXPONENT = 2;
+/** Weight floor, so a prop across a big room keeps a small chance and she does not loop on one corner. */
+export const IDLE_STROLL_MIN_WEIGHT = 0.02;
+/**
+ * A drop on open floor visits a lounge prop whose standing spot is at most this many walking steps
+ * (4-neighbour BFS, around obstacles) from where she stands, and within this many tiles of the drop point.
+ */
+export const DROP_LOUNGE_RADIUS_TILES = 3;
+/** How long the visit cued by a drop lasts (later lingering visits use the usual idle pause). */
+export const DROP_LOUNGE_DWELL_S = 30;
+/** Salt so the stroll pick does not share its hash with the wait that came before it. */
+const STROLL_PICK_SALT = 211;
 /** How long a character stays at a place she walked to on an errand. */
 export const ERRAND_PAUSE_S = 20;
 /** Brief visible pause at an intermediate errand stop when another errand is queued right behind it. */
@@ -95,6 +115,8 @@ export interface IdleSeatInput {
   isDragging: boolean;
   /** True ONLY when the seat's home is a seated station chair (only own chair exempts furniture footprint). */
   hasStationChair?: boolean;
+  /** The daemon sent this seat on an outing: no idle stroll of its own starts meanwhile. */
+  onOuting?: boolean;
   pos: GridPoint;
   homePoint: GridPoint;
 }
@@ -163,6 +185,13 @@ interface SeatStrollState {
   errand?: boolean;
   /** True once the seat has reached the current errand destination tile. */
   errandArrived?: boolean;
+  /** How long this errand stays at its destination (defaults to `ERRAND_PAUSE_S`). */
+  errandDwellS?: number;
+  /**
+   * Set once a drop beside a lounge prop started a visit: while she stays parked there, a Living seat
+   * keeps drifting between the props around her drop point instead of standing frozen.
+   */
+  dropLinger?: boolean;
 }
 
 /**
@@ -171,8 +200,8 @@ interface SeatStrollState {
  * project's carpet).
  */
 export type ErrandTarget =
-  | { kind: "objects"; objectIds: readonly ObjectId[]; avoidCells?: ReadonlySet<string> }
-  | { kind: "seat"; targetSeatId: SeatId; fallbackObjectId?: ObjectId | null; avoidCells?: ReadonlySet<string> }
+  | { kind: "objects"; objectIds: readonly ObjectId[]; avoidCells?: ReadonlySet<string>; dwellS?: number }
+  | { kind: "seat"; targetSeatId: SeatId; fallbackObjectId?: ObjectId | null; avoidCells?: ReadonlySet<string>; dwellS?: number }
   | { kind: "home" };
 
 function hashSeatStep(seatId: string, step: number): number {
@@ -210,6 +239,62 @@ export function isSeatIdleEligible(seat: IdleSeatInput, reduceMotion: boolean, e
   if ((seat.hasActiveTurn && !errand) || seat.hasPendingApproval) return false;
   if (seat.hasManualFloorOverride || seat.isDragging) return false;
   return true;
+}
+
+/**
+ * Gate for a seat the user parked on open floor (`hasManualFloorOverride`): the lounge visit a drop
+ * cues, and the walk back to the drop point. Any autonomy mode (the user asked for it), but only while
+ * free: idle (`ready_hot`), no turn, no approval, not paused/retired/held, not on an outing, and never
+ * under Reduce Motion, Build Mode or wandering switched off (`suspended`).
+ */
+export function isSeatDropLoungeEligible(seat: IdleSeatInput, suspended: boolean): boolean {
+  if (suspended) return false;
+  if (seat.lifecycleState === "retired" || seat.userPaused) return false;
+  if (seat.derivedAnimation !== "ready_hot") return false;
+  if (seat.hasActiveTurn || seat.hasPendingApproval || seat.isDragging || seat.onOuting === true) return false;
+  return true;
+}
+
+/** The gate the planner applies: floor-parked seats use the drop gate, everyone else the idle/errand one. */
+function isSeatMotionEligible(seat: IdleSeatInput, suspended: boolean, errand: boolean): boolean {
+  return seat.hasManualFloorOverride ? isSeatDropLoungeEligible(seat, suspended) : isSeatIdleEligible(seat, suspended, errand);
+}
+
+/** Inverse-distance stroll weight (see `IDLE_STROLL_HALF_WEIGHT_TILES`); safe at `d = 0`. */
+export function idleStrollWeight(distanceTiles: number): number {
+  const scaled = Math.max(0, distanceTiles) / IDLE_STROLL_HALF_WEIGHT_TILES;
+  return Math.max(IDLE_STROLL_MIN_WEIGHT, 1 / (1 + scaled ** IDLE_STROLL_FALLOFF_EXPONENT));
+}
+
+/**
+ * Deterministic distance-weighted stroll pick among reachable `spots`. Weights are per prop (a sofa
+ * with six standing spots counts once, like a plant with two), measured to its spot nearest `origin`,
+ * and she stands at that nearest spot. The prop she last visited is skipped while another exists.
+ */
+export function pickWeightedStrollSpot(
+  seatId: SeatId,
+  step: number,
+  lastObjectId: ObjectId | null,
+  origin: GridCoord,
+  spots: readonly IdleDecorSpot[],
+): IdleDecorSpot | null {
+  const byObject = new Map<ObjectId, { spot: IdleDecorSpot; dist: number }>();
+  for (const spot of spots) {
+    const dist = Math.hypot(spot.tile.gx - origin.gx, spot.tile.gz - origin.gz);
+    const entry = byObject.get(spot.objectId);
+    if (!entry || dist < entry.dist) byObject.set(spot.objectId, { spot, dist });
+  }
+  let props = [...byObject.values()];
+  if (lastObjectId !== null && props.length > 1) props = props.filter((prop) => prop.spot.objectId !== lastObjectId);
+  if (props.length === 0) return null;
+  const weights = props.map((prop) => idleStrollWeight(prop.dist));
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  let roll = unitInterval(seatId, step + STROLL_PICK_SALT) * total;
+  for (let i = 0; i < props.length; i += 1) {
+    roll -= weights[i]!;
+    if (roll < 0) return props[i]!.spot;
+  }
+  return props[props.length - 1]!.spot;
 }
 
 const ADJACENT_OFFSETS: ReadonlyArray<readonly [number, number]> = [
@@ -549,9 +634,17 @@ function buildSeatSets(
   seatCurrentTiles: ReadonlyMap<SeatId, string>,
   reservedSpotBySeat: ReadonlyMap<SeatId, string>,
   claimedTransitBySeat: ReadonlyMap<SeatId, string>,
+  floorHomeBySeat: ReadonlyMap<SeatId, string>,
 ): { blocked: Set<string>; hardBlocked: Set<string> } {
   const blocked = new Set<string>(worldBlocked);
   const hardBlocked = new Set<string>();
+  // A floor-parked seat's drop point stays hers while she is off lounging, so she can always walk back.
+  for (const [otherId, homeKey] of floorHomeBySeat) {
+    if (otherId !== seatId) {
+      blocked.add(homeKey);
+      hardBlocked.add(homeKey);
+    }
+  }
   for (const [otherId, tileKey] of seatCurrentTiles) {
     if (otherId !== seatId) {
       blocked.add(tileKey);
@@ -657,6 +750,32 @@ export class IdleLifePlanner {
   private readonly states = new Map<SeatId, SeatStrollState>();
   private readonly errands = new Map<SeatId, Array<{ target: ErrandTarget; ttlS: number }>>();
   private readonly arrivedErrands = new Set<SeatId>();
+  private readonly dropVisitRequests = new Set<SeatId>();
+
+  /**
+   * The user just parked this seat on open floor. On the next update, if she is free and a lounge
+   * prop's standing spot lies within `DROP_LOUNGE_RADIUS_TILES` of the drop point (her `homePoint`
+   * now), she walks to the nearest free one and lounges there; otherwise she simply stays put. The
+   * request never waits: busy, paused or suspended seats just stay where they were dropped.
+   */
+  requestDropVisit(seatId: SeatId): void {
+    this.dropVisitRequests.add(seatId);
+  }
+
+  /** Standing cells other seats are walking to right now: visit destinations and the ends of walks home. */
+  reservedCells(excludeSeatId: SeatId | null): Set<string> {
+    const cells = new Set<string>();
+    for (const [seatId, st] of this.states) {
+      if (seatId === excludeSeatId) continue;
+      if (st.phase === "visiting" && st.spot) {
+        cells.add(cellKey(st.spot.tile.gx, st.spot.tile.gz));
+      } else if ((st.phase === "returning" || st.phase === "preempted_returning") && st.path.length > 0) {
+        const dest = st.path[st.path.length - 1]!;
+        cells.add(cellKey(dest.gx, dest.gz));
+      }
+    }
+    return cells;
+  }
 
   /** The agent asked to walk somewhere; queued sequentially so rapid moves play out in order. */
   requestErrand(seatId: SeatId, target: ErrandTarget): void {
@@ -740,6 +859,7 @@ export class IdleLifePlanner {
   /** Immediately clear any active stroll or return state for a seat (e.g. on drag start or station change). */
   cancelSeat(seatId: SeatId): void {
     this.errands.delete(seatId);
+    this.dropVisitRequests.delete(seatId);
     const existing = this.states.get(seatId);
     if (!existing) return;
     existing.phase = "at_home";
@@ -747,6 +867,7 @@ export class IdleLifePlanner {
     existing.path = [];
     existing.replanCooldownS = 0;
     existing.visitsThisTrip = 0;
+    existing.dropLinger = false;
     existing.step += 1;
     existing.timerS = nextIdleWaitS(seatId, existing.step);
   }
@@ -755,6 +876,7 @@ export class IdleLifePlanner {
   clear(): void {
     this.states.clear();
     this.errands.clear();
+    this.dropVisitRequests.clear();
   }
 
   /** Advance idle stroll timers and emit per-seat BFS-routed, transit-arbitrated locomotion directives. */
@@ -774,6 +896,7 @@ export class IdleLifePlanner {
     const seatCurrentTiles = new Map<SeatId, string>();
     const seatPosById = new Map<SeatId, GridPoint>();
     const reservedSpotBySeat = new Map<SeatId, string>();
+    const floorHomeBySeat = new Map<SeatId, string>();
     /** Next-cell transit claims shared across ALL seats in this frame so no two seats claim the same transit cell. */
     const claimedTransitBySeat = new Map<SeatId, string>();
 
@@ -782,10 +905,14 @@ export class IdleLifePlanner {
       seatPosById.set(seat.seatId, seat.pos);
       const currentTile = cellKey(Math.floor(seat.pos.gx), Math.floor(seat.pos.gz));
       seatCurrentTiles.set(seat.seatId, currentTile);
+      if (seat.hasManualFloorOverride) {
+        floorHomeBySeat.set(seat.seatId, cellKey(Math.floor(seat.homePoint.gx), Math.floor(seat.homePoint.gz)));
+      }
       const st = this.states.get(seat.seatId);
-      if (st?.phase === "visiting" && st.spot && isSeatIdleEligible(seat, globalSuspended, st.errand)) {
+      if (st?.phase === "visiting" && st.spot && isSeatMotionEligible(seat, globalSuspended, st.errand === true)) {
         reservedSpotBySeat.set(seat.seatId, cellKey(st.spot.tile.gx, st.spot.tile.gz));
-      } else if (st?.phase === "preempted_returning" && st.path.length > 0) {
+      } else if ((st?.phase === "returning" || st?.phase === "preempted_returning") && st.path.length > 0) {
+        // The end of a walk home is hers (same cells `reservedCells()` reports); only other seats avoid it.
         const dest = st.path[st.path.length - 1]!;
         reservedSpotBySeat.set(seat.seatId, cellKey(dest.gx, dest.gz));
       }
@@ -793,6 +920,9 @@ export class IdleLifePlanner {
 
     for (const seatId of [...this.states.keys()]) {
       if (!aliveIds.has(seatId)) this.states.delete(seatId);
+    }
+    for (const seatId of [...this.dropVisitRequests]) {
+      if (!aliveIds.has(seatId)) this.dropVisitRequests.delete(seatId);
     }
     for (const [seatId, queue] of this.errands) {
       if (!aliveIds.has(seatId)) {
@@ -852,6 +982,8 @@ export class IdleLifePlanner {
       }
       if (route) {
         state.path = route;
+        // Reserve the destination this very tick, so a seat planned after her cannot claim it (own seat is exempt).
+        reservedSpotBySeat.set(seat.seatId, homeKey);
         claimNextCellForPath(seat.seatId, route, currentKey);
         return { waypoints: idlePathToWaypoints(route, seat.homePoint), snap: false, reachedSafeStop: false };
       }
@@ -943,6 +1075,7 @@ export class IdleLifePlanner {
         seatCurrentTiles,
         reservedSpotBySeat,
         claimedTransitBySeat,
+        floorHomeBySeat,
       );
 
       const errandQueue = this.errands.get(seat.seatId);
@@ -952,7 +1085,7 @@ export class IdleLifePlanner {
         !homeRequested &&
         state.errand === true &&
         state.phase === "visiting" &&
-        (!state.errandArrived || state.timerS - dt > Math.max(0, ERRAND_PAUSE_S - ERRAND_CHAIN_DWELL_S));
+        (!state.errandArrived || state.timerS - dt > Math.max(0, (state.errandDwellS ?? ERRAND_PAUSE_S) - ERRAND_CHAIN_DWELL_S));
       const nextErrand = !busyWithCurrentErrand && hasQueuedErrand ? errandQueue[0] : undefined;
       if (nextErrand && isSeatIdleEligible(seat, globalSuspended, true)) {
         if (homeRequested) {
@@ -1005,7 +1138,8 @@ export class IdleLifePlanner {
             state.path = picked.path;
             state.lastObjectId = picked.spot.objectId;
             state.visitsThisTrip = 2;
-            state.timerS = ERRAND_PAUSE_S;
+            state.timerS = activeTarget.dwellS ?? ERRAND_PAUSE_S;
+            state.errandDwellS = state.timerS;
             state.step += 1;
             state.errand = true;
             state.errandArrived = false;
@@ -1029,7 +1163,8 @@ export class IdleLifePlanner {
             state.path = picked.path;
             state.lastObjectId = picked.spot.objectId;
             state.visitsThisTrip = 2;
-            state.timerS = ERRAND_PAUSE_S;
+            state.timerS = activeTarget.dwellS ?? ERRAND_PAUSE_S;
+            state.errandDwellS = state.timerS;
             state.step += 1;
             state.errand = true;
             state.errandArrived = false;
@@ -1037,13 +1172,34 @@ export class IdleLifePlanner {
         }
       }
 
+      if (!seat.hasManualFloorOverride) state.dropLinger = false;
+      // A fresh floor drop beside a lounge prop: walk the short step over and lounge there.
+      if (this.dropVisitRequests.delete(seat.seatId) && seat.hasManualFloorOverride && isSeatDropLoungeEligible(seat, globalSuspended)) {
+        const picked = this.pickDropLoungeSpot(seat.seatId, state.step, false, null, seat.homePoint, currentTile, world, seatBlocked);
+        if (picked) {
+          reservedSpotBySeat.set(seat.seatId, cellKey(picked.spot.tile.gx, picked.spot.tile.gz));
+          state.phase = "visiting";
+          state.spot = picked.spot;
+          state.path = picked.path;
+          state.replanCooldownS = 0;
+          state.lastObjectId = picked.spot.objectId;
+          state.visitsThisTrip = 1;
+          state.timerS = DROP_LOUNGE_DWELL_S;
+          state.step += 1;
+          state.errand = false;
+          state.errandArrived = false;
+          state.dropLinger = true;
+        }
+      }
+
       const activeErrand = state.errand === true && state.phase !== "at_home" && state.phase !== "preempted_returning";
-      if (!isSeatIdleEligible(seat, globalSuspended, activeErrand)) {
+      if (!isSeatMotionEligible(seat, globalSuspended, activeErrand)) {
         const wasStrolling = state.phase === "visiting" || state.phase === "returning";
         const wasPreemptedReturning = state.phase === "preempted_returning";
 
-        // Dragging or manual floor override owns the character immediately (never pull back to desk!).
-        if (seat.isDragging || seat.hasManualFloorOverride) {
+        // Dragging, or a floor-parked seat standing at her drop point, stays exactly where the user put her.
+        // (A floor-parked seat out on a drop visit falls through: she walks back to the drop point, never the desk.)
+        if (seat.isDragging || (seat.hasManualFloorOverride && !wasStrolling && !wasPreemptedReturning)) {
           if (state.phase !== "at_home") {
             state.phase = "at_home";
             state.spot = null;
@@ -1253,10 +1409,15 @@ export class IdleLifePlanner {
           state.phase = "at_home";
           state.path = [];
           // On the transition tick from an active stroll, emit `preempt_home` (snap) so CharacterLayer clears
-          // any queued outbound stroll waypoints and restores seated placement immediately.
+          // any queued outbound stroll waypoints and restores seated placement immediately. A return that was
+          // already preempted (e.g. by `sync()`) settles the last step home, restoring her station placement.
           directives.set(
             seat.seatId,
-            wasStrolling ? { kind: "preempt_home", waypoints: [], snap: true } : { kind: "none" },
+            wasStrolling
+              ? { kind: "preempt_home", waypoints: [], snap: true }
+              : wasPreemptedReturning
+                ? { kind: "preempt_home", waypoints: [{ ...seat.homePoint }], snap: false }
+                : { kind: "none" },
           );
           continue;
         }
@@ -1282,21 +1443,25 @@ export class IdleLifePlanner {
 
       if (state.phase === "at_home") {
         state.errand = false;
+        if (seat.onOuting) {
+          // The daemon's outing owns this seat: hold the idle timer instead of strolling off.
+          state.timerS = Math.max(state.timerS, IDLE_MIN_PAUSE_S);
+          directives.set(seat.seatId, { kind: "none" });
+          continue;
+        }
+        // Parked on the floor: only a Living seat dropped beside a lounge keeps drifting, and only around her drop point.
+        if (seat.hasManualFloorOverride && !(state.dropLinger === true && seat.autonomyMode === "living")) {
+          directives.set(seat.seatId, { kind: "none" });
+          continue;
+        }
         state.timerS -= dt;
         if (state.timerS > 0) {
           directives.set(seat.seatId, { kind: "none" });
           continue;
         }
-        const picked = this.pickReachableSpot(
-          seat.seatId,
-          state.step,
-          state.lastObjectId,
-          currentTile,
-          world,
-          seatBlocked,
-          undefined,
-          homeTile,
-        );
+        const picked = seat.hasManualFloorOverride
+          ? this.pickDropLoungeSpot(seat.seatId, state.step, true, state.lastObjectId, seat.homePoint, currentTile, world, seatBlocked)
+          : this.pickReachableSpot(seat.seatId, state.step, state.lastObjectId, currentTile, world, seatBlocked);
         state.step += 1;
         if (!picked) {
           state.timerS = nextIdleWaitS(seat.seatId, state.step);
@@ -1336,6 +1501,9 @@ export class IdleLifePlanner {
           (isDynamicSeatSpot || spotLookup.has(`${spot.objectId}@${tileKey}`));
 
         // Revalidate active path against live occupancy & transit claims; replan via BFS if blocked.
+        // A drop visit stays a short step: a (re)plan that would walk farther gives the visit up.
+        const tooFarForDropVisit = (path: readonly GridCoord[]): boolean =>
+          seat.hasManualFloorOverride && path.length - 1 > DROP_LOUNGE_RADIUS_TILES;
         let activePath = spotStillValid
           ? trimAndValidatePath(state.path, seat.pos, spot.tile, world.walkable, seatBlocked, hardBlocked, false)
           : null;
@@ -1358,6 +1526,7 @@ export class IdleLifePlanner {
             allowGoalBlocked: false,
             hardBlocked,
           });
+          if (activePath && tooFarForDropVisit(activePath)) activePath = null;
         }
 
         // If the spot is still statically reachable, only blocked transiently by another seat's transit
@@ -1371,10 +1540,12 @@ export class IdleLifePlanner {
               staticHardBlocked.add(tKey);
             }
           }
-          for (const [otherId, sKey] of reservedSpotBySeat) {
-            if (otherId !== seat.seatId) {
-              staticBlocked.add(sKey);
-              staticHardBlocked.add(sKey);
+          for (const reserved of [reservedSpotBySeat, floorHomeBySeat]) {
+            for (const [otherId, sKey] of reserved) {
+              if (otherId !== seat.seatId) {
+                staticBlocked.add(sKey);
+                staticHardBlocked.add(sKey);
+              }
             }
           }
           const staticPath = findIdleGridPath(currentTile, spot.tile, world.walkable, staticBlocked, {
@@ -1382,7 +1553,7 @@ export class IdleLifePlanner {
             allowGoalBlocked: false,
             hardBlocked: staticHardBlocked,
           });
-          if (staticPath) {
+          if (staticPath && !tooFarForDropVisit(staticPath)) {
             state.replanCooldownS = IDLE_REPLAN_COOLDOWN_S;
             claimedTransitBySeat.set(seat.seatId, currentKey);
             directives.set(seat.seatId, {
@@ -1516,61 +1687,79 @@ export class IdleLifePlanner {
     seatBlocked: ReadonlySet<string>,
     /** Errand destinations: pick among these spots (errand spots included) instead of the stroll list. */
     errandFilter?: (spot: IdleDecorSpot) => boolean,
-    /** Home anchor for proximity-capped idle strolls (ignored for errands). */
-    homeTile?: GridCoord,
   ): { spot: IdleDecorSpot; path: GridCoord[] } | null {
     const startKey = cellKey(startTile.gx, startTile.gz);
     const candidates = errandFilter ? [...world.spots, ...(world.errandSpots ?? [])].filter(errandFilter) : world.spots;
     if (candidates.length === 0) return null;
 
-    let reach: IdleReachabilityMap | null = null;
+    // Every reachable prop is in the draw: distance weighting (not a hard radius) keeps strolls local.
+    const reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true);
     const reachableSpots: IdleDecorSpot[] = [];
-
-    if (!errandFilter) {
-      const anchor = homeTile ?? startTile;
-      const nearbyCandidates = candidates.filter(
-        (spot) => Math.hypot(spot.tile.gx - anchor.gx, spot.tile.gz - anchor.gz) <= IDLE_STROLL_NEARBY_RADIUS_TILES,
-      );
-      if (nearbyCandidates.length > 0) {
-        const localReach = computeIdleReachabilityMap(
-          startTile,
-          world.walkable,
-          seatBlocked,
-          true,
-          IDLE_STROLL_NEARBY_RADIUS_TILES + 8,
-        );
-        for (const spot of nearbyCandidates) {
-          const key = cellKey(spot.tile.gx, spot.tile.gz);
-          if (key === startKey) continue;
-          if (!localReach.parent.has(key)) continue;
-          reachableSpots.push(spot);
-        }
-        if (reachableSpots.length > 0) {
-          reach = localReach;
-        }
-      }
-    }
-
-    if (reach === null) {
-      reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true);
-      for (const spot of candidates) {
-        const key = cellKey(spot.tile.gx, spot.tile.gz);
-        if (key === startKey) continue;
-        if (!reach.parent.has(key)) continue;
-        reachableSpots.push(spot);
-      }
+    for (const spot of candidates) {
+      const key = cellKey(spot.tile.gx, spot.tile.gz);
+      if (key === startKey) continue;
+      if (!reach.parent.has(key)) continue;
+      reachableSpots.push(spot);
     }
     if (reachableSpots.length === 0) return null;
 
-    const distinct = lastObjectId ? reachableSpots.filter((spot) => spot.objectId !== lastObjectId) : reachableSpots;
-    const pool = distinct.length > 0 ? distinct : reachableSpots;
     const near = (spot: IdleDecorSpot): number => Math.abs(spot.tile.gx - startTile.gx) + Math.abs(spot.tile.gz - startTile.gz);
-    const chosen = errandFilter ? pool.reduce((best, spot) => (near(spot) < near(best) ? spot : best)) : pool[hashSeatStep(seatId, step) % pool.length];
+    const chosen = errandFilter
+      ? reachableSpots.reduce((best, spot) => (near(spot) < near(best) ? spot : best))
+      : pickWeightedStrollSpot(seatId, step, lastObjectId, startTile, reachableSpots);
     if (!chosen) return null;
 
     const path = reconstructReachabilityPath(reach, cellKey(chosen.tile.gx, chosen.tile.gz));
     if (!path) return null;
     return { spot: chosen, path };
+  }
+
+  /**
+   * A lounge spot within `DROP_LOUNGE_RADIUS_TILES` of `anchor` (the drop point), at most that many
+   * BFS steps from `startTile`, and not held by another seat (`seatBlocked` carries their tiles,
+   * reservations and transit claims). The drop itself takes the spot nearest the anchor (her own tile
+   * counts); later `lingering` visits pick by distance weight and never her own tile.
+   */
+  private pickDropLoungeSpot(
+    seatId: SeatId,
+    step: number,
+    lingering: boolean,
+    lastObjectId: ObjectId | null,
+    anchor: GridPoint,
+    startTile: GridCoord,
+    world: IdleWorldContext,
+    seatBlocked: ReadonlySet<string>,
+  ): { spot: IdleDecorSpot; path: GridCoord[] } | null {
+    const nearby = world.spots.filter(
+      (spot) => Math.hypot(spot.point.gx - anchor.gx, spot.point.gz - anchor.gz) <= DROP_LOUNGE_RADIUS_TILES,
+    );
+    if (nearby.length === 0) return null;
+    const startKey = cellKey(startTile.gx, startTile.gz);
+    const reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true, DROP_LOUNGE_RADIUS_TILES);
+    const candidates: Array<{ spot: IdleDecorSpot; path: GridCoord[] }> = [];
+    for (const spot of nearby) {
+      const key = cellKey(spot.tile.gx, spot.tile.gz);
+      if (key === startKey) {
+        // Dropped right on a spot: lounge there, unless another seat already reserved or claimed it.
+        if (!lingering && !seatBlocked.has(key)) candidates.push({ spot, path: [{ ...startTile }] });
+        continue;
+      }
+      const path = reconstructReachabilityPath(reach, key);
+      if (!path || path.length - 1 > DROP_LOUNGE_RADIUS_TILES) continue;
+      candidates.push({ spot, path });
+    }
+    if (candidates.length === 0) return null;
+    if (lingering) {
+      const anchorTile = tileOfPoint(anchor);
+      const chosen = pickWeightedStrollSpot(seatId, step, lastObjectId, anchorTile, candidates.map((c) => c.spot));
+      return candidates.find((c) => c.spot === chosen) ?? null;
+    }
+    const anchorDist = (c: { spot: IdleDecorSpot; path: GridCoord[] }): number =>
+      Math.hypot(c.spot.point.gx - anchor.gx, c.spot.point.gz - anchor.gz);
+    return candidates.reduce((best, c) => {
+      const d = anchorDist(c) - anchorDist(best);
+      return d < -1e-9 || (Math.abs(d) <= 1e-9 && c.path.length < best.path.length) ? c : best;
+    });
   }
 
   /** Walk up to a reachable tile next to another seat's live position, facing directly toward them. */

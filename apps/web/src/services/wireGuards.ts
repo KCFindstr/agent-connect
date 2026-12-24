@@ -11,10 +11,12 @@ import type {
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
-  ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
+  ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy,
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
+import type { AgentOuting, CoinState, CollectMintResult, MintState, TreatKind, TreatRecord } from "@acr/shared-types";
+import { TREAT_KINDS } from "@acr/shared-types";
 
 import { isRejectionCode } from "./errors";
 import { seatNoticeCode } from "./seatNotices";
@@ -53,7 +55,7 @@ const isActivityKind = oneOf<ActivityWireKind>([
   "turn_started", "turn_completed", "agent_wake_started", "agent_wake_waiting",
   "scheduled_wake_started", "scheduled_wake_skipped", "seat_notice",
   "approval_requested", "approval_resolved", "subagent_spawned", "subagent_finished",
-  "whiteboard_updated", "reward_granted", "build_edited",
+  "whiteboard_updated", "treat_given", "arcade_record", "build_edited",
 ]);
 const ATTACHMENT_MIME =
   /^(?:image\/(?:png|jpeg|gif|webp|bmp|tiff|svg\+xml)|audio\/(?:wav|flac|mpeg|ogg|mp4)|video\/(?:x-msvideo|quicktime|mp4|webm)|application\/(?:pdf|octet-stream)|text\/plain)$/;
@@ -303,12 +305,43 @@ export const isWhiteboardSnapshot: Guard<WhiteboardSnapshot> = (v): v is Whitebo
   arrayOf(isWhiteboardPost)(v.guildPosts) && arrayOf(isWhiteboardPost)(v.nativeProjectionPosts) &&
   arrayOf(isWhiteboardTask)(v.tasks) && arrayOf(isWhiteboardArtifact)(v.artifacts);
 
-export const isRewardEvent: Guard<RewardEvent> = (v): v is RewardEvent =>
-  isRecord(v) && isNeStr(v.rewardId) && isNeStr(v.seatId) && isNum(v.amount) && isStr(v.snackType) && isStr(v.createdAt);
-
 export const isFourLedgers: Guard<FourLedgersSnapshot> = (v): v is FourLedgersSnapshot =>
-  isRecord(v) && Array.isArray(v.accountQuotas) && Array.isArray(v.usageSamples) &&
-  Array.isArray(v.sessionContexts) && Array.isArray(v.modelCareers);
+  isRecord(v) && Array.isArray(v.accountQuotas) && Array.isArray(v.usageSamples) && Array.isArray(v.sessionContexts);
+
+// ── Guild coin economy ──────────────────────────────────────────────────────
+
+const isTreatKind = oneOf<TreatKind>(TREAT_KINDS);
+const isMintShare = (v: unknown): boolean => isRecord(v) && isNeStr(v.seatId) && isCount(v.coins);
+const isMintRate = (v: unknown): boolean => isRecord(v) && isNeStr(v.seatId) && isCount(v.perSec);
+
+const isMintState: Guard<MintState> = (v): v is MintState =>
+  isRecord(v) && isCount(v.pending) && isNum(v.ratePerSec) && v.ratePerSec >= 0 && isCount(v.mintingAgents) &&
+  isNum(v.asOfMs) && Array.isArray(v.shares) && v.shares.every(isMintShare) &&
+  (v.rates === undefined || (Array.isArray(v.rates) && v.rates.every(isMintRate))) && (v.objectId === null || isNeStr(v.objectId)) && isPos(v.level);
+
+export const isCoinState: Guard<CoinState> = (v): v is CoinState =>
+  isRecord(v) && isCount(v.revision) && isCount(v.balance) && isMintState(v.mint) &&
+  Array.isArray(v.furniture) && v.furniture.every((entry) => isRecord(entry) && isNeStr(entry.assetId) && isCount(entry.owned) && isCount(entry.spares)) &&
+  Array.isArray(v.purses) && v.purses.every((entry) => isRecord(entry) && isNeStr(entry.seatId) && isCount(entry.coins)) &&
+  Array.isArray(v.careers) && v.careers.every((entry) => isRecord(entry) && isNeStr(entry.seatId) && isRecord(entry.treats) && isCount(entry.coinsMinted)) &&
+  Array.isArray(v.arcadeBoards) && v.arcadeBoards.every((entry) => isRecord(entry) && isNeStr(entry.objectId) && Array.isArray(entry.best)) &&
+  Array.isArray(v.outings) && v.outings.every(isAgentOuting);
+
+export const isCollectMintResult: Guard<CollectMintResult> = (v): v is CollectMintResult =>
+  isRecord(v) && isCount(v.collected) && Array.isArray(v.shares) && v.shares.every(isMintShare) && isCoinState(v.state);
+
+export const isTreatRecord: Guard<TreatRecord> = (v): v is TreatRecord =>
+  isRecord(v) && isNeStr(v.treatId) && isNeStr(v.seatId) && isTreatKind(v.treat) && isCount(v.coins) &&
+  isOptStr(v.note) && isTime(v.createdAt) && (v.undoUntilMs === null || isNum(v.undoUntilMs));
+
+export const isTreatRecordList = arrayOf(isTreatRecord);
+
+export function isAgentOuting(v: unknown): v is AgentOuting {
+  return isRecord(v) && isNeStr(v.outingId) && isNeStr(v.seatId) && isNeStr(v.objectId) &&
+    (v.kind === "coffee" || v.kind === "snack" || v.kind === "gift" || v.kind === "arcade") &&
+    (v.phase === "started" || v.phase === "finished" || v.phase === "cancelled") &&
+    isCount(v.cost) && isNum(v.endsAtMs) && (v.match === null || isRecord(v.match)) && Array.isArray(v.spectators);
+}
 
 const isModelDefaults = (v: unknown): boolean =>
   isRecord(v) && Object.values(v).every((entry) => isRecord(entry) && isStr(entry.modelId) && isOptStr(entry.effort));
@@ -473,6 +506,10 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
     case "approval_resolved": return isNeStr(v.approvalId) && isNeStr(v.seatId);
     case "whiteboard_updated": return isNeStr(v.projectId);
     case "ledger_updated": return isStr(v.ledger);
+    case "coins_updated": return isPos(v.daemonEpoch) && isCoinState(v.state);
+    case "coins_invalidated": return isPos(v.daemonEpoch) && isCount(v.revision);
+    case "agent_outing": return isPos(v.daemonEpoch) && isAgentOuting(v.outing);
+    case "treat_given": return isPos(v.daemonEpoch) && isTreatRecord(v.treat);
     case "settings_updated": return isPos(v.daemonEpoch);
     case "setup_state_updated": return isPos(v.daemonEpoch);
     case "devices_updated": return isPos(v.daemonEpoch);

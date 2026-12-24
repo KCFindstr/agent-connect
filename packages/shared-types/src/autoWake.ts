@@ -1,14 +1,14 @@
 export const AUTO_WAKE_MIN_INTERVAL_MINUTES = 5;
-export const AUTO_WAKE_MAX_INTERVAL_MINUTES = 1_440;
+/** 365 days. */
+export const AUTO_WAKE_MAX_INTERVAL_MINUTES = 525_600;
 export const AUTO_WAKE_MAX_PROMPT_CHARS = 2_000;
+export const AUTO_WAKE_MAX_CRON_CHARS = 120;
 
 export type BuiltinWakePrompt = "look_around" | "board_triage" | "status_note" | "social";
 
 export type AutoWakePrompt =
   | { kind: "builtin"; key: BuiltinWakePrompt }
   | { kind: "custom"; text: string };
-
-export type AutoWakeAudience = "living" | "living_and_work_focused";
 
 export interface AutoWakeActiveHours {
   /** Start minute of day, 0..1439 (e.g. 09:00 = 540). */
@@ -19,39 +19,19 @@ export interface AutoWakeActiveHours {
   weekdays: number[];
 }
 
-export interface AutoWakeSettings {
-  /** `null` = Off; `5..1440` = wake every N minutes of idle time. */
-  intervalMinutes: number | null;
+/** When an agent wakes itself: idle-based every N minutes, or at wall-clock cron occurrences (local time). */
+export type AutoWakeSchedule =
+  | { kind: "interval"; minutes: number }
+  | { kind: "cron"; expression: string };
+
+/** One agent's own auto-wake config. Absent or `null` on the seat = never configured = Off. */
+export interface SeatAutoWake {
+  /** `false` = Off, but the last schedule is kept for a one-click re-enable. */
+  enabled: boolean;
+  schedule: AutoWakeSchedule;
   prompt: AutoWakePrompt;
-  audience: AutoWakeAudience;
   activeHours: AutoWakeActiveHours | null;
   skipWhenQuiet: boolean;
-}
-
-/** Partial per-project or per-seat override. Missing fields inherit from the layer above. */
-export interface AutoWakeOverride {
-  /** `undefined` = inherit, `null` = explicitly Off, `number` = every N minutes. */
-  intervalMinutes?: number | null;
-  prompt?: AutoWakePrompt;
-  audience?: AutoWakeAudience;
-  /** `undefined` = inherit, `null` = explicitly Any time, object = daily window. */
-  activeHours?: AutoWakeActiveHours | null;
-  skipWhenQuiet?: boolean;
-}
-
-export type AutoWakeLayer = "guild" | "project" | "agent";
-
-export interface ResolvedAutoWake {
-  intervalMinutes: number | null;
-  intervalSource: AutoWakeLayer;
-  prompt: AutoWakePrompt;
-  promptSource: AutoWakeLayer;
-  audience: AutoWakeAudience;
-  audienceSource: AutoWakeLayer;
-  activeHours: AutoWakeActiveHours | null;
-  activeHoursSource: AutoWakeLayer;
-  skipWhenQuiet: boolean;
-  skipWhenQuietSource: AutoWakeLayer;
 }
 
 export interface WakePromptTemplate {
@@ -60,10 +40,11 @@ export interface WakePromptTemplate {
   prompt: string;
 }
 
-export const DEFAULT_AUTO_WAKE_SETTINGS: AutoWakeSettings = {
-  intervalMinutes: null,
+/** Config shown when the user first turns auto-wake on for an agent. */
+export const DEFAULT_SEAT_AUTO_WAKE: SeatAutoWake = {
+  enabled: true,
+  schedule: { kind: "interval", minutes: 120 },
   prompt: { kind: "builtin", key: "look_around" },
-  audience: "living",
   activeHours: null,
   skipWhenQuiet: true,
 };

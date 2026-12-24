@@ -18,7 +18,8 @@ pub enum ActivityKind {
     SubagentSpawned,
     SubagentFinished,
     WhiteboardUpdated,
-    RewardGranted,
+    TreatGiven,
+    ArcadeRecord,
     BuildEdited,
 }
 

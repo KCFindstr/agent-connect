@@ -1,4 +1,3 @@
-import type { SnackType } from "@acr/shared-types";
 import { Hammer, Sparkles } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
@@ -16,13 +15,11 @@ import {
   LIGHTING_MOODS,
   applyLightingMood,
   applyMotionPreference,
-  fireRewardBurst,
   pushToast,
 } from "../ui";
 import { ControlsShowcase, LedgerShowcase, PortraitShowcase } from "./PreviewShowcase";
 
 const TOAST_TONES: readonly ToastTone[] = ["info", "success", "warning", "danger"];
-const SNACKS: readonly SnackType[] = ["guild_coin", "mana_parfait", "honey_scone", "mvp_crown"];
 
 /** Phase A design-system preview; replaced by the real shell in Phases C & D. */
 export function DesignSystemPreview(): ReactElement {
@@ -75,16 +72,6 @@ export function DesignSystemPreview(): ReactElement {
                 {TOAST_TONES.map((tone) => (
                   <GuildButton key={tone} variant="ghost" size="xs" onClick={() => pushToast({ tone, message: t("app.tagline") })}>
                     {t(`toast.${tone}`)}
-                  </GuildButton>
-                ))}
-                {SNACKS.map((snackType) => (
-                  <GuildButton
-                    key={snackType}
-                    variant="mint"
-                    size="xs"
-                    onClick={() => fireRewardBurst({ snackType, amount: snackType === "guild_coin" ? 50 : 1, recipientName: "Claude" })}
-                  >
-                    {t(`reward.snack.${snackType}`)}
                   </GuildButton>
                 ))}
               </div>

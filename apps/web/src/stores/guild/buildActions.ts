@@ -2,17 +2,20 @@
  * Build Mode: place / move / rotate, anchor orphaning to Project Storage, and undo / redo. Room edits show at once
  * through `BuildOverlay` and reach the daemon in order behind them; only a refusal takes one back.
  */
-import type { AxialRotation, CampusSnapshot, TownObject, WallSide } from "@acr/shared-types";
+import type { AxialRotation, BuildUndoEntry, CampusLayoutExport, CampusSnapshot, TownObject, WallSide } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
 
 import type { BuildPlacementPreview } from "../../campus/types";
 import { cellKey, nextRot } from "../../campus/IsoMath";
 import { isWallSlot, isWallStyle, wallEditFor } from "../../campus/wallStyles";
 import { type AllowedFloorTileKind, catalogItemFor, isAllowedFloorTileKind } from "../../features/build-mode/buildCatalog";
+import { layoutImportDiff } from "../../features/build-mode/layoutDiff";
 import { MAX_LAYOUT_BATCH_EDITS, MAX_LAYOUT_TILES } from "../../features/build-mode/layoutLimits";
 import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
 import { DaemonClientError, assertValidProjectName, isProjectAnchorKind, randomId, toDaemonClientError } from "../../services";
 import { pushToast } from "../../ui";
+import { useCoinStore } from "../coinStore";
 import { type BuildOverlay, snapshotLayoutSignature } from "./buildOverlay";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
 import { captureScopeOrigin, isScopeOriginActive, reportError } from "./support";
@@ -22,7 +25,9 @@ import type {
   BuildSfxKind,
   GuildBuildActions,
   GuildStore,
+  LayoutImportOutcome,
   PlannedBuildChunksOutcome,
+  RedoBuildOutcome,
 } from "./types";
 
 function assertAxialRot(rot: number): AxialRotation {
@@ -30,6 +35,12 @@ function assertAxialRot(rot: number): AxialRotation {
     throw new DaemonClientError("INVALID_INPUT", `rotation must be an integer in 0..=3, got ${String(rot)}`);
   }
   return rot as AxialRotation;
+}
+
+/** A purchase took coins from the total: one short note per user action. */
+function notePurchase(undos: readonly BuildUndoEntry[]): void {
+  const coins = undos.reduce((sum, undo) => sum + (undo.coinsSpent ?? 0), 0);
+  if (coins > 0) pushToast({ tone: "success", title: translateCurrent("coins.spentToast", { coins }), replaceKey: "coins-spent" });
 }
 
 function rugSpanMetadata(preview: BuildPlacementPreview): Record<string, unknown> {
@@ -153,6 +164,12 @@ function countEdits(edits: readonly BuildEditRequest[]): number {
   return edits.reduce((total, edit) => total + (edit.kind === "batch" ? edit.edits.length : 1), 0);
 }
 
+/**
+ * History steps that were whole-layout imports, keyed by their (synthetic) batch edit: a redo sends the
+ * layout through `importCampusLayout` again, so it stays one atomic daemon transaction however large.
+ */
+const layoutImports = new WeakMap<BuildEditRequest, { layout: CampusLayoutExport; maxCoins: number }>();
+
 interface UndoUnit {
   readonly forward: readonly BuildEditRequest[];
   readonly inverse: readonly BuildEditRequest[];
@@ -217,6 +234,28 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
     get().setSnapshot(nextSnapshot);
   };
 
+  /**
+   * After a `PRICE_CHANGED` refusal: read every input the price depends on again (the room, Creative Mode, the coin
+   * total and the furniture owned), so the new total is not worked out from stale copies.
+   */
+  const refreshPricingInputs = async (origin: ScopeOrigin): Promise<void> => {
+    const [, settings, coinState] = await Promise.all([
+      refreshSnapshot(origin).catch(() => undefined),
+      origin.client.getSettings().catch(() => null),
+      origin.client.getCoinState().catch(() => null),
+    ]);
+    if (!isScopeOriginActive(get, origin)) return;
+    if (coinState) useCoinStore.getState().applyState(coinState, origin.epoch);
+    if (!settings) return;
+    set((state) => {
+      const held = state.confirmedSettings;
+      if (held && settings.revision !== undefined && held.revision !== undefined && settings.revision < held.revision) return {};
+      // The shown settings follow unless an edit of the user's own is still waiting on top of the confirmed ones.
+      const followsConfirmed = state.settings === held || state.settings === null;
+      return { confirmedSettings: settings, ...(followsConfirmed ? { settings } : {}) };
+    });
+  };
+
   const unsupported = (operationKey: "build.title" | "projectSetup.title"): false => {
     reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("errors.unsupported", { operation: translateCurrent(operationKey) })));
     return false;
@@ -257,6 +296,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       const undo = await origin.client.applyBuildEdit(edit);
       if (!isScopeOriginActive(get, origin)) return false;
       if (shownId !== undefined) overlay.commit(shownId);
+      notePurchase([undo]);
       set((state) => ({
         buildHistory: [...state.buildHistory, [{ edit, undo }]],
         redoStack: [],
@@ -344,9 +384,9 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
   const applyGroup = async (
     origin: ScopeOrigin,
     edits: readonly BuildEditRequest[],
-    options: { keepRedo?: boolean; shownId?: number | undefined } = {},
+    options: { keepRedo?: boolean; shownId?: number | undefined; priceChanged?: { hit: boolean } } = {},
   ): Promise<BuildChunksOutcome> => {
-    const { keepRedo = false, shownId } = options;
+    const { keepRedo = false, shownId, priceChanged } = options;
     const steps: BuildHistoryStep[] = [];
     let stopped: BuildChunksOutcome["stopped"] = null;
     const scopeActive = () => isScopeOriginActive(get, origin);
@@ -359,10 +399,14 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       }
       try {
         validateEditRotations(edit);
-        const undo = await origin.client.applyBuildEdit(edit);
+        const imported = layoutImports.get(edit);
+        const undo = imported ? await origin.client.importCampusLayout(imported.layout, imported.maxCoins) : await origin.client.applyBuildEdit(edit);
         steps.push({ edit, undo });
       } catch (error) {
-        if (scopeActive()) reportError(error);
+        if (priceChanged && toDaemonClientError(error).code === "PRICE_CHANGED") {
+          // Not an error to show: the caller recomputes the total and asks again.
+          priceChanged.hit = true;
+        } else if (scopeActive()) reportError(error);
         stopped = "chunk_failed";
         break;
       }
@@ -373,6 +417,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       else takeBack(shownId);
     }
     if (scopeActive() && steps.length > 0) {
+      notePurchase(steps.map(({ undo }) => undo));
       set((state) => ({
         buildHistory: [...state.buildHistory, steps],
         redoStack: keepRedo ? state.redoStack : [],
@@ -431,6 +476,29 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         return { ...outcome, totalChunks: plan.chunks.length };
       },
     );
+
+  const importLayout: GuildBuildActions["importLayout"] = async (planForSnapshot) =>
+    runBuild<LayoutImportOutcome>({ committed: false, stopped: "scope_changed" }, async (origin) => {
+      // Plan against what the daemon holds now, without edits that are shown but queued behind this one.
+      const snapshot = overlay.confirmedView() ?? get().snapshot;
+      if (!snapshot) return { committed: false, stopped: "invalid" };
+      const plan = planForSnapshot(snapshot);
+      if (!plan) return { committed: false, stopped: "invalid" };
+      if (plan.edits.length === 0) return { committed: false, stopped: null };
+      if (!get().capabilities.buildEdit) {
+        unsupported("build.title");
+        return { committed: false, stopped: "chunk_failed" };
+      }
+      const edit: BuildEditRequest = { kind: "batch", label: plan.label, edits: [...plan.edits] };
+      layoutImports.set(edit, { layout: plan.layout, maxCoins: plan.maxCoins });
+      const priceChanged = { hit: false };
+      const outcome = await applyGroup(origin, [edit], { priceChanged });
+      if (priceChanged.hit && isScopeOriginActive(get, origin)) {
+        // The room or the prices moved since the total was confirmed: read the room again before re-asking.
+        await refreshPricingInputs(origin);
+      }
+      return { committed: outcome.committedChunks > 0, stopped: outcome.stopped, ...(priceChanged.hit ? { priceChanged: true } : {}) };
+    });
 
   const paintFloorCells = async (cells: ReadonlyArray<{ gx: number; gz: number }>, tileKind: string): Promise<boolean> => {
     if (!isAllowedFloorTileKind(tileKind)) {
@@ -651,6 +719,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
     applyBuildChunks,
 
     applyPlannedBuildChunks,
+    importLayout,
 
     expandRoom: async (label, chunks) => {
       const tileCount = chunks.reduce((total, chunk) => total + chunk.length, 0);
@@ -751,7 +820,8 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
 
     orphanDesk: async (objectId) => {
       const object = findObject(objectId);
-      if (!object) return;
+      // The Coin Mint moves and rotates but is never removed.
+      if (!object || object.assetId === COIN_MINT_ASSET_ID) return;
       await applyShown({ kind: "remove_object", objectId });
     },
 
@@ -840,19 +910,23 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       await (added ? writeQueue.enqueue(scopeKey, run) : enqueueWaiting(scopeKey, run));
     },
 
-    redoBuild: async () => {
+    redoBuild: async (options = {}) => {
       let origin: ScopeOrigin;
       try {
         origin = captureScopeOrigin(get);
       } catch (error) {
         reportError(error);
-        return;
+        return {};
       }
+      let outcome: RedoBuildOutcome = {};
       const scopeKey = scopeKeyFor(origin);
       const { capabilities, snapshot: shown } = get();
+      const { confirmed } = options;
       const planned = capabilities.buildEdit ? plannedHistory(scopeKey)?.redo.at(-1) : undefined;
-      const added = planned && shown && countEdits(planned) <= MAX_SHOWN_EDITS ? overlay.add(shown, "redo", planned) : null;
-      if (added && planned) showView(added.view, sfxFor(planned, shown));
+      // A confirmation is for one redo group: once another undo or redo moved it off the top, nothing is shown.
+      const showable = planned && (!confirmed || planned === confirmed.group) ? planned : undefined;
+      const added = showable && shown && countEdits(showable) <= MAX_SHOWN_EDITS ? overlay.add(shown, "redo", showable) : null;
+      if (added && showable) showView(added.view, sfxFor(showable, shown));
       const run = async (): Promise<void> => {
         if (!isScopeOriginActive(get, origin)) {
           if (added) overlay.discard(added.id);
@@ -860,11 +934,31 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         }
         if (added && overlay.takeDropped(added.id)) return;
         const edits = get().redoStack.at(-1);
-        if (!edits) {
+        // A confirmed total applies only to the group it was asked for; a different one on top is left alone.
+        if (!edits || (confirmed && edits !== confirmed.group)) {
           if (added) takeBack(added.id);
           return;
         }
-        const { committedChunks: committed } = await applyGroup(origin, edits, { keepRedo: true, shownId: added?.id });
+        // A redone layout import is priced like a fresh one: a refusal asks the caller to confirm the new total.
+        const imported = edits.find((edit) => layoutImports.has(edit));
+        const importMeta = imported ? layoutImports.get(imported) : undefined;
+        if (imported && importMeta && confirmed) {
+          layoutImports.set(imported, { ...importMeta, maxCoins: confirmed.maxCoins });
+        }
+        const priceChanged = { hit: false };
+        const { committedChunks: committed } = await applyGroup(origin, edits, {
+          keepRedo: true,
+          shownId: added?.id,
+          ...(imported ? { priceChanged } : {}),
+        });
+        if (priceChanged.hit && importMeta && isScopeOriginActive(get, origin)) {
+          await refreshPricingInputs(origin);
+          // The daemon settles the saved layout against the room as it is now, not the edits of the first import.
+          const room = overlay.confirmedView() ?? get().snapshot;
+          if (room && isScopeOriginActive(get, origin)) {
+            outcome = { priceChanged: { edits: layoutImportDiff(room, importMeta.layout), room, group: edits } };
+          }
+        }
         if (added && !isScopeOriginActive(get, origin)) overlay.discard(added.id);
         if (committed > 0 && isScopeOriginActive(get, origin)) {
           set((state) => ({
@@ -873,6 +967,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         }
       };
       await (added ? writeQueue.enqueue(scopeKey, run) : enqueueWaiting(scopeKey, run));
+      return outcome;
     },
   };
 }

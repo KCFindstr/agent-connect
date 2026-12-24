@@ -26,8 +26,7 @@ use acr_core::domain::{
 use acr_core::error::RejectionCode;
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::{
-    AccountQuotaRecord, QuotaConfidence, SessionContextMetrics, SnackType, UsageAccountingMode,
-    UsageSample,
+    AccountQuotaRecord, QuotaConfidence, SessionContextMetrics, UsageAccountingMode, UsageSample,
 };
 use acr_core::policy::{
     ApprovalDecisionRequest, CompanionTransportMode, OperationAdmissionRequest, Principal,
@@ -653,26 +652,7 @@ async fn g5_injection_corpus_and_anti_gaming() {
     assert!(wrapped.contains("executable=\"false\""));
     assert_eq!(strip_bidi_overrides("a\u{2066}b\u{2069}c"), "abc");
 
-    // 4. Anti-gaming: WorkFocused seat is strictly denied reward stats & leaderboard.
-    daemon
-        .store()
-        .set_seat_autonomy_mode(&"seat-claude-lead".into(), AutonomyMode::WorkFocused)
-        .await
-        .unwrap();
-    let stats_res = daemon
-        .tools()
-        .handle_call(
-            &"seat-claude-lead".into(),
-            "conn-1",
-            "world_get_my_stats",
-            &Map::new(),
-        )
-        .await
-        .unwrap();
-    assert!(stats_res.denied);
-    assert_eq!(stats_res.reason.as_deref(), Some("work_focused_mode"));
-
-    // 5. Agent marking a Whiteboard task `done` is strictly downgraded to `review` (§6.3).
+    // 4. Agent marking a Whiteboard task `done` is strictly downgraded to `review` (§6.3).
     let task = daemon
         .store()
         .create_whiteboard_task(&"proj-starter-guild".into(), "Implement feature", "")
@@ -1091,27 +1071,15 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
         })
         .await
         .unwrap();
+    let honey_scone = |seat_id: &str| acr_core::coins::GiveTreatRequest {
+        seat_id: seat_id.into(),
+        treat: acr_core::coins::TreatKind::HoneyScone,
+        note: Some("Clean WAL engine".into()),
+    };
     store
-        .append_reward_event(&acr_core::ledgers::RewardEvent {
-            reward_id: "rw-g9-1".into(),
-            harness: HarnessKind::ClaudeCode,
-            model_slug: "claude-sonnet-4-5".into(),
-            canonical_model_family: "claude".into(),
-            seat_id: "seat-claude-lead".into(),
-            amount: 100,
-            snack_type: SnackType::MvpCrown,
-            rating: Some(5),
-            note: Some("Clean WAL engine".into()),
-            created_at: Utc::now(),
-        })
+        .give_treat(&honey_scone("seat-claude-lead"), Utc::now())
         .await
         .unwrap();
-
-    // In-place `UPDATE` on `reward_events` MUST fail while explicit purge (`DELETE`) is allowed.
-    let update_attempt = sqlx::query("UPDATE reward_events SET amount = 9999 WHERE reward_id = 'rw-g9-1'")
-        .execute(store.pool())
-        .await;
-    assert!(update_attempt.is_err());
 
     // Pin immutable artifact: in-place UPDATE MUST fail while explicit DELETE succeeds cleanly.
     let art = store
@@ -1145,8 +1113,8 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
             .is_ok()
     );
 
-    // Deleting a non-coordinator seat with both reward_events and pinned whiteboard_artifacts
-    // MUST succeed via ON DELETE SET NULL without tripping immutability triggers.
+    // Deleting a non-coordinator seat with a purse and pinned whiteboard_artifacts MUST succeed
+    // without tripping immutability triggers, and its purse returns to the total.
     sqlx::query(
         "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role)
          VALUES ('seat-temp-del', 'proj-starter-guild', 'preset-claude', 'Temp', 'claude_code', 'claude', 'claude-sonnet-4-5', 'worker')",
@@ -1155,20 +1123,10 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
     .await
     .unwrap();
     store
-        .append_reward_event(&acr_core::ledgers::RewardEvent {
-            reward_id: "rw-g9-temp-seat".into(),
-            harness: HarnessKind::ClaudeCode,
-            model_slug: "claude-sonnet-4-5".into(),
-            canonical_model_family: "claude".into(),
-            seat_id: "seat-temp-del".into(),
-            amount: 25,
-            snack_type: SnackType::GuildCoin,
-            rating: None,
-            note: None,
-            created_at: Utc::now(),
-        })
+        .give_treat(&honey_scone("seat-temp-del"), Utc::now())
         .await
         .unwrap();
+    assert_eq!(store.load_coin_ledgers().await.unwrap().balance, 3000);
     let seat_art = store
         .pin_whiteboard_artifact(
             &"proj-starter-guild".into(),
@@ -1188,13 +1146,8 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
     sqlx::query("DELETE FROM seat_instances WHERE seat_id = 'seat-temp-del'")
         .execute(store.pool())
         .await
-        .expect("deleting a seat must clear reward/artifact FKs via ON DELETE SET NULL");
-    let cleared_reward_seat: Option<String> =
-        sqlx::query_scalar("SELECT seat_id FROM reward_events WHERE reward_id = 'rw-g9-temp-seat'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert!(cleared_reward_seat.is_none());
+        .expect("deleting a seat must clear artifact FKs via ON DELETE SET NULL");
+    assert_eq!(store.load_coin_ledgers().await.unwrap().balance, 3300);
     let cleared_art_seat: Option<String> = sqlx::query_scalar(
         "SELECT pinned_by_seat_id FROM whiteboard_artifacts WHERE artifact_id = ?",
     )
@@ -1211,8 +1164,7 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
 
     let restored = SqliteStore::open(&backup_path, false).await.unwrap();
     assert_eq!(restored.daemon_epoch(), 2);
-    let careers = restored.list_model_careers().await.unwrap();
-    assert_eq!(careers[0].coins_balance, 125);
+    assert_eq!(restored.load_coin_ledgers().await.unwrap().balance, 3300);
 
     // A database that needs a newer app is refused with a message for users.
     // Explicitly `drop(restored)` to release the singleton OS file lock so this tests the
@@ -2289,6 +2241,245 @@ async fn p0_06_rs256_jwks_cloudflare_access_verifier() {
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     );
     assert!(verifier.verify_jwt(&tampered, "cf-aud-guild").is_err());
+}
+
+/// Companion coin routes: reading needs `companion:read`, spending needs `companion:write` on a
+/// device without project or agent limits, and scoped devices only see their own agents.
+#[tokio::test]
+async fn companion_coin_routes_gate_spending_and_scope_agents() {
+    let origin = "https://coins.example.test";
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.seed_starter_campus = true;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    cfg.companion.allowed_origin = Some(origin.to_string());
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    for (id, scopes) in [
+        ("coin-owner", vec!["companion:read", "companion:write"]),
+        ("coin-reader", vec!["companion:read"]),
+        ("coin-writer", vec!["companion:write"]),
+        (
+            "coin-project",
+            vec![
+                "companion:read",
+                "companion:write",
+                "project:proj-starter-guild",
+            ],
+        ),
+        (
+            "coin-seat",
+            vec!["companion:read", "companion:write", "seat:seat-claude-lead"],
+        ),
+    ] {
+        let scopes: Vec<String> = scopes.into_iter().map(Into::into).collect();
+        daemon
+            .store()
+            .enroll_device(&id.into(), id, &scopes)
+            .await
+            .unwrap();
+    }
+    let session = |id: &str| daemon.companion_auth().issue_session_for_device(id).unwrap();
+    let (owner, reader, writer, project, seat) = (
+        session("coin-owner"),
+        session("coin-reader"),
+        session("coin-writer"),
+        session("coin-project"),
+        session("coin-seat"),
+    );
+    let send = |method: Method,
+                uri: &str,
+                cookie: &str,
+                csrf: Option<&str>,
+                body: Option<Value>| {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, format!("acr_session={cookie}"));
+        if let Some(csrf) = csrf {
+            builder = builder.header("x-acr-csrf", csrf);
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        router.clone().oneshot(builder.body(body).unwrap())
+    };
+    let json_of = |response: axum::response::Response| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let scone = json!({ "seatId": "seat-gpt-lead", "treat": "honey_scone" });
+
+    // Spending: a reader, a project-limited and an agent-limited device are refused, and so is
+    // a full writer without the CSRF token.
+    for who in [&reader, &project, &seat] {
+        for (uri, body) in [
+            ("/api/v1/coins/treats", Some(scone.clone())),
+            ("/api/v1/coins/collect", None),
+        ] {
+            let response = send(
+                Method::POST,
+                uri,
+                &who.session_cookie_value,
+                Some(&who.csrf_token),
+                body,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+    let no_csrf = send(
+        Method::POST,
+        "/api/v1/coins/treats",
+        &owner.session_cookie_value,
+        None,
+        Some(scone.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+    let before = daemon.get_coin_state().await.unwrap().balance;
+    let given = send(
+        Method::POST,
+        "/api/v1/coins/treats",
+        &owner.session_cookie_value,
+        Some(&owner.csrf_token),
+        Some(scone),
+    )
+    .await
+    .unwrap();
+    assert_eq!(given.status(), StatusCode::OK);
+    let treat = json_of(given).await;
+    assert_eq!(treat["seatId"], "seat-gpt-lead");
+    assert_eq!(treat["treat"], "honey_scone");
+    assert_eq!(
+        daemon.get_coin_state().await.unwrap().balance,
+        before - treat["coins"].as_i64().unwrap()
+    );
+    // A write-only device may give a treat, but collect and undo answer with the whole coin
+    // state, so they also need `companion:read`.
+    let headpat = json!({ "seatId": "seat-claude-lead", "treat": "headpat" });
+    let written = send(
+        Method::POST,
+        "/api/v1/coins/treats",
+        &writer.session_cookie_value,
+        Some(&writer.csrf_token),
+        Some(headpat),
+    )
+    .await
+    .unwrap();
+    assert_eq!(written.status(), StatusCode::OK);
+    for (uri, body) in [
+        ("/api/v1/coins/collect", None),
+        (
+            "/api/v1/coins/treats/undo",
+            Some(json!({ "treatId": treat["treatId"].clone() })),
+        ),
+    ] {
+        let response = send(
+            Method::POST,
+            uri,
+            &writer.session_cookie_value,
+            Some(&writer.csrf_token),
+            body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+    let collected = send(
+        Method::POST,
+        "/api/v1/coins/collect",
+        &owner.session_cookie_value,
+        Some(&owner.csrf_token),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(collected.status(), StatusCode::OK);
+
+    // Reading: any reader sees the state; an agent-limited device sees only its agent.
+    let careers = |state: &Value| -> Vec<String> {
+        state["careers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|career| career["seatId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let full = send(
+        Method::GET,
+        "/api/v1/coins",
+        &reader.session_cookie_value,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(full.status(), StatusCode::OK);
+    let full = json_of(full).await;
+    assert!(careers(&full).contains(&"seat-gpt-lead".to_owned()));
+    let limited = json_of(
+        send(
+            Method::GET,
+            "/api/v1/coins",
+            &seat.session_cookie_value,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(limited["balance"], full["balance"]);
+    assert!(careers(&limited)
+        .iter()
+        .all(|seat_id| seat_id == "seat-claude-lead"));
+    let history = |cookie: &str| {
+        send(
+            Method::GET,
+            "/api/v1/seats/seat-gpt-lead/treats?limit=5",
+            cookie,
+            None,
+            None,
+        )
+    };
+    assert_eq!(
+        history(&seat.session_cookie_value).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let listed = history(&reader.session_cookie_value).await.unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert_eq!(json_of(listed).await.as_array().unwrap().len(), 1);
+
+    // Presence is a read-level signal but still a CSRF-checked mutation.
+    let presence = |csrf: Option<&str>| {
+        send(
+            Method::POST,
+            "/api/v1/campus/presence",
+            &reader.session_cookie_value,
+            csrf,
+            Some(json!({ "visible": true })),
+        )
+    };
+    assert_eq!(presence(None).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        presence(Some(&reader.csrf_token)).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    daemon.graceful_shutdown().await.unwrap();
 }
 
 /// P0-07 Regression: Project-scoped Companion device grant filters snapshots & denies other projects.
@@ -4693,7 +4884,6 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         default_autonomy_mode: None,
         wake_debounce_seconds: None,
         max_concurrent_turns: None,
-        auto_wake: None,
         agent_wakes: true,
         agent_turns_per_minute: Some(10),
         use_worktrees: true,
@@ -5345,7 +5535,6 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                     default_autonomy_mode: None,
                     wake_debounce_seconds: None,
                     max_concurrent_turns: None,
-                    auto_wake: None,
                     agent_wakes: true,
                     agent_turns_per_minute: Some(10),
                     use_worktrees: true,
@@ -12113,7 +12302,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
-            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: true,
@@ -12166,7 +12354,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
             max_concurrent_turns: None,
-            auto_wake: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             use_worktrees: true,
@@ -14459,8 +14646,14 @@ async fn campus_layout_validates_payload_and_import_preserves_topology_with_undo
     let before = store.load_campus_snapshot(Vec::new()).await.unwrap();
     let mut changed = initial.clone();
     changed.tiles[0] = batch_tile(0, 0);
-    changed.decor[0].rot = 3;
-    changed.decor[0]
+    // The Coin Mint only ever moves, so edit an ordinary piece.
+    let plain = changed
+        .decor
+        .iter()
+        .position(|obj| obj.asset_id != acr_core::coins::COIN_MINT_ASSET_ID)
+        .unwrap();
+    changed.decor[plain].rot = 3;
+    changed.decor[plain]
         .metadata
         .insert("label".into(), json!("Updated decor"));
     let mut collides = changed.clone();
@@ -14929,13 +15122,11 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
             .unwrap();
         // Seat-attributed activity in the allowed project MUST be delivered over WS!
         daemon
-            .award_reward(
-                &seat.to_owned(),
-                1,
-                acr_core::ledgers::SnackType::HoneyScone,
-                None,
-                None,
-            )
+            .give_treat(acr_core::coins::GiveTreatRequest {
+                seat_id: seat.to_owned(),
+                treat: acr_core::coins::TreatKind::Headpat,
+                note: None,
+            })
             .await
             .unwrap();
         let allowed = store
@@ -14951,7 +15142,7 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
                 let entry: ActivityEntry =
                     serde_json::from_value(frame["event"]["entry"].clone()).unwrap();
                 assert_eq!(entry, allowed);
-                assert_eq!(entry.kind, ActivityKind::RewardGranted);
+                assert_eq!(entry.kind, ActivityKind::TreatGiven);
                 assert_eq!(entry.project_id.as_deref(), Some(project));
                 assert_eq!(entry.seat_id.as_deref(), Some(seat));
                 break;
@@ -15574,6 +15765,15 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
 
     // P1-8: Build Mode enforces MAX_LAYOUT_DECOR (256) so Build Mode can never create a
     // non-exportable campus, and rejects oversized unbound decor metadata exceeding 1 MiB export cap.
+    // The Coin Mint stays on top of the 256 and never counts toward them.
+    let mint = store
+        .export_campus_layout()
+        .await
+        .unwrap()
+        .decor
+        .into_iter()
+        .find(|obj| obj.asset_id == acr_core::coins::COIN_MINT_ASSET_ID)
+        .unwrap();
     let decor_256: Vec<TownObject> = (0..acr_core::settings::MAX_LAYOUT_DECOR)
         .map(|i| TownObject {
             id: format!("obj-decor-cap-{i}"),
@@ -15663,16 +15863,19 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
             .unwrap()
             .to_utc(),
         tiles: vec![batch_tile(0, 0)],
-        decor: vec![TownObject {
-            id: "obj-edge-move".into(),
-            kind: StationKind::Decor,
-            asset_id: "prop_plant".into(),
-            gx: 0,
-            gz: 0,
-            rot: 0,
-            project_id: None,
-            metadata: Map::from_iter([("pad".into(), json!(""))]),
-        }],
+        decor: vec![
+            TownObject {
+                id: "obj-edge-move".into(),
+                kind: StationKind::Decor,
+                asset_id: "prop_plant".into(),
+                gx: 0,
+                gz: 0,
+                rot: 0,
+                project_id: None,
+                metadata: Map::from_iter([("pad".into(), json!(""))]),
+            },
+            mint,
+        ],
         walls: vec![],
     };
     let overhead = serde_json::to_vec(&base_layout).unwrap().len();

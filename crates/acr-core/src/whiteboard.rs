@@ -30,6 +30,10 @@ pub struct WhiteboardPost {
     pub mention_seat_ids: Vec<SeatId>,
     pub root_causal_id: Option<RootCausalId>,
     pub created_at: DateTime<Utc>,
+    /// Set on non-essential notices (treats, headpats, gifts, arcade records). They show on the
+    /// board but never reach `board_read()`, wake anyone or count as project activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<crate::mailbox::WhiteboardNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

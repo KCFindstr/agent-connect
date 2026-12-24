@@ -111,6 +111,10 @@ pub struct PersistedDispatchIntent {
     pub mentions: Vec<crate::policy::FileMention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
+    /// For a scheduled wake: the seat's `auto_wake_config_json` text it was rendered from. The
+    /// claim drops the wake when the seat's config is no longer exactly this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_wake_config: Option<String>,
 }
 
 impl PersistedDispatchIntent {
@@ -501,6 +505,7 @@ impl SqliteStore {
             expected_turn_id: request.expected_turn_id.clone(),
             mentions: request.mentions.clone(),
             wake_prompt_key: None,
+            auto_wake_config: None,
         };
         let input_ref = serde_json::to_string(&intent)?;
         sqlx::query(
@@ -779,6 +784,7 @@ impl SqliteStore {
                             expected_turn_id: None,
                             mentions: Vec::new(),
                             wake_prompt_key: None,
+                            auto_wake_config: None,
                         }
                     })
                 })
@@ -795,6 +801,7 @@ impl SqliteStore {
                 expected_turn_id: None,
                 mentions: Vec::new(),
                 wake_prompt_key: None,
+                auto_wake_config: None,
             },
         };
         let op_record = row_to_operation(op_row)?;

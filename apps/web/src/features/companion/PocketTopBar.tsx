@@ -3,15 +3,17 @@ import { LockKeyhole, LogOut, RefreshCw } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
+import { useCoinBalance, useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildBadge, GuildButton } from "../../ui";
 import { LanguageMenu } from "../hud/LanguageMenu";
 import { useFormatters } from "../shared/format";
+import { useAnimatedCount } from "../shared/useAnimatedCount";
 
 export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessionAction: () => void }): ReactElement {
   const { t } = useI18n();
   const { compact } = useFormatters();
-  const coins = useGuildCoins();
+  const coins = useCoinBalance();
+  const shownCoins = useAnimatedCount(coins);
   const transportMode = useGuildStore((state) => state.transportMode);
   const connectionState = useGuildStore((state) => state.connectionState);
   const hydration = useGuildStore((state) => state.hydration);
@@ -40,8 +42,8 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
           ) : null}
         </div>
       </div>
-      <GuildButton size="sm" variant="ghost" leadingIcon={<GuildAssetIcon name="coin" size={16} />} aria-label={`${t("hud.guildCoins")}: ${coins}`} onClick={() => setStatsOpen(true, "careers")} className="pcr-tabular">
-        {compact(coins)}
+      <GuildButton size="sm" variant="ghost" leadingIcon={<GuildAssetIcon name="coin" size={16} />} aria-label={`${t("hud.guildCoins")}: ${coins}`} onClick={() => setStatsOpen(true, "careers")} className="pcr-tabular" data-coin-total-anchor="">
+        {compact(shownCoins)}
       </GuildButton>
       {live ? (
         <GuildButton size="sm" variant="wood" iconOnly aria-label={t("pocket.signOut")} title={t("pocket.signOut")} onClick={onSessionAction}><LogOut /></GuildButton>

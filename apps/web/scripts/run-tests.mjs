@@ -109,6 +109,10 @@ try {
 
   const taskListPostMod = await server.ssrLoadModule("/src/features/whiteboard/taskListPost.test.ts");
   console.log(`PASS taskListPost.test.ts (${taskListPostMod.runTaskListPostTests().passed} groups)`);
+  const whiteboardNoticesMod = await server.ssrLoadModule("/src/features/whiteboard/whiteboardNotices.test.ts");
+  console.log(`PASS whiteboardNotices.test.ts (${whiteboardNoticesMod.runWhiteboardNoticeTests().passed} groups)`);
+  const commsFeedHistoryMod = await server.ssrLoadModule("/src/features/whiteboard/commsFeedHistory.test.ts");
+  console.log(`PASS commsFeedHistory.test.ts (${commsFeedHistoryMod.runCommsFeedHistoryTests().passed} groups)`);
 
   const composerMod = await server.ssrLoadModule("/src/features/inspector/composer/composerModel.test.ts");
   console.log(`PASS composerModel.test.ts (${(await composerMod.runComposerModelTests()).passed} groups)`);
@@ -163,6 +167,7 @@ try {
     ["/src/features/inspector/seatAppearance.test.tsx", "runSeatAppearanceTests"],
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
     ["/src/features/build-mode/wallsAndFurniture.test.ts", "runWallsAndFurnitureTests"],
+    ["/src/campus/coinEconomy.test.ts", "runCoinEconomyTests"],
   ]) {
     const test = await server.ssrLoadModule(path);
     console.log(`PASS ${path.split("/").at(-1)} (${(await test[suite]()).passed} groups)`);
@@ -185,6 +190,14 @@ try {
 
   const splitMod = await server.ssrLoadModule("/src/features/inspector/splitLayout.test.tsx");
   console.log(`PASS splitLayout.test.tsx (${splitMod.runSplitLayoutTests().passed} groups)`);
+
+  const coinStoreMod = await server.ssrLoadModule("/src/stores/coinStore.test.ts");
+  console.log(`PASS coinStore.test.ts (${coinStoreMod.runCoinStoreTests().passed} groups)`);
+
+  const demoCoinsMod = await server.ssrLoadModule("/src/services/demo/coins.test.ts");
+  console.log(`PASS demo coins.test.ts (${demoCoinsMod.runDemoCoinTests().passed} groups)`);
+  const demoNoticesMod = await server.ssrLoadModule("/src/services/demo/notices.test.ts");
+  console.log(`PASS demo notices.test.ts (${(await demoNoticesMod.runDemoNoticeTests()).passed} groups)`);
 
   const agentCapMod = await server.ssrLoadModule("/src/services/demo/projectAgentCap.test.ts");
   console.log(`PASS projectAgentCap.test.ts (${agentCapMod.runProjectAgentCapTests().passed} groups)`);
@@ -312,12 +325,14 @@ try {
   console.log(`PASS viewerChrome.test.tsx (${viewerChromeMod.runViewerChromeTests().passed} groups)`);
 
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
-  const autoWakeMod = await server.ssrLoadModule("/src/features/auto-wake/autoWakeResolve.test.ts");
-  const autoWakeRes = autoWakeMod.runAutoWakeResolveTests();
-  console.log(`PASS autoWakeResolve.test.ts (${autoWakeRes.passed} groups)`);
-  const autoWakeBlockMod = await server.ssrLoadModule("/src/features/auto-wake/AutoWakeSettingsBlock.test.tsx");
-  const autoWakeBlockRes = autoWakeBlockMod.runAutoWakeSettingsBlockTests();
-  console.log(`PASS AutoWakeSettingsBlock.test.tsx (${autoWakeBlockRes.passed} groups)`);
+  const cronMod = await server.ssrLoadModule("/src/features/auto-wake/cron.test.ts");
+  console.log(`PASS cron.test.ts (${cronMod.runCronTests().passed} groups)`);
+  const autoWakeModelMod = await server.ssrLoadModule("/src/features/auto-wake/autoWakeModel.test.ts");
+  console.log(`PASS autoWakeModel.test.ts (${autoWakeModelMod.runAutoWakeModelTests().passed} groups)`);
+  const demoAutoWakeMod = await server.ssrLoadModule("/src/services/demo/autoWake.test.ts");
+  console.log(`PASS demo autoWake.test.ts (${demoAutoWakeMod.runDemoAutoWakeTests().passed} groups)`);
+  const autoWakeCardMod = await server.ssrLoadModule("/src/features/auto-wake/SeatAutoWakeCard.test.tsx");
+  console.log(`PASS SeatAutoWakeCard.test.tsx (${autoWakeCardMod.runSeatAutoWakeCardTests().passed} groups)`);
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);
   if (enKeys.length !== zhKeys.length) {

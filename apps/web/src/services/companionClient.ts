@@ -98,6 +98,10 @@ import {
   isCompanionWsFrame,
   isDeviceGrantList,
   isFourLedgers,
+  isCoinState,
+  isCollectMintResult,
+  isTreatRecord,
+  isTreatRecordList,
   isGuildSettings,
   isInterruptResponse,
   isQuotaHistoryPage,
@@ -107,7 +111,6 @@ import {
   isRewindPointList,
   isRewindResult,
   isNoContent,
-  isRewardEvent,
   isSearchPage,
   isSeatBriefing,
   isSeatInstance,
@@ -438,6 +441,16 @@ export function createCompanionClient(): DaemonClient {
   const send = async <R extends Route>(route: R, args: CallArgs<R>, validate: Guard<RouteResponse<R>>): Promise<RouteResponse<R>> =>
     (await call(route, args, validate)).body;
 
+  /** Coin replies that land after a credential or scope change never reach the store. */
+  const sendInScope = async <R extends Route>(route: R, args: CallArgs<R>, validate: Guard<RouteResponse<R>>): Promise<RouteResponse<R>> => {
+    const originScope = scopeGen;
+    const body = await send(route, args, validate);
+    if (disposed || originScope !== scopeGen) {
+      throw new DaemonClientError("CONFLICT", "Coin reply arrived after the session or scope changed");
+    }
+    return body;
+  };
+
   /** Pure fetch stamped with `originScope`: zero side effects before `refresher` accepts the response. */
   const fetchRawSnapshot = async () => {
     const originScope = scopeGen;
@@ -693,6 +706,8 @@ export function createCompanionClient(): DaemonClient {
       case "snapshot_refresh":
         refresher.refresh();
         refreshChat("history");
+        // Live events were skipped, so views that keep their own data (the coin state) reread it too.
+        emitter.emit({ kind: "desktop_resynced" });
         return;
       case "daemon_event":
         if (
@@ -1541,9 +1556,19 @@ export function createCompanionClient(): DaemonClient {
         { params: { taskId }, body: { expectedVersion, status, ...(claimSeatId !== null ? { claimedBySeatId: claimSeatId } : {}) } },
         isWhiteboardTask,
       ),
-    awardReward: (args) => send("POST /api/v1/rewards", { body: args }, isRewardEvent),
     getFourLedgers: () => send("GET /api/v1/ledgers", {}, isFourLedgers),
-    listRewardEvents: () => Promise.resolve([]),
+    getCoinState: () => sendInScope("GET /api/v1/coins", {}, isCoinState),
+    collectMint: () => sendInScope("POST /api/v1/coins/collect", {}, isCollectMintResult),
+    giveTreat: (request) =>
+      sendInScope("POST /api/v1/coins/treats", { body: { seatId: request.seatId, treat: request.treat, note: request.note ?? null } }, isTreatRecord),
+    undoTreat: (request) => sendInScope("POST /api/v1/coins/treats/undo", { body: request }, isCoinState),
+    listTreats: (seatId, limit) =>
+      sendInScope(
+        "GET /api/v1/seats/:seatId/treats",
+        { params: { seatId }, ...(limit !== undefined ? { query: new URLSearchParams({ limit: String(limit) }) } : {}) },
+        isTreatRecordList,
+      ),
+    setCampusPresence: (visible) => send("POST /api/v1/campus/presence", { body: { visible } }, isNoContent),
     pickPromptFiles: () => unsupported(TRANSPORT, "Native file selection"),
     takeDroppedPromptFiles: () => unsupported(TRANSPORT, "Native file drop paths"),
     addPromptAttachment: (file) => attachmentCall("POST", "/api/v1/attachments", isPromptAttachment, file),
@@ -1688,6 +1713,10 @@ export function createCompanionClient(): DaemonClient {
     applyBuildEdit: (edit) =>
       desktopAccessAvailable
         ? send("POST /api/v1/build/edit", { body: edit }, isBuildUndoEntry)
+        : unsupported(TRANSPORT, "Build Mode"),
+    importCampusLayout: (layout, maxCoins) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/build/import", { body: { layout, maxCoins } }, isBuildUndoEntry)
         : unsupported(TRANSPORT, "Build Mode"),
     undoBuildEdit: () =>
       desktopAccessAvailable

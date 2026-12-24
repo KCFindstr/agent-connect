@@ -17,7 +17,6 @@
 @import "./styles/gauge.css";
 @import "./styles/portrait.css";
 @import "./styles/overlays.css";
-@import "./styles/rewards.css";
 @import "./styles/motion.css";
 @import "./styles/theme-modern.css";
 @import "./styles/theme-cyberpunk.css";
@@ -76,6 +75,7 @@
   --color-family-claude: #f08a4b;
   --color-family-gpt: #5c7cfa;
   --color-family-grok: #c19a3a;
+  --color-family-deepseek: #3a8fd6;
 
   /* Lantern-evening dusk backdrop. */
   --color-dusk: #3a2a32;
@@ -99,6 +99,5 @@
   --animate-pcr-pulse-halo: pcr-pulse-halo 1.8s ease-in-out infinite;
   --animate-pcr-modal-pop: pcr-modal-pop 420ms var(--ease-pcr-out) both;
   --animate-pcr-drawer-slide: pcr-drawer-slide 380ms var(--ease-pcr-out) both;
-  --animate-pcr-reward-burst: pcr-reward-burst 2.4s var(--ease-pcr-out) both;
   --animate-pcr-spin: pcr-spin 0.9s linear infinite;
 }

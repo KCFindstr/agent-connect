@@ -37,6 +37,10 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
     case "seat_task_list_updated":
     case "btw_updated":
     case "seat_background_tasks_updated":
+    case "coins_updated":
+    case "coins_invalidated":
+    case "agent_outing":
+    case "treat_given":
       emitter.emit(event);
       return;
     case "seat_notice": {
@@ -128,6 +132,10 @@ export function fencedEventEpoch(event: DaemonEvent): number | null {
     case "seat_emote":
     case "seat_move_requested":
     case "agent_message_sent":
+    case "coins_updated":
+    case "coins_invalidated":
+    case "agent_outing":
+    case "treat_given":
       return event.daemonEpoch;
     default:
       return null;

@@ -2,11 +2,11 @@
 import type { ProjectPod, SeatInstance } from "@acr/shared-types";
 import {
   Activity,
-  Award,
   ClipboardList,
   FileCode2,
   FileDiff,
   FileText,
+  Gift,
   GitCompareArrows,
   MessageCircleQuestion,
   MessageSquare,
@@ -24,7 +24,7 @@ import { CharacterPortraitFrame, seatVisualFamily } from "../../ui";
 import type { WorkbenchTab, WorkbenchTabKind } from "./workbenchTypes";
 
 /** Tab kinds whose content belongs to one agent: they show the agent's mini avatar. */
-const AGENT_SCOPED: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["seat_chat", "changes", "subagents", "seat_profile", "seat_reward", "btw"]);
+const AGENT_SCOPED: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["seat_chat", "changes", "subagents", "seat_profile", "seat_treats", "btw"]);
 
 export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>> = {
   seat_chat: MessageSquare,
@@ -32,7 +32,7 @@ export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>>
   project_changes: GitCompareArrows,
   subagents: Users,
   seat_profile: User,
-  seat_reward: Award,
+  seat_treats: Gift,
   project_talk: MessagesSquare,
   whiteboard: ClipboardList,
   artifact: FileCode2,
@@ -82,8 +82,8 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
     case "seat_profile":
       label = `${seatName} · ${t("inspector.tab.profile")}`;
       break;
-    case "seat_reward":
-      label = `${seatName} · ${t("inspector.tab.reward")}`;
+    case "seat_treats":
+      label = `${seatName} · ${t("inspector.tab.treats")}`;
       break;
     case "project_talk":
       label = podName;

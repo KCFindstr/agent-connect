@@ -38,7 +38,7 @@ export function runWorkbenchShellTests(): { passed: number } {
   {
     const markup = renderToStaticMarkup(<InspectorQuickJumps seat={seedSeats()[0]!} runtime={null} paneKind="changes" />);
     assert((markup.match(/<button\b/g) ?? []).length === 5, "seat header has five quick jumps");
-    for (const label of ["Conversation", "Profile", "Subagents", "Changes", "Reward"]) {
+    for (const label of ["Conversation", "Profile", "Subagents", "Changes", "Treats"]) {
       assert(markup.includes(`aria-label="${label}"`), `seat header includes ${label}`);
     }
     assert(markup.includes('aria-label="Changes" title="Changes" aria-selected="true"'), "Changes is highlighted on the changes pane");
@@ -260,7 +260,7 @@ export function runWorkbenchShellTests(): { passed: number } {
         isWorkbenchViewAvailable("changes", { hasSeat: false, hasPod: true }),
       "project changes gates on hasPod rather than hasSeat",
     );
-    assert(WORKBENCH_EXTRA_TAB_VIEWS.map((meta) => meta.view).join() === "profile,subagents,seat_changes,reward", "tab + menu exposes all four non-chat seat views equally");
+    assert(WORKBENCH_EXTRA_TAB_VIEWS.map((meta) => meta.view).join() === "profile,subagents,seat_changes,treats", "tab + menu exposes all four non-chat seat views equally");
     assert(WORKBENCH_EXTRA_TAB_VIEWS.every(({ view }) => !isWorkbenchViewAvailable(view, { hasSeat: false, hasPod: true }) && isWorkbenchViewAvailable(view, { hasSeat: true, hasPod: false })), "extra seat views gate on hasSeat");
     assert(!isWorkbenchViewAvailable("project_talk", { hasSeat: true, hasPod: false }) && !isWorkbenchViewAvailable("whiteboard", { hasSeat: true, hasPod: false }) && !isWorkbenchViewAvailable("artifacts", { hasSeat: true, hasPod: false }), "pod views disable with no live pod");
     assert(

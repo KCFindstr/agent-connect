@@ -4,10 +4,11 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import type { ConnectionState, TransportMode } from "../../services";
-import { useActiveSeatCounts, useGuildCoins, useGuildStore, useUiStore } from "../../stores";
+import { useActiveSeatCounts, useCoinBalance, useGuildStore, useUiStore } from "../../stores";
 import type { JewelTone } from "../../ui";
 import { GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildTooltip, cssVars } from "../../ui";
 import { useFormatters } from "../shared/format";
+import { useAnimatedCount } from "../shared/useAnimatedCount";
 
 const CONNECTION_TONE: Readonly<Record<ConnectionState, JewelTone>> = {
   connected: "mint",
@@ -26,7 +27,8 @@ export function TopLeftGuildCrest(): ReactElement {
   const hydration = useGuildStore((state) => state.hydration);
   const rehydrate = useGuildStore((state) => state.rehydrate);
   const setStatsOpen = useUiStore((state) => state.setStatsOpen);
-  const coins = useGuildCoins();
+  const coins = useCoinBalance();
+  const shownCoins = useAnimatedCount(coins);
   const seats = useActiveSeatCounts();
   const showRetry = connectionState === "offline" || hydration === "error";
   const tone = hydration === "error" ? "rose" : connectionState === "connected" ? MODE_TONE[transportMode] : CONNECTION_TONE[connectionState];
@@ -78,8 +80,10 @@ export function TopLeftGuildCrest(): ReactElement {
           aria-label={`${t("hud.guildCoins")}: ${coins}`}
           onClick={() => setStatsOpen(true)}
           className="pcr-tabular shrink-0 max-lg:!px-1.5"
+          // Campus flies collected coins to this element.
+          data-coin-total-anchor=""
         >
-          {compact(coins)}
+          {compact(shownCoins)}
         </GuildButton>
       </GuildTooltip>
       <GuildBadge

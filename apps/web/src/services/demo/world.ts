@@ -1,5 +1,4 @@
 /** Mutable in-memory world backing the local sandbox (fresh deep copies of every seed). */
-import { DEFAULT_AUTO_WAKE_SETTINGS } from "@acr/shared-types";
 import type {
   ActivityWireEntry,
   CampusSnapshot,
@@ -7,7 +6,6 @@ import type {
   DeviceGrant,
   ProjectId,
   ProjectPod,
-  RewardEvent,
   SeatId,
 } from "@acr/shared-types";
 
@@ -18,10 +16,12 @@ import { deriveProjectWorkspace } from "../projectWorkspaces";
 import type { BuildUndoEntry, ChatEntry, ChatThreads, FourLedgersSnapshot, GuildSettings, WhiteboardSnapshot } from "../types";
 import { DEMO_ART_BRANCH, DEMO_BRANCH, DEMO_EPOCH, POD_ART, POD_CORE, nowIso } from "./constants";
 import { relocalizeDemoActivity, seedDemoActivity } from "./activity";
+import { syncDemoScheduledWakes } from "./autoWake";
 import { seedObjects, seedProjects, seedSeats, seedTiles, seedWalls } from "./seedCampus";
 import { seedChatThreads } from "./seedChat";
 import { seedCommandCatalogs } from "./seedCommands";
-import { seedDevices, seedLedgers, seedRewardEvents } from "./seedLedgers";
+import { createDemoCoinEconomy, type DemoCoinEconomy } from "./coins";
+import { seedDevices, seedLedgers } from "./seedLedgers";
 import { seedRuntimes } from "./seedRuntimes";
 import { seedWhiteboards } from "./seedWhiteboard";
 
@@ -33,8 +33,13 @@ export interface DemoWorld {
   chat: ChatThreads;
   catalogs: Record<SeatId, CommandCatalog>;
   whiteboards: Record<ProjectId, WhiteboardSnapshot>;
+  /**
+   * Highest Whiteboard seq handed out per project, as the daemon's sequence: never reused, even after
+   * a retraction (an undone treat) removes the newest post. Seeded from each seeded board's highest seq.
+   */
+  whiteboardSeqs: Map<ProjectId, number>;
   ledgers: FourLedgersSnapshot;
-  rewardEvents: RewardEvent[];
+  coins: DemoCoinEconomy;
   activity: ActivityWireEntry[];
   settings: GuildSettings;
   devices: DeviceGrant[];
@@ -62,7 +67,6 @@ export const DEMO_SETTINGS: GuildSettings = {
   defaultModels: {},
   preferredUserName: "",
   stayAwakeMinutes: 15,
-  autoWake: DEFAULT_AUTO_WAKE_SETTINGS,
 };
 
 /** Seeded branches for the starter pods; freshly founded pods start on `main`. */
@@ -90,23 +94,29 @@ function demoRepoFacts(world: DemoWorld, pod: ProjectPod): WorkspaceRepoFacts {
   return { gitBranch: demoGitBranch(pod.id), activeWorktreeCount };
 }
 
-/** Recompute every pod's `ProjectWorkspaceSummary` from the live projects, seats, boards, and ledgers. */
+/**
+ * Recompute every pod's `ProjectWorkspaceSummary` from the live projects, seats, boards, and ledgers,
+ * and each seat's next scheduled wake (both are derived on every snapshot read, like the daemon).
+ */
 export function syncProjectWorkspaces(world: DemoWorld, now: number = Date.now()): void {
   const sources = { snapshot: world.snapshot, whiteboards: world.whiteboards, usageSamples: world.ledgers.usageSamples, now };
   world.snapshot = {
     ...world.snapshot,
     projectWorkspaces: world.snapshot.projects.map((pod) => deriveProjectWorkspace(pod, sources, demoRepoFacts(world, pod))),
   };
+  syncDemoScheduledWakes(world, now);
 }
 
 export function createDemoWorld(locale: Locale = useLocaleStore.getState().locale): DemoWorld {
+  const objects = seedObjects(locale);
+  const whiteboards = seedWhiteboards(locale);
   const world: DemoWorld = {
     snapshot: {
       daemonEpoch: DEMO_EPOCH,
       schemaVersion: 2,
       tiles: seedTiles(),
       walls: seedWalls(),
-      objects: seedObjects(locale),
+      objects,
       projects: seedProjects(locale),
       seats: seedSeats(locale),
       runtimes: seedRuntimes(locale),
@@ -116,15 +126,21 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
     },
     chat: seedChatThreads(locale),
     catalogs: seedCommandCatalogs(locale),
-    whiteboards: seedWhiteboards(locale),
+    whiteboards,
+    whiteboardSeqs: new Map(
+      Object.values(whiteboards).map((board) => [
+        board.projectId,
+        Math.max(0, ...board.guildPosts.map((post) => post.seq), ...board.nativeProjectionPosts.map((post) => post.seq)),
+      ]),
+    ),
     ledgers: seedLedgers(),
-    rewardEvents: seedRewardEvents(locale),
     activity: seedDemoActivity(locale),
     settings: { ...DEMO_SETTINGS, locale },
     devices: seedDevices(locale),
     undoStack: [],
     undoOrphanedSnapshots: new Map(),
     userOwnedProjectFields: new Map(),
+    coins: createDemoCoinEconomy(objects),
   };
   syncProjectWorkspaces(world);
   return world;
@@ -153,7 +169,6 @@ export function relocalizeDemoWorld(world: DemoWorld, locale: Locale): ChatEntry
   const nextRuntimes = new Map(seedRuntimes(locale).map((item) => [item.seatId, item]));
   const nextChat = seedChatThreads(locale);
   const nextBoards = seedWhiteboards(locale);
-  const nextRewards = new Map(seedRewardEvents(locale).map((item) => [item.rewardId, item]));
   const nextDevices = new Map(seedDevices(locale).map((item) => [item.deviceId, item]));
 
   world.snapshot = {
@@ -245,7 +260,10 @@ export function relocalizeDemoWorld(world: DemoWorld, locale: Locale): ChatEntry
       ...existing,
       guildPosts: existing.guildPosts.map((post) => {
         const localized = guildById.get(post.postId);
-        return localized ? { ...post, authorLabel: localized.authorLabel, contentMd: localized.contentMd } : post;
+        if (!localized) return post;
+        // A seeded notice carries the user's (seeded, localized) note in its metadata.
+        const notice = localized.notice ? { notice: localized.notice } : {};
+        return { ...post, authorLabel: localized.authorLabel, contentMd: localized.contentMd, ...notice };
       }),
       nativeProjectionPosts: existing.nativeProjectionPosts.map((post) => {
         const localized = nativeById.get(post.postId);
@@ -263,10 +281,6 @@ export function relocalizeDemoWorld(world: DemoWorld, locale: Locale): ChatEntry
   }
 
   world.catalogs = seedCommandCatalogs(locale);
-  world.rewardEvents = world.rewardEvents.map((event) => {
-    const localized = nextRewards.get(event.rewardId);
-    return localized ? { ...event, note: localized.note } : event;
-  });
   world.activity = relocalizeDemoActivity(world.activity, locale);
   world.devices = world.devices.map((device) => {
     const localized = nextDevices.get(device.deviceId);
