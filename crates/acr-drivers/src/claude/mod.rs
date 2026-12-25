@@ -2251,7 +2251,7 @@ impl DriverSession for ClaudeSession {
     fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
         acr_core::runtime::PromptSteerOptions {
             supported: true,
-            files: false,
+            files: true,
         }
     }
 
@@ -2272,6 +2272,17 @@ impl DriverSession for ClaudeSession {
         request: DriverRequest,
     ) -> DriverResult<()> {
         self.send_prompt_with_files(expected_fence, request, &[], &[])
+            .await
+    }
+
+    async fn send_queued_steer_with_files(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
+    ) -> DriverResult<()> {
+        self.send_prompt_with_files(expected_fence, request, mentions, files)
             .await
     }
 
@@ -2385,9 +2396,14 @@ impl DriverSession for ClaudeSession {
             }
             other => other,
         };
-        if !files.is_empty() && !matches!(request, DriverRequest::StartTurn { .. }) {
+        if !files.is_empty()
+            && !matches!(
+                request,
+                DriverRequest::StartTurn { .. } | DriverRequest::SteerTurn { .. }
+            )
+        {
             return Err(DriverError::Unsupported(
-                "Claude attachments require a new turn".into(),
+                "Claude attachments require a prompt or steer turn".into(),
             ));
         }
         if let DriverRequest::StartTurn {
@@ -2444,7 +2460,7 @@ impl DriverSession for ClaudeSession {
                     format!("{prefix}{literal}")
                 };
 
-                let content = claude_attachment_content(content, files)?;
+                let content = claude_attachment_content(content, files, true)?;
 
                 // P1.2 + P1.8: Serialize StartTurn admission under `turn_dispatch_lock`!
                 let _turn_guard = self.turn_dispatch_lock.lock().await;
@@ -2551,13 +2567,15 @@ impl DriverSession for ClaudeSession {
                 child_handle,
                 ..
             } => {
-                // Validate expected_turn_id against active human turn (`P1.8`).
-                let mut norm = self.normalizer.lock().await;
-                if norm.active_human_turn_uuid.as_deref() != Some(expected_turn_id.as_str()) {
-                    return Err(DriverError::StaleTurn {
-                        expected: expected_turn_id,
-                        active: norm.active_human_turn_uuid.clone(),
-                    });
+                // Validate expected_turn_id against active human turn (`P1.8`) before file I/O.
+                {
+                    let norm = self.normalizer.lock().await;
+                    if norm.active_human_turn_uuid.as_deref() != Some(expected_turn_id.as_str()) {
+                        return Err(DriverError::StaleTurn {
+                            expected: expected_turn_id,
+                            active: norm.active_human_turn_uuid.clone(),
+                        });
+                    }
                 }
                 // P1.15: Apply `compose_literal_prompt` on steer paths too!
                 let literal_steer =
@@ -2568,6 +2586,17 @@ impl DriverSession for ClaudeSession {
                     }
                     _ => literal_steer,
                 };
+                // Read & encode staged attachments outside the normalizer lock (matching StartTurn).
+                // Mid-turn steer keeps native image blocks, while PDFs fall back to attachment paths
+                // because Claude Code CLI silently drops base64 `document` blocks sent mid-turn.
+                let content = claude_attachment_content(steer_text, files, false)?;
+                let mut norm = self.normalizer.lock().await;
+                if norm.active_human_turn_uuid.as_deref() != Some(expected_turn_id.as_str()) {
+                    return Err(DriverError::StaleTurn {
+                        expected: expected_turn_id,
+                        active: norm.active_human_turn_uuid.clone(),
+                    });
+                }
                 let msg_uuid = Uuid::new_v4().to_string();
                 norm.in_flight_human_uuids
                     .insert(msg_uuid.clone(), client_request_id);
@@ -2578,7 +2607,7 @@ impl DriverSession for ClaudeSession {
                         kind: "user",
                         message: ClaudeUserInner {
                             role: "user",
-                            content: json!(steer_text),
+                            content,
                         },
                         parent_tool_use_id: None,
                         uuid: msg_uuid.clone(),
@@ -3548,7 +3577,11 @@ mod project_settings_tests {
     }
 }
 
-fn claude_attachment_content(mut text: String, files: &[crate::PromptFile]) -> DriverResult<Value> {
+fn claude_attachment_content(
+    mut text: String,
+    files: &[crate::PromptFile],
+    allow_native_documents: bool,
+) -> DriverResult<Value> {
     use acr_core::attachments::{HandedOver, CLAUDE_IMAGE_BASE64_LIMIT, FILE_LIMIT};
     use acr_core::policy::AttachmentKind;
     use base64::Engine as _;
@@ -3572,7 +3605,7 @@ fn claude_attachment_content(mut text: String, files: &[crate::PromptFile]) -> D
             {
                 Some("image")
             }
-            (AttachmentKind::Pdf, "application/pdf") => Some("document"),
+            (AttachmentKind::Pdf, "application/pdf") if allow_native_documents => Some("document"),
             _ => None,
         };
         if let Some(kind) =
@@ -3621,21 +3654,364 @@ mod attachment_frame_tests {
             dir.file("report.pdf", b"%PDF-1.5", HandedOver::Native),
         ];
         assert_eq!(
-            claude_attachment_content("Read these".into(), &files).unwrap(),
+            claude_attachment_content("Read these".into(), &files, true).unwrap(),
             json!([
                 {"type":"text","text":format!("Read these\nAttachment: notes.txt, text/plain, {}", files[0].path.display())},
                 {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}},
                 {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjU="}}
             ])
         );
+        assert_eq!(
+            claude_attachment_content("Read these".into(), &files, false).unwrap(),
+            json!([
+                {"type":"text","text":format!(
+                    "Read these\nAttachment: notes.txt, text/plain, {}\nAttachment: report.pdf, application/pdf, {}",
+                    files[0].path.display(),
+                    files[2].path.display()
+                )},
+                {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}
+            ])
+        );
         let mut oversized = dir.file("large.png", b"GIF89a", HandedOver::Native);
         oversized.file.size_bytes = 25 * 1024 * 1024;
         assert_eq!(
-            claude_attachment_content(String::new(), &[oversized]).unwrap(),
+            claude_attachment_content(String::new(), &[oversized], true).unwrap(),
             json!(format!(
                 "\nAttachment: large.png, image/gif, {}",
                 dir.0.join("large.png").display()
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_queued_steer_sends_image_blocks_falls_back_pdf_to_path_and_keeps_plain_text_identical() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = TempDir::create();
+        let mixed_files = [
+            dir.file("notes.txt", b"notes", HandedOver::Path),
+            dir.file("picture.gif", b"GIF89a", HandedOver::Native),
+            dir.file("report.pdf", b"%PDF-1.5", HandedOver::Native),
+        ];
+        let image_only = [dir.file("only.gif", b"GIF89a", HandedOver::Native)];
+        let expected_notes_path = mixed_files[0].path.display().to_string();
+        let expected_pdf_path = mixed_files[2].path.display().to_string();
+
+        let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            let mut user_frames = Vec::new();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg.get("type").and_then(Value::as_str) {
+                    Some("control_request") => {
+                        let req_id = msg["request_id"].as_str().unwrap();
+                        let subtype = msg["request"]["subtype"].as_str().unwrap();
+                        let body = match subtype {
+                            "initialize" => json!({
+                                "commands": [],
+                                "models": [],
+                                "current_permission_mode": "manual"
+                            }),
+                            "mcp_status" => json!({ "mcpServers": [] }),
+                            _ => json!({}),
+                        };
+                        let resp = json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": req_id,
+                                "response": body,
+                            }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    Some("user") => {
+                        let uuid = msg["uuid"].as_str().unwrap().to_string();
+                        let content = msg["message"]["content"].clone();
+                        user_frames.push(msg);
+                        if user_frames.len() == 1 {
+                            for frame in [
+                                json!({
+                                    "type": "command_lifecycle",
+                                    "command_uuid": uuid,
+                                    "state": "started",
+                                    "session_id": "sess-steer-files"
+                                }),
+                                json!({
+                                    "type": "system",
+                                    "subtype": "init",
+                                    "session_id": "sess-steer-files",
+                                    "cwd": "/tmp/claude-steer-files",
+                                    "model": "claude-sonnet-5-5",
+                                    "claude_code_version": "2.1.346",
+                                    "permissionMode": "default",
+                                    "mcp_servers": []
+                                }),
+                                json!({
+                                    "type": "user",
+                                    "session_id": "sess-steer-files",
+                                    "parent_tool_use_id": null,
+                                    "uuid": uuid,
+                                    "isReplay": true,
+                                    "message": { "role": "user", "content": content }
+                                }),
+                            ] {
+                                writer
+                                    .write_all(format!("{frame}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                        } else {
+                            let replay = json!({
+                                "type": "user",
+                                "session_id": "sess-steer-files",
+                                "parent_tool_use_id": null,
+                                "uuid": uuid,
+                                "isReplay": true,
+                                "message": { "role": "user", "content": content }
+                            });
+                            writer
+                                .write_all(format!("{replay}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            if user_frames.len() == 5 {
+                                for frame in [
+                                    json!({
+                                        "type": "assistant",
+                                        "session_id": "sess-steer-files",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [{ "type": "text", "text": "Saw all steers" }]
+                                        }
+                                    }),
+                                    json!({
+                                        "type": "result",
+                                        "subtype": "success",
+                                        "is_error": false,
+                                        "session_id": "sess-steer-files",
+                                        "result": "Saw all steers"
+                                    }),
+                                ] {
+                                    writer
+                                        .write_all(format!("{frame}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            user_frames
+        });
+
+        let req = DriverLaunchRequest {
+            seat_id: "seat-claude-steer-files".into(),
+            connection_id: "conn-claude-steer-files".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness: HarnessKind::ClaudeCode,
+            canonical_cwd: "/tmp/claude-steer-files".into(),
+            trust_profile: TrustProfile::Untrusted,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            model_slug: "claude-sonnet-5-5".into(),
+            effort: None,
+            world_skill_dir: None,
+            mcp_config_path: None,
+            resume_binding: None,
+            port_base: 4991,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = ClaudeCodeDriver::new()
+            .spawn_with_duplex(req, "2.1.346".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn claude duplex");
+
+        assert_eq!(
+            session.prompt_steer_options(),
+            acr_core::runtime::PromptSteerOptions {
+                supported: true,
+                files: true,
+            }
+        );
+
+        let fence = session.fence().clone();
+        // StartTurn still encodes PDFs as native base64 `document` blocks.
+        session
+            .send_prompt_with_files(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "req-lead".into(),
+                    prompt_text: "Start working".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &mixed_files[2..3],
+            )
+            .await
+            .expect("start lead turn");
+
+        let turn_id = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                if let DriverEvent::TurnAcknowledged { turn_id, .. } = ev.event {
+                    return turn_id;
+                }
+            }
+            panic!("missing TurnAcknowledged");
+        })
+        .await
+        .expect("ack timeout");
+
+        // 1) Plain-text steer remains a plain string payload.
+        session
+            .send_queued_steer_with_files(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-plain".into(),
+                    expected_turn_id: turn_id.clone(),
+                    input_text: "Stay focused".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &[],
+            )
+            .await
+            .expect("plain-text steer");
+
+        // 2) Mixed attachment steer keeps base64 image blocks while falling back text and PDF to paths.
+        session
+            .send_queued_steer_with_files(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-mixed".into(),
+                    expected_turn_id: turn_id.clone(),
+                    input_text: "Check these".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &mixed_files,
+            )
+            .await
+            .expect("mixed-attachment steer");
+
+        // 3) PDF-only steer falls back to a plain string carrying the attachment path (no `document` block).
+        session
+            .send_queued_steer_with_files(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-pdf-only".into(),
+                    expected_turn_id: turn_id.clone(),
+                    input_text: "Read PDF".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &mixed_files[2..3],
+            )
+            .await
+            .expect("pdf-only steer");
+
+        // 4) Image-only steer (no text) sends only the image block without an empty text block.
+        session
+            .send_queued_steer_with_files(
+                &fence,
+                DriverRequest::SteerTurn {
+                    client_request_id: "steer-image-only".into(),
+                    expected_turn_id: turn_id.clone(),
+                    input_text: String::new(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &image_only,
+            )
+            .await
+            .expect("image-only steer");
+
+        // Non-prompt/non-steer requests still refuse attachments.
+        let rejected = session
+            .send_prompt_with_files(
+                &fence,
+                DriverRequest::InterruptTurn {
+                    correlation_id: Some("int-1".into()),
+                    turn_id: Some(turn_id.clone()),
+                    target_thread: ThreadScope::Lead,
+                    child_thread_lineage: Vec::new(),
+                },
+                &[],
+                &image_only,
+            )
+            .await;
+        assert!(
+            matches!(rejected, Err(DriverError::Unsupported(_))),
+            "non-steer/non-start request with files must be rejected: {rejected:?}"
+        );
+
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                if let DriverEvent::TurnTerminal {
+                    turn_id: settled,
+                    outcome: TurnOutcome::Completed,
+                } = ev.event
+                {
+                    return settled;
+                }
+            }
+            panic!("missing TurnTerminal(Completed)");
+        })
+        .await
+        .expect("turn terminal timeout");
+        assert_eq!(completed, turn_id);
+
+        drop(session);
+        let user_frames = server.await.expect("duplex server joined");
+        assert_eq!(user_frames.len(), 5);
+        assert_eq!(
+            user_frames[0]["message"]["content"],
+            json!([
+                {"type":"text","text":"Start working"},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjU="}}
+            ])
+        );
+        assert_eq!(user_frames[1]["message"]["content"], json!("Stay focused"));
+        assert_eq!(
+            user_frames[2]["message"]["content"],
+            json!([
+                {"type":"text","text":format!(
+                    "Check these\nAttachment: notes.txt, text/plain, {expected_notes_path}\nAttachment: report.pdf, application/pdf, {expected_pdf_path}"
+                )},
+                {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}
+            ])
+        );
+        assert_eq!(
+            user_frames[3]["message"]["content"],
+            json!(format!(
+                "Read PDF\nAttachment: report.pdf, application/pdf, {expected_pdf_path}"
+            ))
+        );
+        assert_eq!(
+            user_frames[4]["message"]["content"],
+            json!([
+                {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}
+            ])
         );
     }
 
