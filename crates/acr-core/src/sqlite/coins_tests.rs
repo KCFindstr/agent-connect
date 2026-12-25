@@ -9,7 +9,7 @@ use super::*;
 use crate::coins::{
     ArcadePlayStyle, GiftKind, GiveTreatRequest, TreatKind, COIN_MINT_ASSET_ID, COIN_MINT_OBJECT_ID,
 };
-use crate::domain::{StationKind, TownObject};
+use crate::domain::{StationKind, TownObject, TownTile, TownWall, WallSide};
 use crate::policy::Principal;
 use crate::settings::{BuildEditRequest, GuildSettings};
 
@@ -836,4 +836,180 @@ async fn arcade_scores_keep_each_machines_top_five_and_each_agents_best() {
         .find(|career| career.seat_id == "seat-gpt-lead")
         .unwrap();
     assert_eq!(gpt.arcade_best, Some(100));
+}
+
+#[tokio::test]
+async fn priced_floor_and_wall_charge_per_copy_use_spares_refund_on_undo_and_stay_free_in_creative()
+{
+    let store = memory_store().await;
+    assert_eq!(balance(&store).await, 3600);
+    assert_eq!(ownership(&store, "tile_accent").await, (0, 0, 0));
+    assert_eq!(ownership(&store, "wall_brick").await, (0, 0, 0));
+    assert_eq!(ownership(&store, "wall_garden").await, (0, 0, 0));
+
+    let paint_tile = |gx: i32, gz: i32, kind: &str| BuildEditRequest::SetTile {
+        tile: TownTile {
+            gx,
+            gz,
+            tile_kind: kind.into(),
+            variant: None,
+        },
+    };
+    let paint_wall = |side: WallSide, slot: i32, style: &str| BuildEditRequest::SetWall {
+        wall: TownWall {
+            side,
+            slot,
+            style: style.into(),
+        },
+    };
+
+    // Default floors and walls stay free.
+    for edit in [
+        paint_tile(0, 0, "tile_stone"),
+        paint_tile(0, 0, "tile_wood"),
+        paint_wall(WallSide::Nw, 0, "wall_wood"),
+        paint_wall(WallSide::Ne, 0, "wall_window"),
+    ] {
+        let entry = store.apply_build_edit(edit).await.unwrap();
+        assert_eq!(entry.coins_spent, None);
+    }
+    assert_eq!(balance(&store).await, 3600);
+
+    // Batch-painting 2 `tile_accent` tiles charges 2 * 20 = 40.
+    let first_accent = store
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: "Accent strip".into(),
+            edits: vec![
+                paint_tile(1, 1, "tile_accent"),
+                paint_tile(2, 1, "tile_accent"),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_accent.coins_spent, Some(40));
+    assert_eq!(balance(&store).await, 3560);
+    assert_eq!(ownership(&store, "tile_accent").await, (2, 2, 0));
+
+    // Painting 1 tile back to wood does not refund; it becomes 1 spare.
+    store
+        .apply_build_edit(paint_tile(2, 1, "tile_wood"))
+        .await
+        .unwrap();
+    assert_eq!(balance(&store).await, 3560);
+    assert_eq!(ownership(&store, "tile_accent").await, (2, 1, 1));
+
+    // Painting 2 new accent tiles consumes the 1 spare free and buys 1 more (20).
+    let more_accent = store
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: "More accent".into(),
+            edits: vec![
+                paint_tile(2, 1, "tile_accent"),
+                paint_tile(3, 1, "tile_accent"),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(more_accent.coins_spent, Some(20));
+    assert_eq!(balance(&store).await, 3540);
+    assert_eq!(ownership(&store, "tile_accent").await, (3, 3, 0));
+
+    // Undoing that edit refunds 20 and returns to 2 owned / 1 placed / 1 spare.
+    store.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(balance(&store).await, 3560);
+    assert_eq!(ownership(&store, "tile_accent").await, (2, 1, 1));
+
+    // Painting 2 `wall_brick` segments charges 2 * 100 = 200; painting 1 `wall_garden` charges 150.
+    let brick_1 = store
+        .apply_build_edit(paint_wall(WallSide::Ne, 1, "wall_brick"))
+        .await
+        .unwrap();
+    assert_eq!(brick_1.coins_spent, Some(100));
+    let brick_2 = store
+        .apply_build_edit(paint_wall(WallSide::Nw, 2, "wall_brick"))
+        .await
+        .unwrap();
+    assert_eq!(brick_2.coins_spent, Some(100));
+    assert_eq!(ownership(&store, "wall_brick").await, (2, 2, 0));
+    let garden_1 = store
+        .apply_build_edit(paint_wall(WallSide::Ne, 3, "wall_garden"))
+        .await
+        .unwrap();
+    assert_eq!(garden_1.coins_spent, Some(150));
+    assert_eq!(balance(&store).await, 3210);
+    assert_eq!(ownership(&store, "wall_garden").await, (1, 1, 0));
+
+    // Undoing `wall_garden` refunds 150 and drops owned back to 0.
+    store.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(balance(&store).await, 3360);
+    assert_eq!(ownership(&store, "wall_garden").await, (0, 0, 0));
+
+    // Creative Mode paints `wall_garden` free without granting ownership; turning Creative off
+    // does not retroactively charge on unrelated edits.
+    store
+        .save_guild_settings(&GuildSettings {
+            creative_unlock_all: true,
+            ..GuildSettings::default()
+        })
+        .await
+        .unwrap();
+    let creative_garden = store
+        .apply_build_edit(paint_wall(WallSide::Ne, 3, "wall_garden"))
+        .await
+        .unwrap();
+    assert_eq!(creative_garden.coins_spent, None);
+    assert_eq!(ownership(&store, "wall_garden").await, (0, 1, 0));
+    store
+        .save_guild_settings(&GuildSettings {
+            creative_unlock_all: false,
+            ..GuildSettings::default()
+        })
+        .await
+        .unwrap();
+    let unrelated = store
+        .apply_build_edit(paint_tile(0, 1, "tile_stone"))
+        .await
+        .unwrap();
+    assert_eq!(unrelated.coins_spent, None);
+    assert_eq!(balance(&store).await, 3360);
+
+    // Layout import adds 1 new `wall_brick` (100) and 2 new `tile_accent` (1 spare + 1 bought = 20),
+    // totalling 120, and enforces `max_coins`.
+    let mut layout = store.export_campus_layout().await.unwrap();
+    for tile in &mut layout.tiles {
+        if (tile.gx, tile.gz) == (2, 1) || (tile.gx, tile.gz) == (3, 1) {
+            tile.tile_kind = "tile_accent".into();
+        }
+    }
+    layout.walls.push(TownWall {
+        side: WallSide::Nw,
+        slot: 1,
+        style: "wall_brick".into(),
+    });
+    let repriced = store
+        .import_campus_layout_authorized(&Principal::Desktop, &layout, 119)
+        .await
+        .unwrap_err();
+    assert_eq!(rejection_code(repriced), RejectionCode::PriceChanged);
+    assert_eq!(balance(&store).await, 3360);
+
+    let imported = store
+        .import_campus_layout_authorized(&Principal::Desktop, &layout, 120)
+        .await
+        .unwrap();
+    assert_eq!(imported.coins_spent, Some(120));
+    assert_eq!(balance(&store).await, 3240);
+    assert_eq!(ownership(&store, "tile_accent").await, (3, 3, 0));
+    assert_eq!(ownership(&store, "wall_brick").await, (3, 3, 0));
+
+    // Insufficient coins on a priced wall leaves room and balance intact.
+    sqlx::query("UPDATE coin_accounts SET balance = 50 WHERE account_id = 'guild'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let err = store
+        .apply_build_edit(paint_wall(WallSide::Nw, 4, "wall_garden"))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection_code(err), RejectionCode::InsufficientCoins);
+    assert_eq!(balance(&store).await, 50);
 }

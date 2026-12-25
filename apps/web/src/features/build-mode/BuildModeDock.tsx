@@ -37,7 +37,7 @@ import type { LucideIcon } from "lucide-react";
 import type { ChangeEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CampusSnapshot } from "@acr/shared-types";
-import { COIN_MINT_ASSET_ID } from "@acr/shared-types";
+import { COIN_MINT_ASSET_ID, furniturePrice } from "@acr/shared-types";
 
 import { useMintPendingNow } from "../../campus/coins/coinSelectors";
 import { furnitureActionFor } from "../../campus/functionalFurniture";
@@ -114,7 +114,7 @@ function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: Guil
   );
 }
 
-/** What one more copy costs: "Free", "1 spare", or the price (rose with the shortfall when it can't be paid). */
+/** What one more copy costs: "Free", "1 spare", or the price (rose when short). */
 function PriceTag({ price }: { price: CatalogPrice }): ReactElement {
   const { t } = useI18n();
   const { compact } = useFormatters();
@@ -347,7 +347,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
     return new Map(
       ROOM_PRESETS.map((preset) => {
         const plan = planRoomPreset(preset.id, snapshot, preset.id, undefined, manualFloorPoints, furnitureManifest);
-        return [preset.id, layoutPlanCost(plan.edits, snapshot.objects, furnitureOwnership, pricingCreative)] as const;
+        return [preset.id, layoutPlanCost(plan.edits, snapshot, furnitureOwnership, pricingCreative)] as const;
       }),
     );
   }, [layoutsOpen, snapshot, furnitureOwnership, pricingCreative]);
@@ -387,7 +387,14 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       const label = t("build.expand.batchLabel", { step: expandStep });
       const planned: { value: ReturnType<typeof planRoomExpansion> | null } = { value: null };
       const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
-        const nextPlan = planRoomExpansion(liveSnapshot.tiles, direction, expandStep);
+        const liveCreative = confirmedCreative(useGuildStore.getState());
+        const nextPlan = planRoomExpansion(
+          liveSnapshot.tiles,
+          direction,
+          expandStep,
+          "tile_wood",
+          (kind) => liveCreative || furniturePrice(kind) <= 0,
+        );
         planned.value = nextPlan;
         if (!nextPlan.ok) return null;
         return { label, chunks: nextPlan.chunks };

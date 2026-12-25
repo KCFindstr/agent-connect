@@ -418,22 +418,52 @@ export function planRoomPreset(
 }
 
 /**
- * Coins a planned layout batch costs, as the daemon charges it: copies the batch removes become spares,
- * spares are used first, and the rest is one total. Creative Mode places everything free.
+ * Coins a planned layout batch costs, as the daemon charges it: removed copies become spares,
+ * spares are used first, net added priced floor tiles and wall segments use spares first then pay
+ * per copy, and the rest is one total. Creative Mode places everything free.
  */
 export function layoutPlanCost(
   edits: readonly BuildEditRequest[],
-  objects: readonly TownObject[],
+  room: Pick<CampusSnapshot, "objects" | "tiles" | "walls">,
   furniture: readonly FurnitureOwnership[],
   creative: boolean,
 ): number {
   if (creative) return 0;
   const spares = new Map(furniture.map((entry) => [entry.assetId, entry.spares]));
-  const byId = new Map(objects.map((object) => [object.id, object]));
+  const byId = new Map(room.objects.map((object) => [object.id, object]));
+  const tiles = new Map(room.tiles.map((tile) => [`${tile.gx},${tile.gz}`, tile.tileKind]));
+  const walls = new Map((room.walls ?? []).map((wall) => [`${wall.side}:${wall.slot}`, wall.style]));
+  const surfaceCounts = (): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const kind of tiles.values()) {
+      if (furniturePrice(kind) > 0) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    }
+    for (const style of walls.values()) {
+      if (furniturePrice(style) > 0) counts.set(style, (counts.get(style) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const surfacesBefore = surfaceCounts();
   let total = 0;
   const visit = (edit: BuildEditRequest): void => {
     if (edit.kind === "batch") {
       edit.edits.forEach(visit);
+      return;
+    }
+    if (edit.kind === "set_tile") {
+      tiles.set(`${edit.tile.gx},${edit.tile.gz}`, edit.tile.tileKind);
+      return;
+    }
+    if (edit.kind === "remove_tile") {
+      tiles.delete(`${edit.gx},${edit.gz}`);
+      return;
+    }
+    if (edit.kind === "set_wall") {
+      walls.set(`${edit.wall.side}:${edit.wall.slot}`, edit.wall.style);
+      return;
+    }
+    if (edit.kind === "remove_wall") {
+      walls.delete(`${edit.side}:${edit.slot}`);
       return;
     }
     if (edit.kind === "remove_object") {
@@ -451,5 +481,11 @@ export function layoutPlanCost(
     else total += price;
   };
   edits.forEach(visit);
+  for (const [styleId, afterCount] of surfaceCounts()) {
+    const added = afterCount - (surfacesBefore.get(styleId) ?? 0);
+    if (added <= 0) continue;
+    const copies = added - (spares.get(styleId) ?? 0);
+    if (copies > 0) total += copies * furniturePrice(styleId);
+  }
   return total;
 }

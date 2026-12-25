@@ -204,5 +204,46 @@ export function runDemoCoinTests(): { passed: number } {
     passed += 1;
   }
 
+  // Priced floor (`tile_accent`: 20) and non-default walls (`wall_brick`: 100, `wall_garden`: 150) follow per-copy & spare rules.
+  {
+    const plainRoom: CampusSnapshot = {
+      ...snapshot,
+      tiles: snapshot.tiles.map((tile) => ({ ...tile, tileKind: "tile_wood" })),
+      walls: [],
+    };
+    const economy = createDemoCoinEconomy(plainRoom.objects, 0, plainRoom.tiles, plainRoom.walls);
+    economy.trays.clear();
+    const batchAccent: BuildEditRequest = {
+      kind: "batch",
+      label: "Accent",
+      edits: [
+        { kind: "set_tile", tile: { gx: 0, gz: 0, tileKind: "tile_accent", variant: null } },
+        { kind: "set_tile", tile: { gx: 1, gz: 0, tileKind: "tile_accent", variant: null } },
+      ],
+    };
+    const twoAccents = settle(economy, plainRoom, batchAccent, false);
+    assert(twoAccents.purchase.coins === 40 && balanceOf(economy) === 3_560, "2 accent tiles cost 40");
+    const removedOne = settle(economy, twoAccents.snapshot, { kind: "set_tile", tile: { gx: 1, gz: 0, tileKind: "tile_wood", variant: null } }, false);
+    assert(removedOne.purchase.coins === 0 && demoCoinState(economy, removedOne.snapshot, 0).furniture.find((f) => f.assetId === "tile_accent")?.spares === 1, "painted-over accent tile becomes 1 spare");
+    const reusedSpare = settle(economy, removedOne.snapshot, { kind: "set_tile", tile: { gx: 2, gz: 0, tileKind: "tile_accent", variant: null } }, false);
+    assert(reusedSpare.purchase.coins === 0 && balanceOf(economy) === 3_560, "painting with a spare is free");
+
+    const brick = settle(economy, reusedSpare.snapshot, { kind: "set_wall", wall: { side: "ne", slot: 0, style: "wall_brick" } }, false);
+    assert(brick.purchase.coins === 100 && balanceOf(economy) === 3_460, "brick wall costs 100");
+    const creativeGarden = settle(economy, brick.snapshot, { kind: "set_wall", wall: { side: "nw", slot: 0, style: "wall_garden" } }, true);
+    assert(creativeGarden.purchase.coins === 0 && (economy.owned.get("wall_garden") ?? 0) === 0, "Creative wall is free and unowned");
+
+    economy.balance = 100;
+    rejects(
+      () => settle(economy, creativeGarden.snapshot, { kind: "set_wall", wall: { side: "ne", slot: 1, style: "wall_garden" } }, false),
+      "INSUFFICIENT_COINS",
+      "garden wall (150) rejected with 100 left",
+    );
+
+    refundDemoPurchase(economy, brick.purchase);
+    assert(balanceOf(economy) === 200 && (economy.owned.get("wall_brick") ?? 0) === 0, "undo refunds brick wall and lowers owned");
+    passed += 1;
+  }
+
   return { passed };
 }

@@ -28,8 +28,8 @@ use crate::store::{
 
 use super::causal::start_of_utc_day_ms;
 use super::coins::{
-    priced_creative_flags_tx, refund_furniture_tx, settle_furniture_tx, FurniturePurchase,
-    PricedCopies, SPEND,
+    priced_before_edit_tx, refund_furniture_tx, settle_furniture_tx, FurniturePurchase,
+    PricedBeforeEdit, SPEND,
 };
 use super::devices::{load_guild_settings_from, verify_coin_spender_tx};
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
@@ -1462,9 +1462,9 @@ impl StoredBuildUndoPayload {
 /// Creative Mode and the priced copies placed before a forward build edit.
 async fn furniture_before_edit_tx(
     conn: &mut SqliteConnection,
-) -> CoreResult<(PricedCopies, bool)> {
+) -> CoreResult<(PricedBeforeEdit, bool)> {
     let creative_mode = load_guild_settings_from(conn).await?.creative_unlock_all;
-    Ok((priced_creative_flags_tx(conn).await?, creative_mode))
+    Ok((priced_before_edit_tx(conn).await?, creative_mode))
 }
 
 async fn capture_prior_orphaned_at_tx(

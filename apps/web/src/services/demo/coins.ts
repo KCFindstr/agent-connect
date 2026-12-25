@@ -13,6 +13,8 @@ import type {
   MintShare,
   SeatId,
   TownObject,
+  TownTile,
+  TownWall,
   TreatKind,
   TreatRecord,
 } from "@acr/shared-types";
@@ -63,12 +65,33 @@ function placedPaid(objects: readonly TownObject[]): Map<string, number> {
   return counts;
 }
 
+/** Counts of placed priced floor tiles and wall segments, keyed by style ID. */
+function placedSurfaces(tiles: readonly TownTile[], walls: readonly TownWall[] = []): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const tile of tiles) {
+    if (furniturePrice(tile.tileKind) > 0) counts.set(tile.tileKind, (counts.get(tile.tileKind) ?? 0) + 1);
+  }
+  for (const wall of walls) {
+    if (furniturePrice(wall.style) > 0) counts.set(wall.style, (counts.get(wall.style) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** Seeds the welcome gift, a little history, and ownership of everything already placed (it stays free). */
-export function createDemoCoinEconomy(objects: readonly TownObject[], nowMs = Date.now()): DemoCoinEconomy {
+export function createDemoCoinEconomy(
+  objects: readonly TownObject[],
+  nowMs = Date.now(),
+  tiles: readonly TownTile[] = [],
+  walls: readonly TownWall[] = [],
+): DemoCoinEconomy {
   const at = (agoMs: number): string => new Date(nowMs - agoMs).toISOString();
   const seedTreat = (id: string, seatId: SeatId, treat: TreatKind, agoMs: number): TreatRecord => ({
     treatId: id, seatId, treat, coins: treatPrice(treat), note: null, createdAt: at(agoMs), undoUntilMs: null,
   });
+  const owned = placedPaid(objects);
+  for (const [styleId, count] of placedSurfaces(tiles, walls)) {
+    owned.set(styleId, (owned.get(styleId) ?? 0) + count);
+  }
   return {
     balance: COIN_ECONOMY.welcomeGift,
     trays: new Map([
@@ -76,7 +99,7 @@ export function createDemoCoinEconomy(objects: readonly TownObject[], nowMs = Da
       [SEAT_CLAUDE, { pending: 140, minted: 7_310 }],
       [SEAT_GPT, { pending: 60, minted: 3_980 }],
     ]),
-    owned: placedPaid(objects),
+    owned,
     purses: new Map([[SEAT_GEMINI, 1_450], [SEAT_CLAUDE, 3_850], [SEAT_GPT, 520]]),
     treats: [
       seedTreat("treat-seed-4", SEAT_GPT, "headpat", 2 * 60_000),
@@ -145,6 +168,9 @@ export function demoCoinState(economy: DemoCoinEconomy, snapshot: CampusSnapshot
   accrueDemoMint(economy, snapshot, nowMs);
   const rates = demoMintRates(snapshot);
   const paid = placedPaid(snapshot.objects);
+  for (const [styleId, count] of placedSurfaces(snapshot.tiles, snapshot.walls)) {
+    paid.set(styleId, (paid.get(styleId) ?? 0) + count);
+  }
   const careers: AgentCareer[] = snapshot.seats.map((seat) => {
     const treats = emptyTreatCounts();
     let lastTreatAt: string | null = null;
@@ -177,7 +203,8 @@ export function demoCoinState(economy: DemoCoinEconomy, snapshot: CampusSnapshot
       objectId: snapshot.objects.find((object) => object.assetId === COIN_MINT_ASSET_ID)?.id ?? null,
       level: 1,
     },
-    furniture: [...economy.owned.entries()].map(([assetId, owned]) => {
+    furniture: Object.keys(COIN_ECONOMY.furniturePrices).map((assetId) => {
+      const owned = economy.owned.get(assetId) ?? 0;
       const placed = paid.get(assetId) ?? 0;
       return { assetId, owned, placedPaid: placed, spares: Math.max(0, owned - placed) };
     }),
@@ -274,6 +301,20 @@ export function settleDemoFurniture(
     for (let copy = economy.owned.get(assetId) ?? 0; copy < placed; copy += 1) {
       bought.push(assetId);
       coins += furniturePrice(assetId);
+    }
+  }
+  if (!creative) {
+    const surfacesBefore = placedSurfaces(before.tiles, before.walls);
+    for (const [styleId, afterCount] of placedSurfaces(after.tiles, after.walls)) {
+      const beforeCount = surfacesBefore.get(styleId) ?? 0;
+      const added = afterCount - beforeCount;
+      if (added <= 0) continue;
+      const spares = Math.max(0, (economy.owned.get(styleId) ?? 0) - beforeCount);
+      const copies = added - spares;
+      for (let i = 0; i < copies; i += 1) {
+        bought.push(styleId);
+        coins += furniturePrice(styleId);
+      }
     }
   }
   if (maxCoins !== undefined && coins > maxCoins) {

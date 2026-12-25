@@ -580,7 +580,10 @@ mod tests {
     fn economy_numbers_load_from_the_shared_json() {
         let economy = economy();
         assert_eq!(economy.mint_asset_id, COIN_MINT_ASSET_ID);
-        assert_eq!(economy.furniture_prices.len(), 17);
+        assert_eq!(economy.furniture_prices.len(), 20);
+        assert_eq!(furniture_price("tile_accent"), 20);
+        assert_eq!(furniture_price("wall_brick"), 100);
+        assert_eq!(furniture_price("wall_garden"), 150);
         assert_eq!(furniture_price("prop_cafe"), 1800);
         assert_eq!(furniture_price("coding_desk"), 0);
         assert_eq!(TreatKind::Headpat.price(), 0);

@@ -58,8 +58,9 @@ export function runCoinStoreTests(): { passed: number } {
   // Placement cost: spares first, then full price; Creative is free; unpriced is free.
   {
     assert(placementCost(["prop_cafe", "prop_cafe", "prop_plant"], [owned("prop_cafe", 1)], false) === 1_800, "one spare, one bought");
-    assert(placementCost(["prop_cafe"], [], true) === 0, "Creative Mode is free");
-    assert(placementCost(["coding_desk", "prop_plant"], [], false) === 0, "desks and plants are free");
+    assert(placementCost(["tile_accent", "tile_accent", "wall_brick", "wall_garden"], [owned("tile_accent", 1)], false) === 20 + 100 + 150, "surfaces use spares then pay per piece");
+    assert(placementCost(["prop_cafe", "tile_accent"], [], true) === 0, "Creative Mode is free");
+    assert(placementCost(["coding_desk", "prop_plant", "tile_wood", "tile_stone", "wall_window", "wall_wood"], [], false) === 0, "default stations, floors and walls are free");
     passed += 1;
   }
 
@@ -73,16 +74,54 @@ export function runCoinStoreTests(): { passed: number } {
     assert(spare.kind === "spares" && spare.count === 2, "spares show instead of the price");
     assert(catalogPrice("prop_arcade", [], true, 0).kind === "free", "Creative shows free");
     assert(catalogPrice("prop_plant", [], false, 0).kind === "free", "unpriced shows free");
+
+    const accent = catalogPrice("tile_accent", [], false, 10);
+    assert(accent.kind === "price" && accent.coins === 20 && accent.short === 10, "accent floor costs 20");
+    const brick = catalogPrice("wall_brick", [], false, 100);
+    assert(brick.kind === "price" && brick.coins === 100 && brick.short === 0, "brick wall costs 100");
+    const garden = catalogPrice("wall_garden", [], false, 120);
+    assert(garden.kind === "price" && garden.coins === 150 && garden.short === 30, "garden wall costs 150");
+    const accentSpare = catalogPrice("tile_accent", [owned("tile_accent", 3)], false, 0);
+    assert(accentSpare.kind === "spares" && accentSpare.count === 3, "surface spares show just like furniture");
+    assert(catalogPrice("wall_garden", [], true, 0).kind === "free", "Creative surface shows free");
+    assert(catalogPrice("tile_stone", [], false, 0).kind === "free" && catalogPrice("wall_window", [], false, 0).kind === "free", "default floors and walls stay free");
     passed += 1;
   }
 
-  // Preset totals: removed copies become spares inside the same batch.
+  // Preset totals: removed copies become spares inside the same batch, and surfaces count net additions.
   {
     const cafe: TownObject = { id: "o1", kind: "decor", assetId: "prop_cafe", gx: 0, gz: 0, rot: 0, projectId: null, metadata: {} };
+    const room = {
+      objects: [cafe],
+      tiles: [
+        { gx: 0, gz: 0, tileKind: "tile_wood", variant: null },
+        { gx: 1, gz: 0, tileKind: "tile_wood", variant: null },
+        { gx: 2, gz: 0, tileKind: "tile_accent", variant: null },
+      ],
+      walls: [{ side: "ne" as const, slot: 0, style: "wall_brick" }],
+    };
     const place = (id: string, assetId: string) => ({ kind: "place_object" as const, object: { ...cafe, id, assetId } });
-    const edits = [{ kind: "remove_object" as const, objectId: "o1" }, place("n1", "prop_cafe"), place("n2", "prop_cafe"), place("n3", "prop_sofa")];
-    assert(layoutPlanCost(edits, [cafe], [], false) === 1_800 + 3_600, "moved cafe is free, second cafe and sofa are bought");
-    assert(layoutPlanCost(edits, [cafe], [], true) === 0, "Creative presets are free");
+    const edits = [
+      { kind: "remove_object" as const, objectId: "o1" },
+      place("n1", "prop_cafe"),
+      place("n2", "prop_cafe"),
+      place("n3", "prop_sofa"),
+      // Move 1 accent tile (2,0 -> 0,0) and add 1 net new accent tile (1,0).
+      { kind: "set_tile" as const, tile: { gx: 2, gz: 0, tileKind: "tile_wood", variant: null } },
+      { kind: "set_tile" as const, tile: { gx: 0, gz: 0, tileKind: "tile_accent", variant: null } },
+      { kind: "set_tile" as const, tile: { gx: 1, gz: 0, tileKind: "tile_accent", variant: null } },
+      // Keep ne:0 brick and add 1 net new brick at nw:1.
+      { kind: "set_wall" as const, wall: { side: "nw" as const, slot: 1, style: "wall_brick" } },
+    ];
+    assert(
+      layoutPlanCost(edits, room, [], false) === 1_800 + 3_600 + 20 + 100,
+      "moved cafe and moved accent tile are free; net new copies are charged per piece",
+    );
+    assert(
+      layoutPlanCost(edits, room, [owned("tile_accent", 1)], false) === 1_800 + 3_600 + 100,
+      "surface spare covers the net new accent tile",
+    );
+    assert(layoutPlanCost(edits, room, [], true) === 0, "Creative presets are free");
     passed += 1;
   }
 

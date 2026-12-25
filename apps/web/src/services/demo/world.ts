@@ -108,14 +108,16 @@ export function syncProjectWorkspaces(world: DemoWorld, now: number = Date.now()
 }
 
 export function createDemoWorld(locale: Locale = useLocaleStore.getState().locale): DemoWorld {
+  const tiles = seedTiles();
+  const walls = seedWalls();
   const objects = seedObjects(locale);
   const whiteboards = seedWhiteboards(locale);
   const world: DemoWorld = {
     snapshot: {
       daemonEpoch: DEMO_EPOCH,
       schemaVersion: 2,
-      tiles: seedTiles(),
-      walls: seedWalls(),
+      tiles,
+      walls,
       objects,
       projects: seedProjects(locale),
       seats: seedSeats(locale),
@@ -140,7 +142,7 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
     undoStack: [],
     undoOrphanedSnapshots: new Map(),
     userOwnedProjectFields: new Map(),
-    coins: createDemoCoinEconomy(objects),
+    coins: createDemoCoinEconomy(objects, undefined, tiles, walls),
   };
   syncProjectWorkspaces(world);
   return world;

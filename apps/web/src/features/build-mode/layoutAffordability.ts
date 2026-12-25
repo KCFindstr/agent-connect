@@ -17,7 +17,7 @@ export function confirmedCreative(state: Pick<GuildStore, "confirmedSettings" | 
 /** What a planned layout costs right now and how much the total plus the Mint tray falls short of it. */
 export function layoutAffordability(edits: readonly BuildEditRequest[], room: CampusSnapshot): { cost: number; short: number } {
   const { state, clockSkewMs } = useCoinStore.getState();
-  const cost = layoutPlanCost(edits, room.objects, state?.furniture ?? NO_FURNITURE, confirmedCreative(useGuildStore.getState()));
+  const cost = layoutPlanCost(edits, room, state?.furniture ?? NO_FURNITURE, confirmedCreative(useGuildStore.getState()));
   const available = state ? state.balance + mintPendingAt(state.mint, Date.now(), clockSkewMs) : 0;
   return { cost, short: Math.max(0, cost - available) };
 }

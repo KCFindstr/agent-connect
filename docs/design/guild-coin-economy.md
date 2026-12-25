@@ -36,14 +36,14 @@ The shared numbers live in [`packages/shared-types/src/coinEconomy.json`](../../
 
 ### Furniture
 
-- **Prices:** every copy of a priced piece has a price (17 pieces, see the JSON) and is owned once bought. Desks, whiteboards, quest bells, project carpets, plants, floors, walls and room size are always free.
+- **Prices:** every copy of a priced piece has a price (17 furniture pieces plus `tile_accent` at 20, `wall_brick` at 100 and `wall_garden` at 150, see `furniturePrices` in the JSON) and is owned once bought. Desks, whiteboards, quest bells, project carpets, plants, default floors (`tile_wood`, `tile_stone`), default walls (`wall_window`, `wall_wood`) and room size are always free.
 - **Default room:** the Mint, 3 desks, the whiteboard, the quest bell, one carpet and a plant. The welcome gift of 3,600 covers a first café table (1,800) with 1,800 to spare.
 - **Buying:** pick and place. Coins leave when the piece lands.
-- **Spares:** a removed piece stays owned. Its tile shows "1 spare" instead of a price, and placing a spare is free.
+- **Spares:** a removed piece (or painted-over priced tile/wall) stays owned. Its tile shows "1 spare" instead of a price, and placing a spare is free.
 - **Undo:** undoing a purchase refunds it in full.
-- **Presets and imports:** these use owned copies first, then show one total.
-- **Creative Mode:** places everything for free. Those copies carry `metadata.creative = true`, show a "Creative" label and never become spares.
-- **Placed before this release:** furniture placed before this release stays free (the migration counts it as owned).
+- **Presets and imports:** these use owned copies and spares first, then show one total.
+- **Creative Mode:** places everything for free. Creative furniture copies carry `metadata.creative = true`, show a "Creative" label and never become spares; Creative-painted surfaces never trigger retroactive charges when Creative Mode is turned off.
+- **Placed before this release:** furniture placed before migration `0006` stays free, and existing priced floor/wall tiles never trigger retroactive charges because only net additions are billed.
 
 ### Treats
 

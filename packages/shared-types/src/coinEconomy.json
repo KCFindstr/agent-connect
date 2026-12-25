@@ -30,6 +30,9 @@
     "boardSize": 5
   },
   "furniturePrices": {
+    "tile_accent": 20,
+    "wall_brick": 100,
+    "wall_garden": 150,
     "prop_lantern": 900,
     "prop_divider": 1200,
     "prop_cafe": 1800,

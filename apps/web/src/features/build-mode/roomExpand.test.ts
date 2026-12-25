@@ -446,5 +446,17 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
     client.dispose();
     useGuildStore.setState(initialState);
   }
-  return { passed: 16 };
+  const guardedExpand = planRoomExpansion(
+    [{ gx: 0, gz: 0, tileKind: "tile_accent", variant: null }],
+    "east",
+    2,
+    "tile_wood",
+    (kind) => kind !== "tile_accent",
+  );
+  assert(
+    guardedExpand.ok
+      && guardedExpand.chunks.flat().every((edit) => edit.kind === "set_tile" && edit.tile.tileKind === "tile_wood"),
+    "Room expansion falls back to free floor when edge style is not unlocked",
+  );
+  return { passed: 17 };
 }

@@ -1,8 +1,9 @@
 /**
  * Build Mode catalog backed by the active theme's art pack: Project Carpets, coding/specialty
  * stations, Wave 2 lounge & decor furniture, floor tile paint brushes, and back-wall style brushes.
- * Stations, floor and wall brushes are free; decor and specialty stations unlock with Guild Coins
- * (or Creative Mode).
+ * Default stations, wood/stone floors, and window/wood walls are free; decor, specialty stations,
+ * accent floor (`tile_accent`), and non-default walls (`wall_brick`, `wall_garden`) cost Guild
+ * Coins per piece (or are free in Creative Mode).
  */
 import type { StationKind } from "@acr/shared-types";
 import { COIN_MINT_ASSET_ID } from "@acr/shared-types";

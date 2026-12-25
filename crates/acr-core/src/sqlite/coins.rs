@@ -217,18 +217,47 @@ async fn priced_objects_tx(
         .collect()
 }
 
-/// Asset and Creative flag of every placed priced copy, taken before a build edit.
-pub(super) type PricedCopies = HashMap<ObjectId, (String, bool)>;
+/// Counts of placed priced floor tiles and wall segments, keyed by style ID.
+async fn priced_surface_counts_tx(conn: &mut SqliteConnection) -> CoreResult<BTreeMap<String, i64>> {
+    let priced = serde_json::to_string(&economy().furniture_prices.keys().collect::<Vec<_>>())?;
+    let mut counts = BTreeMap::new();
+    for row in sqlx::query(
+        "SELECT tile_kind AS style, COUNT(*) AS n FROM town_tiles
+         WHERE tile_kind IN (SELECT value FROM json_each(?)) GROUP BY tile_kind
+         UNION ALL
+         SELECT style, COUNT(*) AS n FROM town_walls
+         WHERE style IN (SELECT value FROM json_each(?)) GROUP BY style",
+    )
+    .bind(&priced)
+    .bind(&priced)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(storage)?
+    {
+        *counts.entry(row.get::<String, _>("style")).or_insert(0) += row.get::<i64, _>("n");
+    }
+    Ok(counts)
+}
 
-pub(super) async fn priced_creative_flags_tx(conn: &mut SqliteConnection) -> CoreResult<PricedCopies> {
-    Ok(priced_objects_tx(conn)
+/// Priced furniture flags and floor/wall counts captured before a build edit.
+pub(super) struct PricedBeforeEdit {
+    pub objects: HashMap<ObjectId, (String, bool)>,
+    pub surfaces: BTreeMap<String, i64>,
+}
+
+pub(super) async fn priced_before_edit_tx(
+    conn: &mut SqliteConnection,
+) -> CoreResult<PricedBeforeEdit> {
+    let objects = priced_objects_tx(conn)
         .await?
         .into_iter()
         .map(|(id, asset_id, metadata)| {
             let creative = is_creative(&metadata);
             (id, (asset_id, creative))
         })
-        .collect())
+        .collect();
+    let surfaces = priced_surface_counts_tx(conn).await?;
+    Ok(PricedBeforeEdit { objects, surfaces })
 }
 
 async fn owned_counts_tx(conn: &mut SqliteConnection) -> CoreResult<HashMap<String, i64>> {
@@ -271,13 +300,14 @@ fn placed_paid_counts(objects: &[(ObjectId, String, Map<String, Value>)]) -> BTr
     counts
 }
 
-/// Coin side of a forward build edit, inside its transaction. New copies follow Creative Mode,
-/// existing ones keep their flag; paid copies beyond the owned ones are bought as one total.
-/// A reused object id that now holds a different asset is a new copy. A total above
-/// `max_coins` is refused with `PRICE_CHANGED`.
+/// Coin side of a forward build edit, inside its transaction. New furniture copies follow Creative
+/// Mode, existing ones keep their flag, and paid copies beyond `owned` are bought as one total.
+/// Priced floor tiles and wall segments follow the same per-copy and spare rules from their net
+/// count increase, so existing or Creative-painted surfaces never trigger retroactive charges. A
+/// total above `max_coins` is refused with `PRICE_CHANGED`.
 pub(super) async fn settle_furniture_tx(
     conn: &mut SqliteConnection,
-    before: &PricedCopies,
+    before: &PricedBeforeEdit,
     creative_mode: bool,
     max_coins: u64,
     now: DateTime<Utc>,
@@ -285,6 +315,7 @@ pub(super) async fn settle_furniture_tx(
     let mut objects = priced_objects_tx(conn).await?;
     for (id, asset_id, metadata) in &mut objects {
         let creative = before
+            .objects
             .get(id)
             .filter(|(before_asset, _)| before_asset == asset_id)
             .map_or(creative_mode, |(_, creative)| *creative);
@@ -304,7 +335,7 @@ pub(super) async fn settle_furniture_tx(
             .map_err(storage)?;
     }
     let owned = owned_counts_tx(conn).await?;
-    let purchases: Vec<FurniturePurchase> = placed_paid_counts(&objects)
+    let mut purchases: Vec<FurniturePurchase> = placed_paid_counts(&objects)
         .into_iter()
         .filter_map(|(asset_id, placed)| {
             let copies = placed - owned.get(&asset_id).copied().unwrap_or(0);
@@ -315,6 +346,24 @@ pub(super) async fn settle_furniture_tx(
             })
         })
         .collect();
+    if !creative_mode {
+        for (style_id, after_count) in priced_surface_counts_tx(conn).await? {
+            let before_count = before.surfaces.get(&style_id).copied().unwrap_or(0);
+            let added = after_count - before_count;
+            if added <= 0 {
+                continue;
+            }
+            let spares = (owned.get(&style_id).copied().unwrap_or(0) - before_count).max(0);
+            let copies = added - spares;
+            if copies > 0 {
+                purchases.push(FurniturePurchase {
+                    coins: copies * furniture_price(&style_id),
+                    asset_id: style_id,
+                    copies,
+                });
+            }
+        }
+    }
     let cost: i64 = purchases.iter().map(|purchase| purchase.coins).sum();
     if u64::try_from(cost).unwrap_or(0) > max_coins {
         return Err(CoreError::rejected(
@@ -477,9 +526,12 @@ impl SqliteStore {
                 .map_err(storage)?;
 
         let objects = priced_objects_tx(&mut tx).await?;
-        let placed = placed_paid_counts(&objects);
+        let mut placed = placed_paid_counts(&objects);
+        for (style_id, count) in priced_surface_counts_tx(&mut tx).await? {
+            *placed.entry(style_id).or_insert(0) += count;
+        }
         let owned = owned_counts_tx(&mut tx).await?;
-        let furniture = economy()
+        let furniture: Vec<FurnitureOwnership> = economy()
             .furniture_prices
             .keys()
             .map(|asset_id| {

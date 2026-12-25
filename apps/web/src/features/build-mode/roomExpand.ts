@@ -80,6 +80,7 @@ export function planRoomExpansion(
   direction: ExpandDirection,
   step: number,
   defaultTileKind = "tile_wood",
+  canInheritKind?: (kind: string) => boolean,
 ): RoomExpansionResult {
   if (!Number.isInteger(step) || step < 1 || step > 32) {
     return { ok: false, errorKey: "build.expand.invalidStep" };
@@ -117,7 +118,9 @@ export function planRoomExpansion(
         const refGx = clampInt(gx, minGx, maxGx);
         const refGz = clampInt(gz, minGz, maxGz);
         const rawKind = existing.get(tileKey(refGx, refGz));
-        const tileKind = rawKind && isAllowedFloorTileKind(rawKind) ? rawKind : fallback;
+        const tileKind = rawKind && isAllowedFloorTileKind(rawKind) && (!canInheritKind || canInheritKind(rawKind))
+          ? rawKind
+          : fallback;
         if (chunk.length === 0) chunks.push(chunk);
         chunk.push({ kind: "set_tile", tile: { gx, gz, tileKind, variant: null } });
         if (chunk.length === ROOM_EXPAND_CHUNK_LIMIT) chunk = [];
