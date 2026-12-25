@@ -1,0 +1,6 @@
+# Makes website/ its own pnpm root, so installs here never touch the app workspace one level up.
+packages:
+  - "."
+
+allowBuilds:
+  esbuild: true

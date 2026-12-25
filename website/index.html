@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#2f86e8" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" href="/favicon.png" sizes="64x64" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!--head-->
+    <script>
+      // Interactive layout only while the main script works; otherwise everything stays visible.
+      document.documentElement.classList.add("js");
+      setTimeout(() => document.documentElement.classList.contains("entered") || document.documentElement.classList.remove("js"), 6000);
+    </script>
+    <link rel="preload" as="font" type="font/woff2" href="/src/assets/fonts/rhr-heavy.woff2" crossorigin />
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <!--app-->
+    <script type="module" src="/src/scripts/main.ts"></script>
+  </body>
+</html>

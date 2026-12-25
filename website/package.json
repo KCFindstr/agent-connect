@@ -1,0 +1,22 @@
+{
+  "name": "acr-website",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Official site of Agent Connect! Re: Code (acr.rabimimi.com). Standalone project, not part of the app workspace.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.14.0",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "fonts": "node scripts/build-fonts.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "subset-font": "^2.10.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
+  }
+}
