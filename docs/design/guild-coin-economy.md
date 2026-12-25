@@ -1,6 +1,6 @@
 # Guild coin economy
 
-Status: First release in progress (v0.1.3). Replaces the old reward, model career and coin unlock system.
+Status: First release in progress (v0.2.0). Replaces the old reward, model career and coin unlock system.
 
 ## Goal
 
@@ -97,7 +97,7 @@ Treats move coins from the total to the agent's purse. The treat is the tier, an
 
 ### Database: migration step 6 `0006_coin_economy` (breaking, `min_app_version = "0.1.3"`)
 
-The app version moves to 0.1.3 everywhere. The automatic `VACUUM INTO` backup in `apply_pending_migrations` runs before the step.
+The app version moves to 0.2.0 everywhere. The automatic `VACUUM INTO` backup in `apply_pending_migrations` runs before the step.
 
 **Drops:**
 - `model_career_view`, `trg_reward_events_no_update`, `idx_reward_events_family_created` and `reward_events`;
