@@ -22,7 +22,8 @@
     font-family: var(--font-sans);
     font-weight: 600;
     color: var(--color-ink);
-    background-color: var(--pcr-backdrop-base);
+    /* Safari paints the area behind the status bar in this colour, so it matches the top of the campus. */
+    background-color: var(--pcr-page-edge);
     background-image:
       radial-gradient(120% 80% at 16% -12%, var(--pcr-sun-glow) 0%, transparent 55%),
       radial-gradient(90% 70% at 100% 0%, var(--pcr-sun-glow-2) 0%, transparent 60%),
@@ -105,6 +106,29 @@
 
   .pcr-tabular {
     font-variant-numeric: tabular-nums;
+  }
+
+  /*
+   * A long press on these opens the app's own menu or hint (`hooks/touchMenu.ts`), so the browser's image
+   * menu, link preview and text selection stay off. Inline chips keep their text selectable with the
+   * message around them and only refuse a selection while they are pressed.
+   */
+  [data-touch-menu],
+  [data-touch-hover],
+  .pcr-portrait {
+    -webkit-touch-callout: none;
+  }
+  [data-touch-pressed] {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  @media (pointer: coarse) {
+    [data-touch-menu]:not([data-touch-menu="inline"]),
+    [data-touch-hover],
+    .pcr-portrait {
+      -webkit-user-select: none;
+      user-select: none;
+    }
   }
 
   /* High-contrast search match highlight & solid accent pills (overridden per theme/mood). */

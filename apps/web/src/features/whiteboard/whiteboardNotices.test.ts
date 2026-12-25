@@ -41,6 +41,7 @@ const gift: WhiteboardNotice = {
   recipientName: "GPT",
   metadata: { senderSeatId: "seat-claude", senderName: "Claude", outingId: "o1", objectId: "snack-bar" },
 };
+const scone: WhiteboardNotice = { ...gift, metadata: { senderSeatId: "seat-claude", senderName: "Claude", giftKind: "honey_scone", coins: 300, note: "Nice catch" } };
 const arcade: WhiteboardNotice = {
   kind: "arcade_record",
   recipientSeatId: "seat-claude",
@@ -112,12 +113,14 @@ export function runWhiteboardNoticeTests(): { passed: number } {
   {
     assert(lineText(treat, en) === "Claude received a treat: Honey Scone", lineText(treat, en));
     assert(lineText(headpat, en) === "GPT got a headpat", lineText(headpat, en));
-    assert(lineText(gift, en) === "Claude brought GPT a gift", lineText(gift, en));
-    assert(lineText(gift, en, null) === "A teammate brought GPT a gift", "a gift without a sender name");
+    assert(lineText(gift, en) === "Claude gave GPT a gift: Snack", lineText(gift, en));
+    assert(lineText(gift, en, null) === "A teammate gave GPT a gift: Snack", "a gift without a sender name");
+    assert(lineText(scone, en) === "Claude gave GPT a gift: Honey Scone", lineText(scone, en));
+    assert(lineText({ ...gift, metadata: { ...gift.metadata, giftKind: "headpat" } }, zh) === "Claude 摸了摸 GPT 的头", "a teammate's headpat");
     assert(lineText(arcade, en) === "Claude set a new arcade best: 6,800 (was 5,250)", lineText(arcade, en));
     assert(lineText(arcadeFirst, en) === "Claude set the first arcade score: 1,200", lineText(arcadeFirst, en));
     assert(lineText(treat, zh) === "Claude 收到了蜂蜜司康", lineText(treat, zh));
-    assert(lineText(gift, zh) === "Claude 给 GPT 带来了一份礼物", lineText(gift, zh));
+    assert(lineText(gift, zh) === "Claude 送了 GPT 一份礼物: 点心", lineText(gift, zh));
     assert(lineText(arcade, zh).includes("6,800") && lineText(arcade, zh).includes("5,250"), lineText(arcade, zh));
     passed += 1;
   }
@@ -126,7 +129,7 @@ export function runWhiteboardNoticeTests(): { passed: number } {
   {
     const line = noticeLine(gift, { recipient: "GPT", sender: "Claude" }, zh);
     const segments = noticeSegments("zh-CN", zh(line.key), line.params);
-    assert(segments.map((segment) => segment.text).join("") === "Claude 给 GPT 带来了一份礼物", "segments rebuild the sentence");
+    assert(segments.map((segment) => segment.text).join("") === "Claude 送了 GPT 一份礼物: 点心", "segments rebuild the sentence");
     assert(segments.filter((segment) => segment.emphasis).map((segment) => segment.text).join() === "Claude,GPT", "both names emphasized");
     const score = noticeSegments("en", "{name}: {score} {missing}", { name: "Claude", score: 6800 });
     assert(score.map((segment) => segment.text).join("") === "Claude: 6,800 {missing}", `numbers: ${JSON.stringify(score)}`);
@@ -144,7 +147,9 @@ export function runWhiteboardNoticeTests(): { passed: number } {
     const multiline: WhiteboardNotice = { ...headpat, metadata: { ...headpat.metadata, note: "Thanks\nfor the fix" } };
     assert(noticeFallbackMd(multiline) === "**GPT** got a headpat\n> Thanks\n> for the fix", noticeFallbackMd(multiline));
     assert(noticeFallbackMd({ ...treat, metadata: { ...treat.metadata, note: null } }) === "**Claude** received a treat: Honey Scone (+300 coins)", "no note, no quote");
-    assert(noticeFallbackMd(gift) === "**Claude** brought **GPT** a gift", noticeFallbackMd(gift));
+    assert(noticeFallbackMd(gift) === "**Claude** gave **GPT** a gift: Snack", noticeFallbackMd(gift));
+    assert(noticeFallbackMd(scone) === "**Claude** gave **GPT** a gift: Honey Scone (+300 coins)\n> Nice catch", noticeFallbackMd(scone));
+    assert(noticeCoins(scone) === 300 && noticeTone(scone) === "gold", "a gifted treat looks like the treat");
     assert(noticeFallbackMd(headpat, "zh-CN") === "**GPT** 被摸了摸头", noticeFallbackMd(headpat, "zh-CN"));
     passed += 1;
   }

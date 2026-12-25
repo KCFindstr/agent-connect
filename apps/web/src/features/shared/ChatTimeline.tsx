@@ -1,7 +1,7 @@
 /** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
 import { ArrowDown, Loader2 } from "lucide-react";
 import type { ReactElement, ReactNode, RefCallback, RefObject } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
@@ -10,7 +10,9 @@ import { chatEntryKey, isNonActiveUserEntry } from "../../services/chatHistory";
 import { CountBubble, PanelErrorBoundary, cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
+import { sameRichContext } from "./MarkdownLite";
 import { LiveElapsed, LiveLabel } from "./WorkViews";
+import type { TimelineItem } from "./workSummary";
 import { shouldHideMessageHeader, suppressedPeerMessageToolIds, timelineItems } from "./workSummary";
 
 export interface ChatTimelineProps {
@@ -96,6 +98,49 @@ export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; at
 
   return { nearBottomRef, attachRef };
 }
+
+interface TimelineRowProps extends Pick<ChatTimelineProps, "renderActions" | "richContext" | "onRetryMessage" | "onEditResendMessage"> {
+  item: TimelineItem;
+  hideHeader: boolean;
+}
+
+function sameItem(a: TimelineItem, b: TimelineItem): boolean {
+  if (a === b) return true;
+  if (a.endedAt !== b.endedAt || a.live !== b.live) return false;
+  if (a.kind === "entry") return b.kind === "entry" && a.entry === b.entry;
+  return b.kind === "work" && a.summary === b.summary && a.entries.length === b.entries.length && a.entries.every((entry, index) => entry === b.entries[index]);
+}
+
+/** One row. While an agent writes, only the row that grows is drawn again, however long the chat is. */
+const TimelineRow = memo(
+  function TimelineRow({ item, hideHeader, renderActions, richContext, onRetryMessage, onEditResendMessage }: TimelineRowProps): ReactElement {
+    return (
+      <PanelErrorBoundary name="chat_entry" compact>
+        {item.kind === "work" ? (
+          <WorkGroupCard entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+        ) : (
+          <ChatEntryCard
+            entry={item.entry}
+            actions={renderActions?.(item.entry)}
+            richContext={richContext}
+            endedAt={item.endedAt}
+            live={item.live}
+            hideHeader={hideHeader}
+            onRetryMessage={onRetryMessage}
+            onEditResendMessage={onEditResendMessage}
+          />
+        )}
+      </PanelErrorBoundary>
+    );
+  },
+  (previous, next) =>
+    sameItem(previous.item, next.item) &&
+    previous.hideHeader === next.hideHeader &&
+    previous.renderActions === next.renderActions &&
+    previous.onRetryMessage === next.onRetryMessage &&
+    previous.onEditResendMessage === next.onEditResendMessage &&
+    sameRichContext(previous.richContext, next.richContext),
+);
 
 export function ChatTimeline({
   entries,
@@ -489,26 +534,17 @@ export function ChatTimeline({
         {entries.length === 0 ? (
           <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
         ) : (
-          items.map((item, index) =>
-            item.kind === "work" ? (
-              <PanelErrorBoundary key={item.key} name="chat_entry" compact>
-                <WorkGroupCard entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
-              </PanelErrorBoundary>
-            ) : (
-              <PanelErrorBoundary key={chatEntryKey(item.entry)} name="chat_entry" compact>
-                <ChatEntryCard
-                  entry={item.entry}
-                  actions={renderActions?.(item.entry)}
-                  richContext={richContext}
-                  endedAt={item.endedAt}
-                  live={item.live}
-                  hideHeader={shouldHideMessageHeader(items, index)}
-                  onRetryMessage={onRetryMessage}
-                  onEditResendMessage={onEditResendMessage}
-                />
-              </PanelErrorBoundary>
-            ),
-          )
+          items.map((item, index) => (
+            <TimelineRow
+              key={item.kind === "work" ? item.key : chatEntryKey(item.entry)}
+              item={item}
+              hideHeader={shouldHideMessageHeader(items, index)}
+              renderActions={renderActions}
+              richContext={richContext}
+              onRetryMessage={onRetryMessage}
+              onEditResendMessage={onEditResendMessage}
+            />
+          ))
         )}
         {pendingSince ? (
           <div role="status" aria-live="polite" className="flex w-fit max-w-full min-w-0 items-center gap-1.5 self-start px-1 py-0.5 text-[12px] leading-tight text-ink-soft">

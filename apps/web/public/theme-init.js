@@ -9,19 +9,19 @@
 
   var META = {
     modern: {
-      morning: { themeColor: "#F5F8FD", colorScheme: "light" },
-      afternoon: { themeColor: "#F7F3EA", colorScheme: "light" },
-      "lantern-evening": { themeColor: "#0F1624", colorScheme: "dark" },
+      morning: { themeColor: "#DEE1EF", colorScheme: "light" },
+      afternoon: { themeColor: "#E8E0D9", colorScheme: "light" },
+      "lantern-evening": { themeColor: "#181A23", colorScheme: "dark" },
     },
     fantasy: {
-      morning: { themeColor: "#FFF4DE", colorScheme: "light" },
-      afternoon: { themeColor: "#FBE2B4", colorScheme: "light" },
-      "lantern-evening": { themeColor: "#4B3340", colorScheme: "light" },
+      morning: { themeColor: "#FAE7C1", colorScheme: "light" },
+      afternoon: { themeColor: "#F7CF89", colorScheme: "light" },
+      "lantern-evening": { themeColor: "#64423D", colorScheme: "light" },
     },
     cyberpunk: {
-      morning: { themeColor: "#0B0F20", colorScheme: "dark" },
-      afternoon: { themeColor: "#120C22", colorScheme: "dark" },
-      "lantern-evening": { themeColor: "#070A18", colorScheme: "dark" },
+      morning: { themeColor: "#0D2741", colorScheme: "dark" },
+      afternoon: { themeColor: "#321E2C", colorScheme: "dark" },
+      "lantern-evening": { themeColor: "#0A151F", colorScheme: "dark" },
     },
   };
 

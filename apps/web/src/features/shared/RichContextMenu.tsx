@@ -95,6 +95,7 @@ export function buildRichMenuEntries(
 
 function useRichMenuCapabilities(): RichMenuCapabilities {
   const workbenchHosted = useUiStore((state) => state.workbenchHosted);
+  const pocketHosted = useUiStore((state) => state.pocketHosted);
   const workspacePathActions = useGuildStore((state) => state.capabilities.workspacePathActions);
   const workspaceFileRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const artifactPreview = useGuildStore((state) => state.capabilities.artifactPreview);
@@ -104,10 +105,11 @@ function useRichMenuCapabilities(): RichMenuCapabilities {
     () =>
       richMenuCapabilitiesFor({
         workbenchHosted,
+        pocketHosted,
         transportMode,
         capabilities: { workspacePathActions, workspaceFileRead, artifactPreview, desktopAuthority },
       }),
-    [workbenchHosted, transportMode, workspacePathActions, workspaceFileRead, artifactPreview, desktopAuthority],
+    [workbenchHosted, pocketHosted, transportMode, workspacePathActions, workspaceFileRead, artifactPreview, desktopAuthority],
   );
 }
 

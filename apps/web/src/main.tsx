@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
+import { installTouchMenus } from "./hooks/touchMenu";
 import "./index.css";
 
 const PRELOAD_RELOAD_GUARD_KEY = "acr.vitePreloadReloaded";
@@ -23,6 +24,8 @@ const rootElement = document.getElementById("root");
 if (!rootElement) {
   throw new Error("Missing #root mount node");
 }
+
+installTouchMenus();
 
 createRoot(rootElement).render(
   <StrictMode>

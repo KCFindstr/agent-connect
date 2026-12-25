@@ -65,7 +65,7 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
                 : null;
             if (stats.isSummaryOnly) {
               return (
-                <div key={diff.id} onContextMenu={onContextMenu} className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated px-3 py-2 text-[12.5px]">
+                <div key={diff.id} data-touch-menu={onContextMenu ? "" : undefined} onContextMenu={onContextMenu} className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated px-3 py-2 text-[12.5px]">
                   <FileCode2 size={14} aria-hidden="true" className="flex-none text-oak" />
                   <span className="min-w-0 truncate font-mono font-bold text-ink">{title}</span>
                   {fileCountLabel ? (
@@ -77,7 +77,7 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
             }
             return (
               <details key={diff.id} className="rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-2">
-                <summary onContextMenu={onContextMenu} className="flex cursor-pointer items-center gap-2 px-1 text-[12.5px]">
+                <summary data-touch-menu={onContextMenu ? "" : undefined} onContextMenu={onContextMenu} className="flex cursor-pointer items-center gap-2 px-1 text-[12.5px]">
                   <FileCode2 size={14} aria-hidden="true" className="flex-none text-oak" />
                   <span className="min-w-0 flex-1 truncate font-mono font-bold text-ink">
                     {title}

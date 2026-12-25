@@ -56,8 +56,8 @@ function accountKey(accountId: string): string {
 export interface WindowName {
   /** Set when a limit applies to part of the account, for example one model. */
   limit: string | null;
-  /** `5h`, `7d`, a number of minutes, or the CLI's own word. */
-  span: "5h" | "7d" | number | string;
+  /** `5h`, `7d`, `monthly`, a number of minutes, or the CLI's own word. */
+  span: "5h" | "7d" | "monthly" | number | string;
 }
 
 export function windowName(bucket: string): WindowName {
@@ -69,6 +69,7 @@ export function windowName(bucket: string): WindowName {
     const limit = head === "" || head === "codex" ? null : head;
     if (tail === "5h" || tail === "five_hour" || tail === "300m") return { limit, span: "5h" };
     if (tail === "7d" || tail === "seven_day" || tail === "weekly" || tail === "10080m") return { limit, span: "7d" };
+    if (tail === "monthly") return { limit, span: "monthly" };
     const weekly = /^seven_day_(.+)$/.exec(tail);
     if (weekly) return { limit: weekly[1] ?? limit, span: "7d" };
     const minutes = /^(\d{1,7})m$/.exec(tail);
@@ -76,13 +77,15 @@ export function windowName(bucket: string): WindowName {
   }
   if (raw === "5h" || raw === "five_hour" || raw === "300m") return { limit: null, span: "5h" };
   if (raw === "7d" || raw === "seven_day" || raw === "weekly" || raw === "10080m") return { limit: null, span: "7d" };
-  const hyphenWindow = /^(.+)-(5h|five_hour|300m|7d|seven_day|weekly|10080m|\d{1,7}m)$/.exec(raw);
+  if (raw === "monthly") return { limit: null, span: "monthly" };
+  const hyphenWindow = /^(.+)-(5h|five_hour|300m|7d|seven_day|weekly|monthly|10080m|\d{1,7}m)$/.exec(raw);
   if (hyphenWindow) {
     const head = hyphenWindow[1] ?? "";
     const tail = hyphenWindow[2] ?? "";
     const limit = head === "" || head === "codex" ? null : head;
     if (tail === "5h" || tail === "five_hour" || tail === "300m") return { limit, span: "5h" };
     if (tail === "7d" || tail === "seven_day" || tail === "weekly" || tail === "10080m") return { limit, span: "7d" };
+    if (tail === "monthly") return { limit, span: "monthly" };
     const minutes = /^(\d{1,7})m$/.exec(tail);
     if (minutes) return { limit, span: Number(minutes[1]) };
   }
@@ -104,6 +107,7 @@ export function windowLabel(t: TranslateFn, bucket: string): string {
   const base =
     span === "5h" ? t("stats.quota.window.5h")
     : span === "7d" ? t("stats.quota.window.7d")
+    : span === "monthly" ? t("stats.quota.window.monthly")
     : typeof span === "number" ? (span % 1440 === 0 ? t("stats.quota.window.days", { count: span / 1440 }) : span % 60 === 0 ? t("stats.quota.window.hours", { count: span / 60 }) : t("stats.quota.window.minutes", { count: span }))
     : t("stats.quota.window", { bucket: humanizeId(span) });
   return limit === null ? base : t("stats.quota.window.limit", { window: base, limit: quotaScopeLabel(t, limit) });
@@ -111,7 +115,7 @@ export function windowLabel(t: TranslateFn, bucket: string): string {
 
 export function windowLength(bucket: string): number | null {
   const { span } = windowName(bucket);
-  return span === "5h" ? 5 * HOUR : span === "7d" ? 7 * DAY : typeof span === "number" ? span * MINUTE : null;
+  return span === "5h" ? 5 * HOUR : span === "7d" ? 7 * DAY : span === "monthly" ? 30 * DAY : typeof span === "number" ? span * MINUTE : null;
 }
 
 /** One record per account and window: the newest, whichever agent or read observed it. */

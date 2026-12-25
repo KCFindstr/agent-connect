@@ -143,6 +143,7 @@ export async function runGitChangesModelTests(): Promise<{ passed: number }> {
   );
   const caps = richMenuCapabilitiesFor({
     workbenchHosted: true,
+    pocketHosted: false,
     transportMode: "tauri",
     capabilities: { workspacePathActions: true, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
   });

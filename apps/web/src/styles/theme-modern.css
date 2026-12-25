@@ -145,6 +145,7 @@
     --pcr-sun-glow: rgb(37 87 214 / 0.07);
     --pcr-sun-glow-2: rgb(115 87 230 / 0.05);
     --pcr-backdrop-base: #eef1fa;
+    --pcr-page-edge: #dee1ef;
     --pcr-backdrop-deep: #e3e8f5;
     --pcr-vignette-color: rgb(22 30 52 / 0.06);
     --pcr-panel-shadow: rgb(22 30 52 / 0.16);
@@ -224,6 +225,7 @@
     --pcr-sun-glow: rgb(214 150 60 / 0.07);
     --pcr-sun-glow-2: rgb(54 80 184 / 0.04);
     --pcr-backdrop-base: #f6f1ea;
+    --pcr-page-edge: #e8e0d9;
     --pcr-backdrop-deep: #ebe3d6;
     --pcr-vignette-color: rgb(46 36 22 / 0.07);
     --pcr-panel-shadow: rgb(46 36 22 / 0.16);
@@ -333,6 +335,7 @@
     --pcr-sun-glow: rgb(173 198 255 / 0.06);
     --pcr-sun-glow-2: rgb(203 190 255 / 0.04);
     --pcr-backdrop-base: #14171d;
+    --pcr-page-edge: #181a23;
     --pcr-backdrop-deep: #0e1015;
     --pcr-vignette-color: rgb(0 2 8 / 0.42);
     --pcr-panel-shadow: rgb(0 2 8 / 0.6);
@@ -1608,38 +1611,6 @@
   :root[data-guild-theme="modern"] .pcr-layouts-menu-sep {
     margin-inline: 6px;
     background: var(--m3-outline-variant);
-  }
-
-  /* =========================================================================
-   * 13. Activity filter chips: M3 filter chips
-   * ========================================================================= */
-  :root[data-guild-theme="modern"] .pcr-filter-chip {
-    border: 1px solid var(--m3-outline-control);
-    border-radius: 8px;
-    background: transparent;
-    color: var(--m3-on-surface-variant);
-    font-weight: 700;
-    box-shadow: none;
-  }
-  :root[data-guild-theme="modern"] .pcr-filter-chip:hover:not([aria-pressed="true"]) {
-    transform: none;
-    border-color: var(--m3-outline-control);
-    background: var(--m3-state-hover);
-    color: var(--m3-on-surface);
-  }
-  :root[data-guild-theme="modern"] .pcr-filter-chip[aria-pressed="true"] {
-    border-color: transparent;
-    background: var(--m3-primary-container);
-    color: var(--m3-on-primary-container);
-    box-shadow: none;
-  }
-  :root[data-guild-theme="modern"] .pcr-filter-chip[aria-pressed="true"]:hover {
-    background: color-mix(in srgb, var(--m3-on-primary-container) 8%, var(--m3-primary-container));
-  }
-  :root[data-guild-theme="modern"] .pcr-filter-chip:focus-visible,
-  :root[data-guild-theme="modern"] .pcr-filter-chip:focus-visible:hover {
-    outline: 2px solid var(--pcr-focus-ring);
-    outline-offset: 2px;
   }
 
   /* =========================================================================

@@ -92,7 +92,7 @@ export function runChatHistoryTests(): number {
   };
   dispatchDaemonEvent(event, emitter, sinks);
   dispatchDaemonEvent(event, emitter, sinks);
-  check(seen.length === 1 && seen[0]?.includes("Response truncated"), "optimistic echo or duplicate event");
+  check(seen.length === 1 && seen[0]?.includes("may be incomplete"), "optimistic echo or duplicate event");
   const history = projection.project({ daemonEpoch: 2, threads: [{ threadKey, entries: [user, assistant], nextCursor: null }] });
   check(history[threadKey]?.length === 1, "optimistic prompt repeated in history");
 

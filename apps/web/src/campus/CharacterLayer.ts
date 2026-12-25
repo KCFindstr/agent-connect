@@ -890,6 +890,11 @@ export class CharacterLayer {
     return arrived;
   }
 
+  /** True while a character stands beside the teammate it walked over to. */
+  isVisitingPeer(seatId: SeatId): boolean {
+    return this.entities.get(seatId)?.idleVisitAssetId === "peer_visit";
+  }
+
   /** True while any character has active waypoints, a queued/active errand trip, or spawn/despawn transitions. */
   hasActiveMotion(): boolean {
     if (this.pendingMoved || this.anyMoved || this.puffs.length > 0) return true;

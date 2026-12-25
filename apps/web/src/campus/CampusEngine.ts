@@ -47,7 +47,7 @@ import {
   resolveDropTarget,
   type DragLanding,
 } from "./dragLanding";
-import { advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
+import { TYPING_PAUSE_MS, advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer } from "./FurnitureLayer";
 import { furnitureActionFor } from "./functionalFurniture";
 import {
@@ -328,11 +328,13 @@ export class CampusEngine {
   private unreadBySeat: Readonly<Record<SeatId, number>> = {};
   private documentHidden = typeof document !== "undefined" ? document.hidden : false;
   private occluded = false;
+  private readonly touchDevice = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
   private windowFocused = typeof document !== "undefined" && typeof document.hasFocus === "function" ? document.hasFocus() : true;
   private nextRenderDeadlineMs: number | null = null;
   private renderTargetFps = 0;
   private renderDirty = true;
   private interactionBoostUntilMs = 0;
+  private lastTextInputMs = Number.NEGATIVE_INFINITY;
   private sceneRevision = 0;
   private staticPassesDirty = true;
   private readonly occlusionCache = new Map<string, { occluded: boolean; atMs: number; sceneRev: number }>();
@@ -572,6 +574,10 @@ export class CampusEngine {
       window.addEventListener("focus", onWindowFocus);
       window.addEventListener("resize", onWindowResize, { passive: true });
       document.addEventListener("visibilitychange", onVisibilityChange);
+      const onTextInput = (): void => {
+        this.lastTextInputMs = CampusEngine.monotonicNowMs();
+      };
+      document.addEventListener("input", onTextInput, { capture: true, passive: true });
       canvas.addEventListener("pointerdown", onCanvasActivity, { passive: true });
       canvas.addEventListener("wheel", onCanvasActivity, { passive: true });
       this.cleanups.push(
@@ -588,6 +594,7 @@ export class CampusEngine {
           }
         },
         () => document.removeEventListener("visibilitychange", onVisibilityChange),
+        () => document.removeEventListener("input", onTextInput, { capture: true }),
         () => canvas.removeEventListener("pointerdown", onCanvasActivity),
         () => canvas.removeEventListener("wheel", onCanvasActivity),
       );
@@ -1043,21 +1050,21 @@ export class CampusEngine {
   }
 
   /** Play a treat on its agent (hearts, a snack break, sparkles with onlookers, or the room cheering). */
-  playTreat(treat: TreatRecord): void {
+  playTreat({ seatId: treated, treat }: Pick<TreatRecord, "seatId" | "treat">): void {
     const characters = this.layers?.characters;
     if (!characters) return;
-    const show = treatPerformance(treat.treat);
+    const show = treatPerformance(treat);
     this.markRenderDirty(true);
-    characters.playEmote(treat.seatId, show.emote);
+    characters.playEmote(treated, show.emote);
     if (show.particles) {
-      const head = characters.getSeatAnchor(treat.seatId)?.headTop;
+      const head = characters.getSeatAnchor(treated)?.headTop;
       if (head) this.coinFx?.emitTreatParticles(head, show.particles, this.reduceMotion);
     }
     if (show.lookOverRadius > 0) {
-      for (const seatId of characters.seatsNear(treat.seatId, show.lookOverRadius)) characters.glanceAt(seatId, treat.seatId);
+      for (const seatId of characters.seatsNear(treated, show.lookOverRadius)) characters.glanceAt(seatId, treated);
     }
     if (show.roomCheers) {
-      for (const seatId of characters.visibleLeadSeats()) if (seatId !== treat.seatId) characters.triggerCelebration(seatId);
+      for (const seatId of characters.visibleLeadSeats()) if (seatId !== treated) characters.triggerCelebration(seatId);
     }
   }
 
@@ -2197,14 +2204,12 @@ export class CampusEngine {
       return;
     }
     const nowMonoMs = CampusEngine.monotonicNowMs();
+    const handling = this.camera.hasActiveInput() || this.input?.hasActiveGesture() || this.hasActiveDrag();
     const activeInteraction =
-      this.camera.hasActiveInput() ||
-      this.input?.hasActiveGesture() ||
-      this.hasActiveDrag() ||
+      handling ||
       this.build.enabled ||
       this.podHover.hasWork ||
       this.seatHover.hasWork ||
-      layers.characters.hasActiveMotion() ||
       layers.fx.hasActiveFx() ||
       nowMonoMs < this.interactionBoostUntilMs;
     const targetFps = targetFpsFor({
@@ -2214,6 +2219,9 @@ export class CampusEngine {
       windowFocused: this.windowFocused,
       reduceMotion: this.reduceMotion,
       activeInteraction,
+      characterMotion: layers.characters.hasActiveMotion(),
+      touchDevice: this.touchDevice,
+      typing: this.touchDevice && !handling && nowMonoMs - this.lastTextInputMs < TYPING_PAUSE_MS,
     });
     if (targetFps !== this.renderTargetFps) {
       this.renderTargetFps = targetFps;
@@ -2270,7 +2278,8 @@ export class CampusEngine {
       this.coinFx?.update(dt, this.reduceMotion);
       if (layers.characters.movedLastFrame) charactersMoved = true;
       for (const arrivedSeatId of layers.characters.takeArrivedErrands()) {
-        this.outingDirector.onArrived(arrivedSeatId, layers.characters);
+        const handed = this.outingDirector.onArrived(arrivedSeatId, layers.characters);
+        if (handed) this.playTreat(handed);
         this.callbacks.onSeatErrandArrived?.(arrivedSeatId);
       }
     }
@@ -2751,9 +2760,10 @@ export class CampusEngine {
         this.callbacks.onSeatContextMenu?.(seatId, clientX, clientY);
       },
       onProjectContextMenu: (projectId, clientX, clientY) => {
-        if (this.build.enabled) return;
+        if (this.build.enabled) return false;
         this.clearHoverState();
         this.callbacks.onProjectContextMenu?.(projectId, clientX, clientY);
+        return undefined;
       },
       isBuildPlacing: () => this.status === "ready" && this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
       isTileBrushing: () =>

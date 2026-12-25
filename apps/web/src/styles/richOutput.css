@@ -277,7 +277,7 @@
   /* Diff rows: two sticky line-number gutters (old, new) ahead of the code cell. */
   .rc-diff-row {
     display: flex;
-    min-width: 100%;
+    min-width: max(100%, var(--rc-diff-sheet-w, 0px));
     width: max-content;
   }
   .rc-diff-gutter {

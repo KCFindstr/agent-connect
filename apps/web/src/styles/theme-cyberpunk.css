@@ -128,6 +128,7 @@
     --pcr-sun-glow: rgb(0 240 255 / 0.2);
     --pcr-sun-glow-2: rgb(157 78 221 / 0.16);
     --pcr-backdrop-base: #0c1630;
+    --pcr-page-edge: #0d2741;
     --pcr-backdrop-deep: #070d1c;
     --pcr-vignette-color: rgb(2 4 12 / 0.56);
     --pcr-panel-shadow: rgb(0 2 10 / 0.85);
@@ -195,6 +196,7 @@
     --pcr-sun-glow: rgb(255 184 0 / 0.2);
     --pcr-sun-glow-2: rgb(255 42 133 / 0.2);
     --pcr-backdrop-base: #1a1230;
+    --pcr-page-edge: #321e2c;
     --pcr-backdrop-deep: #0e0a1c;
     --pcr-vignette-color: rgb(10 4 20 / 0.58);
     --pcr-panel-shadow: rgb(6 2 14 / 0.86);
@@ -221,6 +223,7 @@
     --pcr-sun-glow: rgb(0 240 255 / 0.15);
     --pcr-sun-glow-2: rgb(255 42 133 / 0.15);
     --pcr-backdrop-base: #05070e;
+    --pcr-page-edge: #0a151f;
     --pcr-backdrop-deep: #020308;
     --pcr-vignette-color: rgb(0 0 4 / 0.72);
     --pcr-panel-shadow: rgb(0 0 4 / 0.92);
@@ -381,7 +384,6 @@
       .pcr-ribbon-emblem,
       .pcr-badge,
       .pcr-tab,
-      .pcr-filter-chip,
       .pcr-catalog-tile,
       .pcr-toggle,
       .pcr-select-wrap,
@@ -416,7 +418,6 @@
       .pcr-ribbon-emblem,
       .pcr-badge,
       .pcr-tab,
-      .pcr-filter-chip,
       .pcr-catalog-tile,
       .pcr-toggle,
       .pcr-select-wrap,
@@ -464,7 +465,6 @@
       .pcr-ribbon-emblem,
       .pcr-badge,
       .pcr-tab,
-      .pcr-filter-chip,
       .pcr-catalog-tile,
       .pcr-toggle,
       .pcr-select-wrap,
@@ -1796,44 +1796,6 @@
   }
   :root[data-guild-theme="cyberpunk"] .pcr-layouts-menu-sep {
     background: linear-gradient(90deg, rgb(0 240 255 / 0.6), rgb(0 240 255 / 0.12) 70%, transparent);
-  }
-
-  /* ==========================================================================
-   * 14. Activity filter chips: angular segments with a laser beacon
-   * ========================================================================== */
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip {
-    --cy-bw: 1.5px;
-    --cy-cut: 6px;
-    --cy-rim-paint: rgb(0 240 255 / 0.34);
-    --cy-fill-paint: linear-gradient(180deg, #0e1730, #0a1124);
-    position: relative;
-    color: var(--color-ink-soft);
-    letter-spacing: 0.03em;
-    box-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip:hover:not([aria-pressed="true"]) {
-    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.35));
-    --cy-fill-paint: linear-gradient(180deg, #0f3346, #0b2536);
-    border-color: transparent;
-    background: transparent;
-    color: #ffffff;
-    transform: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip[aria-pressed="true"] {
-    --cy-rim-paint: linear-gradient(135deg, #e9feff, var(--cy-cyan));
-    --cy-fill-paint:
-      linear-gradient(#e9feff, #e9feff) center bottom / 100% 2px no-repeat,
-      linear-gradient(0deg, rgb(0 240 255 / 0.34), transparent 9px) bottom / 100% 9px no-repeat,
-      linear-gradient(180deg, #0d4556, #08303e);
-    border-color: transparent;
-    background: transparent;
-    color: #e6fdff;
-    box-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip:focus-visible,
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip:focus-visible:hover {
-    outline: 2px solid var(--pcr-focus-ring);
-    outline-offset: 2px;
   }
 
   /* ==========================================================================

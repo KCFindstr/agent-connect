@@ -8,6 +8,7 @@ import { create } from "zustand";
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
 import {
+  buildTab,
   closeAllTabs,
   closeOtherTabs,
   closeTab,
@@ -178,6 +179,10 @@ export interface UiState extends PersistedUi {
    * land in workbench tabs. The Pocket Companion never hosts it and keeps its own single-purpose surfaces.
    */
   workbenchHosted: boolean;
+  /** True while the phone shell is mounted: file viewers then open as a full-screen sheet. */
+  pocketHosted: boolean;
+  /** Files open in that sheet, newest last: a link inside one opens on top, and Back returns. */
+  pocketViewers: readonly WorkbenchTab[];
 }
 
 export interface UiActions {
@@ -254,6 +259,8 @@ export interface UiActions {
   closeWorkbenchTabsToRight: (groupId: string, tabId: string) => void;
   closeAllWorkbenchTabs: (groupId?: string) => void;
   setWorkbenchHosted: (hosted: boolean) => void;
+  setPocketHosted: (hosted: boolean) => void;
+  closePocketViewer: () => void;
   setWorkbenchMode: (mode: WorkbenchMode) => void;
   setWorkbenchDockedWidth: (widthPx: number, viewportWidthPx?: number) => void;
   resizeWorkbenchGroups: (leftIndex: number, deltaPx: number, availableWidthPx: number) => void;
@@ -654,12 +661,18 @@ const SHELL_DRAWER_RESET = {
   projectTalkPodId: null,
 } as const;
 
+const NO_VIEWERS: readonly WorkbenchTab[] = [];
+
 const SHELL_ALL_RESET = {
   ...SHELL_MODAL_RESET,
   ...SHELL_DRAWER_RESET,
   buildModeEnabled: false,
   buildDraft: null,
+  pocketViewers: NO_VIEWERS,
 } as const;
+
+/** Tabs that show one file, which the phone opens in its viewer sheet. */
+const VIEWER_TAB_KINDS: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["file", "artifact", "attachment", "diff"]);
 
 /** Inspector sections map one-to-one onto seat-scoped workbench tab kinds. */
 export const INSPECTOR_TAB_KIND = {
@@ -720,6 +733,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
   companionLockPreview: false,
   workbench: loadPersistedWorkbench(persisted.workbenchDockedWidthPx),
   workbenchHosted: false,
+  pocketHosted: false,
+  pocketViewers: NO_VIEWERS,
 
   openInspector: (seatId, options = {}) => {
     set((state) => {
@@ -939,6 +954,11 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
   openWorkbenchTab: (tab, options) =>
     set((state) => {
+      if (state.pocketHosted) {
+        if (!VIEWER_TAB_KINDS.has(tab.kind)) return {};
+        const viewer = buildTab(tab, false);
+        return { pocketViewers: [...state.pocketViewers.filter((open) => open.id !== viewer.id), viewer] };
+      }
       const next = openTab(state.workbench, tab, options);
       if (next === state.workbench) return {};
       return next.mode !== "closed" && state.zenMode
@@ -1009,6 +1029,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
       return next === state.workbench ? {} : { workbench: next };
     }),
   setWorkbenchHosted: (hosted) => set((state) => (state.workbenchHosted === hosted ? {} : { workbenchHosted: hosted })),
+  setPocketHosted: (hosted) => set({ pocketHosted: hosted, pocketViewers: NO_VIEWERS }),
+  closePocketViewer: () => set((state) => ({ pocketViewers: state.pocketViewers.slice(0, -1) })),
   setWorkbenchMode: (mode) =>
     set((state) => {
       const next = setMode(state.workbench, mode);

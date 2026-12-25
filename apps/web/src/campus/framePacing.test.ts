@@ -149,6 +149,13 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       }) === 0,
       "reduceMotion idle sleeps at 0 FPS (pure demand-driven)",
     );
+    const walking = { quality: "balanced", documentHidden: false, windowFocused: true, reduceMotion: false, activeInteraction: false, characterMotion: true } as const;
+    assert(targetFpsFor(walking) === 60, "walking characters run at 60 FPS on a desktop");
+    assert(targetFpsFor({ ...walking, touchDevice: true }) === 30, "walking characters stay at 30 FPS on a tablet");
+    assert(targetFpsFor({ ...walking, touchDevice: true, activeInteraction: true }) === 60, "touching the campus still runs at 60 FPS");
+    assert(targetFpsFor({ ...walking, touchDevice: true, reduceMotion: true }) === 30, "reduceMotion still finishes a character's trip");
+    assert(targetFpsFor({ ...walking, touchDevice: true, typing: true }) === 8, "typing on a tablet comes before the campus");
+    assert(targetFpsFor({ ...walking, documentHidden: true, typing: true }) === 0, "a hidden campus stays asleep while typing");
     passed += 1;
   }
 

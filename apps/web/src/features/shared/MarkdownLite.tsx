@@ -18,7 +18,7 @@ import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import type { DaemonClient } from "../../services";
-import { useGuildStore, useUiStore } from "../../stores";
+import { useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { cx } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
@@ -49,6 +49,7 @@ import {
 import { AgentChip, ArtifactChip, ExternalRichLink, FileChip, FileCodeLink, StatusChip } from "./RichChips";
 import type { RichMenuTarget } from "./richMenu";
 import { pathBasename } from "./richMedia";
+import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
 import { workspacePathCache } from "./workspacePathCache";
 
 /** Where rich references in this text live (scopes mentions, artifacts, and file paths). */
@@ -632,7 +633,7 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
   const sourceRelPath = richContext?.sourceRelPath;
   const strictOffline = richContext?.strictOffline;
   const disableWorkspaceRelativeImages = richContext?.disableWorkspaceRelativeImages;
-  const interactive = useUiStore((state) => state.workbenchHosted);
+  const interactive = useCanOpenRichTargets();
   const canOpenLocalFiles = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
   const resolved = useResolvedRefs(refs, projectId);
@@ -684,17 +685,19 @@ export interface MarkdownLiteProps {
   richContext?: MarkdownRichContext;
 }
 
-function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps): boolean {
+export function sameRichContext(previous: MarkdownRichContext | undefined, next: MarkdownRichContext | undefined): boolean {
   return (
-    previous.text === next.text &&
-    previous.className === next.className &&
-    previous.richContext?.projectId === next.richContext?.projectId &&
-    previous.richContext?.seatId === next.richContext?.seatId &&
-    previous.richContext?.baseDir === next.richContext?.baseDir &&
-    previous.richContext?.sourceRelPath === next.richContext?.sourceRelPath &&
-    previous.richContext?.strictOffline === next.richContext?.strictOffline &&
-    previous.richContext?.disableWorkspaceRelativeImages === next.richContext?.disableWorkspaceRelativeImages
+    previous?.projectId === next?.projectId &&
+    previous?.seatId === next?.seatId &&
+    previous?.baseDir === next?.baseDir &&
+    previous?.sourceRelPath === next?.sourceRelPath &&
+    previous?.strictOffline === next?.strictOffline &&
+    previous?.disableWorkspaceRelativeImages === next?.disableWorkspaceRelativeImages
   );
+}
+
+function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps): boolean {
+  return previous.text === next.text && previous.className === next.className && sameRichContext(previous.richContext, next.richContext);
 }
 
 function MarkdownDocument({ doc, className, richContext }: { doc: ParsedMarkdownDocument; className?: string; richContext?: MarkdownRichContext }): ReactElement {

@@ -39,8 +39,13 @@ export function isScrollableElement(el: HTMLElement): boolean {
 
 const SCROLLABLE_SELECTOR = "[data-scroll-id], .pcr-scroll";
 
-function collectScrollables(root: HTMLElement): Array<{ id: string; el: HTMLElement }> {
-  const result: Array<{ id: string; el: HTMLElement }> = [];
+interface Scrollable {
+  id: string;
+  el: HTMLElement;
+}
+
+function collectScrollables(root: HTMLElement): Scrollable[] {
+  const result: Scrollable[] = [];
   let autoIndex = 0;
   // Fast path: collect explicitly marked or `.pcr-scroll` containers without triggering full-tree `getComputedStyle`.
   if (typeof root.querySelectorAll === "function") {
@@ -72,11 +77,9 @@ function collectScrollables(root: HTMLElement): Array<{ id: string; el: HTMLElem
   return result;
 }
 
-function resolveScrollerId(root: HTMLElement, target: HTMLElement): string | null {
-  const explicit = target.getAttribute("data-scroll-id");
-  if (explicit && explicit.length > 0) return explicit;
-  const found = collectScrollables(root).find((entry) => entry.el === target);
-  return found?.id ?? null;
+/** Whether an added or removed node changes the list of scrollers. */
+function holdsScroller(node: Node): boolean {
+  return node instanceof Element && (node.matches(SCROLLABLE_SELECTOR) || node.querySelector(SCROLLABLE_SELECTOR) !== null);
 }
 
 function touchTabBucket(tabKey: string): Map<string, SavedScrollPosition> {
@@ -289,10 +292,21 @@ export function useWorkbenchScrollPreservation(
     const interactedScrollers = new WeakSet<HTMLElement>();
     const lastObservedScrollTop = new WeakMap<HTMLElement, number>();
 
+    // Finding the scrollers walks the whole pane, so the list is kept until a marked one comes or goes.
+    let known: Scrollable[] | null = null;
+    const scrollables = (): Scrollable[] => {
+      if (known !== null) return known;
+      const found = collectScrollables(root);
+      if (found[0]?.el.matches(SCROLLABLE_SELECTOR)) known = found;
+      return found;
+    };
+    const scrollerIdOf = (target: HTMLElement): string | null =>
+      target.getAttribute("data-scroll-id") || (scrollables().find((entry) => entry.el === target)?.id ?? null);
+
     const seedDefaultBottoms = (): void => {
       if (bypassForFocus) return;
       const savedBucket = tabScrollMap.get(tabKey);
-      for (const { id, el } of collectScrollables(root)) {
+      for (const { id, el } of scrollables()) {
         if (!isDefaultBottomElement(el) || interactedScrollers.has(el)) continue;
         if (pendingRestore.has(id)) continue;
         const saved = savedBucket?.get(id);
@@ -307,10 +321,9 @@ export function useWorkbenchScrollPreservation(
     const restoreVisible = (): void => {
       seedDefaultBottoms();
       if (pendingRestore.size === 0) return;
-      const scrollables = collectScrollables(root);
       restoring = true;
       try {
-        for (const { id, el } of scrollables) {
+        for (const { id, el } of scrollables()) {
           if (interactedScrollers.has(el)) {
             pendingRestore.delete(id);
             continue;
@@ -350,7 +363,7 @@ export function useWorkbenchScrollPreservation(
     const markScrollersInteracted = (scrollers: readonly HTMLElement[]): void => {
       for (const scroller of scrollers) {
         interactedScrollers.add(scroller);
-        const id = resolveScrollerId(root, scroller);
+        const id = scrollerIdOf(scroller);
         if (id) pendingRestore.delete(id);
       }
     };
@@ -373,7 +386,7 @@ export function useWorkbenchScrollPreservation(
       const target = event.target;
       if (!(target instanceof HTMLElement) || !root.contains(target)) return;
       if (!isScrollableElement(target)) return;
-      const scrollerId = resolveScrollerId(root, target);
+      const scrollerId = scrollerIdOf(target);
       if (!scrollerId) return;
       const prevTop = lastObservedScrollTop.get(target);
       const nextTop = target.scrollTop;
@@ -416,7 +429,7 @@ export function useWorkbenchScrollPreservation(
 
     const attachResizeObservers = (): void => {
       if (!resizeObserver) return;
-      for (const { el } of collectScrollables(root)) {
+      for (const { el } of scrollables()) {
         if (!observedNodes.has(el)) {
           observedNodes.add(el);
           resizeObserver.observe(el);
@@ -430,11 +443,11 @@ export function useWorkbenchScrollPreservation(
       const savedBucket = tabScrollMap.get(tabKey);
       restoring = true;
       try {
-        for (const { id, el } of collectScrollables(root)) {
+        for (const { id, el } of scrollables()) {
           if (restoredElements.has(el) || interactedScrollers.has(el)) continue;
-          if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
           const saved = savedBucket?.get(id) ?? (isDefaultBottomElement(el) ? DEFAULT_BOTTOM_SNAPSHOT : undefined);
           if (!saved) continue;
+          if (el.clientHeight <= 0 && el.clientWidth <= 0) continue;
           restoredElements.add(el);
           applySavedToElement(el, saved);
         }
@@ -444,21 +457,21 @@ export function useWorkbenchScrollPreservation(
     };
 
     let rafId: number | null = null;
+    const refresh = (): void => {
+      attachResizeObservers();
+      restoreNewlyVisibleSubScrollers();
+      restoreVisible();
+      ensureExpiryTimer();
+    };
     const scheduleObservedRefresh = (): void => {
       if (typeof requestAnimationFrame !== "function") {
-        attachResizeObservers();
-        restoreNewlyVisibleSubScrollers();
-        restoreVisible();
-        ensureExpiryTimer();
+        refresh();
         return;
       }
       if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        attachResizeObservers();
-        restoreNewlyVisibleSubScrollers();
-        restoreVisible();
-        ensureExpiryTimer();
+        refresh();
       });
     };
 
@@ -470,7 +483,8 @@ export function useWorkbenchScrollPreservation(
     }
 
     if (typeof MutationObserver !== "undefined") {
-      mutationObserver = new MutationObserver(() => {
+      mutationObserver = new MutationObserver((records) => {
+        if (known !== null && records.some(({ addedNodes, removedNodes }) => [...addedNodes, ...removedNodes].some(holdsScroller))) known = null;
         scheduleObservedRefresh();
       });
       mutationObserver.observe(root, { childList: true, subtree: true });

@@ -67,8 +67,13 @@ export function runAttachmentModelTests(): { passed: number } {
   passed += 1;
 
   const back = queueOutcomeNotice("requeued");
+  const backIdle = queueOutcomeNotice("requeued", { running: false, held: null });
+  const backLimit = queueOutcomeNotice("requeued", { running: false, held: "usage_limit" });
   assert(queueOutcomeNotice("already_started") === null, "already-started prompts stay quiet");
   assert(back !== null && translate("en", back).includes("kept next in queue") && translate("zh-CN", back).includes("下一轮次"), "requeue has a clear notice");
+  assert(backIdle === "composer.queue.requeuedIdle" && translate("en", backIdle).includes("Could not send") && translate("zh-CN", backIdle).includes("立即发送"), "idle requeue avoids mid-turn steer wording");
+  assert(backLimit === "composer.queue.requeuedUsageLimit" && translate("en", backLimit).includes("Usage limit") && translate("zh-CN", backLimit).includes("用量上限"), "usage-limit requeue explains the quota hold");
+  assert(translate("en", "composer.queue.retryNow") === "Retry now" && translate("zh-CN", "composer.queue.retryNow") === "重试发送", "usage-limit manual retry button is localized");
   assert(queueOutcomeNotice("updated") === null && queueOutcomeNotice("steered") === null, "routine outcomes stay quiet");
   assert(
     translate("en", "errors.code.COMMAND_NOT_STEERABLE").includes("Slash commands") &&

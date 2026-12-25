@@ -8,6 +8,7 @@ import type {
 } from "@acr/shared-types";
 
 import { isContextCurrent, liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "./selectors";
+import { buildAgentHoverStats } from "../features/shared/AgentHoverCard";
 import { windowName } from "../features/stats/quotaMath";
 
 function assert(condition: boolean, message: string): void {
@@ -18,7 +19,8 @@ const seat = (seatId: string, harness: SeatInstance["harness"], modelSlug = "", 
   ({ seatId, harness, modelSlug, canonicalModelFamily, lifecycleState: "active" }) as SeatInstance;
 const quota = (provider: string, accountId: string, limitBucket: string, utilization: number, at = "2026-12-03T10:00:00.000Z"): AccountQuotaRecord =>
   ({ provider, accountId, limitBucket, utilization, observedAt: at }) as AccountQuotaRecord;
-const ledgers = (...accountQuotas: AccountQuotaRecord[]): FourLedgersSnapshot => ({ accountQuotas }) as unknown as FourLedgersSnapshot;
+const ledgers = (...accountQuotas: AccountQuotaRecord[]): FourLedgersSnapshot =>
+  ({ accountQuotas, usageSamples: [], sessionContexts: [] }) as unknown as FourLedgersSnapshot;
 
 export function runQuotaForSeatTests(): { passed: number } {
   let passed = 0;
@@ -105,6 +107,19 @@ export function runQuotaForSeatTests(): { passed: number } {
       regularCodexWindows.windows.fiveHour?.limitBucket === "codex:five_hour" &&
       regularCodexWindows.windows.sevenDay?.limitBucket === "codex:seven_day",
     "Regular Codex seat prefers general codex:* windows over newer codex_spark:* buckets",
+  );
+
+  // Grok (xAI) resolves its single weekly/monthly billing period without synthesizing a phantom 5h row.
+  const grokSeat = seat("grok-1", "grok", "grok-4.6", "grok");
+  const grokWeekly = ledgers(quota("xai", "local", "weekly", 0.01));
+  const grokMatch = quotaForSeat(grokWeekly, grokSeat, [grokSeat]);
+  assert(grokMatch.kind === "matched" && grokMatch.record.limitBucket === "weekly", "Grok seat matches xai weekly quota");
+  const grokHover = buildAgentHoverStats(grokSeat, [grokSeat], undefined, "ready_hot", grokWeekly, true);
+  assert(
+    grokHover.quotaRows?.length === 1 &&
+      grokHover.quotaRows[0]?.bucket === "weekly" &&
+      grokHover.quotaRows[0]?.remaining === 0.99,
+    "Grok hover card renders only its real billing period row (no phantom 5h row)",
   );
   passed += 1;
 

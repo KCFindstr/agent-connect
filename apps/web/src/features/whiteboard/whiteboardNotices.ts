@@ -3,8 +3,8 @@
  * `guild` channel with a `notice` field, so the Comms feed tells them apart client-side, filters them
  * into their own view, and renders a localized sentence instead of the English `contentMd` fallback.
  */
-import type { TreatKind, WhiteboardNotice, WhiteboardPost } from "@acr/shared-types";
-import { NOTICE_KINDS, TREAT_KINDS } from "@acr/shared-types";
+import type { GiftKind, TreatKind, WhiteboardNotice, WhiteboardPost } from "@acr/shared-types";
+import { GIFT_KINDS, NOTICE_KINDS, TREAT_KINDS } from "@acr/shared-types";
 
 import type { Locale, TranslateFn, TranslationKey } from "../../i18n";
 import { translate } from "../../i18n";
@@ -24,6 +24,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isTreatKind(value: unknown): value is TreatKind {
   return TREAT_KINDS.some((kind) => kind === value);
+}
+
+/** What a peer gift was. Gifts from before agents chose them were snacks. */
+export function noticeGift(notice: WhiteboardNotice): GiftKind {
+  return GIFT_KINDS.find((kind) => kind === notice.metadata.giftKind) ?? "snack";
 }
 
 const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -101,8 +106,13 @@ export function noticeLine(notice: WhiteboardNotice, names: NoticeNames, t: Tran
     }
     case "headpat_received":
       return { key: "whiteboard.notice.headpat", params: { name } };
-    case "peer_gift_received":
-      return { key: "whiteboard.notice.gift", params: { name, sender: names.sender ?? t("whiteboard.notice.someone") } };
+    case "peer_gift_received": {
+      const params = { name, sender: names.sender ?? t("whiteboard.notice.someone") };
+      const gift = noticeGift(notice);
+      if (gift === "headpat") return { key: "whiteboard.notice.peerHeadpat", params };
+      const label = gift === "coffee" ? "gift.coffee" : gift === "snack" ? "gift.snack" : TREAT_VISUALS[gift].labelKey;
+      return { key: "whiteboard.notice.gift", params: { ...params, gift: t(label) } };
+    }
     case "arcade_record": {
       const score = metadata.score ?? 0;
       const previous = metadata.previousBest ?? 0;
@@ -113,16 +123,16 @@ export function noticeLine(notice: WhiteboardNotice, names: NoticeNames, t: Tran
   }
 }
 
-/** Coins a treat notice carries (`0` for headpats and the other kinds). */
+/** Coins a treat or gift notice carries (`0` for headpats and the other kinds). */
 export function noticeCoins(notice: WhiteboardNotice): number {
-  if (notice.kind !== "treat_received" && notice.kind !== "headpat_received") return 0;
+  if (notice.kind === "arcade_record") return 0;
   const coins = notice.metadata.coins;
   return isFiniteNumber(coins) && coins > 0 ? coins : 0;
 }
 
-/** The user's note on a treat, trimmed; `null` when there is none. */
+/** The giver's note on a treat or gift, trimmed; `null` when there is none. */
 export function noticeNote(notice: WhiteboardNotice): string | null {
-  if (notice.kind !== "treat_received" && notice.kind !== "headpat_received") return null;
+  if (notice.kind === "arcade_record") return null;
   const note = notice.metadata.note;
   return typeof note === "string" && note.trim().length > 0 ? note.trim() : null;
 }
@@ -134,8 +144,10 @@ export function noticeTone(notice: WhiteboardNotice): JewelTone {
       return TREAT_VISUALS[isTreatKind(notice.metadata.treatKind) ? notice.metadata.treatKind : "honey_scone"].tone;
     case "headpat_received":
       return TREAT_VISUALS.headpat.tone;
-    case "peer_gift_received":
-      return "mint";
+    case "peer_gift_received": {
+      const gift = noticeGift(notice);
+      return gift === "coffee" || gift === "snack" ? "mint" : TREAT_VISUALS[gift].tone;
+    }
     case "arcade_record":
       return "sky";
   }
@@ -169,7 +181,7 @@ export function noticeSegments(locale: Locale, template: string, params: Readonl
 
 /**
  * The plain Markdown a notice post carries in `contentMd` (English by default): the sentence, then a
- * treat or headpat note quoted line by line (`> `), as the daemon writes it, so search finds the note.
+ * treat or gift note quoted line by line (`> `), as the daemon writes it, so search finds the note.
  */
 export function noticeFallbackMd(notice: WhiteboardNotice, locale: Locale = "en"): string {
   const t: TranslateFn = (key, params) => translate(locale, key, params);

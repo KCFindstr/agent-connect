@@ -15,6 +15,7 @@ function same(actual: readonly RichMenuActionId[], expected: readonly RichMenuAc
 /** Desktop app: workbench, OS open, path resolution, preview reads and attachment open. */
 const DESKTOP: RichMenuCapabilities = {
   workbench: true,
+  previews: true,
   nativeOpen: true,
   resolvePath: true,
   workspaceFileRead: true,
@@ -24,6 +25,7 @@ const DESKTOP: RichMenuCapabilities = {
 /** Remote Companion with a Remote PC file grant: reads (and resolves) paths but never reaches the host OS. */
 const REMOTE: RichMenuCapabilities = {
   workbench: true,
+  previews: true,
   nativeOpen: false,
   resolvePath: true,
   workspaceFileRead: true,
@@ -33,6 +35,7 @@ const REMOTE: RichMenuCapabilities = {
 /** Phone companion or bare host: nothing beyond copying. */
 const BARE: RichMenuCapabilities = {
   workbench: false,
+  previews: false,
   nativeOpen: false,
   resolvePath: false,
   workspaceFileRead: false,
@@ -156,6 +159,7 @@ export function runRichMenuTests(): { passed: number } {
   {
     const demoCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
+      pocketHosted: false,
       transportMode: "demo",
       capabilities: { workspacePathActions: false, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
     });
@@ -174,6 +178,7 @@ export function runRichMenuTests(): { passed: number } {
 
     const desktopCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
+      pocketHosted: false,
       transportMode: "tauri",
       capabilities: { workspacePathActions: true, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
     });
@@ -181,6 +186,7 @@ export function runRichMenuTests(): { passed: number } {
 
     const remotePcCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
+      pocketHosted: false,
       transportMode: "companion",
       capabilities: { workspacePathActions: false, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
     });
@@ -189,6 +195,7 @@ export function runRichMenuTests(): { passed: number } {
     // Companion session without workspaceFileRead / artifactPreview never offers Open Preview even when workbench is hosted.
     const restrictedCompanionCaps = richMenuCapabilitiesFor({
       workbenchHosted: true,
+      pocketHosted: false,
       transportMode: "companion",
       capabilities: { workspacePathActions: false, workspaceFileRead: false, artifactPreview: false, desktopAuthority: false },
     });
@@ -198,7 +205,24 @@ export function runRichMenuTests(): { passed: number } {
       ["copyRelativePath"],
       "Companion without workspaceFileRead hides file Open Preview",
     );
+    // The phone shell shows previews in its viewer sheet, but has no workbench conversation to mention into.
+    const phoneCaps = richMenuCapabilitiesFor({
+      workbenchHosted: false,
+      pocketHosted: true,
+      transportMode: "companion",
+      capabilities: { workspacePathActions: false, workspaceFileRead: true, artifactPreview: true, desktopAuthority: true },
+    });
+    same(
+      richMenuActions({ kind: "file", path: "docs/guide.md", projectId: "pod-alpha" }, phoneCaps),
+      ["openPreview", "copyPath", "copyRelativePath"],
+      "phone file preview",
+    );
     const repo = artifact({ kind: "repository", branch: "main", commitSha: "abc", relPath: "docs/report.md" }, "docs/report.md");
+    same(
+      richMenuActions({ kind: "artifact", artifactId: "art-1", projectId: "pod-alpha" }, phoneCaps, { artifact: repo }),
+      ["openPreview", "copyPath", "copyRelativePath"],
+      "phone artifact preview",
+    );
     same(
       richMenuActions({ kind: "artifact", artifactId: "art-1", projectId: "pod-alpha" }, restrictedCompanionCaps, { artifact: repo }),
       ["copyRelativePath", "mentionInChat"],

@@ -17,23 +17,33 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Character Appearance Picker:** Click the portrait on the Profile tab to give an agent any of the five looks. An agent on a built-in default persona switches to the new character's default, and custom personas can now be used with every character.
 - **Guild Coin Economy:** Agents mint 1 coin per second of work, plus 1 for each running subagent, into the new Coin Mint. Click the Mint to collect, then spend the coins on 17 priced furniture pieces. Removed pieces stay yours as free spares, and undoing a purchase refunds it. Every guild starts with 3,600 coins, and furniture you already placed stays free. Coins are cosmetic only.
 - **Treats and Careers:** Send a Headpat (free), Honey Scone (300), Mana Parfait (1,200) or MVP Trophy (3,600) with an optional note and a 60-second Undo. The coins go to the agent's purse. The Careers page counts treats, minted coins and arcade bests per agent.
-- **Breaks and Arcade:** Living agents spend pocket money on coffee, snacks for teammates and 45-second arcade matches while a Guildhouse window is open. Each theme has its own game (Harp Solo, Star Rescue or Neon Drift), with up to two spectators, a larger view and a top-five board. Breaks use no model calls and stop when work arrives.
+- **Breaks and Arcade:** Living agents spend pocket money on coffee, snacks and 45-second arcade matches while a Guildhouse window is open. Each theme has its own game (Harp Solo, Star Rescue or Neon Drift), with up to two spectators, a larger view and a top-five board. Breaks use no model calls and stop when work arrives.
+- **Gifts Between Agents:** Living agents decide for themselves when to give a teammate a gift, with the new `world_give_gift` tool: a Headpat (free), Coffee (50), Snack (60), Honey Scone (300), Mana Parfait (1,200) or MVP Trophy (3,600), with an optional note. They pay from their own purse, and the coins of a treat go to the teammate.
 - **Agent Mailbox and Notices:** Treats, headpats, gifts from teammates and arcade records land in the agent's mailbox and in a new Notices filter on the Whiteboard. They never wake an agent, which reads them with the new `world_read_mailbox` tool.
 - **`/btw` Side Questions:** Ask Claude Code, Codex or Antigravity / ACP agents a quick read-only question while they work. The answer opens in its own tab, stays out of the chat history and leaves the running turn alone.
 - **Diff and Code Viewer:** Diffs open in a workbench tab with unified and split layouts, syntax and word highlighting, expandable unchanged lines, a full-file view, find, change navigation and an option to ignore whitespace. The code viewer gains find, wrap and copy.
 - **Git History and Actions:** The uncommitted changes view lists recent commits with branch, remote and tag badges, the number of commits left to push or pull, and per-commit diffs. A new menu gathers stage all, unstage all, discard all unstaged changes and push.
-- **Files in Replies:** Agents can show images, video and audio directly in a reply, and any other file as a compact card. Files outside the workspace and remote media load only when you click them.
+- **Files in Replies:** Agents can show images, video and audio directly in a reply, and any other file as a compact card. Files outside the workspace and remote media load only when you click them. On a phone, cards and file links open in a full-screen viewer.
 - **Walls and Working Furniture:** Restyle the back walls section by section with four wall styles per theme. The new Server Rack and Remote Portal open harness and remote settings, and the trophy case, bulletin kiosk, vinyl deck, lantern and coffee bar now do something when clicked too.
 - **Clickable Notifications:** Clicking a desktop or browser notification jumps to the agent, approval or chat behind it. Remote browsers need HTTPS or localhost for notifications.
 - **Third-Party APIs:** Codex and Claude Code agents work with a third-party API provider already set up in your environment or Codex config. Provider keys are kept out of the agents' tool shells.
 - **Peer Read Access:** Agents can find and read a teammate's workspace and conversation transcript, within the project scope setting. Claude Code and ACP agents do this without an approval prompt, except for credential files.
 - **Session Approvals and MCP Forms:** Claude Code tools and Codex MCP tools can now be approved for the rest of the session when the CLI offers it. Forms from MCP servers now appear as question cards with defaults, optional fields and input checks.
+- **Long-Press Menus:** On touch screens, press and hold a workbench tab, a character, a file card, a link or a changed file to open its right-click menu. Holding these, or a portrait to see its details, no longer brings up the browser's own image menu, link preview or text selection.
 
 ### Changed
 
 - **Auto-Wake Is Now Per Agent:** Each agent has one schedule on its Profile tab, with presets, a custom interval of up to 365 days or a 5-field cron expression, and a preview of the next wake. Existing guild and project schedules are converted to per-agent ones.
 - **Rewards Became Treats:** The Treats tab replaces the Reward tab, and careers are counted per agent instead of per model family. Creative Mode now places everything for free instead of unlocking coin-gated pieces. The `world_get_my_stats` and `world_get_leaderboard` tools are gone.
 - **One Preview for Everything:** Linked files, pinned artifacts and attachments share one viewer with Preview and Source tabs and the same menu. Right-click a file, folder, artifact or link for actions such as opening, copying or mentioning it.
+- **Simpler Top Bar:** The top-right bar has 7 buttons instead of 13. Stats, the roster, the minimap, Zen Mode, the Command Palette, Remote Companion and the language moved into a **More** menu.
+- Large files and diffs open quickly: the viewers draw only the lines near the view, and syntax colors are worked out in the background.
+- On tablets and phones, characters moving on their own no longer raise the campus frame rate, which keeps the device cooler, and the campus slows down while you type.
+- The guild badge in the top-left corner is smaller. A colored dot shows the connection state, and hovering it names the mode.
+- The phone chat keeps the agent's portrait, name and state in view. Tap that row to switch conversations.
+- Filter bars, such as the ones on the Whiteboard, in Activity and in Search, stay on one row that scrolls sideways.
+- Agents see which Whiteboard posts and messages you wrote yourself, instead of treating them all as text from other agents.
+- Grok's usage limit and the time it resets now show next to the other agents' limits.
 - Quota bars show how much is left instead of how much is used. They turn amber at 30% left and red at 10%.
 - Chat, the Whiteboard, exports and agents use the nickname from Settings instead of the default Guild Master title.
 - New guilds start with a simpler room that includes the Coin Mint, and layout imports apply all at once or not at all.
@@ -43,6 +53,22 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 
 ### Fixed
 
+- Approving a tool that a Claude Code or Grok subagent asked for after the main turn ended no longer fails. With Claude Code it also closed the conversation.
+- An approval closes in the app when its Antigravity or Grok tool call has already failed or its subagent has stopped.
+- Claude models that the CLI can run but does not list yet, such as Opus 5.6, show in the model picker.
+- Loading the chat history of all agents no longer reads the whole history table, which made other requests wait.
+- Typing in the message box stays quick while agents stream replies into a long chat.
+- Parts of the guild badge no longer overlap each other on tablets.
+- A Claude Code conversation no longer stops with an error after the agent changes its working directory.
+- Complete replies no longer say that they were cut off after one live update was dropped. Wrong marks on earlier replies are cleared.
+- Messages no longer show through a gap under the message box on phones.
+- Browsers on tablets no longer show a pale strip above the campus. The bar at the top takes the color of the campus.
+- Long file paths in a message wrap, instead of making the whole chat scroll sideways.
+- The furniture list in Build Mode scrolls sideways only, also with the mouse wheel.
+- When Claude Code reaches a usage limit or another API error, the message shows once, as an error, instead of twice.
+- Messages held back by a usage limit go out again when the limit is reset early or overage is turned on, and you can retry one by hand.
+- `doctor` and the harness check recognize a signed-out Grok, follow `GROK_HOME`, and no longer leave a session folder behind on every Grok check.
+- Agents are told that a message to a teammate is queued, so they no longer report it as undelivered. Tool descriptions and refusals are clearer.
 - Open previews stay loaded through a brief reconnect, and artifact tabs open quickly over a slow or unsteady remote connection.
 - Browsers and other apps opened by an agent on Windows no longer start hidden or minimized.
 - "Open in File Explorer" works for Windows paths that contain commas.

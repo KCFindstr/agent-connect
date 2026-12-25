@@ -369,7 +369,7 @@ export function CampusCanvas({
   );
 
   return (
-    <div className={cx("relative isolate overflow-hidden bg-[var(--pcr-backdrop-base)]", className)}>
+    <div data-touch-hover="" data-touch-menu={callbacks?.onSeatContextMenu ? "" : undefined} className={cx("relative isolate overflow-hidden bg-[var(--pcr-backdrop-base)]", className)}>
       <div aria-hidden="true" className="pcr-sunlit pointer-events-none absolute inset-0" />
       <div
         ref={hostRef}

@@ -231,7 +231,8 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
           text: entry.text,
         };
       }
-      const truncatedNote = truncated
+      // While the reply streams in, its final text can still fill a gap.
+      const truncatedNote = truncated && turnStatus !== "streaming"
         ? translateCurrent(
             turnStatus === "indeterminate" || turnStatus === "failed"
               ? "chat.responseInterrupted"
@@ -240,7 +241,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
         : "";
       return {
         ...base, kind: "message", author: "agent", authorLabel: entry.authorLabel, seatId,
-        text: truncated ? `${entry.text}\n\n${truncatedNote}` : entry.text,
+        text: truncatedNote ? `${entry.text}\n\n${truncatedNote}` : entry.text,
       };
     case "tool_call":
       return {

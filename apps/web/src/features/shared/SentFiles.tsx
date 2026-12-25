@@ -81,7 +81,7 @@ function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElemen
       );
   };
   return (
-    <li className="min-w-0" onContextMenu={(event) => openRichContextMenu(event, { kind: "attachment", attachment, previewable, onPreview: () => preview(false) })}>
+    <li className="min-w-0" data-touch-menu="" onContextMenu={(event) => openRichContextMenu(event, { kind: "attachment", attachment, previewable, onPreview: () => preview(false) })}>
       <button
         type="button"
         disabled={!canOpen}

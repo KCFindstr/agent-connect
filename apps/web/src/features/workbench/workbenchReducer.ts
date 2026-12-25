@@ -179,7 +179,7 @@ function resolveGroupActiveAfterRemoval(
   return groups[Math.min(removedIndex, groups.length - 1)]?.id ?? groups[0]?.id ?? null;
 }
 
-function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
+export function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
   const id = input.id && input.id.length > 0 ? input.id : defaultWorkbenchTabId(input);
   return {
     id,

@@ -8,6 +8,7 @@
  */
 import type { ProjectId, SeatId } from "@acr/shared-types";
 
+import { isTouchMenuRequest } from "../hooks/touchMenu";
 import type { CameraController } from "./CameraController";
 import { DRAG_THRESHOLD_PX } from "./constants";
 import type { CampusHitResult, Vec2 } from "./types";
@@ -17,7 +18,8 @@ export interface InputRouterHandlers {
   isInteractive?(): boolean;
   hitTest(sx: number, sy: number): CampusHitResult | null;
   onSeatContextMenu?(seatId: SeatId, clientX: number, clientY: number): void;
-  onProjectContextMenu?(projectId: ProjectId, clientX: number, clientY: number): void;
+  /** Return false when no menu opens here (Build Mode moves carpets instead). */
+  onProjectContextMenu?(projectId: ProjectId, clientX: number, clientY: number): boolean | void;
   /** Build Mode with an active placement draft (clicks commit, moves preview). */
   isBuildPlacing(): boolean;
   /** Build Mode with an active floor-brush draft (primary press/drag paints one atomic stroke). */
@@ -137,11 +139,14 @@ export class InputRouter {
   }
 
   private onContextMenu(e: MouseEvent): void {
-    e.preventDefault();
+    const longPress = isTouchMenuRequest(e);
+    // A long press that opens nothing stays an ordinary touch, so a slow tap still selects or places.
+    if (!longPress) e.preventDefault();
     if (this.rightDrag || (this.handlers.isInteractive && !this.handlers.isInteractive())) return;
+    if (longPress ? this.gesture.kind !== "pressing" || this.handlers.isBuildPlacing() : (e as Partial<PointerEvent>).pointerType === "touch") return;
     const point = this.local(e);
     const hit = this.handlers.hitTest(point.x, point.y);
-    let open: (() => void) | null = null;
+    let open: (() => boolean | void) | null = null;
     if (hit?.kind === "seat") {
       open = () => this.handlers.onSeatContextMenu?.(hit.seatId, e.clientX, e.clientY);
     } else if (hit?.kind === "pod_rug") {
@@ -150,7 +155,7 @@ export class InputRouter {
     if (!open) return;
     // Some platforms emit contextmenu on press. Wait for release so a right drag can still pan.
     if (this.rightPress) this.rightPress.openMenu = open;
-    else open();
+    else if (open() !== false) e.preventDefault();
   }
 
   private onPointerDown(e: PointerEvent): void {

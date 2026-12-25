@@ -1,6 +1,7 @@
 import { createInitialWorkbenchState } from "./workbenchReducer";
 import { openRichTarget } from "./openRichTarget";
 import { useGuildStore, useUiStore } from "../../stores";
+import { usePocketStore } from "../companion/pocketStore";
 import { NO_TRANSPORT_CAPABILITIES } from "../../services/capabilities";
 import type { WorkspacePathTarget } from "../shared/workspacePathActions";
 import { workspacePathCache } from "../shared/workspacePathCache";
@@ -13,6 +14,7 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
   let passed = 0;
 
   const prevWorkbench = useUiStore.getState().workbench;
+  const prevMobileTab = useUiStore.getState().mobileTab;
   const prevBoards = useGuildStore.getState().whiteboardsByProject;
   const prevSnapshot = useGuildStore.getState().snapshot;
   const prevTransport = useGuildStore.getState().transportMode;
@@ -252,9 +254,35 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
       assert(revealedCount() === 2 && fileTabCount() === remoteBefore, "companion neither reveals nor opens a tab");
       passed += 1;
     }
+
+    // The phone shell has no workbench: files stack in its viewer sheet and an agent opens that seat's chat.
+    {
+      const ui = useUiStore.getState();
+      const workbenchBefore = ui.workbench;
+      const viewers = (): string[] => useUiStore.getState().pocketViewers.map((tab) => tab.relPath ?? tab.artifactId ?? "");
+      ui.setMobileTab("squad");
+      ui.setPocketHosted(true);
+      useGuildStore.setState({ capabilities: { ...NO_TRANSPORT_CAPABILITIES } });
+      assert(!(await openRichTarget({ kind: "file", relPath: "docs/guide.md" }, { projectId: "pod-alpha" })) && viewers().length === 0, "a phone without file access opens no viewer");
+      useGuildStore.setState({ capabilities: { ...NO_TRANSPORT_CAPABILITIES, workspaceFileRead: true, artifactPreview: true } });
+      assert(await openRichTarget({ kind: "file", relPath: "docs/guide.md" }, { projectId: "pod-alpha", seatId: "seat-claude" }), "phone file accepted");
+      assert(await openRichTarget({ kind: "artifact", artifactId: "art-telemetry" }, { projectId: "pod-alpha" }), "phone artifact accepted");
+      assert(viewers().join() === "docs/guide.md,art-telemetry", "phone viewers stack in the order they opened");
+      assert(await openRichTarget({ kind: "file", relPath: "docs/guide.md" }, { projectId: "pod-alpha", seatId: "seat-claude" }), "phone file reopened");
+      assert(viewers().join() === "art-telemetry,docs/guide.md", "a file that is open already moves to the top");
+      ui.closePocketViewer();
+      assert(viewers().join() === "art-telemetry", "Back returns to the file below");
+      assert(await openRichTarget({ kind: "agent", seatId: "seat-claude" }, { projectId: "pod-alpha" }), "phone agent accepted");
+      const chat = usePocketStore.getState().chatTarget;
+      assert(chat?.kind === "seat" && chat.seatId === "seat-claude" && useUiStore.getState().mobileTab === "chat", "phone agent opens the seat's chat");
+      assert(viewers().length === 0 && useUiStore.getState().workbench === workbenchBefore, "the chat closes the viewer, and the hidden workbench never changes");
+      passed += 1;
+    }
   } finally {
     workspacePathCache.clear();
-    useUiStore.setState({ workbench: prevWorkbench });
+    useUiStore.getState().setPocketHosted(false);
+    usePocketStore.setState({ chatTarget: null });
+    useUiStore.setState({ workbench: prevWorkbench, mobileTab: prevMobileTab });
     useGuildStore.setState({
       whiteboardsByProject: prevBoards,
       snapshot: prevSnapshot,

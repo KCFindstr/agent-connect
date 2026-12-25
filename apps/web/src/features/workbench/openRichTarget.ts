@@ -2,15 +2,19 @@
  * Pure rich-link target router for Phase 2 interactive Markdown output.
  *
  * Routes `agent`, `file`, `artifact`, and `external` targets into the Guild Workbench
- * (`useUiStore.openWorkbenchTab`, with `openBeside` split support) or `openExternalUrl`. A `file`
+ * (`useUiStore.openWorkbenchTab`, with `openBeside` split support) or `openExternalUrl`. On the phone
+ * the same call opens the viewer sheet, and an agent opens that seat's chat. A `file`
  * target that names a folder opens in the OS file manager on the desktop app instead of a preview
  * tab, and does nothing where the OS cannot be reached (Remote Companion, demo).
  */
 import type { ProjectId, SeatId } from "@acr/shared-types";
 
+import { translateCurrent } from "../../i18n";
 import { isAllowedExternalUrl, openExternalUrl } from "../../services/externalLinks";
 import { findSeat, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
+import { pushToast } from "../../ui";
+import { goToPocketTab } from "../companion/pocketStore";
 import { findArtifact } from "../shared/findArtifact";
 import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath, type RichLinkTarget } from "../shared/markdownParser";
 import type { WorkspacePathKind } from "../shared/workspacePathCache";
@@ -72,6 +76,13 @@ async function isFolderTarget(
   return (await (options.probeKind ?? probeWorkspaceKind)(projectId, path, seatId)) === "directory";
 }
 
+/** A phone paired as Pocket Companion may chat but not read files on the computer: say so instead of opening nothing. */
+function phoneCannotRead(capability: "workspaceFileRead" | "artifactPreview"): boolean {
+  if (!useUiStore.getState().pocketHosted || useGuildStore.getState().capabilities[capability]) return false;
+  pushToast({ tone: "warning", title: translateCurrent("pocket.noFileAccess.title"), message: translateCurrent("pocket.noFileAccess.message") });
+  return true;
+}
+
 function fileBasename(relPath: string): string {
   const idx = relPath.lastIndexOf("/");
   return idx >= 0 ? relPath.slice(idx + 1) : relPath;
@@ -92,6 +103,10 @@ export async function openRichTarget(
     case "agent": {
       const seatId = target.seatId.trim();
       if (!seatId) return false;
+      if (ui.pocketHosted) {
+        goToPocketTab("chat", { kind: "seat", seatId });
+        return true;
+      }
       const snapshot = useGuildStore.getState().snapshot;
       const seat = findSeat(snapshot, seatId);
       const projectId = seat?.projectId ?? options.projectId;
@@ -109,6 +124,7 @@ export async function openRichTarget(
     }
 
     case "file": {
+      if (phoneCannotRead("workspaceFileRead")) return false;
       const absolute = normalizeAbsoluteLocalPath(target.relPath);
       const { transportMode, capabilities } = useGuildStore.getState();
       if (absolute && transportMode !== "tauri" && !(transportMode === "companion" && capabilities.workspaceFileRead)) return false;
@@ -154,7 +170,7 @@ export async function openRichTarget(
 
     case "artifact": {
       const artifactId = target.artifactId.trim();
-      if (!artifactId) return false;
+      if (!artifactId || phoneCannotRead("artifactPreview")) return false;
       const context = resolveWorkbenchContext();
       const artifact = findArtifact(useGuildStore.getState().whiteboardsByProject, options.projectId, artifactId);
       const projectId = options.projectId ?? artifact?.projectId ?? context.projectId ?? undefined;

@@ -113,7 +113,17 @@ export function buildAgentHoverStats(
     const { fiveHour, sevenDay, primary } = windowsMatch.windows;
     const rem5h = fiveHour ? validUtilization(fiveHour.confidence, fiveHour.utilization) : null;
     const rem7d = sevenDay ? validUtilization(sevenDay.confidence, sevenDay.utilization) : null;
-    if (fiveHour || sevenDay) {
+    if (seat.harness === "grok" && !fiveHour && primary) {
+      // Grok plans meter a single billing period (weekly or monthly) without a 5-hour window.
+      const remPrimary = validUtilization(primary.confidence, primary.utilization);
+      quotaRows.push({
+        key: primary.limitBucket,
+        bucket: primary.limitBucket,
+        remaining: remPrimary,
+        resetsAt: primary.resetsAt,
+        confidence: remPrimary !== null ? primary.confidence : "unavailable",
+      });
+    } else if (fiveHour || sevenDay) {
       quotaRows.push({
         key: "5h",
         bucket: "5h",
@@ -238,6 +248,7 @@ function localizeQuotaBucket(t: TranslateFn, bucket: string): string {
   const bucketWindow = /^(\d+)(h|d)$/.exec(bucket);
   if (parsed.span === "5h") return t("hud.party.usage.hours", { count: 5 });
   if (parsed.span === "7d") return t("hud.party.usage.days", { count: 7 });
+  if (parsed.span === "monthly") return t("stats.quota.window.monthly");
   if (typeof parsed.span === "number") {
     return parsed.span % 1440 === 0
       ? t("hud.party.usage.days", { count: parsed.span / 1440 })

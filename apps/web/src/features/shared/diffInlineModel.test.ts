@@ -1,12 +1,14 @@
 import { DEMO_REVIEW_FILES, demoReviewPatch } from "../../services/demo/reviewFixtures";
 import { diffOldPath, diffTargetOf, resolveDiffOldPath } from "../workbench/diffViewerSource";
 import { findTextMatches, groupFindMatches, markFindRanges } from "./codeFind";
-import { diffRanges, displayColumns } from "./DiffBlock";
+import { diffRanges } from "./DiffBlock";
+import { displayColumns } from "./textColumns";
 import { buildSplitRows, diffChangeBlocks, parseUnifiedDiffLines } from "./diffHunkModel";
 import {
   INLINE_DIFF_MAX_CHARS,
   buildDiffDisplay,
   buildFullFileContext,
+  colourFullFile,
   computeDiffGaps,
   diffFindRows,
   diffHeaderPath,
@@ -194,7 +196,7 @@ export function runDiffInlineModelTests(): { passed: number } {
 
   // 6. Expansion: up / down / all clamp to the gap, and the display swaps hunk headers for bars and revealed rows.
   {
-    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew, "typescript");
+    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew);
     assert(context !== null, "contents that match the patch give a context");
     const middle = context.gaps[1]!;
     const up = expandGapUp({}, middle);
@@ -222,13 +224,14 @@ export function runDiffInlineModelTests(): { passed: number } {
     const oldText = "/* a long\ncomment 2\ncomment 3\ncomment 4\ncomment 5\nend */\nconst x = 1;\n";
     const newText = oldText.replace("const x = 1;", "const x = 2;");
     const lines = parseUnifiedDiffLines("@@ -4,4 +4,4 @@\n comment 4\n comment 5\n end */\n-const x = 1;\n+const x = 2;");
-    const context = buildFullFileContext(lines, oldText, newText, "typescript");
-    assert(context !== null, "context builds");
+    const plain = buildFullFileContext(lines, oldText, newText);
+    assert(plain !== null && fullFileLineTokens(plain, lines[1]!) === null, "context builds, without colours");
+    const context = colourFullFile(plain, oldText, newText, "typescript");
     const inside = lines[1]!;
     assert(fullFileLineTokens(context, inside)?.[0]?.kind === "comment", "whole-file tokens know line 4 sits inside a comment");
     assert((highlightDiffLines(lines, "a.ts").get(1) ?? [])[0]?.kind !== "comment", "hunk-only highlighting cannot know that");
     assert((fullFileLineTokens(context, lines[4]!) ?? []).some((t) => t.kind === "keyword" && t.text === "const"), "old-side deletion uses the old file's tokens");
-    const stale = buildFullFileContext(lines, oldText, newText.replace("comment 4", "comment four"), "typescript");
+    const stale = buildFullFileContext(lines, oldText, newText.replace("comment 4", "comment four"));
     assert(stale === null, "contents that disagree with hunk lines disable full-file expansion");
     const mutatedContext = { ...context, newTokens: context.newTokens?.map((row, idx) => (idx === 3 ? [{ kind: "comment" as const, text: "comment four" }] : row)) ?? null };
     assert(fullFileLineTokens(mutatedContext, inside) === null, "a line whose tokens disagree with patch text falls back to hunk tokens");
@@ -245,7 +248,7 @@ export function runDiffInlineModelTests(): { passed: number } {
     assert(same(grouped.map((r) => r.active), [false, true, false]), "only the active hit is flagged");
     const marked = markFindRanges([{ kind: "keyword", text: "Foo " }, { kind: "plain", text: "foo FOO" }], grouped);
     assert(same(marked.map((t) => `${t.kind}:${t.text}:${t.find ?? 0}`), ["keyword:Foo:1", "keyword: :0", "plain:foo:2", "plain: :0", "plain:FOO:1"]), "marks split tokens and keep colours");
-    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew, "typescript")!;
+    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew)!;
     const display = buildDiffDisplay(twoHunkLines, context, {}, false);
     const searched = diffFindRows(display.lines);
     assert(searched.length === display.lines.length - display.gaps.size && searched.every((r) => r.row >= 0), "bars are never searched");
@@ -258,7 +261,7 @@ export function runDiffInlineModelTests(): { passed: number } {
     const entry = DEMO_REVIEW_FILES.find((file) => file.path === "src/config.ts")!;
     const patch = demoReviewPatch(entry);
     const lines = parseUnifiedDiffLines(patch.diff);
-    const context = buildFullFileContext(lines, entry.oldText, entry.newText, "typescript");
+    const context = buildFullFileContext(lines, entry.oldText, entry.newText);
     assert(context !== null && lines.filter((l) => l.kind === "hunk").length >= 2, "demo config diff has 2+ hunks that match its contents");
     assert(context.gaps.some((gap) => gap.edge === "middle" && gap.count >= 35), "demo hunks are separated by 35+ unchanged lines");
     assert(demoReviewPatch(entry, true).deletions < patch.deletions, "ignoring whitespace drops the indent-only edit");
@@ -277,12 +280,12 @@ export function runDiffInlineModelTests(): { passed: number } {
     const wsOld = "const a = 1;\n  const b = 2;\nconst c = 3;\n";
     const wsNew = "const a = 1;\n    const b = 2;\nconst c = 30;\n";
     const wsLines = parseUnifiedDiffLines("@@ -1,3 +1,3 @@\n const a = 1;\n   const b = 2;\n-const c = 3;\n+const c = 30;");
-    assert(buildFullFileContext(wsLines, wsOld, wsNew, "typescript", false) === null, "exact mode rejects whitespace-differing context");
-    assert(buildFullFileContext(wsLines, wsOld, wsNew, "typescript", true) !== null, "ignoreWhitespace mode accepts whitespace-only context differences");
-    assert(buildFullFileContext(wsLines, wsOld, wsNew.replace("const b = 2;", "const b = 9;"), "typescript", true) === null, "ignoreWhitespace mode still rejects real content mismatch");
+    assert(buildFullFileContext(wsLines, wsOld, wsNew, false) === null, "exact mode rejects whitespace-differing context");
+    assert(buildFullFileContext(wsLines, wsOld, wsNew, true) !== null, "ignoreWhitespace mode accepts whitespace-only context differences");
+    assert(buildFullFileContext(wsLines, wsOld, wsNew.replace("const b = 2;", "const b = 9;"), true) === null, "ignoreWhitespace mode still rejects real content mismatch");
 
     // Review slots stay monotonically ordered when crossing from expanded context into the following hunk.
-    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew, "typescript")!;
+    const context = buildFullFileContext(twoHunkLines, twoHunkOld, twoHunkNew)!;
     const expanded = buildDiffDisplay(twoHunkLines, context, expandGapUp({}, context.gaps[1]!), false);
     const ranges = diffRanges(expanded.lines);
     const startPos = expanded.lines.findIndex((row) => row.newLine === 45); // expanded context before hunk 2

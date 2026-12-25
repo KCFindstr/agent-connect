@@ -203,6 +203,7 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
         ]
       : [];
   const onContextMenu = nested ? undefined : (event: MouseEvent<HTMLElement>): void => openRichContextMenu(event, menuTarget, { lead });
+  const touchMenu = nested ? undefined : "inline";
   const title = [name, relPath, canOpen && interactive ? t("richOutput.link.shiftClickBeside") : null].filter((line, index, lines) => line && lines.indexOf(line) === index).join("\n");
   const modal = modalOpen && artifact ? <ArtifactPreviewModal artifact={artifact} onClose={() => setModalOpen(false)} /> : null;
   const focusRing = "focus-visible:outline-2 focus-visible:outline-sky";
@@ -213,11 +214,11 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
     return (
       <>
         {canOpen ? (
-          <button type="button" data-file-embed="image" title={title} onClick={open} onContextMenu={onContextMenu} className={cx(frame, "cursor-pointer transition-colors hover:border-sky", focusRing)}>
+          <button type="button" data-file-embed="image" title={title} onClick={open} data-touch-menu={touchMenu} onContextMenu={onContextMenu} className={cx(frame, "cursor-pointer transition-colors hover:border-sky", focusRing)}>
             {image}
           </button>
         ) : (
-          <span data-file-embed="image" title={title} onContextMenu={onContextMenu} className={nested ? "inline-block max-w-full align-top" : frame}>
+          <span data-file-embed="image" title={title} data-touch-menu={touchMenu} onContextMenu={onContextMenu} className={nested ? "inline-block max-w-full align-top" : frame}>
             {image}
           </span>
         )}
@@ -261,11 +262,11 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
             />
           )}
           {canOpen ? (
-            <button type="button" title={title} onClick={open} className={cx(captionClass, "cursor-pointer hover:text-ink", focusRing)}>
+            <button type="button" title={title} data-touch-menu={touchMenu} onClick={open} className={cx(captionClass, "cursor-pointer hover:text-ink", focusRing)}>
               {caption}
             </button>
           ) : (
-            <span title={title} className={captionClass}>
+            <span title={title} data-touch-menu={touchMenu} className={captionClass}>
               {caption}
             </span>
           )}
@@ -287,7 +288,7 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
   const body = <FileCardBody mime={mime} name={fileName || name} label={name} folder={loaded?.folder} detail={detail} />;
   return (
     <>
-      <span ref={viewRef} data-file-embed="card" title={canOpen ? undefined : title} onContextMenu={onContextMenu} className={cx(card, "relative", canOpen && "hover:border-gold-deep")}>
+      <span ref={viewRef} data-file-embed="card" title={canOpen ? undefined : title} data-touch-menu={touchMenu} onContextMenu={onContextMenu} className={cx(card, "relative", canOpen && "hover:border-gold-deep")}>
         {canOpen ? (
           // Its click area is the whole card; the menu button sits above it.
           <button

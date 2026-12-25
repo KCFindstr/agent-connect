@@ -31,8 +31,9 @@ export function HudOrbButton({
   className,
   ...rest
 }: HudOrbButtonProps): ReactElement {
+  // An open menu sits where the tooltip would.
   return (
-    <GuildTooltip content={label} side={tooltipSide}>
+    <GuildTooltip content={label} side={tooltipSide} disabled={rest["aria-expanded"] === true}>
       <button
         type={type}
         aria-label={badge > 0 ? `${label} (${badge})` : label}

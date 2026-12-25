@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactElement, ReactNode } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from "react";
 import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -103,6 +103,12 @@ export function GuildTooltip({
     }, delayMs);
   }, [clearTimer, delayMs, disabled]);
 
+  const onPointerEnter = (event: ReactPointerEvent<HTMLSpanElement>): void => {
+    // A long press on a control with its own menu opens that menu; a hint would only flash under it.
+    if (event.pointerType !== "mouse" && anchorRef.current?.querySelector("[data-touch-menu]")) return;
+    show();
+  };
+
   useEffect(() => clearTimer, [clearTimer]);
 
   const reposition = useCallback((): void => {
@@ -148,8 +154,9 @@ export function GuildTooltip({
     };
   }, [open, hide, reposition]);
 
+  const visible = open && !disabled;
   const describedBy =
-    [children.props["aria-describedby"], open ? tooltipId : undefined]
+    [children.props["aria-describedby"], visible ? tooltipId : undefined]
       .filter(Boolean)
       .join(" ") || undefined;
 
@@ -163,14 +170,15 @@ export function GuildTooltip({
   return (
     <span
       ref={anchorRef}
+      data-touch-hover=""
       className="inline-flex"
-      onPointerEnter={show}
+      onPointerEnter={onPointerEnter}
       onPointerLeave={hide}
       onFocus={show}
       onBlur={hide}
     >
       {cloneElement(children, { "aria-describedby": describedBy })}
-      {open
+      {visible
         ? createPortal(
             <div
               ref={tooltipRef}

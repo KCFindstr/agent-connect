@@ -78,7 +78,6 @@ export const enCore = {
   "hud.openTreasury": "Open treasury & stats",
   "hud.whiteboard": "Guild Whiteboard",
   "hud.treasury": "Treasury & Stats",
-  "hud.companion.off": "Remote Companion off",
   "hud.companion.on": "Remote Companion · {count} paired devices",
   "hud.projects": "Project Showcase",
   "hud.language.choose": "Choose language",
@@ -106,8 +105,7 @@ export const enCore = {
   "hud.quickPrompt.template.traceFailingTest.prompt": "Run the failing tests, trace each failure to its root cause, and propose the smallest safe fix with exact file paths.",
   "hud.quickPrompt.template.summarizeStatus.label": "Summarize pod status",
   "hud.quickPrompt.template.summarizeStatus.prompt": "Summarize this pod's current progress, open quests, and blockers in 5 short bullet points.",
-  "hud.zen.enter": "Zen Mode (H)",
-  "hud.zen.exit": "Exit Zen (H)",
+  "hud.zen.enter": "Zen Mode",
   "hud.zen.exitShort": "Exit Zen",
   "hud.zen.exitLabel": "Exit Zen Mode (H or Esc)",
   "hud.zen.toolbar": "Zen Mode controls",
@@ -117,7 +115,6 @@ export const enCore = {
   "hud.minimap.dragLabel": "Campus minimap · click or drag to pan the camera",
   "hud.minimap.hide": "Hide minimap",
   "hud.rail.views": "Guild views",
-  "hud.rail.canvas": "Canvas controls",
   "hud.rail.system": "System",
   "hud.updateAvailable": "Update v{version}",
   "hud.updateAvailableHint": "Agent Connect! Re: Code v{version} is available. Click to open Settings > About.",
@@ -395,7 +392,7 @@ export const enCore = {
   "errors.code.CONFLICT": "That can't be done right now: the agent may still be busy, waiting on an approval, or holding its workspace.",
   "errors.notConnected": "The guildhouse isn't connected yet.",
   "errors.unsupported": "{operation} isn't available over this connection yet.",
-  "chat.responseTruncated": "[Response truncated]",
+  "chat.responseTruncated": "[This reply may be incomplete]",
   "chat.responseInterrupted": "[Response interrupted before completion]",
 
   // ── toast ─────────────────────────────────────────────────
@@ -445,6 +442,8 @@ export const enCore = {
   "pocket.signOutWarning": "You’ll need to enter your passphrase again to reconnect this browser.",
   "pocket.chatSummaryNote": "Remote summary: subagent threads and live replies appear on the desktop app.",
   "pocket.interrupt": "Stop",
+  "pocket.noFileAccess.title": "This phone cannot read files on your computer",
+  "pocket.noFileAccess.message": "It was paired as a Pocket Companion. On your computer, open Settings > Remote Companion, choose Remote PC, then connect the phone again.",
   "pocket.runtimeUnknown": "Status unknown",
 
   // ── unlock ────────────────────────────────────────────────
@@ -558,6 +557,7 @@ export const enCore = {
   "stats.usage.exportFailed": "The export did not work",
   "stats.quota.window.5h": "5-hour limit",
   "stats.quota.window.7d": "7-day limit",
+  "stats.quota.window.monthly": "Monthly limit",
   "stats.quota.window.days": "{count}-day limit",
   "stats.quota.window.hours": "{count}-hour limit",
   "stats.quota.window.minutes": "{count}-minute limit",

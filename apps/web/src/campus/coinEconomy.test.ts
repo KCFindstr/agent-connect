@@ -366,6 +366,8 @@ export function runCoinEconomyTests(): { passed: number } {
     assert(outingDwellS(0, 0, 0) === OUTING_MIN_DWELL_S && outingDwellS(10_000_000, 0, 0) === OUTING_MAX_DWELL_S, "dwell bounds");
     const gift = outingAssignments(outing({ kind: "gift", targetSeatId: "seat-b" }), 0, 0);
     assert(gift[0]?.role === "gifter" && gift[0].errands.length === 2 && gift[0].errands[1]?.kind === "seat", "gift: snack bar, then the teammate");
+    const scone = outingAssignments(outing({ kind: "gift", gift: "honey_scone", targetSeatId: "seat-b" }), 0, 0);
+    assert(scone[0]?.errands.length === 1 && scone[0].errands[0]?.kind === "seat" && scone[0].visit === null, "a treat goes straight to the teammate");
     const script = makeMatchScript(42, "steady", { startsAtMs: 6000 });
     const arcade = outing({ kind: "arcade", objectId: "obj-arcade", endsAtMs: 51_000, match: script, spectators: ["seat-b", "seat-c", "seat-d"] });
     const crowd = outingAssignments(arcade, 0, 0);
@@ -396,7 +398,16 @@ export function runCoinEconomyTests(): { passed: number } {
       setPlayCue: () => undefined,
       setOutingSeats: (held) => { calls.push(`held:${[...held].sort().join("+")}`); },
       isSettledAtHome: () => false,
+      isVisitingPeer: () => visiting,
     };
+    let visiting = false;
+    // A treat plays on the teammate once the giver stands beside them, not at a stop on the way.
+    const gifts = new OutingDirector();
+    gifts.setOutings([outing({ kind: "gift", gift: "headpat", targetSeatId: "seat-b" })], 0, 0, characters, false);
+    assert(gifts.onArrived("seat-a", characters) === null, "not there yet");
+    visiting = true;
+    const handed = gifts.onArrived("seat-a", characters);
+    assert(handed?.seatId === "seat-b" && handed.treat === "headpat", "the headpat plays on the teammate");
     const director = new OutingDirector();
     director.setOutings([first], 0, 0, characters, false);
     calls.length = 0;

@@ -29,6 +29,7 @@ export function ApprovalModeChips({ modes, value, label, describedBy, disabled =
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) onPreview(null);
       }}
+      data-touch-hover=""
       className="flex min-w-0 flex-wrap gap-1.5"
     >
       {modes.map((mode) => {

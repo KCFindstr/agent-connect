@@ -34,6 +34,7 @@ import {
   GAP_EXPAND_STEP,
   buildDiffDisplay,
   buildFullFileContext,
+  colourFullFile,
   diffFindRows,
   diffLanguage,
   diffLineContent,
@@ -49,6 +50,10 @@ import { DiffOverviewRuler, rulerRuns } from "./DiffOverviewRuler";
 import { useCopyFeedback } from "./HighlightedCode";
 import type { HighlightLanguage, HighlightToken } from "./highlightCode";
 import { highlightLanguageLabel } from "./highlightCode";
+import { displayColumns } from "./textColumns";
+import type { Highlight } from "./useCodeTokens";
+import { useBackgroundHighlight } from "./useCodeTokens";
+import { useRowWindow } from "./useRowWindow";
 import { VIEWER_CARD_CLASS, VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
 
 export interface DiffStats {
@@ -466,36 +471,6 @@ function SplitRow({ row, model, gaps, slotByIndex, findRanges, onExpand, selecte
   );
 }
 
-function isWideCodePoint(cp: number): boolean {
-  return (
-    cp >= 0x1100 &&
-    (cp <= 0x115f ||
-      cp === 0x2329 ||
-      cp === 0x232a ||
-      (cp >= 0x2600 && cp <= 0x27bf) ||
-      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe10 && cp <= 0xfe19) ||
-      (cp >= 0xfe30 && cp <= 0xfe6f) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6) ||
-      (cp >= 0x1f300 && cp <= 0x1faff) ||
-      cp >= 0x20000)
-  );
-}
-
-/** Monospace column width of `text` with `tab-size: 4` and East Asian / fullwidth glyphs counted as 2ch. */
-export function displayColumns(text: string): number {
-  let col = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (cp === 9) col += 4 - (col % 4);
-    else col += isWideCodePoint(cp) ? 2 : 1;
-  }
-  return col;
-}
-
 /** Widest content per side in monospace columns, so split columns line up when not wrapping. */
 function splitWidths(rows: readonly DiffSplitRow[]): { old: number; new: number } {
   const width = (line: DiffHunkLine | null): number => (line === null ? 0 : displayColumns(diffLineContent(line)));
@@ -555,9 +530,10 @@ function buildDiffModel(
   context: FullFileContext | null,
   oldText: string | null,
   newText: string | null,
+  highlight: Highlight,
 ): DiffModel {
   let syntax: Map<number, HighlightToken[]> | null = null;
-  const hunkSyntax = (): Map<number, HighlightToken[]> => (syntax ??= highlightDiffLines(allLines, path));
+  const hunkSyntax = (): Map<number, HighlightToken[]> => (syntax ??= highlightDiffLines(allLines, path, highlight));
   const inline = inlineChangesForLines(allLines);
   const tokens = new Map<number, readonly DiffToken[]>();
   let added = 0;
@@ -614,13 +590,15 @@ function useDiffView(
   const newText = contents?.newText ?? null;
   const hasContents = contents != null && (oldText !== null || newText !== null);
   const context = useMemo(
-    () => (hasContents ? buildFullFileContext(allLines, oldText, newText, diffLanguage(allLines, path), ignoreWhitespace) : null),
-    [hasContents, allLines, oldText, newText, path, ignoreWhitespace],
+    () => (hasContents ? buildFullFileContext(allLines, oldText, newText, ignoreWhitespace) : null),
+    [hasContents, allLines, oldText, newText, ignoreWhitespace],
   );
-  const model = useMemo(
-    () => buildDiffModel(allLines, unifiedDiff, path, context, oldText, newText),
-    [allLines, unifiedDiff, path, context, oldText, newText],
-  );
+  // Colours may arrive later than the rows, so they live apart from `context`, which the rows depend on.
+  const highlight = useBackgroundHighlight(unifiedDiff);
+  const model = useMemo(() => {
+    const coloured = context && colourFullFile(context, oldText, newText, diffLanguage(allLines, path), highlight);
+    return buildDiffModel(allLines, unifiedDiff, path, coloured, oldText, newText, highlight);
+  }, [allLines, unifiedDiff, path, context, oldText, newText, highlight]);
   // Expansion belongs to one patch: a refresh or a whitespace toggle starts collapsed again.
   const [expansion, setExpansion] = useState<{ owner: FullFileContext | null; state: GapExpansionState }>({ owner: null, state: {} });
   const state = expansion.owner === context ? expansion.state : {};
@@ -761,6 +739,10 @@ function SplitSideHeaders({ labels }: { labels: DiffView["labels"] }): ReactElem
   );
 }
 
+/** Height of a plain diff row, and what an unchanged-region bar has on top of it (`.rc-diff-gap`). */
+const DIFF_ROW_PX = 18.6;
+const GAP_ROW_EXTRA_PX = 11.8;
+
 interface DiffSurfaceProps extends Pick<DiffBlockProps, "unifiedDiff" | "className" | "fill" | "fullViewer" | "ignoreWhitespace" | "onIgnoreWhitespaceChange" | "commandsRef"> {
   view: DiffView;
   layout: DiffLayout;
@@ -797,8 +779,64 @@ function DiffSurface({
   const slotByIndex = useMemo(() => new Map(lines.map((line, pos) => [line.index, pos])), [lines]);
   const splitRows = useMemo(() => (layout === "split" ? buildSplitRows(lines) : null), [layout, lines]);
   const widths = useMemo(() => (splitRows ? splitWidths(splitRows) : null), [splitRows]);
-  const findRows = useMemo(() => (fullViewer ? diffFindRows(lines) : []), [fullViewer, lines]);
-  const find = useCodeFind(findRows, bodyRef);
+  const sideHeaders = fullViewer && splitRows !== null;
+
+  /** Where each diff line and each change is drawn: its row in the current layout. */
+  const rowOf = useMemo(() => {
+    const byLine = new Map<number, number>();
+    const byChange = new Map<number, number>();
+    const taller = new Map<number, number>();
+    if (splitRows) {
+      splitRows.forEach((row, pos) => {
+        if (row.kind === "full") {
+          byLine.set(row.line.index, pos);
+          if (gaps.has(row.line.index)) taller.set(pos, GAP_ROW_EXTRA_PX);
+          return;
+        }
+        if (row.old) byLine.set(row.old.index, pos);
+        if (row.new) byLine.set(row.new.index, pos);
+        if (row.kind === "pair" && row.change !== null) byChange.set(row.change, pos);
+      });
+    } else {
+      lines.forEach((line, pos) => {
+        byLine.set(line.index, pos);
+        if (gaps.has(line.index)) taller.set(pos, GAP_ROW_EXTRA_PX);
+        const change = changeStarts.get(line.index);
+        if (change !== undefined) byChange.set(change, pos);
+      });
+    }
+    return { byLine, byChange, taller };
+  }, [splitRows, lines, gaps, changeStarts]);
+  const rowText = useCallback(
+    (pos: number): string => {
+      const text = (line: DiffHunkLine | null | undefined): string => (line?.text ? diffLineContent(line) : " ");
+      const row = splitRows?.[pos];
+      if (!row) return text(lines[pos]);
+      return row.kind === "full" ? text(row.line) : `${text(row.old)}\n${text(row.new)}`;
+    },
+    [splitRows, lines],
+  );
+  const pinnedLine = selectedRange ? lines[Math.floor((selectedRange.startLine - 1) / 2)] : undefined;
+  const list = useRowWindow({
+    count: splitRows?.length ?? lines.length,
+    rowHeight: DIFF_ROW_PX,
+    extraHeight: rowOf.taller,
+    scrollRef: bodyRef,
+    rowsRef: bodyRef,
+    leading: sideHeaders ? 1 : 0,
+    wrap,
+    enabled: fill,
+    pinnedRow: pinnedLine && rowOf.byLine.get(pinnedLine.index),
+    rowText,
+  });
+  const { reveal, windowed } = list;
+  const unifiedColumns = useMemo(
+    () => (windowed && !splitRows ? lines.reduce((widest, line) => Math.max(widest, displayColumns(diffLineContent(line))), 0) : 0),
+    [windowed, splitRows, lines],
+  );
+  const findRows = useCallback(() => (fullViewer ? diffFindRows(lines) : []), [fullViewer, lines]);
+  const revealMatch = useCallback((index: number) => reveal(rowOf.byLine.get(index) ?? 0, ".rc-find-active"), [reveal, rowOf]);
+  const find = useCodeFind(findRows, bodyRef, revealMatch);
 
   const commentable = onGutterPointerDown !== undefined;
   const downRef = useLatestRef(onGutterPointerDown);
@@ -809,9 +847,11 @@ function DiffSurface({
   const jump = useCallback(
     (change: number): void => {
       setCurrent(change);
-      bodyRef.current?.querySelector(`[data-change="${change}"]`)?.scrollIntoView({ block: "center", inline: "nearest" });
+      const row = bodyRef.current?.querySelector(`[data-change="${change}"]`);
+      if (row) row.scrollIntoView({ block: "center", inline: "nearest" });
+      else reveal(rowOf.byChange.get(change) ?? 0);
     },
-    [bodyRef],
+    [bodyRef, reveal, rowOf],
   );
   const navigate = useCallback(
     (step: 1 | -1): void => {
@@ -824,7 +864,6 @@ function DiffSurface({
   const showFind = find.show;
   useImperativeHandle(commandsRef, () => ({ navigate, openFind: showFind }), [navigate, showFind]);
 
-  const sideHeaders = fullViewer && splitRows !== null;
   const ruler = useMemo(() => {
     if (!fullViewer) return null;
     let change: number | null = null;
@@ -860,12 +899,16 @@ function DiffSurface({
     unicodeBidi: "isolate",
     "--rc-diff-digits": String(model.digits),
     ...(widths ? { "--rc-split-old-w": `calc(${widths.old}ch + 2.4rem)`, "--rc-split-new-w": `calc(${widths.new}ch + 2.4rem)` } : {}),
+    // Lines that are not drawn still count for the sheet's width.
+    ...(unifiedColumns > 0 && !wrap ? { "--rc-diff-sheet-w": `calc(${unifiedColumns + 2 * model.digits} * 1ch + 4.9rem)` } : {}),
+    ...(windowed ? { overflowAnchor: "none" } : {}),
   };
   const callbacks: RowCallbacks = { commentable, onGutterPointerDown: handleDown, onGutterPointerEnter: handleEnter };
   const body = (
     <div
       ref={bodyRef}
       style={style}
+      onCopy={windowed ? list.onCopy : undefined}
       data-layout={layout}
       data-wrap={wrap ? "true" : undefined}
       tabIndex={fullViewer ? 0 : undefined}
@@ -877,8 +920,10 @@ function DiffSurface({
       )}
     >
       {sideHeaders ? <SplitSideHeaders labels={view.labels} /> : null}
-      {splitRows
-        ? splitRows.map((row) => (
+      {list.parts.flatMap((part, partIndex) => {
+        if (part.kind === "space") return [<div key={`space:${partIndex}`} aria-hidden="true" style={{ height: part.height }} />];
+        if (splitRows) {
+          return splitRows.slice(part.from, part.to).map((row) => (
             <SplitRow
               key={row.kind === "full" ? `f:${row.line.index}` : `${row.kind}:${row.old?.index ?? "_"}:${row.new?.index ?? "_"}`}
               row={row}
@@ -891,25 +936,28 @@ function DiffSurface({
               commentedLines={commentedLines}
               {...callbacks}
             />
-          ))
-        : lines.map((line, pos) => {
-            const gap = gaps.get(line.index);
-            if (gap) return <GapRow key={line.index} view={gap} onExpand={expand} />;
-            const slots = [line.oldLine !== null ? viewerLine(pos, "old") : null, line.newLine !== null ? viewerLine(pos, "new") : null];
-            return (
-              <UnifiedRow
-                key={line.index}
-                line={line}
-                slotIndex={pos}
-                tokens={paint(lineTokens(model, line), find.ranges.get(line.index))}
-                reveal={model.reveal}
-                change={changeStarts.get(line.index)}
-                selected={slots.some((n) => inSelection(selectedRange, n))}
-                commented={slots.some((n) => n !== null && (commentedLines?.has(n) ?? false))}
-                {...callbacks}
-              />
-            );
-          })}
+          ));
+        }
+        return lines.slice(part.from, part.to).map((line, offset) => {
+          const pos = part.from + offset;
+          const gap = gaps.get(line.index);
+          if (gap) return <GapRow key={line.index} view={gap} onExpand={expand} />;
+          const slots = [line.oldLine !== null ? viewerLine(pos, "old") : null, line.newLine !== null ? viewerLine(pos, "new") : null];
+          return (
+            <UnifiedRow
+              key={line.index}
+              line={line}
+              slotIndex={pos}
+              tokens={paint(lineTokens(model, line), find.ranges.get(line.index))}
+              reveal={model.reveal}
+              change={changeStarts.get(line.index)}
+              selected={slots.some((n) => inSelection(selectedRange, n))}
+              commented={slots.some((n) => n !== null && (commentedLines?.has(n) ?? false))}
+              {...callbacks}
+            />
+          );
+        });
+      })}
     </div>
   );
   return (
@@ -940,7 +988,8 @@ function DiffSurface({
             total={ruler.total}
             rowOffset={sideHeaders ? 1 : 0}
             activeChange={current}
-            layoutKey={`${layout}:${wrap ? 1 : 0}:${lines.length}`}
+            layoutKey={`${layout}:${wrap ? 1 : 0}:${lines.length}:${list.version}`}
+            rowTop={windowed ? list.rowTop : undefined}
             onJump={jump}
           />
           <CodeFindBar find={find} returnFocusRef={bodyRef} className="end-6" />

@@ -152,7 +152,8 @@ function classifyWorkToolTarget(toolName: string): string | null {
     name === "world_move_to" ||
     name === "world_speak" ||
     name === "world_emote" ||
-    name === "world_read_mailbox"
+    name === "world_read_mailbox" ||
+    name === "world_give_gift"
   ) {
     return null;
   }

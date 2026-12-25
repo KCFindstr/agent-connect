@@ -148,7 +148,6 @@ export function runMinimapMathTests(): { passed: number } {
   {
     const hudKeys: readonly TranslationKey[] = [
       "hud.zen.enter",
-      "hud.zen.exit",
       "hud.zen.exitShort",
       "hud.zen.exitLabel",
       "hud.zen.toolbar",
@@ -158,7 +157,6 @@ export function runMinimapMathTests(): { passed: number } {
       "hud.minimap.dragLabel",
       "hud.minimap.hide",
       "hud.rail.views",
-      "hud.rail.canvas",
       "hud.rail.system",
     ];
     const placeholders = (text: string): string =>

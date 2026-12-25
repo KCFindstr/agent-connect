@@ -14,7 +14,7 @@ import type {
   ChatTone,
   ChatToolCallEntry,
 } from "../../services";
-import { findSeat, useGuildStore, useUiStore, useUserName } from "../../stores";
+import { findSeat, useGuildStore, useUserName } from "../../stores";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx, seatVisualFamily, toneClass } from "../../ui";
 import { diffReviewKey } from "../review/reviewDraftStore";
@@ -30,6 +30,8 @@ import { AgentChip } from "./RichChips";
 import { pathBasename } from "./richMedia";
 import { SentFiles } from "./SentFiles";
 import { ToolCallCard } from "./ToolCallCard";
+import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
+import { useNow } from "./useNow";
 import { ActivityView, LiveElapsed, LiveLabel, ThinkingView } from "./WorkViews";
 import type { WorkEntry } from "./workSummary";
 import { writeClipboardText } from "./clipboard";
@@ -52,6 +54,13 @@ export const MESSAGE_ACTION_BTN_CLASS =
 export const MESSAGE_ACTION_BTN_DISABLED_CLASS =
   "inline-flex cursor-default items-center gap-1 rounded-md border border-gold/30 bg-parchment-elevated/60 px-1.5 py-0.5 text-[10px] font-bold text-ink-soft opacity-45";
 
+/** Keeps itself current: message cards only draw again when the message changes. */
+function RelativeTime({ at }: { at: string }): ReactElement {
+  const { relative } = useFormatters();
+  useNow(30_000);
+  return <>{relative(at)}</>;
+}
+
 function MessageView({
   entry,
   actions,
@@ -68,7 +77,6 @@ function MessageView({
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
 }): ReactElement {
   const { t } = useI18n();
-  const { relative } = useFormatters();
   const userName = useUserName();
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -207,7 +215,7 @@ function MessageView({
         <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", rightAligned && "justify-end")}>
           {rightAligned ? hoverToolbar : null}
           <span>
-            {human ? userName : entry.authorLabel} · {relative(entry.createdAt)}
+            {human ? userName : entry.authorLabel} · <RelativeTime at={entry.createdAt} />
           </span>
           {!rightAligned ? hoverToolbar : null}
         </div>
@@ -292,7 +300,7 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
   const peerSeatId = outgoing ? entry.toSeatId : entry.fromSeatId;
   const userName = useUserName();
   const peerSeat = useGuildStore((state) => (peerSeatId !== "human" ? findSeat(state.snapshot, peerSeatId) : null));
-  const interactive = useUiStore((state) => state.workbenchHosted);
+  const interactive = useCanOpenRichTargets();
   const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
   const bodyRef = useRef<HTMLDivElement>(null);
   // Offer the toggle only when the 3-line clamp actually hides text at the current width.
@@ -389,7 +397,7 @@ function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactE
   return (
     <div className={cx("flex w-fit max-w-full items-start gap-1.5 self-start rounded-xl border-2 border-[var(--tone)] bg-parchment-elevated px-2.5 py-1.5", toneClass(tone))}>
       <Terminal size={14} aria-hidden="true" className="mt-px flex-none text-[var(--tone-deep)]" />
-      <div className="min-w-0">
+      <div className="min-w-0 [overflow-wrap:anywhere]">
         <code className="font-mono text-[11.5px] font-bold text-ink">{entry.commandLabel}</code>
         <p className="text-[12.5px] leading-snug text-ink-soft">{entry.text}</p>
       </div>

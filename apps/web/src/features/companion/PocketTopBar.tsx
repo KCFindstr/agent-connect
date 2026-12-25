@@ -52,7 +52,7 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
           <LockKeyhole />
         </GuildButton>
       )}
-      <LanguageMenu variant="compact" />
+      <LanguageMenu />
     </header>
   );
 }

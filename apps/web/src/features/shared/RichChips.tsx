@@ -5,7 +5,7 @@
  * File, folder, artifact and link chips also carry the shared right-click menu.
  */
 import { Bot, Check, ExternalLink, FileCode2, Folder, Globe, Layers, Monitor, User, X } from "lucide-react";
-import type { MouseEvent, ReactElement, ReactNode, Ref } from "react";
+import type { KeyboardEvent, MouseEvent, ReactElement, ReactNode, Ref } from "react";
 
 import { cx, familyAccentColor, resolvePortraitFamily } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
@@ -71,6 +71,7 @@ function ChipShell({
   children,
 }: ChipShellProps): ReactElement {
   const onContextMenu = menuTarget ? (event: MouseEvent<HTMLElement>) => openRichContextMenu(event, menuTarget) : undefined;
+  const touchMenu = menuTarget ? "inline" : undefined;
   if (interactive && onOpen) {
     return (
       <button
@@ -81,6 +82,7 @@ function ChipShell({
         aria-expanded={ariaExpanded}
         aria-haspopup={ariaHasPopup}
         onClick={onOpen}
+        data-touch-menu={touchMenu}
         onContextMenu={onContextMenu}
         className={cx("rc-chip cursor-pointer", className)}
       >
@@ -89,7 +91,7 @@ function ChipShell({
     );
   }
   return (
-    <span title={title} onContextMenu={onContextMenu} className={cx("rc-chip", className)}>
+    <span title={title} data-touch-menu={touchMenu} onContextMenu={onContextMenu} className={cx("rc-chip", className)}>
       {children}
     </span>
   );
@@ -185,7 +187,10 @@ export function ArtifactChip({ label, interactive, onOpen, title, menuTarget }: 
   );
 }
 
-/** Inline `code` that resolved to a real workspace file or folder: still reads as code, but opens it. */
+/**
+ * Inline `code` that resolved to a real workspace file or folder: still reads as code, but opens it.
+ * A span, not a `<button>`: a button never breaks across lines, so a long path would make the message wider.
+ */
 export function FileCodeLink({
   children,
   onOpen,
@@ -197,20 +202,29 @@ export function FileCodeLink({
   title?: string;
   menuTarget?: RichMenuTarget;
 }): ReactElement {
+  const onKeyDown = (event: KeyboardEvent<HTMLSpanElement>): void => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    const { shiftKey, ctrlKey, altKey, metaKey } = event;
+    event.currentTarget.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, shiftKey, ctrlKey, altKey, metaKey }));
+  };
   return (
-    <button
-      type="button"
+    <span
+      role="button"
+      tabIndex={0}
       title={title}
       onClick={onOpen}
+      onKeyDown={onKeyDown}
+      data-touch-menu={menuTarget ? "inline" : undefined}
       onContextMenu={menuTarget ? (event) => openRichContextMenu(event, menuTarget) : undefined}
       className={cx(
-        "inline cursor-pointer rounded-md bg-vellum px-1 py-px text-start font-mono text-[0.9em] text-sky-deep",
+        "cursor-pointer rounded-md bg-vellum px-1 py-px font-mono text-[0.9em] text-sky-deep",
         "underline decoration-sky/55 decoration-dotted underline-offset-2 hover:bg-sky/15 hover:decoration-solid",
         "focus-visible:outline-2 focus-visible:outline-sky",
       )}
     >
       {children}
-    </button>
+    </span>
   );
 }
 
@@ -233,6 +247,7 @@ export function ExternalRichLink({ url, children }: { url: string; children: Rea
       rel="noopener noreferrer"
       onClick={open}
       onAuxClick={openMiddle}
+      data-touch-menu="inline"
       onContextMenu={(event) => openRichContextMenu(event, { kind: "external", url })}
       className="font-semibold text-sky-deep underline decoration-sky/50 underline-offset-2 hover:decoration-sky-deep"
     >

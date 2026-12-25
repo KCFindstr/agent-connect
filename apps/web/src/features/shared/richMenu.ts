@@ -63,8 +63,10 @@ export type RichMenuActionId =
 
 /** What the current host can do with a target. */
 export interface RichMenuCapabilities {
-  /** The campus workbench hosts preview tabs and conversations to mention into. */
+  /** The campus workbench hosts conversations to mention into. */
   workbench: boolean;
+  /** Something on screen shows previews: a workbench tab, or the phone's viewer sheet. */
+  previews: boolean;
   /** The desktop app opens paths with the OS (default app, file manager, terminal). */
   nativeOpen: boolean;
   /** The daemon resolves a workspace path to its absolute form (desktop or a Remote PC grant). */
@@ -100,6 +102,7 @@ export function canOpenPromptAttachmentExternally(
 /** Pure host-capability builder for rich context and pane overflow menus. */
 export function richMenuCapabilitiesFor(input: {
   workbenchHosted: boolean;
+  pocketHosted: boolean;
   transportMode: TransportMode;
   capabilities: Pick<
     TransportCapabilities,
@@ -108,6 +111,7 @@ export function richMenuCapabilitiesFor(input: {
 }): RichMenuCapabilities {
   return {
     workbench: input.workbenchHosted,
+    previews: input.workbenchHosted || input.pocketHosted,
     nativeOpen: input.capabilities.workspacePathActions,
     resolvePath: input.capabilities.workspacePathActions || input.capabilities.workspaceFileRead,
     workspaceFileRead: input.capabilities.workspaceFileRead,
@@ -121,6 +125,7 @@ export function currentRichMenuCapabilities(): RichMenuCapabilities {
   const { capabilities, transportMode } = useGuildStore.getState();
   return richMenuCapabilitiesFor({
     workbenchHosted: useUiStore.getState().workbenchHosted,
+    pocketHosted: useUiStore.getState().pocketHosted,
     capabilities,
     transportMode,
   });
@@ -152,7 +157,7 @@ export function richMenuActions(
     case "file": {
       const absolute = normalizeAbsoluteLocalPath(target.path) !== null;
       const located = target.projectId !== undefined;
-      if (!target.directory && caps.workbench && caps.workspaceFileRead) out.push("openPreview");
+      if (!target.directory && caps.previews && caps.workspaceFileRead) out.push("openPreview");
       if (!target.directory && caps.nativeOpen && located && canOpenWithDefaultApp(target.path)) out.push("openDefaultApp");
       if (caps.nativeOpen && located) out.push("revealInExplorer");
       if (target.directory && caps.nativeOpen && located) out.push("openInTerminal");
@@ -161,7 +166,7 @@ export function richMenuActions(
       break;
     }
     case "artifact": {
-      if (caps.workbench && caps.artifactPreview) out.push("openPreview");
+      if (caps.previews && caps.artifactPreview) out.push("openPreview");
       const artifact = options.artifact;
       if (!artifact) break;
       const workspacePath = artifactWorkspacePath(artifact);

@@ -11,7 +11,7 @@ import { nextPageCursor } from "../shared/usePagedQuery";
 import { formatDuration } from "../shared/format";
 import { readAllPages } from "../shared/pages";
 import { dailyColumns } from "./ProviderUsageSection";
-import { forecastQuota, formatQuotaPercent, mergeQuotaWindows, pointRuns, quotaLeft, quotaPoints, windowLabel, windowLength, windowName } from "./quotaMath";
+import { forecastQuota, formatQuotaPercent, harnessOfProvider, mergeQuotaWindows, pointRuns, quotaLeft, quotaPoints, windowLabel, windowLength, windowName } from "./quotaMath";
 import { outcomeOf, statesOf, summarizeTurns } from "./turnMath";
 import { groupKeysFor, reportOf, slicesOf, usageRowsCsv } from "./usageQuery";
 
@@ -76,6 +76,15 @@ export async function runHistoryMathTests(): Promise<{ passed: number }> {
   const tZh: TranslateFn = (key, params) => translate("zh-CN", key, params);
   assert(windowLabel(tEn, "gemini-weekly") === "7-day limit, Gemini" && windowLabel(tEn, "3p-5h") === "5-hour limit, 3rd-party", "Agy Gemini and 3p windows have clear EN labels");
   assert(windowLabel(tZh, "3p-weekly") === "7 天额度，第三方模型", "Agy 3p window has clear zh-CN label");
+  assert(
+    harnessOfProvider("xai") === "grok"
+      && windowLabel(tEn, "weekly") === "7-day limit"
+      && windowLabel(tZh, "weekly") === "7 天额度"
+      && windowLabel(tEn, "monthly") === "Monthly limit"
+      && windowLabel(tZh, "monthly") === "月度额度"
+      && windowLength("monthly") === 30 * 24 * HOUR,
+    "Grok xAI weekly and monthly windows map cleanly",
+  );
   assert(windowLength("five_hour") === 5 * HOUR && windowLength("Gemini Pro") === null, "only known windows have a length");
   const merged = mergeQuotaWindows([
     quota({}),

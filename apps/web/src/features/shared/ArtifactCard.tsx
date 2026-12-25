@@ -179,7 +179,7 @@ export function ArtifactCard({
       onContextMenu={(event) => openRichContextMenu(event, menuTarget, { lead: menuLead })}
       className={cx("flex flex-col gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-2.5", className)}
     >
-      <header className="flex items-start gap-2">
+      <header data-touch-menu="" className="flex items-start gap-2">
         <FileKindIcon mime={artifact.mimeType} name={artifact.sourceRelPath} size={16} className="mt-0.5" />
         <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">{artifact.title}</h4>
         <span className="mt-0.5 flex-none text-[11px] text-ink-muted" title={artifact.mimeType}>{formatBytes(locale, artifact.byteSize)}</span>

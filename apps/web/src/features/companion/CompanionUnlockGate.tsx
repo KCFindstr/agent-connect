@@ -150,7 +150,7 @@ export function CompanionUnlockGate(): ReactElement {
                 : t("unlock.previewSubtitle")}
             </p>
           </div>
-          <LanguageMenu variant="compact" />
+          <LanguageMenu />
         </div>
         {live ? null : (
           <div role="note" className="flex flex-col gap-1 rounded-xl border-2 border-lavender/60 bg-lavender/10 px-3 py-2">

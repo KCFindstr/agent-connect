@@ -80,7 +80,6 @@ export const zhCNCore = {
   "hud.openTreasury": "打开金库与统计",
   "hud.whiteboard": "公会白板",
   "hud.treasury": "金库与统计",
-  "hud.companion.off": "远程随行已关闭",
   "hud.companion.on": "远程随行 · 已配对 {count} 台设备",
   "hud.projects": "项目展厅",
   "hud.language.choose": "选择语言",
@@ -108,8 +107,7 @@ export const zhCNCore = {
   "hud.quickPrompt.template.traceFailingTest.prompt": "运行失败的测试，逐一追踪每个失败的根本原因，并给出带准确文件路径的最小安全修复方案。",
   "hud.quickPrompt.template.summarizeStatus.label": "总结项目状态",
   "hud.quickPrompt.template.summarizeStatus.prompt": "用 5 条简短要点总结此项目的当前进展、未完成任务与阻塞项。",
-  "hud.zen.enter": "沉浸模式 (H)",
-  "hud.zen.exit": "退出沉浸 (H)",
+  "hud.zen.enter": "沉浸模式",
   "hud.zen.exitShort": "退出沉浸",
   "hud.zen.exitLabel": "退出沉浸模式 (H 或 Esc)",
   "hud.zen.toolbar": "沉浸模式控制",
@@ -119,7 +117,6 @@ export const zhCNCore = {
   "hud.minimap.dragLabel": "公会小地图 · 点击或拖动以平移镜头",
   "hud.minimap.hide": "隐藏小地图",
   "hud.rail.views": "公会视图",
-  "hud.rail.canvas": "画布控制",
   "hud.rail.system": "系统",
   "hud.updateAvailable": "更新 v{version}",
   "hud.updateAvailableHint": "Agent Connect! Re: Code v{version} 已发布，点击打开「设置 > 关于」查看更新。",
@@ -397,7 +394,7 @@ export const zhCNCore = {
   "errors.code.CONFLICT": "现在无法这样做：代理可能仍在工作、等待审批或占用着工作区。",
   "errors.notConnected": "公会小屋尚未连接。",
   "errors.unsupported": "当前连接暂不支持{operation}。",
-  "chat.responseTruncated": "[回复超过长度上限，已截断]",
+  "chat.responseTruncated": "[这条回复可能不完整]",
   "chat.responseInterrupted": "[连接中断，回复未完整接收]",
 
   // ── toast ─────────────────────────────────────────────────
@@ -447,6 +444,8 @@ export const zhCNCore = {
   "pocket.signOutWarning": "退出后，下次连接此浏览器需要重新输入访问口令。",
   "pocket.chatSummaryNote": "远程摘要：子代理对话与实时回复请在桌面应用中查看。",
   "pocket.interrupt": "停止",
+  "pocket.noFileAccess.title": "这台手机不能读取电脑上的文件",
+  "pocket.noFileAccess.message": "它是以「口袋随行」方式配对的。请在电脑的「设置 → 远程随行」中选择「远程电脑」，再用手机重新连接。",
   "pocket.runtimeUnknown": "状态未知",
 
   // ── unlock ────────────────────────────────────────────────
@@ -560,6 +559,7 @@ export const zhCNCore = {
   "stats.usage.exportFailed": "导出失败",
   "stats.quota.window.5h": "5 小时额度",
   "stats.quota.window.7d": "7 天额度",
+  "stats.quota.window.monthly": "月度额度",
   "stats.quota.window.days": "{count} 天额度",
   "stats.quota.window.hours": "{count} 小时额度",
   "stats.quota.window.minutes": "{count} 分钟额度",

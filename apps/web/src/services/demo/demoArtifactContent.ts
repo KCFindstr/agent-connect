@@ -195,7 +195,7 @@ const DEMO_SPRINT_TELEMETRY_HTML = `<!doctype html>
 const DEMO_HUD_LAYOUT_MD = `## Guildhouse HUD & Corner Layout
 
 - **Top-left**: Guild Crest, active transport badge, and quick room lighting switcher.
-- **Top-right**: Activity Log, Projects Showcase, Whiteboard, Build Mode, Treasury, and Settings orbs.
+- **Top-right**: Activity Log, Projects Showcase, Whiteboard, Build Mode, Search, Settings, and the More menu.
 - **Bottom-center**: Party strip + direct quick-prompt composer with \`@mention\` and \`/command\` routing.
 - **Bottom-right**: Interactive campus minimap with click-to-pan and drag-to-scrub camera viewport.`;
 
@@ -220,7 +220,7 @@ pub fn companion_router(daemon: DaemonHandle) -> Router {
 const DEMO_HUD_LAYOUT_MD_ZH = `## 公会小屋 HUD 与四角布局
 
 - **左上角**：公会徽章、当前连接状态与快捷光线切换。
-- **右上角**：动态日志、项目总览、共享白板、建造模式、金库统计与设置入口。
+- **右上角**：动态日志、项目总览、共享白板、建造模式、搜索、设置与「更多」菜单。
 - **底部居中**：伙伴队列条与快捷提示输入框，支持 \`@提及\` 与 \`/命令\` 路由。
 - **右下角**：交互式小屋小地图，支持点击平移与拖动视口。`;
 

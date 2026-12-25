@@ -6,7 +6,7 @@ import type { TranslationKey } from "../../i18n";
 import { en } from "../../i18n";
 import { healthFor, useHarnessHealth } from "../../stores";
 import type { ModelHint } from "../harness/harnessModel";
-import { defaultEffortOf, defaultModelLabel, effortHints, effortsUnverified, modelHints } from "../harness/harnessModel";
+import { defaultEffortOf, defaultModelLabel, effortHints, effortsUnverified, modelHints, modelOf } from "../harness/harnessModel";
 
 export function effortLabelKey(effort: string): TranslationKey | null {
   const key = `agents.effort.${effort.toLowerCase()}`;
@@ -37,7 +37,7 @@ export function useModelChoices(harness: HarnessKind, modelId: string, effort: s
   const unverifiedEfforts = useMemo(() => effortsUnverified(health, modelId), [health, modelId]);
   return {
     known: health !== null,
-    isListed: (id) => id === "" || health === null || health.models.some((model) => model.id === id),
+    isListed: (id) => id === "" || health === null || modelOf(health, id) !== undefined,
     models,
     efforts: effort === "" || listed.includes(effort) ? listed : [...listed, effort],
     effortsUnverified: unverifiedEfforts,
@@ -45,10 +45,7 @@ export function useModelChoices(harness: HarnessKind, modelId: string, effort: s
     defaultEffort: defaultEffortOf(health, modelId),
     patchFor: (next) => {
       if (next === modelId || effort === "" || health === null) return { modelId: next };
-      const matched = next === ""
-        ? health.models.some((model) => model.isDefault)
-        : health.models.some((model) => model.id === next);
-      if (!matched) return { modelId: next };
+      if (modelOf(health, next) === undefined) return { modelId: next };
       const offered = effortHints(health, next);
       return { modelId: next, ...(!offered.includes(effort) ? { effort: null } : {}) };
     },

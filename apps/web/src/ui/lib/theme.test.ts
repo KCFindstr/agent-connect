@@ -56,7 +56,7 @@ function createMockDocument(): MockDocument {
     };
     return el;
   };
-  const themeColorMeta = makeMeta("#F5F8FD");
+  const themeColorMeta = makeMeta("#DEE1EF");
   const colorSchemeMeta = makeMeta("light");
   return {
     documentElement: { dataset: {} },
@@ -365,7 +365,7 @@ export function runThemeTests(): { passed: number } {
       assert(syncDoc.documentElement.dataset.guildTheme === "cyberpunk", "storage event updates DOM guildTheme");
       assert(syncDoc.documentElement.dataset.lightingMood === "lantern-evening", "storage event updates DOM lightingMood");
       assert(syncDoc.documentElement.dataset.reduceMotion === "true", "storage event updates DOM reduceMotion");
-      assert(syncDoc.themeColorMeta.content === "#070A18", "storage event updates theme-color meta");
+      assert(syncDoc.themeColorMeta.content === "#0A151F", "storage event updates theme-color meta");
       assert(syncDoc.colorSchemeMeta.content === "dark", "storage event updates color-scheme meta");
       assert(syncStorage.writeCount === writesBefore, "storage event sync must not echo-write to localStorage");
 
@@ -452,7 +452,7 @@ export function runThemeTests(): { passed: number } {
       assert(useUiStore.getState().guildTheme === "cyberpunk", "in-memory store updates when setItem throws");
       assert(useUiStore.getState().lightingMood === "lantern-evening", "session-only lightingMood updates when setItem throws");
       assert(writeDeniedDoc.documentElement.dataset.guildTheme === "cyberpunk", "DOM updates when setItem throws");
-      assert(writeDeniedDoc.themeColorMeta.content === "#070A18", "meta theme-color updates when setItem throws");
+      assert(writeDeniedDoc.themeColorMeta.content === "#0A151F", "meta theme-color updates when setItem throws");
 
       // Transient read failure during a storage event preserves in-memory choices.
       writeDeniedWin.dispatchStorage({

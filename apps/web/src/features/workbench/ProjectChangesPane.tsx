@@ -11,11 +11,12 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { findRuntime, seatsInPod, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import type { GuildTabItem } from "../../ui";
 import { TurnGroup, WorkingTreeBody, useWorkingTree } from "../inspector/ChangesSection";
 import { GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
 import { GitCommitsSection } from "../inspector/GitCommitsSection";
+import { FilterPills } from "../shared/FilterPills";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
 interface ProjectTurnItem {
@@ -185,49 +186,19 @@ function ProjectByTurn({ seats }: { seats: readonly SeatInstance[] }): ReactElem
   return (
     <div className="flex flex-col gap-2.5">
       {seats.length > 1 ? (
-        <div role="group" aria-label={t("changes.project.filterAgents")} className="flex flex-wrap items-center gap-1">
-          <button
-            type="button"
-            aria-pressed={activeFilter === "all"}
-            onClick={() => setFilterSeatId("all")}
-            className={cx(
-              "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] font-bold transition-colors",
-              activeFilter === "all"
-                ? "border-gold-deep bg-parchment-elevated text-ink shadow-xs"
-                : "border-gold/50 bg-vellum/50 text-ink-soft hover:bg-vellum hover:text-ink",
-            )}
-          >
-            {t("changes.project.allAgents")}
-          </button>
-          {seats.map((seat) => {
-            const selected = activeFilter === seat.seatId;
-            return (
-              <button
-                key={seat.seatId}
-                type="button"
-                aria-pressed={selected}
-                onClick={() => setFilterSeatId(seat.seatId)}
-                className={cx(
-                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11.5px] font-bold transition-colors",
-                  selected
-                    ? "border-gold-deep bg-parchment-elevated text-ink shadow-xs"
-                    : "border-gold/50 bg-vellum/50 text-ink-soft hover:bg-vellum hover:text-ink",
-                )}
-              >
-                <CharacterPortraitFrame
-                  family={seatVisualFamily(seat)}
-                  name={seat.displayName}
-                  seatRole={seat.seatRole}
-                  size={15}
-                  showCrown={false}
-                  framed={false}
-                  className="flex-none"
-                />
-                <span className="max-w-[8rem] truncate">{seat.displayName}</span>
-              </button>
-            );
-          })}
-        </div>
+        <FilterPills<SeatId | "all">
+          aria-label={t("changes.project.filterAgents")}
+          items={[
+            { id: "all", label: t("changes.project.allAgents") },
+            ...seats.map((seat) => ({
+              id: seat.seatId,
+              label: <span className="max-w-[8rem] truncate">{seat.displayName}</span>,
+              icon: <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} size={15} showCrown={false} framed={false} />,
+            })),
+          ]}
+          value={activeFilter}
+          onChange={setFilterSeatId}
+        />
       ) : null}
       {withFiles.length === 0 ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{t("changes.none")}</p>

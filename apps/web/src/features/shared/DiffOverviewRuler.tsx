@@ -5,7 +5,7 @@
  * scrolls that spot into the middle of the view.
  */
 import type { MouseEvent as ReactMouseEvent, ReactElement, RefObject } from "react";
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { cx } from "../../ui";
@@ -21,6 +21,30 @@ export interface RulerRun {
 interface RulerMark extends RulerRun {
   top: number;
   height: number;
+  /** Last change of a mark that stands for several. */
+  lastChange: number | null;
+}
+
+const MARK_GAP_PX = 2;
+
+/** Joins marks that would touch at `heightPx`, so a diff with thousands of changes keeps a small ruler. */
+export function joinRulerMarks(marks: readonly RulerMark[], heightPx: number): RulerMark[] {
+  const gap = MARK_GAP_PX / Math.max(1, heightPx);
+  const out: RulerMark[] = [];
+  const latest: { del: RulerMark | null; add: RulerMark | null } = { del: null, add: null };
+  for (const mark of marks) {
+    const previous = latest[mark.lane];
+    if (previous && mark.top - (previous.top + previous.height) < gap) {
+      previous.height = Math.max(previous.height, mark.top + mark.height - previous.top);
+      previous.last = mark.last;
+      previous.lastChange = mark.lastChange ?? previous.lastChange;
+    } else {
+      const next = { ...mark };
+      out.push(next);
+      latest[mark.lane] = next;
+    }
+  }
+  return out;
 }
 
 /** Groups per-row lanes into runs; `lanes[i]` lists the lanes row `i` touches and the change it belongs to. */
@@ -47,11 +71,40 @@ export function rulerRuns(rows: ReadonlyArray<{ del: boolean; add: boolean; chan
 }
 
 const RULER_MIN_MARK = 0.004;
+const ESTIMATED_HEIGHT_PX = 800;
 
 function estimate(runs: readonly RulerRun[], total: number): RulerMark[] {
   const rows = Math.max(1, total);
-  return runs.map((run) => ({ ...run, top: run.first / rows, height: Math.max(RULER_MIN_MARK, (run.last - run.first + 1) / rows) }));
+  return runs.map((run) => ({ ...run, lastChange: run.change, top: run.first / rows, height: Math.max(RULER_MIN_MARK, (run.last - run.first + 1) / rows) }));
 }
+
+interface RulerMarksProps {
+  marks: readonly RulerMark[];
+  activeChange: number;
+  onJump: (change: number) => void;
+}
+
+const RulerMarks = memo(function RulerMarks({ marks, activeChange, onJump }: RulerMarksProps): ReactElement {
+  return (
+    <>
+      {marks.map((mark) => (
+        <button
+          key={`${mark.lane}:${mark.first}`}
+          type="button"
+          tabIndex={-1}
+          data-lane={mark.lane}
+          data-active={mark.change !== null && activeChange >= mark.change && activeChange <= (mark.lastChange ?? mark.change) ? "true" : undefined}
+          className={cx("rc-diff-ruler-mark absolute", mark.lane === "del" ? "start-[2px]" : "end-[2px]")}
+          style={{ top: `${mark.top * 100}%`, height: `max(2px, ${mark.height * 100}%)` }}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (mark.change !== null) onJump(mark.change);
+          }}
+        />
+      ))}
+    </>
+  );
+});
 
 export interface DiffOverviewRulerProps {
   bodyRef: RefObject<HTMLDivElement | null>;
@@ -64,11 +117,13 @@ export interface DiffOverviewRulerProps {
   /** Changes whenever row heights may change (layout, wrap, expansion). */
   layoutKey: string;
   onJump: (change: number) => void;
+  /** Distance of a row from the top of the body, when the body only draws the rows near the viewport. */
+  rowTop?: (row: number) => number;
 }
 
-export function DiffOverviewRuler({ bodyRef, runs, total, rowOffset, activeChange, layoutKey, onJump }: DiffOverviewRulerProps): ReactElement {
+export function DiffOverviewRuler({ bodyRef, runs, total, rowOffset, activeChange, layoutKey, onJump, rowTop }: DiffOverviewRulerProps): ReactElement {
   const { t } = useI18n();
-  const [marks, setMarks] = useState<RulerMark[]>(() => estimate(runs, total));
+  const [marks, setMarks] = useState<RulerMark[]>(() => joinRulerMarks(estimate(runs, total), ESTIMATED_HEIGHT_PX));
   const [view, setView] = useState<{ top: number; height: number }>({ top: 0, height: 1 });
 
   const measure = useCallback(() => {
@@ -78,19 +133,24 @@ export function DiffOverviewRuler({ bodyRef, runs, total, rowOffset, activeChang
     const rows = body.children;
     const measured: RulerMark[] = [];
     for (const run of runs) {
+      if (rowTop) {
+        const top = rowTop(run.first) / height;
+        measured.push({ ...run, lastChange: run.change, top, height: Math.max(RULER_MIN_MARK, rowTop(run.last + 1) / height - top) });
+        continue;
+      }
       const first = rows[rowOffset + run.first];
       const last = rows[rowOffset + run.last];
       if (!(first instanceof HTMLElement) || !(last instanceof HTMLElement)) {
-        setMarks(estimate(runs, total));
+        setMarks(joinRulerMarks(estimate(runs, total), body.clientHeight));
         return;
       }
       const top = first.offsetTop / height;
       const bottom = (last.offsetTop + last.offsetHeight) / height;
-      measured.push({ ...run, top, height: Math.max(RULER_MIN_MARK, bottom - top) });
+      measured.push({ ...run, lastChange: run.change, top, height: Math.max(RULER_MIN_MARK, bottom - top) });
     }
-    setMarks(measured);
+    setMarks(joinRulerMarks(measured, body.clientHeight));
     setView({ top: body.scrollTop / height, height: Math.min(1, body.clientHeight / height) });
-  }, [bodyRef, runs, rowOffset, total]);
+  }, [bodyRef, runs, rowOffset, total, rowTop]);
 
   useLayoutEffect(() => {
     measure();
@@ -132,21 +192,7 @@ export function DiffOverviewRuler({ bodyRef, runs, total, rowOffset, activeChang
       {view.height < 1 ? (
         <span className="rc-diff-ruler-view pointer-events-none absolute inset-x-0" style={{ top: `${view.top * 100}%`, height: `${view.height * 100}%` }} />
       ) : null}
-      {marks.map((mark) => (
-        <button
-          key={`${mark.lane}:${mark.first}`}
-          type="button"
-          tabIndex={-1}
-          data-lane={mark.lane}
-          data-active={mark.change !== null && mark.change === activeChange ? "true" : undefined}
-          className={cx("rc-diff-ruler-mark absolute", mark.lane === "del" ? "start-[2px]" : "end-[2px]")}
-          style={{ top: `${mark.top * 100}%`, height: `max(2px, ${mark.height * 100}%)` }}
-          onClick={(event) => {
-            event.stopPropagation();
-            if (mark.change !== null) onJump(mark.change);
-          }}
-        />
-      ))}
+      <RulerMarks marks={marks} activeChange={activeChange} onJump={onJump} />
     </div>
   );
 }

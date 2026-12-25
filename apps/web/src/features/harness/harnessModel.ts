@@ -72,14 +72,16 @@ export function harnessAdvisory(health: HarnessHealth | null): TranslationKey | 
 }
 
 export type QuotaWindowLabel =
-  | { key: TranslationKey; count: number; scope: string | null }
+  | { key: TranslationKey; count?: number; scope: string | null }
   | { text: string; scope: string | null };
 
-/** "5-hour limit" / "7-day limit", with any model/group scope (e.g. Gemini vs 3rd-party on Agy). */
+/** "5-hour limit" / "7-day limit" / "Monthly limit", with any model/group scope (e.g. Gemini vs 3rd-party on Agy). */
 export function quotaWindowLabel(quota: HarnessQuotaWindow): QuotaWindowLabel {
+  const parsed = windowName(quota.label);
+  if (parsed.span === "monthly") return { key: "harness.quota.monthly", scope: parsed.limit };
   const minutes = quota.windowMinutes;
   if (minutes === null || minutes < 60) return { text: quota.label, scope: null };
-  const scope = windowName(quota.label).limit;
+  const scope = parsed.limit;
   if (minutes % 1440 === 0) return { key: "harness.quota.days", count: minutes / 1440, scope };
   return { key: "harness.quota.hours", count: Math.round(minutes / 60), scope };
 }
@@ -87,7 +89,7 @@ export function quotaWindowLabel(quota: HarnessQuotaWindow): QuotaWindowLabel {
 /** Formats a probe quota window label for display, prefixing any distinct model or pool scope. */
 export function formatQuotaWindowLabel(t: TranslateFn, quota: HarnessQuotaWindow): string {
   const parsed = quotaWindowLabel(quota);
-  const base = "text" in parsed ? parsed.text : t(parsed.key, { count: parsed.count });
+  const base = "text" in parsed ? parsed.text : t(parsed.key, parsed.count === undefined ? undefined : { count: parsed.count });
   return parsed.scope === null
     ? base
     : t("harness.quota.scoped", { scope: quotaScopeLabel(t, parsed.scope), window: base });
@@ -111,11 +113,13 @@ export function modelHints(health: HarnessHealth | null, used: readonly string[]
 
 /** The model the CLI picks on its own, when it names one. */
 export function defaultModelLabel(health: HarnessHealth | null): string | null {
-  return health?.models.find(({ id, isDefault }) => isDefault && id !== CLI_DEFAULT_ID)?.label ?? null;
+  const own = health?.models.find(({ isDefault }) => isDefault);
+  if (!own || own.id !== CLI_DEFAULT_ID) return own?.label ?? null;
+  return own.resolvedModel === undefined ? null : modelLabel(health, own.resolvedModel);
 }
 
 export function modelLabel(health: HarnessHealth | null, modelId: string): string {
-  return health?.models.find(({ id }) => id === modelId)?.label ?? modelId;
+  return modelOf(health, modelId)?.label ?? modelId;
 }
 
 /** The level the CLI uses for a model when none is set, when it says so. */
@@ -157,7 +161,9 @@ export function effortsUnverified(health: HarnessHealth | null, modelId: string)
   return modelId !== "" && health?.harness === "codex" && effortHints(health, modelId).length > 0;
 }
 
-function modelOf(health: HarnessHealth | null, modelId: string): HarnessModelOption | undefined {
+/** The CLI's entry for a model, also when the full id behind an alias (`opus`) is what was set. */
+export function modelOf(health: HarnessHealth | null, modelId: string): HarnessModelOption | undefined {
   const models = health?.models ?? [];
-  return models.find(({ id }) => id === modelId) ?? (modelId === "" ? models.find(({ isDefault }) => isDefault) : undefined);
+  if (modelId === "") return models.find(({ isDefault }) => isDefault);
+  return models.find(({ id }) => id === modelId) ?? models.find(({ id, resolvedModel }) => id !== CLI_DEFAULT_ID && resolvedModel === modelId);
 }

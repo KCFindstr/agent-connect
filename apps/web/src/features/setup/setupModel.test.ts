@@ -8,7 +8,7 @@ import { rejectionMessage } from "../../services/errors";
 import { canEditSeatModel } from "../agents/SeatModelButton";
 import { launchRejectionText, useHarnessHealth } from "../../stores";
 import { SETUP_STEPS, isSetupStep } from "../../stores/setupWizardStore";
-import { defaultModelLabel, effortHints, effortsUnverified, formatQuotaWindowLabel, healthAdvice, isUsable, modelHints, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
+import { defaultModelLabel, effortHints, effortsUnverified, formatQuotaWindowLabel, healthAdvice, isUsable, modelHints, modelLabel, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
 import { neighbourStep, repositoryNote, testProgress } from "./setupModel";
 
 function assert(condition: boolean, message: string): void {
@@ -104,6 +104,13 @@ export function runSetupTests(): { passed: number } {
     formatQuotaWindowLabel(tEn, { label: "five_hour", usedPercent: 10, windowMinutes: 300, resetsAt: null }) === "5-hour limit",
     "Claude main 5h limit stays unscoped",
   );
+  assert(
+    formatQuotaWindowLabel(tEn, { label: "weekly", usedPercent: 1, windowMinutes: 10_080, resetsAt: null }) === "7-day limit"
+      && formatQuotaWindowLabel(tZh, { label: "weekly", usedPercent: 1, windowMinutes: 10_080, resetsAt: null }) === "7 天额度"
+      && formatQuotaWindowLabel(tEn, { label: "monthly", usedPercent: 25, windowMinutes: 31 * 1440, resetsAt: null }) === "Monthly limit"
+      && formatQuotaWindowLabel(tZh, { label: "monthly", usedPercent: 25, windowMinutes: 31 * 1440, resetsAt: null }) === "月度额度",
+    "Grok weekly and monthly quota windows format cleanly in EN and zh-CN",
+  );
   passed += 1;
 
   // Models
@@ -119,6 +126,12 @@ export function runSetupTests(): { passed: number } {
   assert(modelHints(offered, ["", "b", "z"]).map(({ id }) => id).join() === "a,b,z", "the CLI's models come first, used ones follow, nothing repeats");
   assert(modelHints(health({ models: [{ id: "default", label: "Default", isDefault: true, efforts: ["low"], defaultEffort: null, description: null, inputs: null }] }), []).length === 0, "the CLI's own default entry is the empty choice");
   assert(defaultModelLabel(offered) === "Model A" && defaultModelLabel(null) === null, "the default model's name");
+  const alias = (id: string, resolvedModel: string, label: string, isDefault = false): HarnessHealth["models"][number] =>
+    ({ id, resolvedModel, label, isDefault, efforts: ["low", "max"], defaultEffort: null, description: null, inputs: null });
+  const aliased = health({ harness: "claude_code", models: [alias("default", "claude-opus-5-5", "Default (recommended)", true), alias("claude-opus-5-6", "claude-opus-5-6", "Opus 5.6"), alias("opus", "claude-opus-5-5", "Opus 5.5")] });
+  assert(defaultModelLabel(aliased) === "Opus 5.5", "Claude's default entry is named after the model it stands for");
+  assert(modelLabel(aliased, "claude-opus-5-5") === "Opus 5.5" && modelLabel(aliased, "claude-opus-5.6") === "claude-opus-5.6", "a full id is named like its alias, an unknown one stays as typed");
+  assert(effortHints(aliased, "claude-opus-5-5").join() === "low,max", "a full id gets its alias's levels");
   assert(
     effortHints(offered, "").join() === "low,max"
       && effortHints(offered, "b").length === 0

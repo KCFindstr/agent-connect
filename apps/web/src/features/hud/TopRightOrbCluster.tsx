@@ -1,22 +1,22 @@
 /**
- * Top-right HUD toolbar rail: uniform Lucide orbs grouped into three theme-crafted clusters.
- *   - Guild Views      : projects, whiteboard, activity feed (optional), build, treasury, roster
- *   - Canvas Controls  : minimap, Zen Mode (H)
- *   - System           : Companion, history search, command palette, settings, language
+ * Top-right HUD toolbar rail: uniform Lucide orbs grouped into two theme-crafted clusters.
+ *   - Guild Views : projects, whiteboard, activity feed, build
+ *   - System      : history search, settings, and the More menu (treasury, roster, minimap, Zen Mode,
+ *                   command palette, Companion, language)
  * Each cluster is its own wrap unit, so narrow viewports reflow whole clusters instead of loose orbs.
- * Clusters never clip overflow, so count bubbles and the language popover stay fully visible.
+ * Clusters never clip overflow, so count bubbles stay fully visible.
  */
 import {
   Activity,
   ArrowUpCircle,
   ClipboardList,
   Command,
-  Eye,
   EyeOff,
   FolderKanban,
   Hammer,
   LogOut,
   Map as MapIcon,
+  MoreHorizontal,
   Search,
   Settings,
   Smartphone,
@@ -24,17 +24,17 @@ import {
   Users,
 } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore, useUpdateStore } from "../../stores";
 import { useActivityStore } from "../../stores/activityStore";
-import { GuildButton, GuildTooltip } from "../../ui";
+import { GuildButton, GuildMenu, GuildTooltip } from "../../ui";
 import { isWorkbenchVisible } from "../workbench/workbenchChrome";
 import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import { HudOrbButton } from "./HudOrbButton";
-import { LanguageMenu } from "./LanguageMenu";
+import { useLanguageMenuEntries } from "./LanguageMenu";
 import { useCompanionSignOut } from "../companion/useCompanionSignOut";
 
 export type TopRightOrbClusterProps = Record<never, never>;
@@ -85,18 +85,85 @@ export function UpdateAvailablePill({
   );
 }
 
+const MENU_ICON = { size: 14, strokeWidth: 2.2, className: "text-oak" } as const;
+
+/** Everything the rail has no orb for. A paired device puts the same dot on the button and on its row. */
+function MoreMenu(): ReactElement {
+  const { t } = useI18n();
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const { ask, dialog } = useCompanionSignOut();
+  const languageEntries = useLanguageMenuEntries();
+  const minimapOpen = useUiStore((state) => state.minimapOpen);
+  const liveCompanion = useGuildStore((state) => state.transportMode === "companion");
+  const activeDevices = useGuildStore((state) => state.companionDevices.filter((device) => device.revokedAt === null).length);
+  const paired = !liveCompanion && activeDevices > 0;
+  const companionLabel = paired ? t("hud.companion.on", { count: activeDevices }) : t("hud.mode.companion");
+  const ui = useUiStore.getState;
+
+  return (
+    <>
+      <HudOrbButton
+        ref={anchorRef}
+        label={paired ? `${t("common.more")} · ${companionLabel}` : t("common.more")}
+        icon={MoreHorizontal}
+        statusDot={paired}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      />
+      <GuildMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={anchorRef}
+        align="end"
+        restoreFocusOnSelect
+        label={t("common.more")}
+        items={[
+          { id: "treasury", label: t("hud.treasury"), icon: <Trophy {...MENU_ICON} />, onSelect: () => ui().setStatsOpen(true) },
+          { id: "roster", label: t("hud.roster"), icon: <Users {...MENU_ICON} />, onSelect: () => ui().openRoster() },
+          { kind: "separator", id: "canvas" },
+          {
+            kind: "checkbox",
+            id: "minimap",
+            label: t("hud.minimap"),
+            icon: <MapIcon {...MENU_ICON} />,
+            selected: minimapOpen,
+            onSelect: () => ui().toggleMinimap(),
+          },
+          // Zen Mode hides this rail, so the row only ever turns it on.
+          { id: "zen", label: t("hud.zen.enter"), icon: <EyeOff {...MENU_ICON} />, shortcut: "H", onSelect: () => ui().toggleZenMode() },
+          { kind: "separator", id: "system" },
+          { id: "palette", label: t("hud.openPalette"), icon: <Command {...MENU_ICON} />, shortcut: "Ctrl+K", onSelect: () => ui().setPaletteOpen(true) },
+          liveCompanion
+            ? { id: "companion", label: t("pocket.signOut"), icon: <LogOut {...MENU_ICON} />, onSelect: ask }
+            : {
+                id: "companion",
+                label: companionLabel,
+                icon: (
+                  <span className="relative inline-flex">
+                    <Smartphone {...MENU_ICON} />
+                    {paired ? <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-mint" /> : null}
+                  </span>
+                ),
+                onSelect: () => ui().setSettingsOpen(true, "companion"),
+              },
+          { kind: "separator", id: "language-group" },
+          ...languageEntries,
+        ]}
+      />
+      {liveCompanion ? dialog : null}
+    </>
+  );
+}
+
 export function TopRightOrbCluster(): ReactElement {
   const { t } = useI18n();
-  const liveCompanion = useGuildStore((state) => state.transportMode === "companion");
-  const { ask, dialog } = useCompanionSignOut();
   const projectShowcaseOpen = useUiStore((state) => state.projectShowcaseOpen);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
-  const minimapOpen = useUiStore((state) => state.minimapOpen);
-  const zenMode = useUiStore((state) => state.zenMode);
   const activeTabKind = useUiStore((state) => (isWorkbenchVisible(state) ? (activeWorkbenchTab(state.workbench)?.kind ?? null) : null));
   const activityUnread = useActivityStore((state) => state.unreadCount);
   const ui = useUiStore.getState;
-  const activeDevices = useGuildStore((state) => state.companionDevices.filter((device) => device.revokedAt === null).length);
   const whiteboard = useWhiteboardPod();
   const canSearch = useGuildStore((state) => state.capabilities.historySearch);
   const updateVersion = useUpdateStore((state) =>
@@ -143,23 +210,6 @@ export function TopRightOrbCluster(): ReactElement {
           pressed={buildModeEnabled}
           onClick={() => ui().setBuildMode(!buildModeEnabled)}
         />
-        <HudOrbButton label={t("hud.treasury")} icon={Trophy} onClick={() => ui().setStatsOpen(true)} />
-        <HudOrbButton
-          label={t("hud.roster")}
-          icon={Users}
-          pressed={activeTabKind === "roster"}
-          onClick={() => ui().openRoster()}
-        />
-      </div>
-      <div role="group" aria-label={t("hud.rail.canvas")} className="pcr-hud-rail-group pointer-events-auto">
-        <HudOrbButton label={t("hud.minimap")} icon={MapIcon} pressed={minimapOpen} onClick={() => ui().toggleMinimap()} />
-        <HudOrbButton
-          label={zenMode ? t("hud.zen.exit") : t("hud.zen.enter")}
-          icon={zenMode ? Eye : EyeOff}
-          pressed={zenMode}
-          aria-keyshortcuts="H"
-          onClick={() => ui().toggleZenMode()}
-        />
       </div>
       {updateVersion ? (
         <UpdateAvailablePill
@@ -170,22 +220,14 @@ export function TopRightOrbCluster(): ReactElement {
         />
       ) : null}
       <div role="group" aria-label={t("hud.rail.system")} className="pcr-hud-rail-group pointer-events-auto">
-        <HudOrbButton
-          label={liveCompanion ? t("pocket.signOut") : activeDevices > 0 ? t("hud.companion.on", { count: activeDevices }) : t("hud.companion.off")}
-          icon={liveCompanion ? LogOut : Smartphone}
-          statusDot={!liveCompanion && activeDevices > 0}
-          onClick={liveCompanion ? ask : () => ui().setSettingsOpen(true, "companion")}
-        />
         {canSearch ? <HudOrbButton label={`${t("search.title")} (Ctrl+Shift+F)`} icon={Search} aria-keyshortcuts="Control+Shift+F Meta+Shift+F" onClick={() => ui().setSearchOpen(true)} /> : null}
-        <HudOrbButton label={`${t("hud.openPalette")} (Ctrl+K)`} icon={Command} aria-keyshortcuts="Control+K Meta+K" onClick={() => ui().setPaletteOpen(true)} />
         <HudOrbButton
           label={t("hud.openSettings")}
           icon={Settings}
           statusDot={updateVersion !== null}
           onClick={() => ui().setSettingsOpen(true)}
         />
-        <LanguageMenu />
-        {liveCompanion ? dialog : null}
+        <MoreMenu />
       </div>
     </div>
   );

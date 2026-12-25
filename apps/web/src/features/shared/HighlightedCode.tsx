@@ -7,17 +7,21 @@
  */
 import { Check, Copy, Search, WrapText } from "lucide-react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactElement, RefObject } from "react";
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { cx, useLatestRef } from "../../ui";
 import { BidiSafeText, hasHiddenControls } from "./bidiSafe";
 import { writeClipboardText } from "./clipboard";
-import type { FindMark, FindRow } from "./codeFind";
+import type { CodeDocument, PackedTokens } from "./codeDocument";
+import { codeDocument, documentLine, documentLineTokens } from "./codeDocument";
+import type { FindMark, FindRange, FindRow } from "./codeFind";
 import { findMarkClass, markFindRanges } from "./codeFind";
 import { CodeFindBar, isFindShortcut, useCodeFind } from "./CodeFindBar";
 import type { HighlightToken } from "./highlightCode";
-import { highlightCode, highlightLanguageLabel, normalizeHighlightLang, splitHighlightLines } from "./highlightCode";
+import { highlightCode, highlightLanguageLabel, normalizeHighlightLang } from "./highlightCode";
+import { useCodeTokens } from "./useCodeTokens";
+import { useRowWindow } from "./useRowWindow";
 import { VIEWER_CARD_CLASS, VIEWER_TOOLBAR_CLASS, ViewerLanguageChip, ViewerToolButton } from "./ViewerChrome";
 
 type MarkedToken = HighlightToken & { find?: FindMark };
@@ -167,8 +171,11 @@ export interface CodeLinesViewProps {
 }
 
 interface CodeLineRowProps {
-  lineNumber: number;
-  tokens: readonly MarkedToken[];
+  doc: CodeDocument;
+  colours: PackedTokens | null;
+  /** Position in `doc`; the shown line number is one more. */
+  row: number;
+  ranges: readonly FindRange[] | undefined;
   revealControls: boolean;
   focused: boolean;
   selected: boolean;
@@ -178,10 +185,12 @@ interface CodeLineRowProps {
   onGutterPointerEnter: (line: number) => void;
 }
 
-/** One numbered row; memoized so a range drag only re-renders the rows whose state changed. */
+/** One numbered row; memoized so scrolling and range drags only render the rows that are new or changed. */
 const CodeLineRow = memo(function CodeLineRow({
-  lineNumber,
-  tokens,
+  doc,
+  colours,
+  row,
+  ranges,
   revealControls,
   focused,
   selected,
@@ -190,6 +199,8 @@ const CodeLineRow = memo(function CodeLineRow({
   onGutterPointerDown,
   onGutterPointerEnter,
 }: CodeLineRowProps): ReactElement {
+  const lineNumber = row + 1;
+  const tokens = documentLineTokens(doc, colours, row);
   return (
     <div
       className="rc-line"
@@ -208,25 +219,19 @@ const CodeLineRow = memo(function CodeLineRow({
         {lineNumber}
       </span>
       <span className="rc-line-code" data-line-text="">
-        <HighlightTokens tokens={tokens} revealControls={revealControls} />
+        <HighlightTokens tokens={ranges ? markFindRanges(tokens, ranges) : tokens} revealControls={revealControls} />
       </span>
     </div>
   );
 });
 
+const LINE_HEIGHT_PX = 20;
+
 /**
  * Line-numbered, highlighted viewer that fills its parent and owns the scroll. Rows sit inside a
  * `min-w-full w-max` sheet so long lines scroll horizontally cleanly without clipping while the
- * sticky line-number gutter remains pinned.
+ * sticky line-number gutter remains pinned. A long file only draws the lines near the viewport.
  */
-const NO_FIND_ROWS: readonly FindRow[] = [];
-
-function lineText(tokens: readonly HighlightToken[]): string {
-  let text = "";
-  for (const token of tokens) text += token.text;
-  return text;
-}
-
 export function CodeLinesView({
   code,
   lang,
@@ -245,6 +250,7 @@ export function CodeLinesView({
   const { t } = useI18n();
   const { copied, copy } = useCopyFeedback();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const rowsRef = useRef<HTMLDivElement | null>(null);
   const setScroller = useCallback(
     (node: HTMLDivElement | null) => {
       scrollerRef.current = node;
@@ -257,37 +263,41 @@ export function CodeLinesView({
   const enterRef = useLatestRef(onGutterPointerEnter);
   const handleDown = useCallback((line: number, event: ReactPointerEvent<HTMLSpanElement>) => downRef.current?.(line, event), [downRef]);
   const handleEnter = useCallback((line: number) => enterRef.current?.(line), [enterRef]);
-  const lines = useMemo(() => {
-    const split = splitHighlightLines(highlightCode(code, lang));
-    if (split.length > 1 && code.endsWith("\n") && (split[split.length - 1]?.length ?? 0) === 0) split.pop();
-    return split;
-  }, [code, lang]);
+  const language = normalizeHighlightLang(lang);
+  const doc = useMemo(() => codeDocument(code), [code]);
+  const count = doc.starts.length;
+  const colours = useCodeTokens(code, language);
   const revealControls = useMemo(() => hasHiddenControls(code), [code]);
   const [wrap, setWrap] = useState(false);
-  const findRows = useMemo(() => (toolbar ? lines.map((tokens, row) => ({ row, text: lineText(tokens) })) : NO_FIND_ROWS), [toolbar, lines]);
-  const find = useCodeFind(findRows, scrollerRef);
+  const rowText = useCallback((row: number) => documentLine(doc, row), [doc]);
+  const list = useRowWindow({
+    count,
+    rowHeight: LINE_HEIGHT_PX,
+    scrollRef: scrollerRef,
+    rowsRef,
+    wrap,
+    pinnedRow: selectedRange ? selectedRange.startLine - 1 : undefined,
+    rowText,
+  });
+  const { reveal } = list;
+  const findRows = useCallback((): FindRow[] => Array.from({ length: count }, (_, row) => ({ row, text: rowText(row) })), [count, rowText]);
+  const revealMatch = useCallback((row: number) => reveal(row, ".rc-find-active"), [reveal]);
+  const find = useCodeFind(findRows, scrollerRef, revealMatch);
   const first = focusStart !== undefined && focusStart > 0 ? focusStart : undefined;
   const last = first === undefined ? undefined : Math.max(first, focusEnd ?? first);
 
-  useEffect(() => {
-    if (first === undefined) return;
-    const scroller = scrollerRef.current;
-    const row = scroller?.querySelector<HTMLElement>(`[data-line="${first}"]`);
-    if (!scroller || !row) return;
-    const scrollerRect = scroller.getBoundingClientRect();
-    const rowRect = row.getBoundingClientRect();
-    const targetTop = Math.max(0, scroller.scrollTop + (rowRect.top - scrollerRect.top) - (scroller.clientHeight - rowRect.height) / 2);
-    if (typeof scroller.scrollTo === "function") {
-      scroller.scrollTo({ top: targetTop });
-    } else {
-      scroller.scrollTop = targetTop;
-    }
-  }, [first, last, focusNonce, lines]);
+  useLayoutEffect(() => {
+    if (first !== undefined && first <= count) reveal(first - 1);
+  }, [first, last, focusNonce, count, code, reveal]);
 
-  const style: CSSProperties & Record<"--rc-digits", string> = { "--rc-digits": String(Math.max(2, String(lines.length).length)) };
+  const style: CSSProperties & Record<"--rc-digits", string> = {
+    "--rc-digits": String(Math.max(2, String(count).length)),
+    ...(list.windowed ? { overflowAnchor: "none" } : {}),
+  };
   const scroller = (
     <div
       ref={setScroller}
+      onCopy={list.windowed ? list.onCopy : undefined}
       dir="ltr"
       tabIndex={0}
       role="region"
@@ -298,26 +308,35 @@ export function CodeLinesView({
         toolbar ? "flex-1 outline-none" : className,
       )}
     >
-      <div className="rc-lines-inner min-w-full w-max" data-wrap={wrap ? "true" : undefined}>
-        {lines.map((tokens, index) => {
-          const lineNumber = index + 1;
-          const focused = first !== undefined && last !== undefined && lineNumber >= first && lineNumber <= last;
-          const selected = selectedRange != null && lineNumber >= selectedRange.startLine && lineNumber <= selectedRange.endLine;
-          const ranges = find.ranges.get(index);
-          return (
-            <CodeLineRow
-              key={lineNumber}
-              lineNumber={lineNumber}
-              tokens={ranges ? markFindRanges(tokens, ranges) : tokens}
-              revealControls={revealControls}
-              focused={focused}
-              selected={selected}
-              commented={commentedLines?.has(lineNumber) ?? false}
-              interactive={interactive}
-              onGutterPointerDown={handleDown}
-              onGutterPointerEnter={handleEnter}
-            />
-          );
+      <div
+        ref={rowsRef}
+        className="rc-lines-inner min-w-full w-max"
+        data-wrap={wrap ? "true" : undefined}
+        // Lines that are not drawn still count for the sheet's width.
+        style={list.windowed && !wrap ? { minWidth: `max(100%, calc((${doc.columns} + var(--rc-digits)) * 1ch + 2.6rem))` } : undefined}
+      >
+        {list.parts.flatMap((part, partIndex) => {
+          if (part.kind === "space") return [<div key={`space:${partIndex}`} aria-hidden="true" style={{ height: part.height }} />];
+          return Array.from({ length: part.to - part.from }, (_, offset) => {
+            const row = part.from + offset;
+            const lineNumber = row + 1;
+            return (
+              <CodeLineRow
+                key={lineNumber}
+                doc={doc}
+                colours={colours}
+                row={row}
+                ranges={find.ranges.get(row)}
+                revealControls={revealControls}
+                focused={first !== undefined && last !== undefined && lineNumber >= first && lineNumber <= last}
+                selected={selectedRange != null && lineNumber >= selectedRange.startLine && lineNumber <= selectedRange.endLine}
+                commented={commentedLines?.has(lineNumber) ?? false}
+                interactive={interactive}
+                onGutterPointerDown={handleDown}
+                onGutterPointerEnter={handleEnter}
+              />
+            );
+          });
         })}
       </div>
     </div>
@@ -329,12 +348,11 @@ export function CodeLinesView({
     event.preventDefault();
     find.show();
   };
-  const language = normalizeHighlightLang(lang);
   return (
     <div dir="ltr" className={cx("flex min-h-0 flex-col", className)} onKeyDown={onKeyDown} data-code-viewer="">
       <div className={cx("rc-code-toolbar", VIEWER_TOOLBAR_CLASS)}>
         <ViewerLanguageChip label={highlightLanguageLabel(language)} />
-        <span className="rc-viewer-meta min-w-0 truncate">{t("richOutput.code.lines", { count: lines.length })}</span>
+        <span className="rc-viewer-meta min-w-0 truncate">{t("richOutput.code.lines", { count })}</span>
         <span className="ms-auto" />
         <ViewerToolButton
           icon={<WrapText />}

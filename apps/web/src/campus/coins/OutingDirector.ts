@@ -3,7 +3,7 @@
  * `CampusEngine`: `setOutings` on every store change, `onArrived` for errand arrivals, and `update`
  * from the frame loop for arcade body language, finale reactions and the sip back at the desk.
  */
-import type { AgentOuting, SeatId } from "@acr/shared-types";
+import type { AgentOuting, SeatId, TreatKind } from "@acr/shared-types";
 
 import type { ArcadeRuntime } from "../arcade/arcadeLoader";
 import { ARCADE_FIN, emptyPlayCue, matchSeconds } from "../arcade/arcadeMatch";
@@ -11,6 +11,7 @@ import type { CharacterLayer } from "../CharacterLayer";
 import {
   arcadeFinaleReaction,
   diffOutings,
+  giftTreat,
   outingAssignments,
   outingSeats,
   spectatorChanges,
@@ -19,7 +20,7 @@ import {
 
 export type OutingCharacters = Pick<
   CharacterLayer,
-  "requestErrand" | "playEmote" | "triggerCelebration" | "setVisitOverride" | "setPlayCue" | "setOutingSeats" | "isSettledAtHome"
+  "requestErrand" | "playEmote" | "triggerCelebration" | "setVisitOverride" | "setPlayCue" | "setOutingSeats" | "isSettledAtHome" | "isVisitingPeer"
 >;
 
 /** A sip back at the desk is dropped if the walk home takes longer than this. */
@@ -28,7 +29,7 @@ const DESK_SIP_TIMEOUT_MS = 45_000;
 interface ActiveOuting {
   outing: AgentOuting;
   roles: OutingAssignment[];
-  /** Errand arrivals so far per seat (the gifter's second one is the handover). */
+  /** Errand arrivals so far per seat. */
   arrivals: Map<SeatId, number>;
   finaleCheered: boolean;
   resultReacted: boolean;
@@ -95,21 +96,23 @@ export class OutingDirector {
     characters?.setOutingSeats(outingSeats(outings));
   }
 
-  /** A seat reached an errand stop. */
-  onArrived(seatId: SeatId, characters: OutingCharacters): void {
+  /** A seat reached an errand stop. Returns the treat it hands to a teammate there, for the caller to play. */
+  onArrived(seatId: SeatId, characters: OutingCharacters): { seatId: SeatId; treat: TreatKind } | null {
     for (const entry of this.active.values()) {
       const role = entry.roles.find((candidate) => candidate.seatId === seatId);
       if (!role) continue;
-      const count = (entry.arrivals.get(seatId) ?? 0) + 1;
-      entry.arrivals.set(seatId, count);
-      if (role.role === "gifter" && count === 2 && entry.outing.targetSeatId) {
-        // The handover: both light up, and the teammate tucks in.
-        characters.playEmote(seatId, "happy");
-        characters.playEmote(entry.outing.targetSeatId, "happy");
-        this.deskSips.set(entry.outing.targetSeatId, Date.now() + DESK_SIP_TIMEOUT_MS);
-      }
-      return;
+      entry.arrivals.set(seatId, (entry.arrivals.get(seatId) ?? 0) + 1);
+      const target = entry.outing.targetSeatId;
+      if (role.role !== "gifter" || !target || !characters.isVisitingPeer(seatId)) return null;
+      // The handover: both light up, and the teammate tucks in or gets the treat.
+      characters.playEmote(seatId, "happy");
+      const treat = giftTreat(entry.outing);
+      if (treat) return { seatId: target, treat };
+      characters.playEmote(target, "happy");
+      this.deskSips.set(target, Date.now() + DESK_SIP_TIMEOUT_MS);
+      return null;
     }
+    return null;
   }
 
   /** Per frame: arcade body language and reactions, and the sip once a coffee is back at the desk. */

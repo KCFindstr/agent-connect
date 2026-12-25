@@ -177,6 +177,7 @@ export function FileRow({
     <li className="min-w-0">
       <div
         className="group flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10"
+        data-touch-menu=""
         onContextMenu={onContextMenu}
       >
         <button

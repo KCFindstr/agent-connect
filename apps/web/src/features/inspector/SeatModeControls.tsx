@@ -75,7 +75,7 @@ export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwi
       {layout === "chips" ? (
         <ApprovalModeChips modes={modes} value={seat.approvalMode} label={t("approvalMode.label")} describedBy={hasEffect ? effectId : undefined} blockFor={blockFor} onChoose={choose} onPreview={setPreview} />
       ) : (
-        <div role="radiogroup" aria-label={t("approvalMode.label")} aria-describedby={hasEffect ? effectId : undefined} onPointerLeave={() => setPreview(null)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null); }} className="flex min-w-0 flex-col">
+        <div role="radiogroup" data-touch-hover="" aria-label={t("approvalMode.label")} aria-describedby={hasEffect ? effectId : undefined} onPointerLeave={() => setPreview(null)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null); }} className="flex min-w-0 flex-col">
           {modes.map((mode) => {
             const visual = APPROVAL_MODE_VISUALS[mode];
             const selected = seat.approvalMode === mode;

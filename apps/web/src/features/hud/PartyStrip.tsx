@@ -10,6 +10,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CampusCanvasHandle } from "../../campus";
 import { isSubagentIdle } from "../../campus/CharacterLayer";
 import { useViewport } from "../../hooks";
+import { TOUCH_MENU_HOLD_MS } from "../../hooks/touchMenu";
 import { useI18n } from "../../i18n";
 import {
   INSPECTOR_MAX_WIDTH_PX,
@@ -33,6 +34,8 @@ import {
 import { formatQuotaPercent, windowName } from "../stats/quotaMath";
 
 const DRAG_THRESHOLD_PX = 6;
+/** How long after a held finger lifts its click can still arrive. */
+const HOLD_CLICK_MS = 700;
 const LEAD_SIZE = 44;
 const CHILD_SIZE = 28;
 
@@ -112,7 +115,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   const openInspector = useUiStore((state) => state.openInspector);
   const openSeatContextMenu = useUiStore((state) => state.openSeatContextMenu);
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
-  const press = useRef<{ pointerId: number; x: number; y: number; sessionId: number } | null>(null);
+  const press = useRef<{ pointerId: number; x: number; y: number; at: number; sessionId: number } | null>(null);
   const suppressClick = useRef(false);
   const suppressClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragSession = useRef(0);
@@ -150,7 +153,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     suppressClick.current = false;
     clearSuppressTimer();
     const sessionId = ++dragSession.current;
-    press.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, sessionId };
+    press.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, sessionId };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<HTMLButtonElement>): void => {
@@ -190,6 +193,18 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
       press.current = null;
     }
   };
+  const onPointerUp = (event: PointerEvent<HTMLButtonElement>): void => {
+    const start = press.current;
+    clearPress(event);
+    if (event.pointerType === "mouse" || start?.pointerId !== event.pointerId || event.timeStamp - start.at < TOUCH_MENU_HOLD_MS) return;
+    // Holding a finger only peeks at the hover card: its click, which arrives a little later, does nothing.
+    suppressClick.current = true;
+    clearSuppressTimer();
+    suppressClickTimer.current = setTimeout(() => {
+      suppressClickTimer.current = null;
+      suppressClick.current = false;
+    }, HOLD_CLICK_MS);
+  };
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
     if (event.key === "Enter" || event.key === " ") {
       suppressClick.current = false;
@@ -219,13 +234,15 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
           aria-pressed={selectedSeatId === seat.seatId && selectedChildId === null}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
-          onPointerUp={clearPress}
+          onPointerUp={onPointerUp}
           onPointerCancel={clearPress}
           onLostPointerCapture={clearPress}
           onKeyDown={onKeyDown}
           onClick={onClick}
           onContextMenu={(event) => {
             event.preventDefault();
+            // Holding a finger here shows the hover card; the seat menu is on the character in the guildhouse.
+            if ((event.nativeEvent as Partial<globalThis.PointerEvent>).pointerType === "touch") return;
             const bounds = event.currentTarget.getBoundingClientRect();
             openSeatContextMenu(seat.seatId, event.clientX || bounds.left, event.clientY || bounds.bottom);
           }}

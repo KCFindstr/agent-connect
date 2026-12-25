@@ -39,6 +39,9 @@ try {
   const cameraRes = cameraMod.runCameraControllerTests();
   console.log(`PASS CameraController.test.ts (${cameraRes.passed} groups)`);
 
+  const touchMenuMod = await server.ssrLoadModule("/src/hooks/touchMenu.test.ts");
+  console.log(`PASS touchMenu.test.ts (${touchMenuMod.runTouchMenuTests().passed} groups)`);
+
   const depthMod = await server.ssrLoadModule("/src/campus/depthOrdering3d.test.ts");
   const depthRes = depthMod.runDepthOrdering3dTests();
   console.log(`PASS depthOrdering3d.test.ts (${depthRes.passed} groups)`);
@@ -128,6 +131,8 @@ try {
 
   const promptHistoryMod = await server.ssrLoadModule("/src/features/inspector/composer/promptHistory.test.ts");
   console.log(`PASS promptHistory.test.ts (${promptHistoryMod.runPromptHistoryTests()} groups)`);
+  const autosizeMod = await server.ssrLoadModule("/src/features/inspector/composer/autosize.test.ts");
+  console.log(`PASS autosize.test.ts (${autosizeMod.runAutosizeTests()} groups)`);
 
   const largePasteMod = await server.ssrLoadModule("/src/features/inspector/composer/largePaste.test.ts");
   console.log(`PASS largePaste.test.ts (${largePasteMod.runLargePasteTests()} groups)`);
@@ -298,6 +303,9 @@ try {
   const markdownParserMod = await server.ssrLoadModule("/src/features/shared/markdownParser.test.ts");
   const markdownParserRes = markdownParserMod.runMarkdownParserTests();
   console.log(`PASS markdownParser.test.ts (${markdownParserRes.passed} groups)`);
+
+  const rowWindowMod = await server.ssrLoadModule("/src/features/shared/rowWindow.test.ts");
+  console.log(`PASS rowWindow.test.ts (${rowWindowMod.runRowWindowTests().passed} groups)`);
 
   const highlightCodeMod = await server.ssrLoadModule("/src/features/shared/highlightCode.test.ts");
   const highlightCodeRes = highlightCodeMod.runHighlightCodeTests();

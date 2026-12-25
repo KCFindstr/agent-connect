@@ -22,13 +22,15 @@ export function readRewindPoints(support: RewindSupport | null, load: () => Prom
   return canLoadRewindPoints(support) ? load() : null;
 }
 
+const NO_POINTS: ReadonlyMap<string, RewindPoint> = new Map();
+
 /** Turns this agent can be taken back to, by turn id. */
 export function useRewindPoints(seatId: SeatId | null): { support: RewindSupport | null; points: ReadonlyMap<string, RewindPoint> } {
   const allowed = useGuildStore((state) => state.capabilities.seatRewind);
   const runtime = useRuntime(seatId);
   const support = allowed ? (runtime?.rewind ?? null) : null;
   const session = useGuildStore((state) => `${state.sessionGen}:${state.confirmedEpoch ?? "-"}`);
-  const [state, setState] = useState<{ key: string; points: ReadonlyMap<string, RewindPoint> }>({ key: "", points: new Map() });
+  const [state, setState] = useState<{ key: string; points: ReadonlyMap<string, RewindPoint> }>({ key: "", points: NO_POINTS });
   const enabled = seatId !== null && canLoadRewindPoints(support);
   // A turn that starts or ends changes what can be undone.
   const key = `${session}:${seatId ?? ""}:${runtime?.activeOperation?.opId ?? ""}`;
@@ -52,7 +54,7 @@ export function useRewindPoints(seatId: SeatId | null): { support: RewindSupport
       unsubscribe();
     };
   }, [enabled, seatId, key, support?.conversation, support?.files]);
-  return { support, points: enabled && state.key === key ? state.points : new Map() };
+  return { support, points: enabled && state.key === key ? state.points : NO_POINTS };
 }
 
 /** Files changed from this prompt on, loaded once when the dialog opens; null until known or when review is off. */

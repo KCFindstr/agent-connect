@@ -17,19 +17,19 @@ export interface ThemeMeta {
 
 const THEME_META: Readonly<Record<GuildTheme, Readonly<Record<LightingMood, ThemeMeta>>>> = {
   modern: {
-    morning: { themeColor: "#F5F8FD", colorScheme: "light" },
-    afternoon: { themeColor: "#F7F3EA", colorScheme: "light" },
-    "lantern-evening": { themeColor: "#0F1624", colorScheme: "dark" },
+    morning: { themeColor: "#DEE1EF", colorScheme: "light" },
+    afternoon: { themeColor: "#E8E0D9", colorScheme: "light" },
+    "lantern-evening": { themeColor: "#181A23", colorScheme: "dark" },
   },
   fantasy: {
-    morning: { themeColor: "#FFF4DE", colorScheme: "light" },
-    afternoon: { themeColor: "#FBE2B4", colorScheme: "light" },
-    "lantern-evening": { themeColor: "#4B3340", colorScheme: "light" },
+    morning: { themeColor: "#FAE7C1", colorScheme: "light" },
+    afternoon: { themeColor: "#F7CF89", colorScheme: "light" },
+    "lantern-evening": { themeColor: "#64423D", colorScheme: "light" },
   },
   cyberpunk: {
-    morning: { themeColor: "#0B0F20", colorScheme: "dark" },
-    afternoon: { themeColor: "#120C22", colorScheme: "dark" },
-    "lantern-evening": { themeColor: "#070A18", colorScheme: "dark" },
+    morning: { themeColor: "#0D2741", colorScheme: "dark" },
+    afternoon: { themeColor: "#321E2C", colorScheme: "dark" },
+    "lantern-evening": { themeColor: "#0A151F", colorScheme: "dark" },
   },
 };
 
@@ -41,11 +41,18 @@ export function resolveThemeMeta(theme: GuildTheme, mood: LightingMood): ThemeMe
   return THEME_META[theme][mood];
 }
 
+/** The page's own background colour once the styles are in, so the browser's bars match the view. */
+function pageEdgeColor(): string | null {
+  if (typeof getComputedStyle !== "function" || !document.body) return null;
+  const color = getComputedStyle(document.body).backgroundColor;
+  return color.startsWith("rgb(") ? color : null;
+}
+
 function syncThemeMeta(theme: GuildTheme, mood: LightingMood): void {
   if (typeof document === "undefined" || typeof document.querySelector !== "function") return;
   const meta = resolveThemeMeta(theme, mood);
   const themeColor = document.querySelector('meta[name="theme-color"]');
-  if (themeColor) themeColor.setAttribute("content", meta.themeColor);
+  if (themeColor) themeColor.setAttribute("content", pageEdgeColor() ?? meta.themeColor);
   const colorScheme = document.querySelector('meta[name="color-scheme"]');
   if (colorScheme) colorScheme.setAttribute("content", meta.colorScheme);
 }
@@ -56,6 +63,20 @@ export function applyGuildTheme(theme: GuildTheme): void {
   dataset.guildTheme = theme;
   const mood: LightingMood = isLightingMood(dataset.lightingMood) ? dataset.lightingMood : "morning";
   syncThemeMeta(theme, mood);
+}
+
+/** The phone view has a parchment header at its top edge instead of the campus. Returns the undo. */
+export function applyPhonePageEdge(): () => void {
+  const sync = (): void => {
+    const { guildTheme, lightingMood } = document.documentElement.dataset;
+    if (isGuildTheme(guildTheme) && isLightingMood(lightingMood)) syncThemeMeta(guildTheme, lightingMood);
+  };
+  document.body.classList.add("bg-parchment");
+  sync();
+  return () => {
+    document.body.classList.remove("bg-parchment");
+    sync();
+  };
 }
 
 export type ThemePackId = "pack-modern" | "pack-fantasy" | "pack-cyberpunk";

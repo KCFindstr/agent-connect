@@ -1,5 +1,5 @@
 /** Pocket Companion chat target, shared by the Squad, Campus, and Chat tabs. */
-import type { ProjectId, SeatId } from "@acr/shared-types";
+import type { DispatchTarget, ProjectId, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
@@ -29,6 +29,18 @@ export function chatTargetKey(target: PocketChatTarget): string {
       return childThreadKey(target.seatId, target.childId);
     case "pod":
       return podThreadKey(target.projectId);
+  }
+}
+
+/** The Pocket conversation a message to `target` belongs to. */
+export function pocketTargetFor(target: DispatchTarget): PocketChatTarget {
+  switch (target.kind) {
+    case "project_talk":
+      return { kind: "pod", projectId: target.projectId };
+    case "seat":
+      return { kind: "seat", seatId: target.seatId };
+    default:
+      return { kind: "child", seatId: target.parentSeatId, childId: target.childId };
   }
 }
 

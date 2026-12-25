@@ -51,6 +51,9 @@ for (const syntax of [
 /** Largest snippet (UTF-8 bytes) that is highlighted at all; bigger inputs render as plain text. */
 export const HIGHLIGHT_MAX_BYTES = 256 * 1024;
 
+/** The same limit where the interface is not waiting (the file viewer's worker). */
+export const HIGHLIGHT_BACKGROUND_MAX_BYTES = 1024 * 1024;
+
 /** Longest single line (UTF-16 units) that is highlighted; longer lines stay plain. */
 export const HIGHLIGHT_MAX_LINE_CHARS = 4000;
 
@@ -337,10 +340,10 @@ function utf8Length(code: string, stopAfter: number): number {
 }
 
 /** Whether `code` is small enough to highlight at all. */
-export function withinHighlightBudget(code: string): boolean {
-  if (code.length > HIGHLIGHT_MAX_BYTES) return false;
-  if (code.length * 3 <= HIGHLIGHT_MAX_BYTES) return true;
-  return utf8Length(code, HIGHLIGHT_MAX_BYTES) <= HIGHLIGHT_MAX_BYTES;
+export function withinHighlightBudget(code: string, maxBytes = HIGHLIGHT_MAX_BYTES): boolean {
+  if (code.length > maxBytes) return false;
+  if (code.length * 3 <= maxBytes) return true;
+  return utf8Length(code, maxBytes) <= maxBytes;
 }
 
 function highlightChunk(code: string, grammar: Grammar, out: HighlightToken[]): void {
@@ -375,9 +378,9 @@ export function highlightCode(code: string, lang?: string): HighlightToken[] {
 }
 
 /** Same as `highlightCode` for an already-normalized language. */
-export function highlightAs(code: string, language: HighlightLanguage): HighlightToken[] {
+export function highlightAs(code: string, language: HighlightLanguage, maxBytes = HIGHLIGHT_MAX_BYTES): HighlightToken[] {
   if (!code) return [];
-  if (language === "plain" || !withinHighlightBudget(code)) return [{ kind: "plain", text: code }];
+  if (language === "plain" || !withinHighlightBudget(code, maxBytes)) return [{ kind: "plain", text: code }];
 
   const cacheKey = code.length <= CACHE_MAX_CHARS ? `${language}\0${code}` : null;
   const hit = cacheKey === null ? undefined : cache.get(cacheKey);

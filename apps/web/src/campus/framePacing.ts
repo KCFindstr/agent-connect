@@ -15,16 +15,31 @@ export interface FramePacingState {
   reduceMotion: boolean;
   /** True while camera is panning/zooming, a drag/brush is active, or FX flights are in motion. */
   activeInteraction: boolean;
+  /** True while characters walk, run errands or appear on their own. */
+  characterMotion?: boolean;
+  /** Tablets and phones have no fan: characters moving on their own do not raise the frame rate there. */
+  touchDevice?: boolean;
+  /** Text is being typed on a touch device: a room frame must not hold up the next letter. */
+  typing?: boolean;
 }
+
+const TYPING_FPS = 8;
+/** How long after the last letter the room counts as waiting for the next one. */
+export const TYPING_PAUSE_MS = 600;
 
 /**
  * Target render rate (FPS) for the current frame state.
  * `0` means skip rendering completely (true zero-GPU sleep while hidden, occluded, or idle under Reduce Motion).
  */
 export function targetFpsFor(state: FramePacingState): number {
+  const fps = roomFpsFor(state);
+  return state.typing ? Math.min(fps, TYPING_FPS) : fps;
+}
+
+function roomFpsFor(state: FramePacingState): number {
   if (state.documentHidden || state.occluded) return 0;
   if (state.reduceMotion) {
-    if (!state.activeInteraction) return 0;
+    if (!state.activeInteraction && !state.characterMotion) return 0;
     return state.quality === "eco" ? 24 : 30;
   }
   if (!state.windowFocused) {
@@ -32,7 +47,7 @@ export function targetFpsFor(state: FramePacingState): number {
     if (state.quality === "balanced") return 15;
     return 8;
   }
-  if (state.activeInteraction) {
+  if (state.activeInteraction || (state.characterMotion && !state.touchDevice)) {
     return state.quality === "eco" ? 30 : 60;
   }
   if (state.quality === "high") return 60;

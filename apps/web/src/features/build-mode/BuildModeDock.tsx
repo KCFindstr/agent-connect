@@ -47,7 +47,7 @@ import { useI18n } from "../../i18n";
 import { isLastProjectAnchor } from "../../services";
 import { useCoinBalance, useCoinStore, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
-import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, packIdForTheme, pushToast, useImageFallback } from "../../ui";
+import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, ScrollStrip, cx, packIdForTheme, pushToast, useImageFallback } from "../../ui";
 import { useFormatters } from "../shared/format";
 import type { BuildCatalogCategory, BuildCatalogItem } from "./buildCatalog";
 import {
@@ -769,7 +769,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
           {t("build.unavailable")}
         </p>
       )}
-      <div role="group" aria-label={t("build.catalog")} className="pcr-no-scrollbar flex min-w-0 flex-none gap-1.5 overflow-x-auto px-0.5 py-1">
+      <ScrollStrip role="group" aria-label={t("build.catalog")} className="flex-none touch-pan-x gap-1.5 px-1 pt-1.5 pb-2">
         {visibleItems.map((item) => (
           <CatalogButton
             key={item.assetId}
@@ -782,7 +782,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
             onPick={() => pick(item)}
           />
         ))}
-      </div>
+      </ScrollStrip>
       <div className="flex min-w-0 flex-wrap items-center gap-1">
         <GuildButton
           size="xs"

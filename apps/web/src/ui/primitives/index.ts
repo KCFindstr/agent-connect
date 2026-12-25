@@ -90,6 +90,9 @@ export type { GuildToggleProps } from "./GuildToggle";
 export { GuildTooltip } from "./GuildTooltip";
 export type { GuildTooltipProps, TooltipSide } from "./GuildTooltip";
 
+export { ScrollStrip } from "./ScrollStrip";
+export type { ScrollStripProps } from "./ScrollStrip";
+
 export { ShapeGlyph } from "./ShapeGlyph";
 export type { ShapeGlyphProps } from "./ShapeGlyph";
 

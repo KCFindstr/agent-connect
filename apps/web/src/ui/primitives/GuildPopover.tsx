@@ -122,7 +122,8 @@ export function GuildPopover({ open, onClose, anchorRef, initialFocusRef, label,
       aria-label={label}
       tabIndex={-1}
       className={cx("pcr-menu flex flex-col outline-none", className)}
-      style={place === null ? { top: 0, left: 0, visibility: "hidden" } : { top: place.top, left: place.left, maxHeight: place.maxHeight }}
+      // Off screen until placed. Hidden would not do: a hidden panel refuses the first focus.
+      style={place === null ? { top: "-100vh", left: 0 } : { top: place.top, left: place.left, maxHeight: place.maxHeight }}
       onBlur={(event) => {
         const next = event.relatedTarget;
         if (next instanceof Node && !event.currentTarget.contains(next) && !anchorRef.current?.contains(next)) onClose();

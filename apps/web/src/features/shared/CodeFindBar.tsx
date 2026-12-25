@@ -39,10 +39,10 @@ export function isFindShortcut(event: { key: string; ctrlKey: boolean; metaKey: 
 }
 
 /**
- * Find state over `rows` (the text a viewer currently renders). The active match scrolls into view
- * inside `scrollRef` whenever it changes.
+ * Find state over the rows of a viewer, read only while the bar is open. The active match scrolls into
+ * view whenever it changes: through `reveal` when the viewer only draws the rows near the viewport.
  */
-export function useCodeFind(rows: readonly FindRow[], scrollRef: RefObject<HTMLElement | null>): CodeFind {
+export function useCodeFind(rows: () => readonly FindRow[], scrollRef: RefObject<HTMLElement | null>, reveal?: (row: number) => void): CodeFind {
   const [open, setOpen] = useState(false);
   const [query, setQueryState] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -50,7 +50,8 @@ export function useCodeFind(rows: readonly FindRow[], scrollRef: RefObject<HTMLE
   const [focusNonce, setFocusNonce] = useState(0);
   const [scrollNonce, setScrollNonce] = useState(0);
 
-  const matches = useMemo(() => (open ? findTextMatches(rows, query, caseSensitive) : []), [open, rows, query, caseSensitive]);
+  const searched = useMemo(() => (open ? rows() : []), [open, rows]);
+  const matches = useMemo(() => findTextMatches(searched, query, caseSensitive), [searched, query, caseSensitive]);
   const active = matches.length === 0 ? -1 : Math.min(activeChoice, matches.length - 1);
   const ranges = useMemo(() => (matches.length === 0 ? EMPTY_RANGES : groupFindMatches(matches, active)), [matches, active]);
 
@@ -58,7 +59,8 @@ export function useCodeFind(rows: readonly FindRow[], scrollRef: RefObject<HTMLE
     if (active < 0) return;
     const hit = scrollRef.current?.querySelector(".rc-find-active");
     if (hit && typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center", inline: "nearest" });
-  }, [active, scrollNonce, matches, scrollRef]);
+    else if (!hit) reveal?.(matches[active]!.row);
+  }, [active, scrollNonce, matches, scrollRef, reveal]);
 
   const show = useCallback(() => {
     setOpen(true);

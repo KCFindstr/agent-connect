@@ -101,7 +101,7 @@ function coreNotices(locale: Locale): Record<"trophy" | "arcade" | "parfait" | "
         kind: "peer_gift_received",
         recipientSeatId: SEAT_GPT,
         recipientName: "GPT",
-        metadata: { senderSeatId: SEAT_CLAUDE, senderName: "Claude", outingId: "outing-seed-1" },
+        metadata: { senderSeatId: SEAT_CLAUDE, senderName: "Claude", giftKind: "coffee", coins: 0, note: null },
       },
       22 * MINUTE_MS,
       locale,

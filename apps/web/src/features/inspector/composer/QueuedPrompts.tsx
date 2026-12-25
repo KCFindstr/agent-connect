@@ -1,6 +1,6 @@
 /** Prompts waiting for the running turn: steer one into it, change it or remove it. */
 import type { CancelQueuedPromptResult, PromptOptions, QueuedPrompt, SeatId, SteerQueuedPromptResult, UpdateQueuedPromptResult } from "@acr/shared-types";
-import { Check, CornerDownRight, Pencil, SendHorizontal, Trash2 } from "lucide-react";
+import { Check, CornerDownRight, Pencil, RotateCw, SendHorizontal, Trash2 } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useState } from "react";
 
@@ -10,7 +10,7 @@ import { useGuildStore } from "../../../stores";
 import { getClient } from "../../../stores/guild/support";
 import { GuildButton, pushToast } from "../../../ui";
 import { SentFiles } from "../../shared/SentFiles";
-import { queueOutcomeNotice } from "./queueOutcomeNotice";
+import { queueOutcomeNotice, type QueueOutcomeContext } from "./queueOutcomeNotice";
 
 export function useQueuedPrompts(seatId: SeatId | null): readonly QueuedPrompt[] {
   const supported = useGuildStore((state) => state.capabilities.promptQueue);
@@ -60,11 +60,14 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const run = useCallback(
-    async (task: () => Promise<UpdateQueuedPromptResult | CancelQueuedPromptResult | SteerQueuedPromptResult>): Promise<boolean> => {
+    async (
+      task: () => Promise<UpdateQueuedPromptResult | CancelQueuedPromptResult | SteerQueuedPromptResult>,
+      context?: QueueOutcomeContext,
+    ): Promise<boolean> => {
       setBusy(true);
       try {
         const { outcome } = await task();
-        const notice = queueOutcomeNotice(outcome);
+        const notice = queueOutcomeNotice(outcome, context);
         if (notice !== null) pushToast({ tone: "info", title: t(notice) });
         if (outcome === "already_started") setEditing(null);
         return true;
@@ -97,7 +100,13 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
       {prompts.map((prompt) => {
         const draft = editing?.id === prompt.operationId ? editing : null;
         const isCommand = prompt.isCommand === true;
-        const canSteer = !running || (!isCommand && options?.steer.supported === true && (prompt.attachments.length === 0 || options.steer.files));
+        const retryingLimit = !running && prompt.held === "usage_limit";
+        const canSteer =
+          !running ||
+          (prompt.held !== "usage_limit" &&
+            !isCommand &&
+            options?.steer.supported === true &&
+            (prompt.attachments.length === 0 || options.steer.files));
         const note = [
           prompt.origin === "user" ? null : t(`composer.queue.from.${prompt.origin}`),
           prompt.held === null ? null : t(`composer.queue.held.${prompt.held}`),
@@ -143,12 +152,12 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
                   <GuildButton
                     size="xs"
                     variant="ghost"
-                    leadingIcon={running ? <CornerDownRight /> : <SendHorizontal />}
-                    title={t(running ? "composer.queue.steer.title" : "composer.queue.now")}
+                    leadingIcon={running ? <CornerDownRight /> : retryingLimit ? <RotateCw /> : <SendHorizontal />}
+                    title={t(running ? "composer.queue.steer.title" : retryingLimit ? "composer.queue.retryNow.title" : "composer.queue.now")}
                     disabled={busy}
-                    onClick={() => void run(() => calls.steerQueuedPrompt(prompt.operationId))}
+                    onClick={() => void run(() => calls.steerQueuedPrompt(prompt.operationId), { running, held: prompt.held })}
                   >
-                    {t(running ? "composer.queue.steer" : "composer.queue.now")}
+                    {t(running ? "composer.queue.steer" : retryingLimit ? "composer.queue.retryNow" : "composer.queue.now")}
                   </GuildButton>
                 ) : null}
                 <IconAction label={t("composer.queue.edit")} icon={<Pencil />} disabled={busy} onClick={() => setEditing({ id: prompt.operationId, text: prompt.text })} />

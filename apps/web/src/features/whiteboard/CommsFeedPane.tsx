@@ -13,7 +13,7 @@ import { useReducedMotion } from "../../hooks";
 import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
-import { useGuildStore, userNickname, useRuntime, useUiStore } from "../../stores";
+import { useGuildStore, userNickname, useRuntime } from "../../stores";
 import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, TREAT_VISUALS, cx, seatVisualFamily, toneClass } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
@@ -23,12 +23,13 @@ import { MarkdownLite } from "../shared/MarkdownLite";
 import { parseMarkdown } from "../shared/markdownParser";
 import { collectMarkdownRefs, resolveMarkdownRefs } from "../shared/markdownRefs";
 import { AgentChip } from "../shared/RichChips";
+import { useCanOpenRichTargets } from "../shared/useCanOpenRichTargets";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { isLiveTaskListPost, isTaskListPost, parseTaskListPost } from "./taskListPost";
 import type { TaskListPostItem } from "./taskListPost";
 import { WhiteboardComposer } from "./WhiteboardComposer";
 import { mergeFeedPosts, reconcileOlderPosts, unseenPostCount } from "./commsFeedHistory";
-import { commsFilterCounts, guildPostsForFilter, noticeCoins, noticeLine, noticeNote, noticeSeats, noticeSegments, noticeTone, readNotice } from "./whiteboardNotices";
+import { commsFilterCounts, guildPostsForFilter, noticeCoins, noticeGift, noticeLine, noticeNote, noticeSeats, noticeSegments, noticeTone, readNotice } from "./whiteboardNotices";
 import {
   type WhiteboardChannelFilter,
   useWhiteboardDraftStore,
@@ -217,9 +218,10 @@ function PostCard({
 }
 
 function NoticeIcon({ notice, small = false }: { notice: WhiteboardNotice; small?: boolean }): ReactElement {
-  if (notice.kind === "peer_gift_received") return <Gift size={small ? 10 : 15} strokeWidth={2.4} aria-hidden="true" />;
   if (notice.kind === "arcade_record") return <Gamepad2 size={small ? 10 : 15} strokeWidth={2.4} aria-hidden="true" />;
-  const treat = notice.kind === "headpat_received" ? "headpat" : (notice.metadata.treatKind ?? "honey_scone");
+  const treat =
+    notice.kind === "peer_gift_received" ? noticeGift(notice) : notice.kind === "headpat_received" ? "headpat" : (notice.metadata.treatKind ?? "honey_scone");
+  if (treat === "coffee" || treat === "snack") return <Gift size={small ? 10 : 15} strokeWidth={2.4} aria-hidden="true" />;
   return <GuildAssetIcon name={TREAT_VISUALS[treat].icon} size={small ? 11 : 18} />;
 }
 
@@ -340,7 +342,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
   const snapshot = useGuildStore((state) => state.snapshot);
-  const interactive = useUiStore((state) => state.workbenchHosted);
+  const interactive = useCanOpenRichTargets();
   const loadWhiteboardPostsPage = useGuildStore((state) => state.loadWhiteboardPostsPage);
   const nativeTeam = pod.collaborationMode === "native_team";
   const storedFilter = useWhiteboardDraftStore((state) => state.commsFilterByPod[pod.id]);

@@ -1,7 +1,7 @@
 /**
  * Horizontally scrollable tab strip of one workbench column. Click focuses, double-click pins a preview
- * tab, middle-click closes, right-click opens the tab menu, and tabs drag to reorder or move between
- * columns. Layout controls (split, expand, close) live on the Activity Rail, never here.
+ * tab, middle-click closes, right-click (or a long press) opens the tab menu, and tabs drag to reorder
+ * or move between columns. Layout controls (split, expand, close) live on the Activity Rail, never here.
  */
 import { Plus, X } from "lucide-react";
 import type { DragEvent, KeyboardEvent, MouseEvent, ReactElement } from "react";
@@ -10,7 +10,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
 import { isBtwActive, liveSeats, useBtwStore, useChatUnreadStore, useGuildStore, useUiStore } from "../../stores";
-import { CountBubble, GuildMenu, cx } from "../../ui";
+import { CountBubble, GuildMenu, cx, useWheelScrollX } from "../../ui";
 import { WorkbenchTabIcon, useWorkbenchTabMeta } from "./WorkbenchTabIcon";
 import { WORKBENCH_EXTRA_TAB_VIEWS, WORKBENCH_VIEW_META, isWorkbenchViewAvailable } from "./workbenchViews";
 import { openWorkbenchView } from "./workbenchOpeners";
@@ -133,6 +133,7 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
         event.preventDefault();
         closeTab(group.id, tab.id);
       }}
+      data-touch-menu=""
       onContextMenu={(event) => {
         event.preventDefault();
         onContextMenu({ x: event.clientX, y: event.clientY, groupId: group.id, tabId: tab.id });
@@ -218,19 +219,7 @@ export function WorkbenchTabBar({ group, groupActive, idBase, onContextMenu }: W
   const menuId = useId();
   const panelDomId = `${idBase}-panel-${group.id}`;
 
-  // Convert vertical mouse-wheel scrolling into horizontal scrolling when workbench tabs overflow.
-  useEffect(() => {
-    const el = tabListRef.current;
-    if (!el) return;
-    const onWheel = (event: WheelEvent): void => {
-      if (el.scrollWidth <= el.clientWidth) return;
-      if (event.deltaY === 0 || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
-      el.scrollLeft += event.deltaY;
-      event.preventDefault();
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  useWheelScrollX(tabListRef);
 
   const dropAt = (index: number): void => {
     const drag = activeDrag;

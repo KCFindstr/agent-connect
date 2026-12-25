@@ -41,6 +41,7 @@ export {
   applyGuildTheme,
   applyLightingMood,
   applyMotionPreference,
+  applyPhonePageEdge,
   isGraphicsQuality,
   isGuildTheme,
   packIdForTheme,
@@ -60,3 +61,5 @@ export type { PresenceState } from "./usePresence";
 
 export { clampResizableWidth, useResizableWidth } from "./useResizableWidth";
 export type { ResizableWidth, ResizableWidthOptions, ResizeHandleProps } from "./useResizableWidth";
+
+export { useWheelScrollX } from "./useWheelScrollX";

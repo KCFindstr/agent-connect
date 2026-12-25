@@ -1,6 +1,7 @@
 /**
- * Pocket chat: Seat / Subagent / Project-Talk thread switcher, shared timeline with the thread's
- * pending approvals & questions inline (the Approvals tab stays the quick-triage queue), IME-safe composer.
+ * Pocket chat: a pinned header that names the seat, subagent or Project Talk and switches between them, the
+ * shared timeline with the thread's pending approvals & questions inline (the Approvals tab stays the
+ * quick-triage queue), and the IME-safe composer pinned to the bottom.
  * Children are listed only when the snapshot carries them, and a child gets a composer only for the
  * actions it explicitly offers (no relay fallback, no inferred handles). A summary-only transport says
  * so instead of implying the squad has no subagents.
@@ -13,7 +14,6 @@ import { useI18n } from "../../i18n";
 import type { ChatMessageEntry } from "../../services";
 import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectCoordinator, useChatThread, useChatUnreadStore, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
-import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { draftKey } from "../inspector/composer/drafts";
 import { editResendChatMessage } from "../inspector/composer/editResendMessage";
@@ -23,6 +23,8 @@ import { BtwPanel } from "../inspector/BtwPanel";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { pendingTurnSince } from "../shared/workSummary";
+import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
+import { PocketChatHeader } from "./PocketChatHeader";
 import type { PocketChatTarget } from "./pocketStore";
 import { chatTargetKey, usePocketStore } from "./pocketStore";
 
@@ -155,41 +157,43 @@ export function MobileChatTab(): ReactElement {
   if (!target || !composer) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
   const richContext = target.kind === "pod" ? { projectId: target.projectId } : { projectId: findSeat(snapshot, target.seatId)?.projectId, seatId: target.seatId };
 
+  const value = encodeTarget(target);
+
   return (
-    <div ref={attachRef} className="flex min-h-full flex-col gap-3">
-      {runtimeDetail === "summary" ? <p className="text-[11.5px] text-ink-muted">{t("pocket.chatSummaryNote")}</p> : null}
-      <GuildSelect
-        label={t("pocket.thread")}
-        value={encodeTarget(target)}
-        options={options}
-        onChange={(value) => setChatTarget(parseTarget(value))}
-      />
-      <ChatTimeline
-        key={threadKey ?? "empty"}
-        entries={entries}
-        nearBottomRef={nearBottomRef}
-        richContext={richContext}
-        hasOlder={hasOlder}
-        loadingOlder={loadingOlder}
-        onLoadOlder={handleLoadOlder}
-        onRetryMessage={dispatchTarget ? handleRetryMessage : undefined}
-        onEditResendMessage={dispatchTarget ? handleEditResendMessage : undefined}
-        pendingSince={pendingSince}
-        className="flex-1"
-      />
-      {approvalSeatId ? (
-        <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
-      ) : null}
-      <div className="sticky bottom-0 z-20 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
-        {target.kind === "seat" && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={target.seatId} tasks={backgroundTasks} className="mb-2" /> : null}
-        {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} className="mb-2" /> : null}
-        {target.kind === "seat" && canAskBtw ? <BtwPanel seatId={target.seatId} richContext={richContext} compact className="mb-2" /> : null}
-        {composer.dispatch ? (
-          <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />
-        ) : (
-          <p role="note" className="py-1 text-[12.5px] text-ink-soft">{composer.placeholder}</p>
-        )}
+    <WorkbenchPaneLayout
+      header={<PocketChatHeader target={target} value={value} options={options} onChange={(next) => setChatTarget(parseTarget(next))} />}
+      footer={
+        <div className="min-w-0 flex-1">
+          {target.kind === "seat" && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={target.seatId} tasks={backgroundTasks} className="mb-2" /> : null}
+          {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} className="mb-2" /> : null}
+          {target.kind === "seat" && canAskBtw ? <BtwPanel seatId={target.seatId} richContext={richContext} compact className="mb-2" /> : null}
+          {composer.dispatch ? (
+            <ComposerBar key={value} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />
+          ) : (
+            <p role="note" className="py-1 text-[12.5px] text-ink-soft">{composer.placeholder}</p>
+          )}
+        </div>
+      }
+      defaultScroll="bottom"
+    >
+      <div ref={attachRef} className="flex flex-col gap-3">
+        {runtimeDetail === "summary" ? <p className="text-[11.5px] text-ink-muted">{t("pocket.chatSummaryNote")}</p> : null}
+        <ChatTimeline
+          key={threadKey ?? "empty"}
+          entries={entries}
+          nearBottomRef={nearBottomRef}
+          richContext={richContext}
+          hasOlder={hasOlder}
+          loadingOlder={loadingOlder}
+          onLoadOlder={handleLoadOlder}
+          onRetryMessage={dispatchTarget ? handleRetryMessage : undefined}
+          onEditResendMessage={dispatchTarget ? handleEditResendMessage : undefined}
+          pendingSince={pendingSince}
+        />
+        {approvalSeatId ? (
+          <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
+        ) : null}
       </div>
-    </div>
+    </WorkbenchPaneLayout>
   );
 }

@@ -48,7 +48,8 @@ export function useNow(intervalMs = 1000): number {
     subscribe = subscribeTo(intervalMs);
     subscribers.set(intervalMs, subscribe);
   }
-  return useSyncExternalStore(subscribe, () => tickerFor(intervalMs).now);
+  const now = (): number => tickerFor(intervalMs).now;
+  return useSyncExternalStore(subscribe, now, now);
 }
 
 /** `mm:ss` (or `h:mm:ss`) until `target`; `0:00` once passed. */

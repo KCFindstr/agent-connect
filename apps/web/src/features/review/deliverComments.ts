@@ -6,6 +6,7 @@ import { useGuildStore } from "../../stores/guildStore";
 import { dispatchTargetFor, findSubagent, liveSeats, projectCoordinator } from "../../stores/selectors";
 import { useUiStore } from "../../stores/uiStore";
 import { pushToast } from "../../ui";
+import { goToPocketTab, pocketTargetFor } from "../companion/pocketStore";
 import type { ArtifactDraftRef } from "../inspector/composer/drafts";
 import { addDraftArtifactMention, addDraftImageAnnotations, addDraftLineComments, draftKey, readDraft } from "../inspector/composer/drafts";
 import type { ActiveConversationTarget } from "../workbench/workbenchTypes";
@@ -85,7 +86,9 @@ export function deliverReviewToRecipient(
   const { target, title, projectId } = recipient;
   const source = options.artifactRef?.projectId ?? options.sourceProjectId;
   if (source != null && source !== projectId) return null;
-  const draft = draftKey("panel", target);
+  // The phone has one message box per conversation, with a draft of its own.
+  const pocket = useUiStore.getState().pocketHosted;
+  const draft = draftKey(pocket ? "quick" : "panel", target);
   const refs = new Map<string, ArtifactDraftRef>();
   for (const { artifactId, title } of regions) refs.set(artifactId, { artifactId, title });
   for (const comment of comments) {
@@ -119,7 +122,9 @@ export function deliverReviewToRecipient(
   clearViewerReview(reviewKey);
 
   const ui = useUiStore.getState();
-  if (target.kind === "project_talk") {
+  if (pocket) {
+    goToPocketTab("chat", pocketTargetFor(target));
+  } else if (target.kind === "project_talk") {
     if (ui.workbenchHosted) ui.openWorkbenchTab({ kind: "project_talk", projectId, title }, { preview: false });
     else ui.openProjectTalk(projectId);
   } else {

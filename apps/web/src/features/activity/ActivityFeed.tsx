@@ -42,6 +42,7 @@ import {
   pushToast,
   type GuildSelectOption,
 } from "../../ui";
+import { FilterPills } from "../shared/FilterPills";
 import {
   ACTIVITY_FILTER_KINDS,
   activityFilterLabelKey,
@@ -422,24 +423,15 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
             <RefreshCw size={14} strokeWidth={2.4} />
           </GuildButton>
         </div>
-        <div role="group" aria-label={t("activity.filter.ariaLabel")} className="pcr-filter-chips">
-          {ACTIVITY_FILTER_KINDS.map((kind: ActivityFilterKind) => {
-            const active = filterKind === kind;
+        <FilterPills<ActivityFilterKind>
+          aria-label={t("activity.filter.ariaLabel")}
+          items={ACTIVITY_FILTER_KINDS.map((kind) => {
             const KindIcon = FILTER_ICON[kind];
-            return (
-              <button
-                key={kind}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setFilterKind(kind)}
-                className="pcr-filter-chip"
-              >
-                {KindIcon ? <KindIcon size={12} strokeWidth={2.4} aria-hidden="true" /> : null}
-                <span className="leading-none">{t(activityFilterLabelKey(kind))}</span>
-              </button>
-            );
+            return { id: kind, label: t(activityFilterLabelKey(kind)), icon: KindIcon ? <KindIcon size={12} strokeWidth={2.4} /> : undefined };
           })}
-        </div>
+          value={filterKind}
+          onChange={setFilterKind}
+        />
 
         {pods.length > 1 ? (
           <div className="flex items-center justify-between gap-2">

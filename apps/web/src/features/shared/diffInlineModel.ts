@@ -16,6 +16,7 @@ import type { DiffHunkLine } from "./diffHunkModel";
 import { diffChangeBlocks, isNoNewlineMarker } from "./diffHunkModel";
 import type { HighlightLanguage, HighlightToken, HighlightTokenKind } from "./highlightCode";
 import { highlightAs, languageForPath, splitHighlightLines, withinHighlightBudget } from "./highlightCode";
+import type { Highlight } from "./useCodeTokens";
 
 /** Half-open `[start, end)` span of changed characters in a line's content. */
 export interface InlineRange {
@@ -176,7 +177,7 @@ export function diffLanguage(lines: readonly DiffHunkLine[], path?: string): Hig
  * Syntax tokens per line `index` (content only). Each file in a multi-file diff uses the language its
  * headers name; `path` covers bare hunks with no headers.
  */
-export function highlightDiffLines(lines: readonly DiffHunkLine[], path?: string): Map<number, HighlightToken[]> {
+export function highlightDiffLines(lines: readonly DiffHunkLine[], path?: string, highlight: Highlight = highlightAs): Map<number, HighlightToken[]> {
   const out = new Map<number, HighlightToken[]>();
   const fallback: HighlightLanguage = path ? languageForPath(path) : "plain";
   let language = fallback;
@@ -184,7 +185,7 @@ export function highlightDiffLines(lines: readonly DiffHunkLine[], path?: string
   let newSide: DiffHunkLine[] = [];
   const assign = (side: readonly DiffHunkLine[]): void => {
     if (side.length === 0 || language === "plain") return;
-    const tokens = splitHighlightLines(highlightAs(side.map(diffLineContent).join("\n"), language));
+    const tokens = splitHighlightLines(highlight(side.map(diffLineContent).join("\n"), language));
     side.forEach((line, i) => out.set(line.index, tokens[i] ?? []));
   };
   const flush = (): void => {
@@ -384,22 +385,32 @@ function patchAgreesWithContents(
   return true;
 }
 
-function highlightWholeFile(lines: readonly string[], text: string, language: HighlightLanguage): HighlightToken[][] | null {
+function highlightWholeFile(lines: readonly string[], text: string, language: HighlightLanguage, highlight: Highlight): HighlightToken[][] | null {
   if (language === "plain" || lines.length === 0 || !withinHighlightBudget(text)) return null;
-  const split = splitHighlightLines(highlightAs(lines.join("\n"), language));
+  const split = splitHighlightLines(highlight(lines.join("\n"), language));
   return split.length >= lines.length ? split : null;
 }
 
-/**
- * Full-file context for expanding unchanged regions. Each side is highlighted once as a whole, so
- * strings and comments that open before a hunk colour its lines correctly. Null when the contents do
- * not line up with the patch.
- */
+/** The context with each side highlighted once as a whole, so strings and comments that open before a hunk colour its lines correctly. */
+export function colourFullFile(
+  context: FullFileContext,
+  oldText: string | null,
+  newText: string | null,
+  language: HighlightLanguage,
+  highlight: Highlight = highlightAs,
+): FullFileContext {
+  return {
+    ...context,
+    oldTokens: highlightWholeFile(context.oldLines, oldText ?? "", language, highlight),
+    newTokens: highlightWholeFile(context.newLines, newText ?? "", language, highlight),
+  };
+}
+
+/** Full-file context for expanding unchanged regions, without colours. Null when the contents do not line up with the patch. */
 export function buildFullFileContext(
   lines: readonly DiffHunkLine[],
   oldText: string | null,
   newText: string | null,
-  language: HighlightLanguage,
   ignoreWhitespace = false,
 ): FullFileContext | null {
   const oldLines = splitFileLines(oldText);
@@ -411,8 +422,8 @@ export function buildFullFileContext(
     oldLines,
     newLines,
     gaps,
-    oldTokens: highlightWholeFile(oldLines, oldText ?? "", language),
-    newTokens: highlightWholeFile(newLines, newText ?? "", language),
+    oldTokens: null,
+    newTokens: null,
     base: lines.length,
   };
 }

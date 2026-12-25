@@ -54,6 +54,7 @@ const WORLD_TOOL_LABELS: Readonly<Record<string, TranslationKey>> = {
   world_message_agent: "chat.tool.world.world_message_agent",
   world_ask_user: "chat.tool.world.world_ask_user",
   world_read_mailbox: "chat.tool.world.world_read_mailbox",
+  world_give_gift: "chat.tool.world.world_give_gift",
   board_read: "chat.tool.world.board_read",
   board_list_tasks: "chat.tool.world.board_list_tasks",
   board_post: "chat.tool.world.board_post",

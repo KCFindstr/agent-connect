@@ -128,10 +128,10 @@ export function GuildHudOverlay({
       style={{ right: rightInset }}
     >
       <div
-        className="pointer-events-none absolute inset-x-0 flex items-start justify-between gap-2"
+        className="@container/hud pointer-events-none absolute inset-x-0 flex items-start justify-between gap-2"
         style={{ top: EDGE_PX, paddingInline: EDGE_PX }}
       >
-        <div ref={crestWrapRef} data-campus-hud-obstacle="true" className="min-w-0 shrink">
+        <div ref={crestWrapRef} data-campus-hud-obstacle="true" className="flex-none">
           <TopLeftGuildCrest />
         </div>
         <div ref={toolbarWrapRef} data-campus-hud-obstacle="true" className="flex min-w-0 shrink justify-end">

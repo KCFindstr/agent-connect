@@ -4,12 +4,13 @@
  * The daemon picks an outing and the campus walks it through the errand planner (`idleLife.ts`):
  * - coffee / snack: walk to the café table, coffee bar or snack bar, sip there until it ends, then sip
  *   once more back at the desk;
- * - gift: pick the snack up, carry it to the teammate's desk, both react, then home;
+ * - gift: fetch a coffee or snack first, carry it to the teammate's desk, both react, then home;
  * - arcade: play at the machine until the match ends (body language from the replayed beats), with up
  *   to two spectators watching beside it and cheering at the finale.
  * A finished or cancelled outing sends everyone home at once (work first).
  */
-import type { AgentOuting, SeatId } from "@acr/shared-types";
+import type { AgentOuting, SeatId, TreatKind } from "@acr/shared-types";
+import { TREAT_KINDS } from "@acr/shared-types";
 
 import type { ErrandTarget } from "../idleLife";
 import type { RigVisitKind } from "../RigChoreography";
@@ -40,6 +41,11 @@ export function outingDwellS(endsAtMs: number, nowMs: number, clockSkewMs: numbe
   return Math.min(OUTING_MAX_DWELL_S, Math.max(OUTING_MIN_DWELL_S, left));
 }
 
+/** The treat a gift outing carries over, or `null` for a coffee or snack. */
+export function giftTreat(outing: AgentOuting): TreatKind | null {
+  return TREAT_KINDS.find((treat) => treat === outing.gift) ?? null;
+}
+
 /** Who walks where for one outing that just started. */
 export function outingAssignments(outing: AgentOuting, nowMs: number, clockSkewMs: number): OutingAssignment[] {
   const objectIds = [outing.objectId];
@@ -55,11 +61,12 @@ export function outingAssignments(outing: AgentOuting, nowMs: number, clockSkewM
         },
       ];
     case "gift": {
-      const errands: ErrandTarget[] = [{ kind: "objects", objectIds, dwellS: GIFT_PICKUP_DWELL_S }];
+      const fetched = giftTreat(outing) === null;
+      const errands: ErrandTarget[] = fetched ? [{ kind: "objects", objectIds, dwellS: GIFT_PICKUP_DWELL_S }] : [];
       if (outing.targetSeatId && outing.targetSeatId !== outing.seatId) {
         errands.push({ kind: "seat", targetSeatId: outing.targetSeatId, dwellS: GIFT_HANDOVER_DWELL_S });
       }
-      return [{ seatId: outing.seatId, role: "gifter", errands, visit: "sip" }];
+      return [{ seatId: outing.seatId, role: "gifter", errands, visit: fetched ? "sip" : null }];
     }
     case "arcade": {
       const dwellS = outingDwellS(outing.endsAtMs, nowMs, clockSkewMs, ARCADE_LINGER_S);

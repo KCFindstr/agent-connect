@@ -1,6 +1,6 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defaultClientConditions, defineConfig } from "vite";
 
 import { readAssetVersions, readBuildMeta } from "./scripts/build-meta.mjs";
 
@@ -8,6 +8,8 @@ const { appVersion, gitCommit, gitCommitFull, gitCommitDate } = readBuildMeta();
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // The browser build of refractor's entity decoder needs `document`, which the highlight worker lacks.
+  resolve: { conditions: ["worker", ...defaultClientConditions] },
   clearScreen: false,
   define: {
     __ASSET_VERSIONS__: JSON.stringify(readAssetVersions()),

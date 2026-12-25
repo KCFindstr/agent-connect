@@ -104,6 +104,7 @@ function QuestAttachmentCard({
   return (
     <li
       className="min-w-0"
+      data-touch-menu=""
       onContextMenu={(event) =>
         openRichContextMenu(event, { kind: "artifact", artifactId: attachment.artifactId, projectId, ...(artifact ? { artifact } : {}), title: name })
       }
