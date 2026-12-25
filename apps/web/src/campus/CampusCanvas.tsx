@@ -21,10 +21,11 @@ import { useI18n } from "../i18n";
 import { useChatUnreadStore } from "../stores/chatUnreadStore";
 import { useCoinStore } from "../stores/coinStore";
 import { useUiStore } from "../stores/uiStore";
-import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, pushToast, useLatestRef, type GraphicsQuality } from "../ui";
+import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, pushToast, seatVisualFamily, useLatestRef, type GraphicsQuality } from "../ui";
 import { ArcadeViewModal } from "./arcade/ArcadeViewModal";
 import type { CampusEngine } from "./CampusEngine";
 import { CoinCollectFx, type CoinCollectMoment } from "./coins/CoinCollectFx";
+import type { MintCardSeat } from "./coins/mintCard";
 import { TREAT_MOMENT_MAX_AGE_MS } from "./coins/treatChoreography";
 import { DomOverlayBridge, type DomOverlayActions } from "./DomOverlayBridge";
 import { DEFAULT_HOVER_TIP_DELAY_MS } from "./hoverTiming";
@@ -128,6 +129,11 @@ export function CampusCanvas({
     (seatId: string): string | null => seatsRef.current?.find((seat) => seat.seatId === seatId)?.displayName ?? null,
     [seatsRef],
   );
+  /** Name and portrait family for the collect note; `null` for a seat the room no longer has. */
+  const seatOf = useCallback((seatId: string): MintCardSeat | null => {
+    const seat = seatsRef.current?.find((candidate) => candidate.seatId === seatId);
+    return seat ? { seatId: seat.seatId, displayName: seat.displayName, family: seatVisualFamily(seat) } : null;
+  }, [seatsRef]);
   /** Collect the Mint tray; the flight and note follow the store's `lastCollect`. */
   const collectMint = useCallback(() => {
     if (buildModeRef.current) return;
@@ -375,7 +381,14 @@ export function CampusCanvas({
       {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} buildMode={buildMode.enabled} rightInsetPx={rightInsetPx} {...overlayActions} /> : null}
       {status !== "ready" ? <CampusStatusVeil status={status} /> : null}
       {collectMoment ? (
-        <CoinCollectFx key={collectMoment.id} moment={collectMoment} reduceMotion={effectiveReduceMotion} nameOf={nameOf} />
+        <CoinCollectFx
+          key={collectMoment.id}
+          moment={collectMoment}
+          reduceMotion={effectiveReduceMotion}
+          seatOf={seatOf}
+          campusRef={hostRef}
+          rightInsetPx={rightInsetPx}
+        />
       ) : null}
       <ArcadeViewModal
         objectId={arcadeViewId}

@@ -47,8 +47,6 @@ export const enCampus = {
   "campus.coins.cardCollect": "Click to collect",
   "campus.coins.cardEmpty": "Agents mint coins while working",
   "campus.coins.collected": "+{amount} coins",
-  "campus.coins.shareLine": "{name} +{coins}",
-  "campus.coins.shareOthers": "Others +{coins}",
   "campus.coins.collectFailed": "Couldn't collect the coins. Try again.",
   "campus.arcade.openView": "Open the arcade screen",
   "campus.arcade.cancelled": "Left for work, coins returned",

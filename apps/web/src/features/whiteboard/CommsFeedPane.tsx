@@ -28,7 +28,7 @@ import { isLiveTaskListPost, isTaskListPost, parseTaskListPost } from "./taskLis
 import type { TaskListPostItem } from "./taskListPost";
 import { WhiteboardComposer } from "./WhiteboardComposer";
 import { mergeFeedPosts, reconcileOlderPosts, unseenPostCount } from "./commsFeedHistory";
-import { commsFilterCounts, guildPostsForFilter, noticeCoins, noticeLine, noticeNote, noticeSegments, noticeTone, readNotice } from "./whiteboardNotices";
+import { commsFilterCounts, guildPostsForFilter, noticeCoins, noticeLine, noticeNote, noticeSeats, noticeSegments, noticeTone, readNotice } from "./whiteboardNotices";
 import {
   type WhiteboardChannelFilter,
   useWhiteboardDraftStore,
@@ -216,11 +216,34 @@ function PostCard({
   );
 }
 
-function NoticeIcon({ notice }: { notice: WhiteboardNotice }): ReactElement {
-  if (notice.kind === "peer_gift_received") return <Gift size={15} strokeWidth={2.4} aria-hidden="true" />;
-  if (notice.kind === "arcade_record") return <Gamepad2 size={15} strokeWidth={2.4} aria-hidden="true" />;
+function NoticeIcon({ notice, small = false }: { notice: WhiteboardNotice; small?: boolean }): ReactElement {
+  if (notice.kind === "peer_gift_received") return <Gift size={small ? 10 : 15} strokeWidth={2.4} aria-hidden="true" />;
+  if (notice.kind === "arcade_record") return <Gamepad2 size={small ? 10 : 15} strokeWidth={2.4} aria-hidden="true" />;
   const treat = notice.kind === "headpat_received" ? "headpat" : (notice.metadata.treatKind ?? "honey_scone");
-  return <GuildAssetIcon name={TREAT_VISUALS[treat].icon} size={18} />;
+  return <GuildAssetIcon name={TREAT_VISUALS[treat].icon} size={small ? 11 : 18} />;
+}
+
+/**
+ * Who the notice is about, at a glance: the receiver's portrait with the kind icon as a corner badge,
+ * and for a peer gift the sender's small portrait stacked on its top corner (so every row's text lines
+ * up). Decorative: the sentence names them.
+ */
+function NoticeAvatars({ notice, recipient, sender }: { notice: WhiteboardNotice; recipient: SeatInstance; sender: SeatInstance | null }): ReactElement {
+  return (
+    <span aria-hidden="true" className="relative flex flex-none">
+      <CharacterPortraitFrame as="span" family={seatVisualFamily(recipient)} name={recipient.displayName} size={28} framed={false} showCrown={false} />
+      {sender ? (
+        <span className="absolute -start-1 -top-1 flex rounded-full bg-parchment-elevated p-px">
+          <CharacterPortraitFrame as="span" family={seatVisualFamily(sender)} name={sender.displayName} size={14} framed={false} showCrown={false} />
+        </span>
+      ) : null}
+      <span className="pcr-wb-notice-badge absolute -bottom-0.5 -end-1 flex size-[16px] rounded-full bg-parchment-elevated">
+        <span className="pcr-wb-notice-icon flex size-full items-center justify-center rounded-full">
+          <NoticeIcon notice={notice} small />
+        </span>
+      </span>
+    </span>
+  );
 }
 
 /** A slim, non-interrupting Guild notice row: kind icon, localized sentence, coins, the user's note. */
@@ -240,6 +263,7 @@ function NoticeCard({
     recipient: seatsById.get(notice.recipientSeatId)?.displayName ?? notice.recipientName,
     sender: (senderSeatId ? seatsById.get(senderSeatId)?.displayName : undefined) ?? notice.metadata.senderName ?? null,
   };
+  const portraits = noticeSeats(notice, (seatId) => seatsById.get(seatId));
   const line = noticeLine(notice, names, t);
   const segments = noticeSegments(locale, t(line.key), line.params);
   const coins = noticeCoins(notice);
@@ -249,30 +273,39 @@ function NoticeCard({
     <li
       data-notice-kind={notice.kind}
       className={cx(
-        "pcr-wb-notice flex items-start gap-2 rounded-xl border border-gold/35 bg-vellum/70 px-2.5 py-1.5",
+        "pcr-wb-notice flex gap-3 rounded-xl border border-gold/35 bg-vellum/70 px-3 py-2",
+        noteExpanded ? "items-start" : "items-center",
         toneClass(noticeTone(notice)),
       )}
     >
-      <span className="pcr-wb-notice-icon mt-px flex size-[22px] flex-none items-center justify-center rounded-full">
-        <NoticeIcon notice={notice} />
-      </span>
-      <div className="flex min-w-0 flex-1 flex-col">
-        <p className="text-[12.5px] leading-snug text-ink-soft [overflow-wrap:anywhere]">
-          {segments.map((segment, index) =>
-            segment.emphasis ? (
-              <strong key={index} className="pcr-wb-notice-name font-bold text-ink">
-                <IsolatedLabel text={segment.text} />
-              </strong>
-            ) : (
-              <span key={index}>{segment.text}</span>
-            ),
-          )}
-          {coins > 0 ? (
-            <span className="pcr-wb-notice-coins ms-1.5 inline-flex items-center gap-0.5 align-[-2px] text-[11.5px] font-bold text-amber-deep" title={t("coins.amount", { coins })}>
-              <GuildAssetIcon name="coin" size={12} />+{coins.toLocaleString(locale)}
-            </span>
-          ) : null}
-        </p>
+      {portraits.recipient ? (
+        <NoticeAvatars notice={notice} recipient={portraits.recipient} sender={portraits.sender} />
+      ) : (
+        <span className="pcr-wb-notice-icon flex size-[24px] flex-none items-center justify-center rounded-full">
+          <NoticeIcon notice={notice} />
+        </span>
+      )}
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex items-baseline justify-between gap-2">
+          <p className="min-w-0 flex-1 text-[12.5px] leading-snug text-ink-soft [overflow-wrap:anywhere]">
+            {segments.map((segment, index) =>
+              segment.emphasis ? (
+                <strong key={index} className="pcr-wb-notice-name font-bold text-ink">
+                  <IsolatedLabel text={segment.text} />
+                </strong>
+              ) : (
+                <span key={index}>{segment.text}</span>
+              ),
+            )}
+            {coins > 0 ? (
+              <span className="pcr-wb-notice-coins ms-1.5 inline-flex items-center gap-0.5 align-[-1.5px] text-[11.5px] font-bold leading-none text-amber-deep tabular-nums" title={t("coins.amount", { coins })}>
+                <GuildAssetIcon name="coin" size={12} className="flex-none" />
+                <span>+{coins.toLocaleString(locale)}</span>
+              </span>
+            ) : null}
+          </p>
+          <span className="flex-none text-[11px] leading-none text-ink-muted tabular-nums">{relative(post.createdAt)}</span>
+        </div>
         {note ? (
           <button
             type="button"
@@ -288,7 +321,6 @@ function NoticeCard({
           </button>
         ) : null}
       </div>
-      <span className="mt-px flex-none text-[11px] text-ink-muted">{relative(post.createdAt)}</span>
     </li>
   );
 }

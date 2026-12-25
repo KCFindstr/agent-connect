@@ -46,18 +46,21 @@ export function useMintPendingNow(): number {
   return mint ? mintPendingAt(mint, now, skew) : 0;
 }
 
-/** "Who earned what" lines for the collect note: the largest shares by name, the rest folded together. */
-export function collectNoteLines(
+/**
+ * "Who earned what" lines for the collect note: the largest shares by seat (`seatOf` resolves a seat
+ * the room still has), the rest and any deleted seat folded into `othersCoins`.
+ */
+export function collectNoteLines<S>(
   shares: readonly MintShare[],
-  nameOf: (seatId: string) => string | null,
-  maxNamed = 3,
-): { named: Array<{ name: string; coins: number }>; othersCoins: number } {
+  seatOf: (seatId: string) => S | null,
+  maxNamed = 4,
+): { named: Array<{ seat: S; coins: number }>; othersCoins: number } {
   const sorted = [...shares].filter((share) => share.coins > 0).sort((a, b) => b.coins - a.coins);
-  const named: Array<{ name: string; coins: number }> = [];
+  const named: Array<{ seat: S; coins: number }> = [];
   let othersCoins = 0;
   for (const share of sorted) {
-    const name = nameOf(share.seatId);
-    if (name && named.length < maxNamed) named.push({ name, coins: share.coins });
+    const seat = seatOf(share.seatId);
+    if (seat !== null && named.length < maxNamed) named.push({ seat, coins: share.coins });
     else othersCoins += share.coins;
   }
   return { named, othersCoins };

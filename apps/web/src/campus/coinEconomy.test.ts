@@ -28,6 +28,8 @@ import {
   scoreAt,
 } from "./arcade/arcadeMatch";
 import { ArcadeRectList, arcadeFrame, type ArcadeGame } from "./arcade/arcadeScenes";
+import { COIN_TARGET_FALLBACK, pickCoinTarget } from "./coins/coinFlight";
+import { clearSpot } from "./overlay/hudClearance";
 import { collectNoteLines } from "./coins/coinSelectors";
 import { mintCardModel, type MintCardRow } from "./coins/mintCard";
 import { formatBubbleCoins, mintAnchorsFor, mintDropsPerSecond, mintFallSpeed, mintVisualAt, msUntilMintStep, MINT_MAX_DROPS_PER_S } from "./coins/mintModel";
@@ -262,10 +264,27 @@ export function runCoinEconomyTests(): { passed: number } {
         { seatId: "c", coins: 50 },
         { seatId: "gone", coins: 20 },
       ],
-      (seatId) => (seatId === "gone" ? null : seatId.toUpperCase()),
+      (seatId) => (seatId === "gone" ? null : { seatId, family: "grok" }),
       2,
     );
-    assert(lines.named.length === 2 && lines.named[0]?.name === "B" && lines.othersCoins === 70, "collect note: largest shares named, rest folded");
+    assert(lines.named.length === 2 && lines.named[0]?.seat.seatId === "b" && lines.named[0].seat.family === "grok" && lines.othersCoins === 70, "collect note: largest shares by seat, rest and deleted seats folded");
+    // The coins land on an on-screen HUD coin icon: hidden or off-screen icons and pills are skipped,
+    // every icon is tried before a pill's centre, and nothing on screen means the corner.
+    const shown = (left: number, top: number, width: number, height: number, visible = true): { rect: { left: number; top: number; width: number; height: number }; visible: boolean } => ({ rect: { left, top, width, height }, visible });
+    const viewport = { width: 1440, height: 900 };
+    const target = pickCoinTarget(
+      [
+        { pill: shown(10, 10, 60, 24, false), icon: shown(14, 14, 16, 16) },
+        { pill: shown(100, 10, 60, 24), icon: shown(104, 14, 16, 16, false) },
+        { pill: shown(0, 0, 0, 0), icon: null },
+        { pill: shown(200, 10, 60, 24), icon: shown(204, 14, 16, 16) },
+      ],
+      viewport,
+    );
+    assert(target?.index === 3 && target.part === "icon" && target.x === 212 && target.y === 22, `coin target: ${JSON.stringify(target)}`);
+    const pillOnly = pickCoinTarget([{ pill: shown(200, 10, 60, 24), icon: shown(3000, 14, 16, 16) }], viewport);
+    assert(pillOnly?.part === "pill" && pillOnly.x === 230, `off-screen icon: the pill's centre: ${JSON.stringify(pillOnly)}`);
+    assert(pickCoinTarget([{ pill: shown(2000, 10, 60, 24), icon: null }], viewport) === null && COIN_TARGET_FALLBACK.x === 28, "off screen (Zen): the corner");
     passed += 1;
   }
 
@@ -317,6 +336,15 @@ export function runCoinEconomyTests(): { passed: number } {
     const idle = card([], []);
     assert(idle.total === 0 && idle.rows.length === 0 && idle.more === null && idle.others === null, "idle: no rows");
     assert(mintCardModel(null, seats, 0).total === 0, "no Mint yet");
+    // Floating cards keep their column, stay in bounds and step just below or above a HUD bar.
+    const bounds = { x0: 8, y0: 8, x1: 1432, y1: 892 };
+    const toolbar = { x0: 900, y0: 0, x1: 1440, y1: 64 };
+    const strip = { x0: 500, y0: 800, x1: 900, y1: 900 };
+    const below = clearSpot({ left: 1300, top: -20 }, { width: 264, height: 176 }, bounds, [toolbar]);
+    assert(below.left === 1168 && below.top === 64, `under the toolbar: ${JSON.stringify(below)}`);
+    const above = clearSpot({ left: 560, top: 760 }, { width: 264, height: 100 }, bounds, [strip, toolbar]);
+    assert(above.left === 560 && above.top === 700, `above the bottom strip: ${JSON.stringify(above)}`);
+    assert(clearSpot({ left: 40, top: 300 }, { width: 264, height: 100 }, bounds, [strip]).top === 300, "an obstacle in another column is ignored");
     passed += 1;
   }
 

@@ -2378,6 +2378,9 @@
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone-hi) 45%, transparent), 0 0 8px -3px var(--tone);
     color: var(--tone-ink, var(--tone-hi));
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-wb-notice-badge {
+    border-radius: 2px;
+  }
   :root[data-guild-theme="cyberpunk"] .pcr-wb-notice-name {
     color: var(--tone-ink, var(--color-ink));
   }
@@ -3343,8 +3346,9 @@
   :root[data-guild-theme="cyberpunk"] .pcr-drawer :is(li, article, section, details, div, p)[class*="rounded-xl"] {
     border-radius: 2px;
   }
-  /* Keep project hover dossier card sharp & angular in Cyberpunk too. */
-  :root[data-guild-theme="cyberpunk"] .pcr-project-tag-card {
+  /* Keep project hover dossier & coin cards sharp & angular in Cyberpunk too. */
+  :root[data-guild-theme="cyberpunk"] .pcr-project-tag-card,
+  :root[data-guild-theme="cyberpunk"] .pcr-coin-card {
     border-radius: 2px;
     border-width: 1px;
     border-color: rgb(0 240 255 / 0.55);

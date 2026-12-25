@@ -78,6 +78,18 @@ export interface NoticeNames {
   sender: string | null;
 }
 
+/**
+ * The seats a notice's portraits show: the receiver, plus the sender of a peer gift. `null` for a seat
+ * the room no longer has (the card then shows only the kind icon and the names frozen into the notice).
+ */
+export function noticeSeats<S>(notice: WhiteboardNotice, seatOf: (seatId: string) => S | undefined): { recipient: S | null; sender: S | null } {
+  const senderSeatId = notice.kind === "peer_gift_received" ? notice.metadata.senderSeatId : undefined;
+  return {
+    recipient: seatOf(notice.recipientSeatId) ?? null,
+    sender: senderSeatId ? (seatOf(senderSeatId) ?? null) : null,
+  };
+}
+
 /** The i18n key and params of a notice's sentence. */
 export function noticeLine(notice: WhiteboardNotice, names: NoticeNames, t: TranslateFn): NoticeLine {
   const { metadata } = notice;

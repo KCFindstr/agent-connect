@@ -22,7 +22,7 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
   const setStatsOpen = useUiStore((state) => state.setStatsOpen);
 
   return (
-    <header className="pcr-panel pcr-panel--glass flex flex-none flex-row items-center gap-2 rounded-none border-x-0 border-t-0 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2">
+    <header data-campus-hud-obstacle="true" className="pcr-panel pcr-panel--glass flex flex-none flex-row items-center gap-2 rounded-none border-x-0 border-t-0 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2">
       <GuildAssetIcon name="shield" size={30} alt="" />
       <div className="min-w-0 flex-1">
         <p className="pcr-display truncate text-[14px] leading-tight text-ink">{t("hud.guildName")}</p>
@@ -42,7 +42,7 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
           ) : null}
         </div>
       </div>
-      <GuildButton size="sm" variant="ghost" leadingIcon={<GuildAssetIcon name="coin" size={16} />} aria-label={`${t("hud.guildCoins")}: ${coins}`} onClick={() => setStatsOpen(true, "careers")} className="pcr-tabular" data-coin-total-anchor="">
+      <GuildButton size="sm" variant="ghost" leadingIcon={<span data-coin-total-icon="" className="inline-flex"><GuildAssetIcon name="coin" size={16} /></span>} aria-label={`${t("hud.guildCoins")}: ${coins}`} onClick={() => setStatsOpen(true, "careers")} className="pcr-tabular" data-coin-total-anchor="">
         {compact(shownCoins)}
       </GuildButton>
       {live ? (

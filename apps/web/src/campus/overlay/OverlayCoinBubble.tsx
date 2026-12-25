@@ -1,7 +1,8 @@
 import type { ObjectId } from "@acr/shared-types";
-import { useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
+import { useLatestRef } from "../../ui";
 import { useMintPendingNow } from "../coins/coinSelectors";
 import { formatBubbleCoins } from "../coins/mintModel";
 import { mintCardId } from "./OverlayMintTip";
@@ -31,20 +32,33 @@ export function OverlayCoinBubble({ item, onCollect, onHoverChange }: OverlayCoi
   const { t } = useI18n();
   const pending = useMintPendingNow();
   const label = t("campus.coins.collect", { amount: pending });
-  // Hovering or focusing the bubble opens the Mint card, which then describes the bubble.
+  // Hovering or focusing the bubble opens the Mint card, which then describes the bubble. Pointer and
+  // focus are tracked apart, so blurring a still-hovered bubble keeps the card.
   const [showsCard, setShowsCard] = useState(false);
-  const hover = (hovered: boolean): void => {
-    setShowsCard(hovered);
-    onHoverChange(hovered);
+  const active = useRef({ pointer: false, focus: false });
+  const set = (source: "pointer" | "focus", on: boolean): void => {
+    active.current[source] = on;
+    const shown = active.current.pointer || active.current.focus;
+    setShowsCard(shown);
+    onHoverChange(shown);
   };
+  // The bubble can vanish under the pointer (another device collected the tray): drop the hover then,
+  // or the Mint card would stay open with nothing to leave.
+  const onHoverChangeRef = useLatestRef(onHoverChange);
+  useEffect(
+    () => () => {
+      if (active.current.pointer || active.current.focus) onHoverChangeRef.current(false);
+    },
+    [onHoverChangeRef],
+  );
   return (
     <button
       type="button"
       onClick={() => onCollect(item.objectId)}
-      onPointerEnter={() => hover(true)}
-      onPointerLeave={() => hover(false)}
-      onFocus={() => hover(true)}
-      onBlur={() => hover(false)}
+      onPointerEnter={() => set("pointer", true)}
+      onPointerLeave={() => set("pointer", false)}
+      onFocus={() => set("focus", true)}
+      onBlur={() => set("focus", false)}
       aria-label={label}
       aria-describedby={showsCard ? mintCardId(item.objectId) : undefined}
       className="pointer-events-auto relative grid size-9 -translate-x-1/2 -translate-y-full place-items-center transition-transform hover:scale-110"

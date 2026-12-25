@@ -10,6 +10,7 @@ import {
   noticeFallbackMd,
   noticeLine,
   noticeNote,
+  noticeSeats,
   noticeSegments,
   noticeTone,
   readNotice,
@@ -145,6 +146,19 @@ export function runWhiteboardNoticeTests(): { passed: number } {
     assert(noticeFallbackMd({ ...treat, metadata: { ...treat.metadata, note: null } }) === "**Claude** received a treat: Honey Scone (+300 coins)", "no note, no quote");
     assert(noticeFallbackMd(gift) === "**Claude** brought **GPT** a gift", noticeFallbackMd(gift));
     assert(noticeFallbackMd(headpat, "zh-CN") === "**GPT** 被摸了摸头", noticeFallbackMd(headpat, "zh-CN"));
+    passed += 1;
+  }
+
+  // 6. Portrait seats: the receiver, plus the sender of a peer gift; deleted seats fall back to none.
+  {
+    const room = new Map([["seat-claude", "C"], ["seat-gpt", "G"]]);
+    const seatOf = (seatId: string): string | undefined => room.get(seatId);
+    const giftSeats = noticeSeats(gift, seatOf);
+    assert(giftSeats.recipient === "G" && giftSeats.sender === "C", `gift: ${JSON.stringify(giftSeats)}`);
+    const treatSeats = noticeSeats(treat, seatOf);
+    assert(treatSeats.recipient === "C" && treatSeats.sender === null, "a treat shows only the receiver");
+    const gone = noticeSeats({ ...gift, recipientSeatId: "seat-gone" }, seatOf);
+    assert(gone.recipient === null && gone.sender === "C", "a deleted receiver has no portrait");
     passed += 1;
   }
 

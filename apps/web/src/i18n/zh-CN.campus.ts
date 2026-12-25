@@ -48,8 +48,6 @@ export const zhCNCampus = {
   "campus.coins.cardCollect": "点击收取",
   "campus.coins.cardEmpty": "代理工作时会铸造金币",
   "campus.coins.collected": "+{amount} 金币",
-  "campus.coins.shareLine": "{name} +{coins}",
-  "campus.coins.shareOthers": "其他 +{coins}",
   "campus.coins.collectFailed": "未能收取金币，请重试。",
   "campus.arcade.openView": "打开街机画面",
   "campus.arcade.cancelled": "回去工作了，金币已退还",

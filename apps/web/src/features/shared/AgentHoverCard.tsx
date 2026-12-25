@@ -38,8 +38,11 @@ export const AGENT_TONE_BY_ANIMATION: Readonly<Record<DerivedAnimationState, Ove
   awaiting_approval: "alert",
 };
 
+export const HOVER_CARD_SHELL_BASE_CLASS =
+  "flex flex-col overflow-hidden rounded-2xl border-2 text-left text-ink shadow-lg";
+
 export const AGENT_HOVER_CARD_SHELL_CLASS =
-  "flex w-[min(264px,var(--overlay-max-w,264px))] flex-col overflow-hidden rounded-2xl border-2 text-left text-ink shadow-lg";
+  `${HOVER_CARD_SHELL_BASE_CLASS} w-[min(264px,var(--overlay-max-w,264px))]`;
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;

@@ -76,11 +76,15 @@ export function TopLeftGuildCrest(): ReactElement {
         <GuildButton
           size="xs"
           variant="ghost"
-          leadingIcon={<GuildAssetIcon name="coin" size={16} />}
+          leadingIcon={
+            <span data-coin-total-icon="" className="inline-flex">
+              <GuildAssetIcon name="coin" size={16} />
+            </span>
+          }
           aria-label={`${t("hud.guildCoins")}: ${coins}`}
           onClick={() => setStatsOpen(true)}
           className="pcr-tabular shrink-0 max-lg:!px-1.5"
-          // Campus flies collected coins to this element.
+          // Campus flies collected coins to this element's coin icon (`data-coin-total-icon`).
           data-coin-total-anchor=""
         >
           {compact(shownCoins)}
