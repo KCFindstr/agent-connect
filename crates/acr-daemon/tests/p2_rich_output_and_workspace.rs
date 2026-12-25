@@ -690,7 +690,7 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         .to_string();
     assert_eq!(
         gen_out.structured_content["artifactLink"].as_str(),
-        Some(format!("[\\[Q2\\] Architecture \\\\ Diagram](acr://artifact/{gen_id})").as_str())
+        Some(format!("![\\[Q2\\] Architecture \\\\ Diagram](acr://artifact/{gen_id})").as_str())
     );
     assert_eq!(
         gen_out.structured_content["provenance"]["kind"].as_str(),
@@ -758,7 +758,7 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         .to_string();
     assert_eq!(
         ws_out.structured_content["artifactLink"].as_str(),
-        Some(format!("[Workspace Note](acr://artifact/{ws_id})").as_str())
+        Some(format!("![Workspace Note](acr://artifact/{ws_id})").as_str())
     );
 
     // 4. MCP board_pin_artifact rejects both-provided, neither-provided, explicit nulls,

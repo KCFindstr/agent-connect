@@ -15,6 +15,8 @@ export interface HarnessQuotaWindow {
 
 export interface HarnessModelOption {
   smartApproval?: SmartApproval;
+  /** The model an alias such as `opus` stands for right now, when the CLI says so. */
+  resolvedModel?: string;
   id: string;
   label: string;
   isDefault: boolean;

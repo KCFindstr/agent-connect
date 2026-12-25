@@ -602,6 +602,14 @@ const MIGRATIONS: &[MigrationStep] = &[
         sql: include_str!("../../migrations/0008_agent_mailbox.sql"),
         min_app_version: "0.1.3",
     },
+    // Additive: a `from_user` column with a default on `whiteboard_posts` and `agent_inbox`. It
+    // also clears wrong "cut" marks on old chat messages.
+    MigrationStep {
+        version: 9,
+        name: "0009_from_user",
+        sql: include_str!("../../migrations/0009_from_user.sql"),
+        min_app_version: "0.1.3",
+    },
 ];
 
 enum ExistingSchemaState {
@@ -1998,6 +2006,8 @@ mod tests {
                  DROP INDEX idx_whiteboard_posts_notice_source;
                  ALTER TABLE whiteboard_posts DROP COLUMN notice_json;
                  ALTER TABLE whiteboard_posts DROP COLUMN notice_kind;
+                 ALTER TABLE whiteboard_posts DROP COLUMN from_user;
+                 ALTER TABLE agent_inbox DROP COLUMN from_user;
                  DROP TRIGGER trg_seat_instances_return_purse;
                  DROP TABLE coin_accounts;
                  DROP TABLE coin_entries;

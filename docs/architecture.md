@@ -81,7 +81,7 @@ All durable state lives in `<data-dir>/guild.sqlite`, initialized from `crates/a
   1. `account_quotas` & `quota_history`: Provider-reported rate-limit windows (5-hour / 7-day / custom buckets).
   2. `usage_samples`: Per-turn token and reported-USD deltas (deduplicated by `(seat_id, harness_turn_id, child_key, source_frame_id)` alongside `__watermark__` cumulative baselines).
   3. `session_context_metrics`: Active context-window utilization fenced by `(daemon_epoch, conn_gen)`.
-- **Guild Coins (`crates/acr-daemon/src/coins.rs`, `crates/acr-core/src/sqlite/coins.rs`):** The daemon's `CoinEngine` mints 1 coin per second of running turn, plus 1 per running subagent (approval waits, queued prompts, idle seats, PC sleep and 10 minutes without output earn nothing), into the Coin Mint tray (`coin_mint_tray`). It saves counts at turn end and at most once a minute. Collected coins join the guild balance in `coin_accounts`, and every balance change writes a `coin_entries` row. Priced furniture is bought per copy inside the Build Mode transaction (`furniture_ownership`; undo refunds it). Agents get pocket money at turn end and spend it on idle outings (coffee, snacks, gifts, arcade; best scores in `arcade_scores`), and the Guild Master gives treats (`treats`). The numbers live in `packages/shared-types/src/coinEconomy.json`, which Rust reads with `include_str!`.
+- **Guild Coins (`crates/acr-daemon/src/coins.rs`, `crates/acr-core/src/sqlite/coins.rs`):** The daemon's `CoinEngine` mints 1 coin per second of running turn, plus 1 per running subagent (approval waits, queued prompts, idle seats, PC sleep and 10 minutes without output earn nothing), into the Coin Mint tray (`coin_mint_tray`). It saves counts at turn end and at most once a minute. Collected coins join the guild balance in `coin_accounts`, and every balance change writes a `coin_entries` row. Priced furniture is bought per copy inside the Build Mode transaction (`furniture_ownership`; undo refunds it). Agents get pocket money at turn end and spend it on idle outings the daemon picks (coffee, snacks, arcade; best scores in `arcade_scores`) and on gifts they choose to give a teammate (`world_give_gift`). The Guild Master gives treats (`treats`). The numbers live in `packages/shared-types/src/coinEconomy.json`, which Rust reads with `include_str!`.
 
 ### Five Orthogonal Runtime Axes
 
@@ -169,7 +169,7 @@ Local CLI tools (`acr`) and the uniform stdio MCP shim (`acr mcp serve`) connect
 - **macOS / Linux:** Unix Domain Socket (`0700` parent dir, `0600` socket) with kernel peer credentials (`SO_PEERCRED` / `LOCAL_PEERPID`).
 - **Principal Isolation:** Connections authenticate as either `SeatMcp` (`acr mcp serve` with single-use bootstrap nonce) or `LocalUser` (`acr doctor`, `layout`, `companion`, `world`, `board`, `stats`).
 
-### Frozen 19-Tool Manifest (`crates/acr-daemon/src/mcp_tools.rs`)
+### Frozen 20-Tool Manifest (`crates/acr-daemon/src/mcp_tools.rs`)
 
 Flat JSON schemas (zero `$ref`, `anyOf`, or `oneOf`) with tool names strictly under 64 characters (`mcp__acr_world__<name>`):
 
@@ -179,8 +179,10 @@ Flat JSON schemas (zero `$ref`, `anyOf`, or `oneOf`) with tool names strictly un
   - `world_message_agent` (`notify`, `ask`, `handoff`, `answer`), `world_ask_user` (non-secret interactive question fallback)
 - **Mailbox (read-only, never moves the avatar):**
   - `world_read_mailbox`: non-essential notices (treats, headpats, peer gifts, arcade records) that never wake the agent. Every `acr_world` reply ends with a one-line unread reminder (`mailbox_unread` in structured content) while unread notices remain.
+  - `world_give_gift`: a Living agent gives a teammate in its project a headpat, coffee, snack, Honey Scone, Mana Parfait or MVP Trophy from its own purse. The payment and the mailbox notice commit together, and the walk to the desk is only for show.
 - **Project Guild Whiteboard (policy-checked at call time):**
   - `board_read`, `board_list_tasks`, `board_post`, `board_create_task`, `board_claim_task`, `board_update_task`, `board_pin_artifact`, `board_list_artifacts`, `board_read_artifact`
+  - `board_read` returns `fromUser: true` on posts the user wrote. All other posts are untrusted text from agents. A quest handed over by the user is not marked, because agents can edit its text.
 
 Per-seat token-bucket rate limits prevent spam (`world_speak`: 8/min, burst 3; `world_ask_user`: 4/min, burst 2; `world_emote`: 12/min, burst 4; `world_move_to`: 6/min, burst 2). Cross-project visibility and messaging are governed by `GuildSettings.scopeAgentsToProjects` (enabled by default) plus per-project wake token buckets (`agentWakes`, `agentTurnsPerMinute`, `wakeDebounceSeconds`) and causal-chain turn tracking.
 

@@ -328,6 +328,7 @@ impl DaemonHandle {
         self.store()
             .set_scoped_seat_model(principal, seat_id, request)
             .await?;
+        self.runtime().reconcile_seat_model_auth(seat_id).await;
         self.management_updated("seat_model_changed");
         Ok(())
     }

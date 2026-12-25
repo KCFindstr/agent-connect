@@ -16,6 +16,12 @@ fn command(dir: &Path) -> Command {
         .env("LOCALAPPDATA", dir)
         .env("CODEX_HOME", dir.join("codex-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("claude-home"))
+        // Doctor finds an installed Grok without PATH, and every Grok run fills its own home.
+        // One shared home outside `dir` keeps the checks below strict.
+        .env(
+            "GROK_HOME",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("grok-home"),
+        )
         .env("PATH", dir);
     command
 }

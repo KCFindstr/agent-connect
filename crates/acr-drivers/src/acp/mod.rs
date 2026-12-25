@@ -362,26 +362,40 @@ impl GenericAcpDriver {
                 ));
             }
 
-            if isolated {
-                return Ok((init, String::new(), Value::Null));
-            }
-            let sess_val = sdk
-                .call_rpc(
-                    "session/new",
-                    json!({
-                        "cwd": cwd.to_string_lossy(),
-                        "mcpServers": [],
-                    }),
-                    ACP_RPC_TIMEOUT,
-                )
-                .await?;
-            let session_id = sess_val
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| DriverError::Protocol("ACP session/new missing sessionId".into()))?
-                .to_string();
-            Ok((init, session_id, sess_val))
+            // Grok saves a session folder in the user's `~/.grok` for every `session/new`.
+            let init_is_enough =
+                self.vendor == AcpVendor::Grok && grok_initialize_shows_account_and_models(&init);
+            let (session_id, sess_val) = if isolated || init_is_enough {
+                (String::new(), Value::Null)
+            } else {
+                let sess_val = sdk
+                    .call_rpc(
+                        "session/new",
+                        json!({
+                            "cwd": cwd.to_string_lossy(),
+                            "mcpServers": [],
+                        }),
+                        ACP_RPC_TIMEOUT,
+                    )
+                    .await?;
+                let session_id = sess_val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        DriverError::Protocol("ACP session/new missing sessionId".into())
+                    })?
+                    .to_string();
+                (session_id, sess_val)
+            };
+            let grok_billing = if self.vendor == AcpVendor::Grok && usage_requested && !isolated {
+                sdk.call_rpc("_x.ai/billing", json!({}), ACP_USAGE_PROBE_TIMEOUT)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            Ok((init, session_id, sess_val, grok_billing))
         }
         .await;
 
@@ -396,7 +410,7 @@ impl GenericAcpDriver {
                 "probe process tree did not confirm termination".into(),
             ));
         }
-        let (init, session_id, session) = result?;
+        let (init, session_id, session, grok_billing) = result?;
         let fetch_usage = usage_requested && !isolated && self.vendor == AcpVendor::Antigravity;
         let fetch_models = !isolated && self.vendor == AcpVendor::Antigravity;
         let (usage, model_efforts) = tokio::join!(
@@ -427,11 +441,89 @@ impl GenericAcpDriver {
             usage.as_ref(),
             model_efforts.as_ref(),
         );
+        if self.vendor == AcpVendor::Grok {
+            apply_grok_billing_details(&mut details, grok_billing.as_ref());
+        }
         details.acp_attachment_capabilities = acp_attachment_capabilities(&init);
         if usage_requested && !details.quota.is_empty() {
-            details.provider_usage = Some(provider_usage_from_agy_quota(&details.quota));
+            details.provider_usage = Some(provider_usage_from_quota(
+                self.vendor.harness_kind(),
+                &details.quota,
+            ));
         }
         Ok((init, session_id, details))
+    }
+
+    /// Reads Grok's plan billing/quota state via `_x.ai/billing` right after `initialize`
+    /// without calling `session/new` (so no session folder is created in `~/.grok`).
+    async fn probe_grok_billing(&self, resolved: &ResolvedBinary) -> DriverResult<Value> {
+        let workspace = crate::health::ProbeWorkspace::new()?;
+        let cwd = &workspace.0;
+        let args = self.vendor.base_args();
+        let mut proc = spawn_supervised_stdio(
+            "acp-grok-billing".into(),
+            &resolved.canonical_path,
+            &args,
+            cwd,
+            4992,
+            &BTreeMap::new(),
+        )?;
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let sdk = AcpSdkClient::connect(
+            proc.stdout,
+            proc.stdin,
+            cancel_rx,
+            None,
+            |_| {},
+            Arc::new(|_req, responder, _bytes, _guards, _responders| {
+                Box::pin(async move {
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    Ok(())
+                })
+            }),
+            Arc::new(|_notif, _bytes| Box::pin(async move { Ok(()) })),
+            Box::new(|_err| Box::pin(async move {})),
+        )
+        .await;
+        let sdk = match sdk {
+            Ok(sdk) => sdk,
+            Err(err) => {
+                proc.stderr_task.abort();
+                let _ = proc
+                    .tree_guard
+                    .terminate_and_verify(&mut proc.child, None)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let result = async {
+            let init_val = sdk
+                .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+                .await?;
+            let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
+                DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
+            })?;
+            init.validate()?;
+            sdk.call_rpc("_x.ai/billing", json!({}), ACP_USAGE_PROBE_TIMEOUT)
+                .await
+        }
+        .await;
+
+        sdk.close_and_join().await;
+        proc.stderr_task.abort();
+        let proof = proc
+            .tree_guard
+            .terminate_and_verify(&mut proc.child, None)
+            .await;
+        if cfg!(windows) && !proof.verified_dead {
+            return Err(DriverError::VerificationFailed(
+                "probe process tree did not confirm termination".into(),
+            ));
+        }
+        result
     }
 
     /// Spawns a live `AcpSession` over arbitrary `AsyncRead`/`AsyncWrite` duplex streams (`P1.16`).
@@ -848,26 +940,6 @@ impl GenericAcpDriver {
                             return Err(agent_client_protocol::Error::internal_error().data(reason));
                         }
                     }
-                    let cancelled_permission_id = if notif.method == "$/cancelRequest"
-                        || notif.method == "$/cancel_request"
-                    {
-                        let raw_id = if notif.method == "$/cancel_request" {
-                            notif
-                                .params
-                                .get("requestId")
-                                .or_else(|| notif.params.get("id"))
-                        } else {
-                            notif
-                                .params
-                                .get("id")
-                                .or_else(|| notif.params.get("requestId"))
-                        };
-                        raw_id
-                            .and_then(|id| serde_json::from_value::<AcpRequestId>(id.clone()).ok())
-                            .map(|id| NativeRequestId::from(&id))
-                    } else {
-                        None
-                    };
                     let frame = AcpInboundFrame {
                         jsonrpc: Some("2.0".to_string()),
                         id: None,
@@ -877,7 +949,17 @@ impl GenericAcpDriver {
                         error: None,
                     };
                     let (norm_out, _) = ctx.normalize_and_tail(&frame).await;
-                    if let Some(cancelled_id) = cancelled_permission_id {
+                    let closed_ids: Vec<NativeRequestId> = norm_out
+                        .events
+                        .iter()
+                        .filter_map(|(_, ev)| match &ev.event {
+                            DriverEvent::ApprovalResolvedExternally { native_request_id } => {
+                                Some(native_request_id.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !closed_ids.is_empty() {
                         if let Some(sdk) = ctx
                             .sdk_slot
                             .lock()
@@ -885,10 +967,10 @@ impl GenericAcpDriver {
                             .as_ref()
                             .and_then(std::sync::Weak::upgrade)
                         {
-                            // Standard ACP `$/cancel_request` is cooperative: respond to the
-                            // cancelled permission request with the `cancelled` outcome so the
+                            // Standard ACP `$/cancel_request` is cooperative: respond to a
+                            // closed permission request with the `cancelled` outcome so the
                             // agent does not stall waiting for a reply.
-                            sdk.revoke_permission_responders(&[cancelled_id], true);
+                            sdk.revoke_permission_responders(&closed_ids, true);
                         }
                     }
                     if norm_out.events.is_empty() {
@@ -1809,7 +1891,7 @@ impl AgentDriver for GenericAcpDriver {
     }
 
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
-        let fetch_usage = self.vendor == AcpVendor::Antigravity;
+        let fetch_usage = matches!(self.vendor, AcpVendor::Antigravity | AcpVendor::Grok);
         self.probe()
             .health(self.resolve_executable(), |resolved| async move {
                 Ok(self.probe_at(&resolved, false, fetch_usage).await?.2)
@@ -1821,28 +1903,45 @@ impl AgentDriver for GenericAcpDriver {
         use acr_core::history::ProviderUsage;
         let harness = self.vendor.harness_kind();
         let unavailable = |note: &str| ProviderUsage::empty(harness, Some(note.into()));
-        if self.vendor != AcpVendor::Antigravity {
-            return unavailable("PROVIDER_USAGE_UNAVAILABLE");
+        match self.vendor {
+            AcpVendor::Antigravity => {
+                let Ok(binary) = self.resolve_executable() else {
+                    return unavailable("DRIVER_UNAVAILABLE");
+                };
+                let cwd = std::env::temp_dir();
+                let Some(usage) = crate::health::read_probe_json_timeout(
+                    &binary,
+                    &cwd,
+                    &["usage", "--json"],
+                    ACP_USAGE_PROBE_TIMEOUT,
+                )
+                .await
+                else {
+                    return unavailable("PROVIDER_USAGE_UNAVAILABLE");
+                };
+                let quota = agy_quota(Some(&usage));
+                if quota.is_empty() {
+                    return unavailable("ACCOUNT_NOT_VERIFIED");
+                }
+                provider_usage_from_quota(harness, &quota)
+            }
+            AcpVendor::Grok => {
+                let Ok(binary) = self.resolve_executable() else {
+                    return unavailable("DRIVER_UNAVAILABLE");
+                };
+                let billing = match self.probe_grok_billing(&binary).await {
+                    Ok(billing) => billing,
+                    Err(DriverError::AuthRequired) => return unavailable("HARNESS_SIGNED_OUT"),
+                    Err(_) => return unavailable("PROVIDER_USAGE_UNAVAILABLE"),
+                };
+                let quota = grok_billing_quota(Some(&billing));
+                if quota.is_empty() {
+                    return unavailable("ACCOUNT_NOT_VERIFIED");
+                }
+                provider_usage_from_quota(harness, &quota)
+            }
+            AcpVendor::GeminiCli | AcpVendor::OpenCode => unavailable("PROVIDER_USAGE_UNAVAILABLE"),
         }
-        let Ok(binary) = self.resolve_executable() else {
-            return unavailable("DRIVER_UNAVAILABLE");
-        };
-        let cwd = std::env::temp_dir();
-        let Some(usage) = crate::health::read_probe_json_timeout(
-            &binary,
-            &cwd,
-            &["usage", "--json"],
-            ACP_USAGE_PROBE_TIMEOUT,
-        )
-        .await
-        else {
-            return unavailable("PROVIDER_USAGE_UNAVAILABLE");
-        };
-        let quota = agy_quota(Some(&usage));
-        if quota.is_empty() {
-            return unavailable("ACCOUNT_NOT_VERIFIED");
-        }
-        provider_usage_from_agy_quota(&quota)
     }
 
     fn preview_launch(
@@ -3509,8 +3608,6 @@ impl AcpSession {
                 norm.end_turn_update_steps();
                 norm.started_tool_cards.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
-                let revoked_ids = norm.revoke_all_pending_permissions();
-                sdk.revoke_permission_responders(&revoked_ids, false);
                 let mut acks = std::mem::take(&mut norm.subagent_launch_acks);
                 for (cid, active_sub) in &norm.active_subagents {
                     if active_sub.launch_ack_received
@@ -3519,13 +3616,21 @@ impl AcpSession {
                         acks.push((cid.clone(), active_sub.authoritative_conversation_id.clone()));
                     }
                 }
-                let subagent_events = wire::drain_active_subagent_events(
+                let mut subagent_events = wire::drain_active_subagent_events(
                     &fence,
                     &mut norm,
                     EventOrigin::LiveTurn,
                     &outcome,
                     Utc::now(),
                 );
+                // Every closed request gets an answer: an agent may still wait for it.
+                let closed_ids = norm.take_settled_permissions();
+                sdk.revoke_permission_responders(&closed_ids, !timed_out);
+                subagent_events.extend(wire::permission_closed_events(
+                    &fence,
+                    closed_ids,
+                    Utc::now(),
+                ));
                 let settled_bg = if outcome == TurnOutcome::Completed {
                     let settled: Vec<String> =
                         norm.turn_in_progress_bg_tool_calls.drain().collect();
@@ -3843,6 +3948,12 @@ impl AcpSession {
         self.sdk
             .send_notification("session/cancel", json!({ "sessionId": self.session_id }))?;
         self.sdk.revoke_permission_responders(&pending_ids, true);
+        // A turn that still ends as completed keeps its session, so close the requests in the app.
+        let _ = self.pub_queue.enqueue_ordered(wire::permission_closed_events(
+            &self.fence,
+            pending_ids,
+            Utc::now(),
+        ));
 
         // P1.2 + P1.10: If a lead turn was active, await native prompt settlement and propagate
         // the EXACT observed native outcome (never fabricating `Cancelled` on timeout/failure)!
@@ -4741,6 +4852,19 @@ fn collect_model_efforts_from_model_state(
     }
 }
 
+/// Whether `initialize` already tells a probe what `session/new` would: Grok has a saved sign-in
+/// and lists its models. Without a default sign-in only `session/new` can prove the auth state.
+fn grok_initialize_shows_account_and_models(init: &AcpInitializeResult) -> bool {
+    let Some(meta) = &init.meta else {
+        return false;
+    };
+    crate::health::model_field(meta.get("defaultAuthMethodId"), 80).is_some()
+        && meta
+            .pointer("/modelState/availableModels")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty())
+}
+
 fn acp_probe_details_with_init(
     init: &AcpInitializeResult,
     session: &Value,
@@ -4773,7 +4897,16 @@ fn acp_probe_details_with_init(
                             .and_then(|id| merged_efforts.get(id))
                             .cloned()
                             .unwrap_or_default();
-                        crate::health::model_option(entry, "modelId", "name", is_default, levels)
+                        let mut model = crate::health::model_option(
+                            entry, "modelId", "name", is_default, levels,
+                        )?;
+                        if model.default_effort.is_none() {
+                            model.default_effort = crate::health::model_field(
+                                entry.pointer("/_meta/reasoningEffort"),
+                                80,
+                            );
+                        }
+                        Some(model)
                     })
                     .collect();
             }
@@ -4899,13 +5032,12 @@ fn acp_probe_details(
     }
 }
 
-fn provider_usage_from_agy_quota(
+fn provider_usage_from_quota(
+    harness: HarnessKind,
     quota: &[acr_core::harness_health::HarnessQuotaWindow],
 ) -> acr_core::history::ProviderUsage {
-    let mut snapshot = acr_core::history::ProviderUsage::empty(
-        HarnessKind::Acp,
-        Some("TOKEN_HISTORY_UNAVAILABLE".into()),
-    );
+    let mut snapshot =
+        acr_core::history::ProviderUsage::empty(harness, Some("TOKEN_HISTORY_UNAVAILABLE".into()));
     snapshot.windows = quota
         .iter()
         .filter(|window| crate::provider_usage::safe_name(&window.label))
@@ -4921,6 +5053,139 @@ fn provider_usage_from_agy_quota(
         })
         .collect();
     snapshot
+}
+
+fn apply_grok_billing_details(
+    details: &mut crate::health::ProbeDetails,
+    billing: Option<&Value>,
+) {
+    let Some(billing) = billing else {
+        return;
+    };
+    if details.account_label.is_none() {
+        details.account_label = grok_billing_account_label(billing);
+    }
+    let quota = grok_billing_quota(Some(billing));
+    if !quota.is_empty() {
+        details.quota = quota;
+    }
+    if details.account_label.is_some() || !details.quota.is_empty() {
+        details.auth = acr_core::harness_health::HarnessAuth::SignedIn;
+    }
+}
+
+fn grok_billing_account_label(billing: &Value) -> Option<String> {
+    crate::health::model_field(
+        billing
+            .get("subscription_tier")
+            .or_else(|| billing.get("subscriptionTier")),
+        80,
+    )
+    .map(|tier| tier.trim().to_owned())
+}
+
+fn grok_billing_quota(billing: Option<&Value>) -> Vec<acr_core::harness_health::HarnessQuotaWindow> {
+    use acr_core::harness_health::{HarnessQuotaWindow, QuotaGate};
+
+    let Some(billing) = billing else {
+        return Vec::new();
+    };
+    let Some(config) = billing.get("config").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let cent_val = |value: Option<&Value>| -> Option<i64> {
+        let value = value?;
+        value
+            .get("val")
+            .and_then(Value::as_i64)
+            .or_else(|| value.as_i64())
+    };
+    let parse_ts = |value: Option<&Value>| -> Option<chrono::DateTime<Utc>> {
+        value?
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .filter(|at| at.timestamp() > 0)
+            .map(|at| at.with_timezone(&Utc))
+    };
+
+    // `creditUsagePercent` is reported on a 0..=100 percentage scale (e.g. `1.0` = 1% used).
+    let used_percent = config
+        .get("creditUsagePercent")
+        .and_then(Value::as_f64)
+        .and_then(crate::health::used_percent)
+        .or_else(|| {
+            let used = cent_val(config.get("used"))?;
+            let limit = cent_val(config.get("monthlyLimit"))?;
+            (used >= 0 && limit > 0)
+                .then(|| (used as f64 / limit as f64) * 100.0)
+                .and_then(crate::health::used_percent)
+        });
+
+    let period = config.get("currentPeriod");
+    let period_start = parse_ts(period.and_then(|p| p.get("start")))
+        .or_else(|| parse_ts(config.get("billingPeriodStart")));
+    let resets_at = parse_ts(period.and_then(|p| p.get("end")))
+        .or_else(|| parse_ts(config.get("billingPeriodEnd")));
+
+    if used_percent.is_none() && resets_at.is_none() {
+        return Vec::new();
+    }
+
+    let span_minutes = match (period_start, resets_at) {
+        (Some(start), Some(end)) if end > start => {
+            u32::try_from((end - start).num_minutes())
+                .ok()
+                .filter(|&minutes| minutes > 0)
+        }
+        _ => None,
+    };
+    let period_type = period
+        .and_then(|p| p.get("type"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase);
+    let (label, window_minutes) = match period_type.as_deref() {
+        Some(kind) if kind.contains("WEEKLY") => ("weekly".to_owned(), Some(10080)),
+        Some(kind) if kind.contains("MONTHLY") => {
+            ("monthly".to_owned(), span_minutes.or(Some(30 * 1440)))
+        }
+        _ => match span_minutes {
+            Some(mins) if (6 * 1440..=8 * 1440).contains(&mins) => {
+                ("weekly".to_owned(), Some(10080))
+            }
+            Some(mins) if (27 * 1440..=32 * 1440).contains(&mins) => {
+                ("monthly".to_owned(), Some(mins))
+            }
+            Some(mins) if mins >= 60 => (format!("{mins}m"), Some(mins)),
+            _ => ("plan".to_owned(), span_minutes),
+        },
+    };
+
+    let on_demand_cap = cent_val(config.get("onDemandCap"));
+    let on_demand_used = cent_val(config.get("onDemandUsed")).unwrap_or(0);
+    let prepaid_balance = cent_val(config.get("prepaidBalance")).unwrap_or(0);
+    let on_demand_enabled = billing
+        .get("on_demand_enabled")
+        .or_else(|| billing.get("onDemandEnabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_on_demand_headroom = match on_demand_cap {
+        Some(cap) if cap > 0 => on_demand_used < cap,
+        _ => on_demand_enabled,
+    };
+    let using_overage = prepaid_balance > 0 || has_on_demand_headroom;
+    let limited = used_percent.map(|pct| pct >= 100.0);
+
+    vec![HarnessQuotaWindow {
+        label,
+        used_percent,
+        window_minutes,
+        resets_at,
+        gate: QuotaGate {
+            limited,
+            using_overage,
+            model: None,
+        },
+    }]
 }
 
 fn agy_quota(usage: Option<&Value>) -> Vec<acr_core::harness_health::HarnessQuotaWindow> {
@@ -5206,6 +5471,120 @@ mod quota_probe_tests {
             ),
             (Some(0.0), Some(10080), None)
         );
+    }
+
+    #[test]
+    fn grok_billing_parses_weekly_monthly_overage_and_empty_payloads() {
+        use acr_core::harness_health::HarnessAuth;
+
+        let weekly = json!({
+            "config": {
+                "creditUsagePercent": 1.0,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-12-23T22:54:29.423882+00:00",
+                    "end": "2026-12-30T22:54:29.423882+00:00"
+                },
+                "onDemandCap": { "val": 0 },
+                "onDemandUsed": { "val": 0 },
+                "prepaidBalance": { "val": 0 },
+                "isUnifiedBillingUser": true,
+                "billingPeriodStart": "2026-12-23T22:54:29.423882+00:00",
+                "billingPeriodEnd": "2026-12-30T22:54:29.423882+00:00"
+            },
+            "subscription_tier": "SuperGrok Lite"
+        });
+        let mut details = crate::health::ProbeDetails::default();
+        apply_grok_billing_details(&mut details, Some(&weekly));
+        assert_eq!(details.auth, HarnessAuth::SignedIn);
+        assert_eq!(details.account_label.as_deref(), Some("SuperGrok Lite"));
+        assert_eq!(details.quota.len(), 1);
+        assert_eq!(details.quota[0].label, "weekly");
+        assert_eq!(details.quota[0].used_percent, Some(1.0));
+        assert_eq!(details.quota[0].window_minutes, Some(10080));
+        assert!(details.quota[0].resets_at.is_some());
+        assert_eq!(details.quota[0].gate.limited, Some(false));
+        assert!(!details.quota[0].gate.using_overage);
+        assert!(!details.quota[0].gate.blocked());
+
+        let provider = provider_usage_from_quota(HarnessKind::Grok, &details.quota);
+        assert_eq!(provider.harness, HarnessKind::Grok);
+        assert_eq!(provider.windows.len(), 1);
+        assert_eq!(provider.windows[0].bucket, "weekly");
+        assert_eq!(provider.windows[0].utilization, Some(0.01));
+
+        // 100% used without overage blocks; with prepaid or on-demand headroom it does not.
+        let exhausted = json!({
+            "config": {
+                "creditUsagePercent": 100.0,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-12-23T00:00:00Z",
+                    "end": "2026-12-30T00:00:00Z"
+                },
+                "onDemandCap": { "val": 0 },
+                "onDemandUsed": { "val": 0 },
+                "prepaidBalance": { "val": 0 }
+            }
+        });
+        let exhausted_q = grok_billing_quota(Some(&exhausted));
+        assert!(exhausted_q[0].gate.blocked());
+
+        let with_prepaid = json!({
+            "config": {
+                "creditUsagePercent": 100.0,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-12-23T00:00:00Z",
+                    "end": "2026-12-30T00:00:00Z"
+                },
+                "prepaidBalance": { "val": 1200 }
+            }
+        });
+        assert!(!grok_billing_quota(Some(&with_prepaid))[0].gate.blocked());
+
+        let cap_hit = json!({
+            "config": {
+                "creditUsagePercent": 100.0,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-12-23T00:00:00Z",
+                    "end": "2026-12-30T00:00:00Z"
+                },
+                "onDemandCap": { "val": 5000 },
+                "onDemandUsed": { "val": 5000 },
+                "prepaidBalance": { "val": 0 }
+            },
+            "on_demand_enabled": true
+        });
+        assert!(grok_billing_quota(Some(&cap_hit))[0].gate.blocked());
+
+        // Monthly fallback using cents (`used` / `monthlyLimit`) when `creditUsagePercent` is absent.
+        let monthly = json!({
+            "config": {
+                "used": { "val": 1500 },
+                "monthlyLimit": { "val": 6000 },
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_MONTHLY",
+                    "start": "2026-12-01T00:00:00Z",
+                    "end": "2027-01-01T00:00:00Z"
+                }
+            }
+        });
+        let monthly_q = grok_billing_quota(Some(&monthly));
+        assert_eq!(monthly_q.len(), 1);
+        assert_eq!(monthly_q[0].label, "monthly");
+        assert_eq!(monthly_q[0].used_percent, Some(25.0));
+        assert_eq!(monthly_q[0].window_minutes, Some(31 * 1440));
+        assert!(!monthly_q[0].gate.blocked());
+
+        // Empty/unknown billing payloads never fake quota or SignedIn.
+        for empty in [json!({}), json!({"config": {}}), json!({"config": {"creditUsagePercent": -5.0}})] {
+            let mut probe = crate::health::ProbeDetails::default();
+            apply_grok_billing_details(&mut probe, Some(&empty));
+            assert_eq!(probe.auth, HarnessAuth::Unknown, "{empty}");
+            assert!(probe.quota.is_empty(), "{empty}");
+        }
     }
 }
 
@@ -7006,6 +7385,36 @@ mod acp_fork_tests {
             .find(|m| m.id == "grok-4.7")
             .expect("grok-4.7 model");
         assert_eq!(grok_4_7.efforts, vec!["xhigh", "high", "medium", "low"]);
+
+        // A signed-in probe stops after `initialize` and must report the same models.
+        assert!(grok_initialize_shows_account_and_models(&init));
+        let choices = |details: &crate::health::ProbeDetails| {
+            details
+                .models
+                .iter()
+                .map(|m| {
+                    (
+                        m.id.clone(),
+                        m.label.clone(),
+                        m.is_default,
+                        m.efforts.clone(),
+                        m.default_effort.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let init_only = acp_probe_details_with_init(&init, &Value::Null, None, None);
+        assert_eq!(choices(&init_only), choices(&details));
+
+        for missing in ["defaultAuthMethodId", "modelState"] {
+            let mut raw = init_raw["result"].clone();
+            raw["_meta"].as_object_mut().unwrap().remove(missing);
+            let init: AcpInitializeResult = serde_json::from_value(raw).unwrap();
+            assert!(
+                !grok_initialize_shows_account_and_models(&init),
+                "{missing}"
+            );
+        }
     }
 
     #[test]

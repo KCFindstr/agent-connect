@@ -248,6 +248,7 @@ impl SqliteStore {
                 native_watermark: None,
                 author_seat_id: Some(sender_seat_id.clone()),
                 author_label: author_label.to_string(),
+                from_user: false,
                 content_md: text,
                 mention_seat_ids: targets,
                 root_causal_id: Some(root),
@@ -370,16 +371,21 @@ impl SqliteStore {
         }
         let content_md = safe_text.as_deref().unwrap_or(content_md);
         let root_causal_id = root_id.as_ref();
+        // A quest handoff is sent by the user, but other agents may have written its text.
+        let from_user = delivery == Some(InboxKind::Mention)
+            && author_seat_id.is_none()
+            && !matches!(principal, Principal::SeatMcp { .. });
 
         sqlx::query(
-            "INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at, created_at_ms)
-             VALUES (?, ?, ?, 'guild', ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_seat_id, author_label, from_user, content_md, mention_seat_ids_json, root_causal_id, created_at, created_at_ms)
+             VALUES (?, ?, ?, 'guild', ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&post_id)
         .bind(next_seq)
         .bind(project_id)
         .bind(author_seat_id)
         .bind(author_label)
+        .bind(from_user)
         .bind(content_md)
         .bind(&mentions_json)
         .bind(root_causal_id)
@@ -423,6 +429,7 @@ impl SqliteStore {
                 native_watermark: None,
                 author_seat_id: author_seat_id.cloned(),
                 author_label: author_label.to_string(),
+                from_user,
                 content_md: content_md.to_string(),
                 mention_seat_ids: targets,
                 root_causal_id: root_causal_id.cloned(),
@@ -575,7 +582,7 @@ impl SqliteStore {
         let clamped_limit = i64::from(limit.clamp(1, 50));
         let rows = sqlx::query(
             "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                    p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                    p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                     p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
              FROM whiteboard_posts p
              LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -748,7 +755,7 @@ impl SqliteStore {
             (Some(ch), Some(before)) => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                             p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -767,7 +774,7 @@ impl SqliteStore {
             (Some(ch), None) => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                             p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -785,7 +792,7 @@ impl SqliteStore {
             (None, Some(before)) => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                             p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -803,7 +810,7 @@ impl SqliteStore {
             (None, None) => {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                             p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                      FROM whiteboard_posts p
                      LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -866,7 +873,7 @@ impl SqliteStore {
         let rows = if let Some(ch) = channel {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                        p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                        p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                         p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                  FROM whiteboard_posts p
                  LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -882,7 +889,7 @@ impl SqliteStore {
         } else {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
-                        p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                        p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label, p.from_user,
                         p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at, p.notice_json
                  FROM whiteboard_posts p
                  LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
@@ -1795,6 +1802,7 @@ fn row_to_whiteboard_post(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardPo
         native_watermark: r.get("native_watermark"),
         author_seat_id: r.get("author_seat_id"),
         author_label: r.get("author_label"),
+        from_user: r.get("from_user"),
         content_md: r.get("content_md"),
         mention_seat_ids: serde_json::from_str(&mentions_raw)?,
         root_causal_id: r.get("root_causal_id"),

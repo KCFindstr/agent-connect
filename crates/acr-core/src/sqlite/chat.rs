@@ -996,16 +996,26 @@ impl SqliteStore {
                 WHERE c.thread_key = ?1 AND {visibility} ORDER BY c.seq DESC LIMIT ?6"
             )
         } else {
+            // The newest rows of every thread, each read from the end of `idx_chat_thread_seq`. The store
+            // has one connection, so ranking the whole table here would hold up everything else.
             format!(
-                "WITH visible AS (
-                    SELECT c.seq, ROW_NUMBER() OVER (PARTITION BY c.thread_key ORDER BY c.seq DESC) AS pos
-                    FROM chat_entries c
-                    JOIN seat_instances s ON s.seat_id = c.seat_id
-                    LEFT JOIN messages m ON m.id = c.id
-                    LEFT JOIN operations o ON o.op_id = c.operation_id
-                    WHERE ?1 IS NULL AND {visibility}
+                "WITH RECURSIVE threads(thread_key) AS (
+                    SELECT MIN(thread_key) FROM chat_entries WHERE ?1 IS NULL
+                    UNION ALL
+                    SELECT (SELECT MIN(n.thread_key) FROM chat_entries n WHERE n.thread_key > threads.thread_key)
+                    FROM threads WHERE threads.thread_key IS NOT NULL
+                ), visible AS MATERIALIZED (
+                    SELECT p.seq FROM threads JOIN chat_entries p ON p.seq IN (
+                        SELECT c.seq FROM chat_entries c
+                        JOIN seat_instances s ON s.seat_id = c.seat_id
+                        LEFT JOIN messages m ON m.id = c.id
+                        LEFT JOIN operations o ON o.op_id = c.operation_id
+                        WHERE c.thread_key = threads.thread_key AND {visibility}
+                        ORDER BY c.seq DESC LIMIT ?6
+                    )
+                    WHERE threads.thread_key IS NOT NULL
                 )
-                {chat_select} JOIN visible v ON v.seq = c.seq WHERE v.pos <= ?6 ORDER BY c.seq DESC"
+                {chat_select} WHERE c.seq IN (SELECT seq FROM visible) ORDER BY c.seq DESC"
             )
         };
         let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
@@ -1421,6 +1431,66 @@ mod tests {
         assert!(entries[1].id.starts_with("fork-handoff-"));
         assert!(entries[2].id.starts_with("seat-fork-"));
         assert!(!entries[3].id.starts_with("turn-error-"));
+    }
+
+    #[tokio::test]
+    async fn the_page_of_every_thread_matches_each_threads_own_page() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let request = |thread_key: Option<&str>| ChatHistoryRequest {
+            expected_daemon_epoch: store.daemon_epoch(),
+            thread_key: thread_key.map(Into::into),
+            before_seq: None,
+            limit: Some(3),
+        };
+        let empty = store.chat_history(&Principal::Desktop, request(None)).await;
+        assert!(empty.unwrap().threads.is_empty());
+
+        let now = Utc::now();
+        // Interleaved, so no thread's rows sit together in the table. "b" is longer than one page.
+        for (index, thread_key) in ["b", "a", "b", "c", "b", "b", "a", "b"].iter().enumerate() {
+            store
+                .write_chat_batch(
+                    &format!("op-{index}"),
+                    &mut [ChatEntry {
+                        id: format!("entry-{index}"),
+                        seq: 0,
+                        seat_id: "seat-claude-lead".into(),
+                        project_id: "proj-starter-guild".into(),
+                        thread_key: (*thread_key).into(),
+                        turn_id: format!("turn-{index}"),
+                        created_at: now,
+                        updated_at: now,
+                        rewound_at: None,
+                        turn_status: ChatTurnStatus::Completed,
+                        truncated: false,
+                        attachments: Vec::new(),
+                        content: ChatContent::Assistant {
+                            text: "hi".into(),
+                            author_label: "Claude".into(),
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let page = store.chat_history(&Principal::Desktop, request(None)).await;
+        let threads = page.unwrap().threads;
+        assert_eq!(threads.len(), 3);
+        for thread in &threads {
+            let own = store
+                .chat_history(&Principal::Desktop, request(Some(&thread.thread_key)))
+                .await
+                .unwrap();
+            assert_eq!(own.threads.len(), 1);
+            assert_eq!(
+                serde_json::to_value(thread).unwrap(),
+                serde_json::to_value(&own.threads[0]).unwrap()
+            );
+            assert_eq!(thread.next_cursor.is_some(), thread.thread_key == "b");
+        }
     }
 
     #[tokio::test]

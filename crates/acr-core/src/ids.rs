@@ -23,6 +23,7 @@ pub const FROZEN_WORLD_TOOL_NAMES: &[&str] = &[
     "world_message_agent",
     "world_ask_user",
     "world_read_mailbox",
+    "world_give_gift",
     "board_read",
     "board_list_tasks",
     "board_post",
@@ -61,6 +62,7 @@ pub const PREAPPROVED_WORLD_TOOL_NAMES: &[&str] = &[
     "world_message_agent",
     "world_ask_user",
     "world_read_mailbox",
+    "world_give_gift",
 ];
 
 /// Returns whether `tool_name` is one of the [`PREAPPROVED_WORLD_TOOL_NAMES`].
@@ -102,6 +104,7 @@ pub fn world_tool_arg_spec(tool_name: &str) -> &'static [(&'static str, WorldToo
             ("cursor", String),
             ("mark_read", Bool),
         ],
+        "world_give_gift" => &[("to_seat_id", String), ("gift", String), ("note", String)],
         "board_read" => &[("cursor", Integer), ("limit", Integer)],
         "board_list_tasks" => &[("status", String), ("include_archived", Bool)],
         "board_post" => &[("message", String), ("mention_seat_ids", StringArray)],

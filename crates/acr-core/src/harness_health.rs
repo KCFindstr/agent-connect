@@ -124,7 +124,12 @@ pub fn claude_quota_model(bucket: &str) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessModelOption {
-    #[serde(skip)]
+    /// The model an alias such as `opus` stands for right now, when the CLI says so.
+    #[serde(
+        rename = "resolvedModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub quota_model_slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub smart_approval: Option<crate::approval_modes::SmartApproval>,

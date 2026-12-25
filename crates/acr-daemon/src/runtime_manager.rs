@@ -43,6 +43,7 @@ use crate::chat::{broadcast_entry, ChatCapture};
 use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
 
+mod approvals;
 mod auto_wake;
 mod btw;
 mod forks;
@@ -152,8 +153,8 @@ pub struct RuntimeManager {
     /// `self.seats.write()` so invalidation registration and teardown finalization serialize
     /// without any concurrency window.
     invalidated_resume_connections: std::sync::Mutex<HashMap<String, std::time::Instant>>,
-    /// Single-flight + cooldown gate preventing burst `agy usage --json` requests.
-    agy_quota_refresh: Arc<std::sync::Mutex<AgyQuotaRefreshState>>,
+    /// Single-flight + cooldown gate preventing burst poll-based quota requests (`agy`, `grok`).
+    poll_quota_refresh: Arc<std::sync::Mutex<HashMap<HarnessKind, PollQuotaRefreshState>>>,
     /// In-memory fast-path gate avoiding DB work in `sweep_scheduled_wakes` when idle or off.
     scheduled_wake_gate: RwLock<auto_wake::ScheduledWakeGate>,
     /// Serializes full scheduled-wake passes (sweep, recompute all) so two passes never settle
@@ -172,17 +173,17 @@ pub struct RuntimeManager {
 }
 
 #[derive(Default)]
-struct AgyQuotaRefreshState {
+struct PollQuotaRefreshState {
     in_flight: bool,
     last_attempt: Option<std::time::Instant>,
     consecutive_failures: u32,
 }
 
-const AGY_QUOTA_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+const POLL_QUOTA_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn agy_quota_cooldown(consecutive_failures: u32) -> std::time::Duration {
+fn poll_quota_cooldown(consecutive_failures: u32) -> std::time::Duration {
     if consecutive_failures == 0 {
-        return AGY_QUOTA_REFRESH_COOLDOWN;
+        return POLL_QUOTA_REFRESH_COOLDOWN;
     }
     let shift = consecutive_failures.saturating_sub(1).min(3);
     let secs = 120u64.saturating_mul(1u64 << shift).min(900);
@@ -211,13 +212,17 @@ fn canonical_probe_quota_bucket(
     }
 }
 
-fn quota_holds(state: &AuthState) -> bool {
+fn quota_holds_at(state: &AuthState, now: chrono::DateTime<Utc>) -> bool {
     match state {
         AuthState::RateLimited { reset_at, .. } | AuthState::QuotaExhausted { reset_at, .. } => {
-            reset_at.is_none_or(|at| at > Utc::now())
+            reset_at.is_none_or(|at| at > now)
         }
         _ => false,
     }
+}
+
+fn quota_holds(state: &AuthState) -> bool {
+    quota_holds_at(state, Utc::now())
 }
 
 impl RuntimeManager {
@@ -258,7 +263,7 @@ impl RuntimeManager {
             seat_user_asleep: RwLock::new(HashMap::new()),
             pinned_sessions: Mutex::new(HashMap::new()),
             invalidated_resume_connections: std::sync::Mutex::new(HashMap::new()),
-            agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
+            poll_quota_refresh: Arc::new(std::sync::Mutex::new(HashMap::new())),
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
             scheduled_wake_pass: Mutex::new(()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
@@ -1584,8 +1589,7 @@ impl RuntimeManager {
         seat_id: &str,
     ) -> CoreResult<Vec<acr_core::policy::QueuedPrompt>> {
         let mut prompts = self.store.list_queued_prompts(principal, seat_id).await?;
-        let auth = self.seat_auth_state(seat_id).await;
-        if quota_holds(&auth) {
+        if self.is_seat_quota_held(seat_id).await {
             for prompt in &mut prompts {
                 if prompt.held.is_none() {
                     prompt.held = Some(acr_core::policy::PromptHold::UsageLimit);
@@ -1638,7 +1642,17 @@ impl RuntimeManager {
         };
         let fence = live.as_ref().map(|(_, fence, _, _, _)| fence);
         let target = fence.zip(turn_id.as_deref());
-        let held = quota_holds(&self.seat_auth_state(&seat).await);
+        self.sweep_expired_quota_holds_for_seat(&seat).await;
+        let quota_held = self.is_seat_quota_held(&seat).await;
+        // When no turn is live and the user explicitly retries a quota-held queued prompt (e.g.
+        // after using a reset card or enabling overage), allow a manual dispatch attempt if
+        // nothing else blocks the seat. Mid-turn steering still refuses while quota-held.
+        let manual_quota_retry = target.is_none() && quota_held;
+        let held = if manual_quota_retry {
+            false
+        } else {
+            quota_held
+        };
         let files_steerable = live
             .as_ref()
             .is_some_and(|(session, _, _, _, _)| session.prompt_steer_options().files);
@@ -1646,6 +1660,9 @@ impl RuntimeManager {
             .store
             .claim_prompt_steer_with_files(principal, operation_id, target, held, files_steerable)
             .await?;
+        if manual_quota_retry && matches!(claim, PromptSteerClaim::Report(Outcome::Started)) {
+            self.reflect_auth_state(&seat, &AuthState::Ok).await;
+        }
         let result: CoreResult<Outcome> = match (claim, live, turn_id) {
             (PromptSteerClaim::Report(outcome), _, _) => Ok(outcome),
             (
@@ -1943,14 +1960,157 @@ impl RuntimeManager {
         }
     }
 
+    async fn seat_quota_applies(
+        &self,
+        seat_id: &str,
+        auth: &AuthState,
+        now: chrono::DateTime<Utc>,
+    ) -> bool {
+        if !quota_holds_at(auth, now) {
+            return false;
+        }
+        let (AuthState::RateLimited { bucket, .. } | AuthState::QuotaExhausted { bucket, .. }) =
+            auth
+        else {
+            return false;
+        };
+        if !bucket.starts_with("model/") {
+            return true;
+        }
+        let Ok(seat) = self.store.get_seat(seat_id).await else {
+            return true;
+        };
+        let health = self.provider_smart_health.read().await;
+        let model = health
+            .get(&seat.harness)
+            .and_then(|h| h.quota_model(&seat.model_slug))
+            .or_else(|| (!seat.model_slug.is_empty()).then_some(seat.model_slug.as_str()));
+        model.is_none_or(|m| acr_core::harness_health::quota_bucket_applies(bucket, Some(m)))
+    }
+
+    pub(crate) async fn is_seat_quota_held(&self, seat_id: &str) -> bool {
+        let auth = self.seat_auth_state(seat_id).await;
+        self.seat_quota_applies(seat_id, &auth, Utc::now()).await
+    }
+
     pub(crate) async fn quota_held_seats(&self) -> Vec<SeatId> {
-        self.seats
+        let now = Utc::now();
+        let candidates: Vec<(SeatId, AuthState)> = self
+            .seats
             .read()
             .await
             .values()
-            .filter(|runtime| quota_holds(&runtime.auth_state))
-            .map(|runtime| runtime.seat_id.clone())
-            .collect()
+            .filter(|runtime| quota_holds_at(&runtime.auth_state, now))
+            .map(|runtime| (runtime.seat_id.clone(), runtime.auth_state.clone()))
+            .collect();
+        let mut held = Vec::with_capacity(candidates.len());
+        for (seat_id, auth) in candidates {
+            if self.seat_quota_applies(&seat_id, &auth, now).await {
+                held.push(seat_id);
+            }
+        }
+        held
+    }
+
+    pub(crate) async fn sweep_expired_quota_holds_for_seat(&self, seat_id: &str) {
+        let now = Utc::now();
+        let expired = matches!(
+            self.seat_auth_state(seat_id).await,
+            AuthState::RateLimited {
+                reset_at: Some(at),
+                ..
+            } | AuthState::QuotaExhausted {
+                reset_at: Some(at),
+                ..
+            } if at <= now
+        );
+        if expired {
+            self.reflect_auth_state(seat_id, &AuthState::Ok).await;
+        }
+    }
+
+    pub(crate) async fn reconcile_seat_model_auth(&self, seat_id: &str) {
+        let auth = self.seat_auth_state(seat_id).await;
+        if let AuthState::RateLimited { bucket, .. } | AuthState::QuotaExhausted { bucket, .. } =
+            &auth
+        {
+            if bucket.starts_with("model/")
+                && !self.seat_quota_applies(seat_id, &auth, Utc::now()).await
+            {
+                self.reflect_auth_state(seat_id, &AuthState::Ok).await;
+            }
+        }
+    }
+
+    /// Clears seats whose `RateLimited` / `QuotaExhausted` `reset_at` has elapsed, schedules a
+    /// backed-off health probe for any queued seat held without a known reset timestamp, and
+    /// returns the earliest upcoming quota wake deadline in epoch milliseconds.
+    async fn sweep_expired_quota_holds(self: &Arc<Self>) -> Option<i64> {
+        let now = Utc::now();
+        let mut expired = Vec::new();
+        let mut unbounded = Vec::new();
+        let mut next_due: Option<i64> = None;
+        {
+            let snapshots = self.seats.read().await;
+            for runtime in snapshots.values() {
+                match &runtime.auth_state {
+                    AuthState::RateLimited {
+                        reset_at: Some(at), ..
+                    }
+                    | AuthState::QuotaExhausted {
+                        reset_at: Some(at), ..
+                    } => {
+                        if *at <= now {
+                            expired.push(runtime.seat_id.clone());
+                        } else {
+                            let ms = at.timestamp_millis();
+                            next_due = Some(next_due.map_or(ms, |old| old.min(ms)));
+                        }
+                    }
+                    AuthState::RateLimited { reset_at: None, .. }
+                    | AuthState::QuotaExhausted { reset_at: None, .. } => {
+                        unbounded.push(runtime.seat_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for seat_id in expired {
+            self.reflect_auth_state(&seat_id, &AuthState::Ok).await;
+        }
+        for seat_id in unbounded {
+            let has_queued = self
+                .store
+                .list_queued_prompts(&acr_core::policy::Principal::Desktop, &seat_id)
+                .await
+                .is_ok_and(|prompts| !prompts.is_empty());
+            if !has_queued {
+                continue;
+            }
+            let Ok(seat) = self.store.get_seat(&seat_id).await else {
+                continue;
+            };
+            let Some(driver) = self.drivers.read().await.get(seat.harness) else {
+                continue;
+            };
+            let mut states = self.inbox_readiness.lock().await;
+            let probe = states.entry(seat.harness).or_default();
+            if !probe.checking && probe.next_probe.is_none_or(|at| at <= now) {
+                probe.checking = true;
+                let manager = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    let health = driver.probe_health().await;
+                    if let Some(manager) = manager.upgrade() {
+                        manager.update_inbox_readiness(&health).await;
+                    }
+                });
+            }
+            if let Some(at) = probe.next_probe.filter(|at| *at > now) {
+                let ms = at.timestamp_millis();
+                next_due = Some(next_due.map_or(ms, |old| old.min(ms)));
+            }
+        }
+        next_due
     }
 
     /// Spawns the supervised durable dispatch coordinator that claims committed `queued` operations
@@ -1973,6 +2133,10 @@ impl RuntimeManager {
                         tracing::error!(error = %join_err, "supervised turn task panicked or aborted");
                     }
                 }
+
+                // Clear any elapsed quota holds before claiming runnable queued prompts so prompts
+                // waiting on a reset resume immediately.
+                let next_quota = manager.sweep_expired_quota_holds().await;
 
                 // Drain all currently runnable durable queued operations concurrently across seats.
                 loop {
@@ -2033,11 +2197,10 @@ impl RuntimeManager {
                         None
                     }
                 };
-                let next_due = match (next_inbox, next_scheduled) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
-                };
+                let next_due = [next_quota, next_inbox, next_scheduled]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let sleep_ms = next_due
                     .map(|at| {
                         at.saturating_sub(Utc::now().timestamp_millis())
@@ -3249,6 +3412,8 @@ impl RuntimeManager {
                 }
             }
         }
+        // The session outlives a turn: a loss before this turn says nothing about its text.
+        channels.delta_loss.store(false, Ordering::Release);
         let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(100));
         chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut deltas_open = true;
@@ -3389,7 +3554,7 @@ impl RuntimeManager {
                         continue;
                     }
                     _ = chat_tick.tick() => {
-                        if channels.delta_loss.load(Ordering::Acquire) { chat.note_loss(); }
+                        if channels.delta_loss.swap(false, Ordering::AcqRel) { chat.note_loss(); }
                         chat.flush_live();
                         continue;
                     }
@@ -3503,189 +3668,10 @@ impl RuntimeManager {
                                 .await;
                         }
                     }
-                    DriverEvent::ApprovalRequested { payload } => {
-                        let mut hasher = Sha256::new();
-                        hasher.update(payload.canonical_payload.as_bytes());
-                        let digest = hex::encode(hasher.finalize());
-                        let payload_len =
-                            u32::try_from(payload.canonical_payload.len()).unwrap_or(u32::MAX);
-                        let allowed_choices: Vec<ApprovalChoice> =
-                            if payload.offered_choices.is_empty() {
-                                vec![ApprovalChoice::AllowOnce, ApprovalChoice::RejectOnce]
-                            } else {
-                                payload
-                                    .offered_choices
-                                    .iter()
-                                    .map(|o| o.normalized_choice)
-                                    .collect()
-                            };
-                        let app_id = format!("app-{}", Uuid::new_v4().simple());
-                        let now = Utc::now();
-                        let record = ApprovalRecord {
-                            approval_id: app_id.clone(),
-                            connection_id: fence.connection_id.clone(),
-                            seat_id: seat.seat_id.clone(),
-                            child_id: payload.child_id.clone(),
-                            daemon_epoch: fence.daemon_epoch,
-                            conn_gen: fence.conn_gen,
-                            native_request_id: match &payload.native_request_id {
-                                acr_core::ids::NativeRequestId::Int { value } => value.to_string(),
-                                acr_core::ids::NativeRequestId::Str { value } => value.clone(),
-                            },
-                            native_request_key: payload.native_request_id.clone(),
-                            thread_id: payload.thread_id.clone(),
-                            turn_id: payload.turn_id.clone(),
-                            item_id: payload.item_id.clone(),
-                            title: payload.title.clone(),
-                            canonical_payload: payload.canonical_payload.clone(),
-                            payload_byte_len: payload_len,
-                            canonical_action_digest: digest.clone(),
-                            cwd: payload.cwd.clone(),
-                            risk_class: payload.risk_class,
-                            allowed_choices,
-                            offered_choices: payload.offered_choices.clone(),
-                            questions: Vec::new(),
-                            request_payload: if let Some(plan) = payload.plan {
-                                PendingRequestPayload::Plan {
-                                    plan,
-                                    offered_choices: payload.offered_choices,
-                                }
-                            } else {
-                                PendingRequestPayload::ToolApproval {
-                                    canonical_payload: payload.canonical_payload,
-                                    payload_byte_len: payload_len,
-                                    canonical_action_digest: digest,
-                                    cwd: payload.cwd,
-                                    risk_class: payload.risk_class,
-                                    offered_choices: payload.offered_choices,
-                                }
-                            },
-                            decision_state: ApprovalDecisionState::Pending,
-                            delivery_state: ApprovalDeliveryState::NotSent,
-                            vendor_resolution: VendorResolutionState::Open,
-                            state: ApprovalState::Pending,
-                            chosen: None,
-                            decided_by: None,
-                            created_at: now,
-                            expires_at: payload.expires_at,
-                        };
-                        if self.store.record_pending_approval(&record).await.is_ok() {
-                            self.schedule_approval_deadline(&record);
-                            self.refresh_seat_pending_approvals(&seat.seat_id).await;
-                            record_and_broadcast_activity(
-                                &self.store,
-                                &self.events_tx,
-                                ActivityKind::ApprovalRequested,
-                                Some(&seat.project_id),
-                                Some(&seat.seat_id),
-                                "Approval requested",
-                                Some(app_id.clone()),
-                            )
-                            .await;
-                            let _ = self.events_tx.send(DaemonEvent::ApprovalRequested {
-                                approval_id: app_id,
-                                seat_id: seat.seat_id.clone(),
-                                title: payload.title,
-                            });
-                        }
-                    }
-                    DriverEvent::ApprovalResolvedExternally { native_request_id } => {
-                        if let Ok(resolved_ids) = self
-                            .store
-                            .mark_approval_resolved_by_vendor(
-                                &fence.connection_id,
-                                &native_request_id,
-                            )
-                            .await
-                        {
-                            if !resolved_ids.is_empty() {
-                                self.refresh_seat_pending_approvals(&seat.seat_id).await;
-                                // Publish each stored application `approval_id` (not native ID, P0-04).
-                                for app_id in resolved_ids {
-                                    record_and_broadcast_activity(
-                                        &self.store,
-                                        &self.events_tx,
-                                        ActivityKind::ApprovalResolved,
-                                        Some(&seat.project_id),
-                                        Some(&seat.seat_id),
-                                        "Approval resolved by harness",
-                                        Some(app_id.clone()),
-                                    )
-                                    .await;
-                                    let _ = self.events_tx.send(DaemonEvent::ApprovalResolved {
-                                        approval_id: app_id,
-                                        seat_id: seat.seat_id.clone(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    DriverEvent::UserInputRequested { payload } => {
-                        let canonical =
-                            serde_json::to_string(&payload.questions).unwrap_or_default();
-                        let mut hasher = Sha256::new();
-                        hasher.update(canonical.as_bytes());
-                        let digest = hex::encode(hasher.finalize());
-                        let app_id = format!("inp-{}", Uuid::new_v4().simple());
-                        let now = Utc::now();
-                        let record = ApprovalRecord {
-                            approval_id: app_id.clone(),
-                            connection_id: fence.connection_id.clone(),
-                            seat_id: seat.seat_id.clone(),
-                            child_id: payload.child_id.clone(),
-                            daemon_epoch: fence.daemon_epoch,
-                            conn_gen: fence.conn_gen,
-                            native_request_id: match &payload.native_request_id {
-                                acr_core::ids::NativeRequestId::Int { value } => value.to_string(),
-                                acr_core::ids::NativeRequestId::Str { value } => value.clone(),
-                            },
-                            native_request_key: payload.native_request_id.clone(),
-                            thread_id: payload.thread_id.clone(),
-                            turn_id: payload.turn_id.clone(),
-                            item_id: None,
-                            title: payload.title.clone(),
-                            canonical_payload: canonical.clone(),
-                            payload_byte_len: u32::try_from(canonical.len()).unwrap_or(u32::MAX),
-                            canonical_action_digest: digest,
-                            cwd: None,
-                            risk_class: ApprovalRiskClass::Low,
-                            allowed_choices: vec![
-                                ApprovalChoice::AllowOnce,
-                                ApprovalChoice::Cancel,
-                            ],
-                            offered_choices: Vec::new(),
-                            questions: payload.questions.clone(),
-                            request_payload: PendingRequestPayload::UserInputQuestions {
-                                questions: payload.questions,
-                            },
-                            decision_state: ApprovalDecisionState::Pending,
-                            delivery_state: ApprovalDeliveryState::NotSent,
-                            vendor_resolution: VendorResolutionState::Open,
-                            state: ApprovalState::Pending,
-                            chosen: None,
-                            decided_by: None,
-                            created_at: now,
-                            expires_at: payload.deadline_at,
-                        };
-                        if self.store.record_pending_approval(&record).await.is_ok() {
-                            self.schedule_approval_deadline(&record);
-                            self.refresh_seat_pending_approvals(&seat.seat_id).await;
-                            record_and_broadcast_activity(
-                                &self.store,
-                                &self.events_tx,
-                                ActivityKind::ApprovalRequested,
-                                Some(&seat.project_id),
-                                Some(&seat.seat_id),
-                                "Approval requested",
-                                Some(app_id.clone()),
-                            )
-                            .await;
-                            let _ = self.events_tx.send(DaemonEvent::ApprovalRequested {
-                                approval_id: app_id,
-                                seat_id: seat.seat_id.clone(),
-                                title: payload.title,
-                            });
-                        }
+                    event @ (DriverEvent::ApprovalRequested { .. }
+                    | DriverEvent::ApprovalResolvedExternally { .. }
+                    | DriverEvent::UserInputRequested { .. }) => {
+                        self.apply_approval_event(&seat, &fence, event).await;
                     }
                     DriverEvent::TurnAcknowledged {
                         client_request_id,
@@ -4076,31 +4062,17 @@ impl RuntimeManager {
                         account_id,
                         auth_state,
                     } => {
-                        if matches!(auth_state, AuthState::Expired { .. }) {
-                            self.record_cli_sign_out(&seat).await;
-                        }
-                        if let AuthState::RateLimited { bucket, .. }
-                        | AuthState::QuotaExhausted { bucket, .. } = &auth_state
-                        {
-                            let active_model = session.reported_model().await;
-                            if !acr_core::harness_health::quota_bucket_applies(
-                                bucket,
-                                active_model.as_deref().or(Some(&seat.model_slug)),
-                            ) {
-                                continue;
-                            }
-                        }
-                        self.set_account_auth_state(provider, account_id, auth_state.clone())
-                            .await;
-                        self.reflect_auth_state(&seat.seat_id, &auth_state).await;
-                        self.notify_dispatch();
+                        self.apply_auth_state_event(
+                            &seat,
+                            &session,
+                            provider,
+                            account_id,
+                            auth_state,
+                        )
+                        .await;
                     }
                     DriverEvent::AccountQuotaUpdated { quota } => {
-                        if self.store.upsert_account_quota(&quota).await.is_ok() {
-                            let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
-                                ledger: "account_quotas".to_string(),
-                            });
-                        }
+                        self.apply_account_quota_event(quota).await;
                     }
                     DriverEvent::CommandCatalogDiscovered { entries } => {
                         self.update_cli_catalog(&seat.seat_id, trust_profile, &cwd, entries)
@@ -4144,7 +4116,7 @@ impl RuntimeManager {
             &mut channels.snapshots,
             active_turn_id.as_deref(),
         );
-        if channels.delta_loss.load(Ordering::Acquire) {
+        if channels.delta_loss.swap(false, Ordering::AcqRel) {
             chat.note_loss();
         }
         chat.finish(
@@ -5438,13 +5410,13 @@ impl RuntimeManager {
                 Some("DRIVER_UNAVAILABLE".into()),
             );
         };
-        if harness == HarnessKind::Acp {
-            // Never invoke `agy usage --json` unless auth is confirmed SignedIn.
+        if matches!(harness, HarnessKind::Acp | HarnessKind::Grok) {
+            // Never invoke poll-based ACP usage probes unless auth is confirmed SignedIn.
             let cached_auth = self
                 .provider_smart_health
                 .read()
                 .await
-                .get(&HarnessKind::Acp)
+                .get(&harness)
                 .map(|health| health.auth);
             match cached_auth {
                 Some(HarnessAuth::SignedOut) => {
@@ -5528,9 +5500,10 @@ impl RuntimeManager {
                 )
                 .await
                 .unwrap_or(false)
-                    && item.harness == HarnessKind::Acp
+                    && matches!(item.harness, HarnessKind::Acp | HarnessKind::Grok)
                 {
-                    if let Ok(mut gate) = self.agy_quota_refresh.lock() {
+                    if let Ok(mut gates) = self.poll_quota_refresh.lock() {
+                        let gate = gates.entry(item.harness).or_default();
                         gate.last_attempt = Some(std::time::Instant::now());
                         gate.consecutive_failures = 0;
                     }
@@ -5564,16 +5537,66 @@ impl RuntimeManager {
         health
     }
 
+    pub(super) async fn apply_auth_state_event(
+        &self,
+        seat: &SeatInstance,
+        session: &Arc<dyn DriverSession>,
+        provider: String,
+        account_id: String,
+        auth_state: AuthState,
+    ) {
+        if matches!(auth_state, AuthState::Expired { .. }) {
+            self.record_cli_sign_out(seat).await;
+        }
+        if let AuthState::RateLimited { bucket, .. } | AuthState::QuotaExhausted { bucket, .. } =
+            &auth_state
+        {
+            let active_model = session.reported_model().await;
+            if !acr_core::harness_health::quota_bucket_applies(
+                bucket,
+                active_model.as_deref().or(Some(&seat.model_slug)),
+            ) {
+                return;
+            }
+        }
+        self.set_account_auth_state(provider, account_id, auth_state.clone())
+            .await;
+        self.reflect_auth_state(&seat.seat_id, &auth_state).await;
+        self.notify_dispatch();
+    }
+
+    pub(super) async fn apply_account_quota_event(
+        &self,
+        quota: acr_core::ledgers::AccountQuotaRecord,
+    ) {
+        if self.store.upsert_account_quota(&quota).await.is_ok() {
+            let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
+                ledger: "account_quotas".to_string(),
+            });
+        }
+    }
+
     async fn reflect_auth_state(&self, seat_id: &str, auth: &AuthState) {
-        let mut snapshots = self.seats.write().await;
-        if let Some(snapshot) = snapshots.get_mut(seat_id) {
-            if snapshot.auth_state != *auth {
-                snapshot.auth_state = auth.clone();
-                snapshot.updated_at = Utc::now();
-                let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
-                    seat_id: seat_id.to_owned(),
-                    derived_animation: snapshot.derived_animation,
-                });
+        let changed = {
+            let mut snapshots = self.seats.write().await;
+            snapshots.get_mut(seat_id).and_then(|snapshot| {
+                if snapshot.auth_state != *auth {
+                    snapshot.auth_state = auth.clone();
+                    snapshot.updated_at = Utc::now();
+                    Some(snapshot.derived_animation)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(derived_animation) = changed {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id: seat_id.to_owned(),
+                derived_animation,
+            });
+            self.refresh_prompt_queue(seat_id).await;
+            if !quota_holds(auth) {
+                self.notify_dispatch();
             }
         }
     }
@@ -5587,29 +5610,31 @@ impl RuntimeManager {
             .unwrap_or_default()
     }
 
-    /// Schedules at most one background `agy usage --json` refresh per cooldown window so rapid
-    /// turns never trigger request bursts while keeping Agy's quota ring up to date.
-    async fn schedule_agy_quota_refresh(&self) {
+    /// Schedules at most one background poll-based quota refresh (`agy usage --json` or
+    /// `grok` `_x.ai/billing`) per cooldown window per harness so rapid turns never trigger
+    /// request bursts while keeping the quota ledger up to date.
+    async fn schedule_poll_quota_refresh(&self, harness: HarnessKind) {
         if self
             .provider_smart_health
             .read()
             .await
-            .get(&HarnessKind::Acp)
+            .get(&harness)
             .is_some_and(|health| health.auth == acr_core::harness_health::HarnessAuth::SignedOut)
         {
             return;
         }
         let now = std::time::Instant::now();
         {
-            let Ok(mut gate) = self.agy_quota_refresh.lock() else {
+            let Ok(mut gates) = self.poll_quota_refresh.lock() else {
                 return;
             };
+            let gate = gates.entry(harness).or_default();
             if gate.in_flight {
                 return;
             }
             if let Some(last) = gate.last_attempt {
                 if now.saturating_duration_since(last)
-                    < agy_quota_cooldown(gate.consecutive_failures)
+                    < poll_quota_cooldown(gate.consecutive_failures)
                 {
                     return;
                 }
@@ -5618,28 +5643,31 @@ impl RuntimeManager {
             gate.last_attempt = Some(now);
         }
 
-        let driver = self.drivers.read().await.get(HarnessKind::Acp);
+        let driver = self.drivers.read().await.get(harness);
         let Some(driver) = driver else {
-            if let Ok(mut gate) = self.agy_quota_refresh.lock() {
-                gate.in_flight = false;
+            if let Ok(mut gates) = self.poll_quota_refresh.lock() {
+                if let Some(gate) = gates.get_mut(&harness) {
+                    gate.in_flight = false;
+                }
             }
             return;
         };
 
         let store = self.store.clone();
         let events_tx = self.events_tx.clone();
-        let gate = Arc::clone(&self.agy_quota_refresh);
+        let gates = Arc::clone(&self.poll_quota_refresh);
         tokio::spawn(async move {
             let snapshot = driver.read_provider_usage().await;
             let wrote_any = crate::history::record_provider_usage_windows(
                 &store,
                 &events_tx,
-                HarnessKind::Acp,
+                harness,
                 &snapshot,
             )
             .await
             .unwrap_or(false);
-            if let Ok(mut state) = gate.lock() {
+            if let Ok(mut map) = gates.lock() {
+                let state = map.entry(harness).or_default();
                 state.in_flight = false;
                 state.last_attempt = Some(std::time::Instant::now());
                 if wrote_any {
@@ -5654,19 +5682,29 @@ impl RuntimeManager {
     /// A finished turn proves the CLI is signed in, also when the next probe cannot tell. It clears
     /// the sign-out on this CLI's account and on each of its seats, and no other state.
     async fn record_cli_turn_completed(&self, seat: &SeatInstance) {
-        if seat.harness == HarnessKind::Acp {
-            self.schedule_agy_quota_refresh().await;
+        if matches!(seat.harness, HarnessKind::Acp | HarnessKind::Grok) {
+            self.schedule_poll_quota_refresh(seat.harness).await;
         }
         self.inbox_launch_retry.lock().await.remove(&seat.seat_id);
         if let Some(probe) = self.inbox_readiness.lock().await.get_mut(&seat.harness) {
             probe.turn_succeeded();
         }
         use crate::harness_health::{is_signed_out, local_auth_key};
+        let now = Utc::now();
         if matches!(
             self.seat_auth_state(&seat.seat_id).await,
             AuthState::Unknown
                 | AuthState::RateLimited { reset_at: None, .. }
                 | AuthState::QuotaExhausted { reset_at: None, .. }
+        ) || matches!(
+            self.seat_auth_state(&seat.seat_id).await,
+            AuthState::RateLimited {
+                reset_at: Some(at),
+                ..
+            } | AuthState::QuotaExhausted {
+                reset_at: Some(at),
+                ..
+            } if at <= now
         ) {
             self.reflect_auth_state(&seat.seat_id, &AuthState::Ok).await;
         }
@@ -7996,6 +8034,7 @@ mod prompt_assembly_tests {
             id: "msg-1".into(),
             target_seat_id: "seat-1".into(),
             from_seat_id: Some("seat-2".into()),
+            from_user: false,
             sender_name: "Codex".into(),
             kind: InboxKind::Notify,
             text: "Tests pass".into(),
@@ -8057,6 +8096,7 @@ mod prompt_assembly_tests {
             id: "msg-2".into(),
             target_seat_id: "seat-1".into(),
             from_seat_id: None,
+            from_user: true,
             sender_name: "Guild Master".into(),
             kind: InboxKind::Handoff,
             text: "Assigned whiteboard tasks".into(),
@@ -8659,5 +8699,141 @@ mod coin_activity_tests {
             .unwrap();
         assert!(activity.turn_running, "a lead turn still mints as the lead");
         assert!(activity.running_children.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod quota_hold_recovery_tests {
+    use super::*;
+    use acr_core::commands::PromptInputEnvelope;
+    use acr_core::domain::DispatchTarget;
+    use acr_core::policy::{
+        OperationAdmissionRequest, PromptDelivery, PromptHold, PromptQueueOutcome,
+        SetSeatModelRequest,
+    };
+
+    #[tokio::test]
+    async fn quota_held_admission_queues_and_recovers_on_reset_or_model_switch() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let runtime = daemon.runtime();
+        let epoch = daemon.daemon_epoch();
+        let seat_id = "seat-claude-lead";
+        let seat = daemon.store().get_seat(seat_id).await.unwrap();
+        runtime.reflect_managed_seat(&seat).await;
+
+        // 1. Active future rate limit marks fresh user prompts as Queued + UsageLimit.
+        let future_reset = Utc::now() + chrono::Duration::minutes(30);
+        runtime
+            .reflect_auth_state(
+                seat_id,
+                &AuthState::RateLimited {
+                    bucket: "five_hour".into(),
+                    reset_at: Some(future_reset),
+                },
+            )
+            .await;
+        let ack = daemon
+            .admit_operation(
+                &Principal::Desktop,
+                OperationAdmissionRequest {
+                    client_request_id: "req-quota-held-1".into(),
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: "Queue while rate limited".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    target: DispatchTarget::Seat {
+                        seat_id: seat_id.into(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack.delivery, PromptDelivery::Queued);
+        assert_eq!(ack.queue_position, Some(1));
+        let queued = daemon
+            .list_queued_prompts(&Principal::Desktop, seat_id)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].held, Some(PromptHold::UsageLimit));
+        // An explicit manual retry on an idle quota-held seat clears the cached limit and starts it.
+        assert_eq!(
+            daemon
+                .steer_queued_prompt(&Principal::Desktop, &ack.operation_id, epoch)
+                .await
+                .unwrap(),
+            PromptQueueOutcome::Started
+        );
+        assert_eq!(runtime.seat_auth_state(seat_id).await, AuthState::Ok);
+        let queued = daemon
+            .list_queued_prompts(&Principal::Desktop, seat_id)
+            .await
+            .unwrap();
+        assert_eq!(queued[0].held, None);
+
+        // 2. Once reset_at elapses, sweeping clears auth_state to Ok and removes UsageLimit hold.
+        let elapsed_reset = Utc::now() - chrono::Duration::seconds(1);
+        runtime
+            .reflect_auth_state(
+                seat_id,
+                &AuthState::RateLimited {
+                    bucket: "five_hour".into(),
+                    reset_at: Some(elapsed_reset),
+                },
+            )
+            .await;
+        let _ = runtime.sweep_expired_quota_holds().await;
+        assert_eq!(runtime.seat_auth_state(seat_id).await, AuthState::Ok);
+        let queued = daemon
+            .list_queued_prompts(&Principal::Desktop, seat_id)
+            .await
+            .unwrap();
+        assert_eq!(queued[0].held, None);
+
+        // 3. Model-scoped limit clears immediately when the user switches to an unaffected model.
+        daemon
+            .set_seat_model(
+                &Principal::Desktop,
+                seat_id,
+                SetSeatModelRequest {
+                    expected_daemon_epoch: epoch,
+                    model_id: "claude-sonnet-5".into(),
+                    effort: None,
+                },
+            )
+            .await
+            .unwrap();
+        runtime
+            .reflect_auth_state(
+                seat_id,
+                &AuthState::QuotaExhausted {
+                    bucket: "model/sonnet/seven_day_sonnet".into(),
+                    reset_at: Some(future_reset),
+                },
+            )
+            .await;
+        assert!(runtime.is_seat_quota_held(seat_id).await);
+        daemon
+            .set_seat_model(
+                &Principal::Desktop,
+                seat_id,
+                SetSeatModelRequest {
+                    expected_daemon_epoch: epoch,
+                    model_id: "claude-opus-5".into(),
+                    effort: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.seat_auth_state(seat_id).await, AuthState::Ok);
+        assert!(!runtime.is_seat_quota_held(seat_id).await);
+
+        daemon.graceful_shutdown().await.unwrap();
     }
 }

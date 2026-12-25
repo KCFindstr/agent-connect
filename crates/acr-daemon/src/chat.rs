@@ -140,7 +140,9 @@ impl AssistantText {
             return (redact_assistant(text, *truncated), *truncated);
         }
         let mut text = String::new();
-        let mut truncated = loss || self.bounded;
+        // A final snapshot carries the whole text, so a dropped live update cannot have cut it.
+        let complete = !self.parts.is_empty() && self.parts.iter().all(|part| part.final_item);
+        let mut truncated = self.bounded || (loss && !complete);
         for part in &self.parts {
             if !text.is_empty() && part.item_id.is_some() {
                 truncated |= append_bounded_text(&mut text, "\n\n", CHAT_TEXT_BYTES);
@@ -374,6 +376,7 @@ impl ChatCapture {
         }
     }
 
+    /// Some live text of this turn was dropped. Only text without a final snapshot can miss it.
     pub(crate) fn note_loss(&mut self) {
         if !self.loss {
             self.loss = true;
@@ -976,12 +979,30 @@ impl ChatCapture {
         }) {
             return;
         }
-        if !self.ensure_capacity(true) {
-            return;
-        }
         let (safe_text, truncated) = bounded_chat_text(trimmed, 2048);
         let safe_text = safe_text.trim().to_owned();
         if safe_text.is_empty() {
+            return;
+        }
+        // Claude sends an API error (a usage limit, an unknown model) as a reply, then again as the
+        // failed result. Keep one row: the reply becomes the error, unless it was already saved.
+        if let Some(index) = latest_visible_in_turn(&self.entries, &thread_key, &turn_id) {
+            let captured = &mut self.entries[index];
+            if matches!(captured.key, EntryKey::Assistant(_))
+                && bounded_chat_text(&captured.assistant.render(false, false).0, 2048)
+                    .0
+                    .trim()
+                    == safe_text
+            {
+                if !captured.persisted {
+                    captured.key = EntryKey::Error;
+                    captured.entry.id = format!("turn-error-{}", Uuid::new_v4());
+                }
+                settle(captured, status);
+                return;
+            }
+        }
+        if !self.ensure_capacity(true) {
             return;
         }
         let mut assistant = AssistantText::default();
@@ -1404,8 +1425,6 @@ fn snapshot_one(captured: &mut CapturedEntry, loss: bool) -> ChatEntry {
         );
         *text = rendered;
         entry.truncated = truncated;
-    } else {
-        entry.truncated |= loss;
     }
     entry
 }
@@ -1529,7 +1548,13 @@ mod tests {
             assistant.render(false, false),
             ("prefix and first result\n\nsecond result".into(), false)
         );
-        assert!(assistant.render(true, false).1);
+        assert!(
+            !assistant.render(true, false).1,
+            "a final snapshot is complete even when live text was dropped"
+        );
+        let mut live_only = AssistantText::default();
+        live_only.apply(None, "no snapshot follows", false, false);
+        assert!(live_only.render(true, false).1);
         assistant.apply(None, &"abc ? ".repeat(CHAT_TEXT_BYTES), true, false);
         let (text, truncated) = assistant.render(false, false);
         assert!(truncated);
@@ -1570,6 +1595,57 @@ mod tests {
             emitted_at: Utc::now(),
             event,
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_live_text_marks_only_replies_without_a_final_snapshot() {
+        let (mut capture, fence, _) = make_capture().await;
+        let delta = |item: &str, text: &str| {
+            fenced(
+                &fence,
+                DriverEvent::AssistantDelta {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    item_id: Some(item.into()),
+                    text_delta: text.into(),
+                },
+            )
+        };
+        capture.ingest(delta("a", "Half"), Some("t1"));
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::ToolStarted {
+                    turn_id: "t1".into(),
+                    child_id: None,
+                    tool_call_id: "call-1".into(),
+                    tool_name: "run_command".into(),
+                    input: serde_json::json!({ "cmd": "ls" }),
+                    category: Some("command".into()),
+                    parsed_command: None,
+                },
+            ),
+            Some("t1"),
+        );
+        capture.note_loss();
+        capture.ingest(
+            fenced(
+                &fence,
+                DriverEvent::AssistantSnapshot {
+                    turn_id: "t1".into(),
+                    item_id: Some("a".into()),
+                    text: "Half and the rest".into(),
+                    truncated: false,
+                },
+            ),
+            Some("t1"),
+        );
+        capture.ingest(delta("b", "Only live text"), Some("t1"));
+        let marks: Vec<bool> = snapshot_entries(&mut capture.entries, capture.loss, true)
+            .iter()
+            .map(|entry| entry.truncated)
+            .collect();
+        assert_eq!(marks, [false, false, true]);
     }
 
     #[tokio::test]
@@ -2002,6 +2078,59 @@ mod tests {
                     && text.contains("[REDACTED]")
                     && !text.contains("sk-1234567890")
         ));
+    }
+
+    #[tokio::test]
+    async fn an_api_error_repeated_as_the_result_shows_once() {
+        let limit = "You've hit your 5-hour limit · resets 9:10pm (America/Los_Angeles)";
+        let reply = |item: &str, text: &str| DriverEvent::AssistantSnapshot {
+            turn_id: "turn-limit".into(),
+            item_id: Some(item.into()),
+            text: text.into(),
+            truncated: false,
+        };
+        let failed = |message: &str| TurnOutcome::Failed {
+            error_message: message.into(),
+        };
+        let rows = |capture: &mut ChatCapture| {
+            snapshot_entries(&mut capture.entries, false, true)
+                .into_iter()
+                .map(|entry| {
+                    let ChatContent::Assistant { text, .. } = entry.content else {
+                        panic!("unexpected row {:?}", entry.id)
+                    };
+                    assert_eq!(entry.turn_status, ChatTurnStatus::Failed);
+                    (entry.id.starts_with("turn-error-"), text)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The reply before it stays, and the repeated text is one error row.
+        let (mut capture, fence, _store) = make_capture().await;
+        for event in [reply("m1", "Working on it"), reply("m2", limit)] {
+            capture.ingest(fenced(&fence, event), Some("turn-limit"));
+        }
+        capture.settle_turn(&ThreadScope::Lead, EventOrigin::LiveTurn, "turn-limit", &failed(limit));
+        assert_eq!(
+            rows(&mut capture),
+            [(false, "Working on it".to_owned()), (true, limit.to_owned())]
+        );
+
+        // A reply that was already saved keeps its row and is not repeated.
+        let (mut capture, fence, _store) = make_capture().await;
+        capture.ingest(fenced(&fence, reply("m2", limit)), Some("turn-limit"));
+        snapshot_entries(&mut capture.entries, false, false);
+        capture.settle_turn(&ThreadScope::Lead, EventOrigin::LiveTurn, "turn-limit", &failed(limit));
+        assert_eq!(rows(&mut capture), [(false, limit.to_owned())]);
+
+        // A different error says something new, so both stay.
+        let (mut capture, fence, _store) = make_capture().await;
+        capture.ingest(fenced(&fence, reply("m2", limit)), Some("turn-limit"));
+        capture.settle_turn(&ThreadScope::Lead, EventOrigin::LiveTurn, "turn-limit", &failed("claude exited"));
+        assert_eq!(
+            rows(&mut capture),
+            [(false, limit.to_owned()), (true, "claude exited".to_owned())]
+        );
     }
 
     #[tokio::test]

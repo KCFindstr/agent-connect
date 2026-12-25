@@ -317,7 +317,9 @@ impl SqliteStore {
         let priority = priority_front(&mut tx, &seat).await?;
         sqlx::query("UPDATE seat_instances SET user_paused = 0 WHERE seat_id = ? AND lifecycle_state = 'active'")
             .bind(&seat).execute(&mut *tx).await.map_err(storage)?;
-        let steer_into = if let Some((fence, turn)) = live.filter(|_| !separate_turn) {
+        let steer_into = if let Some((fence, turn)) =
+            live.filter(|_| !separate_turn && !externally_held)
+        {
             sqlx::query_scalar::<_, String>(
                 "SELECT op_id FROM operations WHERE seat_id = ? AND daemon_epoch = ?
                  AND connection_id = ? AND conn_gen = ? AND harness_turn_id = ?

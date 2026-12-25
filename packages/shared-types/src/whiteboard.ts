@@ -6,7 +6,7 @@ import type {
   SeatId,
   TaskId,
 } from "./ids";
-import type { TreatKind } from "./coins";
+import type { GiftKind, TreatKind } from "./coins";
 
 export type WhiteboardChannel = "guild" | "native_projection";
 
@@ -19,15 +19,17 @@ export interface WhiteboardNoticeMetadata {
   /** `treat_received` / `headpat_received`. */
   treatId?: string;
   treatKind?: TreatKind;
-  /** Treat coin value (`0` for a headpat). */
+  /** Coins that went to the purse (`0` for a headpat, a drink or a snack). */
   coins?: number;
-  /** The user's optional note on a treat. */
+  /** The giver's optional note on a treat or gift. */
   note?: string | null;
   /** `peer_gift_received`. */
   senderSeatId?: string;
   senderName?: string;
+  /** Missing on gifts from before agents chose them, which were snacks. */
+  giftKind?: GiftKind;
   outingId?: string;
-  /** Gift: the snack bar / cafe object; arcade: the arcade machine object. */
+  /** The arcade machine. */
   objectId?: string;
   /** `arcade_record`. */
   score?: number;

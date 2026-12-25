@@ -81,7 +81,7 @@
   1. `account_quotas` 与 `quota_history`：服务商回报的账户额度窗口（如 5 小时 / 7 天额度）。
   2. `usage_samples`：按轮次去重的 Token 与已上报 USD 费用增量（结合 `__watermark__` 累计水位基线）。
   3. `session_context_metrics`：按 `(daemon_epoch, conn_gen)` 隔离的实时上下文窗口占用。
-- **公会金币（`crates/acr-daemon/src/coins.rs`、`crates/acr-core/src/sqlite/coins.rs`）**：守护进程的 `CoinEngine` 每秒为运行中的轮次铸造 1 枚金币，每个运行中的子代理再加 1 枚（等待审批、排队提示词、空闲席位、电脑睡眠以及 10 分钟无输出均不计），存入「金币铸造机」托盘（`coin_mint_tray`）。计数在轮次结束时保存，且至多每分钟保存一次。收取的金币计入 `coin_accounts` 中的公会余额，每次余额变动都写入一行 `coin_entries`。付费家具在建造模式的同一事务中按件购买（`furniture_ownership`；撤销即退款）。代理在轮次结束时领取零花钱，用于空闲外出（咖啡、零食、礼物、街机；最高分存于 `arcade_scores`），公会会长也可以投喂代理（`treats`）。数值统一存放在 `packages/shared-types/src/coinEconomy.json`，Rust 通过 `include_str!` 读取。
+- **公会金币（`crates/acr-daemon/src/coins.rs`、`crates/acr-core/src/sqlite/coins.rs`）**：守护进程的 `CoinEngine` 每秒为运行中的轮次铸造 1 枚金币，每个运行中的子代理再加 1 枚（等待审批、排队提示词、空闲席位、电脑睡眠以及 10 分钟无输出均不计），存入「金币铸造机」托盘（`coin_mint_tray`）。计数在轮次结束时保存，且至多每分钟保存一次。收取的金币计入 `coin_accounts` 中的公会余额，每次余额变动都写入一行 `coin_entries`。付费家具在建造模式的同一事务中按件购买（`furniture_ownership`；撤销即退款）。代理在轮次结束时领取零花钱，用于守护进程安排的空闲外出（咖啡、零食、街机；最高分存于 `arcade_scores`），以及自己决定送给同伴的礼物（`world_give_gift`）。公会会长也可以投喂代理（`treats`）。数值统一存放在 `packages/shared-types/src/coinEconomy.json`，Rust 通过 `include_str!` 读取。
 
 ### 五个正交运行时维度
 
@@ -166,7 +166,7 @@
 - **macOS / Linux**：Unix Domain Socket（父目录 `0700`、套接字 `0600`）与内核对端凭据校验（`SO_PEERCRED` / `LOCAL_PEERPID`）。
 - **主体隔离**：握手后按身份严格隔离为 `SeatMcp`（`acr mcp serve`，带一次性引导随机码）或 `LocalUser`（`acr doctor`、`layout`、`companion`、`world`、`board`、`stats`）。
 
-### 冻结的 19 个扁平结构工具（`crates/acr-daemon/src/mcp_tools.rs`）
+### 冻结的 20 个扁平结构工具（`crates/acr-daemon/src/mcp_tools.rs`）
 
 所有工具采用扁平 JSON Schema（零 `$ref`、`anyOf`、`oneOf`），完整名称 `mcp__acr_world__<name>` 严格小于 64 字符：
 
@@ -176,8 +176,10 @@
   - `world_message_agent`（`notify`、`ask`、`handoff`、`answer`）、`world_ask_user`（非敏感交互提问兜底）
 - **信箱（只读，不会移动角色）**：
   - `world_read_mailbox`：非紧急通知（点心、摸摸头、同伴礼物、街机纪录），绝不会唤醒代理。只要还有未读通知，每次 `acr_world` 回复末尾都会附一行未读提醒（结构化内容中为 `mailbox_unread`）。
+  - `world_give_gift`：生活模式的代理用自己的钱包给同项目的同伴送摸摸头、咖啡、点心、蜂蜜司康、魔力芭菲或 MVP 奖杯。付款与信箱通知在同一事务中完成，走到对方工位只是演出。
 - **项目公会白板（调用时执行策略校验）**：
   - `board_read`、`board_list_tasks`、`board_post`、`board_create_task`、`board_claim_task`、`board_update_task`、`board_pin_artifact`、`board_list_artifacts`、`board_read_artifact`
+  - `board_read` 会给用户亲自写的留言标上 `fromUser: true`，其余留言都是来自代理的不可信文本。用户交接的任务不带此标记，因为代理也能修改任务内容。
 
 每个席位均设有速率限制桶（`world_speak`：8 次/分、突发 3；`world_ask_user`：4 次/分、突发 2；`world_emote`：12 次/分、突发 4；`world_move_to`：6 次/分、突发 2）。跨项目可见性与通信受 `GuildSettings.scopeAgentsToProjects`（默认开启）、每项目唤醒限流桶（`agentWakes`、`agentTurnsPerMinute`、`wakeDebounceSeconds`）与因果链追踪约束。
 

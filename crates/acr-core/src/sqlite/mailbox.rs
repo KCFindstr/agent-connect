@@ -295,6 +295,7 @@ pub(super) async fn deliver_notice_tx(
         native_watermark: None,
         author_seat_id: None,
         author_label: NOTICE_AUTHOR_LABEL.to_owned(),
+        from_user: false,
         content_md: text.content_md,
         mention_seat_ids: Vec::new(),
         root_causal_id: None,

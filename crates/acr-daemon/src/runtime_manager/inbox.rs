@@ -7,9 +7,9 @@ use acr_core::sqlite::inbox::{DeliveryWindow, InboxSeat, WakeAdmission};
 #[derive(Default)]
 pub(super) struct InboxReadiness {
     ready: Option<bool>,
-    checking: bool,
+    pub(super) checking: bool,
     failures: u32,
-    next_probe: Option<chrono::DateTime<Utc>>,
+    pub(super) next_probe: Option<chrono::DateTime<Utc>>,
 }
 
 pub(super) struct InboxLaunchRetry {

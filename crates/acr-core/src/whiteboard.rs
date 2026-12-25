@@ -26,6 +26,9 @@ pub struct WhiteboardPost {
     pub native_watermark: Option<String>,
     pub author_seat_id: Option<SeatId>,
     pub author_label: String,
+    /// The user wrote this post. A post whose author is unknown does not have it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_user: bool,
     pub content_md: String,
     pub mention_seat_ids: Vec<SeatId>,
     pub root_causal_id: Option<RootCausalId>,

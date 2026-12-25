@@ -258,6 +258,7 @@ pub(super) async fn inbox_has_room(conn: &mut SqliteConnection, target: &str) ->
 pub(super) struct NewInboxMessage<'a> {
     pub epoch: crate::ids::DaemonEpoch,
     pub project: &'a str,
+    /// The sending agent; `None` for the user.
     pub sender: Option<&'a str>,
     pub name: &'a str,
     pub text: &'a str,
@@ -292,12 +293,13 @@ impl NewInboxMessage<'_> {
             }
             let row = sqlx::query(
                 "INSERT OR IGNORE INTO agent_inbox
-                 (id, target_seat_id, from_seat_id, sender_name, kind, text, post_id, root_id, depth, created_at_ms, wait_reason, drop_reason)
-                 SELECT ?, s.seat_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                 (id, target_seat_id, from_seat_id, from_user, sender_name, kind, text, post_id, root_id, depth, created_at_ms, wait_reason, drop_reason)
+                 SELECT ?, s.seat_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                  FROM seat_instances s WHERE s.seat_id = ? AND s.project_id = ?
                  RETURNING *",
             )
-            .bind(Uuid::new_v4().to_string()).bind(self.sender).bind(clean_peer_text(self.name, 120))
+            .bind(Uuid::new_v4().to_string()).bind(self.sender).bind(self.sender.is_none())
+            .bind(clean_peer_text(self.name, 120))
             .bind(enum_str(&self.kind)?).bind(&text).bind(self.post).bind(self.root)
             .bind(self.depth).bind(self.now.timestamp_millis())
             .bind(if stopped { "next_turn" } else { "debounce" })
@@ -462,6 +464,7 @@ fn inbox_item(row: &sqlx::sqlite::SqliteRow) -> CoreResult<InboxItem> {
         id: row.get("id"),
         target_seat_id: row.get("target_seat_id"),
         from_seat_id: row.get("from_seat_id"),
+        from_user: row.get("from_user"),
         sender_name: row.get("sender_name"),
         kind: parse_enum(row.get("kind"))?,
         text: row.get("text"),
@@ -1636,7 +1639,7 @@ async fn deliver(
 ) -> CoreResult<Vec<InboxItem>> {
     let steer = state == InboxState::Steered;
     let rows = sqlx::query(
-        "SELECT i.id, i.target_seat_id, i.from_seat_id,
+        "SELECT i.id, i.target_seat_id, i.from_seat_id, i.from_user,
                 COALESCE(sender.display_name, i.sender_name) AS sender_name,
                 i.kind, i.text, i.post_id, i.root_id, i.depth, i.created_at_ms,
                 i.state, i.delivered_at_ms, i.delivered_op_id, i.drop_reason

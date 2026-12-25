@@ -1992,6 +1992,11 @@ async fn campus_scope_follows_the_guild_setting() {
     let own = fixture.tool("world_list_agents", json!({})).await;
     let listed = own.structured_content["agents"].as_array().unwrap();
     assert!(listed.iter().all(|agent| agent["seatId"] != OTHER_SEAT));
+    // The caller can tell itself from its teammates.
+    assert!(listed.iter().any(|agent| agent["self"] == true));
+    assert!(listed
+        .iter()
+        .all(|agent| (agent["seatId"] == CLAUDE) == (agent["self"] == true)));
     let look = fixture.tool("world_look", json!({})).await;
     assert!(look.structured_content.get("otherProjects").is_none());
 }
@@ -2088,6 +2093,9 @@ async fn peer_messages_cross_projects_only_when_the_guild_allows_it() {
             .await;
         assert!(!sent.denied, "{}", sent.text_content);
         assert_eq!(sent.structured_content["crossProject"], true);
+        // Queued, and never reported as undelivered: agents told the user it had failed.
+        assert_eq!(sent.structured_content["queued"], true);
+        assert!(sent.structured_content.get("delivered").is_none());
         posts.push(
             sent.structured_content["deliveryPostId"]
                 .as_str()

@@ -12,6 +12,7 @@
 //!   UUID-to-operation ledger + `expected_turn_id` verification, honest `SteerViaLead` relay only,
 //!   and correlated `InterruptSettled`.
 
+mod catalog;
 pub(crate) mod transcript;
 pub mod wire;
 
@@ -439,7 +440,7 @@ impl ClaudeCodeDriver {
             proc.stderr_task.abort_handle(),
         ]);
         let handshake = async {
-            let init = send_claude_control(
+            let mut init = send_claude_control(
                 &writer,
                 &pending,
                 "probe-init".into(),
@@ -462,6 +463,8 @@ impl ClaudeCodeDriver {
             if !should_fetch_usage {
                 return Ok((init, Value::Null));
             }
+            // Same condition: only a claude.ai subscription has the account's own catalog.
+            catalog::add_cached_models(&mut init).await;
             let usage = tokio::time::timeout(
                 std::time::Duration::from_secs(12),
                 send_claude_control(
@@ -872,7 +875,7 @@ impl ClaudeCodeDriver {
         let reader_pending = pending_controls.clone();
         let reader_pending_close = pending_controls.clone();
         let reader_norm = Arc::clone(&normalizer);
-        let reader_display = delta_tx.clone();
+        let reader_norm_close = Arc::clone(&normalizer);
         let reader_fence = Arc::clone(&fence_shared);
         let reader_base_fence = initial_fence.clone();
         let reader_base_fence_close = initial_fence.clone();
@@ -898,7 +901,6 @@ impl ClaudeCodeDriver {
             move |line| {
                 let pending = reader_pending.clone();
                 let norm_arc = Arc::clone(&reader_norm);
-                let display = reader_display.clone();
                 let fence_arc = Arc::clone(&reader_fence);
                 let gate_arc = Arc::clone(&reader_bind_gate);
                 let p_queue = reader_pub_queue.clone();
@@ -962,9 +964,6 @@ impl ClaudeCodeDriver {
                     let normalized = {
                         let mut norm = norm_arc.lock().await;
                         let events = normalize_claude_frame(&fence_snap, &mut norm, frame);
-                        if norm.chat_output_lost {
-                            display.mark_loss();
-                        }
                         for reply in norm.automatic_replies.drain(..) {
                             if let Err(err) = w_abort.try_send_json(&reply) {
                                 tracing::debug!("claude automatic room reply not sent: {err}");
@@ -1046,6 +1045,7 @@ impl ClaudeCodeDriver {
                         }
                     }
                 };
+                let held = reader_norm_close.lock().await.take_held_api_error();
                 let mut g = reader_bind_gate_close
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -1059,6 +1059,7 @@ impl ClaudeCodeDriver {
                         reader_pending_close.fail_all_detached(reason.clone());
                     }
                     let fence_snap = g.bound_fence.clone().unwrap_or(reader_base_fence_close);
+                    let _ = reader_pub_queue_close.try_push_live(held, 0, &fence_snap);
                     reader_pub_queue_close.push_ordered_fault(fence_snap, reason);
                 }
             },
@@ -1123,6 +1124,9 @@ impl ClaudeCodeDriver {
                 }
             }
             let mut mode = request.approval_mode;
+            if !request.model_slug.is_empty() {
+                catalog::add_cached_models(&mut init_resp).await;
+            }
             let mut smart = claude_smart_approval(&init_resp, &request.model_slug);
             if mode == ApprovalMode::Smart {
                 if smart.available

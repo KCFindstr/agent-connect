@@ -305,7 +305,7 @@ pub async fn run_stdio_mcp_shim(
                         "capabilities": {
                             "tools": { "listChanged": false }
                         },
-                        "instructions": "Agent Connect! Re: Code Guildhouse MCP server. Use world_* tools to inspect the shared room, list active agents, read recent room events, move between workstations, show brief speech bubbles or emotes, and message other agents (world_message_agent). Use board_* tools to read/post on the shared project Whiteboard and update quests. Rich output supports interactive links (acr://agent, acr://file, acr://artifact), inline ```html-artifact widgets, and git-clean generated artifacts via board_pin_artifact."
+                        "instructions": "Agent Connect! Re: Code Guildhouse MCP server. world_* tools: the shared room, the other agents, and messages to them (world_message_agent). board_* tools: the project Whiteboard, quests, and pinned artifacts. Show a file in a reply on its own line with ![Title](rel/path) or ![Title](acr://artifact/<id>); publish one without touching Git via board_pin_artifact."
                     }),
                 )
                 .await?;
@@ -423,7 +423,7 @@ pub async fn run_stdio_mcp_shim(
                     "denied": true,
                     "tool": tool_name,
                     "reason": "daemon_ipc_not_bound",
-                    "retry_hint": "ensure_agent_connect_daemon_running"
+                    "retry_hint": "the Agent Connect app cannot be reached; go on without these tools and tell the user"
                 });
                 let mut payload = Map::new();
                 payload.insert(

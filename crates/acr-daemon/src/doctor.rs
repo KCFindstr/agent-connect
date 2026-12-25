@@ -130,10 +130,11 @@ impl DoctorReport {
                         Some(format!("{ver} (signed out)"))
                     }
                     (HarnessInstallState::SignedOut, None, _, _) => Some("signed out".into()),
-                    _ => harness
-                        .reason_code
-                        .clone()
-                        .or_else(|| harness.version.clone()),
+                    // A ready CLI can carry a hint too (grok without approvals): show both.
+                    _ => match (&harness.version, &harness.reason_code) {
+                        (Some(ver), Some(reason)) => Some(format!("{ver} ({reason})")),
+                        (ver, reason) => reason.clone().or_else(|| ver.clone()),
+                    },
                 },
             }
         }));

@@ -188,6 +188,8 @@ pub enum ClaudeInboundControlBody {
         permission_suggestions: Vec<Value>,
         blocked_path: Option<String>,
         tool_use_id: Option<String>,
+        /// Task id of the subagent that asks; absent when the lead asks (Claude Code 2.1.346).
+        agent_id: Option<String>,
     },
     /// An MCP server asks the user for input. Claude Code 2.1.346 sends subtype `elicitation`
     /// with `mcp_server_name`; the older spellings are kept as aliases.
@@ -1009,6 +1011,9 @@ pub struct PendingClaudeControlRequest {
     /// Lock-free atomic revocation flag flipped on turn terminal, interrupt or withdrawal (`P0.4`).
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub claimed: bool,
+    /// Subagent that asks. A background subagent keeps waiting for its answer after the lead's
+    /// turn ends; `None` for the lead.
+    pub agent_id: Option<String>,
 }
 
 /// Stateful per-session normalizer with bounded orphan buffering & byte cap (`P1.4`), bounded
@@ -1017,6 +1022,7 @@ pub struct PendingClaudeControlRequest {
 #[derive(Debug, Default)]
 pub struct ClaudeNormalizerState {
     pub trust_profile: TrustProfile,
+    /// Launch folder, until the first `system:init` confirms it.
     pub expected_cwd: Option<String>,
     pub expected_version: Option<String>,
     pub expected_permission_mode: Option<String>,
@@ -1069,7 +1075,9 @@ pub struct ClaudeNormalizerState {
     pub stream_item_ids: HashMap<Option<String>, String>,
     pub streamed_child_ids: HashSet<String>,
     pub lead_assistant_text_seen: bool,
-    pub chat_output_lost: bool,
+    /// The lead's API error text (usage limit, unknown model). Claude repeats it as the failed
+    /// `Result`, so it waits here to go out right before that, or before the lead's next output.
+    pub held_api_error: Vec<FencedDriverEvent>,
     /// Set once the CLI itself reported that `acr_world` runs the command this app gave it.
     pub world_server_verified: bool,
     /// Shared live peer read-only access registry (Issue #3).
@@ -1186,12 +1194,48 @@ fn preapproved_world_tool(tool_name: &str) -> Option<&str> {
 impl ClaudeNormalizerState {
     /// Atomically revokes all live pending control requests (marking their lock-free revocation
     /// flags so any reply still queued in the writer is blocked before OS pipe write, `P0.4`).
+    /// The entries stay until Claude withdraws them or the turn ends, which closes them in the app.
     pub fn revoke_all_pending_requests(&mut self) {
-        for (_, pending) in self.pending_control_requests.drain() {
+        for pending in self.pending_control_requests.values() {
             pending
                 .revoked
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Drops and revokes the lead's own pending requests once its turn ended, returning their ids.
+    /// Requests of background subagents stay open: Claude still waits for those answers.
+    fn take_lead_pending_requests(&mut self) -> Vec<NativeRequestId> {
+        let ids: Vec<NativeRequestId> = self
+            .pending_control_requests
+            .iter()
+            .filter(|(_, pending)| pending.agent_id.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            if let Some(pending) = self.pending_control_requests.remove(id) {
+                pending
+                    .revoked
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        ids
+    }
+
+    /// The held API error text as events to publish, leaving none held.
+    pub fn take_held_api_error(&mut self) -> Vec<(bool, FencedDriverEvent)> {
+        std::mem::take(&mut self.held_api_error)
+            .into_iter()
+            .map(|event| (true, event))
+            .collect()
+    }
+
+    /// The app's child id for a request's `agent_id`, when that subagent is known.
+    fn known_child_id(&self, agent_id: Option<&str>) -> Option<String> {
+        self.known_subagents
+            .values()
+            .find(|task_id| Some(task_id.as_str()) == agent_id)
+            .cloned()
     }
 
     fn current_origin(&self) -> EventOrigin {
@@ -1320,6 +1364,14 @@ pub fn normalize_claude_frame(
     {
         return Ok(out);
     }
+    if matches!(
+        &frame,
+        ClaudeInboundFrame::Assistant { parent_tool_use_id: None, .. }
+            | ClaudeInboundFrame::StreamEvent { parent_tool_use_id: None, .. }
+            | ClaudeInboundFrame::User { parent_tool_use_id: None, .. }
+    ) {
+        out.extend(state.take_held_api_error());
+    }
 
     match frame {
         ClaudeInboundFrame::ControlCancelRequest { request_id } => {
@@ -1396,7 +1448,10 @@ pub fn normalize_claude_frame(
                     permission_suggestions,
                     blocked_path,
                     tool_use_id,
+                    agent_id,
                 } => {
+                    let agent_id = agent_id.filter(|id| !id.is_empty() && id.len() <= 256);
+                    let child_id = state.known_child_id(agent_id.as_deref());
                     if let Some(id) = tool_use_id.as_ref().filter(|id| id.len() <= 256) {
                         state.host_permission_tool_ids.insert(id.clone());
                     }
@@ -1435,6 +1490,7 @@ pub fn normalize_claude_frame(
                                     false,
                                 )),
                                 claimed: false,
+                                agent_id,
                             },
                         ) {
                             return Ok(out);
@@ -1449,7 +1505,7 @@ pub fn normalize_claude_frame(
                                 event: DriverEvent::UserInputRequested {
                                     payload: UserInputRequestPayload {
                                         native_request_id: native_id,
-                                        child_id: None,
+                                        child_id,
                                         thread_id: fence.harness_session_id.clone(),
                                         turn_id: Some(state.current_turn_id()),
                                         title: "Claude asks a question".to_string(),
@@ -1461,6 +1517,7 @@ pub fn normalize_claude_frame(
                         ));
                     } else {
                         let plan = (tool_name == "ExitPlanMode"
+                            && agent_id.is_none()
                             && state.plan_turn_id.is_some()
                             && state.plan_turn_id == state.active_human_turn_uuid)
                             .then(|| input["plan"].as_str().unwrap_or_default())
@@ -1514,6 +1571,7 @@ pub fn normalize_claude_frame(
                                     false,
                                 )),
                                 claimed: false,
+                                agent_id,
                             },
                         ) {
                             return Ok(out);
@@ -1529,7 +1587,7 @@ pub fn normalize_claude_frame(
                                     payload: ApprovalRequestPayload {
                                         plan,
                                         native_request_id: native_id,
-                                        child_id: None,
+                                        child_id,
                                         thread_id: fence.harness_session_id.clone(),
                                         turn_id: Some(state.current_turn_id()),
                                         item_id: tool_use_id,
@@ -1580,6 +1638,7 @@ pub fn normalize_claude_frame(
                                     false,
                                 )),
                                 claimed: false,
+                                agent_id: None,
                             },
                         ) {
                             return Ok(out);
@@ -1624,6 +1683,7 @@ pub fn normalize_claude_frame(
                             question_options: BTreeMap::new(),
                             revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                             claimed: false,
+                            agent_id: None,
                         },
                     ) {
                         return Ok(out);
@@ -1686,10 +1746,12 @@ pub fn normalize_claude_frame(
                 skills,
                 ..
             } => {
-                // Defense-in-depth Oracle check on EVERY `system:init` (`P0.3`).
+                // Defense-in-depth Oracle check on EVERY `system:init` (`P0.3`). The folder counts only
+                // the first time: the CLI repeats this frame each turn with the folder its shell is in
+                // by then, and a `cd` by the agent moves that.
                 verify_system_init_oracle(
                     state.trust_profile,
-                    state.expected_cwd.as_deref(),
+                    state.expected_cwd.take().as_deref(),
                     state.expected_version.as_deref(),
                     &state.approved_mcp_servers,
                     &cwd,
@@ -2271,9 +2333,9 @@ pub fn normalize_claude_frame(
             ClaudeSystemEvent::ApiRetry {
                 attempt,
                 max_retries,
+                retry_delay_ms,
                 error_status,
                 error,
-                ..
             } => {
                 out.push((
                     false,
@@ -2309,6 +2371,16 @@ pub fn normalize_claude_frame(
                         },
                     ));
                 } else if error_status == Some(429) || error.as_deref() == Some("rate_limit") {
+                    // Transient 429 retries must carry a bounded cooldown rather than `reset_at: None`,
+                    // which would permanently stall queued user prompts if no `rate_limit_info`
+                    // follows and the turn later fails or is interrupted.
+                    let delay_ms = retry_delay_ms
+                        .filter(|ms| ms.is_finite() && *ms > 0.0)
+                        .map(|ms| ms.ceil().clamp(1_000.0, 300_000.0) as i64)
+                        .unwrap_or(60_000);
+                    let reset_at = now
+                        .checked_add_signed(chrono::Duration::milliseconds(delay_ms))
+                        .or_else(|| now.checked_add_signed(chrono::Duration::seconds(60)));
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -2320,8 +2392,8 @@ pub fn normalize_claude_frame(
                                 provider: "anthropic".to_string(),
                                 account_id: format!("claude-seat-{}", fence.seat_id),
                                 auth_state: AuthState::RateLimited {
-                                    bucket: "five_hour".to_string(),
-                                    reset_at: None,
+                                    bucket: "rate_limit".to_string(),
+                                    reset_at,
                                 },
                             },
                         },
@@ -2424,7 +2496,7 @@ pub fn normalize_claude_frame(
         } => {
             if let Some(ptui) = parent_tool_use_id.clone() {
                 if !state.known_subagents.contains_key(&ptui) {
-                    state.chat_output_lost |= !buffer_orphan_frame(
+                    buffer_orphan_frame(
                         &mut state.orphan_child_frames,
                         &mut state.retained_orphan_bytes,
                         &ptui,
@@ -2544,7 +2616,7 @@ pub fn normalize_claude_frame(
         } => {
             if let Some(ptui) = parent_tool_use_id.clone() {
                 if !state.known_subagents.contains_key(&ptui) {
-                    state.chat_output_lost |= !buffer_orphan_frame(
+                    buffer_orphan_frame(
                         &mut state.orphan_child_frames,
                         &mut state.retained_orphan_bytes,
                         &ptui,
@@ -2604,6 +2676,8 @@ pub fn normalize_claude_frame(
             };
             let turn_id = state.current_turn_id();
             let origin = state.current_origin();
+            let is_api_error = error.is_some() || message["model"] == "<synthetic>";
+            let output_start = out.len();
             if let Some(blocks) = message.get("content").and_then(Value::as_array) {
                 use crate::protocol::{append_bounded_text, MAX_ASSISTANT_TEXT_BYTES};
                 // Keep `stream_item_ids` intact across per-block `assistant` frames (Claude emits
@@ -2866,6 +2940,16 @@ pub fn normalize_claude_frame(
                     &mut out,
                 );
             }
+            if is_api_error
+                && child_id.is_none()
+                && out[output_start..]
+                    .iter()
+                    .all(|(_, event)| matches!(event.event, DriverEvent::AssistantSnapshot { .. }))
+            {
+                state
+                    .held_api_error
+                    .extend(out.drain(output_start..).map(|(_, event)| event));
+            }
         }
         ClaudeInboundFrame::RateLimitEvent {
             rate_limit_info, ..
@@ -2895,6 +2979,7 @@ pub fn normalize_claude_frame(
                     return Ok(out);
                 }
             }
+            out.extend(state.take_held_api_error());
             let outcome = if res.is_error == Some(true)
                 || res
                     .subtype
@@ -3013,9 +3098,21 @@ pub fn normalize_claude_frame(
                 }
             }
 
-            // Atomically revoke ALL pending control requests (flips lock-free revocation flags
-            // so even replies queued under writer backpressure cannot transmit late, `P0.4`)!
-            state.revoke_all_pending_requests();
+            // Atomically revoke the lead's pending control requests (flips lock-free revocation
+            // flags so even replies queued under writer backpressure cannot transmit late, `P0.4`)
+            // and close them in the app. Background subagents still wait for theirs.
+            for native_request_id in state.take_lead_pending_requests() {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                    },
+                ));
+            }
 
             let cost = res
                 .total_cost_usd
@@ -3203,7 +3300,7 @@ pub fn normalize_claude_frame(
                 Some(id) => match state.known_subagents.get(&id) {
                     Some(child) => Some(child.clone()),
                     None => {
-                        state.chat_output_lost |= !buffer_orphan_frame(
+                        buffer_orphan_frame(
                             &mut state.orphan_child_frames,
                             &mut state.retained_orphan_bytes,
                             &id,
@@ -3382,26 +3479,26 @@ fn estimate_claude_frame_bytes(frame: &ClaudeInboundFrame) -> usize {
     }
 }
 
+/// Holds a frame of a subagent that is not announced yet. Frames past the limits are dropped: they
+/// belong to a subagent the app does not show, so they cut nothing from the lead's own text.
 fn buffer_orphan_frame(
     map: &mut HashMap<String, Vec<ClaudeInboundFrame>>,
     retained_bytes: &mut usize,
     ptui: &str,
     frame: ClaudeInboundFrame,
-) -> bool {
-    if !map.contains_key(ptui) && map.len() >= MAX_ORPHAN_KEYS {
-        return false;
-    }
+) {
     let est = estimate_claude_frame_bytes(&frame);
-    if retained_bytes.saturating_add(est) > crate::transport::MAX_RETAINED_INBOUND_BYTES {
-        return false;
-    }
-    let entry = map.entry(ptui.to_string()).or_default();
-    if entry.len() >= MAX_FRAMES_PER_ORPHAN {
-        return false;
+    let fits = (map.contains_key(ptui) || map.len() < MAX_ORPHAN_KEYS)
+        && retained_bytes.saturating_add(est) <= crate::transport::MAX_RETAINED_INBOUND_BYTES
+        && map
+            .get(ptui)
+            .is_none_or(|frames| frames.len() < MAX_FRAMES_PER_ORPHAN);
+    if !fits {
+        tracing::debug!("dropping output of an unannounced claude subagent");
+        return;
     }
     *retained_bytes = retained_bytes.saturating_add(est);
-    entry.push(frame);
-    true
+    map.entry(ptui.to_string()).or_default().push(frame);
 }
 
 pub fn quota_events_from_claude_get_usage(
@@ -4171,12 +4268,12 @@ pub fn build_validated_claude_approval_reply(
             }
             ApprovalChoice::Cancel => json!({
                 "behavior": "deny",
-                "message": "Cancelled by Guild Master",
+                "message": "The user cancelled this request.",
                 "interrupt": true,
             }),
             ApprovalChoice::RejectOnce | ApprovalChoice::RejectAlways => json!({
                 "behavior": "deny",
-                "message": "Denied by Guild Master",
+                "message": "The user denied this tool call.",
                 "interrupt": false,
             }),
         }
@@ -4605,6 +4702,101 @@ mod thinking_tests {
     }
 
     #[test]
+    fn only_the_first_init_has_to_report_the_launch_folder() {
+        let init = |cwd: &str| {
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "sess",
+                "cwd": cwd,
+                "model": "claude-haiku-5-5",
+                "claude_code_version": "2.1.346",
+                "permissionMode": "default"
+            })
+        };
+        let launched_in_repo = || ClaudeNormalizerState {
+            expected_cwd: Some("/repo".into()),
+            ..Default::default()
+        };
+
+        let mut state = launched_in_repo();
+        run(&mut state, init("/repo"));
+        // The agent ran `cd apps/web`, so the next turn starts there. The session goes on.
+        run(&mut state, init("/repo/apps/web"));
+
+        let error = normalize_claude_frame(
+            &fence(),
+            &mut launched_in_repo(),
+            serde_json::from_value(init("/elsewhere")).unwrap(),
+        );
+        assert!(matches!(error, Err(DriverError::VerificationFailed(_))));
+    }
+
+    #[test]
+    fn api_error_text_is_held_until_the_result_that_repeats_it() {
+        let limit = "You've hit your 5-hour limit · resets 9:10pm (America/Los_Angeles)";
+        let blocked = |parent: Option<&str>| {
+            json!({
+                "type": "assistant", "session_id": "root", "uuid": "u-limit", "parent_tool_use_id": parent,
+                "error": "rate_limit",
+                "api_error_params": {"rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": Utc::now().timestamp() + 3600}},
+                "message": {"id": "m-limit", "model": "<synthetic>", "role": "assistant",
+                    "content": [{"type": "text", "text": limit}]}
+            })
+        };
+        let result = |uuid: &str, is_error: bool, text: &str| {
+            json!({"type": "result", "subtype": "success", "is_error": is_error, "result": text,
+                "session_id": "root", "uuid": uuid})
+        };
+        let texts = |events: &[DriverEvent]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    DriverEvent::AssistantSnapshot { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let live = || ClaudeNormalizerState {
+            active_human_turn_uuid: Some("turn-1".into()),
+            ..Default::default()
+        };
+
+        // The limit itself is reported at once. The text goes out together with the failure that
+        // repeats it, right before it.
+        let mut state = live();
+        let events = run(&mut state, blocked(None));
+        assert!(texts(&events).is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DriverEvent::AuthStateChanged { auth_state: AuthState::RateLimited { reset_at: Some(_), .. }, .. }
+        )), "{events:?}");
+        let events = run(&mut state, result("r1", true, limit));
+        let shown = events
+            .iter()
+            .position(|event| matches!(event, DriverEvent::AssistantSnapshot { text, turn_id, .. } if text == limit && turn_id == "turn-1"));
+        let failed = events
+            .iter()
+            .position(|event| matches!(event, DriverEvent::TurnTerminal { outcome: TurnOutcome::Failed { error_message }, .. } if error_message == limit));
+        assert!(shown.is_some() && shown < failed, "{events:?}");
+        assert!(state.held_api_error.is_empty());
+
+        // A turn that goes on, or ends well, still shows it, once.
+        let mut state = live();
+        run(&mut state, blocked(None));
+        let next = json!({"type": "assistant", "session_id": "root", "uuid": "u2", "parent_tool_use_id": null,
+            "message": {"id": "m2", "model": "claude-opus-5-5", "content": [{"type": "text", "text": "Back again"}]}});
+        assert_eq!(texts(&run(&mut state, next)), [limit, "Back again"]);
+        run(&mut state, blocked(None));
+        assert_eq!(texts(&run(&mut state, result("r2", false, limit))), [limit]);
+
+        // A subagent's own error has no such result, so it shows at once.
+        let mut state = live();
+        state.known_subagents.insert("tool-1".into(), "task-1".into());
+        assert_eq!(texts(&run(&mut state, blocked(Some("tool-1")))), [limit]);
+    }
+
+    #[test]
     fn unknown_control_requests_are_refused_instead_of_left_waiting() {
         let mut state = ClaudeNormalizerState::default();
         let frame = json!({
@@ -4892,6 +5084,22 @@ mod thinking_tests {
                 ..
             }
         )));
+
+        let retry_429 = run(
+            &mut state,
+            json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":4500.5,"error_status":429,"error":"rate_limit","session_id":"root"}),
+        );
+        let rate_limit = retry_429.iter().find_map(|event| match event {
+            DriverEvent::AuthStateChanged {
+                auth_state: AuthState::RateLimited { bucket, reset_at },
+                ..
+            } => Some((bucket.as_str(), *reset_at)),
+            _ => None,
+        });
+        assert!(
+            matches!(rate_limit, Some(("rate_limit", Some(_)))),
+            "429 api_retry must carry a bounded cooldown reset_at instead of None: {retry_429:?}"
+        );
     }
 
     #[test]
@@ -5193,6 +5401,77 @@ mod thinking_tests {
             } if turn_id == "u-1"
         )));
         assert!(state.active_human_turn_uuid.is_none());
+    }
+
+    #[test]
+    fn background_subagent_approval_outlives_the_lead_turn() {
+        let mut state = ClaudeNormalizerState {
+            initial_init_verified: true,
+            active_human_turn_uuid: Some("u-1".into()),
+            human_turn_started_on_wire: true,
+            ..Default::default()
+        };
+        state
+            .known_subagents
+            .insert("toolu_agent".into(), "task-1".into());
+        let ask = |request_id: &str, agent_id: Option<&str>| {
+            let mut request = json!({
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": "make" },
+                "tool_use_id": format!("toolu_{request_id}")
+            });
+            if let Some(agent_id) = agent_id {
+                request["agent_id"] = json!(agent_id);
+            }
+            json!({ "type": "control_request", "request_id": request_id, "request": request })
+        };
+        let child_of = |events: Vec<DriverEvent>| {
+            events.into_iter().find_map(|event| match event {
+                DriverEvent::ApprovalRequested { payload } => Some(payload.child_id),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            child_of(run(&mut state, ask("child", Some("task-1")))),
+            Some(Some("task-1".to_owned()))
+        );
+        assert_eq!(child_of(run(&mut state, ask("lead", None))), Some(None));
+
+        let events = run(
+            &mut state,
+            json!({ "type": "result", "subtype": "success", "session_id": "s", "uuid": "r" }),
+        );
+        let closed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::ApprovalResolvedExternally { native_request_id } => {
+                    Some(native_request_id.canonical_value())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, ["lead"], "only the lead's request closes with its turn");
+        let child = NativeRequestId::Str {
+            value: "child".into(),
+        };
+        let pending = &state.pending_control_requests[&child];
+        assert!(!pending.revoked.load(std::sync::atomic::Ordering::Acquire));
+
+        // An interrupt blocks a late answer at once; Claude's withdrawal then closes the request.
+        state.revoke_all_pending_requests();
+        assert!(state.pending_control_requests[&child]
+            .revoked
+            .load(std::sync::atomic::Ordering::Acquire));
+        let events = run(
+            &mut state,
+            json!({ "type": "control_cancel_request", "request_id": "child" }),
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [DriverEvent::ApprovalResolvedExternally { native_request_id }] if *native_request_id == child
+        ));
+        assert!(state.pending_control_requests.is_empty());
     }
 
     #[test]

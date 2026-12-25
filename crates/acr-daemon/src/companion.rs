@@ -6507,6 +6507,7 @@ mod coin_ws_tests {
             kind: OutingKind::Gift,
             object_id: "obj-cafe".into(),
             target_seat_id: Some(target.into()),
+            gift: Some(acr_core::coins::GiftKind::Snack),
             cost: 60,
             phase: OutingPhase::Started,
             started_at: chrono::Utc::now(),

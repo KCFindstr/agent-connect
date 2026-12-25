@@ -49,7 +49,8 @@ impl TestDb {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_string_lossy().contains(".bak-"))
             .collect();
-        found.sort();
+        // By length first, so `v9` comes before `v10`.
+        found.sort_by_key(|path| (path.as_os_str().len(), path.clone()));
         found
     }
 
@@ -822,4 +823,52 @@ async fn migration_v7_to_v8_adds_the_mailbox_and_keeps_existing_posts_plain() {
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].notice, None);
     store.close().await;
+}
+
+#[tokio::test]
+async fn migration_v8_to_v9_adds_from_user_and_clears_wrong_cut_marks() {
+    let db = TestDb::new();
+    std::fs::write(db.path(), b"").unwrap();
+    db.upgrade(&MIGRATIONS[..8], APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    sqlx::raw_sql(
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, created_at, created_at_ms)
+             VALUES ('p-1', 'One', '#fff', '*', 'guild_swarm', '2026-01-01T00:00:00Z', 1767225600000);
+         INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, user_paused)
+             VALUES ('s-1', 'p-1', 'preset-claude', 'Claude', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'untrusted', 0);
+         INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_label, content_md, created_at, created_at_ms)
+             VALUES ('post-old', 1, 'p-1', 'guild', 'Guild Master', 'hello', '2026-01-01T00:00:00Z', 1767225600000);
+         INSERT INTO chat_entries (id, seat_id, project_id, thread_key, operation_id, turn_id, daemon_epoch, status, truncated, created_at, updated_at)
+             SELECT v.column1, 's-1', 'p-1', 's-1', 'op', 't', 1, v.column2, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             FROM (VALUES ('short', 'completed'), ('long', 'completed'), ('stopped', 'indeterminate')) v;
+         INSERT INTO messages (id, seat_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
+             VALUES ('short', 's-1', 1, 1, 'assistant', 'All of it', '2026-01-01T00:00:00Z', 1767225600000),
+                    ('long', 's-1', 2, 1, 'assistant', printf('%.*c', 70000, 'x'), '2026-01-01T00:00:00Z', 1767225600000),
+                    ('stopped', 's-1', 3, 1, 'assistant', 'Half of', '2026-01-01T00:00:00Z', 1767225600000);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    db.upgrade(&MIGRATIONS[..9], APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    assert_eq!(
+        stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.1.3"),
+        "additive: the minimum stays"
+    );
+    let marked: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM chat_entries WHERE truncated = 1 ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(marked, ["long", "stopped"]);
+    let from_user: bool =
+        sqlx::query_scalar("SELECT from_user FROM whiteboard_posts WHERE post_id = 'post-old'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!from_user, "an old post has no proof of its author");
+    pool.close().await;
 }

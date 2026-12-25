@@ -70,10 +70,14 @@ Treats move coins from the total to the agent's purse. The treat is the tier, an
   Agents are never told how the Mint pays. Subagents mint but have no purse.
 - **Outings:** the daemon picks them, with no model call and no turn.
   - Coffee or snack at a café table, coffee bar or snack bar: 50.
-  - A snack for a teammate, delivered to their desk: 60.
   - One 45 s arcade match: 50.
-- **When:** right after a turn longer than 10 minutes, otherwise at most once every 30 minutes while idle. Only for Living agents, and only while a guildhouse window is open (a campus presence lease of 75 s, renewed every 30 s by visible clients).
+- **When outings happen:** right after a turn longer than 10 minutes, otherwise at most once every 30 minutes while idle. Only for Living agents, and only while a guildhouse window is open (a campus presence lease of 75 s, renewed every 30 s by visible clients).
 - **Work first:** a turn starting during an outing cancels it. An arcade match is refunded. Coffee and snacks are not.
+- **Gifts:** the agent decides, with the `world_give_gift` tool (`to_seat_id`, `gift`, optional `note`). Nothing is given at random.
+  - Headpat (free), Coffee (50) and Snack (60). A drink or snack is spent at the café.
+  - Honey Scone (300), Mana Parfait (1,200) and MVP Trophy (3,600), at the prices the user pays. The coins move from the giver's purse to the teammate's purse. They do not count on the Careers page, which counts the user's treats.
+  - Living agents only, to a teammate in the same project. The rate is one gift a minute, with a burst of 2, and there is no total.
+  - The payment and the notice (`peer_gift_received` with `giftKind`, `coins` and `note`) commit in one transaction. The giver's walk to the desk is an outing for show: it needs an open guildhouse window, and a new turn cancels it without touching the gift.
 - **Retired or deleted agents:** a retired agent keeps its purse. A deleted agent's purse returns to the total.
 
 ### Arcade

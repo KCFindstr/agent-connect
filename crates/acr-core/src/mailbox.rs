@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::coins::TreatKind;
+use crate::coins::{GiftKind, TreatKind};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ProjectId, SeatId};
 use crate::prompt_templates::normalize_locale;
@@ -67,8 +67,8 @@ pub struct NewNotice {
     pub kind: MailboxKind,
     /// What the notice is about (the treat id for treats), so an undo can retract it.
     pub source_ref: Option<String>,
-    /// Kind-specific camelCase facts: `treatId`, `treatKind`, `coins`, `note`, `senderSeatId`,
-    /// `outingId`, `objectId`, `score`, `previousBest`.
+    /// Kind-specific camelCase facts: `treatId`, `treatKind`, `giftKind`, `coins`, `note`,
+    /// `senderSeatId`, `outingId`, `objectId`, `score`, `previousBest`.
     pub metadata: Map<String, Value>,
 }
 
@@ -93,15 +93,24 @@ impl NewNotice {
         }
     }
 
-    pub fn peer_gift(recipient: &str, sender: &str, outing_id: &str, object_id: &str) -> Self {
+    /// `coins` is what the recipient's purse gained, 0 for a drink, a snack or a headpat.
+    pub fn peer_gift(
+        recipient: &str,
+        sender: &str,
+        gift_id: &str,
+        gift: GiftKind,
+        coins: i64,
+        note: Option<&str>,
+    ) -> Self {
         let mut metadata = Map::new();
         metadata.insert("senderSeatId".into(), sender.into());
-        metadata.insert("outingId".into(), outing_id.into());
-        metadata.insert("objectId".into(), object_id.into());
+        metadata.insert("giftKind".into(), gift.as_str().into());
+        metadata.insert("coins".into(), coins.into());
+        metadata.insert("note".into(), note.map_or(Value::Null, Value::from));
         Self {
             recipient_seat_id: recipient.to_owned(),
             kind: MailboxKind::PeerGiftReceived,
-            source_ref: Some(outing_id.to_owned()),
+            source_ref: Some(gift_id.to_owned()),
             metadata,
         }
     }
@@ -247,10 +256,14 @@ fn treat_label(treat: Option<&str>, zh: bool) -> &'static str {
         (Some("mana_parfait"), false) => "Mana Parfait",
         (Some("mvp_trophy"), false) => "MVP Trophy",
         (Some("headpat"), false) => "Headpat",
+        (Some("coffee"), false) => "Coffee",
+        (Some("snack"), false) => "Snack",
         (_, false) => "Honey Scone",
         (Some("mana_parfait"), true) => "魔力芭菲",
         (Some("mvp_trophy"), true) => "MVP 奖杯",
         (Some("headpat"), true) => "摸摸头",
+        (Some("coffee"), true) => "咖啡",
+        (Some("snack"), true) => "点心",
         (_, true) => "蜂蜜司康",
     }
 }
@@ -317,16 +330,52 @@ pub fn render_notice_text(
             ),
             format!("**{who}** 被 {user} 摸了摸头"),
         ),
-        (MailboxKind::PeerGiftReceived, false) => (
-            format!("{sender} brought you a gift"),
-            format!("{sender} picked up a snack and delivered it to your desk."),
-            format!("**{sender}** brought **{who}** a gift"),
-        ),
-        (MailboxKind::PeerGiftReceived, true) => (
-            format!("{sender} 给你带来了一份礼物"),
-            format!("{sender} 买了点心，送到了你的工位。"),
-            format!("**{sender}** 给 **{who}** 带来了一份礼物"),
-        ),
+        (MailboxKind::PeerGiftReceived, zh) => {
+            let gift = metadata.get("giftKind").and_then(Value::as_str);
+            let (label, coins) = (treat_label(gift, zh), int("coins"));
+            let mut body = match (gift, zh) {
+                _ if coins > 0 && zh => format!("{coins} 金币已放入你的钱包。"),
+                _ if coins > 0 => format!("{coins} coins went to your purse."),
+                (Some("headpat"), true) => "一点小小的感谢。".to_owned(),
+                (Some("headpat"), false) => "A small thank-you.".to_owned(),
+                (_, true) => "已送到你的工位。".to_owned(),
+                (_, false) => "Delivered to your desk.".to_owned(),
+            };
+            if let Some(note) = note {
+                body.push_str(&if zh {
+                    format!("{sender} 的附言: 「{note}」")
+                } else {
+                    format!(" Note from {sender}: \"{note}\"")
+                });
+            }
+            let amount = match (coins > 0, zh) {
+                (false, _) => String::new(),
+                (true, true) => format!("（+{coins} 金币）"),
+                (true, false) => format!(" (+{coins} coins)"),
+            };
+            match (gift, zh) {
+                (Some("headpat"), true) => (
+                    format!("{sender} 摸了摸你的头"),
+                    body,
+                    format!("**{sender}** 摸了摸 **{who}** 的头"),
+                ),
+                (Some("headpat"), false) => (
+                    format!("{sender} gave you a headpat"),
+                    body,
+                    format!("**{sender}** gave **{who}** a headpat"),
+                ),
+                (_, true) => (
+                    format!("{sender} 送了你一份礼物: {label}{amount}"),
+                    body,
+                    format!("**{sender}** 送了 **{who}** 一份礼物: {label}{amount}"),
+                ),
+                (_, false) => (
+                    format!("{sender} gave you a gift: {label}{amount}"),
+                    body,
+                    format!("**{sender}** gave **{who}** a gift: {label}{amount}"),
+                ),
+            }
+        }
         (MailboxKind::ArcadeRecord, false) => {
             let (score, previous) = (int("score"), int("previousBest"));
             (
@@ -353,10 +402,8 @@ pub fn render_notice_text(
         }
     };
     let content_md = match (kind, note) {
-        (MailboxKind::TreatReceived | MailboxKind::HeadpatReceived, Some(note)) => {
-            format!("{content_md}\n> {}", note.replace('\n', "\n> "))
-        }
-        _ => content_md,
+        (MailboxKind::ArcadeRecord, _) | (_, None) => content_md,
+        (_, Some(note)) => format!("{content_md}\n> {}", note.replace('\n', "\n> ")),
     };
     NoticeText {
         title,
@@ -368,10 +415,10 @@ pub fn render_notice_text(
 /// The reminder appended to `acr_world` tool replies while unread notices remain.
 pub fn render_unread_reminder(locale: &str, unread: i64) -> String {
     if normalize_locale(locale) == "zh-CN" {
-        format!("[信箱: {unread} 条未读的非紧急通知 - 方便时调用 world_read_mailbox 查看]")
+        format!("[信箱: {unread} 条未读的非紧急通知 - 任务完成后调用 world_read_mailbox 查看]")
     } else {
         let noun = if unread == 1 { "notice" } else { "notices" };
-        format!("[Mailbox: {unread} unread non-essential {noun} - call world_read_mailbox when convenient]")
+        format!("[Mailbox: {unread} unread non-essential {noun} - call world_read_mailbox after your task]")
     }
 }
 
@@ -429,9 +476,23 @@ mod tests {
             "**Claude** received a Honey Scone (+300 coins) from Mika\n> great fix"
         );
 
-        let gift = NewNotice::peer_gift("s", "g", "o", "obj");
+        let scone = GiftKind::HoneyScone;
+        let gift = NewNotice::peer_gift("s", "g", "gift-1", scone, 300, Some("thanks"));
         let zh = render_notice_text("zh-CN", gift.kind, &names, &gift.metadata);
-        assert_eq!(zh.title, "Gemini 给你带来了一份礼物");
+        assert_eq!(zh.title, "Gemini 送了你一份礼物: 蜂蜜司康（+300 金币）");
+        assert_eq!(zh.body, "300 金币已放入你的钱包。Gemini 的附言: 「thanks」");
+        let en = render_notice_text("en", gift.kind, &names, &gift.metadata);
+        assert_eq!(
+            en.body,
+            "300 coins went to your purse. Note from Gemini: \"thanks\""
+        );
+        assert_eq!(
+            en.content_md,
+            "**Gemini** gave **Claude** a gift: Honey Scone (+300 coins)\n> thanks"
+        );
+        let pat = NewNotice::peer_gift("s", "g", "gift-2", GiftKind::Headpat, 0, None);
+        let en = render_notice_text("en", pat.kind, &names, &pat.metadata);
+        assert_eq!(en.title, "Gemini gave you a headpat");
 
         let arcade = NewNotice::arcade_record("s", "o", "obj", 7200, 0);
         let text = render_notice_text("en", arcade.kind, &names, &arcade.metadata);
@@ -442,7 +503,7 @@ mod tests {
     fn the_reminder_counts_notices() {
         assert_eq!(
             render_unread_reminder("en", 1),
-            "[Mailbox: 1 unread non-essential notice - call world_read_mailbox when convenient]"
+            "[Mailbox: 1 unread non-essential notice - call world_read_mailbox after your task]"
         );
         assert!(render_unread_reminder("zh-CN", 3).contains("3 条未读"));
     }

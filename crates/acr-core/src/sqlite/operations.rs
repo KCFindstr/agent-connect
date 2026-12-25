@@ -181,7 +181,18 @@ impl SqliteStore {
         request: &OperationAdmissionRequest,
         support: impl FnOnce(HarnessKind, &str, &str) -> AttachmentSupport,
     ) -> CoreResult<AdmittedDispatch> {
-        self.admit_operation_inner(principal, request, support, None)
+        self.admit_operation_inner(principal, request, support, None, false)
+            .await
+    }
+
+    pub async fn admit_operation_with_hold(
+        &self,
+        principal: &Principal,
+        request: &OperationAdmissionRequest,
+        support: impl FnOnce(HarnessKind, &str, &str) -> AttachmentSupport,
+        externally_held: bool,
+    ) -> CoreResult<AdmittedDispatch> {
+        self.admit_operation_inner(principal, request, support, None, externally_held)
             .await
     }
 
@@ -196,6 +207,7 @@ impl SqliteStore {
             request,
             |harness, _, _| attachment_support(harness, None),
             Some(action),
+            false,
         )
         .await
     }
@@ -206,6 +218,7 @@ impl SqliteStore {
         request: &OperationAdmissionRequest,
         support: impl FnOnce(HarnessKind, &str, &str) -> AttachmentSupport,
         action: Option<ActionAdmission<'_>>,
+        externally_held: bool,
     ) -> CoreResult<AdmittedDispatch> {
         let principal_id = principal.canonical_id();
         let request_digest = compute_request_digest(request)?;
@@ -368,11 +381,12 @@ impl SqliteStore {
                     "The prompt queue or input is too large",
                 ));
             }
-            (active || waiting > 0 || asleep || (count > 0 && !stopped)).then_some(if stopped {
-                1
-            } else {
-                count.saturating_add(1)
-            })
+            (active || waiting > 0 || asleep || externally_held || (count > 0 && !stopped))
+                .then_some(if stopped {
+                    1
+                } else {
+                    count.saturating_add(1)
+                })
         } else {
             None
         };

@@ -1,5 +1,5 @@
 use super::*;
-use acr_core::domain::{ChildAddressHandle, SubagentInteractionTier};
+use acr_core::domain::{ChildAddressHandle, SubagentInteractionTier, SubagentLifecycleState};
 use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary};
 use std::collections::VecDeque;
 use tokio::sync::{mpsc, oneshot};
@@ -457,6 +457,15 @@ impl RuntimeManager {
             .is_some_and(|r| r.background_tasks.iter().any(|t| t.status.is_active()))
     }
 
+    /// Whether a subagent is working right now; finished ones that can be resumed stay listed as idle.
+    async fn has_running_subagents(&self, seat_id: &str) -> bool {
+        self.seats.read().await.get(seat_id).is_some_and(|r| {
+            r.subagents
+                .iter()
+                .any(|child| child.lifecycle_state != SubagentLifecycleState::Idle)
+        })
+    }
+
     #[cfg(test)]
     pub(super) async fn has_active_subagents(&self, seat_id: &str) -> bool {
         self.seats
@@ -731,8 +740,19 @@ impl RuntimeManager {
         let mut snapshots_open = true;
         let mut stop_reply: Option<oneshot::Sender<()>> = None;
         let mut take_fail_reply: Option<oneshot::Sender<Option<PinnedSessionResources>>> = None;
+        // A prompt waiting for the running wake to end on its own.
+        let mut waiting_take: Option<oneshot::Sender<Option<PinnedSessionResources>>> = None;
 
         loop {
+            if wake_chat.is_none() {
+                if let Some(reply) = waiting_take.take() {
+                    if let Some(chat) = child_chat.take() {
+                        chat.finish_preserving_streaming().await;
+                    }
+                    let _ = reply.send(Some(res));
+                    return;
+                }
+            }
             let sleep_fut = async {
                 if let Some(deadline) = idle_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -743,6 +763,13 @@ impl RuntimeManager {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
+                        // Claude's interrupt also kills every background subagent, so while some
+                        // run, the prompt waits for this wake to end instead.
+                        Some(PinnedCommand::Take(reply))
+                            if wake_chat.is_some() && self.has_running_subagents(&seat_id).await =>
+                        {
+                            waiting_take = Some(reply);
+                        }
                         Some(PinnedCommand::Take(reply)) => {
                             // If a self-started autonomous wake turn is currently mid-flight,
                             // interrupt it and wait briefly for `TurnTerminal` before handing
@@ -908,6 +935,28 @@ impl RuntimeManager {
                                                         ).await;
                                                     }
                                                     break;
+                                                }
+                                                DriverEvent::AuthStateChanged {
+                                                    provider,
+                                                    account_id,
+                                                    auth_state,
+                                                } => {
+                                                    self.apply_auth_state_event(
+                                                        &res.seat,
+                                                        &res.session,
+                                                        provider,
+                                                        account_id,
+                                                        auth_state,
+                                                    )
+                                                    .await;
+                                                }
+                                                DriverEvent::AccountQuotaUpdated { quota } => {
+                                                    self.apply_account_quota_event(quota).await;
+                                                }
+                                                event @ (DriverEvent::ApprovalRequested { .. }
+                                                | DriverEvent::ApprovalResolvedExternally { .. }
+                                                | DriverEvent::UserInputRequested { .. }) => {
+                                                    self.apply_approval_event(&res.seat, &res.fence, event).await;
                                                 }
                                                 other => {
                                                     let rebuilt = FencedDriverEvent {
@@ -1204,6 +1253,28 @@ impl RuntimeManager {
                             }
                             break;
                         }
+                        DriverEvent::AuthStateChanged {
+                            provider,
+                            account_id,
+                            auth_state,
+                        } => {
+                            self.apply_auth_state_event(
+                                &res.seat,
+                                &res.session,
+                                provider,
+                                account_id,
+                                auth_state,
+                            )
+                            .await;
+                        }
+                        DriverEvent::AccountQuotaUpdated { quota } => {
+                            self.apply_account_quota_event(quota).await;
+                        }
+                        event @ (DriverEvent::ApprovalRequested { .. }
+                        | DriverEvent::ApprovalResolvedExternally { .. }
+                        | DriverEvent::UserInputRequested { .. }) => {
+                            self.apply_approval_event(&res.seat, &res.fence, event).await;
+                        }
                         other => {
                             let rebuilt = FencedDriverEvent {
                                 fence: envelope.fence,
@@ -1254,7 +1325,7 @@ impl RuntimeManager {
             }
         }
         self.teardown_pinned_resources(res).await;
-        if let Some(reply) = take_fail_reply {
+        for reply in [take_fail_reply, waiting_take].into_iter().flatten() {
             let _ = reply.send(None);
         }
         if let Some(done) = stop_reply {
@@ -1342,6 +1413,7 @@ impl RuntimeManager {
         remember_settled_wake(&mut wakes.settled, turn_id.to_owned());
         *live_turn_id.write().await = None;
         if *outcome == TurnOutcome::Completed && matches!(thread_scope, ThreadScope::Lead) {
+            self.record_cli_turn_completed(&res.seat).await;
             self.notify_coin_turn_completed(&seat_id, turn_id);
         }
         // Next-wake output held back while this wake was open came first, then what was queued.
@@ -1403,9 +1475,17 @@ impl RuntimeManager {
         if !is_chat_event {
             return;
         }
-        if envelope.origin == EventOrigin::LiveTurn
-            && matches!(envelope.thread_scope, ThreadScope::Child { .. })
+        // A background subagent's output is never the lead's own wake: opening one would make the
+        // next prompt interrupt a turn that does not exist.
+        if matches!(envelope.thread_scope, ThreadScope::Child { .. })
+            && matches!(
+                envelope.origin,
+                EventOrigin::LiveTurn | EventOrigin::AutonomousWake
+            )
         {
+            let turn_id = (envelope.origin == EventOrigin::AutonomousWake)
+                .then(|| wake_event_turn_id(&envelope.event).map(str::to_owned))
+                .flatten();
             if child_chat.is_none() {
                 let mut wake_fence = res.fence.clone();
                 if wake_fence.harness_session_id.is_none() {
@@ -1424,7 +1504,7 @@ impl RuntimeManager {
                 *child_chat = Some(chat);
             }
             if let Some(chat) = child_chat.as_mut() {
-                chat.ingest(envelope, None);
+                chat.ingest(envelope, turn_id.as_deref());
             }
             return;
         }
@@ -1484,14 +1564,13 @@ mod tests {
         runtime.get_snapshot(seat_id).await.unwrap().derived_animation
     }
 
-    #[tokio::test]
-    async fn late_output_for_a_settled_wake_does_not_reopen_it() {
+    /// A parked fake session of the starter guild's GPT seat.
+    async fn parked_fake() -> (crate::DaemonHandle, PinnedSessionResources) {
         let mut config = crate::DaemonConfig::for_testing();
         config.seed_starter_campus = true;
         let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
         let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
-        let runtime = daemon.runtime();
-        runtime.reflect_managed_seat(&seat).await;
+        daemon.runtime().reflect_managed_seat(&seat).await;
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let driver = FakeDriver::new(seat.harness);
         let plan = driver
@@ -1524,7 +1603,7 @@ mod tests {
             conn_gen: 1,
             harness_session_id: Some("fake-late-sid".into()),
         };
-        let mut res = PinnedSessionResources {
+        let res = PinnedSessionResources {
             seat: seat.clone(),
             session: Arc::from(session),
             fence: fence.clone(),
@@ -1560,6 +1639,235 @@ mod tests {
             locale: "en".into(),
             policy_revision: 1,
         };
+        (daemon, res)
+    }
+
+    #[tokio::test]
+    async fn background_subagent_can_ask_and_survives_the_next_prompt() {
+        let (daemon, mut res) = parked_fake().await;
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let seat_id = seat.seat_id.as_str();
+        // Approvals belong to a recorded session.
+        daemon
+            .store()
+            .record_harness_session(
+                &fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1",
+                "fixture",
+                None,
+                &res.cwd,
+                seat.trust_profile,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let (delta_tx, delta_rx) = mpsc::channel(8);
+        res.channels.control = control_rx;
+        res.channels.deltas = delta_rx;
+        let event = |thread_scope: ThreadScope, event: DriverEvent| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let text = |child_id: Option<&str>, turn_id: &str| {
+            let scope = match child_id {
+                Some(id) => ThreadScope::Child {
+                    child_id: id.into(),
+                    native_thread_id: None,
+                },
+                None => ThreadScope::Lead,
+            };
+            event(
+                scope,
+                DriverEvent::AssistantDelta {
+                    turn_id: turn_id.into(),
+                    child_id: child_id.map(str::to_owned),
+                    item_id: None,
+                    text_delta: "working".into(),
+                },
+            )
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        runtime
+            .apply_subagent_event(
+                seat_id,
+                &SubagentEvent::Spawned {
+                    child_id: "task-1".into(),
+                    parent_child_id: None,
+                    nickname: "Scout".into(),
+                    role_label: "scout".into(),
+                    native_thread_id: None,
+                    address_handle: ChildAddressHandle::ParentRelayOnly {
+                        tool_use_id: "toolu_agent".into(),
+                    },
+                    interaction_tier: SubagentInteractionTier::SteerViaLead,
+                    supported_actions: Vec::new(),
+                    depth: 1,
+                },
+            )
+            .await;
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+
+        // The lead's turn is over: the subagent's approval still reaches the user.
+        control_tx
+            .send(event(
+                ThreadScope::Lead,
+                DriverEvent::ApprovalRequested {
+                    payload: acr_drivers::protocol::ApprovalRequestPayload {
+                        plan: None,
+                        native_request_id: acr_core::ids::NativeRequestId::Str {
+                            value: "ask-1".into(),
+                        },
+                        child_id: Some("task-1".into()),
+                        thread_id: None,
+                        turn_id: None,
+                        item_id: None,
+                        title: "Approve Claude tool `Bash`".into(),
+                        canonical_payload: "{}".into(),
+                        cwd: None,
+                        risk_class: ApprovalRiskClass::Medium,
+                        offered_choices: Vec::new(),
+                        expires_at: None,
+                    },
+                },
+            ))
+            .await
+            .unwrap();
+        let mut pending = Vec::new();
+        for _ in 0..100 {
+            pending = daemon
+                .store()
+                .list_pending_approvals(Some(seat_id))
+                .await
+                .unwrap();
+            if !pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].child_id.as_deref(), Some("task-1"));
+
+        // Subagent output alone opens no wake, so the next prompt takes the session at once.
+        delta_tx.send(text(Some("task-1"), "claude-turn")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(runtime.live_sessions.read().await[seat_id]
+            .active_turn_id
+            .read()
+            .await
+            .is_none());
+        let res = runtime.take_pinned_session(seat_id).await.unwrap();
+
+        // While the lead answers a finished subagent and another still runs, the prompt waits for
+        // that answer: an interrupt would kill the running subagent.
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+        delta_tx.send(text(None, "wake-1")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let taker = Arc::clone(&runtime);
+        let owned_seat = seat.seat_id.clone();
+        let mut take =
+            tokio::spawn(async move { taker.take_pinned_session(&owned_seat).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(3500), &mut take)
+                .await
+                .is_err(),
+            "the prompt waits past the old interrupt deadline"
+        );
+        control_tx
+            .send(event(
+                ThreadScope::Lead,
+                DriverEvent::TurnTerminal {
+                    turn_id: "wake-1".into(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ))
+            .await
+            .unwrap();
+        let res = take.await.unwrap().expect("the live session is handed over");
+        assert!(runtime.has_active_subagents(seat_id).await);
+        runtime.teardown_pinned_resources(res).await;
+    }
+
+    /// A wake whose only output is the usage-limit text, which the driver queues right before the
+    /// failed end that repeats it.
+    #[tokio::test]
+    async fn a_wake_that_only_hits_the_limit_saves_one_error() {
+        let limit = "You've hit your 5-hour limit · resets 9:10pm (America/Los_Angeles)";
+        let (daemon, mut res) = parked_fake().await;
+        let seat_id = res.seat.seat_id.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(FencedDriverEvent {
+            fence: res.fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event: DriverEvent::AssistantSnapshot {
+                turn_id: "wake-limit".into(),
+                item_id: Some("m-limit".into()),
+                text: limit.into(),
+                truncated: false,
+            },
+        })
+        .await
+        .unwrap();
+        res.channels.snapshots = rx;
+        daemon
+            .runtime()
+            .settle_pinned_wake(
+                &mut res,
+                &mut None,
+                &mut None,
+                &mut WakeLedger::default(),
+                &Arc::new(RwLock::new(None)),
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-limit",
+                &TurnOutcome::Failed { error_message: limit.into() },
+            )
+            .await;
+        let store = daemon.store();
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat_id),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let saved: Vec<_> = page
+            .threads
+            .iter()
+            .flat_map(|thread| thread.entries.iter())
+            .filter(|entry| entry.turn_id == "wake-limit")
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(saved[0].id.starts_with("turn-error-"));
+        assert!(matches!(
+            &saved[0].content,
+            acr_core::sqlite::chat::ChatContent::Assistant { text, .. } if text == limit
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_output_for_a_settled_wake_does_not_reopen_it() {
+        let (daemon, mut res) = parked_fake().await;
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = daemon.runtime();
         let delta_text = |turn_id: &str, text: &str| FencedDriverEvent {
             fence: fence.clone(),
             thread_scope: ThreadScope::Lead,

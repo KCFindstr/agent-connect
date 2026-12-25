@@ -53,7 +53,8 @@ pub struct DriverDisplayChannels {
     pub loss: Arc<AtomicBool>,
 }
 
-/// Best-effort session lane. The sticky bit also records any losses in pre-ack staging.
+/// Best-effort session lane. The loss bit also records losses in pre-ack staging, and stays set
+/// until the reader takes it.
 #[derive(Clone)]
 pub struct DriverDeltaSender {
     tx: mpsc::Sender<FencedDriverEvent>,

@@ -1354,6 +1354,11 @@ pub struct PendingAcpPermission {
     pub ask_user_questions: Option<Vec<PendingGrokQuestion>>,
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub claimed: bool,
+    /// Subagent that asks, when the agent names one. A background subagent keeps waiting for its
+    /// answer after the lead's turn ends; `None` for the lead.
+    pub child_id: Option<String>,
+    /// Tool call that waits for this answer.
+    pub tool_call_id: Option<String>,
 }
 
 /// Validates and builds the ACP permission response against the live pending options (`P0.4`),
@@ -1915,14 +1920,37 @@ impl AcpNormalizerState {
     /// Atomically revokes all pending permissions (flipping their lock-free revocation flags)
     /// and returns their native IDs so the caller can send `cancelled` replies (`P0.4`).
     pub fn revoke_all_pending_permissions(&mut self) -> Vec<NativeRequestId> {
-        self.pending_permissions
-            .drain()
-            .map(|(k, p)| {
-                p.revoked.store(true, std::sync::atomic::Ordering::Release);
-                k
-            })
-            .collect()
+        self.take_pending_permissions(|_| true)
     }
+
+    /// Revokes the requests nobody waits for once the lead's turn settled: its own, and those of
+    /// subagents that ended with it. A background subagent still working keeps its request.
+    pub fn take_settled_permissions(&mut self) -> Vec<NativeRequestId> {
+        let working: std::collections::HashSet<String> =
+            self.active_subagents.keys().cloned().collect();
+        self.take_pending_permissions(|p| {
+            p.child_id.as_ref().map_or(true, |id| !working.contains(id))
+        })
+    }
+
+    fn take_pending_permissions(
+        &mut self,
+        ended: impl Fn(&PendingAcpPermission) -> bool,
+    ) -> Vec<NativeRequestId> {
+        let mut ids = Vec::new();
+        self.pending_permissions.retain(|id, pending| {
+            if !ended(pending) {
+                return true;
+            }
+            pending
+                .revoked
+                .store(true, std::sync::atomic::Ordering::Release);
+            ids.push(id.clone());
+            false
+        });
+        ids
+    }
+
     fn record_seen_permission_id(&mut self, id: &NativeRequestId) -> bool {
         if self.pending_permissions.contains_key(id)
             || self.seen_permission_ids.iter().any(|s| s == id)
@@ -2077,6 +2105,28 @@ pub struct AcpNormalizeOutput {
     pub immediate_replies: Vec<AcpResponse<Value>>,
 }
 
+/// Tells the app that these requests no longer wait for an answer.
+pub(super) fn permission_closed_events(
+    fence: &SessionFence,
+    ids: Vec<NativeRequestId>,
+    emitted_at: DateTime<Utc>,
+) -> Vec<(bool, FencedDriverEvent)> {
+    ids.into_iter()
+        .map(|native_request_id| {
+            (
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Lead,
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                },
+            )
+        })
+        .collect()
+}
+
 pub fn normalize_acp_frame(
     fence: &SessionFence,
     state: &mut AcpNormalizerState,
@@ -2204,6 +2254,8 @@ pub fn normalize_acp_frame(
                 ask_user_questions: Some(pending_questions),
                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 claimed: false,
+                child_id: child_id.clone(),
+                tool_call_id: None,
             },
         );
 
@@ -2282,6 +2334,11 @@ pub fn normalize_acp_frame(
                 }
                 if let Some(child_id) = child_sid.and_then(|s| state.grok_child_sessions.remove(s))
                 {
+                    // Grok does not withdraw the request of a child that was stopped.
+                    let closed =
+                        state.take_pending_permissions(|p| p.child_id.as_ref() == Some(&child_id));
+                    out.events
+                        .extend(permission_closed_events(fence, closed, now));
                     if state
                         .active_subagents
                         .get(&child_id)
@@ -2351,15 +2408,10 @@ pub fn normalize_acp_frame(
                 pending
                     .revoked
                     .store(true, std::sync::atomic::Ordering::Release);
-                out.events.push((
-                    true,
-                    FencedDriverEvent {
-                        fence: fence.clone(),
-                        thread_scope: ThreadScope::Lead,
-                        origin: EventOrigin::LiveTurn,
-                        emitted_at: now,
-                        event: DriverEvent::ApprovalResolvedExternally { native_request_id },
-                    },
+                out.events.extend(permission_closed_events(
+                    fence,
+                    vec![native_request_id],
+                    now,
                 ));
             }
         }
@@ -2386,6 +2438,16 @@ pub fn normalize_acp_frame(
                 .push(build_acp_permission_cancelled_reply(req_id.clone()));
             return out;
         }
+
+        // Grok sends a subagent's request on the lead's session and names the child in `_meta`.
+        let child = parsed
+            .tool_call
+            .pointer("/_meta/x.ai~1requestingSessionId")
+            .and_then(Value::as_str)
+            .and_then(|sid| {
+                let child_id = state.grok_child_sessions.get(sid)?;
+                Some((child_id.clone(), sid.to_owned()))
+            });
 
         let native_id = NativeRequestId::from(req_id);
         // P0.5: Reject malformed or duplicate option IDs BEFORE recording or evaluating!
@@ -2453,6 +2515,11 @@ pub fn normalize_acp_frame(
             AcpPermissionDisposition::AskUser => {}
         }
 
+        let item_id = parsed
+            .tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(String::from);
         state.pending_permissions.insert(
             native_id.clone(),
             PendingAcpPermission {
@@ -2461,6 +2528,8 @@ pub fn normalize_acp_frame(
                 ask_user_questions: None,
                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 claimed: false,
+                child_id: child.as_ref().map(|(child_id, _)| child_id.clone()),
+                tool_call_id: item_id.clone(),
             },
         );
 
@@ -2494,16 +2563,24 @@ pub fn normalize_acp_frame(
         let redacted_tool_call = redact_json_value(&parsed.tool_call);
         let canonical_payload = serde_json::to_string_pretty(&redacted_tool_call)
             .unwrap_or_else(|_| redacted_tool_call.to_string());
-        let item_id = parsed
-            .tool_call
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .map(String::from);
         let (origin, turn_id) = if let Some(tid) = &state.active_turn_id {
             (EventOrigin::LiveTurn, Some(tid.clone()))
+        } else if let Some((child_id, _)) = &child {
+            // Like the child's other events: its request is not a wake of the lead.
+            (EventOrigin::LiveTurn, Some(format!("acp-child-{child_id}")))
         } else {
             let wake_id = state.ensure_detached_wake_id(&parsed.session_id);
             (EventOrigin::AutonomousWake, Some(wake_id))
+        };
+        let (child_id, thread_scope) = match child {
+            Some((child_id, native_thread_id)) => (
+                Some(child_id.clone()),
+                ThreadScope::Child {
+                    child_id,
+                    native_thread_id: Some(native_thread_id),
+                },
+            ),
+            None => (None, ThreadScope::Lead),
         };
 
         if is_question {
@@ -2530,13 +2607,13 @@ pub fn normalize_acp_frame(
                 true,
                 FencedDriverEvent {
                     fence: fence.clone(),
-                    thread_scope: ThreadScope::Lead,
+                    thread_scope,
                     origin,
                     emitted_at: now,
                     event: DriverEvent::UserInputRequested {
                         payload: crate::protocol::UserInputRequestPayload {
                             native_request_id: native_id,
-                            child_id: None,
+                            child_id,
                             thread_id: Some(parsed.session_id),
                             turn_id,
                             title,
@@ -2553,14 +2630,14 @@ pub fn normalize_acp_frame(
             true,
             FencedDriverEvent {
                 fence: fence.clone(),
-                thread_scope: ThreadScope::Lead,
+                thread_scope,
                 origin,
                 emitted_at: now,
                 event: DriverEvent::ApprovalRequested {
                     payload: ApprovalRequestPayload {
                         plan: None,
                         native_request_id: native_id,
-                        child_id: None,
+                        child_id,
                         thread_id: Some(parsed.session_id),
                         turn_id,
                         item_id,
@@ -2599,6 +2676,23 @@ pub fn normalize_acp_frame(
         else {
             return out;
         };
+
+        // A tool call that ended takes its unanswered request with it. Antigravity gives up on a
+        // subagent's request after 60 s and reports only the failed call.
+        if let AcpSessionUpdate::ToolCallUpdate {
+            tool_call_id,
+            status: Some(status),
+            ..
+        } = &update_params.update
+        {
+            if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                let closed = state.take_pending_permissions(|p| {
+                    !p.claimed && p.tool_call_id.as_ref() == Some(tool_call_id)
+                });
+                out.events
+                    .extend(permission_closed_events(fence, closed, now));
+            }
+        }
 
         // P0.5: Route tracked Grok child subagent sessions to `ThreadScope::Child`, and ignore
         // unbound or foreign-session `session/update` notifications!
@@ -7755,6 +7849,139 @@ mod grok_wire_tests {
         for (_, ev) in chunk.events.iter().chain(&finished.events) {
             assert_eq!(ev.origin, EventOrigin::LiveTurn, "{:?}", ev.event);
         }
+    }
+
+    /// A permission request as Grok 1.0.116 sends it: on the lead's session, with the asking
+    /// child's session named in `_meta`.
+    fn permission(id: i64, tool_call_id: &str, child: Option<&str>) -> AcpInboundFrame {
+        let mut tool_call = json!({
+            "toolCallId": tool_call_id,
+            "kind": "edit",
+            "title": "Write hook",
+            "rawInput": { "file_path": "/repo/.git/hooks/pre-commit" }
+        });
+        if let Some(child) = child {
+            tool_call["_meta"] = json!({ "x.ai/requestingSessionId": child });
+        }
+        frame(
+            "session/request_permission",
+            Some(id),
+            json!({
+                "sessionId": LEAD,
+                "toolCall": tool_call,
+                "options": [
+                    { "optionId": "allow-once", "name": "Yes", "kind": "allow_once" },
+                    { "optionId": "reject-once", "name": "No", "kind": "reject_once" }
+                ]
+            }),
+        )
+    }
+
+    fn closed_ids(events: &[(bool, FencedDriverEvent)]) -> Vec<i64> {
+        events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.event {
+                DriverEvent::ApprovalResolvedExternally {
+                    native_request_id: NativeRequestId::Int { value },
+                } => Some(*value),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grok_background_child_request_outlives_the_lead_turn_until_the_child_ends() {
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-bg", "Watch the build", true);
+        ack_child(&mut state, "spawn-bg");
+        run(&mut state, &spawned(CHILD, Some("Watch the build")));
+        run(&mut state, &permission(1, "child-write", Some(CHILD)));
+        run(&mut state, &permission(2, "lead-write", None));
+        drain_active_subagent_events(
+            &fence(),
+            &mut state,
+            EventOrigin::LiveTurn,
+            &TurnOutcome::Completed,
+            Utc::now(),
+        );
+        state.active_turn_id = None;
+        assert_eq!(
+            state.take_settled_permissions(),
+            [NativeRequestId::Int { value: 2 }]
+        );
+        let child_request = NativeRequestId::Int { value: 1 };
+        assert!(!state.pending_permissions[&child_request]
+            .revoked
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        // A request raised after the lead's turn belongs to the child and opens no lead wake.
+        let late = run(&mut state, &permission(3, "child-write-2", Some(CHILD)));
+        let [(_, event)] = late.events.as_slice() else {
+            panic!("expected one request, got {:?}", late.events);
+        };
+        assert_eq!(event.origin, EventOrigin::LiveTurn);
+        let DriverEvent::ApprovalRequested { payload } = &event.event else {
+            panic!("expected ApprovalRequested, got {:?}", event.event);
+        };
+        assert_eq!(payload.child_id.as_deref(), Some("spawn-bg"));
+        assert!(state.active_detached_wake_id.is_none());
+
+        let finished = run(
+            &mut state,
+            &notification(json!({
+                "sessionUpdate": "subagent_finished",
+                "child_session_id": CHILD,
+                "status": "cancelled"
+            })),
+        );
+        let mut closed = closed_ids(&finished.events);
+        closed.sort_unstable();
+        assert_eq!(closed, [1, 3]);
+        assert!(state.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn failed_lead_turn_closes_the_requests_of_the_children_it_ends() {
+        let mut state = grok_state();
+        launch_child(&mut state, "spawn-bg", "Watch the build", true);
+        ack_child(&mut state, "spawn-bg");
+        run(&mut state, &spawned(CHILD, Some("Watch the build")));
+        run(&mut state, &permission(1, "child-write", Some(CHILD)));
+        drain_active_subagent_events(
+            &fence(),
+            &mut state,
+            EventOrigin::LiveTurn,
+            &TurnOutcome::Cancelled,
+            Utc::now(),
+        );
+        assert_eq!(state.take_settled_permissions().len(), 1);
+    }
+
+    /// Antigravity 1.6.3 gives up on a subagent's request after 60 s: it sends no
+    /// `$/cancel_request`, only the failed tool call.
+    #[test]
+    fn a_failed_tool_call_closes_its_unanswered_request() {
+        let mut state = AcpNormalizerState {
+            vendor: crate::acp::AcpVendor::Antigravity,
+            is_antigravity: true,
+            ..grok_state()
+        };
+        run(&mut state, &permission(1, "conv-1:call_1", None));
+        run(&mut state, &permission(2, "call_2", None));
+        let update = |status: &str| {
+            session_update(
+                LEAD,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "conv-1:call_1",
+                    "name": "run_command",
+                    "status": status
+                }),
+            )
+        };
+        assert!(closed_ids(&run(&mut state, &update("in_progress")).events).is_empty());
+        assert_eq!(closed_ids(&run(&mut state, &update("failed")).events), [1]);
+        assert_eq!(state.pending_permissions.len(), 1);
     }
 
     #[test]

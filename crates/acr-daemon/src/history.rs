@@ -372,4 +372,52 @@ mod tests {
             acr_core::error::RejectionCode::Forbidden
         );
     }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in Grok CLI"]
+    async fn live_daemon_records_grok_quota_into_account_quotas() {
+        let daemon = DaemonHandle::bootstrap(DaemonConfig::for_testing())
+            .await
+            .unwrap();
+        daemon.runtime().register_builtin_drivers().await.unwrap();
+        let health = daemon
+            .probe_harnesses(&Principal::Desktop, true, daemon.daemon_epoch())
+            .await
+            .unwrap();
+        let grok = health
+            .iter()
+            .find(|item| item.harness == HarnessKind::Grok)
+            .expect("Grok harness present");
+        println!(
+            "daemon grok health: state={:?} auth={:?} account={:?} quota={:?}",
+            grok.state, grok.auth, grok.account_label, grok.quota
+        );
+        assert_eq!(grok.auth, acr_core::harness_health::HarnessAuth::SignedIn);
+        assert!(!grok.quota.is_empty(), "Grok probe must report quota windows");
+
+        let quotas = daemon.store().list_account_quotas().await.unwrap();
+        let xai = quotas
+            .iter()
+            .find(|row| row.provider == "xai")
+            .expect("probe_harnesses must persist xai quota row into account_quotas");
+        println!("daemon persisted xai quota: {xai:?}");
+        assert_eq!(xai.source, "grok.acp.usage");
+        assert!(xai.utilization.is_some());
+        assert!(xai.resets_at.is_some());
+
+        let usage = daemon
+            .read_provider_usage(
+                &Principal::Desktop,
+                &ProviderUsageQuery {
+                    harness: HarnessKind::Grok,
+                    refresh: true,
+                },
+            )
+            .await
+            .unwrap();
+        println!("daemon read_provider_usage(Grok): {usage:?}");
+        assert_eq!(usage.harness, HarnessKind::Grok);
+        assert!(!usage.windows.is_empty());
+        assert_eq!(usage.windows[0].bucket, xai.limit_bucket);
+    }
 }

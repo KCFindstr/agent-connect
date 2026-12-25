@@ -5,7 +5,7 @@ use std::path::Path;
 use chrono::{Duration, Utc};
 
 use super::*;
-use crate::coins::{GiveTreatRequest, TreatKind};
+use crate::coins::{GiftKind, GiveTreatRequest, TreatKind};
 use crate::mailbox::{MailboxKind, MailboxQuery, NewNotice, MAILBOX_RETENTION_PER_SEAT};
 
 const CLAUDE: &str = "seat-claude-lead";
@@ -187,7 +187,7 @@ async fn undoing_a_treat_retracts_its_notice_and_mailbox_item_only() {
         .unwrap();
     let gift = store
         .deliver_notice(
-            &NewNotice::peer_gift(CLAUDE, GPT, "outing-1", "obj-snack"),
+            &NewNotice::peer_gift(CLAUDE, GPT, "gift-1", GiftKind::Snack, 0, None),
             now,
         )
         .await
@@ -252,7 +252,7 @@ async fn gifts_and_arcade_records_carry_their_metadata() {
     let now = Utc::now();
     let gift = store
         .deliver_notice(
-            &NewNotice::peer_gift(CLAUDE, GPT, "outing-1", "obj-snack"),
+            &NewNotice::peer_gift(CLAUDE, GPT, "gift-1", GiftKind::Snack, 0, None),
             now,
         )
         .await
@@ -261,7 +261,7 @@ async fn gifts_and_arcade_records_carry_their_metadata() {
     let sender = store.get_seat(GPT).await.unwrap().display_name;
     assert_eq!(gift.item.metadata["senderSeatId"], GPT);
     assert_eq!(gift.item.metadata["senderName"], sender.as_str());
-    assert_eq!(gift.item.metadata["objectId"], "obj-snack");
+    assert_eq!(gift.item.metadata["giftKind"], "snack");
     assert!(gift.item.title.starts_with(&sender), "{}", gift.item.title);
     let post_notice = gift.post.unwrap().notice.unwrap();
     assert_eq!(post_notice.metadata["senderName"], sender.as_str());
@@ -305,14 +305,17 @@ async fn pages_are_stable_filtered_seat_scoped_and_mark_only_what_they_return() 
     for i in 0..2 {
         store
             .deliver_notice(
-                &NewNotice::peer_gift(CLAUDE, GPT, &format!("g-{i}"), "snack"),
+                &NewNotice::peer_gift(CLAUDE, GPT, &format!("g-{i}"), GiftKind::Snack, 0, None),
                 now,
             )
             .await
             .unwrap();
     }
     store
-        .deliver_notice(&NewNotice::peer_gift(GPT, CLAUDE, "g-other", "snack"), now)
+        .deliver_notice(
+            &NewNotice::peer_gift(GPT, CLAUDE, "g-other", GiftKind::Snack, 0, None),
+            now,
+        )
         .await
         .unwrap();
     let claude = CLAUDE.to_owned();
@@ -453,7 +456,10 @@ async fn retention_keeps_each_seats_newest_items_and_seat_deletion_clears_the_ma
             .unwrap();
     }
     store
-        .deliver_notice(&NewNotice::peer_gift(GPT, CLAUDE, "g", "snack"), now)
+        .deliver_notice(
+            &NewNotice::peer_gift(GPT, CLAUDE, "g", GiftKind::Snack, 0, None),
+            now,
+        )
         .await
         .unwrap();
     let claude = CLAUDE.to_owned();
@@ -532,7 +538,7 @@ async fn seat_scoped_viewers_see_only_their_own_notices_before_the_page_is_cut()
     }
     let gift = store
         .deliver_notice(
-            &NewNotice::peer_gift(CLAUDE, GPT, "outing-1", "obj-snack"),
+            &NewNotice::peer_gift(CLAUDE, GPT, "gift-1", GiftKind::Snack, 0, None),
             now,
         )
         .await

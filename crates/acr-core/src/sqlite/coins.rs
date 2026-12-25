@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::coins::{
     economy, furniture_price, pocket_money_coins, seat_account, AgentCareer, AgentPurse,
-    ArcadeBoard, ArcadePlayStyle, ArcadeScore, FurnitureOwnership, GiveTreatRequest, MintShare,
-    TreatKind, TreatRecord, COIN_MINT_ASSET_ID, COIN_MINT_OBJECT_ID, GUILD_ACCOUNT,
+    ArcadeBoard, ArcadePlayStyle, ArcadeScore, FurnitureOwnership, GiftKind, GiveTreatRequest,
+    MintShare, TreatKind, TreatRecord, COIN_MINT_ASSET_ID, COIN_MINT_OBJECT_ID, GUILD_ACCOUNT,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ObjectId, SeatId};
@@ -44,6 +44,15 @@ pub struct CoinLedgers {
     pub arcade_boards: Vec<ArcadeBoard>,
 }
 
+/// A gift one agent gave another, as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerGift {
+    pub gift_id: String,
+    /// What the giver's purse holds now.
+    pub coins_left: i64,
+    pub notice: NoticeDelivery,
+}
+
 /// Copies of one priced piece bought by a build edit, kept in its undo payload for the refund.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +71,23 @@ fn insufficient_coins(short: i64) -> CoreError {
         RejectionCode::InsufficientCoins,
         format!("not enough coins: {short} more needed"),
     )
+}
+
+/// The trimmed note of a treat or gift, `None` when it is empty.
+fn clean_note(note: Option<&str>) -> CoreResult<Option<String>> {
+    let note = note
+        .map(|note| strip_bidi_overrides(note).trim().to_owned())
+        .filter(|note| !note.is_empty());
+    if note.as_ref().is_some_and(|note| {
+        note.chars().count() > MAX_TREAT_NOTE_CHARS
+            || note.chars().any(|c| c.is_control() && c != '\n')
+    }) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("notes hold up to {MAX_TREAT_NOTE_CHARS} characters"),
+        ));
+    }
+    Ok(note)
 }
 
 async fn balance_tx(conn: &mut SqliteConnection, account_id: &str) -> CoreResult<i64> {
@@ -637,6 +663,52 @@ impl SqliteStore {
         Ok(collected)
     }
 
+    /// Coins in one agent's purse.
+    pub async fn purse_coins(&self, seat_id: &str) -> CoreResult<i64> {
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        balance_tx(&mut conn, &seat_account(seat_id)).await
+    }
+
+    /// Gives a teammate a gift from `from`'s purse. The payment, the teammate's coins (for a
+    /// treat) and the notice commit together, so a gift is never paid for and lost.
+    pub async fn give_peer_gift(
+        &self,
+        from: &str,
+        to: &str,
+        gift: GiftKind,
+        note: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<PeerGift> {
+        let note = clean_note(note)?;
+        let gift_id = format!("gift-{}", Uuid::new_v4().simple());
+        let price = gift.price();
+        let received = if gift.treat().is_some() { price } else { 0 };
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let giver = seat_account(from);
+        if price > 0 {
+            let reason = if received > 0 { "treat" } else { "outing" };
+            change_balance_tx(&mut tx, &giver, -price, reason, Some(&gift_id), now).await?;
+        }
+        if received > 0 {
+            let account = seat_account(to);
+            change_balance_tx(&mut tx, &account, received, "treat", Some(&gift_id), now).await?;
+        }
+        let notice = NewNotice::peer_gift(to, from, &gift_id, gift, received, note.as_deref());
+        let Some(notice) = super::mailbox::deliver_notice_tx(&mut tx, &notice, now).await? else {
+            return Err(CoreError::rejected(
+                RejectionCode::SeatNotFound,
+                format!("seat `{to}` not found"),
+            ));
+        };
+        let coins_left = balance_tx(&mut tx, &giver).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(PeerGift {
+            gift_id,
+            coins_left,
+            notice,
+        })
+    }
+
     /// Moves a treat's coins from the total to the agent's purse. A headpat within 3 s of the
     /// last one for that agent is rejected (`CONFLICT`) without revealing the earlier record.
     pub async fn give_treat(
@@ -669,21 +741,7 @@ impl SqliteStore {
         request: &GiveTreatRequest,
         now: DateTime<Utc>,
     ) -> CoreResult<(TreatRecord, Option<NoticeDelivery>)> {
-        let note = request
-            .note
-            .as_deref()
-            .map(|note| strip_bidi_overrides(note).trim().to_owned())
-            .filter(|note| !note.is_empty());
-        if let Some(note) = &note {
-            if note.chars().count() > MAX_TREAT_NOTE_CHARS
-                || note.chars().any(|c| c.is_control() && c != '\n')
-            {
-                return Err(CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    format!("treat notes hold up to {MAX_TREAT_NOTE_CHARS} characters"),
-                ));
-            }
-        }
+        let note = clean_note(request.note.as_deref())?;
         let mut tx = self.pool.begin().await.map_err(storage)?;
         verify_coin_spender_tx(&mut tx, principal, SPEND).await?;
         let seat_exists: bool =

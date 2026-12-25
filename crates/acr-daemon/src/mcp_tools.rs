@@ -19,12 +19,14 @@ use acr_core::artifact_fs::{
 use acr_core::domain::{
     AutonomyMode, CollaborationMode, SeatInstance, SeatLifecycleState, SeatRole, TownObject,
 };
-use acr_core::error::CoreResult;
+use acr_core::coins::GiftKind;
+use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::SeatId;
 use acr_core::inbox::InboxKind;
 use acr_core::mailbox::{decode_cursor, MailboxKind, MailboxQuery, MAILBOX_MAX_LIMIT};
 use acr_core::policy::Principal;
 use acr_core::redaction::strip_bidi_overrides;
+use acr_core::sqlite::coins::MAX_TREAT_NOTE_CHARS;
 use acr_core::sqlite::SqliteStore;
 use acr_core::whiteboard::{
     ArtifactProvenance, WhiteboardTaskStatus, MAX_GENERATED_ARTIFACT_BYTES,
@@ -36,6 +38,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::activity::record_and_broadcast_activity;
+use crate::coins::CoinEngine;
 use crate::events::DaemonEvent;
 use crate::world_room::{
     project_distance_from_anchor, seat_anchor_tile, tile_chebyshev_distance, tile_squared_distance,
@@ -132,7 +135,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
     vec![
         tool_def(
             "world_get_self",
-            "Return this agent's identity, Project Pod, coordinates, and autonomy mode.",
+            "Return this agent's identity, Project Pod, coordinates, autonomy mode, and coins.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_def(
@@ -148,7 +151,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_list_agents",
-            "List agents in this Project Pod, or the whole campus (anonymized without paths for other pods while the Guild scopes agents to projects). Visible peers include optional read-only workspacePath and sessionPath so you can read peer files or conversation transcripts when collaborating.",
+            "List agents in this Project Pod, or the whole campus (anonymized without paths for other pods while the Guild scopes agents to projects). Visible peers may have read-only workspacePath and sessionPath: read them to see their files or conversation. Your own entry has self true.",
             json!({
                 "type": "object",
                 "properties": {
@@ -158,7 +161,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_speak",
-            "Display a concise speech bubble above this character on the Guild Campus.",
+            "Show a speech bubble of up to 240 characters above your character. No agent is notified; use world_message_agent to reach one.",
             json!({
                 "type": "object",
                 "properties": {
@@ -204,7 +207,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_message_agent",
-            "Send a peer message. Use ask for a question, answer to reply, handoff to pass work, and notify when no reply is needed. Messages longer than 16000 characters are truncated. Peers of other projects are reachable only when the Guild does not scope agents to projects.",
+            "Send a message to another agent. Kinds: ask, answer, handoff (pass work), and notify (no reply needed; waits until their current turn ends). The message also shows on the project Whiteboard, so do not post it there too. Text over 16000 characters is cut. Other projects are reachable only while world_list_agents says projectScoped false.",
             json!({
                 "type": "object",
                 "properties": {
@@ -227,7 +230,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_read",
-            "Read bounded [Guild]-channel deltas from this Pod's physical Whiteboard since your last cursor.",
+            "Read posts on the project Whiteboard, oldest first; quests are in board_list_tasks. Omit cursor for the posts you have not read yet, or pass a post's seq to read what follows it. fromUser: true marks a post the user wrote.",
             json!({
                 "type": "object",
                 "properties": {
@@ -238,7 +241,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_list_tasks",
-            "List Quest cards on this Pod's physical Whiteboard (excludes archived tasks by default). Use taskId and version with board_claim_task or board_update_task.",
+            "List quests on the project Whiteboard (excludes archived ones by default). Use taskId and version with board_claim_task or board_update_task.",
             json!({
                 "type": "object",
                 "properties": {
@@ -249,7 +252,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_post",
-            "Post an update on this Pod's physical Guild Whiteboard.",
+            "Post a short update on the project Whiteboard. Only the agents in mention_seat_ids are notified. Pin a long text with board_pin_artifact and post its link.",
             json!({
                 "type": "object",
                 "properties": {
@@ -261,7 +264,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_create_task",
-            "Create a new Quest card on this Pod's physical Whiteboard, optionally assigned to an active teammate in this project.",
+            "Create a quest on the project Whiteboard, optionally assigned to an active teammate. Assigning does not notify them: also send a world_message_agent handoff.",
             json!({
                 "type": "object",
                 "properties": {
@@ -274,7 +277,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_claim_task",
-            "Claim a Quest card on the Pod Whiteboard using optimistic locking.",
+            "Claim a quest on the project Whiteboard: it becomes yours and in_progress. Pass its current version as expected_version.",
             json!({
                 "type": "object",
                 "properties": {
@@ -286,7 +289,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_update_task",
-            "Update a Quest card's status, title, description, or assigned teammate (pass empty string \"\" to unassign; agent completion transitions to review for user verification).",
+            "Update a quest's status, title, description, or assignee. When the work is finished set review: only the user closes quests, so done becomes review too.",
             json!({
                 "type": "object",
                 "properties": {
@@ -302,7 +305,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_pin_artifact",
-            "Pin an immutable SHA-256 artifact to the Pod Whiteboard: pass rel_path to snapshot a workspace file, content + filename for UTF-8 text, or content_base64 + filename for binary/image deliverables without touching Git.",
+            "Pin an immutable SHA-256 artifact to the project Whiteboard: pass rel_path to snapshot a workspace file, content + filename for UTF-8 text, or content_base64 + filename for binary/image deliverables without touching Git. Put the returned artifactLink on its own line in your reply to show it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -342,7 +345,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_read_mailbox",
-            "Read your mailbox of non-essential notices (treats and headpats from the user, gifts from teammates, your arcade records). They never interrupt your work: read them when convenient. Newest first. unread_only defaults to true, limit to 20 (max 50); pass next_cursor as cursor for the next page. mark_read (default true) marks only the returned items read; pass false to peek. Returns items with metadata, unread_count (left after this call), total_matching, has_more and next_cursor.",
+            "Read your mailbox of non-essential notices (treats and headpats from the user, gifts from teammates, your arcade records). They never interrupt your work: read them after your task. Newest first. unread_only defaults to true, limit to 20 (max 50); pass next_cursor as cursor for the next page. mark_read (default true) marks only the returned items read; pass false to peek.",
             json!({
                 "type": "object",
                 "properties": {
@@ -355,7 +358,30 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
+        tool_def(
+            "world_give_gift",
+            &format!(
+                "In Living mode, give a teammate in this project a gift, paid from your own coins (see world_get_self): {}. The coins of a treat (honey_scone and up) go to their purse. It lands in their mailbox and never interrupts them. Whether, what and to whom is up to you: a thank-you for real help means the most.",
+                gift_prices()
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "to_seat_id": { "type": "string" },
+                    "gift": { "type": "string", "enum": GiftKind::ALL.map(GiftKind::as_str) },
+                    "note": { "type": "string", "maxLength": MAX_TREAT_NOTE_CHARS }
+                },
+                "required": ["to_seat_id", "gift"]
+            }),
+        ),
     ]
+}
+
+/// `headpat 0, coffee 50, …`, cheapest first.
+fn gift_prices() -> String {
+    GiftKind::ALL
+        .map(|gift| format!("{} {}", gift.as_str(), gift.price()))
+        .join(", ")
 }
 
 fn parse_world_question(
@@ -493,6 +519,7 @@ pub struct WorldToolHandler {
     room_log: RoomLog,
     dispatch_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     runtime: Option<std::sync::Arc<crate::runtime_manager::RuntimeManager>>,
+    coins: Option<std::sync::Arc<CoinEngine>>,
     look_screenshot_rate: Mutex<HashMap<SeatId, Instant>>,
 }
 
@@ -510,6 +537,7 @@ impl WorldToolHandler {
             room_log: RoomLog::default(),
             dispatch_notify: None,
             runtime: None,
+            coins: None,
             look_screenshot_rate: Mutex::new(HashMap::new()),
         }
     }
@@ -527,6 +555,11 @@ impl WorldToolHandler {
         runtime: std::sync::Arc<crate::runtime_manager::RuntimeManager>,
     ) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    pub(crate) fn with_coins(mut self, coins: std::sync::Arc<CoinEngine>) -> Self {
+        self.coins = Some(coins);
         self
     }
 
@@ -588,7 +621,7 @@ impl WorldToolHandler {
             // sends for it, and can carry the reminder.
             Err(error) => {
                 tracing::warn!(%error, tool_name, "acr_world tool failed");
-                McpToolOutcome::denied("internal_policy_error", "retry_or_inspect_guild_logs")
+                McpToolOutcome::denied("internal_policy_error", "try once more, then tell the user")
             }
         };
         if outcome.reason.as_deref() != Some("unknown_seat") {
@@ -663,7 +696,7 @@ impl WorldToolHandler {
         if seat.autonomy_mode == AutonomyMode::Silent && !is_artifact_tool {
             return Ok(McpToolOutcome::denied(
                 "silent_mode",
-                "world_tools_disabled_for_seat",
+                "room, board and message tools are off in Silent mode; go on without them and tell the user if the task needed one",
             ));
         }
 
@@ -686,7 +719,11 @@ impl WorldToolHandler {
                     .store
                     .read_mailbox(&seat.seat_id, &query, chrono::Utc::now())
                     .await?;
-                Ok(McpToolOutcome::ok(serde_json::to_value(page)?))
+                let mut result = serde_json::to_value(page)?;
+                // Agents otherwise tell the user that the gift was for them.
+                result["note"] =
+                    json!("These notices are for you, the agent. The user got nothing here and needs no report.");
+                Ok(McpToolOutcome::ok(result))
             }
             "world_get_self" => {
                 let objs = self.store.list_objects().await?;
@@ -704,8 +741,70 @@ impl WorldToolHandler {
                     "collaborationMode": project.collaboration_mode,
                     "autonomyMode": seat.autonomy_mode,
                     "gx": coord.0,
-                    "gz": coord.1
+                    "gz": coord.1,
+                    "coins": self.store.purse_coins(&seat.seat_id).await?
                 })))
+            }
+            "world_give_gift" => {
+                let Some(gift) = args
+                    .get("gift")
+                    .and_then(Value::as_str)
+                    .and_then(GiftKind::parse)
+                else {
+                    return Ok(McpToolOutcome::denied("unknown_gift", &gift_prices()));
+                };
+                if seat.autonomy_mode != AutonomyMode::Living {
+                    return Ok(McpToolOutcome::denied(
+                        "work_focused_mode",
+                        "only works in Living mode, which the user can turn on for you",
+                    ));
+                }
+                let target_id = args
+                    .get("to_seat_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let teammate = match self.store.get_seat(target_id).await {
+                    Ok(other)
+                        if other.seat_id != seat.seat_id
+                            && other.project_id == seat.project_id
+                            && other.lifecycle_state != SeatLifecycleState::Retired =>
+                    {
+                        other
+                    }
+                    _ => {
+                        return Ok(McpToolOutcome::denied(
+                            "target_not_found",
+                            "pick_a_teammate_from_world_list_agents",
+                        ))
+                    }
+                };
+                let Some(coins) = &self.coins else {
+                    return Ok(McpToolOutcome::denied("gifts_unavailable", "try_again_later"));
+                };
+                if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Gift) {
+                    return Ok(denied);
+                }
+                let note = args.get("note").and_then(Value::as_str);
+                match coins.give_gift(&seat, &teammate, gift, note).await {
+                    Ok(coins_left) => Ok(McpToolOutcome::ok(json!({
+                        "gift": gift,
+                        "toSeatId": teammate.seat_id,
+                        "coinsSpent": gift.price(),
+                        "coinsLeft": coins_left
+                    }))),
+                    Err(CoreError::Rejected { code, message, .. })
+                        if code == RejectionCode::InsufficientCoins
+                            || code == RejectionCode::InvalidInput =>
+                    {
+                        let reason = if code == RejectionCode::InvalidInput {
+                            "invalid_arguments"
+                        } else {
+                            "insufficient_coins"
+                        };
+                        Ok(McpToolOutcome::denied(reason, &message))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             "world_look" => {
                 let include_screenshot = args
@@ -903,7 +1002,10 @@ impl WorldToolHandler {
                 let peer_paths = self
                     .resolve_peer_paths(scoped, &seats, &project_map)
                     .await?;
-                let attach_peer_paths = |entry: &mut Value, seat_id: &SeatId| {
+                let finish_entry = |entry: &mut Value, seat_id: &SeatId| {
+                    if *seat_id == seat.seat_id {
+                        entry["self"] = json!(true);
+                    }
                     if let Some(paths) = peer_paths.get(seat_id) {
                         if let Some(ws) = &paths.workspace_path {
                             entry["workspacePath"] = json!(ws);
@@ -925,7 +1027,7 @@ impl WorldToolHandler {
                                     "displayName": s.display_name,
                                     "sameProject": true
                                 });
-                                attach_peer_paths(&mut entry, &s.seat_id);
+                                finish_entry(&mut entry, &s.seat_id);
                                 entry
                             } else {
                                 json!({ "seatId": s.seat_id, "displayName": OTHER_POD_PEER, "sameProject": false })
@@ -952,7 +1054,7 @@ impl WorldToolHandler {
                                 "projectName": names.get(&s.project_id),
                                 "sameProject": s.project_id == seat.project_id
                             });
-                            attach_peer_paths(&mut entry, &s.seat_id);
+                            finish_entry(&mut entry, &s.seat_id);
                             entry
                         })
                         .collect();
@@ -970,7 +1072,7 @@ impl WorldToolHandler {
                                 "role": s.seat_role,
                                 "modelFamily": s.canonical_model_family
                             });
-                            attach_peer_paths(&mut entry, &s.seat_id);
+                            finish_entry(&mut entry, &s.seat_id);
                             entry
                         })
                         .collect();
@@ -1037,7 +1139,7 @@ impl WorldToolHandler {
                 if seat.autonomy_mode != AutonomyMode::Living {
                     return Ok(McpToolOutcome::denied(
                         "work_focused_mode",
-                        "ask_guild_master_to_enable_living_mode",
+                        "only works in Living mode, which the user can turn on for you",
                     ));
                 }
                 let target = match walk_target(
@@ -1292,13 +1394,13 @@ impl WorldToolHandler {
                 }
                 let inbox_id = items.first().map(|item| item.id.as_str());
                 Ok(McpToolOutcome::ok(json!({
-                    "delivered": false,
+                    "queued": true,
+                    "next": "The agent gets it automatically. A reply arrives as a new message to you: do not wait, poll or resend.",
                     "deliveryPostId": post.post_id,
                     "inboxId": inbox_id,
                     "toSeatId": target.seat_id,
                     "crossProject": cross_project,
                     "mode": mode,
-                    "wakeStatus": "pending",
                     "truncated": truncated,
                     "limit": acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT
                 })))
@@ -1517,7 +1619,7 @@ impl WorldToolHandler {
                             acr_core::sqlite::SeatWorkspaceLookup::InactiveWorktree { .. } => {
                                 return Ok(McpToolOutcome::denied(
                                     "worktree_inactive",
-                                    "seat_worktree_binding_is_quarantined_or_inactive",
+                                    "your worktree cannot be read; pass content and filename instead of rel_path",
                                 ));
                             }
                             acr_core::sqlite::SeatWorkspaceLookup::NoBinding => {
@@ -1526,7 +1628,7 @@ impl WorldToolHandler {
                                     None => {
                                         return Ok(McpToolOutcome::denied(
                                             "no_repo_attached",
-                                            "attach_repository_to_project_pod",
+                                            "this project has no folder; pass content and filename instead of rel_path",
                                         ));
                                     }
                                 }
@@ -1547,7 +1649,7 @@ impl WorldToolHandler {
                         _ => {
                             return Ok(McpToolOutcome::denied(
                                 "artifact_containment_rejected",
-                                "file_must_be_regular_in_seat_workspace_under_size_cap",
+                                "rel_path must be a regular file inside your workspace, 10 MiB at most; otherwise pass content and filename",
                             ));
                         }
                     };
@@ -1747,7 +1849,7 @@ impl WorldToolHandler {
                 )
                 .await;
                 let artifact_link = format!(
-                    "[{}](acr://artifact/{})",
+                    "![{}](acr://artifact/{})",
                     escape_markdown_link_label(&art.title),
                     art.artifact_id
                 );
@@ -1765,7 +1867,7 @@ impl WorldToolHandler {
                     if project.collaboration_mode == CollaborationMode::NativeTeam {
                         return Ok(McpToolOutcome::denied(
                             "native_team_mode_board_writes_disabled",
-                            "use_native_team_board_in_native_team_mode",
+                            "the board is read-only in Native Team mode; use world_message_agent to tell other agents",
                         ));
                     }
                     if project.collaboration_mode == CollaborationMode::HybridIsolated
@@ -1773,7 +1875,7 @@ impl WorldToolHandler {
                     {
                         return Ok(McpToolOutcome::denied(
                             "hybrid_isolated_lead_only",
-                            "report_to_your_seat_lead_for_guild_board_bridge",
+                            "only a lead can write to the board in Hybrid Isolated mode; use world_message_agent instead",
                         ));
                     }
                 }
@@ -2060,12 +2162,12 @@ impl WorldToolHandler {
                                     "task_belongs_to_another_project",
                                 ))
                             }
-                            Err(acr_core::error::CoreError::Rejected { code, .. })
+                            Err(acr_core::error::CoreError::Rejected { code, message })
                                 if code == acr_core::error::RejectionCode::Forbidden =>
                             {
                                 Ok(McpToolOutcome::denied(
                                     "task_claimed_by_another_seat",
-                                    "coordinate_with_current_assignee",
+                                    &message,
                                 ))
                             }
                             Err(acr_core::error::CoreError::NotFound(msg))
@@ -2375,6 +2477,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn world_give_gift_pays_from_the_givers_purse_and_reaches_the_mailbox() {
+        // The two user treats leave Claude 300 coins.
+        let daemon = mailbox_daemon_with_two_unread("seat-claude-lead").await;
+        let (claude, gpt): (SeatId, SeatId) = ("seat-claude-lead".into(), "seat-gpt-lead".into());
+        let give = |to: &str, gift: &str, note: &str| {
+            let call = args(&[
+                ("to_seat_id", json!(to)),
+                ("gift", json!(gift)),
+                ("note", json!(note)),
+            ]);
+            let (daemon, claude) = (&daemon, &claude);
+            async move {
+                daemon
+                    .tools()
+                    .handle_call(claude, "conn-g", "world_give_gift", &call)
+                    .await
+                    .unwrap()
+            }
+        };
+        let me = daemon
+            .tools()
+            .handle_call(&claude, "conn-g", "world_get_self", &Map::new())
+            .await
+            .unwrap();
+        assert_eq!(me.structured_content["coins"], 300);
+
+        for (to, gift, reason) in [
+            (gpt.as_str(), "crown", "unknown_gift"),
+            ("seat-nobody", "coffee", "target_not_found"),
+            (claude.as_str(), "headpat", "target_not_found"),
+        ] {
+            let refused = give(to, gift, "").await;
+            assert_eq!(refused.reason.as_deref(), Some(reason), "{to} {gift}");
+        }
+        let given = give(&gpt, "coffee", "thanks for the review").await;
+        assert!(!given.denied, "{given:?}");
+        assert_eq!(given.structured_content["coinsSpent"], 50);
+        assert_eq!(given.structured_content["coinsLeft"], 250);
+        let short = give(&gpt, "honey_scone", "").await;
+        assert_eq!(short.reason.as_deref(), Some("insufficient_coins"));
+        assert_eq!(short.retry_hint.as_deref(), Some("not enough coins: 50 more needed"));
+        // Gifts have a rate, not a total.
+        let hasty = give(&gpt, "headpat", "").await;
+        assert_eq!(hasty.reason.as_deref(), Some("rate_limited"));
+
+        let page = daemon
+            .store()
+            .read_mailbox(&gpt, &MailboxQuery::default(), chrono::Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].kind, MailboxKind::PeerGiftReceived);
+        assert!(page.items[0].body.contains("thanks for the review"));
+    }
+
+    #[tokio::test]
     async fn world_read_mailbox_refuses_bad_arguments_without_touching_the_mailbox() {
         let daemon = mailbox_daemon_with_two_unread("seat-claude-lead").await;
         let tools = daemon.tools();
@@ -2459,7 +2617,7 @@ mod tests {
         tools.attach_mailbox_reminder(&seat, &mut plain).await;
         assert_eq!(
             plain.text_content,
-            "Walking to the desk.\n\n[Mailbox: 2 unread non-essential notices - call world_read_mailbox when convenient]"
+            "Walking to the desk.\n\n[Mailbox: 2 unread non-essential notices - call world_read_mailbox after your task]"
         );
         assert_eq!(plain.structured_content["mailbox_unread"], json!(2));
     }
@@ -2518,7 +2676,7 @@ mod tests {
         assert_eq!(text["mailbox_unread"], json!(2));
         assert_eq!(
             text["mailbox_reminder"],
-            json!("[Mailbox: 2 unread non-essential notices - call world_read_mailbox when convenient]")
+            json!("[Mailbox: 2 unread non-essential notices - call world_read_mailbox after your task]")
         );
         assert_eq!(reminded.structured_content["mailbox_unread"], json!(2));
         assert_eq!(
@@ -2546,6 +2704,10 @@ mod tests {
         assert_eq!(first.structured_content["unread_count"], json!(1));
         assert_eq!(first.structured_content["total_matching"], json!(2));
         assert_eq!(first.structured_content["has_more"], json!(true));
+        assert!(first.structured_content["note"]
+            .as_str()
+            .unwrap()
+            .contains("for you, the agent"));
         let text = reminded_json(&first);
         assert_eq!(text["mailbox_unread"], json!(1));
         assert!(text["mailbox_reminder"]

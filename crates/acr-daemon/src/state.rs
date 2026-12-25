@@ -384,7 +384,8 @@ impl DaemonHandle {
         let tools = Arc::new(
             WorldToolHandler::new(store.clone(), config.blobs_dir.clone(), events_tx.clone())
                 .with_dispatch_notify(runtime.dispatch_notifier())
-                .with_runtime(Arc::clone(&runtime)),
+                .with_runtime(Arc::clone(&runtime))
+                .with_coins(Arc::clone(&coins)),
         );
         let ipc_auth = Arc::new(LocalIpcAuthStore::new(store.daemon_epoch()));
         runtime
@@ -899,16 +900,25 @@ impl DaemonHandle {
                 validate_attributed_context_caps(blocks)?;
             }
         }
+        let quota_held = match &request.target {
+            acr_core::domain::DispatchTarget::Seat { seat_id } => {
+                self.runtime
+                    .sweep_expired_quota_holds_for_seat(seat_id)
+                    .await;
+                self.runtime.is_seat_quota_held(seat_id).await
+            }
+            _ => false,
+        };
         let admitted = if let Some(action) = action {
             self.store
                 .admit_action_step(principal, &request, action)
                 .await?
-        } else if request.attachment_ids.is_empty() {
+        } else if request.attachment_ids.is_empty() && !quota_held {
             self.store.admit_operation(principal, &request).await?
         } else {
             let support = self.runtime.attachment_support_for_admission().await;
             self.store
-                .admit_operation_with_attachment_support(principal, &request, support)
+                .admit_operation_with_hold(principal, &request, support, quota_held)
                 .await?
         };
         if !admitted.ack.deduplicated {

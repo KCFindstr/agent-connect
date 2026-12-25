@@ -155,7 +155,7 @@ impl LocalIpcRouter {
                                 Ok(o) => o,
                                 Err(_) => crate::mcp_tools::McpToolOutcome::denied(
                                     "internal_policy_error",
-                                    "retry_or_inspect_guild_logs",
+                                    "try once more, then tell the user",
                                 ),
                             }
                         };

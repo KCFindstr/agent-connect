@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use super::*;
 use crate::coins::{
-    ArcadePlayStyle, GiveTreatRequest, TreatKind, COIN_MINT_ASSET_ID, COIN_MINT_OBJECT_ID,
+    ArcadePlayStyle, GiftKind, GiveTreatRequest, TreatKind, COIN_MINT_ASSET_ID, COIN_MINT_OBJECT_ID,
 };
 use crate::domain::{StationKind, TownObject};
 use crate::policy::Principal;
@@ -608,6 +608,61 @@ async fn treats_move_coins_and_undo_only_while_the_purse_holds_them() {
     let career = careers.iter().find(|career| career.seat_id == seat).unwrap();
     assert_eq!(career.treats[&TreatKind::ManaParfait], 1);
     assert_eq!(career.treats[&TreatKind::HoneyScone], 0, "undone treats do not count");
+}
+
+#[tokio::test]
+async fn agents_pay_for_gifts_and_a_failed_gift_costs_nothing() {
+    let store = memory_store().await;
+    let now = Utc::now();
+    let (claude, gpt) = ("seat-claude-lead", "seat-gpt-lead");
+    let purses = || async {
+        (
+            store.purse_coins(claude).await.unwrap(),
+            store.purse_coins(gpt).await.unwrap(),
+        )
+    };
+    store
+        .give_treat(&treat(claude, TreatKind::ManaParfait, None), now)
+        .await
+        .unwrap();
+
+    // A coffee is spent at the café; a scone's coins go to the teammate.
+    let coffee = store
+        .give_peer_gift(claude, gpt, GiftKind::Coffee, None, now)
+        .await
+        .unwrap();
+    assert_eq!((coffee.coins_left, purses().await), (1150, (1150, 0)));
+    let scone = store
+        .give_peer_gift(claude, gpt, GiftKind::HoneyScone, Some(" great review "), now)
+        .await
+        .unwrap();
+    assert_eq!((scone.coins_left, purses().await), (850, (850, 300)));
+    assert_eq!(scone.notice.item.metadata["giftKind"], "honey_scone");
+    assert_eq!(scone.notice.item.metadata["coins"], 300);
+    assert_eq!(scone.notice.item.metadata["note"], "great review");
+    let pat = store
+        .give_peer_gift(gpt, claude, GiftKind::Headpat, None, now)
+        .await
+        .unwrap();
+    assert_eq!((pat.coins_left, purses().await), (300, (850, 300)));
+
+    // Too expensive, a teammate that is gone, and a note that is too long: nothing is charged.
+    let long = "x".repeat(281);
+    for (to, gift, note, code) in [
+        (gpt, GiftKind::MvpTrophy, None, RejectionCode::InsufficientCoins),
+        ("seat-gone", GiftKind::HoneyScone, None, RejectionCode::SeatNotFound),
+        (gpt, GiftKind::Snack, Some(long.as_str()), RejectionCode::InvalidInput),
+    ] {
+        let error = store.give_peer_gift(claude, to, gift, note, now).await.unwrap_err();
+        assert_eq!(rejection_code(error), code);
+    }
+    assert_eq!(purses().await, (850, 300));
+    assert_eq!(store.purse_coins("seat-gone").await.unwrap(), 0);
+    // The user's treats alone make a career.
+    let careers = store.load_coin_ledgers().await.unwrap().careers;
+    assert!(careers
+        .iter()
+        .all(|career| career.seat_id != gpt || career.treats[&TreatKind::HoneyScone] == 0));
 }
 
 #[tokio::test]

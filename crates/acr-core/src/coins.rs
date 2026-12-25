@@ -145,6 +145,62 @@ impl TreatKind {
     }
 }
 
+/// What one agent can give another with `world_give_gift`, paid from its own purse. A drink or snack
+/// is spent at the café; the coins of a treat go to the teammate, as when the user gives one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GiftKind {
+    Headpat,
+    Coffee,
+    Snack,
+    HoneyScone,
+    ManaParfait,
+    MvpTrophy,
+}
+
+impl GiftKind {
+    /// Cheapest first.
+    pub const ALL: [GiftKind; 6] = [
+        GiftKind::Headpat,
+        GiftKind::Coffee,
+        GiftKind::Snack,
+        GiftKind::HoneyScone,
+        GiftKind::ManaParfait,
+        GiftKind::MvpTrophy,
+    ];
+
+    /// The treat this gift is, or `None` for a drink or snack from the café.
+    pub fn treat(self) -> Option<TreatKind> {
+        match self {
+            Self::Headpat => Some(TreatKind::Headpat),
+            Self::Coffee | Self::Snack => None,
+            Self::HoneyScone => Some(TreatKind::HoneyScone),
+            Self::ManaParfait => Some(TreatKind::ManaParfait),
+            Self::MvpTrophy => Some(TreatKind::MvpTrophy),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coffee => "coffee",
+            Self::Snack => "snack",
+            _ => self.treat().map_or("", TreatKind::as_str),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|gift| gift.as_str() == raw)
+    }
+
+    pub fn price(self) -> i64 {
+        match self {
+            Self::Coffee => economy().outings.coffee,
+            Self::Snack => economy().outings.gift,
+            _ => self.treat().map_or(0, TreatKind::price),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArcadePlayStyle {
@@ -209,11 +265,12 @@ pub enum OutingKind {
 }
 
 impl OutingKind {
+    /// Price of an outing the daemon picks. A gift costs its [`GiftKind::price`] instead.
     pub fn cost(self) -> i64 {
         let outings = &economy().outings;
         match self {
             Self::Coffee | Self::Snack => outings.coffee,
-            Self::Gift => outings.gift,
+            Self::Gift => 0,
             Self::Arcade => outings.arcade,
         }
     }
@@ -326,6 +383,9 @@ pub struct AgentOuting {
     pub kind: OutingKind,
     pub object_id: ObjectId,
     pub target_seat_id: Option<SeatId>,
+    /// What a gift outing carries to `target_seat_id`.
+    #[serde(default)]
+    pub gift: Option<GiftKind>,
     pub cost: i64,
     pub phase: OutingPhase,
     pub started_at: DateTime<Utc>,
@@ -525,7 +585,18 @@ mod tests {
         assert_eq!(furniture_price("coding_desk"), 0);
         assert_eq!(TreatKind::Headpat.price(), 0);
         assert_eq!(TreatKind::MvpTrophy.price(), 3600);
-        assert_eq!(OutingKind::Gift.cost(), 60);
+        let gifts: Vec<_> = GiftKind::ALL.map(|gift| (gift.as_str(), gift.price())).into();
+        assert_eq!(
+            gifts,
+            [
+                ("headpat", 0),
+                ("coffee", 50),
+                ("snack", 60),
+                ("honey_scone", 300),
+                ("mana_parfait", 1200),
+                ("mvp_trophy", 3600)
+            ]
+        );
         assert_eq!(pocket_money_coins(), 200);
     }
 
@@ -632,6 +703,7 @@ mod tests {
             kind: OutingKind::Arcade,
             object_id: "obj".into(),
             target_seat_id: None,
+            gift: None,
             cost: 50,
             phase: OutingPhase::Started,
             started_at: DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap().to_utc(),
@@ -644,6 +716,8 @@ mod tests {
         assert_eq!(value["kind"], "arcade");
         assert_eq!(value["phase"], "started");
         assert_eq!(value["targetSeatId"], serde_json::Value::Null);
+        assert_eq!(value["gift"], serde_json::Value::Null);
+        assert_eq!(serde_json::to_value(GiftKind::HoneyScone).unwrap(), "honey_scone");
         assert_eq!(value["match"]["style"], "daring");
         assert_eq!(value["match"]["startsAtMs"], 5);
         assert_eq!(value["match"]["bestBefore"], 7);

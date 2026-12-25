@@ -53,9 +53,9 @@ pub(crate) fn world_prompt(
         }
         if autonomy != AutonomyMode::Silent {
             text.push_str(if zh {
-                "协作时，共享目录中的编辑先在白板上分工。跨工作树交接时附上补丁或提交号，并说明改动文件、验收条件、测试和未解决的问题。world_list_agents 会返回可见同伴的只读 workspacePath 与 sessionPath，方便你在协作时直接查阅同伴文件或会话记录。"
+                "协作时，共享目录中先用 world_message_agent 商定分工。跨工作树交接时附上补丁或提交号，并说明改动文件、验收条件、测试和未解决的问题。想看同伴的工作，读取 world_list_agents 给出的 workspacePath 或 sessionPath（只读）。"
             } else {
-                "When collaborating in a shared folder, agree on files on the board before editing. Across checkouts, share a patch or commit. Include files, acceptance criteria, tests and open questions in handoffs. world_list_agents exposes visible peers' read-only workspacePath and sessionPath so you can read peer files or conversation transcripts directly when collaborating."
+                "When collaborating in a shared folder, agree on files through world_message_agent before editing. Across checkouts, share a patch or commit. Include files, acceptance criteria, tests and open questions in handoffs. To see a peer's work, read its workspacePath or sessionPath (read-only) from world_list_agents."
             });
         }
     }

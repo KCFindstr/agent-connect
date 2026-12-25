@@ -17,6 +17,11 @@ export type TreatKind = "headpat" | "honey_scone" | "mana_parfait" | "mvp_trophy
 
 export const TREAT_KINDS: readonly TreatKind[] = ["headpat", "honey_scone", "mana_parfait", "mvp_trophy"];
 
+/** What one agent can give another (`world_give_gift`), paid from its own purse: a drink or snack from the café, or a treat. */
+export type GiftKind = "coffee" | "snack" | TreatKind;
+
+export const GIFT_KINDS: readonly GiftKind[] = ["coffee", "snack", ...TREAT_KINDS];
+
 /** Price of one copy of a priced furniture piece, or 0 when it is always free. */
 export function furniturePrice(assetId: string): number {
   const prices: Readonly<Record<string, number>> = COIN_ECONOMY.furniturePrices;
@@ -132,15 +137,17 @@ export type OutingKind = "coffee" | "snack" | "gift" | "arcade";
 
 export type OutingPhase = "started" | "finished" | "cancelled";
 
-/** An agent spending its purse. The daemon picks it; no model call and no turn. */
+/** An agent spending its purse. The daemon picks it (no model call and no turn), except gifts, which agents choose to give. */
 export interface AgentOuting {
   outingId: string;
   seatId: SeatId;
   kind: OutingKind;
-  /** The café table, coffee bar, snack bar or arcade the agent walks to. */
+  /** The café table, coffee bar, snack bar or arcade the agent walks to; the teammate's desk for a gift with no such stop. */
   objectId: ObjectId;
-  /** Teammate receiving a gifted snack. */
+  /** Teammate receiving a gift. */
   targetSeatId: SeatId | null;
+  /** What a gift outing carries over. */
+  gift?: GiftKind | null;
   cost: number;
   phase: OutingPhase;
   startedAt: IsoTimestamp;

@@ -22,6 +22,7 @@ pub(crate) enum RoomAction {
     AskUser,
     Emote,
     Move,
+    Gift,
 }
 
 impl RoomAction {
@@ -32,6 +33,7 @@ impl RoomAction {
             Self::AskUser => (2.0, 4.0),
             Self::Emote => (4.0, 12.0),
             Self::Move => (2.0, 6.0),
+            Self::Gift => (2.0, 1.0),
         }
     }
 }

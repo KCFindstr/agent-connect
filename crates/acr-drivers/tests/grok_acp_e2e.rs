@@ -1626,3 +1626,187 @@ async fn grok_1_0_116_cancel_mid_turn_and_session_resume_e2e() {
     drop(resumed);
     resume_server.await.expect("resume server exited cleanly");
 }
+
+/// The lead ends its turn while its background child and the lead itself both have an open request.
+#[tokio::test]
+async fn grok_background_child_is_approved_after_the_lead_turn_ended() {
+    const LEAD: &str = "01a28fa6-1460-7361-a05a-fb11032ca85f";
+    const CHILD: &str = "child-session";
+    let segments = segment_capture_by_request(&load_capture());
+    let startup: Vec<Vec<Value>> = segments[..2].iter().map(|(_, f)| f.clone()).collect();
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+
+    // Returns the client's answers to requests 1 (child) and 2 (lead).
+    let server = tokio::spawn(async move {
+        let mut lines = BufReader::new(server_in).lines();
+        let mut writer = server_out;
+        let mut answers = BTreeMap::new();
+        let mut startup = startup.into_iter();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).expect("client json");
+            let id = msg["id"].clone();
+            let frames = match msg["method"].as_str() {
+                Some("initialize" | "session/new") => {
+                    let mut frames = startup.next().expect("startup frames");
+                    for frame in &mut frames {
+                        if frame.get("id").is_some() && frame.get("method").is_none() {
+                            frame["id"] = id.clone();
+                        }
+                    }
+                    frames
+                }
+                Some("session/prompt") => {
+                    let update = |update: Value| {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": { "sessionId": LEAD, "update": update }
+                        })
+                    };
+                    let ask = |id: i64, meta: Value| {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": LEAD,
+                                "toolCall": {
+                                    "toolCallId": format!("write-{id}"),
+                                    "kind": "edit",
+                                    "title": "Write hook",
+                                    "_meta": meta
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "name": "Yes", "kind": "allow_once" },
+                                    { "optionId": "reject-once", "name": "No", "kind": "reject_once" }
+                                ]
+                            }
+                        })
+                    };
+                    vec![
+                        update(serde_json::json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "spawn-1",
+                            "title": "spawn_subagent",
+                            "rawInput": { "description": "Write", "prompt": "Write", "background": true }
+                        })),
+                        update(serde_json::json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "spawn-1",
+                            "status": "completed"
+                        })),
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "_x.ai/session_notification",
+                            "params": { "sessionId": LEAD, "update": {
+                                "sessionUpdate": "subagent_spawned",
+                                "child_session_id": CHILD,
+                                "description": "Write"
+                            } }
+                        }),
+                        ask(1, serde_json::json!({ "x.ai/requestingSessionId": CHILD })),
+                        ask(2, Value::Null),
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" }
+                        }),
+                    ]
+                }
+                Some(_) if !id.is_null() => {
+                    vec![serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })]
+                }
+                Some(_) => Vec::new(),
+                None => {
+                    answers.insert(id.as_i64().unwrap_or(-1), msg["result"].clone());
+                    Vec::new()
+                }
+            };
+            for frame in frames {
+                let raw = format!("{frame}\n");
+                if writer.write_all(raw.as_bytes()).await.is_err() {
+                    return answers;
+                }
+            }
+        }
+        answers
+    });
+
+    let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Grok)
+        .spawn_with_duplex(
+            base_grok_launch_request(None),
+            "1.0.116".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .expect("spawn Grok ACP session");
+    let fence = session.fence().clone();
+    session
+        .send_fenced(
+            &fence,
+            DriverRequest::StartTurn {
+                client_request_id: "req-1".into(),
+                target_thread: ThreadScope::Lead,
+                prompt_text: "go".into(),
+                attributed_context: None,
+                child_handle: None,
+            },
+        )
+        .await
+        .expect("start turn");
+
+    let mut child_request = None;
+    let mut closed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match channels.control.recv().await.expect("control event").event {
+                DriverEvent::ApprovalRequested { payload } if payload.child_id.is_some() => {
+                    child_request = Some(payload.native_request_id);
+                }
+                DriverEvent::ApprovalResolvedExternally { native_request_id } => {
+                    closed.push(native_request_id.canonical_value());
+                }
+                DriverEvent::TurnTerminal { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the lead turn ends");
+    assert_eq!(closed, ["2"], "only the lead's own request closes with its turn");
+
+    let approve = || DriverRequest::ResolveApproval {
+        native_request_id: child_request.clone().expect("the child asked"),
+        choice_id: Some("allow-once".into()),
+        choice: acr_core::runtime::ApprovalChoice::AllowOnce,
+        note: None,
+    };
+    session
+        .send_fenced(&fence, approve())
+        .await
+        .expect("a late approval still reaches the child");
+    // A second click is refused without touching the session.
+    assert!(matches!(
+        session.send_fenced(&fence, approve()).await,
+        Err(DriverError::ApprovalRejected(_))
+    ));
+    assert!(channels.fault.borrow().is_none());
+
+    session
+        .send_fenced(&fence, DriverRequest::Shutdown)
+        .await
+        .expect("shutdown");
+    session.kill_process_tree().await.expect("close");
+    drop(session);
+    let answers = server.await.expect("server task");
+    assert_eq!(
+        answers[&1],
+        serde_json::json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } })
+    );
+    assert_eq!(
+        answers[&2],
+        serde_json::json!({ "outcome": { "outcome": "cancelled" } })
+    );
+}

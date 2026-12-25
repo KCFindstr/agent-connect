@@ -35,8 +35,8 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 
 ![Agent Connect! Re: Code Guildhouse Overview](./images/en-guildhouse-overview.png)
 
-- **Top-left (Guild Crest):** Connection status (`Daemon`, `Companion`, or `Demo`), pending approval badge, language switcher, and quick lighting mood selector.
-- **Top-right (Orb Cluster):** Quick access to **Guild Activity** (`Ctrl/Cmd+J`), **Project Showcase**, **Guild Whiteboard**, **Build Mode** (`Ctrl/Cmd+Shift+B`), **Treasury & Stats**, and **Settings** (`Ctrl/Cmd+,`).
+- **Top-left (Guild Crest):** Connection status (`Daemon`, `Companion`, or `Demo`), guild coins, and active seats.
+- **Top-right (Orb Cluster):** Quick access to **Guild Activity** (`Ctrl/Cmd+J`), **Project Showcase**, **Guild Whiteboard**, **Build Mode** (`Ctrl/Cmd+Shift+B`), history search, and **Settings** (`Ctrl/Cmd+,`). The **More** menu (`⋯`) holds **Treasury & Stats**, the companion roster, the minimap, Zen Mode, the Command Palette, Remote Companion, and the language.
 - **Bottom-center (Party Strip & Quick Prompt):** Live portrait cards with an outer remaining-quota ring (reflecting the lower remaining percentage across 5-hour and 7-day windows) and a visual hover card showing both 5h/7d remaining quotas, model, and status. Click a companion to open them in the **Guild Workbench** (right-click a character on the campus to jump directly to a specific tab), drag a portrait onto a station to reassign them, or press `/` to open **Quick Prompt** (`@mentions`, Project Talk routing, starter templates).
 - **Bottom-right (Minimap) & Camera:** Click or drag the minimap to pan smoothly, drag/right-drag or use `WASD`/Arrows to pan, scroll/pinch or `+`/`-` to zoom, or hold `Space` while dragging.
 - **Zen Mode (`H`):** Hides all chrome while keeping pending approval alerts visible; press `H` or `Esc` to restore.
@@ -82,9 +82,9 @@ Personas adjust tone and phrasing (name, self-reference, user title, voice guida
 
 | Mode | Behavior |
 | :--- | :--- |
-| **Living** | Moves between stations, shows speech bubbles and emotes, reads room events, and spends pocket money on coffee, snacks for teammates and arcade matches. |
+| **Living** | Moves between stations, shows speech bubbles and emotes, reads room events, and spends pocket money on coffee, snacks, arcade matches and gifts it chooses for teammates. |
 | **Work-Focused** | Keeps focus on coding tasks with minimal room chatter and subtle persona tone. |
-| **Silent** | Suppresses ambient room actions and speech bubbles completely. |
+| **Silent** | Turns off the agent's room, Whiteboard, quest and message tools. Pinning artifacts and reading the mailbox still work. |
 
 ### Collaboration Modes, Project Talk, Whiteboard & Quests
 

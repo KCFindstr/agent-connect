@@ -91,7 +91,7 @@ fn same_window(bucket: &str, window: &HarnessQuotaWindow) -> bool {
     }
     let minutes = match slot {
         "five_hour" => Some(300),
-        "seven_day" => Some(10080),
+        "seven_day" | "weekly" => Some(10080),
         other => other
             .strip_suffix('m')
             .and_then(|count| count.parse::<u32>().ok()),
@@ -121,17 +121,6 @@ pub(crate) fn auth_after_probe(
         }
         _ => current,
     };
-    if let AuthState::RateLimited { bucket, .. } = current {
-        return health
-            .quota
-            .iter()
-            .any(|window| {
-                window.gate.using_overage
-                    && window.gate.applies_to(model)
-                    && same_window(bucket, window)
-            })
-            .then_some(AuthState::Ok);
-    }
     let exhausted = health
         .quota
         .iter()
@@ -141,6 +130,30 @@ pub(crate) fn auth_after_probe(
             bucket: window.gate.auth_bucket(&window.label),
             reset_at: window.resets_at,
         });
+    if let AuthState::RateLimited { bucket, reset_at } = current {
+        let past_reset = reset_at.is_some_and(|at| at <= health.checked_at);
+        let mut named = health
+            .quota
+            .iter()
+            .filter(|window| window.gate.applies_to(model) && same_window(bucket, window));
+        let overage = named.clone().any(|window| window.gate.using_overage);
+        // A manual reset card or plan reset drops the same window below 100% (or past its own
+        // reset) while reporting `limited == Some(false)`.
+        let window_reset = named.clone().next().is_some()
+            && named.all(|window| {
+                !at_limit(window, health.checked_at)
+                    && window.gate.limited == Some(false)
+                    && (window
+                        .used_percent
+                        .is_some_and(|used| used.is_finite() && used < 100.0)
+                        || window.resets_at.is_some_and(|at| at <= health.checked_at))
+            });
+        return match (past_reset || overage || window_reset, exhausted) {
+            (true, Some(state)) => Some(state),
+            (true, None) => Some(AuthState::Ok),
+            (false, _) => None,
+        };
+    }
     match current {
         AuthState::QuotaExhausted { bucket, reset_at } => {
             let past_reset = reset_at.is_some_and(|at| at <= health.checked_at);
@@ -209,6 +222,7 @@ fn parse_grok_models_auth(output: &str) -> HarnessAuth {
         return HarnessAuth::SignedIn;
     }
     if lower.contains("not logged in")
+        || lower.contains("not authenticated")
         || lower.contains("grok login")
         || lower.contains("unauthorized")
         || lower.contains("authentication required")
@@ -268,32 +282,38 @@ async fn enrich_grok_health(health: &mut HarnessHealth, override_path: Option<&s
     ) {
         return;
     }
-    let override_str = override_path.and_then(|p| p.to_str());
-    if let Ok(resolved) = resolve_sign_in_binary(HarnessKind::Grok, override_str) {
-        if let Some(combined) = acr_drivers::health::read_probe_combined_output(
-            &resolved,
-            &["models"],
-            Duration::from_secs(6),
-        )
-        .await
-        {
-            match parse_grok_models_auth(&combined) {
-                HarnessAuth::SignedIn => {
-                    health.auth = HarnessAuth::SignedIn;
+    if health.auth != HarnessAuth::SignedIn {
+        let override_str = override_path.and_then(|p| p.to_str());
+        if let Ok(resolved) = resolve_sign_in_binary(HarnessKind::Grok, override_str) {
+            if let Some(combined) = acr_drivers::health::read_probe_combined_output(
+                &resolved,
+                &["models"],
+                Duration::from_secs(6),
+            )
+            .await
+            {
+                match parse_grok_models_auth(&combined) {
+                    HarnessAuth::SignedIn => {
+                        health.auth = HarnessAuth::SignedIn;
+                    }
+                    HarnessAuth::SignedOut => {
+                        health.auth = HarnessAuth::SignedOut;
+                        health.state = HarnessInstallState::SignedOut;
+                        health.reason_code = Some(SIGNED_OUT.into());
+                        return;
+                    }
+                    HarnessAuth::Unknown => {}
                 }
-                HarnessAuth::SignedOut => {
-                    health.auth = HarnessAuth::SignedOut;
-                    health.state = HarnessInstallState::SignedOut;
-                    health.reason_code = Some(SIGNED_OUT.into());
-                    return;
-                }
-                HarnessAuth::Unknown => {}
             }
         }
     }
     if health.reason_code.is_none() {
-        let permission_enabled = acr_drivers::home::os_home_dir()
-            .map(|home| home.join(".grok").join("config.toml"))
+        let grok_home = std::env::var_os("GROK_HOME")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| acr_drivers::home::os_home_dir().map(|home| home.join(".grok")));
+        let permission_enabled = grok_home
+            .map(|home| home.join("config.toml"))
             .and_then(|path| acr_core::artifact_fs::read_no_follow_bounded(&path, 128 * 1024).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .is_some_and(|text| grok_config_supports_permission(&text));
@@ -1391,6 +1411,30 @@ mod tests {
             &[("five_hour", Some(100.0), Some(300), 60)],
         );
         assert_eq!(auth_after_probe(&limited, &full, None), None);
+        let elapsed_rate_limit = AuthState::RateLimited {
+            bucket: "five_hour".into(),
+            reset_at: Some(signed_in.checked_at - chrono::Duration::seconds(1)),
+        };
+        assert_eq!(
+            auth_after_probe(&elapsed_rate_limit, &signed_in, None),
+            Some(AuthState::Ok),
+            "a rate limit whose reset_at has passed clears on probe"
+        );
+        let future_rate_limit = AuthState::RateLimited {
+            bucket: "five_hour".into(),
+            reset_at: Some(signed_in.checked_at + chrono::Duration::seconds(300)),
+        };
+        assert_eq!(auth_after_probe(&future_rate_limit, &signed_in, None), None);
+        assert_eq!(auth_after_probe(&future_rate_limit, &full, None), None);
+        let reset_card = health(
+            HarnessAuth::SignedIn,
+            &[("five_hour", Some(0.0), Some(300), 18_000)],
+        );
+        assert_eq!(
+            auth_after_probe(&future_rate_limit, &reset_card, None),
+            Some(AuthState::Ok),
+            "a rate limit clears early when the same window resets below 100% and reports allowed"
+        );
         assert_eq!(
             auth_after_probe(&exhausted("five_hour"), &signed_in, None),
             None
@@ -1536,6 +1580,10 @@ mod tests {
             parse_grok_models_auth("Error: not logged in. Run `grok login --oauth`"),
             HarnessAuth::SignedOut
         );
+        assert_eq!(
+            parse_grok_models_auth("You are not authenticated."),
+            HarnessAuth::SignedOut
+        );
         assert_eq!(parse_grok_models_auth("grok-4.6"), HarnessAuth::Unknown);
 
         assert!(grok_config_supports_permission(
@@ -1562,5 +1610,35 @@ mod tests {
         assert!(!grok_config_supports_permission(
             "[features]\n# support_permission = true\n"
         ));
+    }
+
+    #[test]
+    fn grok_weekly_quota_probe_tracks_exhaustion_overage_and_recovery() {
+        let mut ok_probe = health(HarnessAuth::SignedIn, &[("weekly", Some(1.0), Some(10080), 600)]);
+        ok_probe.quota[0].gate.limited = Some(false);
+        assert_eq!(auth_after_probe(&AuthState::Ok, &ok_probe, None), Some(AuthState::Ok));
+
+        let mut exhausted_probe =
+            health(HarnessAuth::SignedIn, &[("weekly", Some(100.0), Some(10080), 600)]);
+        exhausted_probe.quota[0].gate.limited = Some(true);
+        let exhausted = auth_after_probe(&AuthState::Ok, &exhausted_probe, None);
+        assert!(matches!(
+            exhausted,
+            Some(AuthState::QuotaExhausted { ref bucket, .. }) if bucket == "weekly"
+        ));
+
+        // Prepaid / on-demand headroom lifts the hard block even at 100% included usage.
+        let mut overage_probe = exhausted_probe.clone();
+        overage_probe.quota[0].gate.using_overage = true;
+        assert_eq!(
+            auth_after_probe(exhausted.as_ref().unwrap(), &overage_probe, None),
+            Some(AuthState::Ok)
+        );
+
+        // Once the weekly period resets below 100%, recovery clears QuotaExhausted.
+        assert_eq!(
+            auth_after_probe(exhausted.as_ref().unwrap(), &ok_probe, None),
+            Some(AuthState::Ok)
+        );
     }
 }

@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use acr_core::activity::ActivityKind;
 use acr_core::coins::{
     economy, generate_arcade_match, play_style_for_seat, AgentOuting, CoinState, CollectMintResult,
-    GiveTreatRequest, MintRate, MintShare, MintState, OutingKind, OutingPhase, TreatKind,
+    GiftKind, GiveTreatRequest, MintRate, MintShare, MintState, OutingKind, OutingPhase, TreatKind,
     TreatRecord, MINT_LEVEL,
 };
 use acr_core::domain::{AutonomyMode, SeatInstance, SeatLifecycleState, TownObject};
 use acr_core::error::{CoreError, CoreResult};
-use acr_core::ids::{DaemonEpoch, SeatId};
-use acr_core::mailbox::{NewNotice, NoticeDelivery};
+use acr_core::ids::{DaemonEpoch, ObjectId, SeatId};
+use acr_core::mailbox::NoticeDelivery;
 use acr_core::policy::Principal;
 use acr_core::sqlite::chat::{ChatContent, ChatEntry};
 use acr_core::sqlite::SqliteStore;
@@ -35,11 +35,11 @@ const LONG_TURN_OUTING_DELAY_MS: i64 = 5_000;
 const COFFEE_ASSETS: &[&str] = &["prop_cafe", "prop_coffee_bar"];
 const SNACK_ASSETS: &[&str] = &["prop_snack_bar", "prop_cafe"];
 const ARCADE_ASSET: &str = "prop_arcade";
-/// Relative odds of each outing; the arcade is a bit rarer.
-const OUTING_WEIGHTS: [(OutingKind, u64); 4] = [
+/// Relative odds of each outing; the arcade is a bit rarer. Gifts are the agents' own choice
+/// (`world_give_gift`), so none is picked here.
+const OUTING_WEIGHTS: [(OutingKind, u64); 3] = [
     (OutingKind::Coffee, 3),
     (OutingKind::Snack, 3),
-    (OutingKind::Gift, 2),
     (OutingKind::Arcade, 2),
 ];
 
@@ -359,7 +359,6 @@ enum OutingAttempt {
 struct OutingPlan {
     kind: OutingKind,
     object: TownObject,
-    target_seat_id: Option<SeatId>,
 }
 
 impl CoinEngine {
@@ -719,13 +718,77 @@ impl CoinEngine {
         }
     }
 
-    async fn deliver_notice(&self, notice: NewNotice) {
-        match self.store.deliver_notice(&notice, Utc::now()).await {
-            Ok(delivery) => self.announce_notice(delivery),
-            Err(error) => {
-                tracing::warn!(%error, kind = notice.kind.as_str(), "could not deliver a notice")
+    /// One agent gives another a gift. It is paid for and delivered at once; the walk to the
+    /// teammate's desk is only for show. Returns the coins left in the giver's purse.
+    pub(crate) async fn give_gift(
+        &self,
+        giver: &SeatInstance,
+        teammate: &SeatInstance,
+        gift: GiftKind,
+        note: Option<&str>,
+    ) -> CoreResult<i64> {
+        let given = self
+            .store
+            .give_peer_gift(&giver.seat_id, &teammate.seat_id, gift, note, Utc::now())
+            .await?;
+        self.mark_dirty();
+        self.announce_notice(Some(given.notice));
+        self.walk_gift_over(giver, teammate, gift, given.gift_id).await;
+        Ok(given.coins_left)
+    }
+
+    /// Shows a gift being carried over, while a guildhouse window is open and the giver is not
+    /// already out.
+    async fn walk_gift_over(
+        &self,
+        giver: &SeatInstance,
+        teammate: &SeatInstance,
+        gift: GiftKind,
+        outing_id: String,
+    ) {
+        let Some(desk) = teammate.seat_object_id.clone() else {
+            return;
+        };
+        let assets = match gift {
+            GiftKind::Coffee => COFFEE_ASSETS,
+            GiftKind::Snack => SNACK_ASSETS,
+            _ => &[],
+        };
+        let counters: Vec<ObjectId> = match self.store.list_objects().await {
+            Ok(objects) => objects
+                .into_iter()
+                .filter(|object| assets.contains(&object.asset_id.as_str()))
+                .map(|object| object.id)
+                .collect(),
+            Err(_) => return,
+        };
+        let numbers = &economy().outings;
+        let started_at = Utc::now();
+        let now_ms = started_at.timestamp_millis();
+        let outing = AgentOuting {
+            outing_id: outing_id.clone(),
+            seat_id: giver.seat_id.clone(),
+            kind: OutingKind::Gift,
+            object_id: pick(&counters).unwrap_or(desk),
+            target_seat_id: Some(teammate.seat_id.clone()),
+            gift: Some(gift),
+            cost: gift.price(),
+            phase: OutingPhase::Started,
+            started_at,
+            ends_at_ms: now_ms + (2 * numbers.walk_allowance_secs + numbers.coffee_secs) * 1000,
+            arcade_match: None,
+            spectators: Vec::new(),
+            new_best: false,
+        };
+        {
+            let mut state = self.lock();
+            if !state.presence_active(now_ms) || state.engaged_seats().contains(&giver.seat_id) {
+                return;
             }
+            state.last_outing_ms.insert(giver.seat_id.clone(), now_ms);
+            state.outings.insert(outing_id, outing.clone());
         }
+        self.emit_outing(outing).await;
     }
 
     pub async fn list_treats(&self, seat_id: &str, limit: Option<u32>) -> CoreResult<Vec<TreatRecord>> {
@@ -832,17 +895,6 @@ impl CoinEngine {
                 .await;
             }
         }
-        if outing.kind == OutingKind::Gift {
-            if let Some(target) = &outing.target_seat_id {
-                self.deliver_notice(NewNotice::peer_gift(
-                    target,
-                    &outing.seat_id,
-                    &outing.outing_id,
-                    &outing.object_id,
-                ))
-                .await;
-            }
-        }
         outing.phase = OutingPhase::Finished;
         self.emit_outing(outing).await;
     }
@@ -920,7 +972,7 @@ impl CoinEngine {
             return OutingAttempt::Dropped;
         };
         let purse = purses.get(seat.seat_id.as_str()).copied().unwrap_or(0);
-        let Some(plan) = plan_outing(seat, purse, &all_seats, &objects, &arcades_in_use) else {
+        let Some(plan) = plan_outing(purse, &objects, &arcades_in_use) else {
             return OutingAttempt::Dropped;
         };
         // Watchers come from the player's own project only.
@@ -976,17 +1028,15 @@ impl CoinEngine {
                 );
                 (starts_at_ms + generated.duration_ms(), Some(script))
             }
-            OutingKind::Gift => (now_ms + 2 * walk_ms + numbers.coffee_secs * 1000, None),
-            OutingKind::Coffee | OutingKind::Snack => {
-                (now_ms + walk_ms + numbers.coffee_secs * 1000, None)
-            }
+            _ => (now_ms + walk_ms + numbers.coffee_secs * 1000, None),
         };
         let outing = AgentOuting {
             outing_id: outing_id.clone(),
             seat_id: seat.seat_id.clone(),
             kind: plan.kind,
             object_id: plan.object.id,
-            target_seat_id: plan.target_seat_id,
+            target_seat_id: None,
+            gift: None,
             cost,
             phase: OutingPhase::Started,
             started_at: now,
@@ -1007,9 +1057,7 @@ impl CoinEngine {
 
 /// Picks an outing the agent can afford and the room can host, weighted by `OUTING_WEIGHTS`.
 fn plan_outing(
-    seat: &SeatInstance,
     purse: i64,
-    seats: &[SeatInstance],
     objects: &[TownObject],
     arcades_in_use: &HashSet<String>,
 ) -> Option<OutingPlan> {
@@ -1020,25 +1068,14 @@ fn plan_outing(
             .cloned()
             .collect()
     };
-    // Gifts go to a teammate in the same project.
-    let teammates: Vec<SeatId> = seats
-        .iter()
-        .filter(|other| {
-            other.seat_id != seat.seat_id
-                && other.project_id == seat.project_id
-                && other.seat_object_id.is_some()
-                && other.lifecycle_state != SeatLifecycleState::Retired
-        })
-        .map(|other| other.seat_id.clone())
-        .collect();
     let options: Vec<(OutingKind, u64, Vec<TownObject>)> = OUTING_WEIGHTS
         .into_iter()
         .filter(|(kind, _)| kind.cost() <= purse)
-        .filter(|(kind, _)| *kind != OutingKind::Gift || !teammates.is_empty())
         .map(|(kind, weight)| {
             let places = match kind {
                 OutingKind::Coffee => of(COFFEE_ASSETS),
-                OutingKind::Snack | OutingKind::Gift => of(SNACK_ASSETS),
+                OutingKind::Snack => of(SNACK_ASSETS),
+                OutingKind::Gift => Vec::new(),
                 OutingKind::Arcade => of(&[ARCADE_ASSET])
                     .into_iter()
                     .filter(|object| !arcades_in_use.contains(&object.id))
@@ -1061,7 +1098,6 @@ fn plan_outing(
     Some(OutingPlan {
         kind,
         object: pick(&places)?,
-        target_seat_id: (kind == OutingKind::Gift).then(|| pick(&teammates)).flatten(),
     })
 }
 
@@ -1215,6 +1251,7 @@ mod tests {
                 kind: OutingKind::Arcade,
                 object_id: "arcade".into(),
                 target_seat_id: None,
+                gift: None,
                 cost: 50,
                 phase: OutingPhase::Started,
                 started_at: Utc::now(),
@@ -1261,13 +1298,14 @@ mod tests {
         assert!(!state.presence_active(75_000));
     }
 
-    fn outing(kind: OutingKind, seat: &str, target: Option<&str>, object: &str) -> AgentOuting {
+    fn outing(kind: OutingKind, seat: &str, object: &str) -> AgentOuting {
         AgentOuting {
             outing_id: format!("outing-{}", Uuid::new_v4().simple()),
             seat_id: seat.into(),
             kind,
             object_id: object.into(),
-            target_seat_id: target.map(str::to_owned),
+            target_seat_id: None,
+            gift: None,
             cost: kind.cost(),
             phase: OutingPhase::Started,
             started_at: Utc::now(),
@@ -1300,16 +1338,35 @@ mod tests {
         let mut events = daemon.subscribe_events();
         let (claude, gpt) = ("seat-claude-lead", "seat-gpt-lead");
 
-        let coffee = outing(OutingKind::Coffee, claude, None, "obj-cafe");
+        let coffee = outing(OutingKind::Coffee, claude, "obj-cafe");
         finish(&engine, coffee).await;
-        let gift = outing(OutingKind::Gift, gpt, Some(claude), "obj-snack");
-        finish(&engine, gift).await;
-        let arcade = outing(OutingKind::Arcade, claude, None, "obj-arcade");
+        // With no window open the gift is delivered without a walk.
+        let seat = |id: &'static str| async { daemon.store().get_seat(id).await.unwrap() };
+        let (giver, teammate) = (seat(gpt).await, seat(claude).await);
+        let left = engine
+            .give_gift(&giver, &teammate, GiftKind::Headpat, Some("thanks"))
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(engine.lock().outings.is_empty());
+        // With one open it is carried over, once at a time, and arriving writes no second notice.
+        engine.set_presence("desktop", true);
+        for gift in [GiftKind::Headpat, GiftKind::Headpat] {
+            engine.give_gift(&teammate, &giver, gift, None).await.unwrap();
+        }
+        let walks: Vec<_> = engine.lock().outings.values().cloned().collect();
+        assert_eq!(walks.len(), 1);
+        assert_eq!(walks[0].target_seat_id.as_deref(), Some(gpt));
+        assert_eq!((walks[0].gift, walks[0].cost), (Some(GiftKind::Headpat), 0));
+        assert_eq!(Some(&walks[0].object_id), giver.seat_object_id.as_ref());
+        engine.finish_outing(walks[0].clone()).await;
+        engine.set_presence("desktop", false);
+        let arcade = outing(OutingKind::Arcade, claude, "obj-arcade");
         let score = arcade.arcade_match.as_ref().unwrap().score;
         assert!(score > 0, "seed 7 scores");
         finish(&engine, arcade).await;
         // A second, lower score is no record.
-        let mut lower = outing(OutingKind::Arcade, claude, None, "obj-arcade");
+        let mut lower = outing(OutingKind::Arcade, claude, "obj-arcade");
         lower.arcade_match.as_mut().unwrap().score = score - 1;
         finish(&engine, lower).await;
 
@@ -1331,9 +1388,10 @@ mod tests {
         assert_eq!(page.items[0].metadata["score"], score);
         assert_eq!(page.items[0].metadata["previousBest"], 0);
         assert_eq!(page.items[1].metadata["senderSeatId"], gpt);
+        assert_eq!(page.items[1].metadata["note"], "thanks");
         let gpt_seat: SeatId = gpt.into();
         let gpt_unread = daemon.store().mailbox_unread_count(&gpt_seat).await;
-        assert_eq!(gpt_unread.unwrap(), 0);
+        assert_eq!(gpt_unread.unwrap(), 2);
 
         let mut whiteboard_updates = 0;
         while let Ok(event) = events.try_recv() {
@@ -1343,7 +1401,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(whiteboard_updates, 2);
+        assert_eq!(whiteboard_updates, 4);
         let inbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_inbox")
             .fetch_one(daemon.db_pool())
             .await
