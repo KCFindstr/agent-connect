@@ -394,47 +394,68 @@ export const JOIN = {
   issues: t("意见箱（Issues）", "Suggestion box (Issues)"),
 } as const;
 
-/* ── Footer ───────────────────────────────────────────────────── */
+/* ── Footer and licence page ──────────────────────────────────── */
+
+export const FOOTER = {
+  disclaimer: t(
+    "非官方开源同好作品，与各家 AI 公司无官方关联。",
+    "An unofficial open-source fan project, not affiliated with any AI company.",
+  ),
+  licences: t("鸣谢与许可", "Credits and licences"),
+  top: t("回到大门", "Back to the door"),
+} as const;
 
 interface CreditPart { text: Text; href?: string }
 const c = (zh: string, en: string, href?: string): CreditPart => (href === undefined ? { text: t(zh, en) } : { text: t(zh, en), href });
 
-export const FOOTER = {
-  heading: t("鸣谢与许可", "Credits and licences"),
-  credits: [
-    [
-      c("GPT 白龙与 DeepSeek 鲸鱼女仆形象出自 ", "The GPT white dragon and DeepSeek whale maid designs come from "),
-      c("ZipZipPipe", "ZipZipPipe", "https://space.bilibili.com/4168597"),
-      c("，DeepSeek 原型「溟月」出自上善无形。Claude 与 Gemini 参考了社区流行的拟人设定。", "; the DeepSeek prototype 溟月 is by 上善无形. Claude and Gemini draw on community designs."),
-    ],
-    [
-      c("伙伴美术改编自 lokicorvus 的 ", "Companion art adapts "),
-      c("CrossPet", "CrossPet", "https://github.com/lokicorvus/crosspet"),
-      c("（CC BY-NC-SA 4.0）。", " by lokicorvus (CC BY-NC-SA 4.0)."),
-    ],
-    [
-      c("DeepSeek 素材是修改后的演绎作品，参考 xiaoweigen 的 ", "Our DeepSeek art is a modified derivative of "),
-      c("deepseek-dafeiyu-assets", "deepseek-dafeiyu-assets", "https://github.com/xiaoweigen/deepseek-dafeiyu-assets"),
-      c("（CC BY-NC-SA 4.0）与 YunYueSama 的 ", " by xiaoweigen (CC BY-NC-SA 4.0) and "),
-      c("codex-deepseek-pet", "codex-deepseek-pet", "https://github.com/YunYueSama/codex-deepseek-pet"),
-      c("（大肥鱼项目署名许可 1.0，Copyright (c) 2026 YunYueSama）。", " by YunYueSama (Attribution License 1.0, Copyright (c) 2026 YunYueSama)."),
-    ],
-    [
-      c("源代码采用 ", "Source code is under the "),
-      c("MIT 许可", "MIT License", SITE.links.license),
-      c("，本站与应用美术采用 ", ". Art on this site and in the app is under "),
-      c("CC BY-NC-SA 4.0", "CC BY-NC-SA 4.0", SITE.links.ccByNcSa),
-      c("，完整溯源见 ", ". See "),
-      c("NOTICE", "NOTICE", SITE.links.notice),
-      c("。字体：资源圆体与 Mochiy Pop One（OFL 1.1）。", " for full provenance. Fonts: Resource Han Rounded and Mochiy Pop One (OFL 1.1)."),
-    ],
-  ] satisfies readonly (readonly CreditPart[])[],
-  licences: t("许可全文", "Licence texts"),
-  disclaimer: t(
-    "非官方开源同好作品，与 Anthropic、OpenAI、Google、xAI 或 DeepSeek 无官方关联，也未获其认可。各产品名称与商标归各自权利人所有。",
-    "An unofficial open-source fan project, not affiliated with or endorsed by Anthropic, OpenAI, Google, xAI or DeepSeek. Product names and trademarks belong to their owners.",
-  ),
-  top: t("回到大门", "Back to the door"),
+export const LICENCES = {
+  title: t("鸣谢与许可", "Credits and licences"),
+  back: t("回到公会大厅", "Back to the guild hall"),
+  sections: [
+    {
+      heading: t("美术", "Art"),
+      items: [
+        [
+          c("本站与应用美术采用 ", "Art on this site and in the app is under "),
+          c("CC BY-NC-SA 4.0", "CC BY-NC-SA 4.0", SITE.links.ccByNcSa),
+          c("，改编自 lokicorvus 的 ", ", adapted from "),
+          c("CrossPet", "CrossPet", "https://github.com/lokicorvus/crosspet"),
+          c("。", " by lokicorvus."),
+        ],
+        [
+          c("GPT 白龙与 DeepSeek 鲸鱼女仆形象出自 ", "The GPT white dragon and DeepSeek whale maid designs come from "),
+          c("ZipZipPipe", "ZipZipPipe", "https://space.bilibili.com/4168597"),
+          c("，DeepSeek 原型「溟月」出自上善无形。", "; the DeepSeek prototype 溟月 is by 上善无形."),
+        ],
+        [c("Claude 与 Gemini 参考了社区流行的拟人设定。", "Claude and Gemini draw on community designs.")],
+        [
+          c("DeepSeek 素材是修改后的演绎作品，参考 xiaoweigen 的 ", "Our DeepSeek art is a modified derivative of "),
+          c("deepseek-dafeiyu-assets", "deepseek-dafeiyu-assets", "https://github.com/xiaoweigen/deepseek-dafeiyu-assets"),
+          c("（CC BY-NC-SA 4.0）与 YunYueSama 的 ", " by xiaoweigen (CC BY-NC-SA 4.0) and "),
+          c("codex-deepseek-pet", "codex-deepseek-pet", "https://github.com/YunYueSama/codex-deepseek-pet"),
+          c("（大肥鱼项目署名许可 1.0，Copyright (c) 2026 YunYueSama）。", " by YunYueSama (Attribution License 1.0, Copyright (c) 2026 YunYueSama)."),
+        ],
+      ],
+    },
+    {
+      heading: t("代码与字体", "Code and fonts"),
+      items: [
+        [c("源代码采用 ", "Source code is under the "), c("MIT 许可", "MIT License", SITE.links.license), c("。", ".")],
+        [c("字体是资源圆体与 Mochiy Pop One（OFL 1.1）。", "The fonts are Resource Han Rounded and Mochiy Pop One (OFL 1.1).")],
+      ],
+    },
+    {
+      heading: t("商标", "Trademarks"),
+      items: [[
+        c(
+          "非官方开源同好作品，与 Anthropic、OpenAI、Google、xAI 或 DeepSeek 无官方关联，也未获其认可。各产品名称与商标归各自权利人所有。",
+          "An unofficial open-source fan project, not affiliated with or endorsed by Anthropic, OpenAI, Google, xAI or DeepSeek. Product names and trademarks belong to their owners.",
+        ),
+      ]],
+    },
+  ] satisfies readonly { heading: Text; items: readonly (readonly CreditPart[])[] }[],
+  fullTexts: t("许可全文", "Full licence texts"),
+  notice: t("完整溯源", "Full provenance"),
 } as const;
 
 export const NOT_FOUND = {

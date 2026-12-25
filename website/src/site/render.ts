@@ -1,13 +1,16 @@
 /** Turns the copy into static HTML at build time, once per language. No client framework. */
 import { SITE } from "../config.ts";
 import {
-  CAST, CAST_UI, FACILITIES, FACILITIES_UI, FOOTER, JOIN, NEWS, NOT_FOUND, PV, UI, WORLD,
+  CAST, CAST_UI, FACILITIES, FACILITIES_UI, FOOTER, JOIN, LICENCES, NEWS, NOT_FOUND, PV, UI, WORLD,
   type Character, type Facility, type Lang, type Text, type Visual,
 } from "./content.ts";
 
 const ASSETS = "/src/assets";
 const esc = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const homeOf = (lang: Lang): string => (lang === "zh" ? "/" : "/en/");
+const licencesOf = (lang: Lang): string => `${homeOf(lang)}licenses/`;
+const external = (lang: Lang, href: string, inner: string, cls = ""): string =>
+  `<a href="${esc(href)}" target="_blank" rel="noopener"${cls ? ` class="${cls}"` : ""}>${inner}<span class="sr">${esc(UI.external[lang])}</span></a>`;
 
 interface ImgOptions { alt: string; w: number; h: number; cls?: string; eager?: boolean; srcset?: string; sizes?: string }
 function img(src: string, o: ImgOptions): string {
@@ -29,8 +32,7 @@ function charArt(id: Character["id"], alt: string, sizes: string, cls: string, e
 
 export function renderPage(lang: Lang, logoSvg: string): string {
   const x = (text: Text): string => esc(text[lang]);
-  const ext = (href: string, inner: string, cls = ""): string =>
-    `<a href="${esc(href)}" target="_blank" rel="noopener"${cls ? ` class="${cls}"` : ""}>${inner}<span class="sr">${x(UI.external)}</span></a>`;
+  const ext = (href: string, inner: string, cls = ""): string => external(lang, href, inner, cls);
   const heading = (id: string, text: Text): string => `<h2 class="title" id="${id}-title"><span>${x(text)}</span></h2>`;
   const other: Lang = lang === "zh" ? "en" : "zh";
 
@@ -217,26 +219,39 @@ export function renderPage(lang: Lang, logoSvg: string): string {
   const footer = `
 <footer class="footer">
   <div class="wrap">
-    <h2>${x(FOOTER.heading)}</h2>
-    <ul>${FOOTER.credits.map((parts) => `<li>${parts.map((p) => ("href" in p && p.href !== undefined ? ext(p.href, x(p.text)) : x(p.text))).join("")}</li>`).join("")}</ul>
-    <p class="disclaimer">${x(FOOTER.disclaimer)}</p>
-    <p class="footer-end"><a href="/licenses.txt">${x(FOOTER.licences)}</a><a href="#top">${x(FOOTER.top)}</a><span>Agent Connect! Re: Code ${SITE.version}</span></p>
+    <p>${x(FOOTER.disclaimer)}</p>
+    <p class="footer-end"><a href="${licencesOf(lang)}">${x(FOOTER.licences)}</a><a href="#top">${x(FOOTER.top)}</a><span>Agent Connect! Re: Code ${SITE.version}</span></p>
   </div>
 </footer>`;
 
   return `${nav}\n<main id="main">${hero}${news}${companions}${world}${facilities}${pv}${join}\n</main>${footer}`;
 }
 
-export function renderHead(lang: Lang): string {
-  const url = `${SITE.url}${homeOf(lang)}`;
-  const title = esc(UI.title[lang]);
+export function renderLicences(lang: Lang): string {
+  const x = (text: Text): string => esc(text[lang]);
+  const other: Lang = lang === "zh" ? "en" : "zh";
+  const section = (s: (typeof LICENCES.sections)[number]): string =>
+    `<section><h2>${x(s.heading)}</h2><ul>${s.items.map((parts) => `<li>${parts.map((p) => ("href" in p && p.href !== undefined ? external(lang, p.href, x(p.text)) : x(p.text))).join("")}</li>`).join("")}</ul></section>`;
+  return `<main class="legal"><div class="legal-paper">
+  <p class="legal-nav"><a href="${homeOf(lang)}">${x(LICENCES.back)}</a><a href="${licencesOf(other)}" hreflang="${other === "zh" ? "zh-CN" : "en"}" lang="${other === "zh" ? "zh-CN" : "en"}" aria-label="${x(UI.langSwitchLabel)}">${x(UI.langSwitch)}</a></p>
+  <h1>${x(LICENCES.title)}</h1>
+  ${LICENCES.sections.map(section).join("\n  ")}
+  <p class="links"><a class="link" href="/licenses.txt">${x(LICENCES.fullTexts)}</a>${external(lang, SITE.links.notice, x(LICENCES.notice), "link")}</p>
+</div></main>`;
+}
+
+export type Page = "home" | "licences";
+export function renderHead(lang: Lang, page: Page = "home"): string {
+  const pathOf = page === "home" ? homeOf : licencesOf;
+  const url = `${SITE.url}${pathOf(lang)}`;
+  const title = page === "home" ? esc(UI.title[lang]) : `${esc(LICENCES.title[lang])} | Agent Connect! Re: Code`;
   const description = esc(UI.description[lang]);
   return `<title>${title}</title>
 <meta name="description" content="${description}">
 <link rel="canonical" href="${url}">
-<link rel="alternate" hreflang="zh-CN" href="${SITE.url}/">
-<link rel="alternate" hreflang="en" href="${SITE.url}/en/">
-<link rel="alternate" hreflang="x-default" href="${SITE.url}/">
+<link rel="alternate" hreflang="zh-CN" href="${SITE.url}${pathOf("zh")}">
+<link rel="alternate" hreflang="en" href="${SITE.url}${pathOf("en")}">
+<link rel="alternate" hreflang="x-default" href="${SITE.url}${pathOf("zh")}">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Agent Connect! Re: Code">
 <meta property="og:title" content="${title}">

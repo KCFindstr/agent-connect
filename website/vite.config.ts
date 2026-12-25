@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import charset from "./src/assets/fonts/charset.json" with { type: "json" };
 import { SITE } from "./src/config.ts";
-import { renderHead, renderNotFound, renderPage } from "./src/site/render.ts";
+import { renderHead, renderLicences, renderNotFound, renderPage, type Page } from "./src/site/render.ts";
 
 const at = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
 
@@ -17,19 +17,22 @@ function staticPages(): Plugin {
       order: "pre",
       handler(html, ctx) {
         const lang = ctx.path.startsWith("/en/") ? "en" : "zh";
-        const body = ctx.path.endsWith("/404.html") ? renderNotFound() : renderPage(lang, logo);
+        const page: Page = ctx.path.includes("/licenses/") ? "licences" : "home";
+        const body = ctx.path.endsWith("/404.html") ? renderNotFound() : page === "licences" ? renderLicences(lang) : renderPage(lang, logo);
         const missing = [...new Set(body)].filter((ch) => ch > "~" && !known.has(ch));
         if (missing.length > 0) console.warn(`\n[fonts] ${ctx.path}: not in the subset, run "pnpm fonts": ${missing.join("")}`);
-        return html.replace("<!--head-->", () => renderHead(lang)).replace("<!--app-->", () => body);
+        return html.replace("<!--head-->", () => renderHead(lang, page)).replace("<!--app-->", () => body);
       },
     },
     generateBundle() {
-      const pages = ["/", "/en/"];
-      const alternates = `<xhtml:link rel="alternate" hreflang="zh-CN" href="${SITE.url}/"/><xhtml:link rel="alternate" hreflang="en" href="${SITE.url}/en/"/><xhtml:link rel="alternate" hreflang="x-default" href="${SITE.url}/"/>`;
+      const url = (path: string): string => {
+        const alternates = `<xhtml:link rel="alternate" hreflang="zh-CN" href="${SITE.url}/${path}"/><xhtml:link rel="alternate" hreflang="en" href="${SITE.url}/en/${path}"/><xhtml:link rel="alternate" hreflang="x-default" href="${SITE.url}/${path}"/>`;
+        return ["/", "/en/"].map((home) => `<url><loc>${SITE.url}${home}${path}</loc><lastmod>${SITE.releaseDate}</lastmod>${alternates}</url>`).join("\n");
+      };
       this.emitFile({
         type: "asset",
         fileName: "sitemap.xml",
-        source: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${pages.map((p) => `<url><loc>${SITE.url}${p}</loc><lastmod>${SITE.releaseDate}</lastmod>${alternates}</url>`).join("\n")}\n</urlset>\n`,
+        source: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${["", "licenses/"].map(url).join("\n")}\n</urlset>\n`,
       });
       this.emitFile({ type: "asset", fileName: "robots.txt", source: `User-agent: *\nAllow: /\n\nSitemap: ${SITE.url}/sitemap.xml\n` });
     },
@@ -44,6 +47,6 @@ export default defineConfig({
   build: {
     target: "es2022",
     assetsInlineLimit: 1024,
-    rollupOptions: { input: { main: at("./index.html"), en: at("./en/index.html"), notFound: at("./404.html") } },
+    rollupOptions: { input: { main: at("./index.html"), en: at("./en/index.html"), licences: at("./licenses/index.html"), licencesEn: at("./en/licenses/index.html"), notFound: at("./404.html") } },
   },
 });

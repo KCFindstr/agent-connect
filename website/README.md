@@ -15,7 +15,7 @@ pnpm build      # type check, then static output in dist/
 pnpm preview    # serves dist/ at http://localhost:5181
 ```
 
-`/` is Chinese, `/en/` is English. Both are rendered to plain HTML at build time, so they work without JavaScript.
+`/` is Chinese, `/en/` is English, each with a `licenses/` page. All are rendered to plain HTML at build time, so they work without JavaScript.
 
 ## Change things
 
@@ -26,6 +26,7 @@ pnpm preview    # serves dist/ at http://localhost:5181
 | Page markup | `src/site/render.ts` |
 | Styles | `src/styles/` |
 | Interactions | `src/scripts/main.ts` |
+| Licence page | `LICENCES` in `src/site/content.ts`, `public/licenses.txt` for the full texts |
 | Share image | `public/og.jpg` (1200x630) |
 
 **PV:** set `pv` in `src/config.ts`. Use `{ kind: "video", src: "/pv.mp4" }` for a file you host (put it on the server or a CDN, not in this repo), or `{ kind: "embed", src: "https://..." }` for a player page. An embed loads only after a click. `{ kind: "none" }` shows the "in production" poster.
@@ -45,4 +46,4 @@ Upload `dist/` to any static host and serve it at the root of `https://acr.rabim
 
 ## Licences
 
-Code is MIT. Art is CC BY-NC-SA 4.0 and adapts community designs: keep the credits in the footer and `public/licenses.txt`. Fonts are Resource Han Rounded and Mochiy Pop One (OFL 1.1). See the repository's `NOTICE.md`.
+Code is MIT. Art is CC BY-NC-SA 4.0 and adapts community designs: keep the credits on the licence page, its link in the footer, and `public/licenses.txt`. Fonts are Resource Han Rounded and Mochiy Pop One (OFL 1.1). See the repository's `NOTICE.md`.
