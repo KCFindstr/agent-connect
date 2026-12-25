@@ -2460,7 +2460,7 @@ impl DriverSession for ClaudeSession {
                     format!("{prefix}{literal}")
                 };
 
-                let content = claude_attachment_content(content, files, true)?;
+                let attachment_payload = claude_attachment_content(content, files, true)?;
 
                 // P1.2 + P1.8: Serialize StartTurn admission under `turn_dispatch_lock`!
                 let _turn_guard = self.turn_dispatch_lock.lock().await;
@@ -2490,7 +2490,7 @@ impl DriverSession for ClaudeSession {
                     .await?;
                 }
                 let msg_uuid = Uuid::new_v4().to_string();
-                {
+                let added_attachment_paths = {
                     let mut norm = self.normalizer.lock().await;
                     if plan {
                         norm.plan_turn_id = Some(msg_uuid.clone());
@@ -2502,7 +2502,10 @@ impl DriverSession for ClaudeSession {
                     norm.pending_unreplayed_steer_uuids.clear();
                     norm.active_human_turn_uuid = Some(msg_uuid.clone());
                     norm.human_turn_started_on_wire = false;
-                }
+                    norm.register_canonical_attachment_read_paths(
+                        &attachment_payload.path_fallback_files,
+                    )
+                };
                 // R9 P1 #1: Stage any fast lifecycle notifications for `msg_uuid` until
                 // `TurnAcknowledged` is emitted so `TurnTerminal` can NEVER precede ACK!
                 self.pending_ack_gate
@@ -2517,7 +2520,7 @@ impl DriverSession for ClaudeSession {
                         kind: "user",
                         message: ClaudeUserInner {
                             role: "user",
-                            content,
+                            content: attachment_payload.content,
                         },
                         parent_tool_use_id: None,
                         uuid: msg_uuid.clone(),
@@ -2528,6 +2531,7 @@ impl DriverSession for ClaudeSession {
                     let mut norm = self.normalizer.lock().await;
                     norm.in_flight_human_uuids.remove(&msg_uuid);
                     norm.acknowledged_human_uuids.remove(&msg_uuid);
+                    norm.rollback_attachment_read_paths(&added_attachment_paths);
                     if norm.active_human_turn_uuid.as_deref() == Some(&msg_uuid) {
                         norm.active_human_turn_uuid = None;
                     }
@@ -2589,7 +2593,7 @@ impl DriverSession for ClaudeSession {
                 // Read & encode staged attachments outside the normalizer lock (matching StartTurn).
                 // Mid-turn steer keeps native image blocks, while PDFs fall back to attachment paths
                 // because Claude Code CLI silently drops base64 `document` blocks sent mid-turn.
-                let content = claude_attachment_content(steer_text, files, false)?;
+                let attachment_payload = claude_attachment_content(steer_text, files, false)?;
                 let mut norm = self.normalizer.lock().await;
                 if norm.active_human_turn_uuid.as_deref() != Some(expected_turn_id.as_str()) {
                     return Err(DriverError::StaleTurn {
@@ -2601,13 +2605,16 @@ impl DriverSession for ClaudeSession {
                 norm.in_flight_human_uuids
                     .insert(msg_uuid.clone(), client_request_id);
                 norm.pending_unreplayed_steer_uuids.insert(msg_uuid.clone());
+                let added_attachment_paths = norm.register_canonical_attachment_read_paths(
+                    &attachment_payload.path_fallback_files,
+                );
                 if let Err(err) = self
                     .writer
                     .send_json(&ClaudeUserMessageOut {
                         kind: "user",
                         message: ClaudeUserInner {
                             role: "user",
-                            content,
+                            content: attachment_payload.content,
                         },
                         parent_tool_use_id: None,
                         uuid: msg_uuid.clone(),
@@ -2616,6 +2623,7 @@ impl DriverSession for ClaudeSession {
                 {
                     norm.in_flight_human_uuids.remove(&msg_uuid);
                     norm.pending_unreplayed_steer_uuids.remove(&msg_uuid);
+                    norm.rollback_attachment_read_paths(&added_attachment_paths);
                     return Err(err);
                 }
             }
@@ -3577,17 +3585,25 @@ mod project_settings_tests {
     }
 }
 
+struct ClaudeAttachmentPayload {
+    content: Value,
+    path_fallback_files: Vec<PathBuf>,
+}
+
 fn claude_attachment_content(
     mut text: String,
     files: &[crate::PromptFile],
     allow_native_documents: bool,
-) -> DriverResult<Value> {
+) -> DriverResult<ClaudeAttachmentPayload> {
     use acr_core::attachments::{HandedOver, CLAUDE_IMAGE_BASE64_LIMIT, FILE_LIMIT};
     use acr_core::policy::AttachmentKind;
     use base64::Engine as _;
 
     if files.is_empty() {
-        return Ok(json!(text));
+        return Ok(ClaudeAttachmentPayload {
+            content: json!(text),
+            path_fallback_files: Vec::new(),
+        });
     }
     const LINE_BUDGET: usize = 16 * 1024 * 1024;
     let mut budget = LINE_BUDGET.saturating_sub(
@@ -3597,6 +3613,7 @@ fn claude_attachment_content(
             + 64 * 1024,
     );
     let mut blocks = Vec::new();
+    let mut path_fallback_files = Vec::new();
     for file in files {
         let encoded = file.file.size_bytes.div_ceil(3) * 4 + 256;
         let kind = match (file.file.kind, file.file.mime.as_str()) {
@@ -3627,16 +3644,23 @@ fn claude_attachment_content(
             budget -= encoded as usize;
         } else {
             crate::trait_def::append_attachment_path(&mut text, file);
+            if let Some(canon) = wire::canonical_attachment_read_path(&file.path) {
+                path_fallback_files.push(canon);
+            }
         }
     }
-    if blocks.is_empty() {
-        Ok(json!(text))
+    let content = if blocks.is_empty() {
+        json!(text)
     } else {
         if !text.trim().is_empty() {
             blocks.insert(0, json!({"type": "text", "text": text}));
         }
-        Ok(json!(blocks))
-    }
+        json!(blocks)
+    };
+    Ok(ClaudeAttachmentPayload {
+        content,
+        path_fallback_files,
+    })
 }
 
 #[cfg(test)]
@@ -3648,13 +3672,20 @@ mod attachment_frame_tests {
     #[test]
     fn claude_stream_json_uses_image_and_document_sources_and_plain_fallback() {
         let dir = TempDir::create();
+        let canon_dir = std::fs::canonicalize(&dir.0).unwrap_or_else(|_| dir.0.clone());
+        let make_file = |name: &str, bytes: &[u8], mode: HandedOver| {
+            let path = canon_dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            crate::trait_def::attachment_fixture::file_at(path, name, bytes, mode)
+        };
         let files = [
-            dir.file("notes.txt", b"notes", HandedOver::Path),
-            dir.file("picture.gif", b"GIF89a", HandedOver::Native),
-            dir.file("report.pdf", b"%PDF-1.5", HandedOver::Native),
+            make_file("notes.txt", b"notes", HandedOver::Path),
+            make_file("picture.gif", b"GIF89a", HandedOver::Native),
+            make_file("report.pdf", b"%PDF-1.5", HandedOver::Native),
         ];
+        let start_payload = claude_attachment_content("Read these".into(), &files, true).unwrap();
         assert_eq!(
-            claude_attachment_content("Read these".into(), &files, true).unwrap(),
+            start_payload.content,
             json!([
                 {"type":"text","text":format!("Read these\nAttachment: notes.txt, text/plain, {}", files[0].path.display())},
                 {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}},
@@ -3662,7 +3693,12 @@ mod attachment_frame_tests {
             ])
         );
         assert_eq!(
-            claude_attachment_content("Read these".into(), &files, false).unwrap(),
+            start_payload.path_fallback_files,
+            vec![std::fs::canonicalize(&files[0].path).unwrap()]
+        );
+        let steer_payload = claude_attachment_content("Read these".into(), &files, false).unwrap();
+        assert_eq!(
+            steer_payload.content,
             json!([
                 {"type":"text","text":format!(
                     "Read these\nAttachment: notes.txt, text/plain, {}\nAttachment: report.pdf, application/pdf, {}",
@@ -3672,14 +3708,27 @@ mod attachment_frame_tests {
                 {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}
             ])
         );
-        let mut oversized = dir.file("large.png", b"GIF89a", HandedOver::Native);
-        oversized.file.size_bytes = 25 * 1024 * 1024;
         assert_eq!(
-            claude_attachment_content(String::new(), &[oversized], true).unwrap(),
+            steer_payload.path_fallback_files,
+            vec![
+                std::fs::canonicalize(&files[0].path).unwrap(),
+                std::fs::canonicalize(&files[2].path).unwrap(),
+            ]
+        );
+        let mut oversized = make_file("large.png", b"GIF89a", HandedOver::Native);
+        oversized.file.size_bytes = 25 * 1024 * 1024;
+        let oversized_payload =
+            claude_attachment_content(String::new(), &[oversized], true).unwrap();
+        assert_eq!(
+            oversized_payload.content,
             json!(format!(
                 "\nAttachment: large.png, image/gif, {}",
-                dir.0.join("large.png").display()
+                canon_dir.join("large.png").display()
             ))
+        );
+        assert_eq!(
+            oversized_payload.path_fallback_files,
+            vec![std::fs::canonicalize(canon_dir.join("large.png")).unwrap()]
         );
     }
 
@@ -4013,6 +4062,562 @@ mod attachment_frame_tests {
                 {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn claude_session_auto_approves_read_only_for_its_own_path_attachments() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = TempDir::create();
+        let canon_dir = std::fs::canonicalize(&dir.0).unwrap_or_else(|_| dir.0.clone());
+        let staged_dir = canon_dir.join("prompt-attachments").join("run").join("op-1").join("0-att");
+        let other_dir = canon_dir.join("prompt-attachments").join("run").join("op-2").join("0-att");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let make = |folder: &Path, name: &str, bytes: &[u8], mode: HandedOver| {
+            let path = folder.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            crate::trait_def::attachment_fixture::file_at(path, name, bytes, mode)
+        };
+        let notes_a = make(&staged_dir, "notes.txt", b"hello", HandedOver::Path);
+        let pdf_a = make(&staged_dir, "report.pdf", b"%PDF-1.4\n", HandedOver::Native);
+        let gif_a = make(&staged_dir, "inline.gif", b"GIF89a", HandedOver::Native);
+        let sibling_a = staged_dir.join("sibling.pdf");
+        std::fs::write(&sibling_a, b"%PDF-1.4\n").unwrap();
+        let pdf_b = make(&other_dir, "other.pdf", b"%PDF-1.4\n", HandedOver::Native);
+
+        let notes_a_path = notes_a.path.to_string_lossy().into_owned();
+        let pdf_a_path = pdf_a.path.to_string_lossy().into_owned();
+        let gif_a_path = gif_a.path.to_string_lossy().into_owned();
+        let sibling_a_path = sibling_a.to_string_lossy().into_owned();
+        let pdf_b_path = pdf_b.path.to_string_lossy().into_owned();
+
+        // Spawn session B first and give it `other.pdf` via SteerTurn so its own state holds `other.pdf`.
+        let (b_client_in, b_server_in) = tokio::io::duplex(64 * 1024);
+        let (b_server_out, b_client_out) = tokio::io::duplex(64 * 1024);
+        let _server_b = tokio::spawn(async move {
+            let mut reader = BufReader::new(b_server_in).lines();
+            let mut writer = b_server_out;
+            let mut users = 0usize;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg.get("type").and_then(Value::as_str) {
+                    Some("control_request") => {
+                        let req_id = msg["request_id"].as_str().unwrap();
+                        let subtype = msg["request"]["subtype"].as_str().unwrap();
+                        let body = match subtype {
+                            "initialize" => json!({
+                                "commands": [],
+                                "models": [],
+                                "current_permission_mode": "default"
+                            }),
+                            "mcp_status" => json!({ "mcpServers": [] }),
+                            _ => json!({}),
+                        };
+                        let resp = json!({
+                            "type": "control_response",
+                            "response": { "subtype": "success", "request_id": req_id, "response": body }
+                        });
+                        writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("user") => {
+                        users += 1;
+                        let uuid = msg["uuid"].as_str().unwrap();
+                        if users == 1 {
+                            for frame in [
+                                json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": "started", "session_id": "sess-b" }),
+                                json!({ "type": "system", "subtype": "init", "session_id": "sess-b", "cwd": "/tmp/ws-b", "model": "claude-haiku-5-5", "claude_code_version": "2.1.346", "permissionMode": "default", "mcp_servers": [] }),
+                                json!({ "type": "user", "session_id": "sess-b", "parent_tool_use_id": null, "uuid": uuid, "isReplay": true, "message": { "role": "user", "content": msg["message"]["content"] } }),
+                            ] {
+                                writer.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+                            }
+                        } else {
+                            let replay = json!({ "type": "user", "session_id": "sess-b", "parent_tool_use_id": null, "uuid": uuid, "isReplay": true, "message": { "role": "user", "content": msg["message"]["content"] } });
+                            writer.write_all(format!("{replay}\n").as_bytes()).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let req_b = DriverLaunchRequest {
+            seat_id: "seat-b".into(),
+            connection_id: "conn-b".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness: HarnessKind::ClaudeCode,
+            canonical_cwd: "/tmp/ws-b".into(),
+            trust_profile: TrustProfile::Untrusted,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            model_slug: "claude-haiku-5-5".into(),
+            effort: None,
+            world_skill_dir: None,
+            mcp_config_path: None,
+            resume_binding: None,
+            port_base: 4992,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session_b, mut channels_b) = ClaudeCodeDriver::new()
+            .spawn_with_duplex(req_b, "2.1.346".into(), 1, b_client_out, b_client_in, None)
+            .await
+            .expect("spawn session B");
+        let fence_b = session_b.fence().clone();
+        session_b
+            .send_prompt_with_files(
+                &fence_b,
+                DriverRequest::StartTurn {
+                    client_request_id: "b-start".into(),
+                    prompt_text: "Start B".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &[],
+            )
+            .await
+            .expect("start B");
+        let turn_b = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels_b.control.recv().await {
+                if let DriverEvent::TurnAcknowledged { turn_id, .. } = ev.event {
+                    return turn_id;
+                }
+            }
+            panic!("missing B TurnAcknowledged");
+        })
+        .await
+        .unwrap();
+        session_b
+            .send_queued_steer_with_files(
+                &fence_b,
+                DriverRequest::SteerTurn {
+                    client_request_id: "b-steer".into(),
+                    expected_turn_id: turn_b,
+                    input_text: "Read B pdf".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &[pdf_b],
+            )
+            .await
+            .expect("steer B with pdf");
+
+        // Now spawn session A and test CanUseTool replies end-to-end.
+        let (a_client_in, a_server_in) = tokio::io::duplex(64 * 1024);
+        let (a_server_out, a_client_out) = tokio::io::duplex(64 * 1024);
+        let server_a = tokio::spawn(async move {
+            let mut reader = BufReader::new(a_server_in).lines();
+            let mut writer = a_server_out;
+            let mut users = 0usize;
+            let mut auto_allows = Vec::new();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg.get("type").and_then(Value::as_str) {
+                    Some("control_request") => {
+                        let req_id = msg["request_id"].as_str().unwrap();
+                        let subtype = msg["request"]["subtype"].as_str().unwrap();
+                        let body = match subtype {
+                            "initialize" => json!({
+                                "commands": [],
+                                "models": [],
+                                "current_permission_mode": "default"
+                            }),
+                            "mcp_status" => json!({ "mcpServers": [] }),
+                            _ => json!({}),
+                        };
+                        let resp = json!({
+                            "type": "control_response",
+                            "response": { "subtype": "success", "request_id": req_id, "response": body }
+                        });
+                        writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("control_response") => {
+                        let rid = msg["response"]["request_id"].as_str().unwrap().to_string();
+                        let behavior = msg["response"]["response"]["behavior"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        auto_allows.push((rid, behavior));
+                        if auto_allows.len() == 2 {
+                            // After both expected auto-allows arrive, send 4 requests that MUST
+                            // raise ApprovalRequested (no automatic control_response).
+                            for (rid, tool, input) in [
+                                ("req-inline-gif", "Read", json!({ "file_path": gif_a_path })),
+                                ("req-sibling", "Read", json!({ "file_path": sibling_a_path })),
+                                ("req-session-b", "Read", json!({ "file_path": pdf_b_path })),
+                                ("req-edit-pdf", "Edit", json!({ "file_path": pdf_a_path, "old_string": "a", "new_string": "b" })),
+                            ] {
+                                let frame = json!({
+                                    "type": "control_request",
+                                    "request_id": rid,
+                                    "request": {
+                                        "subtype": "can_use_tool",
+                                        "tool_name": tool,
+                                        "input": input,
+                                        "permission_suggestions": [],
+                                        "tool_use_id": format!("toolu_{rid}"),
+                                    }
+                                });
+                                writer.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+                            }
+                            break;
+                        }
+                    }
+                    Some("user") => {
+                        users += 1;
+                        let uuid = msg["uuid"].as_str().unwrap();
+                        if users == 1 {
+                            for frame in [
+                                json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": "started", "session_id": "sess-a" }),
+                                json!({ "type": "system", "subtype": "init", "session_id": "sess-a", "cwd": "/tmp/ws-a", "model": "claude-haiku-5-5", "claude_code_version": "2.1.346", "permissionMode": "default", "mcp_servers": [] }),
+                                json!({ "type": "user", "session_id": "sess-a", "parent_tool_use_id": null, "uuid": uuid, "isReplay": true, "message": { "role": "user", "content": msg["message"]["content"] } }),
+                            ] {
+                                writer.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+                            }
+                        } else if users == 2 {
+                            for frame in [
+                                json!({ "type": "user", "session_id": "sess-a", "parent_tool_use_id": null, "uuid": uuid, "isReplay": true, "message": { "role": "user", "content": msg["message"]["content"] } }),
+                                json!({
+                                    "type": "control_request",
+                                    "request_id": "req-read-notes",
+                                    "request": {
+                                        "subtype": "can_use_tool",
+                                        "tool_name": "Read",
+                                        "input": { "file_path": notes_a_path },
+                                        "permission_suggestions": [],
+                                        "tool_use_id": "toolu_notes",
+                                    }
+                                }),
+                                json!({
+                                    "type": "control_request",
+                                    "request_id": "req-read-pdf",
+                                    "request": {
+                                        "subtype": "can_use_tool",
+                                        "tool_name": "Read",
+                                        "input": { "file_path": pdf_a_path },
+                                        "permission_suggestions": [],
+                                        "tool_use_id": "toolu_pdf",
+                                    }
+                                }),
+                            ] {
+                                writer.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            auto_allows
+        });
+
+        let req_a = DriverLaunchRequest {
+            seat_id: "seat-a".into(),
+            connection_id: "conn-a".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness: HarnessKind::ClaudeCode,
+            canonical_cwd: "/tmp/ws-a".into(),
+            trust_profile: TrustProfile::Untrusted,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            model_slug: "claude-haiku-5-5".into(),
+            effort: None,
+            world_skill_dir: None,
+            mcp_config_path: None,
+            resume_binding: None,
+            port_base: 4993,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session_a, mut channels_a) = ClaudeCodeDriver::new()
+            .spawn_with_duplex(req_a, "2.1.346".into(), 1, a_client_out, a_client_in, None)
+            .await
+            .expect("spawn session A");
+        let fence_a = session_a.fence().clone();
+        session_a
+            .send_prompt_with_files(
+                &fence_a,
+                DriverRequest::StartTurn {
+                    client_request_id: "a-start".into(),
+                    prompt_text: "Start A".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &[notes_a],
+            )
+            .await
+            .expect("start A with notes.txt");
+        let turn_a = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels_a.control.recv().await {
+                if let DriverEvent::TurnAcknowledged { turn_id, .. } = ev.event {
+                    return turn_id;
+                }
+            }
+            panic!("missing A TurnAcknowledged");
+        })
+        .await
+        .unwrap();
+        session_a
+            .send_queued_steer_with_files(
+                &fence_a,
+                DriverRequest::SteerTurn {
+                    client_request_id: "a-steer".into(),
+                    expected_turn_id: turn_a,
+                    input_text: "Inspect".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+                &[],
+                &[gif_a, pdf_a],
+            )
+            .await
+            .expect("steer A with gif + pdf");
+
+        let approval_ids = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ids = Vec::new();
+            while let Some(ev) = channels_a.control.recv().await {
+                if let DriverEvent::ApprovalRequested { payload } = ev.event {
+                    if let acr_core::ids::NativeRequestId::Str { value: id } =
+                        payload.native_request_id
+                    {
+                        ids.push(id);
+                    }
+                    if ids.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            ids
+        })
+        .await
+        .expect("expected 4 ApprovalRequested events");
+
+        let auto_allows = server_a.await.expect("server A joined");
+        assert_eq!(
+            auto_allows,
+            vec![
+                ("req-read-notes".to_string(), "allow".to_string()),
+                ("req-read-pdf".to_string(), "allow".to_string()),
+            ]
+        );
+        assert_eq!(
+            approval_ids,
+            vec![
+                "req-inline-gif",
+                "req-sibling",
+                "req-session-b",
+                "req-edit-pdf",
+            ]
+        );
+        drop(session_a);
+        drop(session_b);
+    }
+
+    fn build_minimal_live_pdf(text: &str) -> Vec<u8> {
+        let safe = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 18 Tf 72 720 Td ({safe}) Tj ET\n");
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+            "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            format!("5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n", stream.len()),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in Claude Code CLI and runs a small model turn"]
+    async fn live_claude_steer_pdf_reads_without_approval() {
+        let secret = "MANGO-QUARTZ-7391";
+        let pdf_bytes = build_minimal_live_pdf(&format!("Secret code: {secret}"));
+        let temp_base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let workspace = temp_base.join(format!("acr-live-pdf-ws-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let staging_base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| temp_base.clone())
+            .join(format!("acr-live-pdf-staging-{}", Uuid::new_v4()));
+        let staging_dir = staging_base
+            .join("prompt-attachments")
+            .join("run")
+            .join(Uuid::new_v4().to_string())
+            .join(format!("0-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let pdf_path = staging_dir.join("secret-note.pdf");
+        std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let driver = ClaudeCodeDriver::new();
+        for approval_mode in [ApprovalMode::Manual, ApprovalMode::AutoWorkspace] {
+            let plan = driver
+                .prepare_launch(DriverLaunchRequest {
+                    connection_id: format!("conn-live-pdf-{approval_mode:?}"),
+                    seat_id: "seat-live-pdf".into(),
+                    harness: HarnessKind::ClaudeCode,
+                    daemon_epoch: 1,
+                    conn_gen: 1,
+                    canonical_cwd: workspace.to_string_lossy().into_owned(),
+                    model_slug: "haiku".into(),
+                    effort: None,
+                    approval_mode,
+                    autonomy_mode: Default::default(),
+                    collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+                    trust_profile: TrustProfile::Untrusted,
+                    mcp_config_path: None,
+                    world_skill_dir: None,
+                    port_base: 0,
+                    env_allowlist: Default::default(),
+                    resume_binding: None,
+                })
+                .await
+                .unwrap();
+            let (session, mut channels) = driver.spawn_session(plan).await.unwrap();
+            let fence = session.fence().clone();
+            session
+                .send_fenced(
+                    &fence,
+                    DriverRequest::StartTurn {
+                        client_request_id: "live-pdf-start".into(),
+                        target_thread: ThreadScope::Lead,
+                        prompt_text: "Run the Bash command `sleep 8` in the foreground (not background). After it finishes, answer any follow-up user message that arrived while it was running.".into(),
+                        attributed_context: None,
+                        child_handle: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let mut turn_id: Option<String> = None;
+            let mut steer_sent = false;
+            let mut approvals: Vec<String> = Vec::new();
+            let mut reply_text = String::new();
+            let steer_file = crate::trait_def::attachment_fixture::file_at(
+                pdf_path.clone(),
+                "secret-note.pdf",
+                &pdf_bytes,
+                HandedOver::Native,
+            );
+            let run_result = tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    let event = tokio::select! {
+                        ev = channels.control.recv() => ev.expect("session control ended").event,
+                        Some(ev) = channels.deltas.recv() => ev.event,
+                        Some(ev) = channels.snapshots.recv() => ev.event,
+                    };
+                    match event {
+                        DriverEvent::TurnAcknowledged { turn_id: tid, .. } => {
+                            turn_id = Some(tid);
+                        }
+                        DriverEvent::ToolStarted { ref tool_name, .. }
+                            if !steer_sent && tool_name.eq_ignore_ascii_case("bash") =>
+                        {
+                            if let Some(tid) = turn_id.clone() {
+                                steer_sent = true;
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                session
+                                    .send_queued_steer_with_files(
+                                        &fence,
+                                        DriverRequest::SteerTurn {
+                                            client_request_id: "live-pdf-steer".into(),
+                                            expected_turn_id: tid,
+                                            input_text: "Read the attached PDF and reply with the exact secret code inside it.".into(),
+                                            attributed_context: None,
+                                            target_thread: ThreadScope::Lead,
+                                            child_handle: None,
+                                        },
+                                        &[],
+                                        std::slice::from_ref(&steer_file),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        DriverEvent::ApprovalRequested { payload } => {
+                            let label = format!("{} ({})", payload.title, payload.canonical_payload);
+                            println!("[{approval_mode:?}] APPROVAL REQUESTED: {label}");
+                            approvals.push(label);
+                            // Only allow Bash sleep if Manual mode prompts for it; Read must never prompt!
+                            if payload.title.to_ascii_lowercase().contains("bash") {
+                                session
+                                    .send_fenced(
+                                        &fence,
+                                        DriverRequest::ResolveApproval {
+                                            native_request_id: payload.native_request_id,
+                                            choice_id: None,
+                                            choice: acr_core::runtime::ApprovalChoice::AllowOnce,
+                                            note: None,
+                                        },
+                                    )
+                                    .await
+                                    .unwrap();
+                            } else {
+                                panic!("[{approval_mode:?}] unexpected approval for non-Bash tool: {:?}", payload);
+                            }
+                        }
+                        DriverEvent::AssistantDelta { text_delta, .. } => {
+                            reply_text.push_str(&text_delta);
+                        }
+                        DriverEvent::AssistantSnapshot { text, .. } => {
+                            if !text.is_empty() {
+                                reply_text = text;
+                            }
+                        }
+                        DriverEvent::TurnTerminal { outcome, .. } => {
+                            println!("[{approval_mode:?}] TurnTerminal={outcome:?} approvals={approvals:?} reply={reply_text:?}");
+                            assert_eq!(outcome, TurnOutcome::Completed);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+
+            let _ = session.kill_process_tree().await;
+            run_result.unwrap();
+            assert!(steer_sent, "[{approval_mode:?}] steer must have been sent during sleep 8");
+            assert!(
+                approvals.is_empty(),
+                "[{approval_mode:?}] expected zero approval cards, got {approvals:?}"
+            );
+            assert!(
+                reply_text.contains(secret),
+                "[{approval_mode:?}] reply must contain `{secret}`, got {reply_text:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&staging_base);
     }
 
     #[test]

@@ -3,9 +3,9 @@
 //! bounded orphan subagent buffer (`P1.4`), UUID-to-operation ledger (`P1.8`), and full
 //! `unifiedWindows` rate-limit/recovery parsing (`P1.14`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use acr_core::commands::{
     CommandArgSchema, CommandAvailability, CommandEntry, CommandExecClass, CommandSchedulingPolicy,
@@ -41,6 +41,7 @@ const MAX_ORPHAN_KEYS: usize = 16;
 /// Idle reusable Claude subagents kept on the roster before the oldest one is retired.
 pub const MAX_IDLE_CLAUDE_SUBAGENTS: usize = 16;
 const MAX_FRAMES_PER_ORPHAN: usize = 64;
+const MAX_ALLOWED_ATTACHMENT_READ_PATHS: usize = 512;
 
 /// Maps Guild per-seat `ApprovalMode` to `claude.exe 2.1.330` `--permission-mode`.
 pub fn claude_permission_mode_flag(mode: ApprovalMode) -> &'static str {
@@ -1082,8 +1083,44 @@ pub struct ClaudeNormalizerState {
     pub world_server_verified: bool,
     /// Shared live peer read-only access registry (Issue #3).
     pub peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
+    /// Canonical regular file paths of path-fallback attachments actually sent to this session.
+    /// Only direct `Read` calls targeting one of these exact files auto-approve.
+    pub allowed_attachment_read_paths: HashSet<PathBuf>,
+    pub allowed_attachment_read_order: VecDeque<PathBuf>,
     /// Automatic replies for the reader to send. No approval is raised for them.
     pub automatic_replies: Vec<ClaudeControlResponseOut>,
+}
+
+impl ClaudeNormalizerState {
+    /// Registers pre-canonicalized attachment file paths handed to this session by path,
+    /// returning the newly inserted paths so a failed stdin write can roll them back.
+    pub fn register_canonical_attachment_read_paths(
+        &mut self,
+        canonical_paths: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut added = Vec::new();
+        for canon in canonical_paths {
+            if self.allowed_attachment_read_paths.insert(canon.clone()) {
+                self.allowed_attachment_read_order.push_back(canon.clone());
+                added.push(canon.clone());
+                while self.allowed_attachment_read_order.len() > MAX_ALLOWED_ATTACHMENT_READ_PATHS {
+                    if let Some(evicted) = self.allowed_attachment_read_order.pop_front() {
+                        self.allowed_attachment_read_paths.remove(&evicted);
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    /// Rolls back newly registered attachment paths when writing the prompt/steer frame fails.
+    pub fn rollback_attachment_read_paths(&mut self, canonical_paths: &[PathBuf]) {
+        for canon in canonical_paths {
+            if self.allowed_attachment_read_paths.remove(canon) {
+                self.allowed_attachment_read_order.retain(|p| p != canon);
+            }
+        }
+    }
 }
 
 /// Checks the pinned CLI's effective settings and MCP provenance before dispatch.
@@ -1411,6 +1448,20 @@ pub fn normalize_claude_frame(
                     && input.is_object()
                     && preapproved_world_tool(&tool_name).is_some() =>
                 {
+                    if !state.record_seen_control_request(native_id) {
+                        return Ok(out);
+                    }
+                    state.automatic_replies.push(ClaudeControlResponseOut {
+                        kind: "control_response",
+                        response: ClaudeControlResponseInnerOut::Success {
+                            request_id,
+                            response: json!({ "behavior": "allow", "updatedInput": input }),
+                        },
+                    });
+                }
+                ClaudeInboundControlBody::CanUseTool {
+                    tool_name, input, ..
+                } if claude_can_use_tool_attachment_read_allowed(state, &tool_name, &input) => {
                     if !state.record_seen_control_request(native_id) {
                         return Ok(out);
                     }
@@ -5847,6 +5898,256 @@ mod session_permission_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn claude_can_use_tool_auto_approves_only_session_attachments_on_read() {
+        let temp_base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let root = temp_base.join(format!("acr-claude-att-read-{}", uuid::Uuid::new_v4()));
+        let att_dir_a = root.join("prompt-attachments").join("run").join("op-a").join("0-att-a");
+        let att_dir_b = root.join("prompt-attachments").join("run").join("op-b").join("0-att-b");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&att_dir_a).unwrap();
+        std::fs::create_dir_all(&att_dir_b).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let session_a_pdf = att_dir_a.join("secret.pdf");
+        let sibling_pdf = att_dir_a.join("sibling.pdf");
+        let session_b_pdf = att_dir_b.join("other-session.pdf");
+        let outside_file = outside_dir.join("outside.txt");
+        std::fs::write(&session_a_pdf, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&sibling_pdf, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&session_b_pdf, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&outside_file, b"secret\n").unwrap();
+
+        let canon_a = canonical_attachment_read_path(&session_a_pdf)
+            .expect("session A staged PDF must canonicalize");
+        let canon_b = canonical_attachment_read_path(&session_b_pdf)
+            .expect("session B staged PDF must canonicalize");
+
+        let fence_a = SessionFence {
+            seat_id: "seat-a".into(),
+            connection_id: "conn-a".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("sess-a".into()),
+        };
+        let mut state_a = ClaudeNormalizerState {
+            expected_permission_mode: Some("default".into()),
+            ..Default::default()
+        };
+        let added_a = state_a.register_canonical_attachment_read_paths(&[canon_a.clone()]);
+        assert_eq!(added_a, vec![canon_a.clone()]);
+
+        let mut state_b = ClaudeNormalizerState {
+            expected_permission_mode: Some("default".into()),
+            ..Default::default()
+        };
+        state_b.register_canonical_attachment_read_paths(&[canon_b]);
+
+        let send = |state: &mut ClaudeNormalizerState, id: &str, tool: &str, input: Value| {
+            state.automatic_replies.clear();
+            let frame: ClaudeInboundFrame = serde_json::from_value(json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": tool,
+                    "input": input,
+                    "permission_suggestions": [],
+                    "tool_use_id": format!("toolu_{id}"),
+                }
+            }))
+            .unwrap();
+            normalize_claude_frame(&fence_a, state, frame).unwrap()
+        };
+
+        // 1. Direct Read on this session's exact attachment auto-approves across permission modes
+        //    (including `default`, `acceptEdits`, and `plan`) and preserves extra Read fields like `pages`.
+        for (idx, mode) in ["default", "acceptEdits", "plan"].into_iter().enumerate() {
+            state_a.expected_permission_mode = Some(mode.into());
+            let input = json!({ "file_path": session_a_pdf.to_string_lossy(), "pages": "1" });
+            let evs = send(&mut state_a, &format!("ok-{idx}"), "Read", input.clone());
+            assert!(evs.is_empty(), "mode {mode} should auto-approve Read on session attachment");
+            assert_eq!(state_a.automatic_replies.len(), 1);
+            let reply_json = serde_json::to_value(&state_a.automatic_replies[0]).unwrap();
+            assert_eq!(reply_json["response"]["response"]["behavior"], json!("allow"));
+            assert_eq!(reply_json["response"]["response"]["updatedInput"], input);
+        }
+
+        // Windows forward-slash spelling of the exact same regular file also matches cleanly.
+        #[cfg(windows)]
+        {
+            let forward_slash = session_a_pdf.to_string_lossy().replace('\\', "/");
+            let evs = send(&mut state_a, "ok-slash", "Read", json!({ "file_path": forward_slash }));
+            assert!(evs.is_empty());
+            assert_eq!(state_a.automatic_replies.len(), 1);
+        }
+
+        // 2. Sibling file in same dir, directory itself, other session's attachment, `..` / `.`
+        //    paths, relative path, non-Read tools, and command-bearing inputs MUST still ask user.
+        let dotdot_escape = format!("{}\\..\\..\\..\\outside\\outside.txt", att_dir_a.display());
+        let dotdot_roundtrip = format!("{}\\..\\0-att-a\\secret.pdf", att_dir_a.display());
+        let dot_current = format!("{}\\.\\secret.pdf", att_dir_a.display());
+        for (id, tool, input) in [
+            ("sib", "Read", json!({ "file_path": sibling_pdf.to_string_lossy() })),
+            ("dir", "Read", json!({ "file_path": att_dir_a.to_string_lossy() })),
+            ("other-sess", "Read", json!({ "file_path": session_b_pdf.to_string_lossy() })),
+            ("outside", "Read", json!({ "file_path": outside_file.to_string_lossy() })),
+            ("dotdot-esc", "Read", json!({ "file_path": dotdot_escape })),
+            ("dotdot-rt", "Read", json!({ "file_path": dotdot_roundtrip })),
+            ("dot-cur", "Read", json!({ "file_path": dot_current })),
+            ("rel", "Read", json!({ "file_path": "secret.pdf" })),
+            ("cmd-key", "Read", json!({ "file_path": session_a_pdf.to_string_lossy(), "command": "cat" })),
+            ("write", "Write", json!({ "file_path": session_a_pdf.to_string_lossy(), "content": "x" })),
+            ("edit", "Edit", json!({ "file_path": session_a_pdf.to_string_lossy(), "old_string": "a", "new_string": "b" })),
+            ("bash", "Bash", json!({ "command": format!("cat {}", session_a_pdf.display()) })),
+            ("glob", "Glob", json!({ "path": att_dir_a.to_string_lossy(), "pattern": "*.pdf" })),
+            ("grep", "Grep", json!({ "path": session_a_pdf.to_string_lossy(), "pattern": "PDF" })),
+        ] {
+            let evs = send(&mut state_a, id, tool, input);
+            assert!(
+                matches!(evs.as_slice(), [(_, FencedDriverEvent { event: DriverEvent::ApprovalRequested { .. }, .. })]),
+                "{id}/{tool} must require user approval, got {evs:?}"
+            );
+            assert!(state_a.automatic_replies.is_empty());
+        }
+
+        // 3. Symlink / NTFS directory junction paths MUST still ask user (both reaching outside
+        //    and aliasing the registered attachment through a link).
+        #[cfg(unix)]
+        {
+            let link_to_outside = att_dir_a.join("link-out.pdf");
+            let link_to_self = att_dir_a.join("link-self.pdf");
+            std::os::unix::fs::symlink(&outside_file, &link_to_outside).unwrap();
+            std::os::unix::fs::symlink(&session_a_pdf, &link_to_self).unwrap();
+            assert_eq!(canonical_attachment_read_path(&link_to_self), None);
+            for (id, path) in [("sym-out", &link_to_outside), ("sym-self", &link_to_self)] {
+                let evs = send(&mut state_a, id, "Read", json!({ "file_path": path.to_string_lossy() }));
+                assert!(matches!(
+                    evs.as_slice(),
+                    [(_, FencedDriverEvent { event: DriverEvent::ApprovalRequested { .. }, .. })]
+                ));
+                assert!(state_a.automatic_replies.is_empty());
+            }
+        }
+        #[cfg(windows)]
+        {
+            let junction_att = root.join("junction-att");
+            let junction_out = root.join("junction-out");
+            let mk_att = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&junction_att)
+                .arg(&att_dir_a)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let mk_out = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&junction_out)
+                .arg(&outside_dir)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(mk_att && mk_out, "test NTFS junctions must be created");
+            let via_junction_self = junction_att.join("secret.pdf");
+            let via_junction_out = junction_out.join("outside.txt");
+            assert_eq!(canonical_attachment_read_path(&via_junction_self), None);
+            for (id, path) in [
+                ("junc-self", &via_junction_self),
+                ("junc-out", &via_junction_out),
+            ] {
+                let evs = send(&mut state_a, id, "Read", json!({ "file_path": path.to_string_lossy() }));
+                assert!(
+                    matches!(
+                        evs.as_slice(),
+                        [(_, FencedDriverEvent { event: DriverEvent::ApprovalRequested { .. }, .. })]
+                    ),
+                    "{id} via junction must require user approval, got {evs:?}"
+                );
+                assert!(state_a.automatic_replies.is_empty());
+            }
+            let _ = std::fs::remove_dir(&junction_att);
+            let _ = std::fs::remove_dir(&junction_out);
+        }
+
+        // 4. Rollback removes the registered path so Read asks for approval again.
+        state_a.rollback_attachment_read_paths(&added_a);
+        let evs = send(&mut state_a, "after-rb", "Read", json!({ "file_path": session_a_pdf.to_string_lossy() }));
+        assert!(matches!(
+            evs.as_slice(),
+            [(_, FencedDriverEvent { event: DriverEvent::ApprovalRequested { .. }, .. })]
+        ));
+        assert!(state_a.automatic_replies.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+fn is_clean_absolute_attachment_path(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.contains('\0')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || acr_core::redaction::is_bidi_override(c))
+    {
+        return false;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+pub(crate) fn canonical_attachment_read_path(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    if !is_clean_absolute_attachment_path(raw) {
+        return None;
+    }
+    if acr_core::artifact_fs::reject_symlink_or_reparse_ancestors_existing(path).is_err() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+fn claude_can_use_tool_attachment_read_allowed(
+    state: &ClaudeNormalizerState,
+    tool_name: &str,
+    input: &Value,
+) -> bool {
+    if state.allowed_attachment_read_paths.is_empty() || tool_name != "Read" {
+        return false;
+    }
+    let Some(obj) = input.as_object() else {
+        return false;
+    };
+    if obj.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "command" | "cmd" | "script" | "commandline" | "command_line" | "shell"
+        )
+    }) {
+        return false;
+    }
+    let Some(target_path) = obj.get("file_path").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(canon_candidate) = canonical_attachment_read_path(Path::new(target_path)) else {
+        return false;
+    };
+    state.allowed_attachment_read_paths.contains(&canon_candidate)
 }
 
 fn claude_can_use_tool_peer_read_allowed(

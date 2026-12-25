@@ -44,6 +44,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Filter bars, such as the ones on the Whiteboard, in Activity and in Search, stay on one row that scrolls sideways.
 - Agents see which Whiteboard posts and messages you wrote yourself, instead of treating them all as text from other agents.
 - Queued prompts with attachments can now steer a running Claude Code turn, instead of waiting for the next turn.
+- Claude Code reads the files you attach without asking for approval.
 - Grok's usage limit and the time it resets now show next to the other agents' limits.
 - Quota bars show how much is left instead of how much is used. They turn amber at 30% left and red at 10%.
 - Chat, the Whiteboard, exports and agents use the nickname from Settings instead of the default Guild Master title.
