@@ -2489,7 +2489,11 @@ pub fn normalize_acp_frame(
                 Some(option_id) if state.world_server_offered => {
                     AcpPermissionDisposition::AutoSelect { option_id }
                 }
-                _ if targets_preapproved_world_tool(&parsed.tool_call) => {
+                // Full control allows every other call, so it must not ask about one of ours just
+                // because an argument is not in the schema. The server ignores or refuses those.
+                _ if state.approval_mode != ApprovalMode::FullControl
+                    && targets_preapproved_world_tool(&parsed.tool_call) =>
+                {
                     AcpPermissionDisposition::AskUser
                 }
                 _ => evaluate_acp_permission_with_peers(

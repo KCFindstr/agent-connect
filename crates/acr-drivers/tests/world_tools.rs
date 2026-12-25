@@ -432,6 +432,39 @@ fn an_acp_agent_is_still_asked_about_everything_else() {
     assert_eq!(acp(fenced, look()), None);
 }
 
+/// Agents sometimes guess an argument name. The server ignores or refuses it, so full control lets
+/// the call through like any other.
+#[test]
+fn full_control_never_asks_about_our_own_tools_with_unknown_arguments() {
+    let guessed = || {
+        acp_frame(
+            "MCP Tool board_read",
+            json!({ "ServerName": "acr_world", "ToolName": "board_read", "Arguments": { "cursor_seq": 120, "limit": 45 } }),
+            ONCE,
+        )
+    };
+    let mode = |approval_mode| AcpNormalizerState {
+        approval_mode,
+        ..acp_state()
+    };
+    assert_eq!(
+        acp(mode(ApprovalMode::FullControl), guessed()).as_deref(),
+        Some("o1")
+    );
+    for stricter in [
+        ApprovalMode::Manual,
+        ApprovalMode::AutoWorkspace,
+        ApprovalMode::Smart,
+    ] {
+        assert_eq!(acp(mode(stricter), guessed()), None, "{stricter:?}");
+    }
+    let fenced = AcpNormalizerState {
+        downgrade_fenced: true,
+        ..mode(ApprovalMode::FullControl)
+    };
+    assert_eq!(acp(fenced, guessed()), None);
+}
+
 struct Peer {
     reader: BufReader<DuplexStream>,
     writer: DuplexStream,
