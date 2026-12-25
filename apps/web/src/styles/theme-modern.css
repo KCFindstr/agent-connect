@@ -922,6 +922,60 @@
     filter: none;
   }
 
+  /* Merged Coins + Seats split pill: pure M3 Expressive dual tonal containers (warm amber vs cool primary). */
+  :root[data-guild-theme="modern"] .pcr-hud-stat-pill {
+    border: 1px solid color-mix(in srgb, var(--m3-outline-variant) 92%, transparent);
+    background: var(--m3-surface-container-lowest);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-seg {
+    font-weight: 700;
+    letter-spacing: 0.005em;
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-seg--coins {
+    background: color-mix(in srgb, var(--m3-amber-container) 78%, var(--m3-surface-container-lowest));
+    color: var(--m3-on-amber-container);
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-seg--coins:hover {
+    background: var(--m3-amber-container);
+    color: var(--m3-on-amber-container);
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-divider {
+    background: color-mix(in srgb, var(--m3-outline-variant) 95%, transparent);
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-seg--seats {
+    background: color-mix(in srgb, var(--m3-primary-container) 70%, var(--m3-surface-container-lowest));
+    color: var(--m3-on-primary-container);
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-seg--seats:hover {
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-seg--seats .pcr-hud-stat-icon {
+    color: var(--m3-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-hud-stat-total {
+    opacity: 0.7;
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-hud-stat-pill {
+    border-color: color-mix(in srgb, var(--m3-outline-variant) 95%, transparent);
+    background: var(--m3-surface-container);
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-hud-stat-seg--coins {
+    background: color-mix(in srgb, #7d5408 58%, var(--m3-surface-container));
+    color: var(--m3-on-amber-container);
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-hud-stat-seg--coins:hover {
+    background: color-mix(in srgb, #96650c 66%, var(--m3-surface-container));
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-hud-stat-seg--seats {
+    background: color-mix(in srgb, var(--m3-primary-container) 78%, var(--m3-surface-container));
+    color: var(--m3-on-primary-container);
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-hud-stat-seg--seats:hover {
+    background: var(--m3-primary-container);
+  }
+
   /* =========================================================================
    * 7. Badges, count bubbles, hazard chip
    * ========================================================================= */

@@ -71,29 +71,42 @@ export function TopLeftGuildCrest(): ReactElement {
           {t("panel.retry")}
         </GuildButton>
       ) : null}
-      <GuildTooltip content={t("hud.openTreasury")} side="bottom">
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          leadingIcon={
-            <span data-coin-total-icon="" className="inline-flex">
+      <div
+        role="group"
+        aria-label={`${t("hud.guildCoins")} · ${seatsLabel}`}
+        className="pcr-hud-stat-pill"
+      >
+        <GuildTooltip content={t("hud.openTreasury")} side="bottom">
+          <button
+            type="button"
+            aria-label={`${t("hud.guildCoins")}: ${coins}`}
+            onClick={() => setStatsOpen(true)}
+            className="pcr-hud-stat-seg pcr-hud-stat-seg--coins pcr-tabular"
+            // Campus flies collected coins to this element's coin icon (`data-coin-total-icon`).
+            data-coin-total-anchor=""
+          >
+            <span data-coin-total-icon="" className="pcr-hud-stat-icon inline-flex">
               <GuildAssetIcon name="coin" size={16} />
             </span>
-          }
-          aria-label={`${t("hud.guildCoins")}: ${coins}`}
-          onClick={() => setStatsOpen(true)}
-          className="pcr-tabular !px-2"
-          // Campus flies collected coins to this element's coin icon (`data-coin-total-icon`).
-          data-coin-total-anchor=""
-        >
-          {compact(shownCoins)}
-        </GuildButton>
-      </GuildTooltip>
-      <GuildTooltip content={seatsLabel} side="bottom">
-        <GuildButton size="xs" variant="ghost" leadingIcon={<Users size={14} strokeWidth={2.4} />} aria-label={seatsLabel} onClick={openRoster} className="pcr-tabular !px-2">
-          {seats.active}/{seats.total}
-        </GuildButton>
-      </GuildTooltip>
+            <span className="pcr-hud-stat-val">{compact(shownCoins)}</span>
+          </button>
+        </GuildTooltip>
+        <span aria-hidden="true" className="pcr-hud-stat-divider" />
+        <GuildTooltip content={seatsLabel} side="bottom">
+          <button
+            type="button"
+            aria-label={seatsLabel}
+            onClick={openRoster}
+            className="pcr-hud-stat-seg pcr-hud-stat-seg--seats pcr-tabular"
+          >
+            <Users size={13} strokeWidth={2.4} aria-hidden="true" className="pcr-hud-stat-icon" />
+            <span className="pcr-hud-stat-val">
+              <span>{seats.active}</span>
+              <span className="pcr-hud-stat-total">/{seats.total}</span>
+            </span>
+          </button>
+        </GuildTooltip>
+      </div>
     </GuildPanel>
   );
 }
