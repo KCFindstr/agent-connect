@@ -14,7 +14,7 @@
 .party a { position: absolute; left: var(--x); bottom: var(--b); height: var(--h); translate: -50% 0; transform: translateX(calc(var(--px) * var(--d) * 1px)); border-radius: 40px; }
 .party img { width: auto; height: 100%; max-width: none; transition: transform 0.3s var(--pop); transform-origin: 50% 100%; filter: drop-shadow(0 10px 6px rgb(74 40 20 / 0.28)); }
 .party a:hover img { transform: translateY(-3%) scale(1.035); }
-.party-gpt { --x: 50%; --b: 16cqh; --h: min(45cqh, 30cqw); --d: -7; }
+.party-gpt { --x: 50%; --b: 10.5cqh; --h: min(53cqh, 34.5cqw); --d: -7; }
 .party-claude { --x: 15%; --b: 15cqh; --h: min(52cqh, 33cqw); --d: -14; }
 .party-gemini { --x: 85%; --b: 19cqh; --h: min(52cqh, 33cqw); --d: -14; }
 .party-grok { --x: 33%; --b: 12.5cqh; --h: min(56cqh, 36cqw); --d: -26; z-index: 1; }
@@ -42,7 +42,7 @@
   .logo { top: 78px; width: min(90cqw, 48cqh); }
   .logo-tag { top: auto; bottom: calc(var(--dock) - 12px); left: 50%; translate: -50% 0; z-index: 2; padding: 6px 18px 24px; border-top-width: 4px; font-size: 0.9rem; }
   .logo-tag b { font-size: 1rem; }
-  .party-gpt { --x: 50%; --b: calc(var(--dock) + 14cqh); --h: min(26cqh, 58cqw); }
+  .party-gpt { --x: 50%; --b: calc(var(--dock) + 11cqh); --h: min(29cqh, 69cqw); }
   .party-claude { --x: 17%; --b: calc(var(--dock) + 11cqh); --h: min(28cqh, 66cqw); }
   .party-gemini { --x: 83%; --b: calc(var(--dock) + 12cqh); --h: min(28cqh, 66cqw); }
   .party-grok { --x: 27%; --b: calc(var(--dock) - 14px); --h: min(35cqh, 82cqw); }
