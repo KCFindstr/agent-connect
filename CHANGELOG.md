@@ -58,6 +58,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Approving a tool that a Claude Code or Grok subagent asked for after the main turn ended no longer fails. With Claude Code it also closed the conversation.
 - Antigravity and other ACP agents in Full Control mode no longer ask for approval of an Agent Connect tool when they pass it an unknown argument.
 - An approval closes in the app when its Antigravity or Grok tool call has already failed or its subagent has stopped.
+- One-time Claude Code timers leave the background task bar after they run. Before, they stayed there as waiting and kept the agent's CLI process open.
 - Claude models that the CLI can run but does not list yet, such as Opus 5.6, show in the model picker.
 - Loading the chat history of all agents no longer reads the whole history table, which made other requests wait.
 - Typing in the message box stays quick while agents stream replies into a long chat.

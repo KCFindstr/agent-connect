@@ -134,6 +134,9 @@ pub enum ClaudeInboundFrame {
     CommandLifecycle {
         command_uuid: String,
         state: String,
+        /// What woke the CLI: `schedule_wakeup` for a `CronCreate` job, `loop_wakeup` for
+        /// `ScheduleWakeup`. Absent for a prompt from the user.
+        wakeup_source: Option<String>,
         uuid: Option<String>,
         session_id: Option<String>,
     },
@@ -1017,6 +1020,16 @@ pub struct PendingClaudeControlRequest {
     pub agent_id: Option<String>,
 }
 
+/// A `CronCreate` job with `recurring: false` or a `ScheduleWakeup`, until the turn it starts ends.
+#[derive(Debug, Clone)]
+pub struct ClaudeOneShotTimer {
+    pub task_id: String,
+    pub is_wakeup: bool,
+    /// When Claude Code runs it, in epoch milliseconds. It runs later if a turn is still open.
+    pub due_ms: i64,
+    pub fired: bool,
+}
+
 /// Stateful per-session normalizer with bounded orphan buffering & byte cap (`P1.4`), bounded
 /// pending requests with revocation (`P0.4`), multi-bucket quota tracking (`P1.14`), and explicit
 /// UUID-to-operation ledger (`P1.8`).
@@ -1067,6 +1080,7 @@ pub struct ClaudeNormalizerState {
     /// Child `SubagentHandback` tool ids rendered as the child's reply, so their results are skipped.
     pub handback_tool_ids: HashSet<String>,
     pub background_tasks: HashSet<String>,
+    pub one_shot_timers: Vec<ClaudeOneShotTimer>,
     pub pending_bg_tools: HashMap<String, (String, Value)>,
     pub orphan_child_frames: HashMap<String, Vec<ClaudeInboundFrame>>,
     pub retained_orphan_bytes: usize,
@@ -1273,6 +1287,36 @@ impl ClaudeNormalizerState {
             .values()
             .find(|task_id| Some(task_id.as_str()) == agent_id)
             .cloned()
+    }
+
+    /// Marks the one-time timer that started a turn. The frame does not name the job, so for
+    /// `CronCreate` it is the earliest one due.
+    fn mark_timer_fired(&mut self, wakeup_source: &str, now_ms: i64) {
+        let is_wakeup = match wakeup_source {
+            "loop_wakeup" => true,
+            "schedule_wakeup" => false,
+            _ => return,
+        };
+        if let Some(timer) = self
+            .one_shot_timers
+            .iter_mut()
+            .filter(|t| !t.fired && t.is_wakeup == is_wakeup && t.due_ms <= now_ms)
+            .min_by_key(|t| t.due_ms)
+        {
+            timer.fired = true;
+        }
+    }
+
+    /// Removes the matching one-time timers and returns their task ids.
+    fn take_timers(&mut self, matches: impl Fn(&ClaudeOneShotTimer) -> bool) -> Vec<String> {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.one_shot_timers)
+            .into_iter()
+            .partition(|timer| matches(timer));
+        self.one_shot_timers = kept;
+        for timer in &taken {
+            self.background_tasks.remove(&timer.task_id);
+        }
+        taken.into_iter().map(|timer| timer.task_id).collect()
     }
 
     fn current_origin(&self) -> EventOrigin {
@@ -2490,8 +2534,12 @@ pub fn normalize_claude_frame(
         ClaudeInboundFrame::CommandLifecycle {
             command_uuid,
             state: lc_state,
+            wakeup_source,
             ..
         } => {
+            if let Some(source) = wakeup_source.filter(|_| lc_state == "started") {
+                state.mark_timer_fired(&source, now.timestamp_millis());
+            }
             // P1.8: Reject unknown / unsolicited provider lifecycle UUIDs so they can NEVER
             // overwrite the active human turn slot!
             let Some(client_req_id) = state.in_flight_human_uuids.get(&command_uuid).cloned()
@@ -3304,6 +3352,24 @@ pub fn normalize_claude_frame(
             state.stream_item_ids.clear();
             state.pending_edits.clear();
             state.pending_bg_tools.clear();
+            // Only now, not when it fired: the app closes a session that waits for nothing, which
+            // would cut off the turn the timer started.
+            for task_id in state.take_timers(|timer| timer.fired) {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::BackgroundTaskEnded {
+                            task_id,
+                            status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                            detail: None,
+                        },
+                    },
+                ));
+            }
             if !defer_terminal {
                 state.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 out.push((
@@ -3429,8 +3495,8 @@ pub fn normalize_claude_frame(
                     if let Some((tool, input)) =
                         state.pending_bg_tools.remove(id).filter(|_| succeeded)
                     {
-                        if let Some(ev) = claude_bg_tool_result_event(
-                            &mut state.background_tasks,
+                        for ev in claude_bg_tool_result_events(
+                            state,
                             id,
                             &tool,
                             &input,
@@ -4643,14 +4709,19 @@ fn map_bg_terminal_status(status: &str) -> acr_core::runtime::BackgroundTaskStat
     }
 }
 
-fn claude_bg_tool_result_event(
-    active: &mut HashSet<String>,
+fn claude_bg_tool_result_events(
+    state: &mut ClaudeNormalizerState,
     tool_use_id: &str,
     tool: &str,
     input: &Value,
     result: &Value,
-) -> Option<DriverEvent> {
+) -> Vec<DriverEvent> {
     use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
+    let stopped = |task_id| DriverEvent::BackgroundTaskEnded {
+        task_id,
+        status: BackgroundTaskStatus::Stopped,
+        detail: None,
+    };
     match tool {
         "CronCreate" => {
             let job_id = result["id"]
@@ -4666,10 +4737,18 @@ fn claude_bg_tool_result_event(
                 .map(|s| clean_bg_label(s, 120))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Scheduled task".into());
-            if active.len() < 64 {
-                active.insert(job_id.clone());
+            if state.background_tasks.len() < 64 {
+                state.background_tasks.insert(job_id.clone());
             }
-            Some(DriverEvent::BackgroundTaskStarted {
+            if !recurring && state.one_shot_timers.len() < 64 {
+                state.one_shot_timers.push(ClaudeOneShotTimer {
+                    task_id: job_id.clone(),
+                    is_wakeup: false,
+                    due_ms: result["nextFireAt"].as_f64().unwrap_or(0.0) as i64,
+                    fired: false,
+                });
+            }
+            vec![DriverEvent::BackgroundTaskStarted {
                 task_id: job_id,
                 task_kind: if recurring {
                     BackgroundTaskKind::Schedule
@@ -4679,49 +4758,66 @@ fn claude_bg_tool_result_event(
                 title,
                 detail: None,
                 schedule,
-            })
+            }]
         }
         "ScheduleWakeup" => {
-            let job_id = result["id"]
-                .as_str()
-                .or_else(|| result["task_id"].as_str())
-                .unwrap_or(tool_use_id)
-                .to_owned();
-            let schedule = input["delaySeconds"]
-                .as_u64()
-                .map(|secs| format!("{secs}s"));
-            let title = input["reason"]
-                .as_str()
-                .or_else(|| input["prompt"].as_str())
-                .map(|s| clean_bg_label(s, 120))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Wakeup timer".into());
-            if active.len() < 64 {
-                active.insert(job_id.clone());
+            // Claude Code keeps one wakeup: a new call replaces the waiting one, and `stop` cancels
+            // it and reports `scheduledFor: 0`.
+            let replaced = state.take_timers(|timer| timer.is_wakeup && !timer.fired);
+            let mut events = Vec::new();
+            let due_ms = result["scheduledFor"].as_f64().map(|ms| ms as i64);
+            if due_ms != Some(0) {
+                let job_id = result["id"]
+                    .as_str()
+                    .or_else(|| result["task_id"].as_str())
+                    .unwrap_or(tool_use_id)
+                    .to_owned();
+                let schedule = input["delaySeconds"]
+                    .as_u64()
+                    .map(|secs| format!("{secs}s"));
+                let title = input["reason"]
+                    .as_str()
+                    .or_else(|| input["prompt"].as_str())
+                    .map(|s| clean_bg_label(s, 120))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Wakeup timer".into());
+                if state.background_tasks.len() < 64 {
+                    state.background_tasks.insert(job_id.clone());
+                }
+                if state.one_shot_timers.len() < 64 {
+                    state.one_shot_timers.push(ClaudeOneShotTimer {
+                        task_id: job_id.clone(),
+                        is_wakeup: true,
+                        due_ms: due_ms.unwrap_or(0),
+                        fired: false,
+                    });
+                }
+                events.push(DriverEvent::BackgroundTaskStarted {
+                    task_id: job_id,
+                    task_kind: BackgroundTaskKind::Timer,
+                    title,
+                    detail: None,
+                    schedule,
+                });
             }
-            Some(DriverEvent::BackgroundTaskStarted {
-                task_id: job_id,
-                task_kind: BackgroundTaskKind::Timer,
-                title,
-                detail: None,
-                schedule,
-            })
+            events.extend(replaced.into_iter().map(stopped));
+            events
         }
         "CronDelete" | "TaskStop" | "KillShell" => {
-            let target_id = input["id"]
+            let Some(target_id) = input["id"]
                 .as_str()
                 .or_else(|| input["task_id"].as_str())
                 .or_else(|| input["taskId"].as_str())
-                .or_else(|| input["shell_id"].as_str())?
-                .to_owned();
-            active.remove(&target_id);
-            Some(DriverEvent::BackgroundTaskEnded {
-                task_id: target_id,
-                status: BackgroundTaskStatus::Stopped,
-                detail: None,
-            })
+                .or_else(|| input["shell_id"].as_str())
+                .map(str::to_owned)
+            else {
+                return Vec::new();
+            };
+            state.background_tasks.remove(&target_id);
+            state.take_timers(|timer| timer.task_id == target_id);
+            vec![stopped(target_id)]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -5363,6 +5459,149 @@ mod thinking_tests {
                 ..
             } if task_id == "cron-42"
         )));
+    }
+
+    /// Calls a timer tool in the open turn and returns the task ids that started and ended.
+    fn timer_tool(
+        state: &mut ClaudeNormalizerState,
+        id: &str,
+        tool: &str,
+        input: Value,
+        result: Value,
+    ) -> (Vec<String>, Vec<String>) {
+        run(
+            state,
+            json!({
+                "type": "assistant", "session_id": "root", "uuid": format!("a-{id}"),
+                "message": { "id": format!("m-{id}"), "content": [
+                    { "type": "tool_use", "id": id, "name": tool, "input": input }
+                ] }
+            }),
+        );
+        let events = run(
+            state,
+            json!({
+                "type": "user", "session_id": "root", "uuid": format!("u-{id}"),
+                "tool_use_result": result,
+                "message": { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": id, "content": "ok" }
+                ] }
+            }),
+        );
+        let started = events.iter().filter_map(|event| match event {
+            DriverEvent::BackgroundTaskStarted { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        });
+        (started.collect(), ended_tasks(&events))
+    }
+
+    fn ended_tasks(events: &[DriverEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::BackgroundTaskEnded { task_id, .. } => Some(task_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn turn_with_timers() -> ClaudeNormalizerState {
+        ClaudeNormalizerState {
+            observed_session_id: Some("root".into()),
+            active_human_turn_uuid: Some("turn".into()),
+            human_turn_started_on_wire: true,
+            ..Default::default()
+        }
+    }
+
+    fn wake(state: &mut ClaudeNormalizerState, uuid: &str, source: &str) -> Vec<DriverEvent> {
+        run(
+            state,
+            json!({"type":"command_lifecycle","command_uuid":uuid,"state":"started","wakeup_source":source,"session_id":"root"}),
+        )
+    }
+
+    fn turn_result(state: &mut ClaudeNormalizerState, uuid: &str) -> Vec<DriverEvent> {
+        run(
+            state,
+            json!({"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"root","uuid":uuid}),
+        )
+    }
+
+    #[test]
+    fn one_time_cron_ends_with_the_turn_it_started() {
+        let now = Utc::now().timestamp_millis();
+        let mut state = turn_with_timers();
+        for (id, recurring, due) in [
+            ("again", true, now - 5_000),
+            ("first", false, now - 3_000),
+            ("second", false, now - 2_000),
+            ("tomorrow", false, now + 86_400_000),
+        ] {
+            let (started, _) = timer_tool(
+                &mut state,
+                &format!("tu-{id}"),
+                "CronCreate",
+                json!({ "cron": "27 9 25 12 *", "prompt": id, "recurring": recurring }),
+                json!({ "id": id, "recurring": recurring, "nextFireAt": due as f64 + 0.5 }),
+            );
+            assert_eq!(started, [id]);
+        }
+
+        // They came due while this turn was open. Claude Code runs them after it, so they stay.
+        assert!(ended_tasks(&turn_result(&mut state, "r1")).is_empty());
+
+        // Two that are due at once share one turn. They end with it, right before its terminal
+        // event, because the app closes a session that waits for nothing.
+        assert!(wake(&mut state, "w1", "schedule_wakeup").is_empty());
+        assert!(wake(&mut state, "w2", "schedule_wakeup").is_empty());
+        let events = turn_result(&mut state, "r2");
+        assert_eq!(ended_tasks(&events), ["first", "second"]);
+        assert!(matches!(
+            events.last(),
+            Some(DriverEvent::TurnTerminal { .. })
+        ));
+
+        // The recurring job fires again. That ends neither itself nor tomorrow's timer.
+        wake(&mut state, "w3", "schedule_wakeup");
+        assert!(ended_tasks(&turn_result(&mut state, "r3")).is_empty());
+        assert!(state.background_tasks.contains("again"));
+        assert!(state.background_tasks.contains("tomorrow"));
+    }
+
+    #[test]
+    fn a_wakeup_ends_when_it_ran_was_replaced_or_was_stopped() {
+        let past = Utc::now().timestamp_millis() - 1_000;
+        let mut state = turn_with_timers();
+        let schedule = |state: &mut ClaudeNormalizerState, id: &str| {
+            timer_tool(
+                state,
+                id,
+                "ScheduleWakeup",
+                json!({ "delaySeconds": 60, "reason": "probe" }),
+                json!({ "scheduledFor": past, "clampedDelaySeconds": 60 }),
+            )
+        };
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(schedule(&mut state, "one"), (ids(&["one"]), ids(&[])));
+        assert_eq!(schedule(&mut state, "two"), (ids(&["two"]), ids(&["one"])));
+        assert!(ended_tasks(&turn_result(&mut state, "r1")).is_empty());
+
+        // The turn it started schedules the next one, as `/loop` does. Each ends once.
+        wake(&mut state, "w1", "loop_wakeup");
+        assert_eq!(schedule(&mut state, "three"), (ids(&["three"]), ids(&[])));
+        assert_eq!(ended_tasks(&turn_result(&mut state, "r2")), ["two"]);
+
+        let stop = timer_tool(
+            &mut state,
+            "stop",
+            "ScheduleWakeup",
+            json!({ "stop": true }),
+            json!({ "scheduledFor": 0, "stopped": true, "cancelledWakeups": 1 }),
+        );
+        assert_eq!(stop, (ids(&[]), ids(&["three"])));
+        assert!(state.background_tasks.is_empty());
     }
 
     #[test]
