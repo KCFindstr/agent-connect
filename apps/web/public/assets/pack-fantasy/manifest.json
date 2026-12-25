@@ -10,7 +10,7 @@
   },
   "stats": {
     "totalWebpCount": 235,
-    "totalBytes": 10478532,
+    "totalBytes": 10508524,
     "countsByCategory": {
       "characters": 144,
       "tiles": 8,
@@ -250,40 +250,40 @@
         "file": "characters/deepseek/armFar.webp",
         "width": 227,
         "height": 180,
-        "bytes": 9058,
-        "sha256": "d663eca255cbfaa1"
+        "bytes": 9788,
+        "sha256": "b413d2e3446dd672"
       },
       {
         "id": "deepseek_armNear",
         "file": "characters/deepseek/armNear.webp",
         "width": 227,
         "height": 175,
-        "bytes": 8698,
-        "sha256": "0c7112e4f6b38c20"
+        "bytes": 9724,
+        "sha256": "f00fb5b8f7fc51c8"
       },
       {
         "id": "deepseek_backArmFar",
         "file": "characters/deepseek/backArmFar.webp",
         "width": 205,
         "height": 177,
-        "bytes": 7974,
-        "sha256": "2044596ddc64f7b1"
+        "bytes": 8852,
+        "sha256": "1a40333f444d8605"
       },
       {
         "id": "deepseek_backArmNear",
         "file": "characters/deepseek/backArmNear.webp",
         "width": 205,
         "height": 177,
-        "bytes": 8126,
-        "sha256": "433e9f3282d0af43"
+        "bytes": 9468,
+        "sha256": "6cc8b8ac034017e6"
       },
       {
         "id": "deepseek_backHair",
         "file": "characters/deepseek/backHair.webp",
         "width": 383,
         "height": 273,
-        "bytes": 24640,
-        "sha256": "bea5a71117478ffc"
+        "bytes": 25878,
+        "sha256": "f1a5f5e8eb0f23d3"
       },
       {
         "id": "deepseek_backHead",
@@ -306,8 +306,8 @@
         "file": "characters/deepseek/backTorso.webp",
         "width": 244,
         "height": 225,
-        "bytes": 13838,
-        "sha256": "818cef0672ee8201"
+        "bytes": 16936,
+        "sha256": "ff245f6ecda5a41f"
       },
       {
         "id": "deepseek_cup",
@@ -322,64 +322,64 @@
         "file": "characters/deepseek/drag.webp",
         "width": 321,
         "height": 496,
-        "bytes": 45210,
-        "sha256": "495ecb6d8212d603"
+        "bytes": 44342,
+        "sha256": "70a6b90d8d50cf67"
       },
       {
         "id": "deepseek_eye_alert",
         "file": "characters/deepseek/eye_alert.webp",
         "width": 182,
         "height": 128,
-        "bytes": 8686,
-        "sha256": "37cf1ca29f1fd0da"
+        "bytes": 8164,
+        "sha256": "d5a30ca39bd29fa0"
       },
       {
         "id": "deepseek_eye_blink",
         "file": "characters/deepseek/eye_blink.webp",
         "width": 182,
         "height": 128,
-        "bytes": 8042,
-        "sha256": "99200c9ba35d5d73"
+        "bytes": 7032,
+        "sha256": "77290b2ec550c0ac"
       },
       {
         "id": "deepseek_eye_focused",
         "file": "characters/deepseek/eye_focused.webp",
         "width": 182,
         "height": 128,
-        "bytes": 8690,
-        "sha256": "248fcb8027a33162"
+        "bytes": 8182,
+        "sha256": "e6519b4d96c0d3f2"
       },
       {
         "id": "deepseek_eye_happy",
         "file": "characters/deepseek/eye_happy.webp",
         "width": 182,
         "height": 128,
-        "bytes": 8338,
-        "sha256": "d12f774951c0303e"
+        "bytes": 7360,
+        "sha256": "f3b20a344f9bc7d0"
       },
       {
         "id": "deepseek_eye_sleep",
         "file": "characters/deepseek/eye_sleep.webp",
         "width": 182,
         "height": 128,
-        "bytes": 7908,
-        "sha256": "0372c1d6604a3a75"
+        "bytes": 7038,
+        "sha256": "d987df3921633c17"
       },
       {
         "id": "deepseek_head",
         "file": "characters/deepseek/head.webp",
         "width": 321,
         "height": 310,
-        "bytes": 24488,
-        "sha256": "f89132822c72606c"
+        "bytes": 23714,
+        "sha256": "4a430f481ce677b1"
       },
       {
         "id": "deepseek_holdArm",
         "file": "characters/deepseek/holdArm.webp",
         "width": 248,
         "height": 234,
-        "bytes": 11392,
-        "sha256": "12d1949fdc54f196"
+        "bytes": 13620,
+        "sha256": "651c9a162ec0808a"
       },
       {
         "id": "deepseek_legFar",
@@ -402,72 +402,72 @@
         "file": "characters/deepseek/mouthArm.webp",
         "width": 250,
         "height": 225,
-        "bytes": 10004,
-        "sha256": "838f19f1e8502111"
+        "bytes": 12380,
+        "sha256": "868e15c3df3b7dfb"
       },
       {
         "id": "deepseek_openArmNear",
         "file": "characters/deepseek/openArmNear.webp",
         "width": 235,
         "height": 175,
-        "bytes": 9332,
-        "sha256": "7f4f1652c613f3e5"
+        "bytes": 10212,
+        "sha256": "beccee45a1aa03d5"
       },
       {
         "id": "deepseek_raisedArmFar",
         "file": "characters/deepseek/raisedArmFar.webp",
         "width": 192,
         "height": 275,
-        "bytes": 9228,
-        "sha256": "49cb89311e7a40c2"
+        "bytes": 10784,
+        "sha256": "b9bdc5d464b79aba"
       },
       {
         "id": "deepseek_raisedArmNear",
         "file": "characters/deepseek/raisedArmNear.webp",
         "width": 182,
         "height": 277,
-        "bytes": 9240,
-        "sha256": "8cfe390cbc00cfab"
+        "bytes": 10542,
+        "sha256": "b6ebc6c2169d188a"
       },
       {
         "id": "deepseek_raisedBackArmFar",
         "file": "characters/deepseek/raisedBackArmFar.webp",
         "width": 183,
         "height": 265,
-        "bytes": 8670,
-        "sha256": "aea01268c915e4a1"
+        "bytes": 10182,
+        "sha256": "15c6a3ce7f9e830e"
       },
       {
         "id": "deepseek_raisedBackArmNear",
         "file": "characters/deepseek/raisedBackArmNear.webp",
         "width": 188,
         "height": 265,
-        "bytes": 9074,
-        "sha256": "7486084175d7c3be"
+        "bytes": 10248,
+        "sha256": "57eed10ed1b1fadd"
       },
       {
         "id": "deepseek_sipArm",
         "file": "characters/deepseek/sipArm.webp",
         "width": 355,
         "height": 196,
-        "bytes": 11748,
-        "sha256": "5809b7a96f9e1e38"
+        "bytes": 14218,
+        "sha256": "54cfa99c2c43f44f"
       },
       {
         "id": "deepseek_tail",
         "file": "characters/deepseek/tail.webp",
         "width": 400,
         "height": 297,
-        "bytes": 11544,
-        "sha256": "ec7341d3e6f8f445"
+        "bytes": 17848,
+        "sha256": "e5f7111553451a3e"
       },
       {
         "id": "deepseek_torso",
         "file": "characters/deepseek/torso.webp",
         "width": 286,
         "height": 267,
-        "bytes": 18848,
-        "sha256": "fb011bf4262b929d"
+        "bytes": 23156,
+        "sha256": "a7ddc7af1648389a"
       },
       {
         "id": "gemini_armFar",
@@ -1808,8 +1808,8 @@
         "file": "portraits/portrait_deepseek.webp",
         "width": 512,
         "height": 512,
-        "bytes": 61652,
-        "sha256": "75a8efeba49e8cec"
+        "bytes": 64752,
+        "sha256": "993c179a39e13920"
       },
       {
         "id": "portrait_gemini",
