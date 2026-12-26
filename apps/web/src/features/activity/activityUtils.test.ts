@@ -161,6 +161,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(activityFilterGroupOf("approval_resolved") === "approvals", "approval_resolved -> approvals");
     assert(activityFilterGroupOf("subagent_spawned") === "subagents", "subagent_spawned -> subagents");
     assert(activityFilterGroupOf("subagent_finished") === "subagents", "subagent_finished -> subagents");
+    assert(activityFilterGroupOf("room_spoke") === "speech", "room_spoke -> speech");
     assert(activityFilterGroupOf("whiteboard_updated") === "workspace", "whiteboard_updated -> workspace");
     assert(activityFilterGroupOf("treat_given") === "workspace", "treat_given -> workspace");
     assert(activityFilterGroupOf("arcade_record") === "workspace", "arcade_record -> workspace");
@@ -171,13 +172,20 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       makeEntry("f-2", "approval_resolved", "2026-12-01T10:04:00.000Z", { projectId: "pod-a" }),
       makeEntry("f-3", "subagent_finished", "2026-12-01T10:03:00.000Z", { projectId: "pod-b" }),
       makeEntry("f-4", "build_edited", "2026-12-01T10:02:00.000Z", { projectId: "pod-b" }),
+      makeEntry("f-5", "room_spoke", "2026-12-01T10:01:00.000Z", { projectId: "pod-a", title: "Room speech", detail: "Coffee break!" }),
     ];
 
-    assert(filterActivityEntries(sample, "all", "all").length === 4, "all + all matches all entries");
+    assert(filterActivityEntries(sample, "all", "all").length === 5, "all + all matches all entries");
     assert(filterActivityEntries(sample, "turns", "all").length === 1, "turns filter matches turns");
+    assert(filterActivityEntries(sample, "speech", "all").length === 1, "speech filter matches room_spoke");
+    assert(activityKindsOf("speech")?.join(",") === "room_spoke", "speech filter maps to room_spoke");
     assert(filterActivityEntries(sample, "approvals", "pod-a").length === 1, "approvals + pod-a matches");
     assert(filterActivityEntries(sample, "approvals", "pod-b").length === 0, "approvals + pod-b yields empty");
     assert(matchesActivityFilter(sample[3]!, "workspace", "pod-b"), "build_edited matches workspace + pod-b");
+    assert(
+      localizeActivityTitle(sample[4]!, (k, p) => translate("zh-CN", k, p)) === "在小屋发言",
+      "canonical Room speech title localizes cleanly",
+    );
     passed += 1;
   }
 

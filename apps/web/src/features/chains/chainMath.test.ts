@@ -60,5 +60,21 @@ export function runChainMathTests(): { passed: number } {
     passed += 1;
   }
 
+  // Origin chain whose local turn completed while a cross-project bridge is active stays active
+  // in mergeChains (waiting -> running) and drops out once bridge finishes or stops.
+  {
+    const originWaiting = chain("origin-a", { projectId: "p1" as CausalChain["projectId"], state: "waiting", seatIds: ["seat-a"], runningSeatIds: [], queue: [] });
+    assert(isActive(originWaiting), "origin waiting on cross-project bridge stays stoppable");
+    assert(mergeChains([originWaiting], new Map(), "p1" as CausalChain["projectId"], true).length === 1, "active list retains waiting origin chain");
+    const liveRunning = new Map([["origin-a", { ...originWaiting, state: "running" as const }]]);
+    const mergedRun = mergeChains([originWaiting], liveRunning, "p1" as CausalChain["projectId"], true);
+    assert(mergedRun.length === 1 && mergedRun[0]?.state === "running", "live update promotes origin to running");
+    const liveDone = new Map([["origin-a", { ...originWaiting, state: "finished" as const }]]);
+    assert(mergeChains([originWaiting], liveDone, "p1" as CausalChain["projectId"], true).length === 0, "live finish removes origin from active list");
+    const liveStopped = new Map([["origin-a", { ...originWaiting, state: "stopped" as const }]]);
+    assert(mergeChains([originWaiting], liveStopped, "p1" as CausalChain["projectId"], true).length === 0, "live stop removes origin from active list");
+    passed += 1;
+  }
+
   return { passed };
 }

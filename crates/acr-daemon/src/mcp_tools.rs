@@ -27,6 +27,7 @@ use acr_core::mailbox::{decode_cursor, MailboxKind, MailboxQuery, MAILBOX_MAX_LI
 use acr_core::policy::Principal;
 use acr_core::redaction::strip_bidi_overrides;
 use acr_core::sqlite::coins::MAX_TREAT_NOTE_CHARS;
+use acr_core::sqlite::room_events::{NewRoomEvent, RoomEventKind, RoomEventsQuery};
 use acr_core::sqlite::SqliteStore;
 use acr_core::whiteboard::{
     ArtifactProvenance, WhiteboardTaskStatus, MAX_GENERATED_ARTIFACT_BYTES,
@@ -42,8 +43,8 @@ use crate::coins::CoinEngine;
 use crate::events::DaemonEvent;
 use crate::world_room::{
     project_distance_from_anchor, seat_anchor_tile, tile_chebyshev_distance, tile_squared_distance,
-    walk_target, walkable_objects, RoomAction, RoomDeed, RoomLimits, RoomLog, WalkRefusal, EMOTES,
-    EMOTIONS, ROOM_LOG_PAGE, WORLD_LOOK_MAX_RADIUS_TILES, WORLD_LOOK_MIN_RADIUS_TILES,
+    walk_target, walkable_objects, RoomAction, RoomLimits, WalkRefusal, EMOTES, EMOTIONS,
+    ROOM_LOG_MAX_PAGE, ROOM_LOG_PAGE, WORLD_LOOK_MAX_RADIUS_TILES, WORLD_LOOK_MIN_RADIUS_TILES,
     WORLD_LOOK_OTHER_PROJECT_STATIONS_CAP, WORLD_LOOK_RADIUS_TILES,
 };
 
@@ -195,13 +196,16 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_recent_events",
-            "Read what agents recently said (world_speak), emoted (world_emote) and walked to (world_move_to), oldest first; your own events are marked self. Pass after_seq from the previous latestSeq to get only newer events. scope campus includes other pods (anonymized while the Guild scopes agents to projects).",
+            "Read persisted history of what agents said (world_speak), emoted (world_emote) and walked to (world_move_to), oldest first; your own events are marked self. Pass after_seq from latestSeq for newer events, before_seq from oldestSeq to page older history, and optional kind (speak/emote/move) or seat_id to filter speech history. scope campus includes other pods (anonymized while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
                     "scope": { "type": "string", "enum": ["project", "campus"] },
                     "after_seq": { "type": "integer" },
-                    "limit": { "type": "integer" }
+                    "before_seq": { "type": "integer" },
+                    "kind": { "type": "string", "enum": ["all", "speak", "emote", "move"] },
+                    "seat_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }),
         ),
@@ -516,7 +520,6 @@ pub struct WorldToolHandler {
     blobs_dir: std::path::PathBuf,
     events_tx: broadcast::Sender<DaemonEvent>,
     room_limits: RoomLimits,
-    room_log: RoomLog,
     dispatch_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     runtime: Option<std::sync::Arc<crate::runtime_manager::RuntimeManager>>,
     coins: Option<std::sync::Arc<CoinEngine>>,
@@ -534,7 +537,6 @@ impl WorldToolHandler {
             blobs_dir,
             events_tx,
             room_limits: RoomLimits::default(),
-            room_log: RoomLog::default(),
             dispatch_notify: None,
             runtime: None,
             coins: None,
@@ -1094,19 +1096,33 @@ impl WorldToolHandler {
                     .and_then(Value::as_str)
                     .filter(|emotion| EMOTIONS.contains(emotion))
                     .map(ToString::to_string);
-                self.room_log.record(
-                    &seat,
-                    RoomDeed::Speak {
-                        text: text.clone(),
-                        emotion: emotion.clone(),
-                    },
-                );
+                self.store
+                    .record_room_event(
+                        &seat.seat_id,
+                        &seat.display_name,
+                        &seat.project_id,
+                        NewRoomEvent::Speak {
+                            text: text.clone(),
+                            emotion: emotion.clone(),
+                        },
+                    )
+                    .await?;
                 let _ = self.events_tx.send(DaemonEvent::SeatSpeechBubble {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
-                    text,
+                    text: text.clone(),
                     emotion,
                 });
+                record_and_broadcast_activity(
+                    &self.store,
+                    &self.events_tx,
+                    ActivityKind::RoomSpoke,
+                    Some(&seat.project_id),
+                    Some(&seat.seat_id),
+                    "Room speech",
+                    Some(text),
+                )
+                .await;
                 Ok(McpToolOutcome::ok(json!({ "spoken": true })))
             }
             "world_emote" => {
@@ -1121,7 +1137,14 @@ impl WorldToolHandler {
                 if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Emote) {
                     return Ok(denied);
                 }
-                self.room_log.record(&seat, RoomDeed::Emote(emote.clone()));
+                self.store
+                    .record_room_event(
+                        &seat.seat_id,
+                        &seat.display_name,
+                        &seat.project_id,
+                        NewRoomEvent::Emote(emote.clone()),
+                    )
+                    .await?;
                 let _ = self.events_tx.send(DaemonEvent::SeatEmote {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
@@ -1162,7 +1185,14 @@ impl WorldToolHandler {
                 if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Move) {
                     return Ok(denied);
                 }
-                self.room_log.record(&seat, RoomDeed::Move(target.clone()));
+                self.store
+                    .record_room_event(
+                        &seat.seat_id,
+                        &seat.display_name,
+                        &seat.project_id,
+                        NewRoomEvent::Move(target.clone()),
+                    )
+                    .await?;
                 let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
@@ -1177,18 +1207,45 @@ impl WorldToolHandler {
                     .load_guild_settings()
                     .await?
                     .scope_agents_to_projects;
-                let after_seq = args.get("after_seq").and_then(json_integral_u64).unwrap_or(0);
+                let after_seq = args.get("after_seq").and_then(json_integral_u64);
+                let before_seq = args.get("before_seq").and_then(json_integral_u64);
+                let kind = match args.get("kind").and_then(Value::as_str) {
+                    None | Some("all") => None,
+                    Some("speak") => Some(RoomEventKind::Speak),
+                    Some("emote") => Some(RoomEventKind::Emote),
+                    Some("move") => Some(RoomEventKind::Move),
+                    Some(_) => {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_arguments",
+                            "kind must be all, speak, emote, or move",
+                        ))
+                    }
+                };
+                let filter_seat_id = args
+                    .get("seat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let limit =
                     args.get("limit")
                         .and_then(json_integral_u64)
                         .map_or(ROOM_LOG_PAGE, |limit| {
                             usize::try_from(limit)
                                 .unwrap_or(ROOM_LOG_PAGE)
-                                .clamp(1, ROOM_LOG_PAGE)
+                                .clamp(1, ROOM_LOG_MAX_PAGE)
                         });
-                let (events, latest_seq) = self.room_log.read(after_seq, limit, |event| {
-                    campus || event.project_id == seat.project_id
-                });
+                let page = self
+                    .store
+                    .list_room_events(&RoomEventsQuery {
+                        project_id: (!campus).then(|| seat.project_id.clone()),
+                        seat_id: filter_seat_id,
+                        kind,
+                        after_seq,
+                        before_seq,
+                        limit,
+                    })
+                    .await?;
                 let names: HashMap<String, String> = if campus && !scoped {
                     self.store
                         .list_projects()
@@ -1206,7 +1263,8 @@ impl WorldToolHandler {
                     .into_iter()
                     .map(|s| (s.seat_id, s.display_name))
                     .collect();
-                let events: Vec<Value> = events
+                let events: Vec<Value> = page
+                    .events
                     .into_iter()
                     .map(|event| {
                         let same = event.project_id == seat.project_id;
@@ -1238,12 +1296,17 @@ impl WorldToolHandler {
                         entry
                     })
                     .collect();
-                Ok(McpToolOutcome::ok(json!({
+                let mut payload = json!({
                     "scope": if campus { "campus" } else { "project" },
                     "projectScoped": scoped,
-                    "latestSeq": latest_seq,
+                    "latestSeq": page.latest_seq,
+                    "hasMore": page.has_more,
                     "events": events
-                })))
+                });
+                if let (Some(oldest), Some(map)) = (page.oldest_seq, payload.as_object_mut()) {
+                    map.insert("oldestSeq".into(), json!(oldest));
+                }
+                Ok(McpToolOutcome::ok(payload))
             }
             "world_ask_user" => {
                 if seat.harness.asks_questions() == acr_core::domain::AsksQuestions::Native {
@@ -2396,9 +2459,10 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-/// One line for the room: no controls, no invisible or direction characters, bounded.
+/// One line for the room: redacted for secrets, no controls/invisible/direction chars, bounded.
 fn room_text(raw: Option<&str>, max: usize) -> String {
-    acr_core::persona::single_line(raw.unwrap_or_default())
+    let redacted = acr_core::redaction::redact_sensitive_text(raw.unwrap_or_default());
+    acr_core::persona::single_line(&redacted)
         .chars()
         .take(max)
         .collect()

@@ -220,7 +220,9 @@ pub(super) async fn note_seat(
     Ok(())
 }
 
-/// Derive lineage from the exact live operation bound to the authenticated MCP connection.
+/// Derive lineage from the exact live operation bound to the authenticated MCP connection,
+/// falling back to the latest completed operation on a still-open (pinned) harness session
+/// when the CLI wakes autonomously (e.g. an internal timer or background task completion).
 pub(super) async fn sender_lineage(
     conn: &mut SqliteConnection,
     seat: &str,
@@ -228,12 +230,38 @@ pub(super) async fn sender_lineage(
     connection: &str,
     epoch: i64,
 ) -> CoreResult<Option<(String, i64)>> {
-    sqlx::query_as(
+    let active: Option<(String, i64)> = sqlx::query_as(
         "SELECT o.root_causal_id, o.causal_depth
          FROM operations o JOIN harness_sessions h ON h.connection_id = o.connection_id
          WHERE o.seat_id = ? AND o.project_id = ? AND o.connection_id = ? AND o.daemon_epoch = ?
-           AND h.daemon_epoch = o.daemon_epoch AND h.conn_gen = o.conn_gen AND h.closed_at IS NULL
-           AND o.state IN ('dispatching', 'accepted')",
+           AND h.seat_id = o.seat_id AND h.daemon_epoch = o.daemon_epoch
+           AND h.conn_gen = o.conn_gen AND h.closed_at IS NULL
+           AND o.state IN ('dispatching', 'accepted')
+         LIMIT 1",
+    )
+    .bind(seat)
+    .bind(project)
+    .bind(connection)
+    .bind(epoch)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(storage)?;
+    if active.is_some() {
+        return Ok(active);
+    }
+    sqlx::query_as(
+        "SELECT o.root_causal_id, o.causal_depth
+         FROM operations o
+         JOIN harness_sessions h ON h.connection_id = o.connection_id
+         JOIN seat_instances s ON s.seat_id = o.seat_id
+         WHERE o.seat_id = ? AND o.project_id = ? AND o.connection_id = ? AND o.daemon_epoch = ?
+           AND h.seat_id = o.seat_id AND h.daemon_epoch = o.daemon_epoch
+           AND h.conn_gen = o.conn_gen AND h.closed_at IS NULL
+           AND s.project_id = o.project_id AND s.lifecycle_state = 'active'
+           AND s.user_paused = 0
+           AND o.state = 'completed'
+         ORDER BY COALESCE(o.terminal_at_ms, o.created_at_ms) DESC, o.rowid DESC
+         LIMIT 1",
     )
     .bind(seat)
     .bind(project)
@@ -275,17 +303,30 @@ impl NewInboxMessage<'_> {
         conn: &mut SqliteConnection,
         targets: &[String],
     ) -> CoreResult<Vec<InboxItem>> {
+        self.enqueue_with_stopped(conn, targets, false).await
+    }
+
+    pub async fn enqueue_with_stopped(
+        &self,
+        conn: &mut SqliteConnection,
+        targets: &[String],
+        force_stopped: bool,
+    ) -> CoreResult<Vec<InboxItem>> {
         let text = prepare_peer_message(self.text).0;
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let stopped: bool = sqlx::query_scalar(
-            "SELECT stopped_at_ms IS NOT NULL FROM causal_roots WHERE root_id = ?",
-        )
-        .bind(self.root)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(storage)?;
+        let stopped: bool = force_stopped
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT r.stopped_at_ms IS NOT NULL OR COALESCE(f.stopped_at_ms IS NOT NULL, 0)
+                 FROM causal_roots r
+                 LEFT JOIN causal_roots f ON f.root_id = r.origin_root_id
+                 WHERE r.root_id = ?",
+            )
+            .bind(self.root)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?;
         let mut added = Vec::new();
         for target in targets {
             if self.sender == Some(target.as_str()) || !inbox_has_room(conn, target).await? {
@@ -528,7 +569,7 @@ async fn check_rate(
 
 impl SqliteStore {
     pub async fn inbox_seats(&self) -> CoreResult<Vec<InboxSeat>> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
             "SELECT i.target_seat_id AS seat_id, s.project_id, MIN(i.created_at_ms) AS oldest_ms,
                 MIN(CASE WHEN i.kind != 'notify' AND i.steer_rejected = 0 THEN i.created_at_ms END) AS steer_oldest_ms, d.last_steer_ms,
                 EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
@@ -537,10 +578,14 @@ impl SqliteStore {
              FROM agent_inbox i JOIN seat_instances s ON s.seat_id = i.target_seat_id
              JOIN causal_roots c ON c.root_id = i.root_id
              LEFT JOIN agent_delivery_seats d ON d.seat_id = s.seat_id
-             WHERE i.state = 'pending' AND c.stopped_at_ms IS NULL AND i.wait_reason != 'next_turn'
-             GROUP BY i.target_seat_id
+             WHERE i.state = 'pending' AND i.wait_reason != 'next_turn' AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            " GROUP BY i.target_seat_id
              ORDER BY COALESCE(d.last_wake_ms, 0), oldest_ms, i.target_seat_id",
-        ).fetch_all(&self.pool).await.map_err(storage)
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)
     }
 
     pub async fn inbox_wait(
@@ -571,7 +616,7 @@ impl SqliteStore {
     /// Re-opens pending inbox messages in `project_id` that were parked solely because the project
     /// was untrusted, clearing the stale `project_untrusted` reason once the project is trusted.
     pub async fn requeue_untrusted_project_inbox(&self, project_id: &str) -> CoreResult<u64> {
-        let result = sqlx::query(
+        let result = sqlx::query(concat!(
             "UPDATE agent_inbox
              SET wait_reason = 'debounce', next_start_ms = NULL, drop_reason = NULL
              WHERE state = 'pending'
@@ -579,9 +624,10 @@ impl SqliteStore {
                AND target_seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)
                AND EXISTS (
                    SELECT 1 FROM causal_roots c
-                   WHERE c.root_id = agent_inbox.root_id AND c.stopped_at_ms IS NULL
-               )",
-        )
+                   WHERE c.root_id = agent_inbox.root_id AND ",
+            inbox_item_not_stopped_sql!("agent_inbox", "c"),
+            ")",
+        ))
         .bind(project_id)
         .execute(&self.pool)
         .await
@@ -608,7 +654,9 @@ impl SqliteStore {
              JOIN seat_instances s ON s.seat_id = i.target_seat_id
              JOIN projects p ON p.id = s.project_id AND p.id = c.project_id
              WHERE s.seat_id = ? AND i.state = 'pending' AND i.wait_reason != 'next_turn'
-               AND c.stopped_at_ms IS NULL AND i.created_at_ms <= ?
+               AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            " AND i.created_at_ms <= ?
                AND ",
             wake_eligible_seat_sql!(),
             " ORDER BY i.created_at_ms, i.rowid LIMIT 1",
@@ -680,19 +728,30 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let Some((root, project, rate)) = sqlx::query_as::<_, (String, String, Option<i64>)>(
+        let Some((root, project, rate)) = sqlx::query_as::<_, (String, String, Option<i64>)>(concat!(
             "SELECT o.root_causal_id, p.id, p.agent_turns_per_minute
              FROM operations o JOIN causal_roots c ON c.root_id = o.root_causal_id
              JOIN seat_instances s ON s.seat_id = o.seat_id JOIN projects p ON p.id = s.project_id
              WHERE o.op_id = ? AND o.seat_id = ? AND o.state = 'dispatching' AND o.daemon_epoch = ?
-               AND (NOT ? OR (c.stopped_at_ms IS NULL AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
+               AND (NOT ? OR (",
+            chain_not_stopped_sql!("c"),
+            " AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
                  AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
                  AND s.autonomy_mode != 'silent' AND s.lifecycle_state = 'active'
                  AND s.user_paused = 0 AND s.user_asleep = 0
                  AND EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id
-                      AND i.target_seat_id = s.seat_id AND i.state = 'pending' AND i.wait_reason != 'next_turn')))",
-        ).bind(operation).bind(seat).bind(self.daemon_epoch).bind(wake)
-          .fetch_optional(&mut *tx).await.map_err(storage)? else {
+                      AND i.target_seat_id = s.seat_id AND i.state = 'pending' AND i.wait_reason != 'next_turn'
+                      AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            ")))",
+        ))
+        .bind(operation)
+        .bind(seat)
+        .bind(self.daemon_epoch)
+        .bind(wake)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)? else {
             return Ok(Vec::new());
         };
         if let (true, Some(rate)) = (wake, rate) {
@@ -874,7 +933,7 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let row: Option<(String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+        let row: Option<(String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(concat!(
             "SELECT p.id, p.agent_turns_per_minute, s.auto_wake_config_json, o.input_ref
              FROM operations o
              JOIN causal_roots c ON c.root_id = o.root_causal_id
@@ -882,12 +941,13 @@ impl SqliteStore {
              JOIN projects p ON p.id = s.project_id
              WHERE o.op_id = ? AND o.seat_id = ? AND o.kind = 'scheduled_wake'
                AND o.state = 'dispatching' AND o.daemon_epoch = ?
-               AND c.stopped_at_ms IS NULL
-               AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
+               AND ",
+            chain_not_stopped_sql!("c"),
+            " AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
                AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
                AND s.autonomy_mode != 'silent' AND s.lifecycle_state = 'active'
                AND s.user_paused = 0 AND s.user_asleep = 0",
-        )
+        ))
         .bind(operation)
         .bind(seat)
         .bind(self.daemon_epoch)
@@ -1477,18 +1537,36 @@ impl SqliteStore {
         .await?;
         let limit = query.limit.unwrap_or(50).clamp(1, 200);
         let (cursor_ms, cursor_id) = decode_cursor(query.cursor.as_deref())?;
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT c.* FROM causal_roots c
              WHERE c.project_id IS NOT NULL AND (? IS NULL OR c.project_id = ?)
                AND (? IS NULL OR c.project_id IN (SELECT value FROM json_each(?)))
                AND (c.activity_ms, c.root_id) < (?, ?)
-               AND (c.turns > 0 OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending'))
-               AND (NOT ? OR (c.stopped_at_ms IS NULL AND (
-                  EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending')
-                  OR EXISTS (SELECT 1 FROM operations o WHERE o.root_causal_id = c.root_id AND o.state IN ('dispatching', 'accepted', 'cancelling'))
+               AND (c.turns > 0
+                    OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending')
+                    OR ",
+            root_delivered_running_sql!("c.root_id"),
+            " OR EXISTS (SELECT 1 FROM causal_roots b WHERE b.origin_root_id = c.root_id
+                        AND (b.turns > 0 OR EXISTS (SELECT 1 FROM agent_inbox bi WHERE bi.root_id = b.root_id AND bi.state = 'pending')))
+                    OR ",
+            bridge_running_sql!("c.root_id"),
+            ")
+               AND (NOT ? OR (",
+            chain_not_stopped_sql!("c"),
+            " AND (
+                  EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending' AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            ")
+                  OR ",
+            root_running_sql!("c.root_id"),
+            " OR ",
+            bridge_waiting_sql!("c.root_id"),
+            " OR ",
+            bridge_running_sql!("c.root_id"),
+            "
                )))
              ORDER BY c.activity_ms DESC, c.root_id DESC LIMIT ?",
-        ).bind(&query.project_id).bind(&query.project_id)
+        )).bind(&query.project_id).bind(&query.project_id)
          .bind(projects.as_ref().map(serde_json::to_string).transpose()?)
          .bind(projects.as_ref().map(serde_json::to_string).transpose()?)
          .bind(cursor_ms).bind(cursor_id).bind(query.active_only).bind(limit + 1)
@@ -1519,14 +1597,25 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let project: String = sqlx::query_scalar(
+        let project: String = sqlx::query_scalar(concat!(
             "SELECT project_id FROM causal_roots c WHERE root_id = ? AND project_id IS NOT NULL AND
-             (turns > 0 OR stopped_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending'))",
-        ).bind(root).fetch_optional(&mut *tx).await.map_err(storage)?
+             (turns > 0 OR stopped_at_ms IS NOT NULL
+              OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending')
+              OR ",
+            root_delivered_running_sql!("c.root_id"),
+            " OR EXISTS (SELECT 1 FROM causal_roots b WHERE b.origin_root_id = c.root_id))",
+        )).bind(root).fetch_optional(&mut *tx).await.map_err(storage)?
          .ok_or_else(|| CoreError::NotFound("causal chain".into()))?;
         let principal = current_chain_principal(&mut tx, principal).await?;
         require_chain_stop(&mut tx, &principal, Some(&project)).await?;
-        stop_roots(&mut tx, &[root.to_string()], now.timestamp_millis()).await?;
+        let (projects, _) = principal.resource_scopes();
+        stop_roots(
+            &mut tx,
+            &[root.to_string()],
+            projects.as_deref(),
+            now.timestamp_millis(),
+        )
+        .await?;
         let row = sqlx::query("SELECT * FROM causal_roots WHERE root_id = ?")
             .bind(root)
             .fetch_one(&mut *tx)
@@ -1552,18 +1641,37 @@ impl SqliteStore {
         require_chain_stop(&mut tx, &principal, project).await?;
         let (projects, _) = principal.resource_scopes();
         let allowed = projects
-            .map(|projects| serde_json::to_string(&projects))
+            .as_ref()
+            .map(serde_json::to_string)
             .transpose()?;
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sqlx::query_scalar(concat!(
             "SELECT root_id FROM causal_roots c WHERE project_id IS NOT NULL AND (? IS NULL OR project_id = ?)
              AND (? IS NULL OR project_id IN (SELECT value FROM json_each(?)))
-             AND stopped_at_ms IS NULL
-             AND (turns > 0 OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending'))
-             AND (EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending')
-                OR EXISTS (SELECT 1 FROM operations o WHERE o.root_causal_id = c.root_id
-                    AND o.state IN ('dispatching', 'accepted', 'cancelling')))",
-        ).bind(project).bind(project).bind(&allowed).bind(&allowed).fetch_all(&mut *tx).await.map_err(storage)?;
-        stop_roots(&mut tx, &ids, now.timestamp_millis()).await?;
+             AND ",
+            chain_not_stopped_sql!("c"),
+            " AND (turns > 0
+                OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending')
+                OR ",
+            root_delivered_running_sql!("c.root_id"),
+            " OR EXISTS (SELECT 1 FROM causal_roots b WHERE b.origin_root_id = c.root_id))
+             AND (EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = c.root_id AND i.state = 'pending' AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            ")
+                OR ",
+            root_running_sql!("c.root_id"),
+            " OR ",
+            bridge_waiting_sql!("c.root_id"),
+            " OR ",
+            bridge_running_sql!("c.root_id"),
+            ")",
+        )).bind(project).bind(project).bind(&allowed).bind(&allowed).fetch_all(&mut *tx).await.map_err(storage)?;
+        stop_roots(
+            &mut tx,
+            &ids,
+            projects.as_deref(),
+            now.timestamp_millis(),
+        )
+        .await?;
         tx.commit().await.map_err(storage)?;
         Ok(ids.len())
     }
@@ -1620,9 +1728,53 @@ impl SqliteStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(storage)?;
+        let mut seen = std::collections::HashSet::with_capacity(rows.len());
+        let mut extra_root_ids = Vec::new();
         let mut changes = Vec::new();
         for row in &rows {
+            let root_id: String = row.get("root_id");
+            seen.insert(root_id.clone());
+            if let Some(origin_id) = row.get::<Option<String>, _>("origin_root_id") {
+                extra_root_ids.push(origin_id);
+            }
+            // When an unrelated root U finishes or transitions, any chain B whose message was
+            // steered/merged into U's operation (plus B's cross-project origin A) must re-emit.
+            let carried: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT DISTINCT b.root_id, b.origin_root_id
+                 FROM operations o
+                 JOIN agent_inbox i ON i.delivered_op_id = o.op_id
+                   AND i.state IN ('woke', 'steered', 'in_next_turn')
+                 JOIN causal_roots b ON b.root_id = i.root_id
+                 WHERE o.root_causal_id = ? AND b.root_id != o.root_causal_id",
+            )
+            .bind(&root_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?;
+            for (carried_root, carried_origin) in carried {
+                extra_root_ids.push(carried_root);
+                if let Some(origin_id) = carried_origin {
+                    extra_root_ids.push(origin_id);
+                }
+            }
             changes.push(chain_from_row(&mut tx, row).await?);
+        }
+        // Re-emit origin roots (and carried bridge roots) whenever a bridge or host operation
+        // transitions so every project's UI stays live.
+        for extra_id in extra_root_ids {
+            if !seen.insert(extra_id.clone()) {
+                continue;
+            }
+            if let Some(extra_row) = sqlx::query(
+                "SELECT * FROM causal_roots WHERE root_id = ? AND project_id IS NOT NULL",
+            )
+            .bind(&extra_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?
+            {
+                changes.push(chain_from_row(&mut tx, &extra_row).await?);
+            }
         }
         tx.commit().await.map_err(storage)?;
         Ok(changes)
@@ -1638,7 +1790,7 @@ async fn deliver(
     preferred_root: Option<&str>,
 ) -> CoreResult<Vec<InboxItem>> {
     let steer = state == InboxState::Steered;
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "SELECT i.id, i.target_seat_id, i.from_seat_id, i.from_user,
                 COALESCE(sender.display_name, i.sender_name) AS sender_name,
                 i.kind, i.text, i.post_id, i.root_id, i.depth, i.created_at_ms,
@@ -1647,9 +1799,11 @@ async fn deliver(
          JOIN seat_instances s ON s.seat_id = i.target_seat_id AND s.project_id = c.project_id
          LEFT JOIN seat_instances sender ON sender.seat_id = i.from_seat_id
          WHERE i.target_seat_id = ? AND i.state = 'pending'
-           AND (NOT ? OR (i.kind != 'notify' AND i.steer_rejected = 0 AND i.wait_reason != 'next_turn' AND c.stopped_at_ms IS NULL))
+           AND (NOT ? OR (i.kind != 'notify' AND i.steer_rejected = 0 AND i.wait_reason != 'next_turn' AND ",
+        inbox_item_not_stopped_sql!("i", "c"),
+        "))
          ORDER BY (i.root_id IS ?) DESC, i.created_at_ms, i.rowid LIMIT ?",
-    ).bind(seat).bind(steer).bind(preferred_root).bind(DELIVERY_ITEMS)
+    )).bind(seat).bind(steer).bind(preferred_root).bind(DELIVERY_ITEMS)
       .fetch_all(&mut *conn).await.map_err(storage)?;
     let mut chars = 0;
     let mut delivered = Vec::new();
@@ -1736,7 +1890,13 @@ async fn require_chain_stop(
     .await
 }
 
-async fn stop_roots(conn: &mut SqliteConnection, ids: &[String], now: i64) -> CoreResult<()> {
+async fn stop_roots(
+    conn: &mut SqliteConnection,
+    ids: &[String],
+    allowed_projects: Option<&[String]>,
+    now: i64,
+) -> CoreResult<()> {
+    let allowed_json = allowed_projects.map(serde_json::to_string).transpose()?;
     for root in ids {
         sqlx::query(
             "UPDATE causal_roots SET stopped_at_ms = ?, activity_ms = MAX(activity_ms, ?), revision = revision + 1
@@ -1746,6 +1906,38 @@ async fn stop_roots(conn: &mut SqliteConnection, ids: &[String], now: i64) -> Co
             "UPDATE agent_inbox SET wait_reason = 'next_turn', next_start_ms = NULL, drop_reason = 'chain_stopped'
              WHERE root_id = ? AND state = 'pending'",
         ).bind(root).execute(&mut *conn).await.map_err(storage)?;
+        // Park & announce cross-project bridge roots only within projects this principal may write;
+        // projects outside caller scope are never mutated while wake/steer/read queries honor origin.stopped_at_ms.
+        let bridge_roots: Vec<String> = sqlx::query_scalar(
+            "SELECT root_id FROM causal_roots
+             WHERE origin_root_id = ?
+               AND (? IS NULL OR project_id IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(root)
+        .bind(&allowed_json)
+        .bind(&allowed_json)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(storage)?;
+        for bridge in bridge_roots {
+            sqlx::query(
+                "UPDATE causal_roots SET activity_ms = MAX(activity_ms, ?), revision = revision + 1
+                 WHERE root_id = ?",
+            )
+            .bind(now)
+            .bind(&bridge)
+            .execute(&mut *conn)
+            .await
+            .map_err(storage)?;
+            sqlx::query(
+                "UPDATE agent_inbox SET wait_reason = 'next_turn', next_start_ms = NULL, drop_reason = 'chain_stopped'
+                 WHERE root_id = ? AND state = 'pending'",
+            )
+            .bind(&bridge)
+            .execute(&mut *conn)
+            .await
+            .map_err(storage)?;
+        }
     }
     Ok(())
 }
@@ -1783,14 +1975,26 @@ async fn chain_from_row(
          AND (o.root_causal_id = ? OR EXISTS (SELECT 1 FROM agent_inbox i WHERE i.root_id = ? AND i.delivered_op_id = o.op_id
            AND i.state IN ('woke', 'steered', 'in_next_turn'))) ORDER BY o.seat_id",
     ).bind(root).bind(root).fetch_all(&mut *conn).await.map_err(storage)?;
-    let rows = sqlx::query(
-        "SELECT target_seat_id, COUNT(*) AS items,
-                CASE WHEN MIN(wait_reason = 'next_turn') THEN 'next_turn'
-                     ELSE MIN(CASE WHEN wait_reason != 'next_turn' THEN wait_reason END) END AS wait_reason,
-                MIN(next_start_ms) AS next_start_ms
-         FROM agent_inbox WHERE root_id = ? AND state = 'pending'
-         GROUP BY target_seat_id ORDER BY MIN(created_at_ms), target_seat_id",
-    ).bind(root).fetch_all(conn).await.map_err(storage)?;
+    let rows = sqlx::query(concat!(
+        "SELECT i.target_seat_id, COUNT(*) AS items,
+                CASE WHEN MIN(CASE WHEN i.wait_reason != 'next_turn' AND ",
+        inbox_item_not_stopped_sql!("i", "c"),
+        " THEN 0 ELSE 1 END) = 1 THEN 'next_turn'
+                     ELSE MIN(CASE WHEN i.wait_reason != 'next_turn' AND ",
+        inbox_item_not_stopped_sql!("i", "c"),
+        " THEN i.wait_reason END) END AS wait_reason,
+                MIN(CASE WHEN i.wait_reason != 'next_turn' AND ",
+        inbox_item_not_stopped_sql!("i", "c"),
+        " THEN i.next_start_ms END) AS next_start_ms
+         FROM agent_inbox i
+         JOIN causal_roots c ON c.root_id = i.root_id
+         WHERE i.root_id = ? AND i.state = 'pending'
+         GROUP BY i.target_seat_id ORDER BY MIN(i.created_at_ms), i.target_seat_id",
+    ))
+    .bind(root)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(storage)?;
     let queue = rows
         .iter()
         .map(|entry| {
@@ -1802,12 +2006,49 @@ async fn chain_from_row(
             })
         })
         .collect::<CoreResult<Vec<_>>>()?;
-    let stopped_at = optional_timestamp(row.get("stopped_at_ms"))?;
+    let own_stopped_ms: Option<i64> = row.get("stopped_at_ms");
+    let origin_root_id: Option<String> = row.get("origin_root_id");
+    let origin_stopped_ms: Option<i64> = match origin_root_id.as_deref() {
+        Some(origin_id) => sqlx::query_scalar(
+            "SELECT stopped_at_ms FROM causal_roots WHERE root_id = ?",
+        )
+        .bind(origin_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(storage)?
+        .flatten(),
+        None => None,
+    };
+    let stopped_at = optional_timestamp(own_stopped_ms.or(origin_stopped_ms))?;
+    // Summarize active cross-project bridge work onto the origin root's state WITHOUT
+    // exposing the remote project's seat IDs, queue items, or message text.
+    let bridge_running = if stopped_at.is_none() && running_seat_ids.is_empty() {
+        sqlx::query_scalar::<_, bool>(concat!("SELECT ", bridge_running_sql!("?")))
+            .bind(root)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?
+    } else {
+        false
+    };
+    let bridge_waiting = if stopped_at.is_none()
+        && running_seat_ids.is_empty()
+        && !bridge_running
+        && queue.is_empty()
+    {
+        sqlx::query_scalar::<_, bool>(concat!("SELECT ", bridge_waiting_sql!("?")))
+            .bind(root)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?
+    } else {
+        false
+    };
     let state = if stopped_at.is_some() {
         ChainState::Stopped
-    } else if !running_seat_ids.is_empty() {
+    } else if !running_seat_ids.is_empty() || bridge_running {
         ChainState::Running
-    } else if !queue.is_empty() {
+    } else if !queue.is_empty() || bridge_waiting {
         ChainState::Waiting
     } else {
         ChainState::Finished

@@ -288,6 +288,8 @@ export interface SeatRuntimeSnapshot {
   activeTaskList?: LiveTaskList | null;
   backgroundTasks?: BackgroundTaskSummary[];
   activeOperation: OperationRecord | null;
+  /** Native turn ID of an active autonomous wake while `activeOperation` is null. */
+  activeAutonomousTurnId?: string | null;
   pendingApprovals: ApprovalRecord[];
   writerLease: WorkspaceWriterLease | null;
   authState: AuthState;

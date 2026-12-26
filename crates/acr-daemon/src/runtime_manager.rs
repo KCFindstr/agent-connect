@@ -997,6 +997,7 @@ impl RuntimeManager {
                 active_task_list: None,
                 background_tasks: Vec::new(),
                 active_operation: None,
+                active_autonomous_turn_id: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
                 auth_state: auth.unwrap_or_default(),
@@ -1534,11 +1535,25 @@ impl RuntimeManager {
         let Some(turn_id) = live_turn_id else {
             return Ok(false);
         };
-        if !self
+        let mut authorized = self
             .store
             .request_user_stop(principal, &fence, &turn_id, &correlation_id)
-            .await?
-        {
+            .await?;
+        if !authorized {
+            let is_pinned = self
+                .pinned_sessions
+                .lock()
+                .await
+                .get(seat_id)
+                .is_some_and(|handle| handle.connection_id == fence.connection_id);
+            if is_pinned {
+                authorized = self
+                    .store
+                    .request_pinned_user_stop(principal, &fence)
+                    .await?;
+            }
+        }
+        if !authorized {
             return Ok(false);
         }
         *attempted_turn_id = Some(turn_id.clone());
@@ -5877,6 +5892,7 @@ impl RuntimeManager {
                     active_task_list: None,
                     background_tasks: Vec::new(),
                     active_operation: active_op,
+                    active_autonomous_turn_id: None,
                     pending_approvals: seat_approvals,
                     writer_lease: None,
                     auth_state: AuthState::Unknown,
@@ -6168,6 +6184,7 @@ impl RuntimeManager {
                 active_task_list: None,
                 background_tasks: Vec::new(),
                 active_operation: None,
+                active_autonomous_turn_id: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
                 auth_state: AuthState::Ok,
@@ -6183,6 +6200,12 @@ impl RuntimeManager {
             entry.fence = f;
         }
         entry.active_operation = active_operation;
+        if entry.active_operation.is_some()
+            || transport != TransportState::Connected
+            || binding != SessionBindingState::Bound
+        {
+            entry.active_autonomous_turn_id = None;
+        }
         entry.pending_approvals = pending_approvals;
         entry.writer_lease = writer_lease;
         if matches!(transport, TransportState::Stopped | TransportState::Faulted) {
@@ -6196,12 +6219,22 @@ impl RuntimeManager {
                 &subagent.child_id,
             );
         }
-        entry.derived_animation = derived;
+        let effective_derived = if entry.active_operation.is_none()
+            && entry.active_autonomous_turn_id.is_some()
+            && entry.pending_approvals.is_empty()
+            && transport == TransportState::Connected
+            && binding == SessionBindingState::Bound
+        {
+            DerivedAnimationState::RunningTurn
+        } else {
+            derived
+        };
+        entry.derived_animation = effective_derived;
         entry.updated_at = Utc::now();
 
         let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
             seat_id: seat_id.to_string(),
-            derived_animation: derived,
+            derived_animation: effective_derived,
         });
     }
 
@@ -6290,6 +6323,7 @@ impl RuntimeManager {
                     active_task_list: None,
                     background_tasks: Vec::new(),
                     active_operation: None,
+                    active_autonomous_turn_id: None,
                     pending_approvals: Vec::new(),
                     writer_lease: None,
                     auth_state: AuthState::Ok,
@@ -6303,6 +6337,7 @@ impl RuntimeManager {
             entry.binding = SessionBindingState::Unbound;
             entry.fence = fence;
             entry.active_operation = None;
+            entry.active_autonomous_turn_id = None;
             entry.pending_approvals.clear();
             entry.writer_lease = None;
             entry.subagents.clear();

@@ -749,6 +749,10 @@ pub struct SeatRuntimeSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_tasks: Vec<BackgroundTaskSummary>,
     pub active_operation: Option<OperationRecord>,
+    /// Native turn ID of an active autonomous wake when `active_operation` is `None`,
+    /// allowing UI stop requests to fence against turn rollover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_autonomous_turn_id: Option<String>,
     pub pending_approvals: Vec<ApprovalRecord>,
     pub writer_lease: Option<WorkspaceWriterLease>,
     pub auth_state: AuthState,

@@ -1,14 +1,12 @@
 //! What an agent may do in its room: how often, where it can walk, and what it recently did.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use acr_core::domain::{SeatInstance, SeatLifecycleState, StationKind, TownObject};
-use acr_core::ids::{ProjectId, SeatId};
+use acr_core::ids::SeatId;
 use acr_core::sqlite::world::extract_rug_bounds;
-use chrono::{DateTime, Utc};
-use serde::Serialize;
 
 /// The emotes a character can play, in the order of `RIG_EMOTES` in the web app.
 pub const EMOTES: [&str; 8] = [
@@ -308,132 +306,10 @@ pub(crate) fn walk_target(
     Err(WalkRefusal::Unknown(valid.join(", ")))
 }
 
-/// The reader of the room log sees this many events at most per call.
+/// Default page size for `world_recent_events`.
 pub(crate) const ROOM_LOG_PAGE: usize = 30;
-const ROOM_LOG_CAPACITY: usize = 256;
-const ROOM_LOG_MAX_AGE: Duration = Duration::from_secs(30 * 60);
-
-/// What a seat did in the room. Only one of the detail fields is set, per `kind`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RoomEvent {
-    pub seq: u64,
-    pub at: DateTime<Utc>,
-    pub kind: RoomEventKind,
-    pub seat_id: SeatId,
-    pub display_name: String,
-    pub project_id: ProjectId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub emotion: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub emote: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    #[serde(skip)]
-    recorded: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RoomEventKind {
-    Speak,
-    Emote,
-    Move,
-}
-
-/// What happened, before the log numbers it.
-pub(crate) enum RoomDeed {
-    Speak {
-        text: String,
-        emotion: Option<String>,
-    },
-    Emote(String),
-    Move(String),
-}
-
-#[derive(Default)]
-struct RoomLogInner {
-    last_seq: u64,
-    events: VecDeque<RoomEvent>,
-}
-
-/// The last few minutes of speech, emotes and walks, kept in memory for `world_recent_events`.
-/// A restart forgets them, like the bubbles on screen.
-#[derive(Default)]
-pub(crate) struct RoomLog(Mutex<RoomLogInner>);
-
-impl RoomLog {
-    pub(crate) fn record(&self, seat: &SeatInstance, deed: RoomDeed) {
-        let Ok(mut log) = self.0.lock() else {
-            return;
-        };
-        log.last_seq += 1;
-        let mut event = RoomEvent {
-            seq: log.last_seq,
-            at: Utc::now(),
-            kind: RoomEventKind::Speak,
-            seat_id: seat.seat_id.clone(),
-            display_name: seat.display_name.clone(),
-            project_id: seat.project_id.clone(),
-            text: None,
-            emotion: None,
-            emote: None,
-            target: None,
-            recorded: Some(Instant::now()),
-        };
-        match deed {
-            RoomDeed::Speak { text, emotion } => {
-                event.text = Some(text);
-                event.emotion = emotion;
-            }
-            RoomDeed::Emote(emote) => {
-                event.kind = RoomEventKind::Emote;
-                event.emote = Some(emote);
-            }
-            RoomDeed::Move(target) => {
-                event.kind = RoomEventKind::Move;
-                event.target = Some(target);
-            }
-        }
-        log.events.push_back(event);
-        while log.events.len() > ROOM_LOG_CAPACITY {
-            log.events.pop_front();
-        }
-    }
-
-    /// Events newer than `after_seq` that `keep` accepts, oldest first, at most `limit` of the most
-    /// recent ones; with the newest sequence number in the log.
-    pub(crate) fn read(
-        &self,
-        after_seq: u64,
-        limit: usize,
-        keep: impl Fn(&RoomEvent) -> bool,
-    ) -> (Vec<RoomEvent>, u64) {
-        let Ok(mut log) = self.0.lock() else {
-            return (Vec::new(), 0);
-        };
-        while log
-            .events
-            .front()
-            .and_then(|event| event.recorded)
-            .is_some_and(|at| at.elapsed() > ROOM_LOG_MAX_AGE)
-        {
-            log.events.pop_front();
-        }
-        let mut picked: Vec<RoomEvent> = log
-            .events
-            .iter()
-            .rev()
-            .filter(|event| event.seq > after_seq && keep(event))
-            .take(limit)
-            .cloned()
-            .collect();
-        picked.reverse();
-        (picked, log.last_seq)
-    }
-}
+/// Maximum page size for `world_recent_events`.
+pub(crate) const ROOM_LOG_MAX_PAGE: usize = 50;
 
 #[cfg(test)]
 mod tests {
@@ -608,33 +484,5 @@ mod tests {
         );
         assert!(at("prop_cafe") > 0);
         assert!(!valid.contains("other"), "{valid}");
-    }
-
-    #[test]
-    fn the_room_log_keeps_the_newest_events_in_order() {
-        let (me, ..) = campus();
-        let log = RoomLog::default();
-        for index in 0..(ROOM_LOG_CAPACITY + 10) {
-            log.record(&me, RoomDeed::Emote(format!("e{index}")));
-        }
-        log.record(
-            &me,
-            RoomDeed::Speak {
-                text: "hi".into(),
-                emotion: None,
-            },
-        );
-        let (events, latest) = log.read(0, 3, |_| true);
-        assert_eq!(latest, (ROOM_LOG_CAPACITY + 11) as u64);
-        let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
-        assert_eq!(seqs, [latest - 2, latest - 1, latest]);
-        assert_eq!(events[2].kind, RoomEventKind::Speak);
-        assert!(log.read(latest, 3, |_| true).0.is_empty());
-        let (all, _) = log.read(0, usize::MAX, |_| true);
-        assert_eq!(all.len(), ROOM_LOG_CAPACITY, "the oldest are forgotten");
-        assert!(log
-            .read(0, 5, |event| event.kind == RoomEventKind::Move)
-            .0
-            .is_empty());
     }
 }

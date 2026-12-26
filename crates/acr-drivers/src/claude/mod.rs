@@ -2641,23 +2641,31 @@ impl DriverSession for ClaudeSession {
                     ));
                 }
                 // P1.2: Serialize stop target verification + interrupt dispatch under `turn_dispatch_lock`
-                // so no new turn can slip in between checking `active_human_turn_uuid` and writing Interrupt!
+                // so no new turn can slip in between checking the active turn and writing Interrupt!
                 let _turn_guard = self.turn_dispatch_lock.lock().await;
-                let target_active_uuid = {
+                let target_active = {
                     let mut norm = self.normalizer.lock().await;
+                    let current = active_claude_turn(&norm);
                     if let Some(ref requested_tid) = turn_id {
-                        if norm.active_human_turn_uuid.as_deref() != Some(requested_tid.as_str()) {
+                        if current.as_ref().map(ActiveClaudeTurn::id)
+                            != Some(requested_tid.as_str())
+                        {
                             return Err(DriverError::StaleTurn {
                                 expected: requested_tid.clone(),
-                                active: norm.active_human_turn_uuid.clone(),
+                                active: current.map(ActiveClaudeTurn::into_id),
                             });
                         }
                     }
                     // P0.4: Revoke ALL pending control requests atomically before sending interrupt.
                     norm.revoke_all_pending_requests();
-                    norm.pending_unreplayed_steer_uuids.clear();
-                    norm.active_human_turn_uuid.clone()
+                    if !matches!(current, Some(ActiveClaudeTurn::AutonomousWake(_))) {
+                        norm.pending_unreplayed_steer_uuids.clear();
+                    }
+                    current
                 };
+                let target_origin = target_active
+                    .as_ref()
+                    .map_or(EventOrigin::LiveTurn, ActiveClaudeTurn::origin);
 
                 let rpc_res = send_claude_control(
                     &self.writer,
@@ -2673,9 +2681,9 @@ impl DriverSession for ClaudeSession {
                     Err(err) => TurnOutcome::Failed {
                         error_message: err.to_string(),
                     },
-                    Ok(_) => match target_active_uuid {
+                    Ok(_) => match target_active {
                         None => TurnOutcome::Interrupted,
-                        Some(target_uuid) => {
+                        Some(target) => {
                             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                             loop {
                                 let notified = self.turn_settled_notify.notified();
@@ -2686,13 +2694,21 @@ impl DriverSession for ClaudeSession {
                                     if let Some((settled_id, settled_outcome)) =
                                         &norm.last_settled_turn
                                     {
-                                        if settled_id == &target_uuid {
+                                        if settled_id == target.id() {
                                             break settled_outcome.clone();
                                         }
                                     }
-                                    if norm.active_human_turn_uuid.as_deref()
-                                        != Some(target_uuid.as_str())
-                                    {
+                                    let still_active = match &target {
+                                        ActiveClaudeTurn::Human(uuid) => {
+                                            norm.active_human_turn_uuid.as_deref()
+                                                == Some(uuid.as_str())
+                                        }
+                                        ActiveClaudeTurn::AutonomousWake(wake_id) => {
+                                            norm.active_autonomous_wake_id.as_deref()
+                                                == Some(wake_id.as_str())
+                                        }
+                                    };
+                                    if !still_active {
                                         break TurnOutcome::Interrupted;
                                     }
                                 }
@@ -2719,7 +2735,7 @@ impl DriverSession for ClaudeSession {
                         FencedDriverEvent {
                             fence: self.fence.clone(),
                             thread_scope: target_thread.clone(),
-                            origin: EventOrigin::LiveTurn,
+                            origin: target_origin,
                             emitted_at: Utc::now(),
                             event: DriverEvent::InterruptSettled {
                                 correlation_id: corr,
@@ -5117,6 +5133,302 @@ mod attachment_frame_tests {
         assert!(!unity.unverified);
         assert_eq!(unity.description.as_deref(), Some("Unity skill guide"));
     }
+
+    #[tokio::test]
+    async fn claude_session_interrupts_autonomous_wake_and_rejects_stale_wake_id() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let interrupts_seen = Arc::new(AtomicUsize::new(0));
+        let interrupts_seen_srv = Arc::clone(&interrupts_seen);
+        let (wake_trigger_tx, mut wake_trigger_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (finish_human_tx, mut finish_human_rx) = tokio::sync::mpsc::channel::<()>(1);
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            let mut active_human_uuid: Option<String> = None;
+            loop {
+                tokio::select! {
+                    Some(()) = wake_trigger_rx.recv() => {
+                        let init = json!({
+                            "type": "system",
+                            "subtype": "init",
+                            "session_id": "sess-auto-wake",
+                            "cwd": "/tmp/ws-wake",
+                            "model": "claude-sonnet-4-6",
+                            "claude_code_version": "2.1.346",
+                            "permissionMode": "default",
+                            "tools": [],
+                            "mcp_servers": []
+                        });
+                        let assistant = json!({
+                            "type": "assistant",
+                            "session_id": "sess-auto-wake",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": "Autonomous timer wake running" }]
+                            }
+                        });
+                        writer.write_all(format!("{init}\n{assistant}\n").as_bytes()).await.unwrap();
+                    }
+                    Some(()) = finish_human_rx.recv() => {
+                        let res = json!({
+                            "type": "result",
+                            "subtype": "success",
+                            "is_error": false,
+                            "result": "Human turn completed",
+                            "session_id": "sess-auto-wake"
+                        });
+                        writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                    }
+                    line = reader.next_line() => {
+                        let Ok(Some(line)) = line else { break; };
+                        let msg: Value = serde_json::from_str(&line).unwrap();
+                        match msg.get("type").and_then(Value::as_str) {
+                            Some("control_request") => {
+                                let req_id = msg["request_id"].as_str().unwrap();
+                                let subtype = msg["request"]["subtype"].as_str().unwrap();
+                                let body = match subtype {
+                                    "initialize" => json!({
+                                        "commands": [],
+                                        "models": [],
+                                        "current_permission_mode": "default"
+                                    }),
+                                    "mcp_status" => json!({ "mcpServers": [] }),
+                                    _ => json!({}),
+                                };
+                                let resp = json!({
+                                    "type": "control_response",
+                                    "response": { "subtype": "success", "request_id": req_id, "response": body }
+                                });
+                                writer.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                                if subtype == "interrupt" {
+                                    interrupts_seen_srv.fetch_add(1, Ordering::SeqCst);
+                                    let res = json!({
+                                        "type": "result",
+                                        "subtype": "interrupted",
+                                        "is_error": false,
+                                        "session_id": "sess-auto-wake"
+                                    });
+                                    writer.write_all(format!("{res}\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                            Some("user") => {
+                                let uuid = msg["uuid"].as_str().unwrap().to_string();
+                                active_human_uuid = Some(uuid.clone());
+                                let lifecycle = json!({
+                                    "type": "command_lifecycle",
+                                    "command_uuid": uuid,
+                                    "state": "started",
+                                    "session_id": "sess-auto-wake"
+                                });
+                                let status = json!({
+                                    "type": "system",
+                                    "subtype": "status",
+                                    "status": "running",
+                                    "user_message_uuids": [uuid]
+                                });
+                                writer.write_all(format!("{lifecycle}\n{status}\n").as_bytes()).await.unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            active_human_uuid
+        });
+
+        let req = DriverLaunchRequest {
+            seat_id: "seat-claude-wake".into(),
+            connection_id: "conn-claude-wake".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness: HarnessKind::ClaudeCode,
+            canonical_cwd: "/tmp/ws-wake".into(),
+            trust_profile: TrustProfile::UserTrusted,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::Living,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            model_slug: "claude-sonnet-4-6".into(),
+            effort: None,
+            world_skill_dir: None,
+            mcp_config_path: None,
+            resume_binding: None,
+            port_base: 4994,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = ClaudeCodeDriver::new()
+            .spawn_with_duplex(req, "2.1.346".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn claude duplex session");
+        let fence = session.fence().clone();
+
+        // 1) Trigger an autonomous wake with no open human turn and capture its wake turn_id.
+        wake_trigger_tx.send(()).await.unwrap();
+        let wake_id = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.snapshots.recv().await {
+                if let DriverEvent::AssistantSnapshot { turn_id, .. } = ev.event {
+                    if ev.origin == EventOrigin::AutonomousWake {
+                        return turn_id;
+                    }
+                }
+            }
+            panic!("missing AutonomousWake AssistantSnapshot");
+        })
+        .await
+        .expect("autonomous wake snapshot timeout");
+        assert!(wake_id.starts_with("claude-wake-"), "got {wake_id}");
+
+        // 2) Interrupting the active autonomous wake succeeds, sends Interrupt, and settles cleanly.
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::InterruptTurn {
+                    correlation_id: Some("int-wake-1".into()),
+                    turn_id: Some(wake_id.clone()),
+                    target_thread: ThreadScope::Lead,
+                    child_thread_lineage: Vec::new(),
+                },
+            )
+            .await
+            .expect("interrupting active autonomous wake must succeed");
+        assert_eq!(interrupts_seen.load(Ordering::SeqCst), 1);
+
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                if let DriverEvent::InterruptSettled {
+                    correlation_id,
+                    turn_id,
+                    outcome,
+                    ..
+                } = ev.event
+                {
+                    return (correlation_id, turn_id, outcome, ev.origin);
+                }
+            }
+            panic!("missing InterruptSettled for autonomous wake");
+        })
+        .await
+        .expect("interrupt settled timeout");
+        assert_eq!(settled.0, "int-wake-1");
+        assert_eq!(settled.1.as_deref(), Some(wake_id.as_str()));
+        assert_eq!(settled.2, TurnOutcome::Interrupted);
+        assert_eq!(settled.3, EventOrigin::AutonomousWake);
+
+        // 3) Start a newer human turn; interrupting with the stale wake ID MUST return StaleTurn
+        //    without emitting any control interrupt to the CLI.
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "human-after-wake".into(),
+                    prompt_text: "Fresh user prompt".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start human turn after wake");
+
+        let human_turn_id = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                if let DriverEvent::TurnAcknowledged { turn_id, .. } = ev.event {
+                    return turn_id;
+                }
+            }
+            panic!("missing TurnAcknowledged for human turn");
+        })
+        .await
+        .expect("human turn ack timeout");
+        assert_ne!(human_turn_id, wake_id);
+
+        let stale = session
+            .send_fenced(
+                &fence,
+                DriverRequest::InterruptTurn {
+                    correlation_id: Some("int-stale-wake".into()),
+                    turn_id: Some(wake_id.clone()),
+                    target_thread: ThreadScope::Lead,
+                    child_thread_lineage: Vec::new(),
+                },
+            )
+            .await;
+        match stale {
+            Err(DriverError::StaleTurn { expected, active }) => {
+                assert_eq!(expected, wake_id);
+                assert_eq!(active.as_deref(), Some(human_turn_id.as_str()));
+            }
+            other => panic!("expected StaleTurn for stale wake id, got {other:?}"),
+        }
+        assert_eq!(
+            interrupts_seen.load(Ordering::SeqCst),
+            1,
+            "stale wake interrupt must never transmit Interrupt to the later human turn"
+        );
+
+        // Let the human turn complete normally to verify it was untouched.
+        finish_human_tx.send(()).await.unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                if let DriverEvent::TurnTerminal {
+                    turn_id,
+                    outcome: TurnOutcome::Completed,
+                } = ev.event
+                {
+                    return turn_id;
+                }
+            }
+            panic!("missing human TurnTerminal(Completed)");
+        })
+        .await
+        .expect("human turn completion timeout");
+        assert_eq!(completed, human_turn_id);
+
+        drop(session);
+        let _ = server.await;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveClaudeTurn {
+    Human(String),
+    AutonomousWake(String),
+}
+
+impl ActiveClaudeTurn {
+    fn id(&self) -> &str {
+        match self {
+            Self::Human(id) | Self::AutonomousWake(id) => id.as_str(),
+        }
+    }
+
+    fn into_id(self) -> String {
+        match self {
+            Self::Human(id) | Self::AutonomousWake(id) => id,
+        }
+    }
+
+    fn origin(&self) -> EventOrigin {
+        match self {
+            Self::Human(_) => EventOrigin::LiveTurn,
+            Self::AutonomousWake(_) => EventOrigin::AutonomousWake,
+        }
+    }
+}
+
+fn active_claude_turn(norm: &ClaudeNormalizerState) -> Option<ActiveClaudeTurn> {
+    if let Some(wake_id) = norm.active_autonomous_wake_id.as_ref() {
+        if norm.active_human_turn_uuid.is_none() || !norm.human_turn_started_on_wire {
+            return Some(ActiveClaudeTurn::AutonomousWake(wake_id.clone()));
+        }
+    }
+    norm.active_human_turn_uuid
+        .clone()
+        .map(ActiveClaudeTurn::Human)
 }
 
 fn expected_claude_version(verified_cli_version: &str) -> Option<String> {

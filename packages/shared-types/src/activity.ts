@@ -14,7 +14,8 @@ export type ActivityKind =
   | "whiteboard_updated"
   | "treat_given"
   | "arcade_record"
-  | "build_edited";
+  | "build_edited"
+  | "room_spoke";
 
 export interface ActivityEntry {
   id: string;

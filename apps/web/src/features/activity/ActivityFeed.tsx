@@ -7,6 +7,7 @@ import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod, SeatId
 import {
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
   ClipboardList,
   Clock,
   Crosshair,
@@ -15,6 +16,7 @@ import {
   GitBranch,
   Hammer,
   Hourglass,
+  MessageCircle,
   MessagesSquare,
   Play,
   RefreshCw,
@@ -39,7 +41,9 @@ import {
   GuildSelect,
   GuildTextField,
   PodShapeGlyph,
+  cx,
   pushToast,
+  toneClass,
   type GuildSelectOption,
 } from "../../ui";
 import { FilterPills } from "../shared/FilterPills";
@@ -65,6 +69,7 @@ const FILTER_ICON: Readonly<Record<ActivityFilterKind, LucideIcon | null>> = {
   turns: Play,
   approvals: ShieldAlert,
   subagents: GitBranch,
+  speech: MessageCircle,
   workspace: Hammer,
 };
 
@@ -115,6 +120,25 @@ function renderKindIcon(kind: ActivityWireKind): ReactElement {
       return <Gamepad2 {...props} />;
     case "build_edited":
       return <Hammer {...props} />;
+    case "room_spoke":
+      return <MessageCircle {...props} />;
+  }
+}
+
+function formatExactTimestamp(iso: string, locale: string): string {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(parsed);
+  } catch {
+    return iso;
   }
 }
 
@@ -123,7 +147,10 @@ interface ActivityCardProps {
   seat: SeatInstance | null;
   pod: ProjectPod | null;
   relativeTime: string;
+  exactTime: string;
   kindLabel: string;
+  expanded: boolean;
+  onToggle: () => void;
   jump: ActivityJump | null;
   onJump: (() => void) | null;
 }
@@ -133,11 +160,14 @@ function ActivityCard({
   seat,
   pod,
   relativeTime,
+  exactTime,
   kindLabel,
+  expanded,
+  onToggle,
   jump,
   onJump,
 }: ActivityCardProps): ReactElement {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const titleText = localizeActivityTitle(entry, t);
   const detailText = localizeActivityDetail(entry, pod, t);
   const tone = activityToneOf(entry.kind);
@@ -146,65 +176,141 @@ function ActivityCard({
   const podName = pod && !(cta?.target === "project") ? pod.name : null;
   const seatName = seat && !(cta?.target === "seat") ? seat.displayName : null;
   const metaTitle = [pod?.name, seat?.displayName].filter((part): part is string => Boolean(part)).join(" · ");
+  const isSpeech = entry.kind === "room_spoke";
+  const prefixSeat =
+    seat?.displayName && !titleText.toLocaleLowerCase().startsWith(seat.displayName.toLocaleLowerCase())
+      ? seat.displayName
+      : null;
+  const previewDetail =
+    detailText && isSpeech
+      ? locale === "zh-CN"
+        ? `「${detailText}」`
+        : `“${detailText}”`
+      : detailText;
 
   return (
     <li>
-      <GuildPanel
-        as="article"
-        variant="vellum"
-        padding="sm"
-        flourishes={false}
-        innerBorder={false}
-        bodyClassName="flex flex-col gap-1.5"
+      <article
+        className={cx(
+          "rounded-xl border px-2.5 py-1.5 transition-colors",
+          expanded
+            ? "border-gold/70 bg-parchment-elevated shadow-xs"
+            : "border-gold/30 bg-parchment-elevated/82 hover:border-gold/60 hover:bg-vellum/80",
+        )}
       >
-        <div className="flex items-center justify-between gap-2">
-          <GuildBadge tone={tone} variant="soft" size="sm" icon={renderKindIcon(entry.kind)}>
-            {kindLabel}
-          </GuildBadge>
-          <time
-            dateTime={entry.createdAt}
-            title={entry.createdAt}
-            className="flex-none text-[11px] font-semibold text-ink-muted tabular-nums"
-          >
-            {relativeTime}
-          </time>
-        </div>
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={expanded}
+          aria-label={`${prefixSeat ? `${prefixSeat} · ` : ""}${titleText} · ${t(expanded ? "activity.collapse" : "activity.expand")}`}
+          className="flex w-full cursor-pointer flex-col text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 rounded-lg"
+        >
+          <div className="flex items-center gap-1.5">
+            <span
+              className={cx(
+                "pcr-badge pcr-badge--soft pcr-badge--sm inline-flex size-5 flex-none items-center justify-center rounded-md !px-0",
+                toneClass(tone),
+              )}
+              aria-hidden="true"
+            >
+              {renderKindIcon(entry.kind)}
+            </span>
+            <span className="min-w-0 flex-1 truncate text-[12.5px] leading-snug">
+              {prefixSeat ? (
+                <>
+                  <span className="font-bold text-ink">{prefixSeat}</span>
+                  <span className="text-ink-muted"> · </span>
+                  <span className="font-semibold text-ink-soft">{titleText}</span>
+                </>
+              ) : (
+                <span className="font-bold text-ink">{titleText}</span>
+              )}
+            </span>
+            <time
+              dateTime={entry.createdAt}
+              title={exactTime}
+              className="flex-none text-[11px] font-medium text-ink-muted tabular-nums"
+            >
+              {relativeTime}
+            </time>
+            <ChevronDown
+              size={13}
+              strokeWidth={2.3}
+              aria-hidden="true"
+              className={cx(
+                "flex-none text-ink-muted transition-transform duration-150",
+                expanded && "rotate-180 text-ink-soft",
+              )}
+            />
+          </div>
 
-        <p className="text-[13px] leading-snug font-bold text-ink">{titleText}</p>
+          {!expanded && previewDetail ? (
+            <p className="mt-0.5 truncate pl-6.5 text-[11.5px] leading-snug text-ink-muted">
+              {previewDetail}
+            </p>
+          ) : null}
+        </button>
 
-        {detailText ? (
-          <p className="truncate text-[12px] leading-snug text-ink-muted" title={detailText}>
-            {detailText}
-          </p>
-        ) : null}
-
-        {pod || seat || cta ? (
-          <div className="mt-0.5 flex items-center gap-2 border-t border-gold/25 pt-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5" title={metaTitle || undefined}>
-              {pod ? <PodShapeGlyph pod={pod} size={16} className="flex-none" /> : null}
-              {podName || seatName ? (
-                <span className="min-w-0 truncate py-px text-[12px] leading-[1.25]">
-                  {podName ? <span className="pcr-pod-name pcr-display">{podName}</span> : null}
-                  {podName && seatName ? <span className="text-ink-muted"> · </span> : null}
-                  {seatName ? <span className="font-semibold text-ink-soft">{seatName}</span> : null}
-                </span>
-              ) : null}
-            </div>
-            {cta && onJump ? (
-              <GuildButton
-                size="xs"
-                variant="ghost"
-                leadingIcon={<Crosshair size={12} />}
-                onClick={onJump}
-                aria-label={cta.label}
-                className="max-w-[62%] flex-none"
+        {expanded ? (
+          <div className="mt-2 flex flex-col gap-1.5 border-t border-gold/25 pt-2 pl-6.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <GuildBadge tone={tone} variant="soft" size="sm" icon={renderKindIcon(entry.kind)}>
+                {kindLabel}
+              </GuildBadge>
+              <time
+                dateTime={entry.createdAt}
+                title={entry.createdAt}
+                className="text-[11px] font-medium text-ink-muted tabular-nums"
               >
-                <span className="truncate">{cta.label}</span>
-              </GuildButton>
+                {exactTime}
+              </time>
+            </div>
+
+            {!isSpeech ? (
+              <p className="text-[12.5px] leading-snug font-bold text-ink break-words">{titleText}</p>
+            ) : null}
+
+            {detailText ? (
+              isSpeech ? (
+                <blockquote className="rounded-lg border border-gold/30 bg-vellum/65 px-2.5 py-1.5 text-[12px] leading-relaxed text-ink whitespace-pre-wrap break-words">
+                  {previewDetail}
+                </blockquote>
+              ) : (
+                <p className="text-[12px] leading-relaxed text-ink-soft whitespace-pre-wrap break-words">
+                  {detailText}
+                </p>
+              )
+            ) : null}
+
+            {pod || seat || cta ? (
+              <div className="mt-0.5 flex items-center gap-2 border-t border-gold/20 pt-1.5">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5" title={metaTitle || undefined}>
+                  {pod ? <PodShapeGlyph pod={pod} size={15} className="flex-none" /> : null}
+                  {podName || seatName ? (
+                    <span className="min-w-0 truncate py-px text-[11.5px] leading-[1.25]">
+                      {podName ? <span className="pcr-pod-name pcr-display">{podName}</span> : null}
+                      {podName && seatName ? <span className="text-ink-muted"> · </span> : null}
+                      {seatName ? <span className="font-semibold text-ink-soft">{seatName}</span> : null}
+                    </span>
+                  ) : null}
+                </div>
+                {cta && onJump ? (
+                  <GuildButton
+                    size="xs"
+                    variant="ghost"
+                    leadingIcon={<Crosshair size={12} />}
+                    onClick={onJump}
+                    aria-label={cta.label}
+                    className="max-w-[62%] flex-none"
+                  >
+                    <span className="truncate">{cta.label}</span>
+                  </GuildButton>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : null}
-      </GuildPanel>
+      </article>
     </li>
   );
 }
@@ -244,6 +350,15 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [query, setQuery] = useState("");
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleExpanded = useCallback((id: string): void => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const { refresh: handleRefresh, loading } = useActivityRefresh();
 
@@ -502,7 +617,7 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
           ) : null}
         </GuildPanel>
       ) : (
-        <ol aria-label={t("activity.ariaLabel")} className="flex flex-col gap-2">
+        <ol aria-label={t("activity.ariaLabel")} className="flex flex-col gap-1.5">
           {visibleEntries.map((entry) => {
             const seat = entry.seatId ? (seatsById.get(entry.seatId) ?? null) : null;
             const pod = entry.projectId ? (podsById.get(entry.projectId) ?? null) : null;
@@ -514,7 +629,10 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
                 seat={seat}
                 pod={pod}
                 relativeTime={formatRelativeTimestamp(entry.createdAt, locale, nowMs)}
+                exactTime={formatExactTimestamp(entry.createdAt, locale)}
                 kindLabel={t(activityKindLabelKey(entry.kind))}
+                expanded={expandedIds.has(entry.id)}
+                onToggle={() => toggleExpanded(entry.id)}
                 jump={jump}
                 onJump={jump ? () => handleJump(entry) : null}
               />

@@ -89,7 +89,14 @@ pub fn world_tool_arg_spec(tool_name: &str) -> &'static [(&'static str, WorldToo
         "world_speak" => &[("text", String), ("emotion", String)],
         "world_emote" => &[("emote", String)],
         "world_move_to" => &[("target", String)],
-        "world_recent_events" => &[("scope", String), ("after_seq", Integer), ("limit", Integer)],
+        "world_recent_events" => &[
+            ("scope", String),
+            ("after_seq", Integer),
+            ("before_seq", Integer),
+            ("kind", String),
+            ("seat_id", String),
+            ("limit", Integer),
+        ],
         "world_message_agent" => &[("to_seat_id", String), ("message", String), ("mode", String)],
         "world_ask_user" => &[
             ("question", String),

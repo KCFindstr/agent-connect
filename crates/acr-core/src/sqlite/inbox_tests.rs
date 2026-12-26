@@ -470,19 +470,29 @@ async fn human_turn(store: &SqliteStore, seat: &str, key: &str) -> String {
 }
 
 async fn attach_turn(store: &SqliteStore, op: &str, seat: &str, connection: &str) -> SessionFence {
+    attach_turn_gen(store, op, seat, connection, 1).await
+}
+
+async fn attach_turn_gen(
+    store: &SqliteStore,
+    op: &str,
+    seat: &str,
+    connection: &str,
+    conn_gen: i64,
+) -> SessionFence {
     sqlx::query(
         "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, canonical_cwd,
             trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms)
-         VALUES (?, ?, 'codex', 'test', 'test', 'test', 'user_trusted', ?, 1, ?, 1)",
-    ).bind(connection).bind(seat).bind(store.daemon_epoch()).bind(clock(0, 0).now.to_rfc3339())
+         VALUES (?, ?, 'codex', 'test', 'test', 'test', 'user_trusted', ?, ?, ?, 1)",
+    ).bind(connection).bind(seat).bind(store.daemon_epoch()).bind(conn_gen).bind(clock(0, 0).now.to_rfc3339())
      .execute(store.pool()).await.unwrap();
-    sqlx::query("UPDATE operations SET state = 'accepted', conn_gen = 1, connection_id = ?, harness_turn_id = 'turn' WHERE op_id = ?")
-        .bind(connection).bind(op).execute(store.pool()).await.unwrap();
+    sqlx::query("UPDATE operations SET state = 'accepted', conn_gen = ?, connection_id = ?, harness_turn_id = 'turn' WHERE op_id = ?")
+        .bind(conn_gen).bind(connection).bind(op).execute(store.pool()).await.unwrap();
     SessionFence {
         seat_id: seat.into(),
         connection_id: connection.into(),
         daemon_epoch: store.daemon_epoch(),
-        conn_gen: 1,
+        conn_gen,
         harness_session_id: None,
     }
 }
@@ -1510,4 +1520,999 @@ async fn quoted_inbox_separates_the_user_from_peers() {
         .unwrap();
     let stored = page.posts.iter().find(|got| got.post_id == post.post_id);
     assert!(!stored.unwrap().from_user);
+}
+
+#[tokio::test]
+async fn pinned_self_woken_session_inherits_lineage_and_respects_chain_stop_and_close() {
+    let store = store().await;
+    let op = human_turn(&store, A, "schedule-reminder").await;
+    let fence = attach_turn(&store, &op, A, "conn-pinned-a").await;
+    let op_root: String =
+        sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+            .bind(&op)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+
+    // First turn finishes, but session stays open (pinned for a timer/background task).
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = 500 WHERE op_id = ?")
+        .bind(&op)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let principal = Principal::SeatMcp {
+        seat_id: A.into(),
+        connection_id: fence.connection_id.clone(),
+    };
+    // Autonomous wake calls world_message_agent: allowed, continues `op_root` at depth 1.
+    let (post, items) = store
+        .post_inbox_board_message(
+            &principal,
+            &POD.to_owned(),
+            "Claude",
+            "Timer fired: please continue",
+            &[B.into()],
+            InboxKind::Notify,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(post.root_causal_id.as_deref(), Some(op_root.as_str()));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].root_id, op_root);
+    assert_eq!(items[0].depth, 1);
+    assert_eq!(items[0].drop_reason, None);
+
+    // The chain is visible as active and can be stopped.
+    let active_chains = list(&store, true).await;
+    assert!(active_chains.iter().any(|c| c.root_id == op_root));
+    let stopped = store
+        .stop_causal_chain(&Principal::Desktop, &op_root, clock(1000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(stopped.state, ChainState::Stopped);
+
+    // Subsequent recurring timer wake on the same pinned session sees the stopped chain
+    // and parks the message without waking the peer.
+    let (_, after_stop) = store
+        .post_inbox_board_message(
+            &principal,
+            &POD.to_owned(),
+            "Claude",
+            "Recurring timer ping",
+            &[B.into()],
+            InboxKind::Notify,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_stop.len(), 1);
+    assert_eq!(after_stop[0].drop_reason.as_deref(), Some("chain_stopped"));
+    assert!(matches!(
+        store.enqueue_inbox_wake(B, clock(2000, 0)).await.unwrap(),
+        WakeAdmission::Unavailable
+    ));
+
+    // Stopping the seat (user_paused = 1) rejects further self-woken peer messages.
+    assert!(store
+        .request_pinned_user_stop(&Principal::Desktop, &fence)
+        .await
+        .unwrap());
+    let paused_err = store
+        .post_inbox_board_message(
+            &principal,
+            &POD.to_owned(),
+            "Claude",
+            "After pause",
+            &[B.into()],
+            InboxKind::Notify,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        paused_err,
+        CoreError::Rejected {
+            code: RejectionCode::Forbidden,
+            ..
+        }
+    ));
+
+    // Unpause, then close the harness session: closed sessions remain rejected.
+    sqlx::query("UPDATE seat_instances SET user_paused = 0 WHERE seat_id = ?")
+        .bind(A)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store
+        .close_harness_session(&fence.connection_id)
+        .await
+        .unwrap();
+    let closed_err = store
+        .post_inbox_board_message(
+            &principal,
+            &POD.to_owned(),
+            "Claude",
+            "After close",
+            &[B.into()],
+            InboxKind::Notify,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        closed_err,
+        CoreError::Rejected {
+            code: RejectionCode::Forbidden,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn cross_project_chain_stop_covers_inflight_wake_steer_reverse_and_project_boundaries() {
+    let store = store().await;
+    let proj_b_id = "proj-beta".to_string();
+    let seat_b_id = "seat-beta-lead".to_string();
+    let now_iso = clock(0, 0).now.to_rfc3339();
+    let now_ms = clock(0, 0).now.timestamp_millis();
+
+    sqlx::query(
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, agent_wakes, created_at, created_at_ms)
+         VALUES (?, 'Project B', '#60a5fa', '*', 'guild_swarm', 1, ?, ?)",
+    )
+    .bind(&proj_b_id)
+    .bind(&now_iso)
+    .bind(now_ms)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, user_paused)
+         VALUES (?, ?, 'preset-claude', 'Beta', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'user_trusted', 0)",
+    )
+    .bind(&seat_b_id)
+    .bind(&proj_b_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    // Register two project-scoped remote devices: one authorized only for POD (Project A),
+    // one authorized only for Project B.
+    let dev_a_scopes = vec!["companion:write".to_string(), format!("project:{POD}")];
+    let dev_b_scopes = vec![
+        "companion:write".to_string(),
+        format!("project:{proj_b_id}"),
+    ];
+    for (dev_id, scopes) in [("dev-a", &dev_a_scopes), ("dev-b", &dev_b_scopes)] {
+        sqlx::query(
+            "INSERT INTO device_grants (device_id, label, scopes_json, created_at, created_at_ms, last_seen_at, last_seen_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(dev_id)
+        .bind(dev_id)
+        .bind(serde_json::to_string(scopes).unwrap())
+        .bind(&now_iso)
+        .bind(now_ms)
+        .bind(&now_iso)
+        .bind(now_ms)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    let principal_a_only = Principal::RemoteDevice {
+        device_id: "dev-a".into(),
+        scopes: dev_a_scopes,
+    };
+    let principal_b_only = Principal::RemoteDevice {
+        device_id: "dev-b".into(),
+        scopes: dev_b_scopes,
+    };
+    let seat_a_id = A.to_string();
+    let proj_a_id = POD.to_string();
+
+    // --- Part 1: Forward A -> B pending message, then stop origin root A ---
+    let op_a = human_turn(&store, A, "cross-fwd-1").await;
+    let fence_a = attach_turn(&store, &op_a, A, "conn-a-1").await;
+    let root_a: String = sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+        .bind(&op_a)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+
+    let (_, fwd_items) = store
+        .post_cross_project_message(
+            &seat_a_id,
+            &fence_a.connection_id,
+            &proj_a_id,
+            "Claude",
+            "Please inspect Project B",
+            &seat_b_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fwd_items.len(), 1);
+    let root_b = fwd_items[0].root_id.clone();
+    assert_ne!(root_b, root_a);
+
+    // Queue an agent_wake for B BEFORE A is stopped, to test already-queued wake cleanup too.
+    assert!(matches!(
+        store
+            .enqueue_inbox_wake(&seat_b_id, clock(10_000, 0))
+            .await
+            .unwrap(),
+        WakeAdmission::Queued
+    ));
+
+    // A Project-A-only device stops origin root A: it cannot mutate Project B rows, yet all
+    // cross-project checks must immediately stop B's in-flight wake, selection, and steer.
+    let stopped_a = store
+        .stop_causal_chain(&principal_a_only, &root_a, clock(11_000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(stopped_a.state, ChainState::Stopped);
+    let root_b_own_stopped: Option<i64> =
+        sqlx::query_scalar("SELECT stopped_at_ms FROM causal_roots WHERE root_id = ?")
+            .bind(&root_b)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        root_b_own_stopped, None,
+        "Project-A-only principal must not mutate Project B's causal_roots row"
+    );
+
+    // 1a) Already-queued agent_wake for B is dropped on claim (never dispatched).
+    assert!(
+        store.claim_next_queued_operation().await.unwrap().is_none(),
+        "already-queued agent_wake for B must not dispatch after origin root A stopped"
+    );
+    // 1b) B is no longer selected by inbox_seats and cannot enqueue a new wake.
+    assert!(
+        !store
+            .inbox_seats()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.seat_id == seat_b_id),
+        "inbox_seats must skip B when origin root A is stopped"
+    );
+    assert!(matches!(
+        store
+            .enqueue_inbox_wake(&seat_b_id, clock(20_000, 0))
+            .await
+            .unwrap(),
+        WakeAdmission::Unavailable
+    ));
+    // 1c) Active list in Project B excludes R_B, while full list shows Stopped + NextTurn queue.
+    let active_b = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(proj_b_id.clone()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(active_b.items.is_empty());
+    let all_b = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(proj_b_id.clone()),
+                active_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let chain_b = all_b.items.iter().find(|c| c.root_id == root_b).unwrap();
+    assert_eq!(chain_b.state, ChainState::Stopped);
+    assert_eq!(chain_b.queue.len(), 1);
+    assert_eq!(chain_b.queue[0].reason, ChainWaitReason::NextTurn);
+
+    // 1d) Even while B is running an unrelated human turn, steer MUST NOT inject the stopped ask,
+    //     yet normal next-turn delivery (wake=false) STILL delivers it!
+    let op_b_human = human_turn(&store, &seat_b_id, "b-unrelated-human").await;
+    let fence_b_human = attach_turn(&store, &op_b_human, &seat_b_id, "conn-b-human").await;
+    assert!(
+        store
+            .claim_inbox_steer(&fence_b_human, "turn", clock(21_000, 0))
+            .await
+            .unwrap()
+            .is_empty(),
+        "stopped cross-project ask must not steer B"
+    );
+    sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id = ?")
+        .bind(&op_b_human)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let op_b_next = human_turn(&store, &seat_b_id, "b-next-human").await;
+    sqlx::query("UPDATE operations SET state = 'dispatching' WHERE op_id = ?")
+        .bind(&op_b_next)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let next_turn_items = store
+        .claim_inbox_turn(&seat_b_id, &op_b_next, false, clock(22_000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(next_turn_items.len(), 1);
+    assert_eq!(next_turn_items[0].state, InboxState::InNextTurn);
+    sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id IN (?, ?)")
+        .bind(&op_a)
+        .bind(&op_b_next)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    // --- Part 2: Reverse stop (stop bridge root B, check B -> A in-flight & new messages + scope boundary) ---
+    let op_a2 = human_turn(&store, A, "cross-rev-1").await;
+    let fence_a2 = attach_turn_gen(&store, &op_a2, A, "conn-a-2", 2).await;
+    let root_a2: String = sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+        .bind(&op_a2)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let (_, to_b2) = store
+        .post_cross_project_message(
+            &seat_a_id,
+            &fence_a2.connection_id,
+            &proj_a_id,
+            "Claude",
+            "Ping B2",
+            &seat_b_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root_b2 = to_b2[0].root_id.clone();
+
+    // Let B2 wake on the bridge root and reply back to A (B2 -> A) while A is idle.
+    sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id = ?")
+        .bind(&op_a2)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let woke_b2 = send_next_wake(&store, &seat_b_id, clock(30_000, 0)).await;
+    assert_eq!(woke_b2.len(), 1);
+    let op_b2 = woke_b2[0].delivered_op_id.clone().unwrap();
+    let fence_b2 = attach_turn_gen(&store, &op_b2, &seat_b_id, "conn-b-2", 2).await;
+    let (_, rev_inflight) = store
+        .post_cross_project_message(
+            &seat_b_id,
+            &fence_b2.connection_id,
+            &proj_b_id,
+            "Beta",
+            "In-flight reply from B",
+            &seat_a_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rev_inflight.len(), 1);
+    assert_eq!(rev_inflight[0].root_id, root_a2);
+
+    // Permission boundary: Project-B-only principal cannot stop Project A's root directly.
+    let forbidden = store
+        .stop_causal_chain(&principal_b_only, &root_a2, clock(31_000, 0).now)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        forbidden,
+        CoreError::Rejected {
+            code: RejectionCode::Forbidden,
+            ..
+        }
+    ));
+
+    // Project-B-only principal stops its own bridge root R_B2 without mutating R_A2.
+    let stopped_b2 = store
+        .stop_causal_chain(&principal_b_only, &root_b2, clock(32_000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(stopped_b2.state, ChainState::Stopped);
+    let root_a2_stopped: Option<i64> =
+        sqlx::query_scalar("SELECT stopped_at_ms FROM causal_roots WHERE root_id = ?")
+            .bind(&root_a2)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        root_a2_stopped, None,
+        "stopping bridge root B2 must not mutate origin root A2"
+    );
+
+    // In-flight B -> A message must NOT select or wake A.
+    assert!(
+        !store
+            .inbox_seats()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.seat_id == A),
+        "inbox_seats must skip A for in-flight message from stopped bridge root B2"
+    );
+    assert!(matches!(
+        store.enqueue_inbox_wake(A, clock(40_000, 0)).await.unwrap(),
+        WakeAdmission::Unavailable
+    ));
+
+    // New B -> A message sent after R_B2 was stopped parks immediately as chain_stopped.
+    let (_, rev_after_stop) = store
+        .post_cross_project_message(
+            &seat_b_id,
+            &fence_b2.connection_id,
+            &proj_b_id,
+            "Beta",
+            "Post-stop reply from B",
+            &seat_a_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rev_after_stop.len(), 1);
+    assert_eq!(rev_after_stop[0].drop_reason.as_deref(), Some("chain_stopped"));
+    assert!(matches!(
+        store.enqueue_inbox_wake(A, clock(50_000, 0)).await.unwrap(),
+        WakeAdmission::Unavailable
+    ));
+
+    // Meanwhile Project A's own intra-project message on R_A2 is unaffected and still wakes B (in POD)!
+    let op_a_internal = human_turn(&store, A, "a-internal-turn").await;
+    // Bind op_a_internal to root_a2 to simulate continuing intra-project work on R_A2.
+    sqlx::query("UPDATE operations SET root_causal_id = ? WHERE op_id = ?")
+        .bind(&root_a2)
+        .bind(&op_a_internal)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let fence_a_int = attach_turn_gen(&store, &op_a_internal, A, "conn-a-int", 3).await;
+    // While A is running, steer must NOT deliver the stopped messages from B2.
+    assert!(
+        store
+            .claim_inbox_steer(&fence_a_int, "turn", clock(51_000, 0))
+            .await
+            .unwrap()
+            .is_empty(),
+        "stopped reverse B->A messages must not steer A"
+    );
+    let mcp_a_int = Principal::SeatMcp {
+        seat_id: A.into(),
+        connection_id: fence_a_int.connection_id.clone(),
+    };
+    let (_, intra_items) = store
+        .post_inbox_board_message(
+            &mcp_a_int,
+            &proj_a_id,
+            "Claude",
+            "Intra-project note to GPT",
+            &[B.into()],
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(intra_items.len(), 1);
+    assert_eq!(intra_items[0].drop_reason, None);
+    assert!(matches!(
+        store.enqueue_inbox_wake(B, clock(60_000, 0)).await.unwrap(),
+        WakeAdmission::Queued
+    ));
+
+    // Finally, A's next human turn STILL receives both parked messages from B2 via next-turn delivery!
+    sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id = ?")
+        .bind(&op_a_internal)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let op_a_next = human_turn(&store, A, "a-reads-next-turn").await;
+    sqlx::query("UPDATE operations SET state = 'dispatching' WHERE op_id = ?")
+        .bind(&op_a_next)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let delivered_a = store
+        .claim_inbox_turn(A, &op_a_next, false, clock(61_000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(delivered_a.len(), 2);
+    assert!(delivered_a
+        .iter()
+        .all(|item| item.state == InboxState::InNextTurn));
+}
+
+#[tokio::test]
+async fn origin_chain_summarizes_bridge_activity_without_leaking_peer_details_and_emits_live_updates()
+{
+    let store = store().await;
+    let proj_b_id = "proj-bridge-summary".to_string();
+    let seat_b_id = "seat-bridge-beta".to_string();
+    let now_iso = clock(0, 0).now.to_rfc3339();
+    let now_ms = clock(0, 0).now.timestamp_millis();
+
+    sqlx::query(
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, agent_wakes, created_at, created_at_ms)
+         VALUES (?, 'Secret Project B', '#60a5fa', '*', 'guild_swarm', 1, ?, ?)",
+    )
+    .bind(&proj_b_id)
+    .bind(&now_iso)
+    .bind(now_ms)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, user_paused)
+         VALUES (?, ?, 'preset-claude', 'Secret Beta', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'user_trusted', 0)",
+    )
+    .bind(&seat_b_id)
+    .bind(&proj_b_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    // 1) A finishes its own turn after sending a cross-project message to B (B is pending).
+    let op_a = human_turn(&store, A, "bridge-live-1").await;
+    let fence_a = attach_turn(&store, &op_a, A, "conn-bridge-a1").await;
+    let root_a: String = sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+        .bind(&op_a)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let (_, to_b) = store
+        .post_cross_project_message(
+            &A.to_owned(),
+            &fence_a.connection_id,
+            &POD.to_owned(),
+            "Claude",
+            "CONFIDENTIAL_PROJECT_B_BODY",
+            &seat_b_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root_b = to_b[0].root_id.clone();
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(now_ms + 100)
+        .bind(&op_a)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    // Origin project active list returns A with Waiting state, zero B seats/queue/body leaked.
+    let active_a = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(POD.into()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let chain_a = active_a
+        .items
+        .iter()
+        .find(|c| c.root_id == root_a)
+        .expect("origin chain A must stay active while bridge B is pending");
+    assert_eq!(chain_a.state, ChainState::Waiting);
+    assert!(!chain_a.seat_ids.contains(&seat_b_id));
+    assert!(chain_a.running_seat_ids.is_empty());
+    assert!(chain_a.queue.is_empty());
+    assert!(
+        !chain_a
+            .preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("CONFIDENTIAL_PROJECT_B_BODY"),
+        "origin preview must not expose Project B text"
+    );
+
+    // Live updates also emit A(Waiting) alongside B(Waiting).
+    let updates_pending = store.chain_updates(clock(1_000, 0).now).await.unwrap();
+    let live_a_pending = updates_pending
+        .iter()
+        .find(|c| c.root_id == root_a)
+        .expect("chain_updates must emit origin root A when bridge B becomes pending");
+    assert_eq!(live_a_pending.state, ChainState::Waiting);
+
+    // 2) B starts running on the bridge root -> origin A transitions to Running (still no B seat leaked).
+    assert!(matches!(
+        store
+            .enqueue_inbox_wake(&seat_b_id, clock(10_000, 0))
+            .await
+            .unwrap(),
+        WakeAdmission::Queued
+    ));
+    let (op_b_rec, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
+    assert_eq!(op_b_rec.seat_id, seat_b_id);
+    let woke_b = store
+        .claim_inbox_turn(&seat_b_id, &op_b_rec.op_id, true, clock(10_000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(woke_b.len(), 1);
+    let op_b = op_b_rec.op_id;
+    sqlx::query("UPDATE operations SET state = 'accepted' WHERE op_id = ?")
+        .bind(&op_b)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let updates_running = store.chain_updates(clock(11_000, 0).now).await.unwrap();
+    let live_a_running = updates_running
+        .iter()
+        .find(|c| c.root_id == root_a)
+        .expect("chain_updates must emit origin root A when bridge B starts running");
+    assert_eq!(live_a_running.state, ChainState::Running);
+    assert!(live_a_running.running_seat_ids.is_empty());
+    assert!(!live_a_running.seat_ids.contains(&seat_b_id));
+
+    // 3) B finishes its turn -> origin A transitions to Finished via live updates and leaves active_only list.
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(clock(12_000, 0).now.timestamp_millis())
+        .bind(&op_b)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let updates_done = store.chain_updates(clock(13_000, 0).now).await.unwrap();
+    let live_a_done = updates_done
+        .iter()
+        .find(|c| c.root_id == root_a)
+        .expect("chain_updates must emit origin root A when bridge B finishes");
+    assert_eq!(live_a_done.state, ChainState::Finished);
+    let active_after_done = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(POD.into()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!active_after_done.items.iter().any(|c| c.root_id == root_a));
+
+    // 4) Stopping bridge B while pending also emits a live Finished update for origin A.
+    let op_a2 = human_turn(&store, A, "bridge-live-2").await;
+    let fence_a2 = attach_turn_gen(&store, &op_a2, A, "conn-bridge-a2", 2).await;
+    let root_a2: String =
+        sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+            .bind(&op_a2)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let (_, to_b2) = store
+        .post_cross_project_message(
+            &A.to_owned(),
+            &fence_a2.connection_id,
+            &POD.to_owned(),
+            "Claude",
+            "Second cross-project ping",
+            &seat_b_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root_b2 = to_b2[0].root_id.clone();
+    assert_ne!(root_b2, root_b);
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(clock(20_000, 0).now.timestamp_millis())
+        .bind(&op_a2)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let _ = store.chain_updates(clock(21_000, 0).now).await.unwrap();
+
+    store
+        .stop_causal_chain(&Principal::Desktop, &root_b2, clock(22_000, 0).now)
+        .await
+        .unwrap();
+    let updates_stopped = store.chain_updates(clock(23_000, 0).now).await.unwrap();
+    let live_a2_after_b_stop = updates_stopped
+        .iter()
+        .find(|c| c.root_id == root_a2)
+        .expect("chain_updates must emit origin root A2 when bridge B2 is stopped");
+    assert_eq!(live_a2_after_b_stop.state, ChainState::Finished);
+}
+
+#[tokio::test]
+async fn origin_chain_matches_list_live_and_stop_all_for_steered_in_next_turn_and_next_turn_only_bridges(
+) {
+    let store = store().await;
+    let proj_b_id = "proj-bridge-merge".to_string();
+    let seat_b_id = "seat-bridge-merge-b".to_string();
+    let now_iso = clock(0, 0).now.to_rfc3339();
+    let now_ms = clock(0, 0).now.timestamp_millis();
+
+    sqlx::query(
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, agent_wakes, created_at, created_at_ms)
+         VALUES (?, 'Project B Merge', '#60a5fa', '*', 'guild_swarm', 1, ?, ?)",
+    )
+    .bind(&proj_b_id)
+    .bind(&now_iso)
+    .bind(now_ms)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, user_paused)
+         VALUES (?, ?, 'preset-claude', 'Beta Merge', 'claude_code', 'claude', '', 'lead', 'active', 'manual', 'living', 'user_trusted', 0)",
+    )
+    .bind(&seat_b_id)
+    .bind(&proj_b_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    // --- Case 1: Bridge message is `steered` into another running root U on B (`R_B.turns == 0`, no pending) ---
+    let op_a1 = human_turn(&store, A, "merge-steer-a1").await;
+    let fence_a1 = attach_turn(&store, &op_a1, A, "conn-merge-a1").await;
+    let root_a1: String =
+        sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+            .bind(&op_a1)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let (_, to_b1) = store
+        .post_cross_project_message(
+            &A.to_owned(),
+            &fence_a1.connection_id,
+            &POD.to_owned(),
+            "Claude",
+            "Steered cross-project ask",
+            &seat_b_id,
+            InboxKind::Ask,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let root_b1 = to_b1[0].root_id.clone();
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(now_ms + 100)
+        .bind(&op_a1)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let _ = store.chain_updates(clock(1_000, 0).now).await.unwrap();
+
+    // Unrelated human turn U runs on seat B and receives the bridged Ask via `claim_inbox_steer`.
+    let op_u1 = human_turn(&store, &seat_b_id, "merge-u1").await;
+    let fence_u1 = attach_turn(&store, &op_u1, &seat_b_id, "conn-merge-u1").await;
+    let steered = store
+        .claim_inbox_steer(&fence_u1, "turn", clock(5_000, 0))
+        .await
+        .unwrap();
+    assert_eq!(steered.len(), 1);
+    assert_eq!(steered[0].state, InboxState::Steered);
+    assert_eq!(steered[0].delivered_op_id.as_deref(), Some(op_u1.as_str()));
+
+    // Live updates, active list (both A and B), and state summary all agree: Running, with zero B leakage on A!
+    let live_steered = store.chain_updates(clock(6_000, 0).now).await.unwrap();
+    let live_a1 = live_steered
+        .iter()
+        .find(|c| c.root_id == root_a1)
+        .expect("chain_updates must emit A1(Running) when bridge is steered into U1");
+    assert_eq!(live_a1.state, ChainState::Running);
+    assert!(live_a1.running_seat_ids.is_empty());
+    assert!(!live_a1.seat_ids.contains(&seat_b_id));
+
+    let active_a1 = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(POD.into()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        active_a1
+            .items
+            .iter()
+            .any(|c| c.root_id == root_a1 && c.state == ChainState::Running),
+        "active_only list in Project A must include A1 while bridged item runs inside U1"
+    );
+    let active_b1 = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(proj_b_id.clone()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        active_b1
+            .items
+            .iter()
+            .any(|c| c.root_id == root_b1 && c.state == ChainState::Running),
+        "active_only list in Project B must include R_B1 while steered into U1 even with turns=0"
+    );
+
+    // When U1 completes, live updates must propagate Finished to both R_B1 and A1, and stop_all returns 0.
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(clock(7_000, 0).now.timestamp_millis())
+        .bind(&op_u1)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let live_after_u1 = store.chain_updates(clock(8_000, 0).now).await.unwrap();
+    assert_eq!(
+        live_after_u1
+            .iter()
+            .find(|c| c.root_id == root_a1)
+            .expect("U1 completion must re-emit origin A1")
+            .state,
+        ChainState::Finished
+    );
+    assert_eq!(
+        store
+            .stop_all_causal_chains(&Principal::Desktop, Some(POD), clock(9_000, 0).now)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // --- Case 2: Bridge message merged via `in_next_turn` into running U2 -> list(active) AND stop_all BOTH hit 1 ---
+    let op_a2 = human_turn(&store, A, "merge-next-a2").await;
+    let fence_a2 = attach_turn_gen(&store, &op_a2, A, "conn-merge-a2", 2).await;
+    let root_a2: String =
+        sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+            .bind(&op_a2)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let _ = store
+        .post_cross_project_message(
+            &A.to_owned(),
+            &fence_a2.connection_id,
+            &POD.to_owned(),
+            "Claude",
+            "Merged via in_next_turn",
+            &seat_b_id,
+            InboxKind::Notify,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(clock(10_000, 0).now.timestamp_millis())
+        .bind(&op_a2)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let op_u2 = human_turn(&store, &seat_b_id, "merge-u2").await;
+    let delivered_next = store
+        .claim_inbox_turn(&seat_b_id, &op_u2, false, clock(11_000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(delivered_next.len(), 1);
+    assert_eq!(delivered_next[0].state, InboxState::InNextTurn);
+    let _fence_u2 = attach_turn_gen(&store, &op_u2, &seat_b_id, "conn-merge-u2", 2).await;
+
+    let active_a2 = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(POD.into()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        active_a2
+            .items
+            .iter()
+            .any(|c| c.root_id == root_a2 && c.state == ChainState::Running),
+        "A2 must appear Running in active_only list while bridged item runs via in_next_turn"
+    );
+    assert_eq!(
+        store
+            .stop_all_causal_chains(&Principal::Desktop, Some(POD), clock(12_000, 0).now)
+            .await
+            .unwrap(),
+        1,
+        "stop_all in Project A must hit the active merged bridge origin A2"
+    );
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(clock(13_000, 0).now.timestamp_millis())
+        .bind(&op_u2)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    // --- Case 3: Bridge B only has a `next_turn`-parked pending item -> summary, active_only list, and stop_all ALL treat A3 as inactive (0) ---
+    let op_a3 = human_turn(&store, A, "merge-parked-a3").await;
+    let fence_a3 = attach_turn_gen(&store, &op_a3, A, "conn-merge-a3", 3).await;
+    let root_a3: String =
+        sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+            .bind(&op_a3)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let (_, to_b3) = store
+        .post_cross_project_message(
+            &A.to_owned(),
+            &fence_a3.connection_id,
+            &POD.to_owned(),
+            "Claude",
+            "Parked next_turn only",
+            &seat_b_id,
+            InboxKind::Notify,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = ? WHERE op_id = ?")
+        .bind(clock(20_000, 0).now.timestamp_millis())
+        .bind(&op_a3)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_inbox SET wait_reason = 'next_turn' WHERE id = ?")
+        .bind(&to_b3[0].id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let all_a3 = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(POD.into()),
+                active_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        all_a3
+            .items
+            .iter()
+            .find(|c| c.root_id == root_a3)
+            .expect("A3 visible in full list")
+            .state,
+        ChainState::Finished
+    );
+    let active_a3 = store
+        .list_causal_chains(
+            &Principal::Desktop,
+            &ChainQuery {
+                project_id: Some(POD.into()),
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !active_a3.items.iter().any(|c| c.root_id == root_a3),
+        "next_turn-only bridge must not appear active in list(active_only=true)"
+    );
+    assert_eq!(
+        store
+            .stop_all_causal_chains(&Principal::Desktop, Some(POD), clock(21_000, 0).now)
+            .await
+            .unwrap(),
+        0,
+        "stop_all must agree with active_only list and return 0 when bridge only has next_turn pending"
+    );
 }

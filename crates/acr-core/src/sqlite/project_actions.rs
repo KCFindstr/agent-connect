@@ -514,7 +514,7 @@ impl SqliteStore {
     ) -> CoreResult<ActionTurnState> {
         // Project Talk always has its coordinator operation. A mention may start an inbox
         // wake or be delivered into a turn that already belongs to another prompt.
-        let status: String = sqlx::query_scalar(
+        let status: String = sqlx::query_scalar(concat!(
             "WITH post AS (
                SELECT CASE WHEN o.state = 'completed' AND o.steered_into_operation_id IS NOT NULL
                         THEN COALESCE(parent.state, 'failed') ELSE o.state END AS state,
@@ -524,8 +524,9 @@ impl SqliteStore {
              ),
              targets AS (
                SELECT i.state, i.delivered_op_id, i.target_seat_id,
-                      i.wait_reason != 'next_turn' AND c.stopped_at_ms IS NULL
-                      AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
+                      i.wait_reason != 'next_turn' AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            " AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
                       AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
                       AND s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
                       AND s.autonomy_mode != 'silent' AS eligible
@@ -547,7 +548,7 @@ impl SqliteStore {
                WHEN EXISTS (SELECT 1 FROM turns WHERE state != 'completed')
                  OR EXISTS (SELECT 1 FROM targets WHERE state = 'pending' AND eligible) THEN 'waiting'
                ELSE 'completed' END",
-        )
+        ))
         .bind(operation_id).bind(project_talk).bind(operation_id)
         .fetch_one(&self.pool).await.map_err(storage)?;
         Ok(match status.as_str() {

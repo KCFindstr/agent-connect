@@ -6,6 +6,7 @@ import {
   SUBAGENT_REDUCED_FADE_S,
   evaluateSubagentTransition,
   isSubagentIdle,
+  isSubagentVisibleOnCampus,
   subagentMood,
 } from "./CharacterLayer";
 import { buildOverlayItems } from "./overlayProjection";
@@ -182,8 +183,8 @@ export function runOverlayProjectionTests(): { passed: number } {
     "live accepted turn must populate hover activeSummary",
   );
 
-  // Group 3: Idle reusable subagents stay projected with `isIdle: true` and sleep mood (`idle_sleeping`),
-  // while active subagents run and approvals take priority.
+  // Group 3: Sleeping idle subagents stay off-stage (not projected in campus overlays) to save
+  // rendering resources, while active subagents and subagents awaiting approval remain visible.
   const idleChild: SubagentSummary = {
     childId: "child-idle-1",
     parentSeatId: "seat-gpt-lead",
@@ -213,8 +214,11 @@ export function runOverlayProjectionTests(): { passed: number } {
   assert(subagentMood(idleChild) === "idle_sleeping", "idle subagent maps to idle_sleeping mood");
   assert(subagentMood(activeChild) === "running_turn", "running subagent maps to running_turn mood");
   assert(subagentMood(approvalChild) === "awaiting_approval", "pending approval overrides idle mood");
+  assert(isSubagentVisibleOnCampus(idleChild) === false, "sleeping idle subagent stays hidden on campus");
+  assert(isSubagentVisibleOnCampus(activeChild) === true, "running subagent renders on campus");
+  assert(isSubagentVisibleOnCampus(approvalChild) === true, "subagent awaiting approval stays visible on campus");
 
-  const subSnap = makeSnapshot({ subagents: [idleChild, activeChild] });
+  const subSnap = makeSnapshot({ subagents: [idleChild, activeChild, approvalChild] });
   const subItems = buildOverlayItems(
     indexScene(subSnap),
     { snapshot: subSnap, selection: emptySelection(), activityHints: {} },
@@ -224,8 +228,10 @@ export function runOverlayProjectionTests(): { passed: number } {
   );
   const idleBadge = subItems.find((item) => item.kind === "subagent_badge" && item.childId === "child-idle-1");
   const activeBadge = subItems.find((item) => item.kind === "subagent_badge" && item.childId === "child-active-1");
-  assert(idleBadge?.kind === "subagent_badge" && idleBadge.isIdle === true, "idle subagent badge carries isIdle=true");
+  const approvalBadge = subItems.find((item) => item.kind === "subagent_badge" && item.childId === "child-approval-1");
+  assert(idleBadge === undefined, "sleeping idle subagent does not project a campus badge");
   assert(activeBadge?.kind === "subagent_badge" && activeBadge.isIdle === false, "active subagent badge carries isIdle=false");
+  assert(approvalBadge?.kind === "subagent_badge" && approvalBadge.pendingApprovalCount === 1, "approval subagent badge remains projected");
 
   // Group 4: Subagent spawn/despawn transitions animate smoothly and respect `reduceMotion`.
   const enterStart = evaluateSubagentTransition({ phase: "entering", elapsedS: 0 }, false);

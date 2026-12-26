@@ -363,7 +363,18 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>
       </div>
-      <div ref={bodyRef} className={expanded ? undefined : "line-clamp-3"}>
+      <div
+        ref={bodyRef}
+        className={cx(!expanded && "max-h-[4.75em] overflow-hidden")}
+        style={
+          !expanded && overflows
+            ? {
+                maskImage: "linear-gradient(to bottom, #000 62%, transparent 100%)",
+                WebkitMaskImage: "linear-gradient(to bottom, #000 62%, transparent 100%)",
+              }
+            : undefined
+        }
+      >
         <MarkdownLite text={entry.text} richContext={richContext} />
       </div>
       {collapsible ? (

@@ -497,6 +497,64 @@ impl SqliteStore {
         tx.commit().await.map_err(storage)?;
         Ok(updated)
     }
+
+    /// Authorizes a user stop against an autonomous wake running on an open pinned harness session
+    /// (which has no active `operations` row), marking `user_paused = 1` so the seat cannot keep
+    /// sending peer wakes after being stopped.
+    pub async fn request_pinned_user_stop(
+        &self,
+        principal: &Principal,
+        fence: &SessionFence,
+    ) -> CoreResult<bool> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let action = if principal.is_remote() {
+            "companion:read"
+        } else {
+            "companion:write"
+        };
+        if let Principal::RemoteDevice { scopes, .. } = principal {
+            let action = if crate::policy::scopes_permit_action(scopes, "companion:write") {
+                "companion:write"
+            } else {
+                action
+            };
+            queue_access(&mut tx, principal, &fence.seat_id, action).await?;
+        } else {
+            queue_access(&mut tx, principal, &fence.seat_id, action).await?;
+        }
+        if fence.daemon_epoch != self.daemon_epoch() {
+            return Ok(false);
+        }
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM harness_sessions hs
+                JOIN seat_instances s ON s.seat_id = hs.seat_id
+                WHERE hs.seat_id = ? AND hs.daemon_epoch = ? AND hs.connection_id = ?
+                  AND hs.conn_gen = ? AND hs.closed_at IS NULL
+                  AND s.lifecycle_state = 'active'
+            )",
+        )
+        .bind(&fence.seat_id)
+        .bind(self.daemon_epoch())
+        .bind(&fence.connection_id)
+        .bind(fence.conn_gen)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if open {
+            sqlx::query("UPDATE seat_instances SET user_paused = 1 WHERE seat_id = ?")
+                .bind(&fence.seat_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(open)
+    }
 }
 
 pub(super) async fn reject_claude_usage(

@@ -332,6 +332,18 @@ try {
   const viewerChromeMod = await server.ssrLoadModule("/src/features/shared/viewerChrome.test.tsx");
   console.log(`PASS viewerChrome.test.tsx (${viewerChromeMod.runViewerChromeTests().passed} groups)`);
 
+  const seatControlsMod = await server.ssrLoadModule("/src/features/inspector/useSeatControls.test.ts");
+  console.log(`PASS useSeatControls.test.ts (${seatControlsMod.runSeatControlsTests().passed} groups)`);
+
+  const seatActionsMod = await server.ssrLoadModule("/src/stores/guild/seatActions.test.ts");
+  console.log(`PASS seatActions.test.ts (${(await seatActionsMod.runSeatActionsTests()).passed} groups)`);
+
+  const imageZoomMod = await server.ssrLoadModule("/src/features/shared/imageZoomMath.test.ts");
+  console.log(`PASS imageZoomMath.test.ts (${imageZoomMod.runImageZoomMathTests().passed} groups)`);
+
+  const imageAnnotGestureMod = await server.ssrLoadModule("/src/features/review/imageAnnotationGesture.test.ts");
+  console.log(`PASS imageAnnotationGesture.test.ts (${imageAnnotGestureMod.runImageAnnotationGestureTests().passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const cronMod = await server.ssrLoadModule("/src/features/auto-wake/cron.test.ts");
   console.log(`PASS cron.test.ts (${cronMod.runCronTests().passed} groups)`);

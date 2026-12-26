@@ -6,27 +6,27 @@
 import type { WhiteboardArtifact } from "@acr/shared-types";
 import { Crosshair, SquareDashed } from "lucide-react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactElement } from "react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { randomId } from "../../services/requestId";
 import { GuildButton, cx } from "../../ui";
 import type { NormalizedImagePoint, NormalizedImageRect } from "../inspector/composer/drafts";
-import { clientPointToNormalized, computeContainedImageRect, isAnnotatableRasterMime, normalizeBoxDrag } from "./imageAnnotationCanvas";
+import { ZoomableImageStage } from "../shared/ZoomableImageStage";
+import { computeContainedImageRect, isAnnotatableRasterMime } from "./imageAnnotationCanvas";
+import type { AnnotateMode, AnnotationDrag, AnnotationGestureState } from "./imageAnnotationGesture";
+import {
+  INITIAL_ANNOTATION_GESTURE,
+  beginAnnotationDrag,
+  cancelAnnotationDrag,
+  finishAnnotationDrag,
+  interruptAnnotationByMultiTouch,
+  moveAnnotationDrag,
+  releaseMultiTouchBlock,
+} from "./imageAnnotationGesture";
 import type { ViewportRect } from "./LineCommentPopover";
 import { LineCommentPopover } from "./LineCommentPopover";
 import { addViewerImageRegion, removeViewerImageRegion, updateViewerImageRegion, useViewerReview } from "./reviewDraftStore";
-
-type AnnotateMode = "box" | "pin";
-
-interface DragState {
-  mode: AnnotateMode;
-  pointerId: number;
-  start: NormalizedImagePoint;
-  current: NormalizedImagePoint;
-  /** Viewport origin of the overlay when the press began, for the live preview box. */
-  origin: { left: number; top: number };
-}
 
 type PopoverState =
   | { kind: "new"; anchor: ViewportRect; shape: "box"; rect: NormalizedImageRect }
@@ -52,102 +52,127 @@ export function ImageRegionAnnotator({ artifact, imageUrl, reviewKey, className 
   const { t } = useI18n();
   const { regions } = useViewerReview(reviewKey);
   const annotatable = isAnnotatableRasterMime(artifact.mimeType);
-  const stageRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
-  const imageRef = useRef<HTMLImageElement>(null);
   const [annotating, setAnnotating] = useState(false);
   const [mode, setMode] = useState<AnnotateMode>("box");
-  const [stage, setStage] = useState({ width: 0, height: 0 });
-  const [natural, setNatural] = useState({ width: 0, height: 0 });
-  const [drag, setDrag] = useState<DragState | null>(null);
+  const gestureRef = useRef<AnnotationGestureState>(INITIAL_ANNOTATION_GESTURE);
+  const [drag, setDrag] = useState<AnnotationDrag | null>(null);
   const [popover, setPopover] = useState<PopoverState | null>(null);
 
-  useLayoutEffect(() => {
-    const element = stageRef.current;
-    if (!element) return undefined;
-    const measure = (): void => setStage({ width: element.clientWidth, height: element.clientHeight });
-    measure();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", measure);
-      return () => window.removeEventListener("resize", measure);
+  const releaseCapture = useCallback((pointerId: number | null): void => {
+    const overlay = overlayRef.current;
+    if (pointerId !== null && overlay?.hasPointerCapture(pointerId)) {
+      overlay.releasePointerCapture(pointerId);
     }
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
+  }, []);
+
+  const syncGesture = useCallback((next: AnnotationGestureState): void => {
+    gestureRef.current = next;
+    setDrag(next.drag);
   }, []);
 
   useEffect(() => {
-    // A cached image can finish loading before React attaches `onLoad`.
-    const image = imageRef.current;
-    if (image?.complete && image.naturalWidth > 0) setNatural({ width: image.naturalWidth, height: image.naturalHeight });
-    else setNatural({ width: 0, height: 0 });
-  }, [imageUrl]);
-
-  useEffect(() => {
     setAnnotating(false);
-    setDrag(null);
+    releaseCapture(gestureRef.current.drag?.pointerId ?? null);
+    syncGesture(INITIAL_ANNOTATION_GESTURE);
     setPopover(null);
-  }, [reviewKey]);
+  }, [reviewKey, releaseCapture, syncGesture]);
 
-  const fit = computeContainedImageRect(stage.width, stage.height, natural.width, natural.height);
-  const ready = annotatable && fit.width > 0 && fit.height > 0;
-  const overlayStyle: CSSProperties = { left: fit.x, top: fit.y, width: fit.width, height: fit.height };
+  const onGestureInterrupt = useCallback((): void => {
+    const { state, cancelledPointerId } = interruptAnnotationByMultiTouch(gestureRef.current);
+    releaseCapture(cancelledPointerId);
+    syncGesture(state);
+    setPopover(null);
+  }, [releaseCapture, syncGesture]);
 
-  const clampToOverlay = (clientX: number, clientY: number, bounds: DOMRect): NormalizedImagePoint => ({
-    x: Math.min(bounds.right, Math.max(bounds.left, clientX)),
-    y: Math.min(bounds.bottom, Math.max(bounds.top, clientY)),
-  });
+  const onMultiTouchEnd = useCallback((): void => {
+    syncGesture(releaseMultiTouchBlock(gestureRef.current));
+  }, [syncGesture]);
+
+  const onTransformChange = useCallback((): void => {
+    const { state, cancelledPointerId } = cancelAnnotationDrag(gestureRef.current);
+    releaseCapture(cancelledPointerId);
+    syncGesture(state);
+    setPopover(null);
+  }, [releaseCapture, syncGesture]);
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const overlay = overlayRef.current;
-    if (!annotating || !overlay || event.button !== 0 || drag !== null) return;
+    if (!overlay) return;
+    const bounds = overlay.getBoundingClientRect();
+    const { state, started } = beginAnnotationDrag(gestureRef.current, {
+      annotating,
+      mode,
+      pointerId: event.pointerId,
+      button: event.button,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      bounds,
+    });
+    if (!started) return;
     event.preventDefault();
+    event.stopPropagation();
     setPopover(null);
     overlay.setPointerCapture(event.pointerId);
-    const bounds = overlay.getBoundingClientRect();
-    const start = clampToOverlay(event.clientX, event.clientY, bounds);
-    setDrag({ mode, pointerId: event.pointerId, start, current: start, origin: { left: bounds.left, top: bounds.top } });
+    syncGesture(state);
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const overlay = overlayRef.current;
-    if (!drag || !overlay || event.pointerId !== drag.pointerId) return;
-    setDrag({ ...drag, current: clampToOverlay(event.clientX, event.clientY, overlay.getBoundingClientRect()) });
+    if (!overlay || !gestureRef.current.drag) return;
+    const next = moveAnnotationDrag(gestureRef.current, {
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      bounds: overlay.getBoundingClientRect(),
+    });
+    if (next !== gestureRef.current) syncGesture(next);
   };
 
   const endDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    const overlay = overlayRef.current;
-    if (overlay?.hasPointerCapture(event.pointerId)) overlay.releasePointerCapture(event.pointerId);
-    setDrag(null);
+    const { state, cancelledPointerId } = cancelAnnotationDrag(gestureRef.current);
+    releaseCapture(cancelledPointerId ?? event.pointerId);
+    syncGesture(state);
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const overlay = overlayRef.current;
-    if (!drag || !overlay || event.pointerId !== drag.pointerId) return;
+    if (!overlay || !gestureRef.current.drag) return;
     const bounds = overlay.getBoundingClientRect();
-    const end = clampToOverlay(event.clientX, event.clientY, bounds);
-    endDrag(event);
-    if (drag.mode === "box") {
-      const rect = normalizeBoxDrag(drag.start, end, bounds, 8);
-      if (!rect) return;
+    const { state, completed } = finishAnnotationDrag(gestureRef.current, {
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      bounds,
+      minDragPx: 8,
+    });
+    releaseCapture(event.pointerId);
+    syncGesture(state);
+    if (!completed) return;
+    if (completed.shape === "box") {
       const anchor = toViewportRect({
-        left: bounds.left + rect.x * bounds.width,
-        top: bounds.top + rect.y * bounds.height,
-        width: rect.width * bounds.width,
-        height: rect.height * bounds.height,
+        left: bounds.left + completed.rect.x * bounds.width,
+        top: bounds.top + completed.rect.y * bounds.height,
+        width: completed.rect.width * bounds.width,
+        height: completed.rect.height * bounds.height,
       });
-      setPopover({ kind: "new", anchor, shape: "box", rect });
+      setPopover({ kind: "new", anchor, shape: "box", rect: completed.rect });
     } else {
-      const point = clientPointToNormalized(end.x, end.y, bounds);
-      if (!point) return;
-      const anchor = toViewportRect({ left: bounds.left + point.x * bounds.width, top: bounds.top + point.y * bounds.height, width: 0, height: 0 });
-      setPopover({ kind: "new", anchor, shape: "pin", point });
+      const anchor = toViewportRect({
+        left: bounds.left + completed.point.x * bounds.width,
+        top: bounds.top + completed.point.y * bounds.height,
+        width: 0,
+        height: 0,
+      });
+      setPopover({ kind: "new", anchor, shape: "pin", point: completed.point });
     }
   };
 
   const toggleAnnotating = (): void => {
     setAnnotating((value) => !value);
-    setDrag(null);
+    const { state, cancelledPointerId } = cancelAnnotationDrag(gestureRef.current);
+    releaseCapture(cancelledPointerId);
+    syncGesture(state);
     setPopover(null);
   };
 
@@ -197,12 +222,12 @@ export function ImageRegionAnnotator({ artifact, imageUrl, reviewKey, className 
 
   const preview: CSSProperties | null =
     drag?.mode === "box"
-      ? {
-          left: Math.min(drag.start.x, drag.current.x) - drag.origin.left,
-          top: Math.min(drag.start.y, drag.current.y) - drag.origin.top,
-          width: Math.abs(drag.start.x - drag.current.x),
-          height: Math.abs(drag.start.y - drag.current.y),
-        }
+      ? percentStyle({
+          x: Math.min(drag.startNorm.x, drag.currentNorm.x),
+          y: Math.min(drag.startNorm.y, drag.currentNorm.y),
+          width: Math.abs(drag.currentNorm.x - drag.startNorm.x),
+          height: Math.abs(drag.currentNorm.y - drag.startNorm.y),
+        })
       : null;
 
   return (
@@ -231,56 +256,64 @@ export function ImageRegionAnnotator({ artifact, imageUrl, reviewKey, className 
           {t("review.image.svgUnsupported")}
         </p>
       )}
-      <div ref={stageRef} className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-gold/50 bg-vellum/55">
-        <img
-          ref={imageRef}
-          src={imageUrl}
-          alt={artifact.title}
-          draggable={false}
-          onLoad={(event) => setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
-          className="absolute inset-0 h-full w-full object-contain select-none"
-        />
-        {ready ? (
-          <div
-            ref={overlayRef}
-            style={overlayStyle}
-            data-annotating={annotating ? "true" : undefined}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={endDrag}
-            onLostPointerCapture={() => setDrag(null)}
-            className={cx("absolute touch-none select-none", annotating ? "cursor-crosshair outline outline-2 -outline-offset-2 outline-sky/60" : "pointer-events-none")}
-          >
-            {regions.map((region, index) => {
-              const label = t("review.image.regionLabel", { number: index + 1 });
-              const open = (event: ReactMouseEvent<HTMLButtonElement>): void => {
-                setDrag(null);
-                setPopover({ kind: "edit", anchor: toViewportRect(event.currentTarget.getBoundingClientRect()), id: region.id });
-              };
-              const pin = region.points?.[0];
-              const shapeStyle = region.shape === "box" && region.rect ? percentStyle(region.rect) : pin ? { left: `${pin.x * 100}%`, top: `${pin.y * 100}%` } : null;
-              if (!shapeStyle) return null;
-              return (
-                <button
-                  key={region.id}
-                  type="button"
-                  className="rc-region pointer-events-auto"
-                  data-shape={region.shape}
-                  style={shapeStyle}
-                  aria-label={label}
-                  title={`${label}: ${region.body}`}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={open}
-                >
-                  <span className="rc-region-label">#{index + 1}</span>
-                </button>
-              );
-            })}
-            {preview ? <div aria-hidden="true" className="rc-region pointer-events-none border-dashed" style={preview} /> : null}
-          </div>
-        ) : null}
-      </div>
+      <ZoomableImageStage
+        src={imageUrl}
+        alt={artifact.title}
+        resetKey={reviewKey}
+        panDisabled={annotating}
+        onTransformChange={onTransformChange}
+        onGestureInterrupt={onGestureInterrupt}
+        onMultiTouchEnd={onMultiTouchEnd}
+        renderOverlay={({ stage, natural }) => {
+          const fit = computeContainedImageRect(stage.width, stage.height, natural.width, natural.height);
+          if (!annotatable || fit.width <= 0 || fit.height <= 0) return null;
+          const overlayStyle: CSSProperties = { left: fit.x, top: fit.y, width: fit.width, height: fit.height };
+          return (
+            <div
+              ref={overlayRef}
+              style={overlayStyle}
+              data-annotating={annotating ? "true" : undefined}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={endDrag}
+              onLostPointerCapture={() => {
+                const { state } = cancelAnnotationDrag(gestureRef.current);
+                syncGesture(state);
+              }}
+              className={cx("absolute touch-none select-none", annotating ? "cursor-crosshair outline outline-2 -outline-offset-2 outline-sky/60" : "pointer-events-none")}
+            >
+              {regions.map((region, index) => {
+                const label = t("review.image.regionLabel", { number: index + 1 });
+                const open = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+                  const { state } = cancelAnnotationDrag(gestureRef.current);
+                  syncGesture(state);
+                  setPopover({ kind: "edit", anchor: toViewportRect(event.currentTarget.getBoundingClientRect()), id: region.id });
+                };
+                const pin = region.points?.[0];
+                const shapeStyle = region.shape === "box" && region.rect ? percentStyle(region.rect) : pin ? { left: `${pin.x * 100}%`, top: `${pin.y * 100}%` } : null;
+                if (!shapeStyle) return null;
+                return (
+                  <button
+                    key={region.id}
+                    type="button"
+                    className="rc-region pointer-events-auto"
+                    data-shape={region.shape}
+                    style={shapeStyle}
+                    aria-label={label}
+                    title={`${label}: ${region.body}`}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={open}
+                  >
+                    <span className="rc-region-label">#{index + 1}</span>
+                  </button>
+                );
+              })}
+              {preview ? <div aria-hidden="true" className="rc-region pointer-events-none border-dashed" style={preview} /> : null}
+            </div>
+          );
+        }}
+      />
       {popoverView}
     </div>
   );

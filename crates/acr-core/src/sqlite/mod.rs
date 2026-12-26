@@ -1,5 +1,123 @@
 //! Single-writer SQLite WAL authoritative store (§5.3, G9, P0-02).
 
+/// True when causal root `$c` and its cross-project origin root (if any) are both unstopped.
+macro_rules! chain_not_stopped_sql {
+    ($c:literal) => {
+        concat!(
+            $c,
+            ".stopped_at_ms IS NULL AND NOT EXISTS (\
+                SELECT 1 FROM causal_roots _origin \
+                WHERE _origin.root_id = ",
+            $c,
+            ".origin_root_id AND _origin.stopped_at_ms IS NOT NULL\
+            )"
+        )
+    };
+}
+
+/// True when inbox row `$i` (linked to target root `$c`) is not stopped on its own root,
+/// on its origin root, or on a cross-project sender's root in the same chain family.
+macro_rules! inbox_item_not_stopped_sql {
+    ($i:literal, $c:literal) => {
+        concat!(
+            chain_not_stopped_sql!($c),
+            " AND (",
+            $i,
+            ".from_seat_id IS NULL OR NOT EXISTS (\
+                SELECT 1 FROM seat_instances _snd \
+                JOIN causal_roots _sc ON _sc.project_id = _snd.project_id \
+                  AND (_sc.root_id = COALESCE(",
+            $c,
+            ".origin_root_id, ",
+            $c,
+            ".root_id) OR _sc.origin_root_id = COALESCE(",
+            $c,
+            ".origin_root_id, ",
+            $c,
+            ".root_id)) \
+                WHERE _snd.seat_id = ",
+            $i,
+            ".from_seat_id AND _snd.project_id != ",
+            $c,
+            ".project_id AND _sc.stopped_at_ms IS NOT NULL\
+            ))"
+        )
+    };
+}
+
+/// True when root `$root_expr` has an inbox item delivered (`woke`/`steered`/`in_next_turn`) into
+/// an active (`dispatching`/`accepted`/`cancelling`) operation (even before `turns` increments).
+macro_rules! root_delivered_running_sql {
+    ($root_expr:literal) => {
+        concat!(
+            "EXISTS (\
+                SELECT 1 FROM agent_inbox _ri \
+                JOIN operations _ro ON _ro.op_id = _ri.delivered_op_id \
+                WHERE _ri.root_id = ",
+            $root_expr,
+            " AND _ri.state IN ('woke', 'steered', 'in_next_turn') \
+              AND _ro.state IN ('dispatching', 'accepted', 'cancelling')\
+            )"
+        )
+    };
+}
+
+/// True when root `$root_expr` has an active (`dispatching`/`accepted`/`cancelling`) operation
+/// either directly on that root or via a delivered (`woke`/`steered`/`in_next_turn`) inbox item.
+macro_rules! root_running_sql {
+    ($root_expr:literal) => {
+        concat!(
+            "(EXISTS (\
+                SELECT 1 FROM operations _ro \
+                WHERE _ro.root_causal_id = ",
+            $root_expr,
+            " AND _ro.state IN ('dispatching', 'accepted', 'cancelling')\
+            ) OR ",
+            root_delivered_running_sql!($root_expr),
+            ")"
+        )
+    };
+}
+
+/// True when any unstopped cross-project bridge root of `$origin_expr` is currently running
+/// (either directly or merged into another running operation via `delivered_op_id`).
+macro_rules! bridge_running_sql {
+    ($origin_expr:literal) => {
+        concat!(
+            "EXISTS (\
+                SELECT 1 FROM causal_roots _br \
+                WHERE _br.origin_root_id = ",
+            $origin_expr,
+            " AND ",
+            chain_not_stopped_sql!("_br"),
+            " AND ",
+            root_running_sql!("_br.root_id"),
+            ")"
+        )
+    };
+}
+
+/// True when any unstopped cross-project bridge root of `$origin_expr` has an eligible pending
+/// inbox item (strictly excluding `next_turn`-parked or stopped items).
+macro_rules! bridge_waiting_sql {
+    ($origin_expr:literal) => {
+        concat!(
+            "EXISTS (\
+                SELECT 1 FROM causal_roots _bw \
+                JOIN agent_inbox _bwi ON _bwi.root_id = _bw.root_id \
+                WHERE _bw.origin_root_id = ",
+            $origin_expr,
+            " AND ",
+            chain_not_stopped_sql!("_bw"),
+            " AND _bwi.state = 'pending' \
+              AND _bwi.wait_reason != 'next_turn' \
+              AND ",
+            inbox_item_not_stopped_sql!("_bwi", "_bw"),
+            ")"
+        )
+    };
+}
+
 pub mod activity;
 pub mod approvals;
 pub mod causal;
@@ -19,6 +137,7 @@ pub mod prompt_attachments;
 pub mod prompt_queue;
 pub mod retention;
 pub mod review;
+pub mod room_events;
 mod search;
 pub mod seats;
 mod setup;
@@ -609,6 +728,14 @@ const MIGRATIONS: &[MigrationStep] = &[
         name: "0009_from_user",
         sql: include_str!("../../migrations/0009_from_user.sql"),
         min_app_version: "0.1.3",
+    },
+    // Breaking for 0.1.3: adds `room_events` and persists `ActivityKind::RoomSpoke` (`room_spoke`)
+    // in `activity_log`, which 0.1.3 rejects during strict enum deserialization.
+    MigrationStep {
+        version: 10,
+        name: "0010_room_events",
+        sql: include_str!("../../migrations/0010_room_events.sql"),
+        min_app_version: "0.2.0",
     },
 ];
 

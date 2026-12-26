@@ -4,7 +4,7 @@ import type { DerivedAnimationState, ProjectId, SeatId, SeatRuntimeSnapshot } fr
 import { buildAgentHoverStats } from "../features/shared/AgentHoverCard";
 import { isSeatActive } from "../stores/selectors";
 import { monogramOf, seatVisualFamily } from "../ui";
-import { isSubagentIdle } from "./CharacterLayer";
+import { isSubagentIdle, isSubagentVisibleOnCampus } from "./CharacterLayer";
 import { MAX_VISIBLE_SUBAGENTS } from "./constants";
 import { seatAnimationState, type SceneIndex } from "./sceneModel";
 import type {
@@ -161,7 +161,7 @@ export function buildOverlayItems(
       });
     }
 
-    for (const child of (runtime?.subagents ?? []).slice(0, MAX_VISIBLE_SUBAGENTS)) {
+    for (const child of (runtime?.subagents ?? []).filter(isSubagentVisibleOnCampus).slice(0, MAX_VISIBLE_SUBAGENTS)) {
       items.push({
         kind: "subagent_badge",
         key: overlayKey("subagent_badge", `${seat.seatId}/${child.childId}`),

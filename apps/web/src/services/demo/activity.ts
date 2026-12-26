@@ -37,6 +37,21 @@ interface SeedSpec {
 
 const SEED_SPECS: readonly SeedSpec[] = [
   {
+    id: "seed-act-speech-1",
+    kind: "room_spoke",
+    agoMinutes: 1,
+    projectId: POD_CORE,
+    seatId: SEAT_GEMINI,
+    en: {
+      title: "Room speech",
+      detail: "Just finished aligning the HUD tokens across all three themes — come take a look before I kick off the visual check!",
+    },
+    zhCN: {
+      title: "Room speech",
+      detail: "三套主题的 HUD 样式 Token 已经对齐完毕，准备跑一轮浏览器实测截图啦，大家有空可以过来瞅瞅！",
+    },
+  },
+  {
     id: "seed-act-1",
     kind: "turn_started",
     agoMinutes: 2,
@@ -49,6 +64,21 @@ const SEED_SPECS: readonly SeedSpec[] = [
     zhCN: {
       title: "Gemini 开始了界面打磨轮次",
       detail: "正在为公会小屋 HUD 接入主题自适应样式 Token",
+    },
+  },
+  {
+    id: "seed-act-speech-2",
+    kind: "room_spoke",
+    agoMinutes: 4,
+    projectId: POD_CORE,
+    seatId: SEAT_CLAUDE,
+    en: {
+      title: "Room speech",
+      detail: "Grabbing a quick coffee before reviewing the subagent dock changes.",
+    },
+    zhCN: {
+      title: "Room speech",
+      detail: "去咖啡角端杯咖啡，回来马上复查子代理折叠列表的改动。",
     },
   },
   {

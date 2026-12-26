@@ -5,16 +5,9 @@
 import type { SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
 import { useGuildStore } from "../../stores";
-
-/** Interrupt is offered whenever the transport supports it and a turn may be running. */
-export function canInterrupt(runtime: SeatRuntimeSnapshot | null, interruptTurn: boolean, runtimeDetail: "full" | "summary"): boolean {
-  if (!interruptTurn) return false;
-  // A summary runtime cannot see the active operation: let the daemon decide (`interrupted: false`).
-  const op = runtime?.activeOperation ?? null;
-  const active =
-    op !== null && (op.state === "dispatching" || op.state === "accepted" || op.state === "cancelling");
-  return runtimeDetail === "summary" || active;
-}
+import { canInterrupt, isSeatTurnRunning, resolveLeadStopTarget } from "./seatStopTarget";
+export type { LeadStopTarget } from "./seatStopTarget";
+export { canInterrupt, isSeatTurnRunning, resolveLeadStopTarget };
 
 export interface SeatControls {
   /** `capabilities.seatLifecycle`: Sleep / Wake / autonomy changes are possible. */

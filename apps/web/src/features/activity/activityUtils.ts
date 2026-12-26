@@ -13,13 +13,14 @@ export type ActivityTranslationKey = Extract<TranslationKey, `activity.${string}
 
 export const ACTIVITY_MAX_ENTRIES = 200;
 
-export type ActivityFilterKind = "all" | "turns" | "approvals" | "subagents" | "workspace";
+export type ActivityFilterKind = "all" | "turns" | "approvals" | "subagents" | "speech" | "workspace";
 
 export const ACTIVITY_FILTER_KINDS: readonly ActivityFilterKind[] = [
   "all",
   "turns",
   "approvals",
   "subagents",
+  "speech",
   "workspace",
 ] as const;
 
@@ -34,6 +35,7 @@ const KIND_TO_FILTER_GROUP: Readonly<Record<ActivityWireKind, Exclude<ActivityFi
   approval_resolved: "approvals",
   subagent_spawned: "subagents",
   subagent_finished: "subagents",
+  room_spoke: "speech",
   whiteboard_updated: "workspace",
   treat_given: "workspace",
   arcade_record: "workspace",
@@ -52,6 +54,7 @@ const KIND_TO_TONE: Readonly<Record<ActivityWireKind, ToneName>> = {
   approval_resolved: "mint",
   subagent_spawned: "lavender",
   subagent_finished: "lavender",
+  room_spoke: "mint",
   whiteboard_updated: "sky",
   treat_given: "gold",
   arcade_record: "lavender",
@@ -289,6 +292,7 @@ const CANONICAL_ACTIVITY_TITLES: Readonly<Record<string, TranslationKey>> = {
   "applied campus layout edit": "activity.event.buildEditApplied",
   "build edit undone": "activity.event.buildEditUndone",
   "campus layout imported": "activity.event.campusLayoutImported",
+  "room speech": "activity.event.roomSpoke",
 };
 
 const WAKE_WAIT_DETAILS: Readonly<Record<string, TranslationKey>> = {

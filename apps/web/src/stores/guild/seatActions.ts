@@ -28,6 +28,7 @@ import {
 import { assignmentFor } from "../../persona/personaModel";
 import { usePersonaStore } from "../../persona/personaStore";
 import { DEFAULT_PERSONA_ID } from "../../persona/presets";
+import { resolveLeadStopTarget } from "../../features/inspector/seatStopTarget";
 import type { PersonaStrength } from "../../persona/types";
 import { pushToast } from "../../ui";
 import type { PortraitFamily } from "../../ui/lib/assets";
@@ -372,7 +373,17 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
 
     interruptSeat: async (seatId, child) => {
       if (!capable("interruptTurn", translateCurrent("inspector.interrupt"))) return;
-      const expectedTurnId = child ? null : findRuntime(get().snapshot, seatId)?.activeOperation?.harnessTurnId ?? null;
+      let expectedTurnId: string | null = null;
+      if (!child) {
+        const runtime = findRuntime(get().snapshot, seatId);
+        const target = resolveLeadStopTarget(runtime);
+        if (get().capabilities.runtimeDetail === "full") {
+          if (target === null) return;
+          expectedTurnId = target.expectedTurnId;
+        } else {
+          expectedTurnId = target?.expectedTurnId ?? null;
+        }
+      }
       const retryKey = `interrupt|${seatId}|${child?.childId ?? ""}|${expectedTurnId ?? ""}`;
       if (submitting.has(retryKey)) return;
       submitting.add(retryKey);

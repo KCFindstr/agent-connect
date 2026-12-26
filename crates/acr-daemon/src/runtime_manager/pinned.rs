@@ -479,7 +479,11 @@ impl RuntimeManager {
     /// keeping the underlying CLI session process alive.
     pub(super) async fn should_keep_pinned(&self, seat_id: &str) -> bool {
         self.seats.read().await.get(seat_id).is_some_and(|r| {
-            r.background_tasks.iter().any(|t| t.status.is_active()) || !r.subagents.is_empty()
+            r.background_tasks.iter().any(|t| t.status.is_active())
+                || !r.subagents.is_empty()
+                || r.pending_approvals
+                    .iter()
+                    .any(|a| a.state == acr_core::runtime::ApprovalState::Pending)
         })
     }
 
@@ -744,14 +748,15 @@ impl RuntimeManager {
         let mut waiting_take: Option<oneshot::Sender<Option<PinnedSessionResources>>> = None;
 
         loop {
-            if wake_chat.is_none() {
-                if let Some(reply) = waiting_take.take() {
-                    if let Some(chat) = child_chat.take() {
-                        chat.finish_preserving_streaming().await;
-                    }
-                    let _ = reply.send(Some(res));
-                    return;
+            let wake_active = wake_chat.is_some() || live_turn_id.read().await.is_some();
+            if wake_active {
+                idle_deadline = None;
+            } else if let Some(reply) = waiting_take.take() {
+                if let Some(chat) = child_chat.take() {
+                    chat.finish_preserving_streaming().await;
                 }
+                let _ = reply.send(Some(res));
+                return;
             }
             let sleep_fut = async {
                 if let Some(deadline) = idle_deadline {
@@ -764,9 +769,9 @@ impl RuntimeManager {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         // Claude's interrupt also kills every background subagent, so while some
-                        // run, the prompt waits for this wake to end instead.
+                        // run, the prompt waits for this wake (including approval-only wakes) to end instead.
                         Some(PinnedCommand::Take(reply))
-                            if wake_chat.is_some() && self.has_running_subagents(&seat_id).await =>
+                            if wake_active && self.has_running_subagents(&seat_id).await =>
                         {
                             waiting_take = Some(reply);
                         }
@@ -776,27 +781,34 @@ impl RuntimeManager {
                             // over the live CLI session so the next prompt never collides with
                             // an active turn.
                             let mut handoff_ok = true;
-                            if wake_chat.is_some() {
-                                let active_wake_turn = live_turn_id.read().await.clone();
-                                let _ = res
-                                    .session
-                                    .send_fenced(
+                            let mut last_interrupted_turn = live_turn_id
+                                .read()
+                                .await
+                                .clone()
+                                .or_else(|| wake_chat.as_ref().map(|(id, _)| id.clone()));
+                            if wake_chat.is_some() || last_interrupted_turn.is_some() {
+                                let settle_deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(3);
+                                handoff_ok = false;
+                                let interrupt_timed_out = tokio::time::timeout_at(
+                                    settle_deadline,
+                                    res.session.send_fenced(
                                         &res.fence,
                                         DriverRequest::InterruptTurn {
                                             correlation_id: Some(format!(
                                                 "pinned-takeover-{}",
                                                 Uuid::new_v4().simple()
                                             )),
-                                            turn_id: active_wake_turn,
+                                            turn_id: last_interrupted_turn.clone(),
                                             target_thread: ThreadScope::Lead,
                                             child_thread_lineage: Vec::new(),
                                         },
-                                    )
-                                    .await;
-                                let settle_deadline = tokio::time::Instant::now()
-                                    + std::time::Duration::from_secs(3);
-                                handoff_ok = false;
-                                loop {
+                                    ),
+                                )
+                                .await
+                                .is_err();
+                                if !interrupt_timed_out {
+                                    loop {
                                     tokio::select! {
                                         _ = tokio::time::sleep_until(settle_deadline) => break,
                                         _ = wait_for_channel_fault(&mut res.channels.fault) => break,
@@ -917,6 +929,52 @@ impl RuntimeManager {
                                                         &outcome,
                                                     )
                                                     .await;
+                                                    let remaining_wake = live_turn_id
+                                                        .read()
+                                                        .await
+                                                        .clone()
+                                                        .or_else(|| {
+                                                            wake_chat
+                                                                .as_ref()
+                                                                .map(|(id, _)| id.clone())
+                                                        });
+                                                    if let Some(next_turn) = remaining_wake {
+                                                        if last_interrupted_turn.as_deref()
+                                                            != Some(next_turn.as_str())
+                                                            && !self
+                                                                .has_running_subagents(&seat_id)
+                                                                .await
+                                                        {
+                                                            last_interrupted_turn =
+                                                                Some(next_turn.clone());
+                                                            if tokio::time::timeout_at(
+                                                                settle_deadline,
+                                                                res.session.send_fenced(
+                                                                    &res.fence,
+                                                                    DriverRequest::InterruptTurn {
+                                                                        correlation_id: Some(
+                                                                            format!(
+                                                                                "pinned-takeover-{}",
+                                                                                Uuid::new_v4()
+                                                                                    .simple()
+                                                                            ),
+                                                                        ),
+                                                                        turn_id: Some(next_turn),
+                                                                        target_thread:
+                                                                            ThreadScope::Lead,
+                                                                        child_thread_lineage:
+                                                                            Vec::new(),
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .await
+                                                            .is_err()
+                                                            {
+                                                                break;
+                                                            }
+                                                        }
+                                                        continue;
+                                                    }
                                                     handoff_ok = true;
                                                     break;
                                                 }
@@ -934,6 +992,8 @@ impl RuntimeManager {
                                                             Some(&wake_id),
                                                         ).await;
                                                     }
+                                                    *live_turn_id.write().await = None;
+                                                    self.set_pinned_autonomous_turn(&seat_id, None).await;
                                                     break;
                                                 }
                                                 DriverEvent::AuthStateChanged {
@@ -956,7 +1016,15 @@ impl RuntimeManager {
                                                 event @ (DriverEvent::ApprovalRequested { .. }
                                                 | DriverEvent::ApprovalResolvedExternally { .. }
                                                 | DriverEvent::UserInputRequested { .. }) => {
-                                                    self.apply_approval_event(&res.seat, &res.fence, event).await;
+                                                    self.handle_pinned_approval_event(
+                                                        &res,
+                                                        &live_turn_id,
+                                                        &wakes,
+                                                        &envelope.thread_scope,
+                                                        envelope.origin,
+                                                        event,
+                                                    )
+                                                    .await;
                                                 }
                                                 other => {
                                                     let rebuilt = FencedDriverEvent {
@@ -987,6 +1055,7 @@ impl RuntimeManager {
                                             }
                                         }
                                     }
+                                    }
                                 }
                             }
                             if handoff_ok {
@@ -1011,7 +1080,7 @@ impl RuntimeManager {
                 }
                 _ = shutdown_rx.recv() => break,
                 _ = policy_stop.notified() => break,
-                _ = sleep_fut, if idle_deadline.is_some() => break,
+                _ = sleep_fut, if idle_deadline.is_some() && !wake_active => break,
                 _ = chat_tick.tick(), if wake_chat.is_some() || child_chat.is_some() => {
                     if let Some((_, chat)) = wake_chat.as_mut() {
                         chat.flush_live();
@@ -1099,6 +1168,7 @@ impl RuntimeManager {
                             .await;
                             if !self.should_keep_pinned(&seat_id).await
                                 && wake_chat.is_none()
+                                && live_turn_id.read().await.is_none()
                             {
                                 idle_deadline =
                                     Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
@@ -1167,6 +1237,7 @@ impl RuntimeManager {
                                     .await;
                                     if !self.should_keep_pinned(&seat_id).await
                                         && wake_chat.is_none()
+                                        && live_turn_id.read().await.is_none()
                                     {
                                         idle_deadline = Some(
                                             tokio::time::Instant::now() + PINNED_IDLE_GRACE,
@@ -1203,7 +1274,10 @@ impl RuntimeManager {
                                 Vec::new(),
                             )
                             .await;
-                            if !self.should_keep_pinned(&seat_id).await {
+                            if !self.should_keep_pinned(&seat_id).await
+                                && wake_chat.is_none()
+                                && live_turn_id.read().await.is_none()
+                            {
                                 idle_deadline =
                                     Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
                             }
@@ -1251,6 +1325,8 @@ impl RuntimeManager {
                                 )
                                 .await;
                             }
+                            *live_turn_id.write().await = None;
+                            self.set_pinned_autonomous_turn(&seat_id, None).await;
                             break;
                         }
                         DriverEvent::AuthStateChanged {
@@ -1273,7 +1349,23 @@ impl RuntimeManager {
                         event @ (DriverEvent::ApprovalRequested { .. }
                         | DriverEvent::ApprovalResolvedExternally { .. }
                         | DriverEvent::UserInputRequested { .. }) => {
-                            self.apply_approval_event(&res.seat, &res.fence, event).await;
+                            self.handle_pinned_approval_event(
+                                &res,
+                                &live_turn_id,
+                                &wakes,
+                                &envelope.thread_scope,
+                                envelope.origin,
+                                event,
+                            )
+                            .await;
+                            if self.should_keep_pinned(&seat_id).await
+                                || live_turn_id.read().await.is_some()
+                            {
+                                idle_deadline = None;
+                            } else if wake_chat.is_none() && idle_deadline.is_none() {
+                                idle_deadline =
+                                    Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
+                            }
                         }
                         other => {
                             let rebuilt = FencedDriverEvent {
@@ -1314,6 +1406,8 @@ impl RuntimeManager {
             )
             .await;
         }
+        *live_turn_id.write().await = None;
+        self.set_pinned_autonomous_turn(&seat_id, None).await;
         // Remove ourselves from `pinned_sessions` only if still the registered handle.
         {
             let mut map = self.pinned_sessions.lock().await;
@@ -1382,7 +1476,12 @@ impl RuntimeManager {
         let seat_id = res.seat.seat_id.clone();
         // A wake that opened before this one's terminal (this one showed nothing) stays open.
         let other_wake_open = origin == EventOrigin::AutonomousWake
-            && wake_chat.as_ref().is_some_and(|(id, _)| id != turn_id);
+            && (wake_chat.as_ref().is_some_and(|(id, _)| id != turn_id)
+                || live_turn_id
+                    .read()
+                    .await
+                    .as_deref()
+                    .is_some_and(|id| id != turn_id));
         if other_wake_open {
             remember_settled_wake(&mut wakes.settled, turn_id.to_owned());
             if *outcome == TurnOutcome::Completed && matches!(thread_scope, ThreadScope::Lead) {
@@ -1412,6 +1511,7 @@ impl RuntimeManager {
         }
         remember_settled_wake(&mut wakes.settled, turn_id.to_owned());
         *live_turn_id.write().await = None;
+        self.set_pinned_autonomous_turn(&seat_id, None).await;
         if *outcome == TurnOutcome::Completed && matches!(thread_scope, ThreadScope::Lead) {
             self.record_cli_turn_completed(&res.seat).await;
             self.notify_coin_turn_completed(&seat_id, turn_id);
@@ -1523,7 +1623,13 @@ impl RuntimeManager {
         }
         // A later wake's output can win the race against the open wake's terminal event: it waits
         // for that wake to settle instead of landing in (or replacing) its capture.
-        if wake_chat.as_ref().is_some_and(|(open, _)| *open != turn_id) {
+        let other_wake_open = wake_chat.as_ref().is_some_and(|(open, _)| *open != turn_id)
+            || live_turn_id
+                .read()
+                .await
+                .as_deref()
+                .is_some_and(|open| open != turn_id);
+        if other_wake_open {
             if wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
                 wakes.deferred.push(envelope);
             } else {
@@ -1536,21 +1642,92 @@ impl RuntimeManager {
             self.notify_coin_turn_started(&res.seat.seat_id);
             let chat = self.new_wake_capture(res, &envelope).await;
             *wake_chat = Some((turn_id.clone(), chat));
-            // Briefly show the character actively working while the autonomous wake runs.
-            let mut map = self.seats.write().await;
-            if let Some(entry) = map.get_mut(&res.seat.seat_id) {
-                if entry.derived_animation != DerivedAnimationState::RunningTurn {
-                    entry.derived_animation = DerivedAnimationState::RunningTurn;
-                    entry.updated_at = Utc::now();
-                    let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
-                        seat_id: res.seat.seat_id.clone(),
-                        derived_animation: DerivedAnimationState::RunningTurn,
-                    });
-                }
-            }
+            // Expose the autonomous wake turn ID in the runtime snapshot so UI stop requests
+            // bind to this exact wake and cannot roll over onto a later human turn.
+            self.set_pinned_autonomous_turn(&res.seat.seat_id, Some(turn_id.clone()))
+                .await;
         }
         if let Some((wake_id, chat)) = wake_chat.as_mut() {
             chat.ingest(envelope, Some(wake_id.as_str()));
+        }
+    }
+
+    async fn handle_pinned_approval_event(
+        self: &Arc<Self>,
+        res: &PinnedSessionResources,
+        live_turn_id: &Arc<RwLock<Option<String>>>,
+        wakes: &WakeLedger,
+        thread_scope: &ThreadScope,
+        origin: EventOrigin,
+        event: DriverEvent,
+    ) {
+        let lead_wake_turn = pinned_lead_autonomous_approval_turn_id(thread_scope, origin, &event)
+            .filter(|turn_id| !wakes.settled.iter().any(|s| s == *turn_id))
+            .map(str::to_owned);
+        self.apply_approval_event(&res.seat, &res.fence, event).await;
+        if let Some(turn_id) = lead_wake_turn {
+            let mut guard = live_turn_id.write().await;
+            if guard.is_none() {
+                *guard = Some(turn_id.clone());
+            }
+            let effective_turn = guard.clone();
+            drop(guard);
+            if effective_turn.as_deref() == Some(turn_id.as_str()) {
+                self.set_pinned_autonomous_turn(&res.seat.seat_id, Some(turn_id))
+                    .await;
+            }
+        }
+    }
+
+    async fn set_pinned_autonomous_turn(&self, seat_id: &str, turn_id: Option<String>) {
+        let now = Utc::now();
+        let user_asleep = self
+            .seat_user_asleep
+            .read()
+            .await
+            .get(seat_id)
+            .copied()
+            .unwrap_or(false);
+        let existing_paused = self
+            .seats
+            .read()
+            .await
+            .get(seat_id)
+            .is_some_and(|s| s.user_paused);
+        let stay_awake = self
+            .is_stay_awake_active(seat_id, existing_paused, user_asleep, now)
+            .await;
+        let mut map = self.seats.write().await;
+        let Some(entry) = map.get_mut(seat_id) else {
+            return;
+        };
+        let next_turn = if entry.active_operation.is_some() {
+            None
+        } else {
+            turn_id
+        };
+        let next_anim = if entry.active_operation.is_some() {
+            entry.derived_animation
+        } else if next_turn.is_some() && entry.pending_approvals.is_empty() {
+            DerivedAnimationState::RunningTurn
+        } else {
+            SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+                entry.transport,
+                None,
+                &entry.pending_approvals,
+                stay_awake,
+            )
+        };
+        let changed =
+            entry.active_autonomous_turn_id != next_turn || entry.derived_animation != next_anim;
+        entry.active_autonomous_turn_id = next_turn;
+        entry.derived_animation = next_anim;
+        if changed {
+            entry.updated_at = now;
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id: seat_id.to_owned(),
+                derived_animation: next_anim,
+            });
         }
     }
 }
@@ -2093,5 +2270,1556 @@ mod tests {
             acr_core::sqlite::chat::ChatContent::Assistant { text, .. } if text == "fourth wake"
         ));
         runtime.teardown_pinned_resources(res).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_autonomous_wake_interrupt_is_rejected_after_human_turn_starts_without_pausing()
+    {
+        let (daemon, mut res) = parked_fake().await;
+        let seat_id = res.seat.seat_id.clone();
+        let runtime = daemon.runtime();
+        let store = daemon.store();
+        let live_turn_id = Arc::new(RwLock::new(None));
+        let (mut wake_chat, mut child_chat) = (None, None);
+        let mut wakes = WakeLedger::default();
+
+        // Mark seat connected & bound as a live parked session.
+        runtime
+            .update_seat_axes_with_fence(
+                &seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(res.fence.clone()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        // 1) Autonomous wake `wake-W` opens and publishes its turn ID on the runtime snapshot.
+        let wake_event = FencedDriverEvent {
+            fence: res.fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event: DriverEvent::AssistantDelta {
+                turn_id: "wake-W".into(),
+                child_id: None,
+                item_id: Some("item-w".into()),
+                text_delta: "Timer checking in".into(),
+            },
+        };
+        runtime
+            .ingest_pinned_chat(
+                &res,
+                &mut wake_chat,
+                &mut child_chat,
+                &live_turn_id,
+                &mut wakes,
+                wake_event,
+            )
+            .await;
+
+        let snap_during_wake = runtime.get_snapshot(&seat_id).await.unwrap();
+        assert_eq!(
+            snap_during_wake.active_autonomous_turn_id.as_deref(),
+            Some("wake-W"),
+            "runtime snapshot must expose the autonomous wake ID for UI stop fencing"
+        );
+        assert_eq!(
+            snap_during_wake.derived_animation,
+            DerivedAnimationState::RunningTurn
+        );
+        let ui_bound_expected_turn_id = snap_during_wake.active_autonomous_turn_id.clone();
+
+        // 2) While the UI's stop request is delayed in transit, `wake-W` finishes and a human turn `human-H` starts.
+        runtime
+            .settle_pinned_wake(
+                &mut res,
+                &mut wake_chat,
+                &mut child_chat,
+                &mut wakes,
+                &live_turn_id,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-W",
+                &TurnOutcome::Completed,
+            )
+            .await;
+        assert_eq!(
+            runtime
+                .get_snapshot(&seat_id)
+                .await
+                .unwrap()
+                .active_autonomous_turn_id,
+            None,
+            "settling the wake clears active_autonomous_turn_id"
+        );
+
+        let admission = store
+            .admit_operation(
+                &acr_core::policy::Principal::Desktop,
+                &acr_core::policy::OperationAdmissionRequest {
+                    client_request_id: "human-after-wake-stop".into(),
+                    input: acr_core::commands::PromptInputEnvelope::LiteralPrompt {
+                        text: "Fresh user task".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    target: acr_core::domain::DispatchTarget::Seat {
+                        seat_id: seat_id.clone(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let (human_op, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
+        assert_eq!(human_op.op_id, admission.ack.operation_id);
+        sqlx::query(
+            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, canonical_cwd,
+                trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms)
+             VALUES (?, ?, 'codex', 'test', 'test', ?, 'user_trusted', ?, ?, ?, 1)",
+        )
+        .bind(&res.fence.connection_id)
+        .bind(&seat_id)
+        .bind(&res.cwd)
+        .bind(res.fence.daemon_epoch)
+        .bind(res.fence.conn_gen)
+        .bind(Utc::now().to_rfc3339())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET state = 'accepted', connection_id = ?, conn_gen = ?, harness_turn_id = 'human-H'
+             WHERE op_id = ?",
+        )
+        .bind(&res.fence.connection_id)
+        .bind(res.fence.conn_gen)
+        .bind(&human_op.op_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        *live_turn_id.write().await = Some("human-H".into());
+        {
+            let mut live_map = runtime.live_sessions.write().await;
+            live_map.insert(
+                seat_id.clone(),
+                LiveSessionHandle {
+                    session: Arc::clone(&res.session),
+                    fence: res.fence.clone(),
+                    canonical_cwd: res.cwd.clone(),
+                    trust_profile: res.seat.trust_profile,
+                    active_turn_id: Arc::clone(&live_turn_id),
+                    steer_inflight: Arc::new(Mutex::new(())),
+                    steer_boundary_tx: None,
+                    briefing: res.briefing.clone(),
+                    isolate_project_config: res.isolate_project_config,
+                    policy_stop: Arc::new(Notify::new()),
+                },
+            );
+        }
+        let accepted_op = store.get_operation(&human_op.op_id).await.unwrap();
+        runtime
+            .update_seat_axes_with_fence(
+                &seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(res.fence.clone()),
+                Some(accepted_op),
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        // 3) The delayed UI stop request arrives bound to `wake-W`: MUST reject with Conflict BEFORE pausing or interrupting `human-H`.
+        let err = runtime
+            .interrupt_seat_turn(
+                &acr_core::policy::Principal::Desktop,
+                &seat_id,
+                ThreadScope::Lead,
+                ui_bound_expected_turn_id,
+                Some("delayed-wake-stop".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                acr_core::error::CoreError::Rejected {
+                    code: acr_core::error::RejectionCode::Conflict,
+                    ..
+                }
+            ),
+            "delayed wake stop must be rejected with Conflict, got {err:?}"
+        );
+
+        // Verify `human-H` was NOT interrupted and `user_paused` remains false in both SQLite and runtime snapshot.
+        let seat_row = store.get_seat(&seat_id).await.unwrap();
+        assert!(!seat_row.user_paused, "DB user_paused must remain false");
+        let snap_after = runtime.get_snapshot(&seat_id).await.unwrap();
+        assert!(!snap_after.user_paused, "runtime user_paused must remain false");
+        let stop_req: Option<String> =
+            sqlx::query_scalar("SELECT stop_request_id FROM operations WHERE op_id = ?")
+                .bind(&human_op.op_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(stop_req, None, "human turn must not be marked cancelling");
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("human-H"));
+
+        runtime.live_sessions.write().await.remove(&seat_id);
+        runtime.teardown_pinned_resources(res).await;
+    }
+
+    #[tokio::test]
+    async fn approval_before_chat_registers_autonomous_wake_id_and_delayed_stop_never_pauses_human_turn(
+    ) {
+        let (daemon, mut res) = parked_fake().await;
+        let seat_id = res.seat.seat_id.clone();
+        let runtime = daemon.runtime();
+        let store = daemon.store();
+        let live_turn_id = Arc::new(RwLock::new(None));
+        let (mut wake_chat, mut child_chat) = (None, None);
+        let mut wakes = WakeLedger::default();
+
+        sqlx::query(
+            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, canonical_cwd,
+                trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms)
+             VALUES (?, ?, 'codex', 'test', 'test', ?, 'user_trusted', ?, ?, ?, 1)",
+        )
+        .bind(&res.fence.connection_id)
+        .bind(&seat_id)
+        .bind(&res.cwd)
+        .bind(res.fence.daemon_epoch)
+        .bind(res.fence.conn_gen)
+        .bind(Utc::now().to_rfc3339())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        runtime
+            .update_seat_axes_with_fence(
+                &seat_id,
+                TransportState::Connected,
+                SessionBindingState::Bound,
+                Some(res.fence.clone()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        // 0) A subagent approval MUST NEVER register or overwrite the lead's autonomous wake ID.
+        let child_approval = DriverEvent::ApprovalRequested {
+            payload: acr_drivers::ApprovalRequestPayload {
+                native_request_id: acr_core::ids::NativeRequestId::Str {
+                    value: "child-req-1".into(),
+                },
+                child_id: Some("sub-agent-1".into()),
+                thread_id: Some("sub-thread-1".into()),
+                turn_id: Some("child-turn-99".into()),
+                item_id: None,
+                title: "Child tool".into(),
+                canonical_payload: "{}".into(),
+                cwd: None,
+                risk_class: acr_core::runtime::ApprovalRiskClass::Low,
+                offered_choices: Vec::new(),
+                plan: None,
+                expires_at: None,
+            },
+        };
+        runtime
+            .handle_pinned_approval_event(
+                &res,
+                &live_turn_id,
+                &wakes,
+                &ThreadScope::Child {
+                    child_id: "sub-agent-1".into(),
+                    native_thread_id: Some("sub-thread-1".into()),
+                },
+                EventOrigin::AutonomousWake,
+                child_approval,
+            )
+            .await;
+        assert_eq!(live_turn_id.read().await.as_deref(), None);
+        assert_eq!(
+            runtime
+                .get_snapshot(&seat_id)
+                .await
+                .unwrap()
+                .active_autonomous_turn_id,
+            None,
+            "subagent approval must never populate lead active_autonomous_turn_id"
+        );
+
+        // 1) A lead autonomous wake approval arrives BEFORE any chat delta/snapshot frame.
+        let lead_approval = DriverEvent::ApprovalRequested {
+            payload: acr_drivers::ApprovalRequestPayload {
+                native_request_id: acr_core::ids::NativeRequestId::Str {
+                    value: "lead-req-1".into(),
+                },
+                child_id: None,
+                thread_id: None,
+                turn_id: Some("wake-appr-W".into()),
+                item_id: None,
+                title: "Run check".into(),
+                canonical_payload: "{\"cmd\":\"git status\"}".into(),
+                cwd: None,
+                risk_class: acr_core::runtime::ApprovalRiskClass::Medium,
+                offered_choices: Vec::new(),
+                plan: None,
+                expires_at: None,
+            },
+        };
+        runtime
+            .handle_pinned_approval_event(
+                &res,
+                &live_turn_id,
+                &wakes,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                lead_approval,
+            )
+            .await;
+
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("wake-appr-W"));
+        let snap_with_appr = runtime.get_snapshot(&seat_id).await.unwrap();
+        assert_eq!(
+            snap_with_appr.active_autonomous_turn_id.as_deref(),
+            Some("wake-appr-W"),
+            "lead autonomous approval arriving before chat must register wake turn ID"
+        );
+        assert_eq!(
+            snap_with_appr.derived_animation,
+            DerivedAnimationState::AwaitingApproval
+        );
+        let ui_bound_turn_id = snap_with_appr.active_autonomous_turn_id.clone();
+
+        // 2) The autonomous wake settles and a human turn H takes over before the delayed stop arrives.
+        runtime
+            .settle_pinned_wake(
+                &mut res,
+                &mut wake_chat,
+                &mut child_chat,
+                &mut wakes,
+                &live_turn_id,
+                &ThreadScope::Lead,
+                EventOrigin::AutonomousWake,
+                "wake-appr-W",
+                &TurnOutcome::Completed,
+            )
+            .await;
+        assert_eq!(
+            runtime
+                .get_snapshot(&seat_id)
+                .await
+                .unwrap()
+                .active_autonomous_turn_id,
+            None
+        );
+
+        let admission = store
+            .admit_operation(
+                &acr_core::policy::Principal::Desktop,
+                &acr_core::policy::OperationAdmissionRequest {
+                    client_request_id: "human-after-appr-wake".into(),
+                    input: acr_core::commands::PromptInputEnvelope::LiteralPrompt {
+                        text: "User task H".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    target: acr_core::domain::DispatchTarget::Seat {
+                        seat_id: seat_id.clone(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let (human_op, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
+        assert_eq!(human_op.op_id, admission.ack.operation_id);
+        sqlx::query(
+            "UPDATE operations SET state = 'accepted', connection_id = ?, conn_gen = ?, harness_turn_id = 'human-H'
+             WHERE op_id = ?",
+        )
+        .bind(&res.fence.connection_id)
+        .bind(res.fence.conn_gen)
+        .bind(&human_op.op_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        *live_turn_id.write().await = Some("human-H".into());
+        {
+            let mut live_map = runtime.live_sessions.write().await;
+            live_map.insert(
+                seat_id.clone(),
+                LiveSessionHandle {
+                    session: Arc::clone(&res.session),
+                    fence: res.fence.clone(),
+                    canonical_cwd: res.cwd.clone(),
+                    trust_profile: res.seat.trust_profile,
+                    active_turn_id: Arc::clone(&live_turn_id),
+                    steer_inflight: Arc::new(Mutex::new(())),
+                    steer_boundary_tx: None,
+                    briefing: res.briefing.clone(),
+                    isolate_project_config: res.isolate_project_config,
+                    policy_stop: Arc::new(Notify::new()),
+                },
+            );
+        }
+
+        // 3) Delayed stop bound to `wake-appr-W` is rejected with Conflict; H is untouched and unpaused.
+        let err = runtime
+            .interrupt_seat_turn(
+                &acr_core::policy::Principal::Desktop,
+                &seat_id,
+                ThreadScope::Lead,
+                ui_bound_turn_id,
+                Some("delayed-appr-stop".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            acr_core::error::CoreError::Rejected {
+                code: acr_core::error::RejectionCode::Conflict,
+                ..
+            }
+        ));
+        assert!(!store.get_seat(&seat_id).await.unwrap().user_paused);
+        assert!(!runtime.get_snapshot(&seat_id).await.unwrap().user_paused);
+        let stop_req: Option<String> =
+            sqlx::query_scalar("SELECT stop_request_id FROM operations WHERE op_id = ?")
+                .bind(&human_op.op_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(stop_req, None);
+        assert_eq!(live_turn_id.read().await.as_deref(), Some("human-H"));
+
+        runtime.live_sessions.write().await.remove(&seat_id);
+        runtime.teardown_pinned_resources(res).await;
+    }
+
+    struct RecordingSession {
+        inner: Arc<dyn DriverSession>,
+        interrupts: Arc<std::sync::atomic::AtomicUsize>,
+        interrupted_turns: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        approval_responses: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl DriverSession for RecordingSession {
+        fn fence(&self) -> &SessionFence {
+            self.inner.fence()
+        }
+
+        async fn send_fenced(
+            &self,
+            expected_fence: &SessionFence,
+            request: DriverRequest,
+        ) -> acr_drivers::DriverResult<()> {
+            match &request {
+                DriverRequest::InterruptTurn { turn_id, .. } => {
+                    self.interrupts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.interrupted_turns.lock().unwrap().push(turn_id.clone());
+                }
+                DriverRequest::ResolveApproval { .. }
+                | DriverRequest::SubmitUserInput { .. } => {
+                    let actual = self.inner.fence();
+                    if expected_fence.connection_id != actual.connection_id
+                        || expected_fence.seat_id != actual.seat_id
+                        || expected_fence.daemon_epoch != actual.daemon_epoch
+                        || expected_fence.conn_gen != actual.conn_gen
+                    {
+                        return Err(acr_drivers::DriverError::FenceMismatch(
+                            "fence mismatch".into(),
+                        ));
+                    }
+                    self.approval_responses
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            self.inner.send_fenced(expected_fence, request).await
+        }
+
+        async fn kill_process_tree(
+            &self,
+        ) -> acr_drivers::DriverResult<acr_drivers::ProcessTreeTerminationProof> {
+            self.inner.kill_process_tree().await
+        }
+    }
+
+    #[tokio::test]
+    async fn background_subagent_survives_next_prompt_when_lead_approval_arrives_before_chat() {
+        let (daemon, mut res) = parked_fake().await;
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let approval_responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        res.session = Arc::new(RecordingSession {
+            inner: Arc::clone(&res.session),
+            interrupts: Arc::clone(&interrupts),
+            interrupted_turns: Arc::new(std::sync::Mutex::new(Vec::new())),
+            approval_responses: Arc::clone(&approval_responses),
+        });
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let seat_id = seat.seat_id.as_str();
+        daemon
+            .store()
+            .record_harness_session(
+                &fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1",
+                "fixture",
+                None,
+                &res.cwd,
+                seat.trust_profile,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let (control_tx, control_rx) = mpsc::channel(8);
+        res.channels.control = control_rx;
+        let event = |thread_scope: ThreadScope, event: DriverEvent| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        runtime
+            .apply_subagent_event(
+                seat_id,
+                &SubagentEvent::Spawned {
+                    child_id: "task-1".into(),
+                    parent_child_id: None,
+                    nickname: "Scout".into(),
+                    role_label: "scout".into(),
+                    native_thread_id: None,
+                    address_handle: ChildAddressHandle::ParentRelayOnly {
+                        tool_use_id: "toolu_agent".into(),
+                    },
+                    interaction_tier: SubagentInteractionTier::SteerViaLead,
+                    supported_actions: Vec::new(),
+                    depth: 1,
+                },
+            )
+            .await;
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+
+        // First event of the lead autonomous wake is an approval request — zero chat frames yet.
+        control_tx
+            .send(event(
+                ThreadScope::Lead,
+                DriverEvent::ApprovalRequested {
+                    payload: acr_drivers::protocol::ApprovalRequestPayload {
+                        plan: None,
+                        native_request_id: acr_core::ids::NativeRequestId::Str {
+                            value: "lead-ask-before-chat".into(),
+                        },
+                        child_id: None,
+                        thread_id: None,
+                        turn_id: Some("wake-appr-1".into()),
+                        item_id: None,
+                        title: "Approve Claude tool `Bash`".into(),
+                        canonical_payload: "{\"cmd\":\"echo hi\"}".into(),
+                        cwd: None,
+                        risk_class: ApprovalRiskClass::Medium,
+                        offered_choices: Vec::new(),
+                        expires_at: None,
+                    },
+                },
+            ))
+            .await
+            .unwrap();
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if runtime
+                .live_sessions
+                .read()
+                .await
+                .get(seat_id)
+                .is_some()
+            {
+                let live_id = runtime.live_sessions.read().await[seat_id]
+                    .active_turn_id
+                    .read()
+                    .await
+                    .clone();
+                if live_id.as_deref() == Some("wake-appr-1") {
+                    registered = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(registered, "approval-only wake must register live_turn_id");
+
+        // A queued user prompt attempts Take while subagent `task-1` runs and `wake-appr-1` is
+        // waiting on its approval (no wake_chat). It MUST wait without issuing InterruptTurn.
+        let taker = Arc::clone(&runtime);
+        let owned_seat = seat.seat_id.clone();
+        let mut take =
+            tokio::spawn(async move { taker.take_pinned_session(&owned_seat).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(3500), &mut take)
+                .await
+                .is_err(),
+            "Take must wait until approval-only wake settles instead of returning early"
+        );
+        assert_eq!(
+            interrupts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Take must not interrupt the session while a background subagent is running"
+        );
+
+        // Once the approval-only wake finishes, Take receives the live session and the subagent
+        // is still alive.
+        control_tx
+            .send(event(
+                ThreadScope::Lead,
+                DriverEvent::TurnTerminal {
+                    turn_id: "wake-appr-1".into(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ))
+            .await
+            .unwrap();
+        let res = take
+            .await
+            .unwrap()
+            .expect("the live session is handed over after wake settles");
+        assert_eq!(
+            interrupts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "still zero interrupts sent across the whole handoff"
+        );
+        assert!(runtime.has_active_subagents(seat_id).await);
+        runtime.teardown_pinned_resources(res).await;
+    }
+
+    #[tokio::test]
+    async fn lead_approval_cancels_idle_reclaim_past_two_seconds_after_last_background_task_ends()
+    {
+        // Order A: lead approval arrives before the last background task ends.
+        // Order B: last background task ends first (starting the 2s idle_deadline), then lead
+        //          approval arrives before the 2s timer fires and must cancel reclaim.
+        for approval_before_bg_end in [true, false] {
+            let (daemon, mut res) = parked_fake().await;
+            let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let approval_responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            res.session = Arc::new(RecordingSession {
+                inner: Arc::clone(&res.session),
+                interrupts: Arc::clone(&interrupts),
+                interrupted_turns: Arc::new(std::sync::Mutex::new(Vec::new())),
+                approval_responses: Arc::clone(&approval_responses),
+            });
+            let (seat, fence) = (res.seat.clone(), res.fence.clone());
+            let runtime = Arc::clone(daemon.runtime());
+            let seat_id = seat.seat_id.as_str();
+            daemon
+                .store()
+                .record_harness_session(
+                    &fence.connection_id,
+                    &seat.seat_id,
+                    seat.harness,
+                    "1",
+                    "fixture",
+                    None,
+                    &res.cwd,
+                    seat.trust_profile,
+                    None,
+                    fence.conn_gen,
+                )
+                .await
+                .unwrap();
+            let (control_tx, control_rx) = mpsc::channel(16);
+            res.channels.control = control_rx;
+            let event = |event: DriverEvent| FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: ThreadScope::Lead,
+                origin: EventOrigin::AutonomousWake,
+                emitted_at: Utc::now(),
+                event,
+            };
+            let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            runtime
+                .apply_background_task_started(
+                    seat_id,
+                    "bg-1".into(),
+                    BackgroundTaskKind::Timer,
+                    "Watcher".into(),
+                    None,
+                    None,
+                    Utc::now(),
+                )
+                .await;
+            runtime
+                .park_pinned_session(res, shutdown_rx.resubscribe())
+                .await;
+
+            let send_approval = || {
+                control_tx.send(event(DriverEvent::ApprovalRequested {
+                    payload: acr_drivers::protocol::ApprovalRequestPayload {
+                        plan: None,
+                        native_request_id: acr_core::ids::NativeRequestId::Str {
+                            value: "lead-idle-approval".into(),
+                        },
+                        child_id: None,
+                        thread_id: None,
+                        turn_id: Some("wake-idle-W".into()),
+                        item_id: None,
+                        title: "Approve tool after bg end".into(),
+                        canonical_payload: "{\"cmd\":\"git status\"}".into(),
+                        cwd: None,
+                        risk_class: ApprovalRiskClass::Medium,
+                        offered_choices: Vec::new(),
+                        expires_at: None,
+                    },
+                }))
+            };
+            let send_bg_end = || {
+                control_tx.send(event(DriverEvent::BackgroundTaskEnded {
+                    task_id: "bg-1".into(),
+                    status: BackgroundTaskStatus::Completed,
+                    detail: None,
+                }))
+            };
+
+            if approval_before_bg_end {
+                send_approval().await.unwrap();
+                for _ in 0..100 {
+                    if !daemon
+                        .store()
+                        .list_pending_approvals(Some(seat_id))
+                        .await
+                        .unwrap()
+                        .is_empty()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                send_bg_end().await.unwrap();
+            } else {
+                send_bg_end().await.unwrap();
+                // Allow the loop to observe BackgroundTaskEnded and arm the 2s idle_deadline.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                send_approval().await.unwrap();
+                for _ in 0..100 {
+                    if !daemon
+                        .store()
+                        .list_pending_approvals(Some(seat_id))
+                        .await
+                        .unwrap()
+                        .is_empty()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+
+            // Wait past PINNED_IDLE_GRACE (2s): the pinned session MUST remain alive and the
+            // pending approval MUST remain answerable.
+            tokio::time::sleep(std::time::Duration::from_millis(2400)).await;
+            assert!(
+                runtime.pinned_sessions.lock().await.contains_key(seat_id),
+                "pinned session must survive past 2s idle grace while lead approval is pending (approval_before_bg_end={approval_before_bg_end})"
+            );
+            let pending = daemon
+                .store()
+                .list_pending_approvals(Some(seat_id))
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 1, "approval must still be open past 2s");
+
+            let decision = daemon
+                .decide_approval(
+                    &acr_core::policy::Principal::Desktop,
+                    acr_core::policy::ApprovalDecisionRequest {
+                        approval_id: pending[0].approval_id.clone(),
+                        seat_id: seat.seat_id.clone(),
+                        connection_id: fence.connection_id.clone(),
+                        daemon_epoch: fence.daemon_epoch,
+                        conn_gen: fence.conn_gen,
+                        choice: ApprovalChoice::AllowOnce,
+                        resolution: None,
+                        note: None,
+                        canonical_action_digest: pending[0].canonical_action_digest.clone(),
+                        client_request_id: format!("decide-{approval_before_bg_end}"),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                decision.delivered,
+                "approval decision past 2s must deliver cleanly to the live pinned session"
+            );
+            assert_eq!(
+                approval_responses.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+
+            // Once the wake ends, the session should cleanly reclaim after PINNED_IDLE_GRACE.
+            control_tx
+                .send(event(DriverEvent::TurnTerminal {
+                    turn_id: "wake-idle-W".into(),
+                    outcome: TurnOutcome::Completed,
+                }))
+                .await
+                .unwrap();
+            let mut reclaimed = false;
+            for _ in 0..35 {
+                if !runtime.pinned_sessions.lock().await.contains_key(seat_id) {
+                    reclaimed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(
+                reclaimed,
+                "pinned session should cleanly reclaim once approval-only wake settles (approval_before_bg_end={approval_before_bg_end})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn take_waits_for_overlapping_w2_replayed_after_approval_only_w1_settles() {
+        let (daemon, mut res) = parked_fake().await;
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let interrupted_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let approval_responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        res.session = Arc::new(RecordingSession {
+            inner: Arc::clone(&res.session),
+            interrupts: Arc::clone(&interrupts),
+            interrupted_turns: Arc::clone(&interrupted_turns),
+            approval_responses: Arc::clone(&approval_responses),
+        });
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let seat_id = seat.seat_id.as_str();
+        daemon
+            .store()
+            .record_harness_session(
+                &fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1",
+                "fixture",
+                None,
+                &res.cwd,
+                seat.trust_profile,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (delta_tx, delta_rx) = mpsc::channel(16);
+        res.channels.control = control_rx;
+        res.channels.deltas = delta_rx;
+        let event = |event: DriverEvent| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        runtime
+            .apply_background_task_started(
+                seat_id,
+                "bg-overlap".into(),
+                BackgroundTaskKind::Timer,
+                "Watcher".into(),
+                None,
+                None,
+                Utc::now(),
+            )
+            .await;
+        // No running subagents: Take enters the interrupt-and-settle branch.
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+
+        // 1) W1 opens via lead approval only (no chat frames).
+        control_tx
+            .send(event(DriverEvent::ApprovalRequested {
+                payload: acr_drivers::protocol::ApprovalRequestPayload {
+                    plan: None,
+                    native_request_id: acr_core::ids::NativeRequestId::Str {
+                        value: "w1-approval".into(),
+                    },
+                    child_id: None,
+                    thread_id: None,
+                    turn_id: Some("W1".into()),
+                    item_id: None,
+                    title: "Approve W1".into(),
+                    canonical_payload: "{}".into(),
+                    cwd: None,
+                    risk_class: ApprovalRiskClass::Low,
+                    offered_choices: Vec::new(),
+                    expires_at: None,
+                },
+            }))
+            .await
+            .unwrap();
+        let mut w1_live = false;
+        for _ in 0..100 {
+            if let Some(live) = runtime.live_sessions.read().await.get(seat_id) {
+                if live.active_turn_id.read().await.as_deref() == Some("W1") {
+                    w1_live = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(w1_live, "W1 approval-only wake must register live_turn_id");
+
+        // 2) Take starts and interrupts W1.
+        let taker = Arc::clone(&runtime);
+        let owned_seat = seat.seat_id.clone();
+        let mut take =
+            tokio::spawn(async move { taker.take_pinned_session(&owned_seat).await });
+        for _ in 0..100 {
+            if interrupts.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            interrupted_turns.lock().unwrap().as_slice(),
+            &[Some("W1".to_string())]
+        );
+
+        // 3) A stale terminal for an earlier outputless wake W0 arrives while W1 is still open:
+        //    Take MUST stay waiting and MUST NOT re-interrupt W1.
+        control_tx
+            .send(event(DriverEvent::TurnTerminal {
+                turn_id: "W0".into(),
+                outcome: TurnOutcome::Completed,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(120), &mut take)
+                .await
+                .is_err(),
+            "stale W0 terminal must not prematurely hand off while W1 is active"
+        );
+        assert_eq!(
+            interrupted_turns.lock().unwrap().as_slice(),
+            &[Some("W1".to_string())],
+            "stale W0 terminal must not trigger a duplicate interrupt for W1"
+        );
+
+        // 4) W2's first chat delta is queued BEFORE W1's TurnTerminal, then W1 settles.
+        delta_tx
+            .send(event(DriverEvent::AssistantDelta {
+                turn_id: "W2".into(),
+                child_id: None,
+                item_id: Some("item-w2".into()),
+                text_delta: "overlapping W2 output".into(),
+            }))
+            .await
+            .unwrap();
+        control_tx
+            .send(event(DriverEvent::TurnTerminal {
+                turn_id: "W1".into(),
+                outcome: TurnOutcome::Interrupted,
+            }))
+            .await
+            .unwrap();
+
+        // After W1 settles, W2 is opened via replay, so Take MUST still not return and must
+        // interrupt the newly opened W2.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut take)
+                .await
+                .is_err(),
+            "Take must remain waiting after W1 settles because W2 opened via replay"
+        );
+        assert_eq!(
+            interrupted_turns.lock().unwrap().as_slice(),
+            &[Some("W1".to_string()), Some("W2".to_string())],
+            "Take must interrupt newly opened W2 once W1 settles"
+        );
+        assert_eq!(
+            runtime.live_sessions.read().await[seat_id]
+                .active_turn_id
+                .read()
+                .await
+                .as_deref(),
+            Some("W2")
+        );
+
+        // 5) Once W2 settles, Take completes cleanly and W2's chat was persisted rather than dropped.
+        control_tx
+            .send(event(DriverEvent::TurnTerminal {
+                turn_id: "W2".into(),
+                outcome: TurnOutcome::Interrupted,
+            }))
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), take)
+            .await
+            .expect("Take should hand off promptly once W2 settles")
+            .unwrap()
+            .expect("live session handed over cleanly");
+
+        let store = daemon.store();
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let w2_entries: Vec<_> = page
+            .threads
+            .iter()
+            .flat_map(|t| t.entries.iter())
+            .filter(|e| e.turn_id == "W2")
+            .collect();
+        assert_eq!(
+            w2_entries.len(),
+            1,
+            "W2 chat capture must be settled and saved rather than dropped: {w2_entries:?}"
+        );
+        runtime.teardown_pinned_resources(res).await;
+    }
+
+    #[tokio::test]
+    async fn take_tears_down_cleanly_within_deadline_when_replayed_w2_never_settles() {
+        let (daemon, mut res) = parked_fake().await;
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let interrupted_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let approval_responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        res.session = Arc::new(RecordingSession {
+            inner: Arc::clone(&res.session),
+            interrupts: Arc::clone(&interrupts),
+            interrupted_turns: Arc::clone(&interrupted_turns),
+            approval_responses: Arc::clone(&approval_responses),
+        });
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let seat_id = seat.seat_id.as_str();
+        daemon
+            .store()
+            .record_harness_session(
+                &fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1",
+                "fixture",
+                None,
+                &res.cwd,
+                seat.trust_profile,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (delta_tx, delta_rx) = mpsc::channel(16);
+        res.channels.control = control_rx;
+        res.channels.deltas = delta_rx;
+        let event = |event: DriverEvent| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        runtime
+            .apply_background_task_started(
+                seat_id,
+                "bg-timeout".into(),
+                BackgroundTaskKind::Timer,
+                "Watcher".into(),
+                None,
+                None,
+                Utc::now(),
+            )
+            .await;
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+
+        control_tx
+            .send(event(DriverEvent::ApprovalRequested {
+                payload: acr_drivers::protocol::ApprovalRequestPayload {
+                    plan: None,
+                    native_request_id: acr_core::ids::NativeRequestId::Str {
+                        value: "w1-timeout-appr".into(),
+                    },
+                    child_id: None,
+                    thread_id: None,
+                    turn_id: Some("W1".into()),
+                    item_id: None,
+                    title: "Approve W1".into(),
+                    canonical_payload: "{}".into(),
+                    cwd: None,
+                    risk_class: ApprovalRiskClass::Low,
+                    offered_choices: Vec::new(),
+                    expires_at: None,
+                },
+            }))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if let Some(live) = runtime.live_sessions.read().await.get(seat_id) {
+                if live.active_turn_id.read().await.as_deref() == Some("W1") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let taker = Arc::clone(&runtime);
+        let owned_seat = seat.seat_id.clone();
+        let take = tokio::spawn(async move { taker.take_pinned_session(&owned_seat).await });
+        for _ in 0..100 {
+            if interrupts.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        delta_tx
+            .send(event(DriverEvent::AssistantDelta {
+                turn_id: "W2".into(),
+                child_id: None,
+                item_id: Some("item-w2-hung".into()),
+                text_delta: "hung W2".into(),
+            }))
+            .await
+            .unwrap();
+        control_tx
+            .send(event(DriverEvent::TurnTerminal {
+                turn_id: "W1".into(),
+                outcome: TurnOutcome::Interrupted,
+            }))
+            .await
+            .unwrap();
+
+        // Never send TurnTerminal("W2"): bounded 3s settle_deadline must fail-safe into full
+        // teardown and return None rather than handing over a busy session or leaking wake_chat.
+        let handoff = tokio::time::timeout(std::time::Duration::from_secs(5), take)
+            .await
+            .expect("Take must terminate within bounded settle deadline")
+            .unwrap();
+        assert!(
+            handoff.is_none(),
+            "Take must return None after full teardown when W2 never settles"
+        );
+        assert!(
+            !runtime.pinned_sessions.lock().await.contains_key(seat_id),
+            "pinned session must be removed on failed takeover"
+        );
+        assert!(
+            !runtime.live_sessions.read().await.contains_key(seat_id),
+            "live session must be torn down on failed takeover"
+        );
+        let store = daemon.store();
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let w2_entries: Vec<_> = page
+            .threads
+            .iter()
+            .flat_map(|t| t.entries.iter())
+            .filter(|e| e.turn_id == "W2")
+            .collect();
+        assert_eq!(w2_entries.len(), 1, "W2 chat must be finalized cleanly on teardown");
+        assert_eq!(
+            w2_entries[0].turn_status,
+            acr_core::sqlite::chat::ChatTurnStatus::Indeterminate
+        );
+    }
+
+    struct HangingInterruptSession {
+        inner: Arc<dyn DriverSession>,
+        hang_turn: String,
+        interrupted_turns: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        kills: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl DriverSession for HangingInterruptSession {
+        fn fence(&self) -> &SessionFence {
+            self.inner.fence()
+        }
+
+        async fn send_fenced(
+            &self,
+            expected_fence: &SessionFence,
+            request: DriverRequest,
+        ) -> acr_drivers::DriverResult<()> {
+            if let DriverRequest::InterruptTurn { turn_id, .. } = &request {
+                self.interrupted_turns.lock().unwrap().push(turn_id.clone());
+                if turn_id.as_deref() == Some(self.hang_turn.as_str()) {
+                    std::future::pending::<()>().await;
+                }
+            }
+            self.inner.send_fenced(expected_fence, request).await
+        }
+
+        async fn kill_process_tree(
+            &self,
+        ) -> acr_drivers::DriverResult<acr_drivers::ProcessTreeTerminationProof> {
+            self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.kill_process_tree().await
+        }
+    }
+
+    #[tokio::test]
+    async fn take_enforces_single_deadline_when_w1_interrupt_send_fenced_hangs() {
+        let (daemon, mut res) = parked_fake().await;
+        let interrupted_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        res.session = Arc::new(HangingInterruptSession {
+            inner: Arc::clone(&res.session),
+            hang_turn: "W1".into(),
+            interrupted_turns: Arc::clone(&interrupted_turns),
+            kills: Arc::clone(&kills),
+        });
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let seat_id = seat.seat_id.as_str();
+        daemon
+            .store()
+            .record_harness_session(
+                &fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1",
+                "fixture",
+                None,
+                &res.cwd,
+                seat.trust_profile,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let (control_tx, control_rx) = mpsc::channel(16);
+        res.channels.control = control_rx;
+        let event = |event: DriverEvent| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        runtime
+            .apply_background_task_started(
+                seat_id,
+                "bg-hang-w1".into(),
+                BackgroundTaskKind::Timer,
+                "Watcher".into(),
+                None,
+                None,
+                Utc::now(),
+            )
+            .await;
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+
+        control_tx
+            .send(event(DriverEvent::ApprovalRequested {
+                payload: acr_drivers::protocol::ApprovalRequestPayload {
+                    plan: None,
+                    native_request_id: acr_core::ids::NativeRequestId::Str {
+                        value: "w1-hang-appr".into(),
+                    },
+                    child_id: None,
+                    thread_id: None,
+                    turn_id: Some("W1".into()),
+                    item_id: None,
+                    title: "Approve W1".into(),
+                    canonical_payload: "{}".into(),
+                    cwd: None,
+                    risk_class: ApprovalRiskClass::Low,
+                    offered_choices: Vec::new(),
+                    expires_at: None,
+                },
+            }))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if let Some(live) = runtime.live_sessions.read().await.get(seat_id) {
+                if live.active_turn_id.read().await.as_deref() == Some("W1") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let started = tokio::time::Instant::now();
+        let handoff = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            runtime.take_pinned_session(seat_id),
+        )
+        .await
+        .expect("Take must not hang waiting on W1 InterruptTurn send_fenced");
+        let elapsed = started.elapsed();
+
+        assert!(handoff.is_none(), "hung W1 interrupt must tear down and return None");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2800)
+                && elapsed < std::time::Duration::from_millis(5000),
+            "Take should fail-safe at the single 3s deadline, elapsed={elapsed:?}"
+        );
+        assert_eq!(
+            interrupted_turns.lock().unwrap().as_slice(),
+            &[Some("W1".to_string())]
+        );
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "full process-tree teardown must still complete after interrupt timeout"
+        );
+        assert!(!runtime.pinned_sessions.lock().await.contains_key(seat_id));
+        assert!(!runtime.live_sessions.read().await.contains_key(seat_id));
+        assert!(
+            daemon
+                .store()
+                .list_pending_approvals(Some(seat_id))
+                .await
+                .unwrap()
+                .is_empty(),
+            "teardown must expire pending approvals on the killed connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_enforces_same_deadline_when_w2_interrupt_send_fenced_hangs_and_saves_w2_indeterminate(
+    ) {
+        let (daemon, mut res) = parked_fake().await;
+        let interrupted_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        res.session = Arc::new(HangingInterruptSession {
+            inner: Arc::clone(&res.session),
+            hang_turn: "W2".into(),
+            interrupted_turns: Arc::clone(&interrupted_turns),
+            kills: Arc::clone(&kills),
+        });
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let seat_id = seat.seat_id.as_str();
+        daemon
+            .store()
+            .record_harness_session(
+                &fence.connection_id,
+                &seat.seat_id,
+                seat.harness,
+                "1",
+                "fixture",
+                None,
+                &res.cwd,
+                seat.trust_profile,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (delta_tx, delta_rx) = mpsc::channel(16);
+        res.channels.control = control_rx;
+        res.channels.deltas = delta_rx;
+        let event = |event: DriverEvent| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        runtime
+            .apply_background_task_started(
+                seat_id,
+                "bg-hang-w2".into(),
+                BackgroundTaskKind::Timer,
+                "Watcher".into(),
+                None,
+                None,
+                Utc::now(),
+            )
+            .await;
+        runtime
+            .park_pinned_session(res, shutdown_rx.resubscribe())
+            .await;
+
+        control_tx
+            .send(event(DriverEvent::ApprovalRequested {
+                payload: acr_drivers::protocol::ApprovalRequestPayload {
+                    plan: None,
+                    native_request_id: acr_core::ids::NativeRequestId::Str {
+                        value: "w1-then-w2-hang".into(),
+                    },
+                    child_id: None,
+                    thread_id: None,
+                    turn_id: Some("W1".into()),
+                    item_id: None,
+                    title: "Approve W1".into(),
+                    canonical_payload: "{}".into(),
+                    cwd: None,
+                    risk_class: ApprovalRiskClass::Low,
+                    offered_choices: Vec::new(),
+                    expires_at: None,
+                },
+            }))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if let Some(live) = runtime.live_sessions.read().await.get(seat_id) {
+                if live.active_turn_id.read().await.as_deref() == Some("W1") {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let started = tokio::time::Instant::now();
+        let taker = Arc::clone(&runtime);
+        let owned_seat = seat.seat_id.clone();
+        let take = tokio::spawn(async move { taker.take_pinned_session(&owned_seat).await });
+        for _ in 0..100 {
+            if !interrupted_turns.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Spend 600ms before W1 settles and W2 opens whose InterruptTurn hangs forever:
+        // W2 must share the SAME 3s absolute deadline from Take start (total ~3.0s, not 3.6s+).
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        delta_tx
+            .send(event(DriverEvent::AssistantDelta {
+                turn_id: "W2".into(),
+                child_id: None,
+                item_id: Some("item-w2-hang-rpc".into()),
+                text_delta: "partial W2 before hung interrupt".into(),
+            }))
+            .await
+            .unwrap();
+        control_tx
+            .send(event(DriverEvent::TurnTerminal {
+                turn_id: "W1".into(),
+                outcome: TurnOutcome::Interrupted,
+            }))
+            .await
+            .unwrap();
+
+        let handoff = tokio::time::timeout(std::time::Duration::from_secs(6), take)
+            .await
+            .expect("Take must terminate at the shared 3s deadline when W2 InterruptTurn hangs")
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(handoff.is_none(), "hung W2 interrupt must not hand over busy session");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2800)
+                && elapsed < std::time::Duration::from_millis(4500),
+            "W2 interrupt hang must respect the original 3s absolute deadline, elapsed={elapsed:?}"
+        );
+        assert_eq!(
+            interrupted_turns.lock().unwrap().as_slice(),
+            &[Some("W1".to_string()), Some("W2".to_string())]
+        );
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "full process-tree teardown must complete after W2 interrupt timeout"
+        );
+        assert!(!runtime.pinned_sessions.lock().await.contains_key(seat_id));
+        assert!(!runtime.live_sessions.read().await.contains_key(seat_id));
+
+        let store = daemon.store();
+        let page = store
+            .chat_history(
+                &acr_core::policy::Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: store.daemon_epoch(),
+                    thread_key: Some(seat.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        let w2_entries: Vec<_> = page
+            .threads
+            .iter()
+            .flat_map(|t| t.entries.iter())
+            .filter(|e| e.turn_id == "W2")
+            .collect();
+        assert_eq!(w2_entries.len(), 1, "W2 chat must be persisted on teardown");
+        assert_eq!(
+            w2_entries[0].turn_status,
+            acr_core::sqlite::chat::ChatTurnStatus::Indeterminate
+        );
+        assert!(matches!(
+            &w2_entries[0].content,
+            acr_core::sqlite::chat::ChatContent::Assistant { text, .. }
+                if text == "partial W2 before hung interrupt"
+        ));
+    }
+}
+
+/// Extracts a lead-attributable autonomous wake turn ID from an approval or user-input event
+/// so approvals arriving ahead of chat frames still fence stop requests against turn rollover.
+fn pinned_lead_autonomous_approval_turn_id<'a>(
+    thread_scope: &ThreadScope,
+    origin: EventOrigin,
+    event: &'a DriverEvent,
+) -> Option<&'a str> {
+    if origin != EventOrigin::AutonomousWake || !matches!(thread_scope, ThreadScope::Lead) {
+        return None;
+    }
+    match event {
+        DriverEvent::ApprovalRequested { payload } if payload.child_id.is_none() => {
+            payload.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        DriverEvent::UserInputRequested { payload } if payload.child_id.is_none() => {
+            payload.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        _ => None,
     }
 }

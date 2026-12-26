@@ -21,6 +21,7 @@ pub enum ActivityKind {
     TreatGiven,
     ArcadeRecord,
     BuildEdited,
+    RoomSpoke,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

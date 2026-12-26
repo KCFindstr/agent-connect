@@ -2130,3 +2130,261 @@ async fn peer_messages_cross_projects_only_when_the_guild_allows_it() {
     assert!(*depth >= 1);
     fixture.daemon.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn room_speech_records_activity_and_persists_filterable_history() {
+    let fixture = boot().await;
+    assert!(
+        !fixture
+            .tool(
+                "world_speak",
+                json!({ "text": "First room remark", "emotion": "happy" }),
+            )
+            .await
+            .denied
+    );
+    assert!(
+        !fixture
+            .tool("world_emote", json!({ "emote": "wave" }))
+            .await
+            .denied
+    );
+    assert!(
+        !fixture
+            .tool_as(
+                GPT,
+                "conn-gpt",
+                "world_speak",
+                json!({ "text": "Second room remark" }),
+            )
+            .await
+            .denied
+    );
+
+    // Users see persisted room speeches in Activity Feed.
+    let activities = fixture
+        .daemon
+        .store()
+        .list_activity(20, Some(PROJECT), None)
+        .await
+        .unwrap();
+    let speeches: Vec<_> = activities
+        .iter()
+        .filter(|entry| entry.kind == acr_core::activity::ActivityKind::RoomSpoke)
+        .collect();
+    assert_eq!(speeches.len(), 2, "{speeches:?}");
+    assert_eq!(speeches[0].detail.as_deref(), Some("Second room remark"));
+    assert_eq!(speeches[0].seat_id.as_deref(), Some(GPT));
+    assert_eq!(speeches[1].detail.as_deref(), Some("First room remark"));
+    assert_eq!(speeches[1].seat_id.as_deref(), Some(CLAUDE));
+
+    // Other agents can query speech-only history, filter by speaker, and page backwards.
+    let page1 = fixture
+        .tool_as(
+            GPT,
+            "conn-gpt",
+            "world_recent_events",
+            json!({ "kind": "speak", "limit": 1 }),
+        )
+        .await;
+    assert!(!page1.denied, "{}", page1.text_content);
+    let e1 = events_of(&page1);
+    assert_eq!(e1.len(), 1);
+    assert_eq!(e1[0]["text"], "Second room remark");
+    assert_eq!(page1.structured_content["hasMore"], true);
+    let oldest = page1.structured_content["oldestSeq"].as_u64().unwrap();
+
+    let page2 = fixture
+        .tool_as(
+            GPT,
+            "conn-gpt",
+            "world_recent_events",
+            json!({ "kind": "speak", "before_seq": oldest, "limit": 10 }),
+        )
+        .await;
+    let e2 = events_of(&page2);
+    assert_eq!(e2.len(), 1);
+    assert_eq!(e2[0]["text"], "First room remark");
+    assert_eq!(page2.structured_content["hasMore"], false);
+
+    let only_claude = fixture
+        .tool_as(
+            GPT,
+            "conn-gpt",
+            "world_recent_events",
+            json!({ "kind": "speak", "seat_id": CLAUDE }),
+        )
+        .await;
+    let ec = events_of(&only_claude);
+    assert_eq!(ec.len(), 1);
+    assert_eq!(ec[0]["seatId"], CLAUDE);
+    assert_eq!(ec[0]["text"], "First room remark");
+
+    // Invalid kind is rejected cleanly.
+    let invalid = fixture
+        .tool("world_recent_events", json!({ "kind": "dance" }))
+        .await;
+    assert!(invalid.denied);
+    assert_eq!(invalid.reason.as_deref(), Some("invalid_arguments"));
+    fixture.daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn world_speak_redacts_secrets_across_bubble_room_events_and_activity_log() {
+    let fixture = boot().await;
+    let fake_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let fake_bearer = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    let mut events_rx = fixture.daemon.subscribe_events();
+
+    let spoke = fixture
+        .tool(
+            "world_speak",
+            json!({
+                "text": format!("Deploying with {fake_token} and Bearer {fake_bearer}"),
+                "emotion": "focused"
+            }),
+        )
+        .await;
+    assert!(!spoke.denied, "{}", spoke.text_content);
+
+    // Broadcast speech bubble must already be redacted.
+    let mut saw_bubble = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let acr_daemon::DaemonEvent::SeatSpeechBubble { seat_id, text, .. } = ev {
+            if seat_id == CLAUDE {
+                saw_bubble = true;
+                assert!(!text.contains(fake_token), "bubble leaked token: {text}");
+                assert!(!text.contains(fake_bearer), "bubble leaked bearer: {text}");
+                assert!(text.contains("[REDACTED]"), "bubble missing marker: {text}");
+            }
+        }
+    }
+    assert!(saw_bubble, "expected SeatSpeechBubble event");
+
+    // `room_events` persisted row and `world_recent_events` readback must be redacted.
+    let recent = fixture
+        .tool_as(
+            GPT,
+            "conn-gpt",
+            "world_recent_events",
+            json!({ "kind": "speak", "limit": 5 }),
+        )
+        .await;
+    assert!(!recent.denied, "{}", recent.text_content);
+    let room_rows = recent.structured_content["events"].as_array().unwrap();
+    assert_eq!(room_rows.len(), 1);
+    let room_text = room_rows[0]["text"].as_str().unwrap();
+    assert!(!room_text.contains(fake_token), "room_events leaked token: {room_text}");
+    assert!(!room_text.contains(fake_bearer), "room_events leaked bearer: {room_text}");
+    assert!(room_text.contains("[REDACTED]"), "room_events missing marker: {room_text}");
+
+    // `activity_log` row must match and never contain the raw secret.
+    let entries = fixture
+        .daemon
+        .store()
+        .list_activity(10, Some("proj-starter-guild"), None)
+        .await
+        .unwrap();
+    let speech_entry = entries
+        .iter()
+        .find(|entry| entry.kind == acr_core::activity::ActivityKind::RoomSpoke)
+        .expect("missing room_spoke activity entry");
+    let detail = speech_entry.detail.as_deref().unwrap_or("");
+    assert!(!detail.contains(fake_token), "activity_log leaked token: {detail}");
+    assert!(!detail.contains(fake_bearer), "activity_log leaked bearer: {detail}");
+    assert_eq!(detail, room_text, "activity_log and room_events must redact identically");
+
+    fixture.daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn self_woken_pinned_session_can_message_peer_and_obeys_chain_stop() {
+    let fixture = boot().await;
+    let pool = fixture.daemon.db_pool();
+    fixture.hold_next.store(true, Ordering::Relaxed);
+    let operation_id = submit(&fixture.daemon, "timer-reminder").await;
+    let connection = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let op = fixture
+                .daemon
+                .store()
+                .get_operation(&operation_id)
+                .await
+                .unwrap();
+            if op.state == OperationState::Accepted {
+                break op.connection_id.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let root_id: String =
+        sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+            .bind(&operation_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+    // Simulate the triggering turn completing while the session stays open (pinned for a timer).
+    sqlx::query("UPDATE operations SET state = 'completed', terminal_at_ms = 1234 WHERE op_id = ?")
+        .bind(&operation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let sent = fixture
+        .tool_as(
+            CLAUDE,
+            &connection,
+            "world_message_agent",
+            json!({ "to_seat_id": GPT, "message": "Two hours passed, please resume!", "mode": "notify" }),
+        )
+        .await;
+    assert!(!sent.denied, "{}", sent.text_content);
+    assert_eq!(sent.structured_content["queued"], true);
+
+    // Stopping the causal chain prevents subsequent autonomous wake messages from waking peers.
+    fixture
+        .daemon
+        .stop_causal_chain(&Principal::Desktop, &root_id)
+        .await
+        .unwrap();
+    let after_stop = fixture
+        .tool_as(
+            CLAUDE,
+            &connection,
+            "world_message_agent",
+            json!({ "to_seat_id": GPT, "message": "Another timer tick", "mode": "notify" }),
+        )
+        .await;
+    assert!(!after_stop.denied, "{}", after_stop.text_content);
+    let inbox_id = after_stop.structured_content["inboxId"].as_str().unwrap();
+    let (wait_reason, drop_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT wait_reason, drop_reason FROM agent_inbox WHERE id = ?")
+            .bind(inbox_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(wait_reason, "next_turn");
+    assert_eq!(drop_reason.as_deref(), Some("chain_stopped"));
+
+    // Closing the session restores active_turn_required rejection.
+    fixture
+        .daemon
+        .store()
+        .close_harness_session(&connection)
+        .await
+        .unwrap();
+    let closed = fixture
+        .tool_as(
+            CLAUDE,
+            &connection,
+            "world_message_agent",
+            json!({ "to_seat_id": GPT, "message": "Too late", "mode": "notify" }),
+        )
+        .await;
+    assert!(closed.denied);
+    assert_eq!(closed.reason.as_deref(), Some("active_turn_required"));
+    fixture.daemon.graceful_shutdown().await.unwrap();
+}

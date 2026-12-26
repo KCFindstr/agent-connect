@@ -29,6 +29,7 @@ import { languageForPath } from "../shared/highlightCode";
 import { pathBasename, useBase64ObjectUrl, useTextObjectUrl } from "../shared/richMedia";
 import { useClientQuery } from "../shared/useClientQuery";
 import { runWorkspacePathAction } from "../shared/workspacePathActions";
+import { ZoomableImageStage } from "../shared/ZoomableImageStage";
 import { ViewerDetails, ViewerHeader } from "./ViewerChrome";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
@@ -194,18 +195,22 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
       );
     case "svg":
       if (mode === "source" || !preview.renderable) return source(preview.text, "xml");
-      return (
-        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-vellum/45 p-4">
-          {mediaUrl ? <img src={mediaUrl} alt={title} className="max-h-full max-w-full object-contain" /> : null}
+      return mediaUrl ? (
+        <div className="flex min-h-0 flex-1 flex-col p-2">
+          <ZoomableImageStage src={mediaUrl} alt={title} resetKey={file.relPath} className="h-full" />
         </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 items-center justify-center bg-vellum/45 p-4" />
       );
     case "text":
       return source(preview.text, languageForPath(file.relPath));
     case "image":
-      return (
-        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-vellum/45 p-4">
-          {mediaUrl ? <img src={mediaUrl} alt={title} className="max-h-full max-w-full rounded-lg object-contain shadow-sm" /> : null}
+      return mediaUrl ? (
+        <div className="flex min-h-0 flex-1 flex-col p-2">
+          <ZoomableImageStage src={mediaUrl} alt={title} resetKey={file.relPath} className="h-full" imgClassName="rounded-lg shadow-sm" />
         </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 items-center justify-center bg-vellum/45 p-4" />
       );
     case "video":
       return (
@@ -277,11 +282,7 @@ function FileFullscreen({
         />
       );
   } else if ((preview.kind === "image" || preview.kind === "svg") && mediaUrl) {
-    body = (
-      <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-gold/50 bg-vellum/55 p-4">
-        <img src={mediaUrl} alt={title} className="h-full w-full object-contain" />
-      </div>
-    );
+    body = <ZoomableImageStage src={mediaUrl} alt={title} resetKey={`${file.relPath}:full`} className="h-full" />;
   } else if (preview.kind === "video" && mediaUrl) {
     body = (
       <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl bg-oak-deep">

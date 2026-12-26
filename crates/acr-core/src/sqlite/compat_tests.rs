@@ -872,3 +872,43 @@ async fn migration_v8_to_v9_adds_from_user_and_clears_wrong_cut_marks() {
     assert!(!from_user, "an old post has no proof of its author");
     pool.close().await;
 }
+
+#[tokio::test]
+async fn migration_v9_to_v10_adds_room_events_and_locks_out_0_1_3() {
+    let db = TestDb::new();
+    std::fs::write(db.path(), b"").unwrap();
+    db.upgrade(&MIGRATIONS[..9], "0.1.3").await.unwrap();
+    let pool = db.raw().await;
+    assert_eq!(
+        stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.1.3")
+    );
+    pool.close().await;
+
+    db.upgrade(&MIGRATIONS[..10], APP_VERSION).await.unwrap();
+    let pool = db.raw().await;
+    assert_eq!(
+        stored(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.2.0"),
+        "v10 writes room_spoke activity rows that 0.1.3 rejects"
+    );
+    let table: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'room_events'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(table.as_deref(), Some("room_events"));
+    pool.close().await;
+
+    // 0.1.3 refuses the upgraded v10 database, and restoring the pre-migration backup lets 0.1.3 reopen.
+    let error = db.upgrade(&MIGRATIONS[..9], "0.1.3").await.err().unwrap();
+    assert!(matches!(error, CoreError::NewerDatabase(_)), "{error:?}");
+    let backups = db.backups();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(append_db_suffix(&db.path(), suffix));
+    }
+    std::fs::copy(&backups[0], db.path()).unwrap();
+    db.upgrade(&MIGRATIONS[..9], "0.1.3").await.unwrap();
+}

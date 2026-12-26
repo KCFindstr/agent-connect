@@ -34,6 +34,7 @@ import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/s
 import { pushToast } from "../../../ui";
 import { subscribeComposerFocus } from "../../review/composerFocus";
 import { isAnnotatableRasterMime, renderAnnotatedImageFiles } from "../../review/imageAnnotationCanvas";
+import { isSeatTurnRunning } from "../useSeatControls";
 import { MAX_FILES, MAX_TOTAL_BYTES, handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
@@ -279,7 +280,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const originSeatId = originSeatForTarget(snapshot, target);
   const runtime = useRuntime(originSeatId);
   const options = runtime?.promptOptions ?? null;
-  const running = runtime?.activeOperation != null && talks;
+  const running = isSeatTurnRunning(runtime) && talks;
   const projectId = target.kind === "project_talk" ? target.projectId : (snapshot?.seats.find(({ seatId }) => seatId === originSeatId)?.projectId ?? null);
   const directory = useMemo(() => sortMentionDirectory(rawDirectory, projectId), [rawDirectory, projectId]);
   // The project's pinned artifacts, searched by `#` and `@` (loaded on first use).

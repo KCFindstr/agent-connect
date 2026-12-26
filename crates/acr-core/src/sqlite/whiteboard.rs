@@ -151,8 +151,12 @@ impl SqliteStore {
         }
 
         // The chain family is the root the conversation started in; one root per project in it.
-        let (family, family_project): (String, Option<String>) = sqlx::query_as(
-            "SELECT f.root_id, f.project_id FROM causal_roots r
+        // Also remember whether the sender's own root (or its origin) was already stopped so a
+        // reverse bridge message (`B -> A` after stopping `B`) parks without waking `A` or mutating `A`'s root.
+        let (family, family_project, sender_stopped): (String, Option<String>, bool) = sqlx::query_as(
+            "SELECT f.root_id, f.project_id,
+                    (r.stopped_at_ms IS NOT NULL OR f.stopped_at_ms IS NOT NULL) AS stopped
+             FROM causal_roots r
              JOIN causal_roots f ON f.root_id = COALESCE(r.origin_root_id, r.root_id)
              WHERE r.root_id = ?",
         )
@@ -160,7 +164,7 @@ impl SqliteStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?
-        .unwrap_or_else(|| (sender_root.clone(), Some(sender_project_id.clone())));
+        .unwrap_or_else(|| (sender_root.clone(), Some(sender_project_id.clone()), false));
         let now = Utc::now();
         let text = super::inbox::prepare_peer_message(content).0;
         let root = if family_project.as_deref() == Some(target_project.as_str()) {
@@ -232,7 +236,7 @@ impl SqliteStore {
             kind,
             now,
         }
-        .enqueue(&mut tx, &targets)
+        .enqueue_with_stopped(&mut tx, &targets, sender_stopped)
         .await?;
         tx.commit()
             .await

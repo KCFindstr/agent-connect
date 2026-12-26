@@ -55,7 +55,7 @@ const isActivityKind = oneOf<ActivityWireKind>([
   "turn_started", "turn_completed", "agent_wake_started", "agent_wake_waiting",
   "scheduled_wake_started", "scheduled_wake_skipped", "seat_notice",
   "approval_requested", "approval_resolved", "subagent_spawned", "subagent_finished",
-  "whiteboard_updated", "treat_given", "arcade_record", "build_edited",
+  "whiteboard_updated", "treat_given", "arcade_record", "build_edited", "room_spoke",
 ]);
 const ATTACHMENT_MIME =
   /^(?:image\/(?:png|jpeg|gif|webp|bmp|tiff|svg\+xml)|audio\/(?:wav|flac|mpeg|ogg|mp4)|video\/(?:x-msvideo|quicktime|mp4|webm)|application\/(?:pdf|octet-stream)|text\/plain)$/;

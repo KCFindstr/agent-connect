@@ -28,6 +28,7 @@ import { OakConsole } from "./OakConsole";
 import { PreviewModeTabs } from "./PreviewModeTabs";
 import { useFrameRecovery } from "./useFrameRecovery";
 import { useSessionStableLoad } from "./useSessionStableLoad";
+import { ZoomableImageStage } from "./ZoomableImageStage";
 
 export type ArtifactContent =
   | { kind: "loading" }
@@ -565,9 +566,12 @@ export function ArtifactView({
       if (large && isWhiteboardArtifact(artifact)) {
         return <ImageRegionAnnotator artifact={artifact} imageUrl={content.url} reviewKey={artifactReviewKey(artifact.artifactId)} className="h-full" />;
       }
+      if (large) {
+        return <ZoomableImageStage src={content.url} alt={title} resetKey={content.url} className="h-full" imgClassName="rounded-lg" />;
+      }
       return (
-        <div className={cx("flex items-center justify-center rounded-xl border border-gold/50 bg-vellum/55", large ? "h-full p-4" : "p-3")}>
-          <img src={content.url} alt={title} className={cx("rounded-lg object-contain", large ? "h-full w-full" : "max-h-40 w-auto")} />
+        <div className="flex items-center justify-center rounded-xl border border-gold/50 bg-vellum/55 p-3">
+          <img src={content.url} alt={title} className="max-h-40 w-auto rounded-lg object-contain" />
         </div>
       );
     case "video":

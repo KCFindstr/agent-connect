@@ -320,6 +320,11 @@ export function subagentMood(child: SubagentSummary): DerivedAnimationState {
   return "ready_hot";
 }
 
+/** Sleeping idle subagents stay off-stage in the 3D Guildhouse to save rendering resources. */
+export function isSubagentVisibleOnCampus(child: SubagentSummary): boolean {
+  return subagentMood(child) !== "idle_sleeping";
+}
+
 /** True only when a seat's home is a seated station chair (standing stations on adjacent floor tiles never exempt blocking decor). */
 export function hasStationChairForHome(home: SeatHome): boolean {
   return home.placement !== null && home.placement.seatedPose;
@@ -637,7 +642,7 @@ export class CharacterLayer {
       }
       alive.add(lead.key);
 
-      const children = index.runtimesBySeat.get(seat.seatId)?.subagents ?? [];
+      const children = (index.runtimesBySeat.get(seat.seatId)?.subagents ?? []).filter(isSubagentVisibleOnCampus);
       // Mini-chibis gather on the camera side of the station (in front of NW / NE desks too).
       const crewOrigin = home.placement?.crewOrigin ?? home.point;
       children.slice(0, MAX_VISIBLE_SUBAGENTS).forEach((child, slot) => {
@@ -1778,7 +1783,7 @@ export class CharacterLayer {
     let ringIndex = 0;
     let dotIndex = 0;
     for (const entity of this.entities.values()) {
-      if (entity.dragging || entity.transition?.phase === "exiting") continue;
+      if (entity.dragging || entity.transition?.phase === "exiting" || !entity.rig.root.visible) continue;
       const selected = (entity.kind === "lead" && entity.seatId === this.selectedSeatId) || entity.key === this.selectedChildKey;
       const slot = selected ? this.selectionRings[ringIndex] : undefined;
       if (slot) {

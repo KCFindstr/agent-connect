@@ -2,9 +2,9 @@
  * CrossPet summon / party strip: mini portraits of Leads and their subagents. Click focuses the
  * camera and opens the Inspector; dragging past a small threshold hands off to the campus engine.
  */
-import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
+import type { DerivedAnimationState, SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 import type { KeyboardEvent, PointerEvent, ReactElement, RefObject } from "react";
-import { UserPlus } from "lucide-react";
+import { UserPlus, Wrench } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
@@ -22,7 +22,18 @@ import {
   useUiStore,
 } from "../../stores";
 import { childThreadKey } from "../../services";
-import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx, monogramOf, seatVisualFamily } from "../../ui";
+import {
+  CharacterPortraitFrame,
+  GuildBadge,
+  GuildButton,
+  GuildPanel,
+  GuildPopover,
+  GuildTooltip,
+  cssVars,
+  cx,
+  monogramOf,
+  seatVisualFamily,
+} from "../../ui";
 import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
 import { AddAgentModal } from "../agents";
 import {
@@ -38,6 +49,238 @@ const DRAG_THRESHOLD_PX = 6;
 const HOLD_CLICK_MS = 700;
 const LEAD_SIZE = 44;
 const CHILD_SIZE = 28;
+const POPOVER_CHILD_SIZE = 32;
+
+function childAnimationState(child: SubagentSummary): DerivedAnimationState {
+  if (child.pendingApprovalCount > 0) return "awaiting_approval";
+  return isSubagentIdle(child) ? "idle_sleeping" : "running_turn";
+}
+
+interface SubagentClusterProps {
+  seat: SeatInstance;
+  childrenList: readonly SubagentSummary[];
+  selectedSeatId: string | null;
+  selectedChildId: string | null;
+  unreadByThread: Readonly<Record<string, number>>;
+  onInspectChild: (childId: string) => void;
+}
+
+function SubagentCluster({
+  seat,
+  childrenList,
+  selectedSeatId,
+  selectedChildId,
+  unreadByThread,
+  onInspectChild,
+}: SubagentClusterProps): ReactElement | null {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (childrenList.length <= 1 && open) setOpen(false);
+  }, [childrenList.length, open]);
+
+  if (childrenList.length === 0) return null;
+
+  const family = seatVisualFamily(seat);
+  if (childrenList.length === 1) {
+    const child = childrenList[0]!;
+    const idle = isSubagentIdle(child);
+    const childUnread = unreadByThread[childThreadKey(seat.seatId, child.childId)] ?? 0;
+    const childAnim = childAnimationState(child);
+    const tip = t(idle ? "campus.overlay.subagentIdle" : "campus.overlay.subagent", {
+      nickname: child.nickname,
+      role: child.roleLabel,
+    });
+    return (
+      <GuildTooltip content={tip} side="top">
+        <button
+          type="button"
+          aria-label={
+            t("campus.overlay.inspect", { name: child.nickname }) +
+            (childUnread > 0 ? " · " + t("notices.new_message.unread", { count: childUnread }) : "")
+          }
+          aria-pressed={selectedSeatId === seat.seatId && selectedChildId === child.childId}
+          onClick={() => onInspectChild(child.childId)}
+          className={cx(
+            "pcr-subagent-enter rounded-full transition-transform hover:-translate-y-0.5",
+            idle && "opacity-85",
+          )}
+        >
+          <CharacterPortraitFrame
+            family={family}
+            name={child.nickname}
+            seatRole="worker"
+            animationState={childAnim}
+            size={CHILD_SIZE}
+            showCrown={false}
+            unreadCount={childUnread}
+          />
+        </button>
+      </GuildTooltip>
+    );
+  }
+
+  let runningCount = 0;
+  let idleCount = 0;
+  let pendingCount = 0;
+  let totalUnread = 0;
+  let hasSelectedChild = false;
+  for (const child of childrenList) {
+    if (child.pendingApprovalCount > 0) pendingCount += 1;
+    else if (isSubagentIdle(child)) idleCount += 1;
+    else runningCount += 1;
+    totalUnread += unreadByThread[childThreadKey(seat.seatId, child.childId)] ?? 0;
+    if (selectedSeatId === seat.seatId && selectedChildId === child.childId) {
+      hasSelectedChild = true;
+    }
+  }
+  const aggregateAnim: DerivedAnimationState =
+    pendingCount > 0 ? "awaiting_approval" : runningCount > 0 ? "running_turn" : "idle_sleeping";
+  const summaryParts: string[] = [];
+  if (pendingCount > 0) summaryParts.push(t("hud.party.subagentsPending", { count: pendingCount }));
+  if (runningCount > 0) summaryParts.push(t("hud.party.subagentsRunning", { count: runningCount }));
+  if (idleCount > 0) summaryParts.push(t("hud.party.subagentsIdle", { count: idleCount }));
+  const summaryText = summaryParts.join(" · ");
+  const headerTitle = t("hud.party.subagentsCount", { name: seat.displayName, count: childrenList.length });
+  const triggerAria =
+    t("hud.party.subagentsOpen", { name: seat.displayName, count: childrenList.length }) +
+    (summaryText ? ` · ${summaryText}` : "") +
+    (totalUnread > 0 ? ` · ${t("notices.new_message.unread", { count: totalUnread })}` : "");
+
+  const triggerButton = (
+    <button
+      ref={triggerRef}
+      type="button"
+      aria-label={triggerAria}
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      onClick={() => setOpen((was) => !was)}
+      className={cx(
+        "pcr-subagent-enter inline-flex cursor-pointer items-center gap-1 rounded-full border p-0.5 pr-1.5 shadow-xs transition-all hover:-translate-y-0.5",
+        open || hasSelectedChild
+          ? "border-sky bg-parchment-elevated ring-2 ring-sky/45"
+          : "border-gold/60 bg-parchment-elevated/92 hover:border-gold-deep",
+        aggregateAnim === "idle_sleeping" && !open && "opacity-85",
+      )}
+    >
+      <CharacterPortraitFrame
+        family={family}
+        name={seat.displayName}
+        seatRole="worker"
+        animationState={aggregateAnim}
+        size={CHILD_SIZE}
+        showCrown={false}
+        unreadCount={totalUnread}
+      />
+      <span className="font-mono text-[11px] leading-none font-extrabold text-ink tabular-nums">
+        ×{childrenList.length}
+      </span>
+    </button>
+  );
+
+  return (
+    <>
+      {open ? (
+        triggerButton
+      ) : (
+        <GuildTooltip content={summaryText ? `${headerTitle} · ${summaryText}` : headerTitle} side="top">
+          {triggerButton}
+        </GuildTooltip>
+      )}
+      <GuildPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        prefer="above"
+        align="start"
+        label={headerTitle}
+        className="w-76 max-w-[calc(100vw-24px)]"
+      >
+        <div className="flex flex-col">
+          <div className="flex items-center justify-between gap-2 border-b border-gold/30 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="pcr-display truncate text-[13px] font-bold text-ink">{seat.displayName}</span>
+              <GuildBadge size="sm" tone="lavender" variant="soft">
+                ×{childrenList.length}
+              </GuildBadge>
+            </div>
+            {summaryText ? (
+              <span className="flex-none text-[11px] font-semibold text-ink-muted">{summaryText}</span>
+            ) : null}
+          </div>
+          <ul aria-label={t("subagents.title")} className="flex max-h-72 flex-col gap-1 overflow-y-auto p-1.5">
+            {childrenList.map((child) => {
+              const idle = isSubagentIdle(child);
+              const childAnim = childAnimationState(child);
+              const childUnread = unreadByThread[childThreadKey(seat.seatId, child.childId)] ?? 0;
+              const isSelected = selectedSeatId === seat.seatId && selectedChildId === child.childId;
+              return (
+                <li key={child.childId}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onInspectChild(child.childId);
+                    }}
+                    aria-pressed={isSelected}
+                    className={cx(
+                      "flex w-full cursor-pointer items-center gap-2.5 rounded-xl border px-2 py-1.5 text-start transition-colors",
+                      isSelected
+                        ? "border-sky bg-sky/10"
+                        : "border-transparent hover:border-gold/40 hover:bg-vellum/80",
+                      idle && !isSelected && "opacity-85",
+                    )}
+                  >
+                    <CharacterPortraitFrame
+                      family={family}
+                      name={child.nickname}
+                      seatRole="worker"
+                      animationState={childAnim}
+                      size={POPOVER_CHILD_SIZE}
+                      showCrown={false}
+                      unreadCount={childUnread}
+                    />
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12.5px] font-bold text-ink">{child.nickname}</span>
+                        <GuildBadge size="sm" tone="neutral" variant="outline" className="flex-none">
+                          {child.roleLabel}
+                        </GuildBadge>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                        {child.pendingApprovalCount > 0 ? (
+                          <GuildBadge size="sm" tone="rose" variant="solid" className="flex-none">
+                            {t("subagents.pending", { count: child.pendingApprovalCount })}
+                          </GuildBadge>
+                        ) : (
+                          <GuildBadge size="sm" tone={idle ? "lavender" : "sky"} variant="soft" className="flex-none">
+                            {t(idle ? "subagents.state.idle" : "subagents.state.running")}
+                          </GuildBadge>
+                        )}
+                        <span className="flex min-w-0 flex-1 items-center gap-1 truncate">
+                          {child.activeTool ? (
+                            <>
+                              <Wrench size={10} aria-hidden="true" className="flex-none" />
+                              <code className="truncate font-mono">{child.activeTool}</code>
+                            </>
+                          ) : (
+                            <span className="truncate">{child.statusLabel}</span>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      </GuildPopover>
+    </>
+  );
+}
 
 interface PartyMemberProps {
   seat: SeatInstance;
@@ -260,47 +503,14 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
           />
         </button>
       </GuildTooltip>
-      {children.map((child) => {
-        const idle = isSubagentIdle(child);
-        const childUnread = unreadByThread[childThreadKey(seat.seatId, child.childId)] ?? 0;
-        const childAnim =
-          child.pendingApprovalCount > 0
-            ? "awaiting_approval"
-            : idle
-              ? "idle_sleeping"
-              : "running_turn";
-        const tip = t(idle ? "campus.overlay.subagentIdle" : "campus.overlay.subagent", {
-          nickname: child.nickname,
-          role: child.roleLabel,
-        });
-        return (
-          <GuildTooltip key={child.childId} content={tip} side="top">
-            <button
-              type="button"
-              aria-label={
-                t("campus.overlay.inspect", { name: child.nickname }) +
-                (childUnread > 0 ? " · " + t("notices.new_message.unread", { count: childUnread }) : "")
-              }
-              aria-pressed={selectedChildId === child.childId}
-              onClick={() => inspect(child.childId)}
-              className={cx(
-                "pcr-subagent-enter rounded-full transition-transform hover:-translate-y-0.5",
-                idle && "opacity-85",
-              )}
-            >
-              <CharacterPortraitFrame
-                family={seatVisualFamily(seat)}
-                name={child.nickname}
-                seatRole="worker"
-                animationState={childAnim}
-                size={CHILD_SIZE}
-                showCrown={false}
-                unreadCount={childUnread}
-              />
-            </button>
-          </GuildTooltip>
-        );
-      })}
+      <SubagentCluster
+        seat={seat}
+        childrenList={children}
+        selectedSeatId={selectedSeatId}
+        selectedChildId={selectedChildId}
+        unreadByThread={unreadByThread}
+        onInspectChild={inspect}
+      />
     </li>
   );
 }

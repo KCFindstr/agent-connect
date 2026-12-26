@@ -22,27 +22,33 @@ use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 // Shared by the claim cleanup and the read-only readiness check.
 macro_rules! deliverable_agent_wake {
     () => {
-        "EXISTS (SELECT 1 FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
+        concat!(
+            "EXISTS (SELECT 1 FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
                   JOIN seat_instances s ON s.seat_id = i.target_seat_id AND s.project_id = c.project_id
                   JOIN projects p ON p.id = s.project_id
                   WHERE i.root_id = operations.root_causal_id AND i.target_seat_id = operations.seat_id
-                    AND i.state = 'pending' AND i.wait_reason != 'next_turn' AND c.stopped_at_ms IS NULL
-                    AND s.lifecycle_state = 'active' AND s.autonomy_mode != 'silent'
+                    AND i.state = 'pending' AND i.wait_reason != 'next_turn' AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+            " AND s.lifecycle_state = 'active' AND s.autonomy_mode != 'silent'
                     AND p.orphaned_at IS NULL AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL))"
+        )
     };
 }
 
 macro_rules! deliverable_scheduled_wake {
     () => {
-        "EXISTS (SELECT 1 FROM causal_roots c
+        concat!(
+            "EXISTS (SELECT 1 FROM causal_roots c
                   JOIN seat_instances s ON s.seat_id = operations.seat_id AND s.project_id = c.project_id
                   JOIN projects p ON p.id = s.project_id
                   WHERE c.root_id = operations.root_causal_id
-                    AND c.stopped_at_ms IS NULL
-                    AND s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
+                    AND ",
+            chain_not_stopped_sql!("c"),
+            " AND s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
                     AND s.autonomy_mode != 'silent'
                     AND p.agent_wakes = 1 AND p.orphaned_at IS NULL
                     AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL))"
+        )
     };
 }
 
