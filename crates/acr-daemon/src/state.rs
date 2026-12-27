@@ -415,33 +415,36 @@ impl DaemonHandle {
         )?);
         let ws_registry = Arc::new(DeviceWsRegistry::new());
 
-        // Populate initial command catalogs for every seeded/active seat (cached CLI catalog if
-        // trust/cwd matches, otherwise `/guild:*` plus baseline built-ins for the harness).
+        // Populate initial command catalogs for every seeded/active seat: `/guild:*` plus the
+        // harness's baseline built-ins, then the cached CLI catalog if trust/cwd matches. Going
+        // over the baseline adds `/btw` to a catalog saved before the app had it.
         let mut initial_catalogs = HashMap::new();
         for seat in store.list_seats().await? {
-            let mut native_trust = None;
-            let mut catalog = baseline_command_catalog(&seat);
-            if let Some((cached, trust, cwd)) = store.load_seat_cli_catalog(&seat.seat_id).await? {
-                let project = store.get_project(&seat.project_id).await?;
-                let trusted = crate::runtime_manager::launch_trust(
-                    seat.trust_profile,
-                    project.repo_trust_hash.as_deref(),
-                );
-                let recorded_trust = serde_json::to_string(&trusted)?;
-                let folder_matches = store
-                    .load_latest_resume_tuple(&seat.seat_id)
-                    .await?
-                    .is_some_and(|(_, recorded, profile)| recorded == cwd && profile == trusted);
-                if trust == recorded_trust && folder_matches {
-                    catalog = cached;
-                    catalog.cached = true;
-                    native_trust = Some(trusted);
+            filter_and_insert_command_catalog(
+                &mut initial_catalogs,
+                baseline_command_catalog(&seat),
+            );
+            let Some((mut catalog, trust, cwd)) =
+                store.load_seat_cli_catalog(&seat.seat_id).await?
+            else {
+                continue;
+            };
+            let project = store.get_project(&seat.project_id).await?;
+            let trusted = crate::runtime_manager::launch_trust(
+                seat.trust_profile,
+                project.repo_trust_hash.as_deref(),
+            );
+            let recorded_trust = serde_json::to_string(&trusted)?;
+            let folder_matches = store
+                .load_latest_resume_tuple(&seat.seat_id)
+                .await?
+                .is_some_and(|(_, recorded, profile)| recorded == cwd && profile == trusted);
+            if trust == recorded_trust && folder_matches {
+                catalog.cached = true;
+                filter_and_insert_command_catalog(&mut initial_catalogs, catalog);
+                if let Some(stored) = initial_catalogs.get_mut(&seat.seat_id) {
+                    stored.native_trust = Some(trusted);
                 }
-            }
-            let seat_id = catalog.seat_id.clone();
-            filter_and_insert_command_catalog(&mut initial_catalogs, catalog);
-            if let Some(stored) = initial_catalogs.get_mut(&seat_id) {
-                stored.native_trust = native_trust;
             }
         }
         let catalogs = Arc::new(RwLock::new(initial_catalogs));
@@ -4207,6 +4210,68 @@ mod command_catalog_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cli_catalog_saved_before_btw_existed_offers_it_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("acr-test-btw-{}", Uuid::new_v4()));
+        let mut config = DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        config.in_memory_db = false;
+        config.data_dir = dir.clone();
+        config.database_path = dir.join("guild.sqlite");
+        config.worktrees_dir = dir.join("worktrees");
+        config.blobs_dir = dir.join("blobs");
+        let seat_id = "seat-claude-lead".to_owned();
+        let trust = acr_core::domain::TrustProfile::Untrusted;
+
+        let daemon = DaemonHandle::bootstrap(config.clone()).await.unwrap();
+        let mut saved = daemon.list_commands(&seat_id).await.unwrap();
+        saved
+            .entries
+            .retain(|entry| entry.command_id == "claude:compact");
+        assert_eq!(saved.entries.len(), 1);
+        saved.catalog_revision = 7;
+        let connection = "conn-before-btw".to_owned();
+        let store = daemon.store();
+        store
+            .record_harness_session(
+                &connection,
+                &seat_id,
+                acr_core::domain::HarnessKind::ClaudeCode,
+                "1.0.0",
+                "schema",
+                None,
+                "/work",
+                trust,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+        store
+            .bind_harness_session_id(&connection, "session-before-btw")
+            .await
+            .unwrap();
+        store
+            .save_seat_cli_catalog(&saved, &serde_json::to_string(&trust).unwrap(), "/work")
+            .await
+            .unwrap();
+        daemon.graceful_shutdown().await.unwrap();
+        drop(daemon);
+
+        let restarted = DaemonHandle::bootstrap(config).await.unwrap();
+        let catalog = restarted.list_commands(&seat_id).await.unwrap();
+        assert_eq!(catalog.catalog_revision, 7, "the saved catalog is in use");
+        let ids: Vec<_> = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.command_id.as_str())
+            .collect();
+        assert_eq!(ids, ["claude:compact", "btw"]);
+        restarted.graceful_shutdown().await.unwrap();
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
