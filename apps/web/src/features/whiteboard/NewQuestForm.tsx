@@ -56,7 +56,7 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
 
   return (
     <form
-      className="flex flex-col gap-2 rounded-2xl border-2 border-sky/50 bg-sky/8 p-2.5"
+      className="flex flex-none flex-col gap-2 rounded-2xl border-2 border-sky/50 bg-sky/8 p-2.5"
       {...ime.compositionHandlers}
       onSubmit={ime.guardSubmit(() => void submit())}
     >

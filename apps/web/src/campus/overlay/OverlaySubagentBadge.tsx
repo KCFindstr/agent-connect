@@ -48,7 +48,7 @@ export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagent
       ) : idle ? (
         <span
           aria-hidden="true"
-          className="absolute -right-1.5 -top-1.5 rounded-full border border-lavender-deep/50 bg-parchment-elevated px-1 font-mono text-[7px] leading-tight font-bold text-lavender-deep shadow-xs"
+          className="absolute -right-1.5 -top-1.5 rounded-pill border border-lavender-deep/50 bg-parchment-elevated px-1 font-mono text-[7px] leading-tight font-bold text-lavender-deep shadow-xs"
         >
           zZ
         </span>

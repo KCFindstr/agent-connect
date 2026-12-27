@@ -75,7 +75,7 @@ export function WakePromptEditor({
   };
 
   return (
-    <div className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-vellum/60 p-2.5">
+    <div className="flex flex-col gap-1.5 rounded-xl border border-gold/45 bg-vellum/60 p-2.5">
       <textarea
         ref={textareaRef}
         rows={3}
@@ -95,7 +95,7 @@ export function WakePromptEditor({
         className={cx(
           "w-full resize-y rounded-lg border bg-parchment px-2.5 py-1.5 text-[12.5px] leading-snug text-ink outline-none transition-colors",
           "focus:border-lavender-deep",
-          tooLong ? "border-rose" : "border-line",
+          tooLong ? "border-rose" : "border-gold/60",
           disabled && "cursor-not-allowed opacity-60",
         )}
       />
@@ -108,7 +108,7 @@ export function WakePromptEditor({
             disabled={disabled}
             onClick={() => insertPlaceholder(token)}
             className={cx(
-              "rounded-md border border-line/80 bg-parchment px-1.5 py-0.5 font-mono text-[11px] text-ink-soft transition-colors",
+              "rounded-md border border-gold/45 bg-parchment px-1.5 py-0.5 font-mono text-[11px] text-ink-soft transition-colors",
               disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:border-lavender hover:text-ink",
             )}
           >

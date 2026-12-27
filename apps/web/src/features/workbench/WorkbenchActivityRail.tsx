@@ -39,7 +39,7 @@ function RailButton({ label, icon: Icon, onClick, active = false, pressed, disab
           active && "bg-parchment-elevated text-ink",
         )}
       >
-        {active ? <span aria-hidden="true" className="absolute -end-[4px] inset-y-1 w-[3px] rounded-full bg-gold-deep" /> : null}
+        {active ? <span aria-hidden="true" className="absolute -end-[4px] inset-y-1 w-[3px] rounded-pill bg-gold-deep" /> : null}
         <Icon size={17} strokeWidth={2.1} aria-hidden="true" />
       </button>
     </GuildTooltip>

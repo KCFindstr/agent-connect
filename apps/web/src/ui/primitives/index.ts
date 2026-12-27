@@ -56,6 +56,9 @@ export type { PanelResizeHandleProps, PanelResizeVariant } from "./PanelResizeHa
 export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar, LEFT_GAUGE_THRESHOLDS } from "./GuildGaugeBar";
 export type { GaugeThresholds, GuildGaugeBarProps } from "./GuildGaugeBar";
 
+export { GuildMeter } from "./GuildMeter";
+export type { GuildMeterProps } from "./GuildMeter";
+
 export { GuildModal } from "./GuildModal";
 export { GuildOverflowMenu } from "./GuildOverflowMenu";
 export type { GuildModalProps, GuildModalSize } from "./GuildModal";
@@ -89,6 +92,9 @@ export type { GuildToastCardProps } from "./GuildToast";
 
 export { GuildToggle } from "./GuildToggle";
 export type { GuildToggleProps } from "./GuildToggle";
+
+export { GuildToolbar } from "./GuildToolbar";
+export type { GuildToolbarProps } from "./GuildToolbar";
 
 export { GuildTooltip } from "./GuildTooltip";
 export type { GuildTooltipProps, TooltipSide } from "./GuildTooltip";

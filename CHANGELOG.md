@@ -80,6 +80,8 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Browsers on tablets no longer show a pale strip above the campus. The bar at the top takes the color of the campus.
 - Long file paths in a message wrap, instead of making the whole chat scroll sideways.
 - The furniture list in Build Mode scrolls sideways only, also with the mouse wheel.
+- The New Quest form on the Whiteboard scrolls with the list, so a long description no longer pushes its button out of reach.
+- In the Cyberpunk theme, buttons, filters, chips, bars and selected rows have angular corners everywhere, and toolbars no longer draw a second frame around their buttons.
 - When Claude Code reaches a usage limit or another API error, the message shows once, as an error, instead of twice.
 - Messages held back by a usage limit go out again when the limit is reset early or overage is turned on, and you can retry one by hand.
 - `doctor` and the harness check recognize a signed-out Grok, follow `GROK_HOME`, and no longer leave a session folder behind on every Grok check.

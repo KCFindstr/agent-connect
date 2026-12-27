@@ -195,7 +195,7 @@ export function CompanionUnlockGate(): ReactElement {
                   type="checkbox"
                   checked={rememberMe}
                   onChange={(event) => setRememberMe(event.target.checked)}
-                  className="mt-0.5 size-4 flex-none cursor-pointer rounded accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+                  className="mt-0.5 size-4 flex-none cursor-pointer rounded-sm accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
                 />
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="text-[12.5px] font-bold text-ink">{t("unlock.rememberMe")}</span>

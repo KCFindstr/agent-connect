@@ -5,7 +5,7 @@
  * where each queued item can be edited or deleted before sending.
  */
 import type { ArtifactId, ProjectId, SeatId } from "@acr/shared-types";
-import { ChevronDown, FileCode2, FileImage, MessageSquareText, X } from "lucide-react";
+import { ChevronDown, FileCode2, FileImage, MessageSquareText } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -13,6 +13,7 @@ import { useI18n } from "../../../i18n";
 import { useUiStore } from "../../../stores";
 import { GuildBadge, cx } from "../../../ui";
 import { ReviewItemList } from "../../review/ReviewItemList";
+import { COMPOSER_CHIP_ACTION_CLASS, ComposerChip } from "./ComposerChip";
 import type { Draft, DraftImageAnnotation, DraftLineComment } from "./drafts";
 import {
   addDraftImageAnnotations,
@@ -74,7 +75,7 @@ function Chip({ name, icon, badge, open, projectId, onRemove, expanded, onToggle
         aria-label={t("review.bar.toggleList")}
         title={t("review.bar.toggleList")}
         onClick={onToggle}
-        className="ms-1 flex flex-none items-center gap-0.5 rounded-full outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-sky"
+        className="ms-1 flex flex-none items-center gap-0.5 rounded-pill outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-sky"
       >
         {badge ? <GuildBadge size="sm" tone="neutral" variant="soft">{badge}</GuildBadge> : null}
         <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("text-gold-deep transition-transform", expanded && "rotate-180")} />
@@ -82,41 +83,34 @@ function Chip({ name, icon, badge, open, projectId, onRemove, expanded, onToggle
     ) : null;
 
   return (
-    <li className="inline-flex h-7 min-w-0 max-w-full items-center rounded-full border-[1.5px] border-gold/60 bg-parchment-elevated ps-2 pe-0.5 text-[12px] font-bold text-ink-soft">
-      {openable ? (
-        <button
-          type="button"
-          title={t("composer.chips.open", { name })}
-          aria-label={t("composer.chips.open", { name })}
-          onClick={openInWorkbench}
-          className="flex min-w-0 items-center gap-1.5 rounded-full outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-sky"
-        >
-          {label}
-        </button>
-      ) : onToggle !== undefined ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          aria-label={t("review.bar.toggleList")}
-          title={t("review.bar.toggleList")}
-          onClick={onToggle}
-          className="flex min-w-0 items-center gap-1.5 rounded-full outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-sky"
-        >
-          {label}
-        </button>
-      ) : (
-        <span className="flex min-w-0 items-center gap-1.5">{label}</span>
-      )}
-      {toggle}
-      <button
-        type="button"
-        title={t("composer.chips.remove", { name })}
-        aria-label={t("composer.chips.remove", { name })}
-        onClick={onRemove}
-        className={cx("ms-1 grid size-5 flex-none place-items-center rounded-full text-ink-muted", "hover:bg-rose/20 hover:text-rose-deep focus-visible:outline-2 focus-visible:outline-sky")}
-      >
-        <X size={12} strokeWidth={2.6} aria-hidden="true" />
-      </button>
+    <li className="flex min-w-0 max-w-full">
+      <ComposerChip removeLabel={t("composer.chips.remove", { name })} onRemove={onRemove}>
+        {openable ? (
+          <button
+            type="button"
+            title={t("composer.chips.open", { name })}
+            aria-label={t("composer.chips.open", { name })}
+            onClick={openInWorkbench}
+            className={COMPOSER_CHIP_ACTION_CLASS}
+          >
+            {label}
+          </button>
+        ) : onToggle !== undefined ? (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={t("review.bar.toggleList")}
+            title={t("review.bar.toggleList")}
+            onClick={onToggle}
+            className={COMPOSER_CHIP_ACTION_CLASS}
+          >
+            {label}
+          </button>
+        ) : (
+          <span className="flex min-w-0 items-center gap-1.5">{label}</span>
+        )}
+        {toggle}
+      </ComposerChip>
     </li>
   );
 }

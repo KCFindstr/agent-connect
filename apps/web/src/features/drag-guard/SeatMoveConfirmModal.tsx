@@ -42,7 +42,7 @@ function MoveOption({ icon: Icon, title, description, note, disabled = false, bu
         disabled ? "cursor-not-allowed border-gold/30 opacity-60" : "border-gold/60 hover:-translate-y-0.5 hover:border-sky focus-visible:border-sky",
       )}
     >
-      <span className="grid size-10 flex-none place-items-center rounded-full bg-sky/15 text-sky-deep">
+      <span className="grid size-10 flex-none place-items-center rounded-pill bg-sky/15 text-sky-deep">
         <Icon size={20} aria-hidden="true" />
       </span>
       <span className="min-w-0">

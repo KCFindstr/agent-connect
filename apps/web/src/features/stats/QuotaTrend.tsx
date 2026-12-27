@@ -94,7 +94,7 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
           onFocus={() => setActive((index) => index ?? points.length - 1)}
           onBlur={() => setActive(null)}
           onKeyDown={onKeyDown}
-          className="relative min-w-0 rounded outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+          className="relative min-w-0 rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
           style={{ height: HEIGHT }}
         >
           <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" className="absolute inset-0 h-full w-full overflow-visible">
@@ -131,7 +131,7 @@ export function QuotaTrend({ record }: { record: AccountQuotaRecord }): ReactEle
       <span role="status" aria-live="polite" className="sr-only">{current ? `${when.format(current.at)}: ${percent(current.used)}` : ""}</span>
       {sentence ? <p className="text-[12.5px] leading-snug font-semibold text-ink-soft">{sentence}</p> : null}
       <details className="text-[12px] text-ink-soft">
-        <summary className="w-fit cursor-pointer rounded font-bold outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">{t("stats.usage.asTable")}</summary>
+        <summary className="w-fit cursor-pointer rounded-sm font-bold outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">{t("stats.usage.asTable")}</summary>
         <div className="pcr-scroll mt-1 max-h-40 overflow-auto">
           <table className="w-full border-collapse">
             <tbody className="pcr-tabular">

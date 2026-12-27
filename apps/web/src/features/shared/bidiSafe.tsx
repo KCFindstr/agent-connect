@@ -118,7 +118,7 @@ export function controlSegments(text: string, mode: ControlRevealMode = "bidi"):
 }
 
 const MARKER_CLASS =
-  "mx-px inline-block rounded-[4px] bg-rose px-1 align-baseline font-mono text-[0.8em] leading-tight font-extrabold text-white not-italic";
+  "mx-px inline-block rounded-sm bg-rose px-1 align-baseline font-mono text-[0.8em] leading-tight font-extrabold text-white not-italic";
 
 export interface BidiSafeTextProps {
   text: string;

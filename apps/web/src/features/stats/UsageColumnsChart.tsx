@@ -84,7 +84,7 @@ export function UsageColumnsChart({ unit, columns, label, tokensOnly = false }: 
           onFocus={() => setActive((index) => index ?? columns.length - 1)}
           onBlur={() => setActive(null)}
           onKeyDown={onKeyDown}
-          className="relative min-w-0 rounded outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+          className="relative min-w-0 rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
           style={{ height: PLOT_HEIGHT }}
         >
           {TICKS.map((tick) => (
@@ -94,7 +94,7 @@ export function UsageColumnsChart({ unit, columns, label, tokensOnly = false }: 
             {columns.map((column, index) => (
               <span key={column.start} className="flex h-full min-w-0 flex-1 items-end justify-center px-px">
                 <span
-                  className={cx("w-full max-w-6 rounded-t-[4px]", index === active ? "bg-sky" : "bg-sky-deep")}
+                  className={cx("w-full max-w-6 rounded-t-sm", index === active ? "bg-sky" : "bg-sky-deep")}
                   style={{ height: column.tokens > 0 ? `max(2px, ${(column.tokens / top) * 100}%)` : 0 }}
                 />
               </span>
@@ -127,7 +127,7 @@ export function UsageColumnsChart({ unit, columns, label, tokensOnly = false }: 
       </span>
       {used.length === 0 ? null : (
         <details className="text-[12.5px] text-ink-soft">
-          <summary className="w-fit cursor-pointer rounded font-bold outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">{t("stats.usage.asTable")}</summary>
+          <summary className="w-fit cursor-pointer rounded-sm font-bold outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">{t("stats.usage.asTable")}</summary>
           <div className="pcr-scroll mt-1 max-h-56 overflow-auto">
             <table className="w-full min-w-[18rem] border-separate border-spacing-0">
               <thead className="sticky top-0 z-10 bg-parchment text-[12px] text-ink-muted [&_th]:border-b [&_th]:border-gold/35 [&_th]:bg-inherit">

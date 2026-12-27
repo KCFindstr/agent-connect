@@ -102,7 +102,7 @@ function ArcadeLiveCanvas({
       ref={canvasRef}
       width={ARCADE_W}
       height={ARCADE_H}
-      className="block rounded-[6px] border-[3px] border-[#2b2350] bg-[#0b0d1c]"
+      className="block rounded-md border-[3px] border-[#2b2350] bg-[#0b0d1c]"
       style={{ width: ARCADE_W * VIEW_SCALE, maxWidth: "100%", aspectRatio: `${ARCADE_W} / ${ARCADE_H}`, imageRendering: "pixelated" }}
     />
   );

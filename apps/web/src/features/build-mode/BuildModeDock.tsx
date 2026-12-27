@@ -122,7 +122,7 @@ function PriceTag({ price }: { price: CatalogPrice }): ReactElement {
   return (
     <span
       className={cx(
-        "pointer-events-none absolute -bottom-1.5 left-1/2 inline-flex -translate-x-1/2 items-center gap-0.5 whitespace-nowrap rounded-full border border-parchment-elevated px-1 text-[9.5px] leading-[14px] font-extrabold",
+        "pointer-events-none absolute -bottom-1.5 left-1/2 inline-flex -translate-x-1/2 items-center gap-0.5 whitespace-nowrap rounded-pill border border-parchment-elevated px-1 text-[9.5px] leading-[14px] font-extrabold",
         short ? "bg-rose text-white" : price.kind === "price" ? "bg-gold text-ink" : "bg-mint/85 text-ink",
       )}
     >
@@ -770,7 +770,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       ) : null}
       {editable ? null : (
         <p role="note" className="flex items-center gap-1.5 rounded-xl border-2 border-dashed border-rose/75 bg-rose/12 px-2.5 py-1 text-[12px] font-bold text-ink">
-          <span className="inline-flex size-4.5 flex-none items-center justify-center rounded-full bg-rose/25 text-ink" aria-hidden="true">
+          <span className="inline-flex size-4.5 flex-none items-center justify-center rounded-pill bg-rose/25 text-ink" aria-hidden="true">
             <Ban size={12} strokeWidth={2.5} />
           </span>
           {t("build.unavailable")}

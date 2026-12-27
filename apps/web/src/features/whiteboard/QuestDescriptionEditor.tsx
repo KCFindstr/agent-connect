@@ -567,7 +567,7 @@ export function QuestDescriptionEditor({
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         {...ime.compositionHandlers}
-        className="pcr-scroll max-h-[16rem] min-h-[3.75rem] w-full resize-none overflow-y-auto rounded-t-[10px] bg-transparent px-2.5 py-1.5 text-[12.5px] leading-relaxed text-ink outline-none placeholder:text-ink-muted disabled:opacity-60"
+        className="pcr-scroll max-h-[16rem] min-h-[3.75rem] w-full resize-none overflow-y-auto rounded-t-[calc(var(--radius-xl)-2px)] bg-transparent px-2.5 py-1.5 text-[12.5px] leading-relaxed text-ink outline-none placeholder:text-ink-muted disabled:opacity-60"
       />
       <QuestAttachmentsStrip
         projectId={projectId}

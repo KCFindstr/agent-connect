@@ -45,7 +45,7 @@ export function ActiveHoursFields({ value, disabled = false, onChange }: ActiveH
   };
 
   return (
-    <div className="flex flex-col gap-2 rounded-xl border border-line/70 bg-vellum/60 p-2.5">
+    <div className="flex flex-col gap-2 rounded-xl border border-gold/45 bg-vellum/60 p-2.5">
       <div className="flex flex-wrap items-center gap-2 text-[12px] text-ink-soft">
         <label className="flex items-center gap-1.5">
           <span>{t("autoWake.activeHours.start")}</span>
@@ -54,7 +54,7 @@ export function ActiveHoursFields({ value, disabled = false, onChange }: ActiveH
             disabled={disabled}
             value={formatMinuteOfDay(value.startMinute)}
             onChange={(event) => updateTime("startMinute", event.target.value)}
-            className="rounded-lg border border-line bg-parchment px-2 py-1 text-[12px] tabular-nums text-ink outline-none focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60"
+            className="rounded-lg border border-gold/60 bg-parchment px-2 py-1 text-[12px] tabular-nums text-ink outline-none focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60"
           />
         </label>
         <label className="flex items-center gap-1.5">
@@ -64,7 +64,7 @@ export function ActiveHoursFields({ value, disabled = false, onChange }: ActiveH
             disabled={disabled}
             value={formatMinuteOfDay(value.endMinute)}
             onChange={(event) => updateTime("endMinute", event.target.value)}
-            className="rounded-lg border border-line bg-parchment px-2 py-1 text-[12px] tabular-nums text-ink outline-none focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60"
+            className="rounded-lg border border-gold/60 bg-parchment px-2 py-1 text-[12px] tabular-nums text-ink outline-none focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60"
           />
         </label>
         <span className="text-[11px] text-ink-muted">{t("autoWake.activeHours.localTime")}</span>
@@ -83,7 +83,7 @@ export function ActiveHoursFields({ value, disabled = false, onChange }: ActiveH
                 "rounded-lg border px-2 py-0.5 text-[11.5px] font-medium transition-colors",
                 active
                   ? "border-lavender-deep/60 bg-lavender/20 text-ink"
-                  : "border-line/80 bg-parchment text-ink-muted hover:text-ink",
+                  : "border-gold/45 bg-parchment text-ink-muted hover:text-ink",
                 disabled && "cursor-not-allowed opacity-55",
               )}
             >

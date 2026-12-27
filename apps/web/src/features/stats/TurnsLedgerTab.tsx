@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { GuildButton, GuildPanel, GuildSelect } from "../../ui";
+import { GuildButton, GuildMeter, GuildPanel, GuildSelect } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { formatDuration } from "../shared/format";
 import { useClientQuery, useReloadOn } from "../shared/useClientQuery";
@@ -72,9 +72,7 @@ export function TurnsLedgerTab(): ReactElement {
                 {summary.tools.slice(0, TOOLS_SHOWN).map(({ name, count }) => (
                   <li key={name} className="grid grid-cols-[9rem_minmax(0,1fr)_3rem] items-center gap-2 text-[12.5px]">
                     <span className="truncate font-mono text-[12px] text-ink" title={name}><IsolatedLabel text={name} /></span>
-                    <span aria-hidden="true" className="h-2 overflow-hidden rounded-full bg-sky/15">
-                      <span className="block h-full rounded-full bg-sky-deep" style={{ width: `${(count / (summary.tools[0]?.count ?? 1)) * 100}%` }} />
-                    </span>
+                    <GuildMeter percent={(count / (summary.tools[0]?.count ?? 1)) * 100} fillClassName="bg-sky-deep" className="h-2 bg-sky/15" />
                     <span className="pcr-tabular text-end font-bold text-ink-soft">{number(count)}</span>
                   </li>
                 ))}

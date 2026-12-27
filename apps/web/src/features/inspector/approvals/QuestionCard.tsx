@@ -229,7 +229,7 @@ function QuestionField({
                     aria-hidden="true"
                     className={cx(
                       "mt-0.5 grid size-4 flex-none place-items-center border-2 border-sky-deep",
-                      question.multiSelect ? "rounded-md" : "rounded-full",
+                      question.multiSelect ? "rounded-md" : "rounded-pill",
                       checked && "bg-sky text-white",
                     )}
                   >
@@ -321,7 +321,7 @@ function QuestionField({
                 <span
                   aria-hidden="true"
                   className={cx(
-                    "grid size-4 flex-none place-items-center rounded-full border-2 border-sky-deep",
+                    "grid size-4 flex-none place-items-center rounded-pill border-2 border-sky-deep",
                     freeformEnabled && "bg-sky text-white",
                   )}
                 >

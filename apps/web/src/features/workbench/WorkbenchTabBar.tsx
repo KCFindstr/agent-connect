@@ -183,7 +183,7 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
         aria-label={`${t("common.close")}: ${label}`}
         onClick={() => closeTab(group.id, tab.id)}
         className={cx(
-          "me-1 grid size-[18px] flex-none place-items-center rounded text-ink-muted transition-opacity hover:bg-rose/20 hover:text-rose-deep",
+          "me-1 grid size-[18px] flex-none place-items-center rounded-sm text-ink-muted transition-opacity hover:bg-rose/20 hover:text-rose-deep",
           active ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
         )}
       >

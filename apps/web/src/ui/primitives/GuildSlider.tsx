@@ -67,7 +67,7 @@ export function GuildSlider({
           <label htmlFor={inputId} className="pcr-display text-[13px] text-ink-soft">
             {label}
           </label>
-          <span className="pcr-tabular rounded-full bg-[var(--tone)]/15 px-2 py-0.5 text-[12px] font-extrabold text-ink">{readout}</span>
+          <span className="pcr-tabular rounded-pill bg-[var(--tone)]/15 px-2 py-0.5 text-[12px] font-extrabold text-ink">{readout}</span>
         </div>
       ) : null}
       <input

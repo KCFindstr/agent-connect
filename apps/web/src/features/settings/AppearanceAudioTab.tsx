@@ -136,7 +136,7 @@ export function AppearanceAudioTab(): ReactElement {
                   <span
                     aria-hidden="true"
                     className={cx(
-                      "grid size-7 flex-none place-items-center rounded-full",
+                      "grid size-7 flex-none place-items-center rounded-pill",
                       selected ? "bg-sky/18 text-sky-deep" : "bg-vellum text-ink-soft",
                     )}
                   >

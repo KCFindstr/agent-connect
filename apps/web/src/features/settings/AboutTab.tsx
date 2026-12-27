@@ -73,7 +73,7 @@ function CopyableCommitChip({
       title={hint}
       aria-label={hint}
       className={cx(
-        "group inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11.5px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky",
+        "group inline-flex cursor-pointer items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-[11.5px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky",
         copied
           ? "border-mint/60 bg-mint/15 text-mint-deep"
           : "border-gold/50 bg-parchment/70 text-ink hover:border-sky/60 hover:bg-sky/10 hover:text-sky-deep",

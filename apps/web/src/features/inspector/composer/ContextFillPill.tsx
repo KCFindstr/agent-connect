@@ -114,7 +114,7 @@ export function ContextFillPillView({
     </>
   );
   const sharedClass = cx(
-    "inline-flex h-6 flex-none items-center gap-1 rounded-full border px-2 text-[11px] font-bold leading-none transition-colors select-none",
+    "inline-flex h-6 flex-none items-center gap-1 rounded-pill border px-2 text-[11px] font-bold leading-none transition-colors select-none",
     toneClasses,
   );
 

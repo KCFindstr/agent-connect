@@ -119,7 +119,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
               <button
                 type="button"
                 onClick={() => goToPocketTab("chat", { kind: "child", seatId: seat.seatId, childId: child.childId })}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-full border-2 border-lavender/60 bg-lavender/10 px-3 text-[12.5px] font-extrabold text-ink"
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-pill border-2 border-lavender/60 bg-lavender/10 px-3 text-[12.5px] font-extrabold text-ink"
               >
                 {child.nickname}
                 <span className="font-bold text-ink-muted">· {child.roleLabel}</span>

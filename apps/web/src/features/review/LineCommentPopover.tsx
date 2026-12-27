@@ -92,7 +92,7 @@ export function SelectionCommentTrigger({ selection, onOpen }: SelectionCommentT
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => onOpen(selection)}
       className={cx(
-        "fixed z-[55] inline-flex h-7 items-center gap-1 rounded-full border-[1.5px] border-gold bg-parchment-elevated px-2.5",
+        "fixed z-[55] inline-flex h-7 items-center gap-1 rounded-pill border-[1.5px] border-gold bg-parchment-elevated px-2.5",
         "text-[12px] font-extrabold text-ink shadow-md transition-colors hover:bg-vellum",
         "focus-visible:outline-2 focus-visible:outline-sky [&>svg]:size-3.5 [&>svg]:text-sky",
       )}

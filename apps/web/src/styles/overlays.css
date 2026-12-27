@@ -595,8 +595,8 @@
     animation-play-state: paused;
   }
 
-  /* Build Mode floating quick-actions pill (overridden to frameless tactical buttons in Cyberpunk). */
-  .pcr-build-actions {
+  /* `GuildToolbar`: floating pill of small buttons (frameless in Cyberpunk, where the buttons carry their own frame). */
+  .pcr-toolbar {
     gap: 0.25rem;
     padding: 0.25rem;
     border-radius: 9999px;

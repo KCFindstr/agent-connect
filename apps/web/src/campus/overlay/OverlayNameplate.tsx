@@ -130,7 +130,7 @@ export function OverlayNameplate({ item, onSelectSeat, onSeatContextMenu, onHove
         aria-label={t("campus.overlay.inspect", { name: item.displayName })}
         title={stateLabel}
         className={cx(
-          "pointer-events-auto inline-flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full border-[1.5px] px-2.5 py-1",
+          "pointer-events-auto inline-flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-pill border-[1.5px] px-2.5 py-1",
           "font-display text-[11px] font-extrabold leading-[1.25] text-ink shadow-sm transition-colors",
           item.selected ? "border-gold-deep bg-gold-hi" : "border-gold bg-parchment-elevated/92 hover:bg-parchment",
         )}

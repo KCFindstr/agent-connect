@@ -191,7 +191,7 @@ export function GitBranchPicker({
         onClick={() => setOpen((v) => !v)}
         title={t("git.branch.switchTitle")}
         className={cx(
-          "inline-flex max-w-[11rem] min-w-0 items-center gap-1 rounded-full border border-gold/60 bg-parchment-elevated px-2 py-0.5 font-mono text-[11.5px] font-bold text-ink transition-colors",
+          "inline-flex max-w-[11rem] min-w-0 items-center gap-1 rounded-pill border border-gold/60 bg-parchment-elevated px-2 py-0.5 font-mono text-[11.5px] font-bold text-ink transition-colors",
           "hover:border-gold-deep hover:bg-vellum focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50",
           busy && "opacity-60",
         )}
@@ -735,7 +735,7 @@ export function GitFileActionButtons({
             aria-label={t("git.stage")}
             title={t("git.stage")}
             onClick={() => void onRunAction({ kind: "stage_files", paths: [file.path] })}
-            className="inline-flex size-5 items-center justify-center rounded text-ink-muted transition-colors hover:bg-mint/20 hover:text-mint-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 disabled:opacity-40"
+            className="inline-flex size-5 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-mint/20 hover:text-mint-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 disabled:opacity-40"
           >
             <Plus size={12} strokeWidth={2.8} aria-hidden="true" />
           </button>
@@ -746,7 +746,7 @@ export function GitFileActionButtons({
             aria-label={t("git.unstage")}
             title={t("git.unstage")}
             onClick={() => void onRunAction({ kind: "unstage_files", paths: unstagePaths })}
-            className="inline-flex size-5 items-center justify-center rounded text-ink-muted transition-colors hover:bg-amber/20 hover:text-amber-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 disabled:opacity-40"
+            className="inline-flex size-5 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-amber/20 hover:text-amber-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 disabled:opacity-40"
           >
             <Minus size={12} strokeWidth={2.8} aria-hidden="true" />
           </button>
@@ -757,7 +757,7 @@ export function GitFileActionButtons({
           aria-label={discardAriaLabel}
           title={discardAriaLabel}
           onClick={() => setConfirmDiscard(true)}
-          className="inline-flex size-5 items-center justify-center rounded text-ink-muted transition-colors hover:bg-rose/20 hover:text-rose-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 disabled:opacity-40"
+          className="inline-flex size-5 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-rose/20 hover:text-rose-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50 disabled:opacity-40"
         >
           <Trash2 size={11.5} strokeWidth={2.4} aria-hidden="true" />
         </button>

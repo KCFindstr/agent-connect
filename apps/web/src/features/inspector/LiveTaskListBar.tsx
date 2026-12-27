@@ -10,6 +10,7 @@ import { useId, useState } from "react";
 
 import { useI18n, type TranslationKey } from "../../i18n";
 import { GuildBadge, cx } from "../../ui";
+import { DockPill } from "./DockPill";
 
 const STATUS_META: Readonly<Record<TaskListItemStatus, { icon: LucideIcon; label: TranslationKey; iconClass: string; textClass: string }>> = {
   completed: { icon: CheckCircle2, label: "chat.taskList.completed", iconClass: "text-mint", textClass: "text-ink-muted line-through decoration-ink-muted/50" },
@@ -61,15 +62,12 @@ export function LiveTaskListBar({ taskList, className }: LiveTaskListBarProps): 
         className="flex w-full min-w-0 items-center gap-2 px-2 py-1 text-start outline-none transition-colors hover:bg-vellum/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky/50"
       >
         <ListChecks size={14} aria-hidden="true" className="flex-none text-gold-deep" />
-        <span
-          title={progressLabel}
-          className="flex-none rounded-full border border-gold/60 bg-vellum px-1.5 text-[11px] leading-[1.15rem] font-extrabold text-ink tabular-nums"
-        >
+        <DockPill title={progressLabel} className="border-gold/60 text-ink">
           <span aria-hidden="true">
             {completed}/{total}
           </span>
           <span className="sr-only">{progressLabel}</span>
-        </span>
+        </DockPill>
         {current ? (
           <Loader2 size={12} aria-hidden="true" className="pcr-spin flex-none text-sky" />
         ) : null}

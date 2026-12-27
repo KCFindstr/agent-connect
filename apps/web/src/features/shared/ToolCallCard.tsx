@@ -509,7 +509,7 @@ export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEn
             <button
               type="button"
               onClick={() => setShowRaw((prev) => !prev)}
-              className="cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-muted transition-colors hover:bg-vellum hover:text-ink"
+              className="cursor-pointer rounded-sm px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-muted transition-colors hover:bg-vellum hover:text-ink"
             >
               {showRaw ? t("chat.tool.viewParsed") : t("chat.tool.viewRawJson")}
             </button>

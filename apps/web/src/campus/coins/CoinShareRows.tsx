@@ -20,7 +20,7 @@ export function RatePill({ label, compact = false }: { label: string; compact?: 
   return (
     <span
       className={cx(
-        "flex flex-none items-center gap-1 rounded-full border border-mint-deep/45 bg-mint/20 font-display font-extrabold leading-none text-mint-deep",
+        "flex flex-none items-center gap-1 rounded-pill border border-mint-deep/45 bg-mint/20 font-display font-extrabold leading-none text-mint-deep",
         compact ? "px-1.5 py-[2.5px] text-[9.5px]" : "px-2 py-1 text-[10.5px]",
       )}
     >

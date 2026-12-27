@@ -3,7 +3,7 @@ import type { HarnessKind, ProjectPod, SeatInstance, UsageSample } from "@acr/sh
 import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
-import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildMeter, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import type { UsageGroup, UsageSlice } from "./usageMath";
 import { sampleTokenBreakdown, totalInputTokens } from "./usageMath";
@@ -68,9 +68,7 @@ export function UsageSliceTable({ slices, ...context }: SliceContext & { slices:
               <Td><SliceName slice={slice} {...context} /></Td>
               <Td>
                 <span className="flex items-center gap-2">
-                  <span aria-hidden="true" className="h-2 w-20 flex-none overflow-hidden rounded-full bg-sky/15">
-                    <span className="block h-full rounded-full bg-sky-deep" style={{ width: `${slice.share * 100}%` }} />
-                  </span>
+                  <GuildMeter percent={slice.share * 100} fillClassName="bg-sky-deep" className="h-2 w-20 flex-none bg-sky/15" />
                   <span className="pcr-tabular min-w-10 whitespace-nowrap text-end text-[12px] font-bold text-ink-soft">{percent(slice.share)}</span>
                 </span>
               </Td>

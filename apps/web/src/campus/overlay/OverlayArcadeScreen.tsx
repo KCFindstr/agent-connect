@@ -40,7 +40,7 @@ export function OverlayArcadeScreen({ item, onOpen, onScreenRef }: OverlayArcade
         type="button"
         onClick={() => onOpen(objectId)}
         aria-label={t("campus.arcade.openView")}
-        className="pointer-events-auto block rounded-[6px] border-2 border-[#2b2350] bg-[#0b0d1c] p-[2px] shadow-[0_3px_8px_rgba(0,0,0,0.35)] transition-transform hover:scale-105"
+        className="pointer-events-auto block rounded-md border-2 border-[#2b2350] bg-[#0b0d1c] p-[2px] shadow-[0_3px_8px_rgba(0,0,0,0.35)] transition-transform hover:scale-105"
       >
         {cancelled ? (
           <span

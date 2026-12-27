@@ -5,7 +5,6 @@
  */
 import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 import {
-  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ClipboardList,
@@ -47,6 +46,7 @@ import {
   type GuildSelectOption,
 } from "../../ui";
 import { FilterPills } from "../shared/FilterPills";
+import { JumpToLatestButton } from "../shared/TimelineControls";
 import {
   ACTIVITY_FILTER_KINDS,
   activityFilterLabelKey,
@@ -648,15 +648,7 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
       ) : null}
       {isAwayFromTop ? (
         <div className="pointer-events-none sticky bottom-2.5 z-20 h-0 overflow-visible">
-          <button
-            type="button"
-            onClick={handleJumpToLatest}
-            aria-label={t("activity.jumpToLatest")}
-            title={t("activity.jumpToLatest")}
-            className="pointer-events-auto absolute bottom-0 left-1/2 inline-flex size-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border border-gold/55 bg-parchment-elevated/90 text-oak shadow-sm backdrop-blur-xs transition-colors hover:border-gold hover:bg-vellum hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
-          >
-            <ArrowUp size={15} strokeWidth={2.4} aria-hidden="true" />
-          </button>
+          <JumpToLatestButton label={t("activity.jumpToLatest")} direction="up" onClick={handleJumpToLatest} className="absolute bottom-0 left-1/2 -translate-x-1/2" />
         </div>
       ) : null}
     </div>

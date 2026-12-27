@@ -12,6 +12,7 @@ import { useI18n, type TranslationKey } from "../../i18n";
 import { serverNowMs } from "../../services/serverClock";
 import { useGuildStore } from "../../stores";
 import { GuildBadge, cx } from "../../ui";
+import { DockPill } from "./DockPill";
 import { parseTimerDurationSeconds, timerCountdownLabel } from "./backgroundTaskCountdown";
 
 const KIND_META: Readonly<Record<BackgroundTaskKind, { icon: LucideIcon; label: TranslationKey; iconClass: string }>> = {
@@ -75,9 +76,7 @@ export function BackgroundTasksBar({ seatId, tasks, className }: BackgroundTasks
           className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-start outline-none transition-colors hover:bg-vellum/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky/50"
         >
           <LeadIcon size={14} aria-hidden="true" className={cx("flex-none", KIND_META[lead.kind].iconClass)} />
-          <span className="flex-none rounded-full border border-lavender/60 bg-vellum px-1.5 text-[11px] leading-[1.15rem] font-extrabold text-ink tabular-nums">
-            {active.length}
-          </span>
+          <DockPill className="border-lavender/60 text-ink">{active.length}</DockPill>
           <span className="min-w-0 flex-1 truncate font-bold text-ink">
             {active.length === 1 ? lead.title : t("chat.backgroundTasks.count", { count: active.length })}
           </span>

@@ -2153,7 +2153,7 @@
     background-color: color-mix(in srgb, var(--m3-on-surface) 4%, var(--m3-card));
     box-shadow: var(--m3-elev-2);
   }
-  :root[data-guild-theme="modern"] .pcr-modal [role="tabpanel"] section[aria-label] span.size-10.rounded-full {
+  :root[data-guild-theme="modern"] .pcr-modal [role="tabpanel"] section[aria-label] span.size-10.rounded-pill {
     border-radius: 14px;
     background-color: var(--tone-container);
     color: var(--tone-on-container);
@@ -2221,7 +2221,7 @@
     color: color-mix(in srgb, var(--m3-on-primary-container) 84%, var(--m3-primary-container));
   }
   :root[data-guild-theme="modern"] .pcr-palette-action-icon,
-  :root[data-guild-theme="modern"] .pcr-modal [role="listbox"] [role="option"] > span.rounded-full.border-gold\/60 {
+  :root[data-guild-theme="modern"] .pcr-modal [role="listbox"] [role="option"] > span.rounded-pill.border-gold\/60 {
     border-width: 0;
     border-radius: 12px;
     background-color: var(--m3-surface-container-high);
@@ -2229,7 +2229,7 @@
     transition: background-color 120ms ease, color 120ms ease;
   }
   :root[data-guild-theme="modern"] .pcr-palette-option[aria-selected="true"] .pcr-palette-action-icon,
-  :root[data-guild-theme="modern"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] > span.rounded-full.border-gold\/60 {
+  :root[data-guild-theme="modern"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] > span.rounded-pill.border-gold\/60 {
     background-color: var(--m3-primary);
     color: var(--m3-on-primary);
   }
@@ -2361,7 +2361,7 @@
     color: inherit;
   }
   /* System line: quiet tonal pill */
-  :root[data-guild-theme="modern"] [role="log"] > .rounded-full.bg-vellum {
+  :root[data-guild-theme="modern"] [role="log"] > .rounded-pill.bg-vellum {
     background-color: var(--m3-surface-container-high);
     color: var(--m3-on-surface-variant);
   }
@@ -2421,12 +2421,12 @@
   }
 
   /* Pending-requests banner: amber tonal chip (no warm gradient wash in any mood) */
-  :root[data-guild-theme="modern"] section[aria-labelledby] > h3.rounded-full.bg-linear-to-r {
+  :root[data-guild-theme="modern"] section[aria-labelledby] > h3.rounded-pill.bg-linear-to-r {
     background-image: none;
     background-color: var(--m3-amber-container);
     color: var(--m3-on-amber-container);
   }
-  :root[data-guild-theme="modern"] section[aria-labelledby] > h3.rounded-full.bg-linear-to-r > svg {
+  :root[data-guild-theme="modern"] section[aria-labelledby] > h3.rounded-pill.bg-linear-to-r > svg {
     color: var(--m3-error);
   }
 
@@ -2509,7 +2509,7 @@
     box-shadow: inset 0 0 0 1px var(--m3-primary);
   }
   /* Quick-prompt starters: M3 suggestion chips */
-  :root[data-guild-theme="modern"] [role="group"] > button.rounded-full.border-\[1\.5px\].border-gold\/60 {
+  :root[data-guild-theme="modern"] [role="group"] > button.rounded-pill.border-\[1\.5px\].border-gold\/60 {
     border-width: 1px;
     border-color: var(--m3-outline-control);
     border-radius: 8px;
@@ -2519,7 +2519,7 @@
       background-color 140ms ease,
       color 140ms ease;
   }
-  :root[data-guild-theme="modern"] [role="group"] > button.rounded-full.border-\[1\.5px\].border-gold\/60:hover:not(:disabled) {
+  :root[data-guild-theme="modern"] [role="group"] > button.rounded-pill.border-\[1\.5px\].border-gold\/60:hover:not(:disabled) {
     border-color: var(--m3-outline-control);
     background-color: var(--m3-state-hover);
     color: var(--m3-on-surface);
@@ -2779,7 +2779,7 @@
   :root[data-guild-theme="modern"] .pcr-modal button.border-2.border-gold\/60:focus-visible {
     border-color: var(--m3-primary);
   }
-  :root[data-guild-theme="modern"] .pcr-modal button span.size-10.rounded-full.bg-sky\/15 {
+  :root[data-guild-theme="modern"] .pcr-modal button span.size-10.rounded-pill.bg-sky\/15 {
     border-radius: 14px;
     background-color: var(--m3-primary-container);
     color: var(--m3-on-primary-container);

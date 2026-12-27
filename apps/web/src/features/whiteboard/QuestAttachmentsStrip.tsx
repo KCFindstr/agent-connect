@@ -139,7 +139,7 @@ function QuestAttachmentCard({
             aria-label={t("composer.files.remove", { name })}
             title={t("composer.files.remove", { name })}
             onClick={() => onRemove(attachment.artifactId)}
-            className="grid size-6 flex-none cursor-pointer place-items-center rounded-full text-ink-muted hover:bg-vellum hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+            className="grid size-6 flex-none cursor-pointer place-items-center rounded-pill text-ink-muted hover:bg-vellum hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
           >
             <X size={13} aria-hidden="true" />
           </button>

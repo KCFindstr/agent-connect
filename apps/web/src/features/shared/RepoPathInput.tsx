@@ -309,7 +309,7 @@ export function RepoPathInput({
                       active ? "bg-sky/18 font-bold text-ink" : "hover:bg-vellum/80",
                     )}
                   >
-                    <Icon size={13} aria-hidden="true" className={cx("flex-none", option.isGitRepo ? "text-emerald-deep" : "text-oak")} />
+                    <Icon size={13} aria-hidden="true" className={cx("flex-none", option.isGitRepo ? "text-mint-deep" : "text-oak")} />
                     <span className="min-w-0 flex-1 truncate">
                       {option.kind === "parent" ? `.. (${option.path})` : option.path}
                     </span>

@@ -89,7 +89,7 @@ function ItemRow({ id, body, editing, onEdit, onCancel, onSave, onDelete, onOpen
             title={openTitle}
             aria-label={openTitle}
             onClick={onOpen}
-            className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-start outline-none focus-visible:ring-2 focus-visible:ring-sky"
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm text-start outline-none focus-visible:ring-2 focus-visible:ring-sky"
           >
             {head}
           </button>
@@ -149,7 +149,7 @@ function ItemRow({ id, body, editing, onEdit, onCancel, onSave, onDelete, onOpen
           type="button"
           title={openTitle}
           onClick={onOpen}
-          className="cursor-pointer rounded text-start text-[12.5px] leading-snug break-words whitespace-pre-wrap text-ink outline-none focus-visible:ring-2 focus-visible:ring-sky"
+          className="cursor-pointer rounded-sm text-start text-[12.5px] leading-snug break-words whitespace-pre-wrap text-ink outline-none focus-visible:ring-2 focus-visible:ring-sky"
         >
           {body}
         </button>

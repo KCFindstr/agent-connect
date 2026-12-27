@@ -157,7 +157,7 @@ function SubagentCluster({
       aria-expanded={open}
       onClick={() => setOpen((was) => !was)}
       className={cx(
-        "pcr-subagent-enter inline-flex cursor-pointer items-center gap-1 rounded-full border p-0.5 pr-1.5 shadow-xs transition-all hover:-translate-y-0.5",
+        "pcr-subagent-enter inline-flex cursor-pointer items-center gap-1 rounded-pill border p-0.5 pr-1.5 shadow-xs transition-all hover:-translate-y-0.5",
         open || hasSelectedChild
           ? "border-sky bg-parchment-elevated ring-2 ring-sky/45"
           : "border-gold/60 bg-parchment-elevated/92 hover:border-gold-deep",
@@ -551,7 +551,7 @@ export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHan
       padding="none"
       flourishes={false}
       innerBorder={false}
-      className="pointer-events-auto max-w-full rounded-full shadow-lg"
+      className="pointer-events-auto max-w-full rounded-pill shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
       bodyClassName="rounded-[inherit] p-0"
     >

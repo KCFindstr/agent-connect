@@ -268,7 +268,7 @@ export function QuestTaskCard({
                 checked={selected}
                 onChange={() => onToggleSelect(task.taskId)}
                 aria-label={t("whiteboard.quests.selectTask", { title: task.title })}
-                className="mt-0.5 size-4 flex-none cursor-pointer rounded accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+                className="mt-0.5 size-4 flex-none cursor-pointer rounded-sm accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
               />
             ) : null}
             <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">
@@ -388,7 +388,7 @@ export function QuestTaskCard({
             aria-label={t(isUnread ? "whiteboard.quests.unreadBy" : "whiteboard.quests.seenBy", { name: ownerName })}
             title={t(isUnread ? "whiteboard.quests.unreadBy" : "whiteboard.quests.seenBy", { name: ownerName })}
             className={cx(
-              "inline-flex size-5 flex-none items-center justify-center rounded-full",
+              "inline-flex size-5 flex-none items-center justify-center rounded-pill",
               isUnread ? "bg-amber/20 text-amber-deep" : "bg-mint/15 text-mint-deep",
             )}
           >

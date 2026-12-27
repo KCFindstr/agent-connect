@@ -9,7 +9,7 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
 import { PAIRING_TTL_MS, useCompanionConfigStore, useUiStore } from "../../../stores";
-import { GuildButton, GuildToggle } from "../../../ui";
+import { GuildButton, GuildMeter, GuildToggle } from "../../../ui";
 import { IsolatedLabel } from "../../shared/bidiSafe";
 import { copyToClipboard } from "../../shared/clipboard";
 import { useNow } from "../../shared/useNow";
@@ -118,9 +118,7 @@ export function PairingCard(): ReactElement {
                     <span>{t("settings.companion.pairing.expires")}</span>
                     <span className="font-mono">{formatCountdown(pocketRemainingMs)}</span>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-gold/25">
-                    <div className="h-full rounded-full bg-sky transition-[width] duration-500" style={{ width: `${pocketProgress}%` }} />
-                  </div>
+                  <GuildMeter percent={pocketProgress} fillClassName="bg-sky transition-[width] duration-500" className="h-2 w-full bg-gold/25" />
                   <p className="truncate font-mono text-[11.5px] font-semibold text-ink-soft" title={pairing.pairingUrl}>
                     <IsolatedLabel text={pairing.pairingUrl} />
                   </p>

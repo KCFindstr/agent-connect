@@ -229,7 +229,7 @@ export function GuildModal({
             {hasMoreBelow ? (
               <div
                 aria-hidden="true"
-                className="pcr-modal-overflow-fade pointer-events-none absolute inset-x-2 bottom-0 z-[2] h-7 rounded-b-[14px] bg-gradient-to-t from-parchment via-parchment/75 to-transparent"
+                className="pcr-modal-overflow-fade pointer-events-none absolute inset-x-2 bottom-0 z-[2] h-7 rounded-b-[calc(var(--radius-2xl)-2px)] bg-gradient-to-t from-parchment via-parchment/75 to-transparent"
               />
             ) : null}
           </div>

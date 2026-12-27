@@ -4,7 +4,7 @@ import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { GuildButton, cx } from "../../ui";
+import { GuildButton, GuildToolbar, cx } from "../../ui";
 import type { BuildActionsOverlayItem } from "../types";
 
 export interface OverlayBuildActionsProps {
@@ -45,11 +45,7 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
       onPointerEnter={() => onHoverChange(true)}
       onPointerLeave={() => onHoverChange(false)}
     >
-      <div
-        role="toolbar"
-        aria-label={t("build.quickActions")}
-        className="pcr-build-actions flex items-center"
-      >
+      <GuildToolbar aria-label={t("build.quickActions")}>
         {item.isCarpet ? null : (
           <>
             {turnButton(1, `${t("build.rotate")} (R)`, <RotateCw />)}
@@ -80,7 +76,7 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
             {item.sendsToStorage ? <Archive /> : <Trash2 />}
           </GuildButton>
         ) : null}
-      </div>
+      </GuildToolbar>
     </div>
   );
 }

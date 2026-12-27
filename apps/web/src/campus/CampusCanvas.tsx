@@ -414,7 +414,7 @@ function CampusStatusVeil({ status }: { status: RendererStatus }): ReactElement 
     <div className="pointer-events-auto absolute inset-0 z-[60] grid place-items-center">
       <div
         role="status"
-        className="flex items-center gap-2.5 rounded-full border-2 border-gold bg-parchment-elevated px-4 py-2 font-display text-[13px] font-extrabold text-ink shadow-lg"
+        className="flex items-center gap-2.5 rounded-pill border-2 border-gold bg-parchment-elevated px-4 py-2 font-display text-[13px] font-extrabold text-ink shadow-lg"
       >
         {status === "failed" ? null : (
           <span

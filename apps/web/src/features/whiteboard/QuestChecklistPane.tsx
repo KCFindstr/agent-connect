@@ -351,7 +351,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
               type="checkbox"
               checked={allVisibleSelected}
               onChange={toggleSelectAllVisible}
-              className="size-4 cursor-pointer rounded accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+              className="size-4 cursor-pointer rounded-sm accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
             />
             <span>
               {selectedInView.length > 0
@@ -384,8 +384,9 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
         </div>
       ) : null}
       {nativeTeam ? <p role="note" className="text-[12px] text-ink-muted">{t("whiteboard.nativeBanner.readOnly")}</p> : null}
-      {composing && !nativeTeam ? <NewQuestForm pod={pod} podSeats={podSeats} onDone={() => setComposing(false)} /> : null}
-      <div data-scroll-id="wb-quests" className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
+      <div data-scroll-id="wb-quests" className="pcr-scroll flex min-h-[10rem] flex-1 flex-col gap-2.5 overflow-y-auto px-1">
+        {/* Inside the scroller, so a long draft never pushes Create out of a short pane. */}
+        {composing && !nativeTeam ? <NewQuestForm pod={pod} podSeats={podSeats} onDone={() => setComposing(false)} /> : null}
         {tasks.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-ink-muted">{t("whiteboard.quests.empty")}</p>
         ) : (isAllStatuses ? activeCount === 0 : visibleTaskCount === 0) ? (

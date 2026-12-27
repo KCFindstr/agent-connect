@@ -7,7 +7,7 @@
  * a running turn.
  */
 import type { DispatchTarget, QuickPromptTemplate, SeatId } from "@acr/shared-types";
-import { ArchiveRestore, ListPlus, MessageCircleQuestion, Paperclip, SendHorizontal, Sparkles, Square, Type, X } from "lucide-react";
+import { ArchiveRestore, ListPlus, MessageCircleQuestion, Paperclip, SendHorizontal, Sparkles, Square, Type } from "lucide-react";
 import type { DragEvent, ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
@@ -18,6 +18,7 @@ import { ArtifactSuggestions } from "./composer/ArtifactSuggestions";
 import { DraftFiles } from "./composer/AttachmentStrip";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
 import { CompletionSuggestions } from "./composer/CompletionSuggestions";
+import { COMPOSER_CHIP_ACTION_CLASS, ComposerChip } from "./composer/ComposerChip";
 import { ComposerToolbar } from "./composer/ComposerToolbar";
 import { DraftHighlights } from "./composer/DraftHighlights";
 import { DraftContextStrip } from "./composer/DraftContextStrip";
@@ -167,7 +168,7 @@ export function ComposerBar({
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => composer.prefill(starter.prompt)}
               className={cx(
-                "inline-flex h-7 max-w-full min-w-0 items-center rounded-full border-[1.5px] border-gold/60 bg-parchment-elevated px-3 text-[12px] leading-none font-bold text-ink-soft transition-colors",
+                "inline-flex h-7 max-w-full min-w-0 items-center rounded-pill border-[1.5px] border-gold/60 bg-parchment-elevated px-3 text-[12px] leading-none font-bold text-ink-soft transition-colors",
                 "hover:border-gold-deep hover:bg-vellum hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky",
                 "disabled:cursor-not-allowed disabled:opacity-55",
               )}
@@ -192,13 +193,13 @@ export function ComposerBar({
       <DraftFiles files={attachments.files} options={composer.promptOptions} onRemove={attachments.remove} />
       {composer.stashedDraft !== null ? (
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 px-0.5">
-          <div className="inline-flex h-7 min-w-0 max-w-full items-center rounded-full border-[1.5px] border-gold/60 bg-parchment-elevated ps-2 pe-0.5 text-[12px] font-bold text-ink-soft">
+          <ComposerChip removeLabel={t("composer.stash.discard")} onRemove={composer.discardStashedDraft}>
             <button
               type="button"
               title={composer.stashedDraft}
               onMouseDown={(event) => event.preventDefault()}
               onClick={composer.restoreStashedDraft}
-              className="flex min-w-0 items-center gap-1.5 rounded-full outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-sky"
+              className={COMPOSER_CHIP_ACTION_CLASS}
             >
               <ArchiveRestore size={13} aria-hidden="true" className="flex-none text-gold-deep" />
               <span className="flex-none">{t("composer.stash.restore")}</span>
@@ -206,17 +207,7 @@ export function ComposerBar({
                 {formatStashPreview(composer.stashedDraft)}
               </span>
             </button>
-            <button
-              type="button"
-              title={t("composer.stash.discard")}
-              aria-label={t("composer.stash.discard")}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={composer.discardStashedDraft}
-              className="ms-1 grid size-5 flex-none place-items-center rounded-full text-ink-muted hover:bg-rose/20 hover:text-rose-deep focus-visible:outline-2 focus-visible:outline-sky"
-            >
-              <X size={12} strokeWidth={2.6} aria-hidden="true" />
-            </button>
-          </div>
+          </ComposerChip>
         </div>
       ) : null}
       <div className="flex items-end gap-2">

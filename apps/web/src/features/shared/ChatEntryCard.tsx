@@ -154,7 +154,7 @@ function MessageView({
       );
     }
     return (
-      <div className="mx-auto max-w-[92%] rounded-full bg-vellum px-2.5 py-0.5 text-center text-ink-soft">
+      <div className="mx-auto max-w-[92%] rounded-pill bg-vellum px-2.5 py-0.5 text-center text-ink-soft">
         <MarkdownLite text={entry.text} className="text-[11.5px] leading-snug" richContext={richContext} />
       </div>
     );
@@ -524,7 +524,7 @@ function ScheduledWakeView({ entry }: { entry: ChatScheduledWakeEntry }): ReactE
     ? t(`autoWake.prompt.builtin.${entry.promptKey}`)
     : t("autoWake.prompt.custom");
   return (
-    <div className="mx-auto inline-flex max-w-[92%] items-center gap-1.5 rounded-full bg-vellum px-2.5 py-0.5 text-center text-[11.5px] text-ink-soft">
+    <div className="mx-auto inline-flex max-w-[92%] items-center gap-1.5 rounded-pill bg-vellum px-2.5 py-0.5 text-center text-[11.5px] text-ink-soft">
       <Clock size={12} strokeWidth={2.2} aria-hidden="true" className="flex-none text-ink-muted" />
       <span>{t("chat.scheduledWake", { prompt: promptLabel })}</span>
     </div>
@@ -534,7 +534,7 @@ function ScheduledWakeView({ entry }: { entry: ChatScheduledWakeEntry }): ReactE
 function QuotaResumeView(): ReactElement {
   const { t } = useI18n();
   return (
-    <div className="mx-auto inline-flex max-w-[92%] items-center gap-1.5 rounded-full bg-vellum px-2.5 py-0.5 text-center text-[11.5px] text-ink-soft">
+    <div className="mx-auto inline-flex max-w-[92%] items-center gap-1.5 rounded-pill bg-vellum px-2.5 py-0.5 text-center text-[11.5px] text-ink-soft">
       <RotateCw size={12} strokeWidth={2.2} aria-hidden="true" className="flex-none text-ink-muted" />
       <span>{t("chat.quotaResume")}</span>
     </div>

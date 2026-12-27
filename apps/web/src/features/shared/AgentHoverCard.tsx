@@ -21,7 +21,7 @@ import { useI18n } from "../../i18n";
 import { dedupeUsage, totalUsageTokens, usageTotals, type FourLedgersSnapshot } from "../../services";
 import { useGuildStore } from "../../stores/guildStore";
 import { liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "../../stores/selectors";
-import { CliLogo, GuildAssetIcon, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
+import { CliLogo, GuildAssetIcon, GuildMeter, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
 import { formatQuotaPercent, windowName } from "../stats/quotaMath";
 import { formatCompact, formatUsd } from "./format";
 import { splitCountdownDays, useNow } from "./useNow";
@@ -357,7 +357,7 @@ export function QuotaRows({ rows, className }: { rows: readonly DescribedQuotaRo
               <span className="pcr-tabular flex-none text-[10px] text-ink-muted">· {reset.text}</span>
             ) : null}
             {confidenceTag ? (
-              <span className="flex-none rounded-full border border-gold/55 bg-vellum px-1.5 py-0.5 font-display text-[9px] font-extrabold leading-none text-ink-soft">
+              <span className="flex-none rounded-pill border border-gold/55 bg-vellum px-1.5 py-0.5 font-display text-[9px] font-extrabold leading-none text-ink-soft">
                 {confidenceTag}
               </span>
             ) : null}
@@ -365,12 +365,11 @@ export function QuotaRows({ rows, className }: { rows: readonly DescribedQuotaRo
               {valueText}
             </span>
           </span>
-          <span className="ms-[17px] block h-1.5 overflow-hidden rounded-full bg-vellum ring-1 ring-gold/40">
-            <span
-              className={cx("block h-full rounded-full transition-[width]", quotaBarToneClass(row.remaining))}
-              style={{ width: row.remaining === null ? "0%" : `${row.remaining * 100}%` }}
-            />
-          </span>
+          <GuildMeter
+            percent={(row.remaining ?? 0) * 100}
+            fillClassName={cx("transition-[width]", quotaBarToneClass(row.remaining))}
+            className="ms-[17px] h-1.5 bg-vellum ring-1 ring-gold/40"
+          />
         </span>
       ))}
     </span>
@@ -480,7 +479,7 @@ export function AgentHoverCardContent({
           {displayName}
         </span>
         <span aria-hidden="true" className={cx("size-2 flex-none rounded-full ring-1 ring-ink/30", AGENT_STATE_DOT[stateTone])} />
-        <span className="max-w-[6.75rem] flex-none truncate rounded-full border border-gold/55 bg-parchment-elevated/90 px-1.5 py-0.5 font-mono text-[9.5px] font-bold leading-none text-ink-soft">
+        <span className="max-w-[6.75rem] flex-none truncate rounded-pill border border-gold/55 bg-parchment-elevated/90 px-1.5 py-0.5 font-mono text-[9.5px] font-bold leading-none text-ink-soft">
           {modelLabel}
         </span>
       </span>
@@ -515,12 +514,7 @@ export function AgentHoverCardContent({
               <Cpu aria-hidden="true" size={11} className="flex-none text-lavender-deep" />
               <span className="pcr-tabular min-w-0 flex-1 truncate">{contextLine}</span>
             </span>
-            <span className="ms-[17px] block h-1.5 overflow-hidden rounded-full bg-vellum ring-1 ring-gold/40">
-              <span
-                className={cx("block h-full rounded-full transition-[width]", contextBarTone)}
-                style={{ width: `${stats.context.fillPct}%` }}
-              />
-            </span>
+            <GuildMeter percent={stats.context.fillPct} fillClassName={cx("transition-[width]", contextBarTone)} className="ms-[17px] h-1.5 bg-vellum ring-1 ring-gold/40" />
           </span>
         ) : null}
 

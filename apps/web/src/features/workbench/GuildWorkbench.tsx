@@ -137,7 +137,7 @@ function WorkbenchColumns({ onContextMenu }: { onContextMenu: (request: TabConte
               if (next) setActiveGroup(next.id);
             }}
             className={cx(
-              "inline-flex h-6 items-center gap-1 rounded-full border-2 border-gold bg-parchment-elevated px-2.5 text-[12px] font-extrabold text-ink shadow-xs",
+              "inline-flex h-6 items-center gap-1 rounded-pill border-2 border-gold bg-parchment-elevated px-2.5 text-[12px] font-extrabold text-ink shadow-xs",
               "hover:bg-vellum focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky",
             )}
           >
@@ -154,7 +154,7 @@ function SnapOverlay(): ReactElement {
   const { t } = useI18n();
   return (
     <div role="status" className="pointer-events-none fixed inset-0 z-40 grid place-items-center border-4 border-sky/70 bg-sky/15">
-      <span className="rounded-full border-2 border-sky bg-parchment-elevated px-4 py-2 font-display text-[14px] font-extrabold text-ink shadow-lg">
+      <span className="rounded-pill border-2 border-sky bg-parchment-elevated px-4 py-2 font-display text-[14px] font-extrabold text-ink shadow-lg">
         {t("workbench.snapFullscreen")}
       </span>
     </div>

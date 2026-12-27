@@ -44,7 +44,7 @@ export function BtwTabView({ seat, entry, canAsk, richContext, draft, onDraftCha
 
   const header = (
     <div className="@container flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-      <span title={seat.displayName} className="inline-flex max-w-full min-w-0 shrink items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated py-0.5 ps-0.5 pe-2">
+      <span title={seat.displayName} className="inline-flex max-w-full min-w-0 shrink items-center gap-1.5 rounded-pill border border-gold/50 bg-parchment-elevated py-0.5 ps-0.5 pe-2">
         <CharacterPortraitFrame family={seatVisualFamily(seat)} name={seat.displayName} seatRole={seat.seatRole} size={20} showCrown={false} framed={false} className="flex-none" />
         <span className="min-w-0 truncate text-[12.5px] font-extrabold text-ink">{seat.displayName}</span>
       </span>

@@ -17,7 +17,7 @@ function ItemVisual({ visual }: { visual: PaletteVisual }): ReactElement {
     case "action": {
       const Icon = visual.icon;
       return (
-        <span className="pcr-palette-action-icon pcr-palette-icon grid size-8 flex-none place-items-center rounded-full border-2 border-gold/60 bg-vellum text-oak">
+        <span className="pcr-palette-action-icon pcr-palette-icon grid size-8 flex-none place-items-center rounded-pill border-2 border-gold/60 bg-vellum text-oak">
           <Icon size={16} strokeWidth={2.4} aria-hidden="true" />
         </span>
       );

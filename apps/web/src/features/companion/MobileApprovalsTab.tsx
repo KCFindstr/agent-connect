@@ -86,7 +86,7 @@ export function MobileApprovalsTab(): ReactElement {
                     key={entry.seatId}
                     type="button"
                     onClick={() => jumpToApproval(entry.firstApprovalId)}
-                    className="inline-flex items-center gap-1 rounded-full border border-gold/65 bg-parchment-elevated px-2.5 py-0.5 font-display text-[11.5px] font-extrabold text-ink shadow-xs transition-colors hover:border-gold-deep hover:bg-vellum focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+                    className="inline-flex items-center gap-1 rounded-pill border border-gold/65 bg-parchment-elevated px-2.5 py-0.5 font-display text-[11.5px] font-extrabold text-ink shadow-xs transition-colors hover:border-gold-deep hover:bg-vellum focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
                   >
                     <IsolatedLabel text={entry.seatName} />
                     {entry.count > 1 ? <span className="pcr-tabular text-ink-muted">· {entry.count}</span> : null}

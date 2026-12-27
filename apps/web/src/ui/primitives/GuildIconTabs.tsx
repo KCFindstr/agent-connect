@@ -77,7 +77,7 @@ export function GuildIconTabs<T extends string>({ items, value, onChange, classN
             {count > 0 ? (
               <span
                 aria-hidden="true"
-                className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-[3px] text-[9px] leading-none font-extrabold ring-1 ring-parchment-elevated"
+                className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-pill px-[3px] text-[9px] leading-none font-extrabold ring-1 ring-parchment-elevated"
               >
                 {count > 9 ? "9+" : count}
               </span>

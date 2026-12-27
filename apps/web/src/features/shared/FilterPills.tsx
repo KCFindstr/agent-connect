@@ -50,7 +50,7 @@ function Pill<T extends string>({ item, selected, onSelect, radio }: PillProps<T
       {...(radio ? { role: "radio", "aria-checked": selected, tabIndex: selected ? 0 : -1 } : { "aria-pressed": selected })}
       onClick={() => onSelect(item.id)}
       className={cx(
-        "inline-flex flex-none cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-full border-2 px-2.5 py-1 text-[12px] font-extrabold leading-[1.2] transition-colors",
+        "pcr-filter-pill inline-flex flex-none cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-pill border-2 px-2.5 py-1 text-[12px] font-extrabold leading-[1.2] transition-colors",
         toneClass(item.tone ?? "gold"),
         selected
           ? item.tone === "neutral"

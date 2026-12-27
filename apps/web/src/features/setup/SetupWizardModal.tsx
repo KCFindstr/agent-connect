@@ -43,7 +43,7 @@ function StepRail({ step, onStep }: { step: SetupStep; onStep: (step: SetupStep)
                 <span
                   aria-hidden="true"
                   className={cx(
-                    "grid h-2 w-full flex-none place-items-center rounded-full text-[12.5px] font-extrabold md:size-7",
+                    "grid h-2 w-full flex-none place-items-center rounded-pill text-[12.5px] font-extrabold md:size-7",
                     active ? "pcr-pill-sky" : done ? "pcr-pill-mint" : "bg-vellum text-ink-soft",
                   )}
                 >

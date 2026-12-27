@@ -9,7 +9,7 @@ import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerE
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { GuildButton, cx } from "../../ui";
+import { GuildButton, GuildToolbar, cx } from "../../ui";
 import type { ImageZoomTransform, Point2D, Size2D } from "./imageZoomMath";
 import {
   DOUBLE_CLICK_IMAGE_ZOOM,
@@ -442,12 +442,11 @@ export function ZoomableImageStage({
       </div>
 
       {showControls ? (
-        <div
-          role="toolbar"
+        <GuildToolbar
           aria-label={t("fileViewer.zoom.controls")}
           onPointerDown={(event) => event.stopPropagation()}
           onDoubleClick={(event) => event.stopPropagation()}
-          className="absolute end-2.5 bottom-2.5 z-10 inline-flex items-center gap-0.5 rounded-full border border-gold/60 bg-parchment-elevated/90 px-1 py-0.5 shadow-sm backdrop-blur-xs"
+          className="absolute end-2.5 bottom-2.5 z-10"
         >
           <GuildButton
             size="xs"
@@ -460,14 +459,9 @@ export function ZoomableImageStage({
           >
             <Minus />
           </GuildButton>
-          <button
-            type="button"
-            onClick={resetZoom}
-            title={t("fileViewer.zoom.reset")}
-            className="min-w-[3.2rem] cursor-pointer rounded-full px-1.5 py-0.5 text-center font-mono text-[11px] font-bold tabular-nums text-ink-soft hover:bg-vellum/80 hover:text-ink"
-          >
+          <GuildButton size="xs" variant="ghost" title={t("fileViewer.zoom.reset")} onClick={resetZoom} className="min-w-[3.6rem] font-mono tabular-nums">
             {percent}%
-          </button>
+          </GuildButton>
           <GuildButton
             size="xs"
             variant="ghost"
@@ -491,7 +485,7 @@ export function ZoomableImageStage({
               <RotateCcw />
             </GuildButton>
           ) : null}
-        </div>
+        </GuildToolbar>
       ) : null}
     </div>
   );

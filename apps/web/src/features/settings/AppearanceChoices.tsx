@@ -132,7 +132,7 @@ function PreviewBand({ spec, children }: { spec: PreviewSpec; children?: ReactNo
   const Icon = spec.icon;
   return (
     <span aria-hidden="true" className="relative grid h-16 place-items-center" style={spec.bg}>
-      <span className="grid size-10 place-items-center rounded-full shadow-sm" style={spec.badgeStyle}>
+      <span className="grid size-10 place-items-center rounded-pill shadow-sm" style={spec.badgeStyle}>
         <Icon size={20} strokeWidth={2.3} />
       </span>
       {children}
@@ -157,7 +157,7 @@ export function ThemeChoices(): ReactElement {
           <PreviewBand spec={THEME_PREVIEW[theme]}>
             <span className="absolute right-2 bottom-1.5 flex items-center gap-1">
               {THEME_PREVIEW[theme].swatches.map((hex) => (
-                <span key={hex} className="size-2.5 rounded-full border border-white/70 shadow-xs" style={{ backgroundColor: hex }} />
+                <span key={hex} className="size-2.5 rounded-pill border border-white/70 shadow-xs" style={{ backgroundColor: hex }} />
               ))}
             </span>
           </PreviewBand>

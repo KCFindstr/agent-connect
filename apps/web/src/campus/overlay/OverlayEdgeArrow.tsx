@@ -21,7 +21,7 @@ export function OverlayEdgeArrow({ item, onFocusSeat }: OverlayEdgeArrowProps): 
       type="button"
       onClick={() => onFocusSeat(item.seatId)}
       aria-label={t("campus.overlay.panTo", { name: item.displayName })}
-      className="pointer-events-auto flex -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-full border-2 border-gold bg-parchment-elevated py-1 pl-1 pr-2.5 shadow-lg transition-transform hover:scale-105"
+      className="pointer-events-auto flex -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-pill border-2 border-gold bg-parchment-elevated py-1 pl-1 pr-2.5 shadow-lg transition-transform hover:scale-105"
     >
       <span className="relative grid size-8 flex-none place-items-center">
         <span aria-hidden="true" className="absolute inset-0" style={{ transform: "rotate(var(--arrow-angle, 0rad))" }}>

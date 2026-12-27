@@ -16,7 +16,7 @@ import {
 } from "../../stores";
 import type { UpdateCheckIntervalHours, UpdateInstallPhase } from "../../stores";
 import type { BadgeVariant, ToneName } from "../../ui";
-import { GuildBadge, GuildButton, GuildToggle, cx, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildMeter, GuildToggle, cx, pushToast } from "../../ui";
 import { SettingsSection } from "./SettingsSection";
 
 function formatShortTimestamp(iso: string | undefined, locale: string): string | null {
@@ -257,15 +257,11 @@ export function AppUpdateSectionView({
 
           {isDownloading ? (
             <div className="flex flex-col gap-1.5">
-              <div className="h-2 w-full overflow-hidden rounded-full bg-gold/25">
-                <div
-                  className={cx(
-                    "h-full rounded-full bg-mint transition-[width] duration-150",
-                    downloadPercent === null && "w-1/3 animate-pulse",
-                  )}
-                  style={downloadPercent !== null ? { width: `${downloadPercent}%` } : undefined}
-                />
-              </div>
+              <GuildMeter
+                percent={downloadPercent ?? 33}
+                fillClassName={cx("bg-mint transition-[width] duration-150", downloadPercent === null && "animate-pulse")}
+                className="h-2 w-full bg-gold/25"
+              />
               <span className="pcr-tabular text-[11.5px] text-ink-muted">
                 {totalBytes && totalBytes > 0
                   ? t("about.updates.downloadProgress", {
@@ -280,7 +276,7 @@ export function AppUpdateSectionView({
           ) : null}
 
           {downloadError ? (
-            <p className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[12px] text-danger">
+            <p className="rounded-lg border border-rose/45 bg-rose/10 px-2.5 py-1.5 text-[12px] text-rose-deep">
               {t("about.updates.downloadFailed", { error: downloadError })}
             </p>
           ) : null}

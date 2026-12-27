@@ -83,7 +83,7 @@ export function AutoWakeCard({ seat, project, runtime, disabled = false, onChang
   const config = normalizeSeatAutoWake(seat.autoWake);
   const on = config?.enabled === true;
   return (
-    <div className="flex flex-col gap-2 rounded-xl border border-line/70 bg-vellum/60 px-2.5 py-2">
+    <div className="flex flex-col gap-2 rounded-xl border border-gold/45 bg-vellum/60 px-2.5 py-2">
       <GuildToggle
         size="sm"
         tone="lavender"
@@ -282,7 +282,7 @@ function IntervalFields({ minutes, disabled, onCommit }: IntervalFieldsProps): R
           if (event.key === "Enter") commit(draft, unit);
         }}
         aria-label={t("autoWake.interval.value")}
-        className="w-16 rounded-lg border border-line bg-parchment px-2 py-0.5 text-[12px] tabular-nums text-ink outline-none focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60"
+        className="w-16 rounded-lg border border-gold/60 bg-parchment px-2 py-0.5 text-[12px] tabular-nums text-ink outline-none focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60"
       />
       <GuildSelect<IntervalUnit>
         size="sm"
@@ -370,7 +370,7 @@ function CronFields({ expression, activeHours, disabled, onCommit }: CronFieldsP
         aria-describedby={error ? errorId : hintId}
         className={cx(
           "w-full rounded-lg border bg-parchment px-2 py-1 font-mono text-[12px] text-ink outline-none transition-colors focus:border-lavender-deep disabled:cursor-not-allowed disabled:opacity-60",
-          error ? "border-rose" : "border-line",
+          error ? "border-rose" : "border-gold/60",
         )}
       />
       {error ? (
@@ -394,7 +394,7 @@ function CronFields({ expression, activeHours, disabled, onCommit }: CronFieldsP
               commit(example);
             }}
             className={cx(
-              "rounded-md border border-line/80 bg-parchment px-1.5 py-0.5 font-mono text-[11px] text-ink-soft transition-colors",
+              "rounded-md border border-gold/45 bg-parchment px-1.5 py-0.5 font-mono text-[11px] text-ink-soft transition-colors",
               disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:border-lavender hover:text-ink",
             )}
           >

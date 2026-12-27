@@ -16,9 +16,10 @@ import { GuildBadge, cx } from "../../ui";
 import { showManualCopy, writeClipboardText } from "../shared/clipboard";
 import type { MarkdownRichContext } from "../shared/MarkdownLite";
 import { MarkdownLite } from "../shared/MarkdownLite";
+import { DockPill } from "./DockPill";
 
 export const BTW_HEADER_BTN_CLASS =
-  "inline-flex h-6 flex-none cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky disabled:cursor-not-allowed disabled:opacity-55";
+  "inline-flex h-6 flex-none cursor-pointer items-center gap-1 rounded-pill px-2 text-[11px] font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky disabled:cursor-not-allowed disabled:opacity-55";
 
 /** Copies the answer and reports `copied` for a moment (falls back to the manual-copy dialog). */
 export function useCopyAnswer(text: string): { copied: boolean; copy: () => Promise<void> } {
@@ -46,11 +47,7 @@ export function useCopyAnswer(text: string): { copied: boolean; copy: () => Prom
 
 /** `/btw` monogram pill. */
 export function BtwBadge(): ReactElement {
-  return (
-    <span className="flex-none rounded-full border border-sky/60 bg-vellum px-1.5 text-[11px] leading-[1.15rem] font-extrabold text-sky-deep">
-      /btw
-    </span>
-  );
+  return <DockPill className="border-sky/60 text-sky-deep">/btw</DockPill>;
 }
 
 /** Where the answer comes from: a read-only fork of the session, or a fresh read-only session. */
@@ -108,7 +105,7 @@ export function BtwToolChips({ activities }: { activities: readonly string[] }):
         <li
           key={activity}
           title={activity}
-          className="inline-flex h-5 max-w-full min-w-0 items-center rounded-full border border-gold/50 bg-vellum px-2 text-[11px] font-semibold text-ink-soft"
+          className="inline-flex h-5 max-w-full min-w-0 items-center rounded-pill border border-gold/50 bg-vellum px-2 text-[11px] font-semibold text-ink-soft"
         >
           <span className="min-w-0 truncate">{activity}</span>
         </li>
@@ -169,7 +166,7 @@ export function BtwAskForm({ onAsk, value, onChange, autoFocus = false, busy = f
         placeholder={t("btw.ask.placeholder")}
         onChange={(event) => setDraft(event.target.value)}
         className={cx(
-          "min-w-0 flex-1 rounded-full border-[1.5px] border-gold/60 bg-parchment px-3 text-ink outline-none placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-2 focus-visible:ring-sky/40",
+          "min-w-0 flex-1 rounded-pill border-[1.5px] border-gold/60 bg-parchment px-3 text-ink outline-none placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-2 focus-visible:ring-sky/40",
           tall ? "h-9 text-[13px]" : "h-7 text-[12px]",
         )}
       />

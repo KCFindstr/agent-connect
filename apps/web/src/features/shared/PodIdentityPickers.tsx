@@ -32,7 +32,7 @@ export function AccentSwatchPicker({ value, onChange, disabled = false }: Picker
               onClick={() => onChange(swatch.hex)}
               style={{ backgroundColor: swatch.hex }}
               className={cx(
-                "size-8 rounded-full border-[3px] shadow-sm transition-transform disabled:cursor-not-allowed disabled:opacity-55",
+                "size-8 rounded-pill border-[3px] shadow-sm transition-transform disabled:cursor-not-allowed disabled:opacity-55",
                 selected ? "scale-110 border-ink" : "border-parchment-elevated enabled:hover:scale-105",
               )}
             />

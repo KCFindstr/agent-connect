@@ -29,7 +29,7 @@ export function DraftFiles({ files, options, onRemove }: { files: readonly Draft
                 </span>
               }
             />
-            <button type="button" aria-label={t("composer.files.remove", { name: file.name })} onClick={() => onRemove(file.key)} className="grid size-5 flex-none place-items-center rounded-full text-ink-muted hover:bg-vellum hover:text-ink focus-visible:outline-2 focus-visible:outline-sky">
+            <button type="button" aria-label={t("composer.files.remove", { name: file.name })} onClick={() => onRemove(file.key)} className="grid size-5 flex-none place-items-center rounded-pill text-ink-muted hover:bg-vellum hover:text-ink focus-visible:outline-2 focus-visible:outline-sky">
               <X size={13} strokeWidth={3} aria-hidden="true" />
             </button>
           </li>

@@ -1,6 +1,5 @@
 /** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
 import type { QuotaResume } from "@acr/shared-types";
-import { ArrowDown, Loader2 } from "lucide-react";
 import type { ReactElement, ReactNode, RefCallback, RefObject } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -8,11 +7,12 @@ import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { chatEntryKey, isNonActiveUserEntry } from "../../services/chatHistory";
-import { CountBubble, PanelErrorBoundary, cx } from "../../ui";
+import { PanelErrorBoundary, cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { sameRichContext } from "./MarkdownLite";
 import { QuotaResumeNotice, quotaResumeTargetKey, sameQuotaResume } from "./QuotaResumeNotice";
+import { JumpToLatestButton, LoadOlderPill } from "./TimelineControls";
 import { LiveElapsed, LiveLabel } from "./WorkViews";
 import type { TimelineItem } from "./workSummary";
 import { shouldHideMessageHeader, suppressedPeerMessageToolIds, timelineItems } from "./workSummary";
@@ -554,20 +554,7 @@ export function ChatTimeline({
       <div ref={setLogRef} role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-2", className)}>
         {(hasOlder && onLoadOlder) || loadingOlder ? (
           <div className="flex justify-center py-1">
-            {loadingOlder ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-gold/35 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-muted">
-                <Loader2 size={12} aria-hidden="true" className="animate-spin text-oak" />
-                <span>{t("chat.timeline.loadingOlder")}</span>
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={onLoadOlder}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink"
-              >
-                <span>{t("chat.timeline.loadOlder")}</span>
-              </button>
-            )}
+            <LoadOlderPill loading={loadingOlder} onClick={onLoadOlder} />
           </div>
         ) : null}
         {entries.length === 0 ? (
@@ -605,28 +592,16 @@ export function ChatTimeline({
       </div>
       {isAwayFromBottom ? (
         <div className="pointer-events-none sticky bottom-2.5 z-20 h-0 overflow-visible">
-          <button
-            type="button"
+          <JumpToLatestButton
+            label={
+              unreadWhileAway > 0
+                ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
+                : t("chat.timeline.jumpToBottom")
+            }
+            unread={unreadWhileAway}
             onClick={handleJumpToBottom}
-            aria-label={
-              unreadWhileAway > 0
-                ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
-                : t("chat.timeline.jumpToBottom")
-            }
-            title={
-              unreadWhileAway > 0
-                ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
-                : t("chat.timeline.jumpToBottom")
-            }
-            className="pointer-events-auto absolute bottom-0 left-1/2 inline-flex size-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border border-gold/55 bg-parchment-elevated/90 text-oak shadow-sm backdrop-blur-xs transition-colors hover:border-gold hover:bg-vellum hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
-          >
-            <ArrowDown size={15} strokeWidth={2.4} aria-hidden="true" />
-            {unreadWhileAway > 0 ? (
-              <span aria-hidden="true" className="pointer-events-none absolute -end-1 -top-1">
-                <CountBubble count={unreadWhileAway} max={9} className="h-4 min-w-4 px-1 text-[9.5px] leading-none" />
-              </span>
-            ) : null}
-          </button>
+            className="absolute bottom-0 left-1/2 -translate-x-1/2"
+          />
         </div>
       ) : null}
     </div>

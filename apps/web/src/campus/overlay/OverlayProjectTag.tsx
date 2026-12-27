@@ -190,7 +190,7 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onOpenProjectSe
           {item.pendingApprovalCount > 0 ? (
             <span className="flex">
               <span
-                className="inline-flex items-center gap-1.5 rounded-full border border-rose-deep/50 bg-rose/15 px-2 py-0.5 font-display text-[10.5px] font-extrabold leading-tight text-rose-deep"
+                className="inline-flex items-center gap-1.5 rounded-pill border border-rose-deep/50 bg-rose/15 px-2 py-0.5 font-display text-[10.5px] font-extrabold leading-tight text-rose-deep"
               >
                 <span aria-hidden="true" className="size-1.5 flex-none rounded-full bg-rose animate-pcr-pulse-halo" />
                 <BellRing aria-hidden="true" size={10} className="flex-none" />
@@ -226,7 +226,7 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onOpenProjectSe
         <button
           type="button"
           onClick={(event) => onOpenProjectShowcase(item.projectId, event.clientX, event.clientY)}
-          className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-left transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky"
+          className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-sm px-1 py-0.5 text-left transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky"
         >
           <span className="truncate">{t("projectTalk.title")}</span>
           <ArrowRight

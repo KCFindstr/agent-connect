@@ -102,7 +102,7 @@ export function OverlayMintTip({ item }: { item: MintTipOverlayItem }): ReactEle
         {card.ratePerSec > 0 ? (
           <RatePill compact label={t("campus.coins.cardRate", { rate: numbers.format(card.ratePerSec) })} />
         ) : (
-          <span className="flex-none rounded-full border border-gold/45 bg-vellum px-1.5 py-[2.5px] font-display text-[9.5px] font-extrabold leading-none text-ink-muted">
+          <span className="flex-none rounded-pill border border-gold/45 bg-vellum px-1.5 py-[2.5px] font-display text-[9.5px] font-extrabold leading-none text-ink-muted">
             {t("campus.coins.cardIdle")}
           </span>
         )}

@@ -19,7 +19,7 @@ const TILE_FRAME = "flex rounded-2xl border-2 border-gold/60 bg-parchment-elevat
 
 function TileIcon({ children }: { children: ReactNode }): ReactElement {
   return (
-    <span className="grid size-10 flex-none place-items-center rounded-full bg-[var(--tone)]/15 text-[var(--tone-deep)]" aria-hidden="true">
+    <span className="grid size-10 flex-none place-items-center rounded-pill bg-[var(--tone)]/15 text-[var(--tone-deep)]" aria-hidden="true">
       {children}
     </span>
   );

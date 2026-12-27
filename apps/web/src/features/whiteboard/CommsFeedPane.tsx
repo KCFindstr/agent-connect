@@ -5,7 +5,7 @@
  * read-only Notices view sits beside the native feed.
  */
 import type { CampusSnapshot, ProjectPod, SeatInstance, WhiteboardNotice } from "@acr/shared-types";
-import { ArrowDown, Gamepad2, Gift, Loader2, LockKeyhole, Radio, Square, SquareCheckBig, SquareDot, SquareX } from "lucide-react";
+import { Gamepad2, Gift, Loader2, LockKeyhole, Radio, Square, SquareCheckBig, SquareDot, SquareX } from "lucide-react";
 import type { MouseEvent, ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -14,7 +14,7 @@ import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { useGuildStore, userNickname, useRuntime } from "../../stores";
-import { CharacterPortraitFrame, CountBubble, GuildAssetIcon, GuildBadge, TREAT_VISUALS, cx, seatVisualFamily, toneClass } from "../../ui";
+import { CharacterPortraitFrame, GuildAssetIcon, GuildBadge, TREAT_VISUALS, cx, seatVisualFamily, toneClass } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { useFormatters } from "../shared/format";
@@ -23,6 +23,7 @@ import { MarkdownLite } from "../shared/MarkdownLite";
 import { parseMarkdown } from "../shared/markdownParser";
 import { collectMarkdownRefs, resolveMarkdownRefs } from "../shared/markdownRefs";
 import { AgentChip } from "../shared/RichChips";
+import { JumpToLatestButton, LoadOlderPill } from "../shared/TimelineControls";
 import { useCanOpenRichTargets } from "../shared/useCanOpenRichTargets";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { isLiveTaskListPost, isTaskListPost, parseTaskListPost } from "./taskListPost";
@@ -239,8 +240,8 @@ function NoticeAvatars({ notice, recipient, sender }: { notice: WhiteboardNotice
           <CharacterPortraitFrame as="span" family={seatVisualFamily(sender)} name={sender.displayName} size={14} framed={false} showCrown={false} />
         </span>
       ) : null}
-      <span className="pcr-wb-notice-badge absolute -bottom-0.5 -end-1 flex size-[16px] rounded-full bg-parchment-elevated">
-        <span className="pcr-wb-notice-icon flex size-full items-center justify-center rounded-full">
+      <span className="pcr-wb-notice-badge absolute -bottom-0.5 -end-1 flex size-[16px] rounded-pill bg-parchment-elevated">
+        <span className="pcr-wb-notice-icon flex size-full items-center justify-center rounded-pill">
           <NoticeIcon notice={notice} small />
         </span>
       </span>
@@ -283,7 +284,7 @@ function NoticeCard({
       {portraits.recipient ? (
         <NoticeAvatars notice={notice} recipient={portraits.recipient} sender={portraits.sender} />
       ) : (
-        <span className="pcr-wb-notice-icon flex size-[24px] flex-none items-center justify-center rounded-full">
+        <span className="pcr-wb-notice-icon flex size-[24px] flex-none items-center justify-center rounded-pill">
           <NoticeIcon notice={notice} />
         </span>
       )}
@@ -606,20 +607,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
           <div ref={contentRef}>
             {hasMoreOlder || loadingOlder ? (
               <div className="flex justify-center py-1.5">
-                {loadingOlder ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-gold/35 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-muted">
-                    <Loader2 size={12} aria-hidden="true" className="animate-spin text-oak" />
-                    <span>{t("chat.timeline.loadingOlder")}</span>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleLoadOlder()}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink"
-                  >
-                    <span>{t("chat.timeline.loadOlder")}</span>
-                  </button>
-                )}
+                <LoadOlderPill loading={loadingOlder} onClick={() => void handleLoadOlder()} />
               </div>
             ) : null}
             {posts.length === 0 ? (
@@ -647,28 +635,15 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
         </div>
         {isAwayFromBottom ? (
           <div className="pointer-events-none absolute inset-x-0 bottom-2.5 z-20 flex justify-center">
-            <button
-              type="button"
+            <JumpToLatestButton
+              label={
+                unreadWhileAway > 0
+                  ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
+                  : t("chat.timeline.jumpToBottom")
+              }
+              unread={unreadWhileAway}
               onClick={handleJumpToBottom}
-              aria-label={
-                unreadWhileAway > 0
-                  ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
-                  : t("chat.timeline.jumpToBottom")
-              }
-              title={
-                unreadWhileAway > 0
-                  ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
-                  : t("chat.timeline.jumpToBottom")
-              }
-              className="pointer-events-auto relative inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-gold/55 bg-parchment-elevated/90 text-oak shadow-sm backdrop-blur-xs transition-colors hover:border-gold hover:bg-vellum hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
-            >
-              <ArrowDown size={15} strokeWidth={2.4} aria-hidden="true" />
-              {unreadWhileAway > 0 ? (
-                <span aria-hidden="true" className="pointer-events-none absolute -end-1 -top-1">
-                  <CountBubble count={unreadWhileAway} max={9} className="h-4 min-w-4 px-1 text-[9.5px] leading-none" />
-                </span>
-              ) : null}
-            </button>
+            />
           </div>
         ) : null}
       </div>

@@ -100,7 +100,7 @@ export function InlineApprovalsSection({
     <section aria-labelledby={titleId} className="flex flex-col gap-2">
       <h3
         id={titleId}
-        className="flex items-center gap-1.5 rounded-full bg-linear-to-r from-amber/25 via-amber/12 to-rose/10 px-2.5 py-1.5 text-[12px] font-extrabold leading-none text-ink"
+        className="flex items-center gap-1.5 rounded-pill bg-linear-to-r from-amber/25 via-amber/12 to-rose/10 px-2.5 py-1.5 text-[12px] font-extrabold leading-none text-ink"
       >
         <BellRing size={13} strokeWidth={2.6} aria-hidden="true" className="flex-none text-rose-deep" />
         {t("approvals.inline.title", { count: approvals.length })}
